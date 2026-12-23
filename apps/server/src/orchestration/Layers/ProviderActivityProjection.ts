@@ -1083,17 +1083,20 @@ export function projectRuntimeEventToActivities(
       ];
     }
 
-    case "tool.progress":
+    case "tool.progress": {
+      const callId = event.itemId ?? event.payload.toolUseId;
       return [
         baseActivity(event, {
-          id: event.eventId,
+          // One row per call: a chatty tool replaces its last message.
+          id: callId
+            ? EventId.make(`activity:tool-progress:${event.threadId}:${callId}`)
+            : event.eventId,
           tone: "tool",
           kind: "tool.progress",
           summary: event.payload.toolName ?? "Tool progress",
           payload: {
             itemType: "mcp_tool_call",
-            ...(event.payload.toolUseId ? { toolCallId: event.payload.toolUseId } : {}),
-            ...(event.itemId ? { toolCallId: event.itemId } : {}),
+            ...(callId ? { toolCallId: callId } : {}),
             status: "inProgress",
             ...(event.payload.toolName ? { title: event.payload.toolName } : {}),
             ...(event.payload.summary ? { detail: truncateDetail(event.payload.summary) } : {}),
@@ -1103,6 +1106,7 @@ export function projectRuntimeEventToActivities(
           },
         }),
       ];
+    }
 
     case "tool.summary":
       return [

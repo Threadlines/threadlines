@@ -597,6 +597,8 @@ export const ServerProviderGoalCapabilities = Schema.Struct({
   tokenBudget: Schema.Boolean,
   /** What the bar counts: tokens spent (Codex) or checks run (Claude). */
   progress: Schema.Literals(["tokens", "checks"]),
+  /** The longest objective the provider takes. Absent: no known limit, or an older server. */
+  maxObjectiveChars: Schema.optional(PositiveInt),
 });
 export type ServerProviderGoalCapabilities = typeof ServerProviderGoalCapabilities.Type;
 

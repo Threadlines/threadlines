@@ -32,7 +32,15 @@ function asContextCategories(value: unknown): ContextWindowCategories | null {
     if (name.length === 0 || tokens === null || tokens < 0) {
       return [];
     }
-    return [{ name, tokens }];
+    const id = asNonEmptyString(record?.id);
+    return [
+      {
+        name,
+        tokens,
+        ...(id ? { id } : {}),
+        ...(record?.reserved === true ? { reserved: true } : {}),
+      },
+    ];
   });
 
   return categories.length > 0 ? categories : null;

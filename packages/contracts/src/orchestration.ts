@@ -2557,6 +2557,11 @@ export const OrchestrationThreadGoal = Schema.Struct({
   /** Claude: the evaluator's latest reason (not met yet, or why it is done). */
   lastCheck: Schema.optional(TrimmedNonEmptyString),
   /**
+   * Claude: with `complete`, a limit in the goal's own text ended it before it
+   * was met. A field, not a status: older peers can't read a new status.
+   */
+  endedByLimit: Schema.optional(Schema.Literal(true)),
+  /**
    * The room agent that owns this goal, or null for the thread's own agent.
    * Absent on goals persisted before owner tracking shipped.
    */

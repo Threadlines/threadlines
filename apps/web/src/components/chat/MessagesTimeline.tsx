@@ -6125,6 +6125,7 @@ function startedThreadFaceStatus(
     case "Plan Ready":
     case "Goal Blocked":
     case "Goal Budget":
+    case "Goal Stopped":
       return "waiting";
     case "Failed":
       return "failed";

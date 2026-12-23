@@ -419,6 +419,102 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  it.effect("stops answering an extension request the agent withdraws", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const asked = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        onExtRequest: () =>
+          Deferred.succeed(asked, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+          ),
+      });
+      const withdraw = yield* encodeJsonl(
+        jsonRpcNotification("$/cancel_request", AcpSchema.CancelRequestNotification),
+        { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 7 } },
+      );
+      yield* Queue.offer(
+        input,
+        yield* encodeJsonl(ExtRequest, {
+          jsonrpc: "2.0",
+          id: 7,
+          method: "x/test",
+          params: { hello: "world" },
+        }),
+      );
+      yield* Deferred.await(asked);
+      yield* Queue.offer(input, withdraw);
+      yield* Queue.offer(input, withdraw);
+      yield* Deferred.await(stopped);
+      const reply = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({ id: Schema.Number, error: Schema.Struct({ code: Schema.Number }) }),
+        ),
+      )(yield* Queue.take(output));
+      assert.deepEqual(reply, { id: 7, error: { code: -32800 } });
+      // Withdrawn once, answered once.
+      yield* Queue.offer(input, withdraw);
+      for (let tick = 0; tick < 20; tick += 1) yield* Effect.yieldNow;
+      assert.equal(yield* Queue.size(output), 0);
+    }),
+  );
+
+  it.effect("never answers a withdrawn permission request with an approval", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(["session/request_permission"]),
+      });
+      const withdrawn = yield* Deferred.make<void>();
+      yield* transport.serverProtocol
+        .run((_clientId, message) =>
+          message._tag === "Interrupt" ? Deferred.succeed(withdrawn, undefined) : Effect.void,
+        )
+        .pipe(Effect.forkScoped);
+      yield* Queue.offer(
+        input,
+        yield* encodeJsonl(RequestPermissionRequest, {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "session/request_permission",
+          params: {
+            sessionId: "session-1",
+            toolCall: { toolCallId: "tool-1", title: "Allow mock action" },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          },
+        }),
+      );
+      yield* Queue.offer(
+        input,
+        yield* encodeJsonl(
+          jsonRpcNotification("$/cancel_request", AcpSchema.CancelRequestNotification),
+          { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } },
+        ),
+      );
+      yield* Deferred.await(withdrawn);
+      // The approval was already on its way when the agent withdrew.
+      yield* transport.serverProtocol.send(0, {
+        _tag: "Exit",
+        requestId: 3,
+        exit: {
+          _tag: "Success",
+          value: { outcome: { outcome: "selected", optionId: "allow" } },
+        },
+      });
+      const reply = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({ id: Schema.Number, error: Schema.Struct({ code: Schema.Number }) }),
+        ),
+      )(yield* Queue.take(output));
+      assert.deepEqual(reply, { id: 3, error: { code: -32800 } });
+    }),
+  );
+
   it.effect("preserves zero-valued ids for inbound core client requests", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();

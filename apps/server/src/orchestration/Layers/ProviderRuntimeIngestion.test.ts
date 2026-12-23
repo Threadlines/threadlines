@@ -1658,6 +1658,32 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual(["check-back.skipped"]);
   });
 
+  it("keeps that a goal's own limit ended it", async () => {
+    const harness = await createHarness();
+    const at = "2026-01-01T00:00:00.000Z";
+    harness.emit({
+      type: "goal.updated",
+      eventId: asEventId("evt-goal-stopped"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: asThreadId("thread-1"),
+      createdAt: at,
+      payload: {
+        goal: {
+          objective: "Tests pass, or stop after 20 turns",
+          status: "complete",
+          endedByLimit: true,
+          tokensUsed: 10,
+          timeUsedSeconds: 5,
+          createdAt: at,
+          updatedAt: at,
+        },
+      },
+    });
+    await harness.drain();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === "thread-1");
+    expect(thread?.goal).toMatchObject({ status: "complete", endedByLimit: true });
+  });
+
   it("ends a check-back the stopped turn set, and keeps saved jobs a partial list lacks", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

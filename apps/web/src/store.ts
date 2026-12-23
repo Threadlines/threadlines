@@ -116,6 +116,7 @@ import {
   roomSlotModelSelection,
   roomSlotRole,
 } from "./rooms";
+import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
 import { applyRoomAgentUpdate } from "@threadlines/shared/threadParticipants";
 import {
   agentRequestStateOn,
@@ -1097,6 +1098,7 @@ function mapThreadShell(
     pendingSecretRequest: thread.pendingSecretRequest,
     pendingPeerMessage: thread.pendingPeerMessage ?? false,
     goalStatus: thread.goal?.status ?? null,
+    goalEndedByLimit: goalEndedByLimit(thread.goal),
     verificationStatus: thread.verificationStatus ?? null,
     verificationPaused: thread.verificationPaused ?? false,
     ...sidebarLineage(shell),
@@ -1277,6 +1279,7 @@ function toSidebarThreadSummary(
     pendingSecretRequest: secretRequestPending(thread),
     pendingPeerMessage: peerMessagePending(thread),
     goalStatus: thread.goal?.status ?? null,
+    goalEndedByLimit: goalEndedByLimit(thread.goal),
     verificationStatus:
       thread.verification !== undefined
         ? sidebarVerificationStatusOf(thread.verification, thread.latestTurn?.turnId ?? null)
@@ -1568,6 +1571,7 @@ function sidebarThreadSummariesEqual(
     (left.pendingPeerMessage ?? false) === (right.pendingPeerMessage ?? false) &&
     (left.pendingScheduleApproval ?? false) === (right.pendingScheduleApproval ?? false) &&
     (left.goalStatus ?? null) === (right.goalStatus ?? null) &&
+    (left.goalEndedByLimit ?? false) === (right.goalEndedByLimit ?? false) &&
     (left.verificationStatus ?? null) === (right.verificationStatus ?? null) &&
     (left.verificationPaused ?? false) === (right.verificationPaused ?? false) &&
     (left.queuedFollowUpCount ?? 0) === (right.queuedFollowUpCount ?? 0) &&
@@ -1805,6 +1809,7 @@ function threadGoalsEqual(
     left.updatedAt === right.updatedAt &&
     left.checks === right.checks &&
     left.lastCheck === right.lastCheck &&
+    left.endedByLimit === right.endedByLimit &&
     left.waitPause === right.waitPause &&
     left.participantId === right.participantId &&
     left.providerInstanceId === right.providerInstanceId &&

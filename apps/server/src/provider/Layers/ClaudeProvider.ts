@@ -63,7 +63,7 @@ import {
   resolveClaudeConfigDir,
   resolveClaudeHomePath,
 } from "../Drivers/ClaudeHome.ts";
-import { supportsClaudeGoals } from "../Drivers/ClaudeGoals.ts";
+import { claudeGoalMaxConditionChars, supportsClaudeGoals } from "../Drivers/ClaudeGoals.ts";
 import { type ClaudeReportedModel, withClaudeModelDefaults } from "./ClaudeModelDefaults.ts";
 import {
   carryClaudeAccountUsageForward,
@@ -98,7 +98,9 @@ const CLAUDE_PRESENTATION = {
 } as const;
 
 function claudeGoalCapabilitiesForVersion(version: string | null | undefined) {
-  return supportsClaudeGoals(version) ? CLAUDE_GOAL_CAPABILITIES : null;
+  return supportsClaudeGoals(version)
+    ? { ...CLAUDE_GOAL_CAPABILITIES, maxObjectiveChars: claudeGoalMaxConditionChars(version) }
+    : null;
 }
 /**
  * Models that predate the auto permission mode classifier. Auto mode needs

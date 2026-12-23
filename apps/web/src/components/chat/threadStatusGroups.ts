@@ -36,6 +36,7 @@ export const THREAD_STATUS_PRESENTATION: Readonly<
   Failed: { tone: "red", group: "needsYou", rank: 0 },
   "Goal Blocked": { tone: "red", group: "needsYou", rank: 1 },
   "Goal Budget": { tone: "amber", group: "needsYou", rank: 1 },
+  "Goal Stopped": { tone: "amber", group: "needsYou", rank: 1 },
   "Plan Ready": { tone: "violet", group: "needsYou", rank: 1 },
   Working: { tone: "blue", group: "working", rank: 2 },
   Starting: { tone: "blue", group: "working", rank: 2 },

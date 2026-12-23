@@ -41,6 +41,7 @@ export function toOrchestrationThreadGoal(
     updatedAt: goal.updatedAt,
     ...(goal.checks !== undefined ? { checks: goal.checks } : {}),
     ...(goal.lastCheck !== undefined ? { lastCheck: goal.lastCheck } : {}),
+    ...(goal.endedByLimit === true ? { endedByLimit: goal.endedByLimit } : {}),
     ...(owner?.participantId !== undefined ? { participantId: owner.participantId } : {}),
     ...(owner?.providerInstanceId !== undefined
       ? { providerInstanceId: owner.providerInstanceId }

@@ -63,6 +63,7 @@ import {
   withContextSeedPreamble,
 } from "@threadlines/shared/contextSeed";
 import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
+import { truncate } from "@threadlines/shared/String";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -138,10 +139,12 @@ import type {
   OpenCodeEvent,
   OpenCodeEventOf,
   OpenCodeForm,
+  OpenCodeJob,
   OpenCodePermissionRequest,
   OpenCodeTokens,
 } from "../opencode/OpenCodeEvents.ts";
 import { openCodeEventSessionId } from "../opencode/OpenCodeEvents.ts";
+import { openCodeContextCategories } from "../opencode/OpenCodeContext.ts";
 import {
   isOpenCodeQuestionForm,
   openCodeFormAnswer,
@@ -156,7 +159,7 @@ import {
   openCodeComputerServerName,
   openCodeDeviceServerName,
   openCodePagesServerName,
-  openCodeSessionGrantRules,
+  openCodeRulesWithGrant,
   openCodeSessionRules,
   openCodeThreadToolKey,
 } from "../opencode/OpenCodeRules.ts";
@@ -203,6 +206,10 @@ const HELD_END_MAX_CHECKS = 12;
 const CATALOG_RETRY_DEADLINE = Duration.seconds(5);
 /** How long a live shell output poll may wait before returning `pending`. */
 const COMMAND_OUTPUT_TIMEOUT_MS = 5_000;
+/** How long a step's end waits to hear what fills the context (normally under 0.2 s). */
+const CONTEXT_BREAKDOWN_TIMEOUT = Duration.seconds(2);
+/** How many subagents a walk below a thread finds before it stops. */
+const MAX_WALKED_SUBAGENTS = 200;
 const OPENCODE_PLAN_FILE_PATTERN = /(?:^|[\\/])\.opencode[\\/]plans[\\/][^\\/]+\.md$/iu;
 const DECLINE_MESSAGE =
   "The user declined this action. Do not try it again; continue without it or ask the user how to proceed.";
@@ -282,6 +289,8 @@ interface ChildAgent {
   callId: string | undefined;
   background: boolean;
   status: "running" | "completed" | "failed" | "interrupted";
+  /** Its run ended before the call that started it was known. */
+  endedUnlinked?: boolean;
   lastText: string;
   model?: OpenCodeModelRef | undefined;
 }
@@ -347,6 +356,27 @@ type SessionSignalItem =
       readonly failure: string | undefined;
     };
 
+interface OpenCodeRender {
+  readonly taskType: "image" | "video";
+  readonly description: string;
+}
+
+/** The render a job is, or undefined for jobs tracked another way (shells, subagents). */
+function openCodeRender(job: OpenCodeJob): OpenCodeRender | undefined {
+  if (job.kind !== "image" && job.kind !== "video") return undefined;
+  const prompt = job.title?.replace(/\s+/gu, " ").trim();
+  return {
+    taskType: job.kind,
+    description: prompt
+      ? `${job.kind === "image" ? "Image" : "Video"}: ${truncate(prompt, 120)}`
+      : `Generating ${job.kind}`,
+  };
+}
+
+function openCodeJobEnd(status: string): "completed" | "failed" | "stopped" {
+  return status === "completed" ? "completed" : status === "cancelled" ? "stopped" : "failed";
+}
+
 interface SessionContext {
   readonly threadId: ThreadId;
   session: ProviderSession;
@@ -382,6 +412,8 @@ interface SessionContext {
   defaultAgent: string;
   model: OpenCodeModelRef | undefined;
   contextLimit: number | undefined;
+  /** Whether to ask OpenCode what fills the context: until it can't say. */
+  contextBreakdown: boolean;
   pendingSeed: string | undefined;
   activeTurn: ActiveTurn | undefined;
   /**
@@ -424,6 +456,10 @@ interface SessionContext {
       readonly description?: string;
     }
   >;
+  /** Images and videos OpenCode is making in the background, by job id. */
+  readonly renderJobs: Map<string, OpenCodeRender>;
+  /** Renders that ended: an update still queued from before must not bring one back. */
+  readonly endedRenders: Set<string>;
   /** Background shells the user moved past (`releaseBackgroundCommands`); kept alive, not awaited. */
   readonly releasedBackgroundShells: Set<string>;
   /** Diff previews from approval requests, by tool call: `write` reports none when it succeeds. */
@@ -842,6 +878,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         readonly directory: string;
         readonly sessionIds: ReadonlyArray<string>;
         readonly shellIds: ReadonlyArray<string>;
+        readonly renderIds: ReadonlyArray<string>;
       }
     >();
     /**
@@ -1389,7 +1426,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           : openCodeMcpAppCall(tool.name, tool.input, outcome.metadata);
         const identity = mcpApp ? openCodeMcpIdentity(mcpApp) : tool.identity;
         const detail = openCodeToolDetail(identity, tool.input);
-        const resultText = openCodeToolOutputText(outcome.content);
+        // A subagent that works on in the background answers its call at once,
+        // with instructions for the model. Its report comes when it ends.
+        const report =
+          isRecord(outcome.metadata) && outcome.metadata.status === "running"
+            ? undefined
+            : openCodeSubagentReport(openCodeToolOutputText(outcome.content));
         yield* emit({
           type: "item.completed",
           ...(yield* eventBase(ctx, tool.sessionId, tool.turnId)),
@@ -1402,12 +1444,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ...(detail ? { detail } : {}),
             data:
               tool.identity.kind === "subagent"
-                ? subagentItemData(
-                    ctx,
-                    tool,
-                    outcome.failed ? "failed" : "completed",
-                    openCodeSubagentReport(resultText),
-                  )
+                ? subagentItemData(ctx, tool, outcome.failed ? "failed" : "completed", report)
                 : {
                     ...openCodeToolData({
                       name: tool.name,
@@ -1713,13 +1750,69 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ...(child.callId ? { toolUseId: child.callId } : {}),
             ...(child.title ? { description: child.title } : {}),
           }));
+        const renderTasks = [...ctx.renderJobs].map(([jobId, render]) => ({
+          taskId: RuntimeTaskId.make(jobId),
+          taskType: render.taskType,
+          kind: "other" as const,
+          stoppable: true,
+          description: render.description,
+        }));
         yield* emit({
           type: "task.snapshot.updated",
           ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
           payload: {
-            tasks: [...shellTasks, ...agentTasks],
+            tasks: [...shellTasks, ...agentTasks, ...renderTasks],
           },
         });
+      });
+
+    /** Ends a render's task, once. */
+    const renderEnded = (
+      ctx: SessionContext,
+      jobId: string,
+      status: "completed" | "failed" | "stopped",
+    ) =>
+      Effect.gen(function* () {
+        const render = ctx.renderJobs.get(jobId);
+        ctx.endedRenders.add(jobId);
+        if (!render) return;
+        ctx.renderJobs.delete(jobId);
+        yield* emit({
+          type: "task.completed",
+          ...(yield* eventBase(ctx, ctx.rootSessionId, undefined)),
+          payload: {
+            taskId: RuntimeTaskId.make(jobId),
+            taskType: render.taskType,
+            pendingCountManagedBySnapshot: true,
+            status,
+          },
+        } as ProviderRuntimeEvent);
+        yield* publishBackgroundTasks(ctx);
+      });
+
+    const jobUpdated = (ctx: SessionContext, job: OpenCodeJob) =>
+      Effect.gen(function* () {
+        const render = openCodeRender(job);
+        if (!render) return;
+        if (job.status !== "running") {
+          yield* renderEnded(ctx, job.id, openCodeJobEnd(job.status));
+          return;
+        }
+        if (ctx.renderJobs.has(job.id) || ctx.endedRenders.has(job.id)) return;
+        ctx.renderJobs.set(job.id, render);
+        yield* emit({
+          type: "task.started",
+          ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
+          payload: {
+            taskId: RuntimeTaskId.make(job.id),
+            taskType: render.taskType,
+            description: render.description,
+            isBackgrounded: true,
+            pendingCountManagedBySnapshot: true,
+            stoppable: true,
+          },
+        } as ProviderRuntimeEvent);
+        yield* publishBackgroundTasks(ctx);
       });
 
     // ── Turns ────────────────────────────────────────────────────────────
@@ -2191,32 +2284,24 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         } as ProviderRuntimeEvent);
       });
 
-    const childSpawned = (ctx: SessionContext, event: OpenCodeEventOf<"session.created">) =>
+    /**
+     * OpenCode creates a subagent's session without its parent's rules, so it
+     * would neither ask for approval nor be kept to this thread's tools. Its
+     * own agent's rules are layered the same way as the root's. OpenCode
+     * starts the child at once, so this races its first step; the model's
+     * first reply almost always loses. A child the rules could not reach is
+     * stopped rather than left unsupervised. A child from before a restart
+     * gets them when it works again: an older build may have left it others.
+     */
+    const superviseChild = (
+      ctx: SessionContext,
+      { sessionId, agent }: { readonly sessionId: string; readonly agent: string | undefined },
+    ) =>
       Effect.gen(function* () {
-        const sessionId = event.data.sessionID;
-        if (ctx.children.has(sessionId)) return;
-        const child: ChildAgent = {
-          sessionId,
-          parentSessionId: event.data.parentID!,
-          turnId: ctx.activeTurn?.turnId,
-          agent: event.data.agent,
-          title: event.data.title,
-          callId: undefined,
-          background: false,
-          status: "running",
-          lastText: "",
-        };
-        ctx.children.set(sessionId, child);
-        owners.set(sessionId, ctx);
-        // OpenCode creates a subagent's session without its parent's rules,
-        // so it would neither ask for approval nor be kept to this thread's
-        // tools. Its own agent's rules are layered the same way as the root's.
-        // OpenCode starts the child at once, so this races its first step;
-        // the model's first reply almost always loses. A child the rules
-        // could not reach is stopped rather than left unsupervised.
+        if (ctx.childRulesReady.has(sessionId)) return;
         const rulesReady = yield* Deferred.make<void>();
         ctx.childRulesReady.set(sessionId, rulesReady);
-        yield* rulesFor(ctx, event.data.agent ?? BUILD_AGENT).pipe(
+        yield* rulesFor(ctx, agent ?? BUILD_AGENT).pipe(
           Effect.flatMap((rules) =>
             ctx.stopped ? Effect.void : applyRules(ctx, sessionId, rules),
           ),
@@ -2236,6 +2321,26 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           Effect.ensuring(Deferred.succeed(rulesReady, undefined)),
           Effect.forkIn(ctx.scope, { startImmediately: true }),
         );
+      });
+
+    const childSpawned = (ctx: SessionContext, event: OpenCodeEventOf<"session.created">) =>
+      Effect.gen(function* () {
+        const sessionId = event.data.sessionID;
+        if (ctx.children.has(sessionId)) return;
+        const child: ChildAgent = {
+          sessionId,
+          parentSessionId: event.data.parentID!,
+          turnId: ctx.activeTurn?.turnId,
+          agent: event.data.agent,
+          title: event.data.title,
+          callId: undefined,
+          background: false,
+          status: "running",
+          lastText: "",
+        };
+        ctx.children.set(sessionId, child);
+        owners.set(sessionId, ctx);
+        yield* superviseChild(ctx, child);
         yield* emitSubagentMetadata(ctx, child, {
           status: "running",
           ...(event.data.title ? { taskName: event.data.title } : {}),
@@ -2244,6 +2349,28 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ? { model: openCodeModelSlug(event.data.model), modelSource: "provider" }
             : {}),
         });
+      });
+
+    /** Lists a child working in the background among the thread's background tasks. */
+    const backgroundAgentStarted = (ctx: SessionContext, child: ChildAgent, description?: string) =>
+      Effect.gen(function* () {
+        if (!child.background || child.status !== "running" || !child.callId) return;
+        const label = description ?? child.title;
+        yield* emit({
+          type: "task.started",
+          ...(yield* eventBase(ctx, ctx.rootSessionId, child.turnId)),
+          payload: {
+            taskId: RuntimeTaskId.make(child.sessionId),
+            taskType: "local_agent",
+            toolUseId: child.callId,
+            isBackgrounded: true,
+            pendingCountManagedBySnapshot: true,
+            ...(child.agent ? { subagentType: child.agent } : {}),
+            ...(label ? { description: label } : {}),
+            stoppable: true,
+          },
+        } as ProviderRuntimeEvent);
+        yield* publishBackgroundTasks(ctx);
       });
 
     /** The parent's `subagent` call names the child once it has one. */
@@ -2256,12 +2383,19 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         // this call's turn, and the user has not stopped it.
         child.callId = tool.callId;
         child.turnId = tool.turnId;
-        child.background = input.background === true;
-        child.status = "running";
+        yield* superviseChild(ctx, child);
+        // A quick child can end before the first word of the call it belongs to.
+        const ended = child.endedUnlinked === true;
+        child.endedUnlinked = false;
+        // A follow-up to a child still working in the background joins that run.
+        child.background =
+          input.background === true || (child.background && child.status === "running");
+        if (!ended) child.status = "running";
         ctx.stoppedChildren.delete(child.sessionId);
         yield* emitSubagentMetadata(ctx, child, {
           callId: tool.callId,
           status: child.status,
+          ...(ended && child.lastText ? { resultBody: child.lastText } : {}),
           isBackgrounded: child.background,
           ...(typeof input.description === "string" ? { taskName: input.description } : {}),
           ...(typeof input.prompt === "string" ? { objective: input.prompt } : {}),
@@ -2270,23 +2404,40 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             : {}),
         });
         yield* toolUpdated(ctx, tool);
-        if (child.background) {
-          yield* emit({
-            type: "task.started",
-            ...(yield* eventBase(ctx, ctx.rootSessionId, child.turnId)),
-            payload: {
-              taskId: RuntimeTaskId.make(child.sessionId),
-              taskType: "local_agent",
-              toolUseId: tool.callId,
-              isBackgrounded: true,
-              pendingCountManagedBySnapshot: true,
-              ...(child.agent ? { subagentType: child.agent } : {}),
-              ...(typeof input.description === "string" ? { description: input.description } : {}),
-              stoppable: true,
-            },
-          } as ProviderRuntimeEvent);
-          yield* publishBackgroundTasks(ctx);
-        }
+        yield* backgroundAgentStarted(
+          ctx,
+          child,
+          typeof input.description === "string" ? input.description : undefined,
+        );
+      });
+
+    /**
+     * A `subagent` call that succeeds with status "running" left its child
+     * working in the background. Current OpenCode always does this and has no
+     * `background` input. Progress cannot tell: OpenCode 2.0 reports "running"
+     * there for a child its call waits for too.
+     */
+    const childBackgrounded = (ctx: SessionContext, tool: ToolCall, metadata: unknown) =>
+      Effect.gen(function* () {
+        if (tool.identity.kind !== "subagent" || !isRecord(metadata)) return;
+        if (metadata.status !== "running" || typeof metadata.sessionID !== "string") return;
+        yield* linkChild(ctx, tool, metadata.sessionID);
+        const child = ctx.children.get(metadata.sessionID);
+        if (!child || child.callId !== tool.callId || child.background) return;
+        child.background = true;
+        // A quick child can end before its call returns: its row is finished.
+        if (child.status !== "running") return;
+        yield* emitSubagentMetadata(ctx, child, {
+          callId: tool.callId,
+          status: child.status,
+          isBackgrounded: true,
+        });
+        const input = isRecord(tool.input) ? tool.input : {};
+        yield* backgroundAgentStarted(
+          ctx,
+          child,
+          typeof input.description === "string" ? input.description : undefined,
+        );
       });
 
     // One end per run, claimed before anything waits: the child's own end, a
@@ -2302,7 +2453,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               ? "failed"
               : "interrupted";
         const ending = child.status === "running";
-        if (ending) child.status = status;
+        if (ending) {
+          child.status = status;
+          child.endedUnlinked = child.callId === undefined;
+        }
         yield* closeBlocks(ctx, child.sessionId);
         yield* closeTools(ctx, child.sessionId, terminal.kind !== "succeeded");
         yield* dropPendingRequests(ctx, child.sessionId);
@@ -2328,10 +2482,30 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         }
       });
 
+    /**
+     * Reports the context in use and what fills it. The turn's later events
+     * wait for this one: a goal's budget counts each reading before the turn
+     * ends.
+     */
     const emitTokenUsage = (ctx: SessionContext, tokens: OpenCodeTokens) =>
       Effect.gen(function* () {
         const used = usedContextTokens(tokens);
         if (used <= 0) return;
+        const context = ctx.contextBreakdown
+          ? yield* runOpenCode("session.contextUsage", (signal) =>
+              ctx.client.experimental.session.contextUsage(
+                { sessionID: ctx.rootSessionId, topItems: 1 },
+                { signal },
+              ),
+            ).pipe(Effect.timeout(CONTEXT_BREAKDOWN_TIMEOUT), Effect.option)
+          : Option.none();
+        // An older OpenCode has no breakdown to give, and a slow one would hold up every step.
+        if (Option.isNone(context)) ctx.contextBreakdown = false;
+        const contextCategories = Option.isSome(context)
+          ? openCodeContextCategories(context.value, used)
+          : undefined;
+        const maxTokens =
+          ctx.contextLimit || (Option.isSome(context) ? context.value.window.limit : 0);
         yield* emit({
           type: "thread.token-usage.updated",
           ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
@@ -2345,8 +2519,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               ...(tokens.reasoning
                 ? { lastReasoningOutputTokens: Math.round(tokens.reasoning) }
                 : {}),
-              ...(ctx.contextLimit && ctx.contextLimit > 0 ? { maxTokens: ctx.contextLimit } : {}),
+              ...(maxTokens > 0 ? { maxTokens } : {}),
               compactsAutomatically: true,
+              ...(contextCategories ? { contextCategories } : {}),
             },
           },
         });
@@ -2419,8 +2594,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             } else {
               const child = ctx.children.get(event.data.sessionID);
               if (child && child.status !== "running") {
+                yield* superviseChild(ctx, child);
                 child.status = "running";
+                child.endedUnlinked = false;
                 yield* emitSubagentMetadata(ctx, child, { status: "running" });
+                // Work it left running reported back, so it is busy again.
+                yield* backgroundAgentStarted(ctx, child);
               }
             }
             return;
@@ -2630,6 +2809,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 yield* publishBackgroundTasks(ctx);
               }
             }
+            yield* childBackgrounded(ctx, tool, metadata);
             const preview = ctx.approvalPreviews.get(tool.callId);
             ctx.approvalPreviews.delete(tool.callId);
             yield* toolFinished(ctx, tool, {
@@ -2786,6 +2966,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             if (requestId) yield* resolveQuestion(ctx, requestId, {});
             return;
           }
+          case "experimental.job.updated":
+            yield* jobUpdated(ctx, event.data.info);
+            return;
           case "shell.created":
           case "shell.exited":
           case "session.usage.updated":
@@ -2909,7 +3092,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ) {
               tool.input = state.input;
             }
+            // A finished call is already linked; again would restart its child's row.
             if (
+              !tool.done &&
               tool.identity.kind === "subagent" &&
               isRecord(state.metadata) &&
               typeof state.metadata.sessionID === "string"
@@ -2917,6 +3102,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               yield* linkChild(ctx, tool, state.metadata.sessionID);
             }
             if (state.status === "completed" || state.status === "error") {
+              if (!tool.done && state.status === "completed") {
+                yield* childBackgrounded(ctx, tool, state.metadata);
+              }
               if (
                 state.status === "completed" &&
                 tool.identity.kind === "shell" &&
@@ -2970,6 +3158,49 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         return messages;
       });
 
+    /**
+     * Visits the subagents below `roots`, a level at a time, because a
+     * subagent can start its own. `visit` says whether to look below the one
+     * it got. It ends at the bound.
+     */
+    const walkSubagents = (
+      client: OpenCodeClient,
+      roots: ReadonlyArray<string>,
+      visit: (
+        child: { readonly id: string; readonly title?: string; readonly agent?: string },
+        parentId: string,
+      ) => Effect.Effect<boolean>,
+    ) =>
+      Effect.gen(function* () {
+        const seen = new Set(roots);
+        let level = [...seen];
+        let visited = 0;
+        while (level.length > 0 && visited < MAX_WALKED_SUBAGENTS) {
+          const families = yield* Effect.forEach(
+            level,
+            (parentID) =>
+              runOpenCode("session.list", (signal) =>
+                client.session.list({ parentID, limit: 100 }, { signal }),
+              ).pipe(
+                Effect.map((result) => ({ parentID, children: result.data ?? [] })),
+                Effect.orElseSucceed(() => ({ parentID, children: [] })),
+              ),
+            { concurrency: 8 },
+          );
+          level = [];
+          for (const { parentID, children } of families) {
+            for (const child of children) {
+              if (seen.has(child.id)) continue;
+              seen.add(child.id);
+              if (visited >= MAX_WALKED_SUBAGENTS) return;
+              if (!(yield* visit(child, parentID))) continue;
+              visited += 1;
+              level.push(child.id);
+            }
+          }
+        }
+      });
+
     /** How a session's last run ended, from its newest idle marker. */
     const lastOutcome = (client: OpenCodeClient, sessionId: string) =>
       runOpenCode("message.list", (signal) =>
@@ -2991,7 +3222,6 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
      * approval is never shown. Nothing here ends a turn on a guess: if the
      * server's view cannot be read, the turn stays open.
      */
-    const MAX_RESYNC_DISCOVERED_CHILDREN = 100;
     const MAX_PENDING_UNMATCHED_EVENTS = 512;
     const resyncsInFlightByGeneration = new Map<number, number>();
     const pendingUnmatchedByGeneration = new Map<number, Array<OpenCodeEvent>>();
@@ -3071,13 +3301,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           (child) => child.status === "running" || child.sessionId in running,
         );
         // Idle sessions with no active turn, running execution, running child,
-        // running background shell, or open ask cannot have missed anything
+        // running background shell or render, or open ask cannot have missed anything
         // while the stream was down.
         if (
           !turn &&
           !(ctx.rootSessionId in running) &&
           !hasActiveChild &&
           ctx.backgroundShells.size === 0 &&
+          ctx.renderJobs.size === 0 &&
           ctx.approvals.size === 0 &&
           ctx.questions.size === 0
         ) {
@@ -3091,23 +3322,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             .filter((child) => child.status === "running" || child.sessionId in running)
             .map((child) => child.sessionId),
         ];
-        const scannedParents = new Set<string>();
-        let discoveredCount = 0;
-        while (parentsToScan.length > 0 && discoveredCount < MAX_RESYNC_DISCOVERED_CHILDREN) {
-          if (ctx.stopped || ctx.serverGone) return;
-          const parentId = parentsToScan.shift()!;
-          if (scannedParents.has(parentId)) continue;
-          scannedParents.add(parentId);
-          const children = yield* runOpenCode("session.list", (signal) =>
-            ctx.client.session.list({ parentID: parentId, limit: 100 }, { signal }),
-          ).pipe(
-            Effect.map((result) => result.data ?? []),
-            Effect.orElseSucceed(() => []),
-          );
-          if (ctx.stopped || ctx.serverGone) return;
-          for (const child of children) {
-            if (ctx.children.has(child.id)) continue;
-            discoveredCount += 1;
+        yield* walkSubagents(ctx.client, parentsToScan, (child, parentId) =>
+          Effect.gen(function* () {
+            if (ctx.stopped || ctx.serverGone || ctx.children.has(child.id)) return false;
             yield* childSpawned(ctx, {
               type: "session.created",
               data: {
@@ -3117,11 +3334,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 ...(child.agent ? { agent: child.agent } : {}),
               },
             });
-            if (discoveredCount < MAX_RESYNC_DISCOVERED_CHILDREN) {
-              parentsToScan.push(child.id);
-            }
-          }
-        }
+            return true;
+          }),
+        );
+        if (ctx.stopped || ctx.serverGone) return;
 
         const since = turn?.startedAt ?? Date.now();
         // Skip historical completed children when polling pending asks/history.
@@ -3239,6 +3455,23 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           if (shellsChanged) {
             yield* publishBackgroundTasks(ctx);
           }
+        }
+
+        // Renders that began or ended meanwhile. An older OpenCode has none to list.
+        const jobs = yield* runOpenCode("job.list", (signal) =>
+          ctx.client.experimental.job.list(
+            { sessionID: ctx.rootSessionId, descendants: true },
+            { signal },
+          ),
+        ).pipe(Effect.option);
+        if (ctx.stopped || ctx.serverGone) return;
+        if (Option.isSome(jobs)) {
+          // OpenCode forgets a job a while after it ends.
+          const listed = new Set(jobs.value.map((job) => job.id));
+          for (const jobId of [...ctx.renderJobs.keys()]) {
+            if (!listed.has(jobId)) yield* renderEnded(ctx, jobId, "completed");
+          }
+          for (const job of jobs.value) yield* jobUpdated(ctx, job);
         }
 
         if (
@@ -4163,6 +4396,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             silenceNextWake: false,
             quietUntilTurn: input.quietResume === true,
             silencedExecution: false,
+            contextBreakdown: true,
             withdrawnReports: new Set(),
             turns: [],
             rules: new Map(),
@@ -4178,6 +4412,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             questionIds: new Map(),
             inFlightFormCancels: new Map(),
             backgroundShells: new Map(),
+            renderJobs: new Map(),
+            endedRenders: new Set(),
             releasedBackgroundShells: new Set(),
             approvalPreviews: new Map(),
             shellCalls: new Map(),
@@ -4325,7 +4561,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : Effect.void,
             ),
           );
-          const [, , , , resumedChildren] = yield* Effect.all(
+          const resumedChildren: Array<ChildAgent> = [];
+          yield* Effect.all(
             [
               waitForStreamReady,
               !active.server.external && credential !== undefined
@@ -4344,14 +4581,26 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   { signal },
                 ),
               ).pipe(Effect.mapError(toRequestError("instructions.put"))),
+              // Subagents from before a restart, and theirs: known again, so
+              // their transcripts open and their reports route to this thread.
               resumed
-                ? runOpenCode("session.list", (signal) =>
-                    client.session.list({ parentID: rootSessionId!, limit: 100 }, { signal }),
-                  ).pipe(
-                    Effect.map((result) => result.data ?? []),
-                    Effect.orElseSucceed(() => []),
+                ? walkSubagents(client, [rootSessionId!], (child, parentId) =>
+                    Effect.sync(() => {
+                      resumedChildren.push({
+                        sessionId: child.id,
+                        parentSessionId: parentId,
+                        turnId: undefined,
+                        agent: child.agent,
+                        title: child.title,
+                        callId: undefined,
+                        background: false,
+                        status: "completed",
+                        lastText: "",
+                      });
+                      return true;
+                    }),
                   )
-                : Effect.succeed([]),
+                : Effect.void,
             ],
             { concurrency: "unbounded" },
           );
@@ -4388,21 +4637,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ctx.session = { ...ctx.session, model: openCodeModelSlug(ctx.model) };
           }
 
-          // Subagents from before a restart: known again, so their
-          // transcripts open and their reports route to this thread.
           for (const child of resumedChildren) {
-            ctx.children.set(child.id, {
-              sessionId: child.id,
-              parentSessionId: rootSessionId!,
-              turnId: undefined,
-              agent: child.agent,
-              title: child.title,
-              callId: undefined,
-              background: false,
-              status: "completed",
-              lastText: "",
-            });
-            owners.set(child.id, ctx);
+            ctx.children.set(child.sessionId, child);
+            owners.set(child.sessionId, ctx);
           }
 
           sessions.set(input.threadId, ctx);
@@ -4948,10 +5185,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               );
               break;
             }
-            yield* applyRules(ctx, permission.sessionID, [
-              ...current,
-              ...openCodeSessionGrantRules(permission),
-            ]).pipe(Effect.mapError(toRequestError("session.update")));
+            yield* applyRules(
+              ctx,
+              permission.sessionID,
+              openCodeRulesWithGrant(current, permission),
+            ).pipe(Effect.mapError(toRequestError("session.update")));
             yield* replyPermission(ctx, permission, "once").pipe(
               Effect.mapError(toRequestError("permission.reply")),
             );
@@ -5314,6 +5552,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         ).pipe(Effect.mapError(toRequestError("session.remove")));
       });
 
+    /** `quiet`: without a message to the agent, which nobody would be listening to. */
+    const cancelRender = (ctx: SessionContext, jobId: string, quiet = true) =>
+      runOpenCode("job.cancel", (signal) =>
+        ctx.client.experimental.job.cancel({ id: jobId, quiet }, { signal }),
+      );
+
     const stopSessionContext = (ctx: SessionContext) =>
       Effect.gen(function* () {
         // Release OpenCode's claim on running executions, so the user's own
@@ -5325,7 +5569,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             .filter((child) => child.status === "running")
             .map((child) => child.sessionId),
         ];
-        if (running.length > 0 || ctx.backgroundShells.size > 0) {
+        const renderIds = [...ctx.renderJobs.keys()];
+        if (running.length > 0 || ctx.backgroundShells.size > 0 || renderIds.length > 0) {
           const prev = stoppedWork.get(ctx.threadId);
           const sameGen = prev !== undefined && prev.generation === ctx.generation;
           stoppedWork.set(ctx.threadId, {
@@ -5336,6 +5581,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             shellIds: sameGen
               ? [...new Set([...prev.shellIds, ...ctx.backgroundShells.keys()])]
               : [...ctx.backgroundShells.keys()],
+            renderIds: sameGen ? [...new Set([...prev.renderIds, ...renderIds])] : renderIds,
           });
         }
         yield* Effect.forEach(
@@ -5357,6 +5603,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ).pipe(Effect.ignore),
           { discard: true, concurrency: "unbounded" },
         );
+        yield* Effect.forEach(renderIds, (jobId) => cancelRender(ctx, jobId).pipe(Effect.ignore), {
+          discard: true,
+          concurrency: "unbounded",
+        });
         yield* stopContext(ctx, undefined);
       });
 
@@ -5367,8 +5617,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         yield* stopSessionContext(ctx);
       });
 
-    // One background task: a shell left running (its id is the shell's) or a
-    // subagent working on in the background (its id is the child session's).
+    // One background task: a shell left running (its id is the shell's), a
+    // render (its id is the job's) or a subagent working on in the background
+    // (its id is the child session's).
     // The agent itself is not stopped, so a report the stop causes still
     // reaches it, as it would for any task that ended.
     const stopBackgroundTask: NonNullable<OpenCodeAdapterShape["stopBackgroundTask"]> = (
@@ -5427,6 +5678,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           return true;
         }
+        if (ctx.renderJobs.has(taskId)) {
+          yield* cancelRender(ctx, taskId, false).pipe(
+            // Already over, and its end never reached us: saying so ends its row.
+            Effect.catchIf(
+              (error) => openCodeErrorStatus(error) === 404,
+              () => Effect.void,
+            ),
+            Effect.mapError(toRequestError("job.cancel")),
+          );
+          yield* renderEnded(ctx, taskId, "stopped");
+          return true;
+        }
         const child = ctx.children.get(taskId);
         if (!child || !child.background || child.status !== "running") return false;
         const invocation = child.callId;
@@ -5476,6 +5739,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ),
           { concurrency: "unbounded" },
         ).pipe(Effect.map((ids) => ids.flat()));
+        const runningRenders =
+          work.renderIds.length === 0
+            ? []
+            : (yield* runOpenCode("job.list", (signal) =>
+                work.client.experimental.job.list({ status: "running" }, { signal }),
+              ).pipe(Effect.timeout(OPENCODE_CONFIRM_CALL_TIMEOUT))).filter((job) =>
+                work.renderIds.includes(job.id),
+              );
         const busy = work.sessionIds.filter((id) => Object.hasOwn(active, id));
         return [
           ...(busy.length > 0 ? ["OpenCode still runs its work"] : []),
@@ -5484,6 +5755,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 `OpenCode still runs ${runningShells.length} shell${runningShells.length === 1 ? "" : "s"} it started`,
               ]
             : []),
+          ...(runningRenders.length > 0 ? ["OpenCode is still making an image or video"] : []),
         ];
       }).pipe(
         Effect.catch((error) =>
@@ -6087,6 +6359,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ...ctx.session,
             pendingBackgroundTaskCount:
               ctx.backgroundShells.size +
+              ctx.renderJobs.size +
               [...ctx.children.values()].filter(
                 (child) => child.background && child.status === "running",
               ).length,

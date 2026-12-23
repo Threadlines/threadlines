@@ -13,6 +13,7 @@ import {
 import { hasLiveCommandRun } from "@threadlines/shared/commandRuns";
 import { hasWaitingCommandCard } from "@threadlines/shared/goalWaitPause";
 import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
+import { goalUnfinished } from "@threadlines/shared/threadGoal";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { ArchiveIcon, ArchiveRestoreIcon, Trash2Icon } from "lucide-react";
@@ -107,7 +108,7 @@ export function threadActionReviewMode(
     hasLiveCommandRun(thread.commandRuns) ||
     thread.agentRequests?.open.length ||
     thread.childRequests?.open.length ||
-    (thread.goal != null && thread.goal.status !== "complete") ||
+    goalUnfinished(thread.goal) ||
     thread.checkBacks?.some((job) => !job.dormant) ||
     thread.voiceActive ||
     thread.workflowRuns?.some((run) => run.status === "running") ||
@@ -153,6 +154,7 @@ export function threadActionReviewMode(
       summary.session?.orchestrationStatus === "starting" ||
       summary.pendingPeerMessage === true ||
       (summary.goalStatus != null && summary.goalStatus !== "complete") ||
+      summary.goalEndedByLimit === true ||
       isAutoArchiveProtectedThread({ ...summary, pinnedAt: null })
     ) {
       return null;

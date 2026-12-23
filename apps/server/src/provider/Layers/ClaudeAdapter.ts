@@ -220,12 +220,12 @@ import { buildOnDemandToolInstructions } from "../../mcp/toolLoading.ts";
 import {
   applyClaudeGoalRecord,
   CLAUDE_GOAL_CLEAR_ARGS,
-  CLAUDE_GOAL_MAX_CONDITION_CHARS,
   CLAUDE_GOALS_UPDATE_DETAIL,
   type ClaudeGoalRecord,
   type ClaudeGoalState,
   claudeGoalCommandReply,
   claudeGoalCommandText,
+  claudeGoalMaxConditionChars,
   claudeGoalSetReplyText,
   claudeGoalSnapshot,
   isClaudeGoalClearReply,
@@ -2468,18 +2468,20 @@ function recordClaudeResultTokenUsage(
   }
 }
 
-/** Free space is derived client-side from maxTokens - usedTokens, so keeping the
- *  SDK's own free-space category would double-count it in the breakdown. */
-function isClaudeFreeSpaceCategory(name: string): boolean {
-  return name.trim().toLowerCase() === "free space";
-}
-
-/** The SDK marks deferred categories with `isDeferred`, but has also been seen
- *  tagging the name itself ("MCP tools (deferred)"); match either. */
-function isClaudeDeferredCategory(
+/**
+ * What a context row is. Claude Code says so in `kind`; older versions leave it
+ * out, so their rows are told apart by name. They mark deferred rows with
+ * `isDeferred`, but have also been seen tagging the name ("MCP tools (deferred)").
+ */
+function claudeContextCategoryKind(
   category: SDKControlGetContextUsageResponse["categories"][number],
-): boolean {
-  return category.isDeferred === true || category.name.trim().toLowerCase().endsWith("(deferred)");
+): "used" | "free" | "buffer" | "deferred" {
+  const name = category.name.trim().toLowerCase();
+  if (category.isDeferred === true || name.endsWith("(deferred)")) return "deferred";
+  const kind: string | undefined = category.kind;
+  if (kind === "used" || kind === "free" || kind === "buffer" || kind === "deferred") return kind;
+  if (name === "free space") return "free";
+  return name === "autocompact buffer" || name === "compact buffer" ? "buffer" : "used";
 }
 
 /** Keeps the SDK's category order so snapshot equality stays a cheap
@@ -2494,18 +2496,25 @@ function normalizeClaudeContextCategories(
   const categories = value.flatMap((category) => {
     const name = typeof category?.name === "string" ? category.name.trim() : "";
     const tokens = asPositiveFiniteInteger(category?.tokens);
-    // Deferred categories (tool schemas not yet loaded) are excluded from the
-    // SDK's own used-token total, so listing them would make the breakdown sum
-    // past the reported usage.
-    if (
-      name.length === 0 ||
-      tokens === undefined ||
-      isClaudeDeferredCategory(category) ||
-      isClaudeFreeSpaceCategory(name)
-    ) {
+    if (name.length === 0 || tokens === undefined) {
       return [];
     }
-    return [{ name, tokens }];
+    const kind = claudeContextCategoryKind(category);
+    // The client works out free space from the window and the other rows, so the
+    // SDK's own free row would count it twice. Deferred categories (tool schemas not yet loaded) are excluded from the
+    // SDK's own used-token total, so listing them would make the breakdown sum
+    // past the reported usage.
+    if (kind === "free" || kind === "deferred") {
+      return [];
+    }
+    return [
+      {
+        name,
+        tokens,
+        ...(category.id ? { id: category.id } : {}),
+        ...(kind === "buffer" ? { reserved: true } : {}),
+      },
+    ];
   });
 
   return categories.length > 0 ? categories : undefined;
@@ -8490,9 +8499,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (input.tokenBudget !== undefined && input.tokenBudget !== null) {
       return yield* refuse("Claude goals don't take a token budget.");
     }
-    if (objective.length > CLAUDE_GOAL_MAX_CONDITION_CHARS) {
+    // A goal is often a thread's first work, sent before the CLI names its version.
+    const maxObjectiveChars = claudeGoalMaxConditionChars(
+      context.cliVersion ??
+        context.launchVersion ??
+        (options?.installedCliVersion !== undefined
+          ? yield* options.installedCliVersion
+          : undefined),
+    );
+    if (objective.length > maxObjectiveChars) {
       return yield* refuse(
-        `A Claude goal can be at most ${CLAUDE_GOAL_MAX_CONDITION_CHARS.toLocaleString("en-US")} characters.`,
+        `Claude goals can be at most ${maxObjectiveChars.toLocaleString("en-US")} characters. Shorten the goal.`,
       );
     }
     if (isClaudeGoalClearWord(objective)) {
@@ -8795,6 +8812,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           auto_mode_unchecked: denial.auto_mode_unchecked,
         })),
       });
+    }
+    // Newer than the SDK types: Claude can close a conversation, and later
+    // messages to it go nowhere.
+    if ((message.terminal_reason as string | undefined) === "conversation_ended") {
+      yield* emitRuntimeWarning(
+        context,
+        "Claude ended this conversation. Start a new thread to continue.",
+      );
     }
 
     yield* completeTurn(context, status, errorMessage, message, failureCategory);

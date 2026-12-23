@@ -35,7 +35,11 @@ import {
   nativeSessionFits,
   sessionsThatFit,
 } from "./moveExport.ts";
-import { carryBringsWords, threadMoveCarry } from "../orchestration/threadMoveCarry.ts";
+import {
+  carryBringsWords,
+  carryNotTaken,
+  threadMoveCarry,
+} from "../orchestration/threadMoveCarry.ts";
 import { linkLineageOf, startedElsewhereOf, startedThereOf } from "./familyMove.ts";
 import { seenThroughOf } from "./roomMove.ts";
 import { pictureToStore } from "../pictures/pictureFiles.ts";
@@ -722,6 +726,20 @@ describe("what a thread carries, as the dialog says it (Part 3e)", () => {
     });
     expect(moveThreadStateOf(threadMoveCarry(view, working))?.goal?.pickUp).toBe(true);
   });
+
+  it("a goal its own limit stopped goes along as stopped, not as finished", () => {
+    const thread = threadWith({ goal: { ...goal("complete"), endedByLimit: true } });
+    const carry = threadMoveCarry(view, thread);
+    expect(moveThreadStateOf(carry)?.goal).toMatchObject({
+      status: "complete",
+      endedByLimit: true,
+      pickUp: false,
+    });
+    expect(carryBringsWords(carry)).toEqual(["Its goal arrives stopped at its limit."]);
+    // A computer that can't take it would lose what is left to do.
+    expect(carryNotTaken(carry, null)).toBe("it has a goal");
+  });
+
   it("a batch row keeps the warnings that hold for the agent it moves with", () => {
     const thread = threadWith({
       modelSelection: claude,

@@ -943,6 +943,21 @@ describe("resolveThreadStatusPill", () => {
     });
   });
 
+  it("shows a goal its own limit stopped as stopped, not as completed", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          goalStatus: "complete",
+          goalEndedByLimit: true,
+          latestTurn: makeLatestTurn(),
+          lastVisitedAt: "2026-03-09T10:04:00.000Z",
+          session: { ...baseThread.session, status: "ready", orchestrationStatus: "ready" },
+        },
+      }),
+    ).toMatchObject({ label: "Goal Stopped", pulse: false });
+  });
+
   it("surfaces blocked and budget-limited goals in the sidebar status pill", () => {
     expect(
       resolveThreadStatusPill({

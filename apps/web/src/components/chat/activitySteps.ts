@@ -947,6 +947,14 @@ function mcpCallOfEntry(entry: WorkLogEntry): ResolvedMcpCall | null {
   return null;
 }
 
+/** What a running call last said about itself: "Scanning 3 of 10". Codex says
+ *  "Working" when the tool gave no words, and Claude's ticks name a task id. */
+function runningCallProgress(entry: WorkLogEntry): string | null {
+  if (entry.executionState !== "running") return null;
+  const text = entry.progressText?.trim() ?? "";
+  return text === "" || text === "Working" || text.startsWith("task:") ? null : truncate(text, 80);
+}
+
 /**
  * The Threadlines room tool a work-log entry called (`room_ask`,
  * `thread_start`), however its provider named the call; null for anything
@@ -2049,12 +2057,16 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
 
   if (entry.itemType === "mcp_tool_call") {
     const call = mcpCallOfEntry(entry);
-    return withOutcome(
+    const draft = withOutcome(
       call
         ? mcpDraft(call, options)
         : genericToolDraft(toolTitleText(entry.toolTitle ?? label), entry.detail, options),
       outcome,
     );
+    const progress = runningCallProgress(entry);
+    return progress === null
+      ? draft
+      : { ...draft, liveLabel: `${draft.liveLabel ?? draft.label} · ${progress}` };
   }
 
   if (entry.itemType === "dynamic_tool_call") {

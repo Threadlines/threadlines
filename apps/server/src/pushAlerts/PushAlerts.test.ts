@@ -641,6 +641,46 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
     ),
   );
 
+  it.effect("says a goal stopped at its limit, not that the thread finished", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { harness } = yield* startedWithPhone;
+        const finishTurn = (turnId: string, startedAt: string) =>
+          Effect.gen(function* () {
+            harness.state.thread = makeThread({
+              goal: {
+                status: "complete",
+                endedByLimit: true,
+                updatedAt: "2026-10-23T12:00:00.000Z",
+              } as never,
+              latestTurn: { turnId, state: "completed", startedAt } as never,
+            });
+            yield* appended(harness, "thread.turn-completed", {
+              threadId: THREAD,
+              turnId,
+              state: "completed",
+              completedAt: "2026-10-23T12:30:00.000Z",
+            });
+            yield* settle(FINISHED_HOLD_MS + 1_000);
+            return openAlert(
+              harness.sent.at(-1)!.payload,
+              harness.receiver.getPrivateKey(),
+              harness.auth,
+            ).notification.body;
+          });
+        assert.strictEqual(
+          yield* finishTurn("turn-goal", "2026-10-23T11:00:00.000Z"),
+          "Goal stopped at its limit · Studio Mac",
+        );
+        // A turn after that is its own news.
+        assert.strictEqual(
+          yield* finishTurn("turn-later", "2026-10-23T12:20:00.000Z"),
+          "Finished · Studio Mac",
+        );
+      }),
+    ),
+  );
+
   it.effect("says a thread finished once when a side answer and its turn end together", () =>
     Effect.scoped(
       Effect.gen(function* () {

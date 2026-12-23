@@ -990,6 +990,34 @@ describe("OrchestrationEngine", () => {
               : ["thread.activity-appended", applied],
           );
         }
+        // A goal its own limit stopped still has work left, as a blocked one does.
+        // Restoring a thread loses nothing, so it doesn't ask.
+        const goalStopped = {
+          ...restarted,
+          threads: restarted.threads.map((thread) =>
+            thread.id === targetThreadId
+              ? {
+                  ...thread,
+                  goal: {
+                    threadId: targetThreadId,
+                    objective: "Tests pass, or stop after 20 turns",
+                    status: "complete" as const,
+                    endedByLimit: true as const,
+                    tokenBudget: null,
+                    tokensUsed: 0,
+                    timeUsedSeconds: 0,
+                    createdAt,
+                    updatedAt: createdAt,
+                  },
+                }
+              : thread,
+          ),
+        };
+        if (action !== "unarchive") {
+          await expect(
+            system.run(decideOrchestrationCommand({ command: answer, readModel: goalStopped })),
+          ).rejects.toThrow(/pending work|changed or expired/);
+        }
         // Reusing a receipt must not trigger archive or deletion cleanup.
         if (action !== "unarchive") {
           const reused = await send({ ...answer, commandId: request.commandId });

@@ -13,9 +13,11 @@
  *      deny the user configured (`rm *: deny` stays a deny, and so does a
  *      deny of Threadlines' own tools). A deny's later exceptions come along
  *      (the plan agent denies edits but allows its plan files), never looser
- *      than the mode: an exception the mode would ask about still asks.
+ *      than the mode: an exception the mode would ask about still asks;
+ *   4. a deny of OpenCode's tools for changing other sessions, which nothing
+ *      may override.
  *
- * Full access adds no rules: the adapter approves whatever OpenCode would
+ * Full access adds no mode rules: the adapter approves whatever OpenCode would
  * ask, which keeps the user's own denies intact. Nothing here ever saves an
  * "always" grant; OpenCode stores those for the whole project.
  *
@@ -37,6 +39,22 @@ const PAGES_SERVER_PREFIX = "threadlines_p_";
 const COMMANDS_SERVER_PREFIX = "threadlines_c_";
 const DEVICE_SERVER_PREFIX = "threadlines_d_";
 const COMPUTER_SERVER_PREFIX = "threadlines_k_";
+
+/**
+ * OpenCode's own tools that start or change sessions other than the caller's.
+ * They run without asking and take any session id on the server, so an agent
+ * could write into another thread, or start one nobody sees and whose asks
+ * nobody answers. OpenCode checks only the tool's name, so its uses on the
+ * caller's own session go too. A deny on `*` hides the tool, in Code Mode as
+ * well. Subagents use a different tool and keep working.
+ */
+export const OPENCODE_SESSION_TOOL_DENIES: ReadonlyArray<OpenCodeRule> = [
+  "opencode_session_create",
+  "opencode_session_prompt",
+  "opencode_session_interrupt",
+  "opencode_session_move",
+  "opencode_session_rename",
+].map((action) => ({ action, resource: "*", effect: "deny" }));
 
 /** Short, stable, tool-name-safe key for one thread's tool servers. */
 export function openCodeThreadToolKey(threadKey: string): string {
@@ -203,20 +221,52 @@ export function openCodeSessionRules(input: {
         ]
       : []),
     ...agentRestrictions(input.agentRules, mode),
+    // Last: neither the user's own config nor a mode may allow these again.
+    ...OPENCODE_SESSION_TOOL_DENIES,
   ];
 }
 
 /**
- * "Allow for this session" without OpenCode's project-wide save: the request's
- * own `save` patterns become allow rules on this session.
+ * "Allow for this session" without OpenCode's project-wide save: a session's
+ * rules once the request's own `save` patterns are allowed on it. A pattern is
+ * wider than what the user saw (`npm *` for `npm test`) and the last match
+ * wins, so it goes in front of the first deny for that action. What the user
+ * did see may be an exception behind a deny that still asks: it is allowed
+ * right after the rule that asks. Every other rule keeps its place.
  */
-export function openCodeSessionGrantRules(input: {
-  readonly action: string;
-  readonly save?: ReadonlyArray<string> | undefined;
-  readonly resources: ReadonlyArray<string>;
-}): ReadonlyArray<OpenCodeRule> {
-  const patterns = input.save && input.save.length > 0 ? input.save : input.resources;
-  return patterns.map((resource) => ({ action: input.action, resource, effect: "allow" }));
+export function openCodeRulesWithGrant(
+  current: ReadonlyArray<OpenCodeRule>,
+  request: {
+    readonly action: string;
+    readonly save?: ReadonlyArray<string> | undefined;
+    readonly resources: ReadonlyArray<string>;
+  },
+): ReadonlyArray<OpenCodeRule> {
+  const { action, resources } = request;
+  const patterns = request.save && request.save.length > 0 ? request.save : resources;
+  const allow = (resource: string): OpenCodeRule => ({ action, resource, effect: "allow" });
+  const isGranted = (rule: OpenCodeRule) =>
+    rule.action === action && rule.effect === "allow" && patterns.includes(rule.resource);
+  const firstDeny = current.findIndex(
+    (rule) => rule.effect === "deny" && actionsOverlap(action, rule.action),
+  );
+  const grantAt = firstDeny === -1 ? current.length : firstDeny;
+  const rules = [
+    ...current.slice(0, grantAt).filter((rule) => !isGranted(rule)),
+    ...patterns.map(allow),
+    ...current.slice(grantAt),
+  ];
+  for (const resource of resources) {
+    // As a rule, `cat *.env` would also allow a `cat secret.env` the user
+    // denies, and there is no way to write it literally. It asks again.
+    if (/[*?]/u.test(resource)) continue;
+    const decidedAt = rules.findLastIndex(
+      (rule) => wildcardMatch(action, rule.action) && wildcardMatch(resource, rule.resource),
+    );
+    const effect = rules[decidedAt]?.effect ?? "ask";
+    if (effect === "ask") rules.splice(decidedAt + 1, 0, allow(resource));
+  }
+  return rules;
 }
 
 export function isOpenCodeRule(value: unknown): value is OpenCodeRule {

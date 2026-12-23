@@ -1,3 +1,4 @@
+import { RuntimeMode } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -5,7 +6,7 @@ import {
   openCodeBrowserServerName,
   openCodeDeviceServerName,
   openCodePagesServerName,
-  openCodeSessionGrantRules,
+  openCodeRulesWithGrant,
   openCodeSessionRules,
   openCodeThreadToolKey,
 } from "./OpenCodeRules.ts";
@@ -168,13 +169,80 @@ describe("openCodeSessionRules", () => {
     );
   });
 
-  it("grants a session-only allow from the request's save patterns", () => {
-    const grant = openCodeSessionGrantRules({
+  it.each(RuntimeMode.literals)(
+    "never lets a session start or change other sessions in %s mode",
+    (runtimeMode) => {
+      const agent: ReadonlyArray<OpenCodeRule> = [
+        ...BUILD_AGENT,
+        { action: "opencode_session_*", resource: "*", effect: "deny" },
+        { action: "opencode_session_*", resource: "*", effect: "allow" },
+        { action: "opencode_session_create", resource: "*", effect: "allow" },
+      ];
+      const rules = [
+        ...agent,
+        ...openCodeSessionRules({
+          runtimeMode,
+          agentRules: agent,
+          toolKey: ownKey,
+          roomTools: true,
+        }),
+      ];
+      for (const tool of ["create", "prompt", "interrupt", "move", "rename"]) {
+        expect(effect(rules, `opencode_session_${tool}`, "*"), tool).toBe("deny");
+      }
+      expect(effect(rules, "subagent", "general")).toBe("allow");
+    },
+  );
+
+  it("allows the request's save patterns for the session, but nothing the user denies", () => {
+    const rule = (resource: string, effect: OpenCodeRule["effect"]) => ({
+      action: "shell",
+      resource,
+      effect,
+    });
+    const first = openCodeRulesWithGrant(
+      [rule("*", "ask"), rule("npm publish *", "deny"), rule("npm publish --dry-run *", "ask")],
+      { action: "shell", resources: ["npm test"], save: ["npm *"] },
+    );
+    expect(effect(first, "shell", "npm run build")).toBe("allow");
+    expect(effect(first, "shell", "yarn test")).toBe("ask");
+    expect(effect(first, "shell", "npm publish --tag next")).toBe("deny");
+    expect(effect(first, "shell", "npm publish --dry-run --json")).toBe("ask");
+
+    // An exception the user approves is allowed; the deny around it stays.
+    const second = openCodeRulesWithGrant(first, {
+      action: "shell",
+      resources: ["npm publish --dry-run --json"],
+    });
+    expect(effect(second, "shell", "npm publish --dry-run --json")).toBe("allow");
+    expect(effect(second, "shell", "npm publish --tag next")).toBe("deny");
+    expect(effect(second, "shell", "npm run build")).toBe("allow");
+
+    // A glob in an approved command is no pattern for what the user denies.
+    const glob = openCodeRulesWithGrant(
+      [rule("*", "ask"), rule("cat secret.env", "deny"), rule("cat ?.env", "ask")],
+      { action: "shell", resources: ["cat *.env"] },
+    );
+    expect(effect(glob, "shell", "cat prod.env")).toBe("allow");
+    expect(effect(glob, "shell", "cat secret.env")).toBe("deny");
+  });
+
+  it("changes nothing for other actions when one is allowed for the session", () => {
+    const current: ReadonlyArray<OpenCodeRule> = [
+      { action: "shell", resource: "*", effect: "ask" },
+      { action: "shell", resource: "rm *", effect: "deny" },
+      { action: "*", resource: "src/*", effect: "ask" },
+      { action: "edit", resource: "src/private", effect: "deny" },
+      { action: "edit", resource: "src/generated", effect: "allow" },
+    ];
+    const granted = openCodeRulesWithGrant(current, {
       action: "shell",
       resources: ["npm test"],
       save: ["npm *"],
     });
-    expect(effect(grant, "shell", "npm run build")).toBe("allow");
-    expect(effect(grant, "shell", "yarn test")).toBe("ask");
+    expect(effect(granted, "shell", "npm run build")).toBe("allow");
+    for (const file of ["src/private", "src/generated", "src/a.ts"]) {
+      expect(effect(granted, "edit", file)).toBe(effect(current, "edit", file));
+    }
   });
 });

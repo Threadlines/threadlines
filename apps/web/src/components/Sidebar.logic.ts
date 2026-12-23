@@ -66,6 +66,7 @@ export interface ThreadStatusPill {
     | "Switching accounts"
     | "Goal Blocked"
     | "Goal Budget"
+    | "Goal Stopped"
     | "Checks Failed"
     | "Failed";
   colorClass: string;
@@ -114,6 +115,7 @@ type ThreadStatusInput = Pick<
   | "awaitedChildThreadCount"
   | "checkBacks"
   | "goalStatus"
+  | "goalEndedByLimit"
   | "verificationStatus"
 > & {
   lastVisitedAt?: string | undefined;
@@ -482,6 +484,16 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
+  // Its own limit ended the goal unmet, so its last turn isn't a completion.
+  if (thread.goalEndedByLimit === true) {
+    return {
+      label: "Goal Stopped",
+      colorClass: "text-amber-600 dark:text-amber-300/90",
+      dotClass: THREAD_STATUS_DOT_CLASSES.amber,
+      pulse: false,
+    };
+  }
+
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&
     thread.interactionMode === "plan" &&
@@ -564,6 +576,7 @@ const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Awaiting Input": "input",
   "Goal Blocked": "blocked",
   "Goal Budget": "budget",
+  "Goal Stopped": "goal stopped",
   "Switching accounts": "switching",
   "Checks Failed": "checks failed",
   Failed: "failed",

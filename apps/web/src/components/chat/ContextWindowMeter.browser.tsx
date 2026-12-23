@@ -230,8 +230,9 @@ describe("ContextWindowMeter", () => {
           ...TEST_CONTEXT_WINDOW,
           inputTokens: 1_300_000,
           cachedInputTokens: 1_200_000,
-          // Listed smallest-first to prove the display sorts largest-first.
+          // Out of order to prove the display sorts largest-first, the buffer last.
           contextCategories: [
+            { name: "Compact buffer", tokens: 33_000, id: "compact_buffer", reserved: true },
             { name: "System tools", tokens: 20_000 },
             { name: "Messages", tokens: 30_000 },
           ],
@@ -243,7 +244,7 @@ describe("ContextWindowMeter", () => {
       await page.getByRole("button", { name: /Context window/ }).click();
 
       await expect.element(page.getByText(/1.2m of 1.3m input tokens/)).toBeVisible();
-      expect(contextSegmentNames()).toEqual(["Messages", "System tools"]);
+      expect(contextSegmentNames()).toEqual(["Messages", "System tools", "Compact buffer"]);
       // Colors follow the category name, not its position in the provider's list.
       expect(
         document
@@ -259,6 +260,10 @@ describe("ContextWindowMeter", () => {
       await expect.element(page.getByText("Messages")).toBeVisible();
       await expect.element(page.getByText("System tools")).toBeVisible();
       await expect.element(page.getByText("Free space")).toBeVisible();
+      // 200k window, 50k used, 33k held back for compaction.
+      expect(page.getByText("Free space").element().parentElement?.textContent).toBe(
+        "Free space117k58.5%",
+      );
 
       await breakdownToggle.click();
       await expect.element(page.getByText("Free space")).not.toBeInTheDocument();

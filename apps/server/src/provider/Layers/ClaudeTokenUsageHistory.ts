@@ -12,6 +12,10 @@
  * folder (`providerTokenUsageStore`). Days whose files are gone keep their
  * totals there, which turns the import into a rolling 366-day history.
  *
+ * Claude Code before 2.1.354 counted a response once per transcript line in its
+ * cache, two to three times too high. Those totals are not used any more, and
+ * saved days that took them in are repaired once (`claudeHistoryCorrections`).
+ *
  * @module provider/Layers/ClaudeTokenUsageHistory
  */
 import type {
@@ -34,7 +38,11 @@ import {
   shiftProviderTokenUsageDateKey,
   summarizeProviderTokenUsageBuckets,
 } from "../providerTokenUsageHistory.ts";
-import { makeProviderTokenUsageStore, mergeTokenUsageDays } from "../providerTokenUsageStore.ts";
+import {
+  addProviderCacheDays,
+  makeProviderTokenUsageStore,
+  type DayTotals,
+} from "../providerTokenUsageStore.ts";
 import {
   aggregateClaudeDays,
   makeClaudeTranscriptCache,
@@ -44,21 +52,47 @@ import {
 import {
   listTranscriptFiles,
   readClaudeTranscriptRecordsFromOffset,
+  type TranscriptFile,
 } from "../../usage/usageTranscriptReader.ts";
+import { totalTokens } from "../../usage/usageTranscripts.ts";
 
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 const TRANSCRIPT_READ_CONCURRENCY = 4;
+const DAY_MS = 86_400_000;
+
+/** The first `dailyModelTokensVersion` that counts each response once. */
+const CLAUDE_COUNTED_ONCE_VERSION = 6;
 
 interface ClaudeStatsTokenUsageHistory {
   readonly dailyBuckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
   readonly firstSessionDate?: string;
   readonly lastComputedDate?: string;
   readonly lifetimeTokens?: number;
+  /** Totals from a Claude Code that counted responses more than once. Only for the repair. */
+  readonly overcountedBuckets?: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
 }
 
 interface TranscriptHistoryScan {
   readonly buckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
+  /** `buckets` plus what the checkpoints still know of files deleted since the last scan. */
+  readonly knownDays: DayTotals;
+  readonly files: ReadonlyArray<TranscriptFile>;
   readonly complete: boolean;
+}
+
+const FAILED_SCAN: TranscriptHistoryScan = {
+  buckets: [],
+  knownDays: new Map(),
+  files: [],
+  complete: false,
+};
+
+/** What today's transcripts add up to on one of Claude Code's own days. */
+interface ClaudeDayCount {
+  /** Each response once. */
+  readonly once: number;
+  /** Each response once per transcript line, as Claude Code before 2.1.354 counted. */
+  readonly perLine: number;
 }
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -150,15 +184,82 @@ export function parseClaudeStatsTokenUsage(document: unknown): ClaudeStatsTokenU
   const firstSessionDate = dateKeyFromUnknownInstant(document["firstSessionDate"]);
   const lastComputedDate = normalizeDateKey(document["lastComputedDate"]);
 
+  // The dates below don't depend on how tokens were counted, so they stay
+  // usable. The top-level `version` did not change with the correction.
+  const countedOnce =
+    (nonNegativeNumber(document["dailyModelTokensVersion"]) ?? 0) >= CLAUDE_COUNTED_ONCE_VERSION;
+  const buckets = [...tokensByDay.entries()]
+    .map(([startDate, tokens]) => ({ startDate, tokens }))
+    .toSorted((left, right) => left.startDate.localeCompare(right.startDate));
+
   return {
-    dailyBuckets: [...tokensByDay.entries()]
-      .map(([startDate, tokens]) => ({ startDate, tokens }))
-      .toSorted((left, right) => left.startDate.localeCompare(right.startDate)),
+    dailyBuckets: countedOnce ? buckets : [],
     ...(firstSessionDate ? { firstSessionDate } : {}),
     ...(lastComputedDate ? { lastComputedDate } : {}),
-    ...(lifetimeTokens !== undefined ? { lifetimeTokens } : {}),
+    ...(countedOnce && lifetimeTokens !== undefined ? { lifetimeTokens } : {}),
+    ...(countedOnce ? {} : { overcountedBuckets: buckets }),
   };
 }
+
+const toDayTotals = (
+  buckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>,
+): DayTotals => new Map(buckets.map((bucket) => [bucket.startDate, bucket.tokens] as const));
+
+/** Claude Code's own cache starts its days at local midnight. Ours start at UTC midnight. */
+const localDateKey = (ms: number): string => {
+  const date = new Date(ms);
+  return formatProviderTokenUsageDateKey(
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()),
+  );
+};
+
+/** Whether the transcripts on disk still hold everything the cache counted on one of its days. */
+const holdsAllCachedUsage = (
+  stats: ClaudeStatsTokenUsageHistory,
+  cached: DayTotals,
+  counts: ReadonlyMap<string, ClaudeDayCount>,
+  localDay: string,
+): boolean => {
+  const count = counts.get(localDay);
+  const onDisk = (stats.overcountedBuckets ? count?.perLine : count?.once) ?? 0;
+  return (cached.get(localDay) ?? 0) <= onDisk;
+};
+
+/**
+ * The saved days that go down to what the scan counted. Lowering a day that is
+ * really that high loses history for good, so it takes proof that Claude's
+ * overcounting cache is where the saved total came from: the total is exactly
+ * what that cache holds for the day, or exactly what the transcripts add up to
+ * counted once per line. The transcripts must also still hold everything the
+ * cache counted, because people delete them by hand. A day the cache has no
+ * total for was never raised by it. A day without that proof stays as it is,
+ * and so does every day past the cleanup window.
+ */
+export const claudeHistoryCorrections = (input: {
+  readonly saved: DayTotals;
+  readonly stats: ClaudeStatsTokenUsageHistory;
+  /** Each day's total from a complete scan. */
+  readonly scanned: DayTotals;
+  /** Transcript totals by local day. */
+  readonly counts: ReadonlyMap<string, ClaudeDayCount>;
+  readonly completeFrom: string;
+}): DayTotals => {
+  const { saved, stats, scanned, counts, completeFrom } = input;
+  const overcounted = toDayTotals(stats.overcountedBuckets ?? []);
+  const cached = stats.overcountedBuckets ? overcounted : toDayTotals(stats.dailyBuckets);
+  const corrections = new Map<string, number>();
+  for (const [day, tokens] of saved) {
+    const known = scanned.get(day) ?? 0;
+    const startMs = parseProviderTokenUsageDateKey(day);
+    if (day < completeFrom || tokens <= known || !cached.has(day) || startMs === null) continue;
+    if (tokens !== overcounted.get(day) && tokens !== counts.get(day)?.perLine) continue;
+    const localDays = [localDateKey(startMs), localDateKey(startMs + DAY_MS - 1)];
+    if (localDays.every((localDay) => holdsAllCachedUsage(stats, cached, counts, localDay))) {
+      corrections.set(day, known);
+    }
+  }
+  return corrections;
+};
 
 const clampDateKey = (value: string, minimum: string, maximum: string): string =>
   value < minimum ? minimum : value > maximum ? maximum : value;
@@ -230,7 +331,7 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
       untilDay: string,
     ): Effect.fn.Return<TranscriptHistoryScan> {
       const sinceMs = parseProviderTokenUsageDateKey(sinceDay);
-      if (sinceMs === null) return { buckets: [], complete: false };
+      if (sinceMs === null) return FAILED_SCAN;
       const started = yield* Clock.currentTimeMillis;
       const before = process.memoryUsage();
       const metrics = { bytesRead: 0, maxLineBytes: 0, filesCacheHit: 0 };
@@ -281,6 +382,10 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
       // A partial scan cannot prove that an unseen transcript was deleted.
       const nextCache = new Map(complete ? undefined : previous);
       for (const entry of current) nextCache.set(entry.path, entry);
+      const deleted = [...previous.values()].filter((entry) => !nextCache.has(entry.path));
+      const knownDays = toDayTotals(
+        aggregateClaudeDays([...current, ...deleted], sinceDay, untilDay),
+      );
       const updated = current.length > metrics.filesCacheHit;
       const removed = complete && nextCache.size < previous.size;
       if (checkpoints && (updated || removed)) {
@@ -298,7 +403,41 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
         arrayBuffersDeltaBytes: after.arrayBuffers - before.arrayBuffers,
         processMaxRssBytes: process.resourceUsage().maxRSS * 1024,
       });
-      return { complete, buckets };
+      return { complete, buckets, knownDays, files };
+    });
+
+    // The checkpoints hold neither local days nor repeated lines, so the repair
+    // reads the files itself. It does that once.
+    const countLocalDays = Effect.fn("ClaudeTokenUsageHistory.countLocalDays")(function* (
+      files: ReadonlyArray<TranscriptFile>,
+    ) {
+      const days = new Map<string, { perLine: number; responses: Map<string, number> }>();
+      let anonymous = 0;
+      const reads = yield* Effect.forEach(
+        files,
+        (file) =>
+          Effect.promise(async () => {
+            const read = await readClaudeTranscriptRecordsFromOffset(file.path, 0);
+            for (const record of read?.records ?? []) {
+              const dateKey = localDateKey(record.timestampMs);
+              const day = days.get(dateKey) ?? { perLine: 0, responses: new Map() };
+              days.set(dateKey, day);
+              const tokens = totalTokens(record.totals);
+              const key = record.dedupeKey ?? `anonymous-${anonymous++}`;
+              day.perLine += tokens;
+              day.responses.set(key, Math.max(day.responses.get(key) ?? 0, tokens));
+            }
+            return read !== null;
+          }),
+        { concurrency: TRANSCRIPT_READ_CONCURRENCY },
+      );
+      if (!reads.every(Boolean)) return undefined;
+      return new Map<string, ClaudeDayCount>(
+        [...days].map(([dateKey, { perLine, responses }]) => [
+          dateKey,
+          { perLine, once: [...responses.values()].reduce((sum, tokens) => sum + tokens, 0) },
+        ]),
+      );
     });
 
     return Effect.gen(function* () {
@@ -322,7 +461,9 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
         today,
         yield* readCleanupPeriodDays,
       );
-      const statsResumeDate = stats?.lastComputedDate ?? firstRetainedDate;
+      // Without totals to build on, the cache's last day is no place to resume from.
+      const statsResumeDate =
+        (stats?.overcountedBuckets ? undefined : stats?.lastComputedDate) ?? firstRetainedDate;
       const scanStartDate = clampDateKey(
         transcriptsCompleteFrom && transcriptsCompleteFrom < statsResumeDate
           ? transcriptsCompleteFrom
@@ -332,56 +473,84 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
       );
       const scan = transcriptDirExists
         ? yield* scanTranscripts(scanStartDate, today).pipe(
-            Effect.catchCause(() => Effect.succeed({ buckets: [], complete: false })),
+            Effect.catchCause(() => Effect.succeed(FAILED_SCAN)),
           )
-        : { buckets: [], complete: false };
-
-      // A day takes the larger of the stats cache and the transcripts. The
-      // cache's last day may have been computed mid-day, and a transcript it
-      // counted may be deleted since; a partial scan is still a lower bound.
-      const statsTokensByDay = new Map(
-        (stats?.dailyBuckets ?? []).map((bucket) => [bucket.startDate, bucket.tokens] as const),
-      );
-      const observedBuckets = [
-        ...mergeTokenUsageDays([
-          statsTokensByDay,
-          scan.buckets.map((bucket) => [bucket.startDate, bucket.tokens] as const),
-        ]),
-      ]
-        .map(([startDate, tokens]) => ({ startDate, tokens }))
-        .toSorted((left, right) => left.startDate.localeCompare(right.startDate));
+        : FAILED_SCAN;
+      const cacheDays = stats?.dailyBuckets ?? [];
 
       // The days this reading saw in full: only the kept transcripts, and only
       // when every one was read. The stats cache is not proof of a quiet day:
       // Claude Code may have built it after transcripts were already gone.
       const readingCompleteFrom = scan.complete ? transcriptsCompleteFrom : undefined;
 
+      const history = store ? yield* store.history : undefined;
+      const counts =
+        history && !history.repaired && stats && readingCompleteFrom
+          ? yield* countLocalDays(scan.files)
+          : undefined;
+      // A cache that was never there has raised no saved day, and from here on
+      // an overcounted one can't either.
+      const noCacheToRepair =
+        history !== undefined &&
+        !history.repaired &&
+        readingCompleteFrom !== undefined &&
+        !(yield* fileSystem
+          .exists(statsCachePath)
+          .pipe(Effect.catchCause(() => Effect.succeed(true))));
+      const repair = (saved: DayTotals): DayTotals | undefined => {
+        if (noCacheToRepair) return new Map();
+        if (!stats || !counts || !readingCompleteFrom) return undefined;
+        return claudeHistoryCorrections({
+          saved,
+          stats,
+          scanned: scan.knownDays,
+          counts,
+          completeFrom: readingCompleteFrom,
+        });
+      };
+      // The first time, the cache may still know usage whose transcripts were
+      // deleted by hand. Take those days in before the scan speaks for them,
+      // unless the history has them: Claude can't correct such a day either.
+      const cachedDays = toDayTotals(cacheDays);
+      const deletedByHand =
+        stats && counts && readingCompleteFrom
+          ? cacheDays.filter(
+              ({ startDate }) =>
+                startDate >= readingCompleteFrom &&
+                !history?.days.has(startDate) &&
+                !holdsAllCachedUsage(stats, cachedDays, counts, startDate),
+            )
+          : [];
+
       const remembered = store
         ? yield* store.remember({
-            reading: observedBuckets,
+            reading: [...scan.buckets, ...deletedByHand],
             today,
+            cacheDays,
+            repair,
             ...(readingCompleteFrom ? { completeFrom: readingCompleteFrom } : {}),
           })
         : undefined;
-      const allBuckets = remembered?.buckets ?? observedBuckets;
       const completeRange =
         remembered?.completeRange ??
         (!store && readingCompleteFrom ? { from: readingCompleteFrom, through: today } : undefined);
+      const allBuckets =
+        remembered?.buckets ??
+        [...addProviderCacheDays(toDayTotals(scan.buckets), cachedDays, completeRange)]
+          .map(([startDate, tokens]) => ({ startDate, tokens }))
+          .toSorted((left, right) => left.startDate.localeCompare(right.startDate));
       // A partial read with no known range has nothing safe to claim; the
       // last complete reading the registry holds stays on screen.
       if (!scan.complete && !completeRange) return undefined;
       const retainedBuckets = retainProviderTokenUsageBuckets(allBuckets, today);
 
-      // Claude's own total, plus what the calendar knows beyond its daily
-      // figures. Each day only grows, so the total never goes down when a
-      // transcript is deleted.
+      // The calendar's days, plus what Claude's own total knows beyond its
+      // daily figures. Days don't shrink when a transcript is deleted, so
+      // neither does the total.
+      const sumTokens = (buckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>) =>
+        buckets.reduce((sum, bucket) => sum + bucket.tokens, 0);
       const lifetimeTokens =
-        (stats?.lifetimeTokens ?? 0) +
-        allBuckets.reduce(
-          (sum, bucket) =>
-            sum + Math.max(0, bucket.tokens - (statsTokensByDay.get(bucket.startDate) ?? 0)),
-          0,
-        );
+        sumTokens(allBuckets) + Math.max(0, (stats?.lifetimeTokens ?? 0) - sumTokens(cacheDays));
       // Coverage is the run of days whose totals are known, zeros included.
       // Outside it the calendar shows a quiet day as "unavailable", not zero.
       const coverageStartDate = completeRange

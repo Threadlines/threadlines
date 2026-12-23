@@ -1472,18 +1472,20 @@ describe("LinkMoves, what a thread had going (Part 3e)", () => {
     },
   );
 
-  it.live("a goal that finished arrives finished, and nobody is told to carry on with it", () => {
+  it.live("a goal that is over arrives over, and nobody is told to carry on with it", () => {
     const repos = makeRepos();
     const dispatched: OrchestrationCommand[] = [];
     return Effect.gen(function* () {
       const finished = carried({ checkBacks: [], queuedFollowUps: [] });
       const { manifest, payload } = yield* pack(repos, null, {
         ...finished,
-        goal: { ...finished.goal!, status: "complete", pickUp: true },
+        // Its own limit ended it, which it must still say here.
+        goal: { ...finished.goal!, status: "complete", endedByLimit: true, pickUp: true },
       });
       assert.equal((yield* deliver(manifest, payload)).status, "committed");
       const command = importOf(dispatched);
-      assert.equal(command.goal?.status, "complete");
+      assert.deepInclude(command.goal, { status: "complete", endedByLimit: true });
+      assert.include(command.arrival?.brought ?? [], "its goal, stopped at its limit");
       assert.isUndefined(command.arrival?.message);
       assert.lengthOf(sends(dispatched), 0);
     }).pipe(

@@ -45,6 +45,7 @@ const PHASE_BY_STATUS: Record<ThreadStatusPill["label"], AlertSoundPhase> = {
   "Plan Ready": "needs-you",
   "Goal Blocked": "needs-you",
   "Goal Budget": "needs-you",
+  "Goal Stopped": "needs-you",
   "Checks Failed": "failed",
   Failed: "failed",
   Completed: "finished",

@@ -604,6 +604,8 @@ export interface SidebarThreadSummary {
   pendingPeerMessage?: boolean;
   /** Current status of the thread's long-running goal, if any. */
   goalStatus?: ThreadGoalStatus | null;
+  /** The goal's own limit ended it before it was met (OrchestrationThreadGoal.endedByLimit). */
+  goalEndedByLimit?: boolean;
   /**
    * The thread's agent asked to create or change a scheduled task and a card
    * waits for the user's answer (from that computer's scheduled tasks feed,

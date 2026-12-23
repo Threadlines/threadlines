@@ -25,6 +25,7 @@ import type {
 } from "@threadlines/contracts";
 import { PEER_MOVE_STATE_MAX_PLANS } from "@threadlines/contracts";
 import { linkedPullRequestArmed } from "@threadlines/shared/linkedPullRequests";
+import { goalEndedByLimit, goalUnfinished } from "@threadlines/shared/threadGoal";
 import { pullRequestSwitchesWords } from "@threadlines/shared/threadMoveProjection";
 import { isRoomThread } from "@threadlines/shared/threadParticipants";
 
@@ -279,7 +280,7 @@ export function threadMoveCarry(
       linkLineage: (thread.remoteOrigin ?? null) !== null,
       peerMessageHistory: thread.messages.some((message) => message.fromThread?.peer === true),
       threadState:
-        (goal !== null && goal.status !== "complete") ||
+        goalUnfinished(goal) ||
         checkBacks.length > 0 ||
         pullRequests !== null ||
         queuedFollowUps.length > 0 ||
@@ -313,7 +314,7 @@ export function carryNotTaken(
     return "its history includes a message from another thread's agent";
   }
   if (!carry.needs.threadState || takes?.threadState === true) return null;
-  if (carry.goal !== null && carry.goal.status !== "complete") return "it has a goal";
+  if (goalUnfinished(carry.goal)) return "it has a goal";
   if (carry.checkBacks.length > 0) return "its agent set itself a time to come back";
   if (carry.pullRequests !== null) return "it has pull request auto-fix or auto-merge on";
   if (carry.queuedFollowUps.length > 0) return "it has queued messages";
@@ -330,11 +331,13 @@ const plural = (count: number, one: string, many: string) =>
 export function carryBringsWords(carry: ThreadMoveCarry): ReadonlyArray<string> {
   const lines: string[] = [];
   const goal = carry.goal;
-  if (goal !== null && goal.status !== "complete") {
+  if (goal !== null && goalUnfinished(goal)) {
     lines.push(
-      goal.status === "active" || carry.goalWorking
-        ? "Its goal carries on there."
-        : "Its goal arrives paused.",
+      goalEndedByLimit(goal)
+        ? "Its goal arrives stopped at its limit."
+        : goal.status === "active" || carry.goalWorking
+          ? "Its goal carries on there."
+          : "Its goal arrives paused.",
     );
   }
   if (carry.checkBacks.length > 0) {

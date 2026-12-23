@@ -69,13 +69,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { ChildProcessSpawner } from "effect/process";
-import type * as EffectAcpErrors from "effect-acp/errors";
+import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
@@ -192,6 +193,7 @@ import {
   type AcpSessionModeState,
   type AcpToolCallState,
   acpTurnUsageTotals,
+  addPromptUsage,
   describePermissionRequest,
   findModelConfigOption,
   mergeToolCallState,
@@ -226,6 +228,9 @@ const ACP_SESSION_COMMANDS_INTERVAL_MS = 5_000;
 const ACP_CANCEL_DEADLINE = Duration.seconds(15);
 /** How long a steer waits to be written to the agent before failing so Stop is never blocked. */
 const ACP_STEER_DELIVERY_TIMEOUT = Duration.seconds(15);
+/** How long Stop waits for a message already on its way into the turn. */
+const ACP_STEER_WRITE_GRACE = Duration.seconds(1);
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 /** How long a revert lets the agent stop its work before its session ends. */
 const ACP_REVERT_WIND_DOWN = Duration.seconds(3);
 /**
@@ -727,6 +732,8 @@ interface AcpSessionContext {
         readonly closed: Deferred.Deferred<void>;
         suggestNextMessage: boolean;
         suggestionReady?: Effect.Effect<boolean> | undefined;
+        /** The messages sent into this turn as prompts of their own (`descriptor.steerByPrompt`). */
+        readonly steers?: AcpPromptSteers;
       }
     | undefined;
   /** The newest position the agent has listed, so a later prompt is placed after it. */
@@ -734,6 +741,25 @@ interface AcpSessionContext {
   /** The turn machine and what its commands need (`descriptor.turnMachine`). */
   readonly machine: AcpMachineSession | undefined;
   stopped: boolean;
+}
+
+interface AcpPromptSteers {
+  /** Set once the prompt they steer is written: none may reach the agent ahead of it. */
+  readonly promptSent: Deferred.Deferred<void>;
+  /** Sent and not settled, oldest first. */
+  readonly waiting: Array<{
+    readonly content: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    readonly answer: Deferred.Deferred<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+    readonly resent: boolean;
+  }>;
+  /** False once the turn is settling: a later message waits for the next one. */
+  open: boolean;
+  /** Stop was pressed: nothing more is sent. */
+  stopped: boolean;
+  /** Held while one is on its way out, so Stop's cancel never gets ahead of it. */
+  readonly writing: Semaphore.Semaphore;
+  /** What the replies so far used, for a turn that fails after one of them. */
+  usage: EffectAcpSchema.Usage | null | undefined;
 }
 
 type AcpTurnCompletedPayload = Extract<ProviderRuntimeEvent, { type: "turn.completed" }>["payload"];
@@ -3675,6 +3701,23 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   payload: params,
                   questions: classified.questions,
                 });
+                const message = classified.messageForAnswers?.(answers);
+                if (message !== undefined && !(yield* sendAnswerInWords(ctx, message))) {
+                  yield* offerRuntimeEvent({
+                    type: "runtime.warning",
+                    ...(yield* makeEventStamp()),
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    ...(ctx?.activeTurnId !== undefined ? { turnId: ctx.activeTurnId } : {}),
+                    payload: {
+                      message:
+                        classified.questions.length === 1
+                          ? `${descriptor.presentation.displayName} did not get your answer. Send it as a message.`
+                          : `${descriptor.presentation.displayName} did not get your answers. Send them as a message.`,
+                    },
+                  });
+                  return { action: "cancel" as const };
+                }
                 return classified.responseForAnswers(answers);
               }
               const elicitation = mcpElicitationPrompt({
@@ -3967,6 +4010,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   requestId: ApprovalRequestId.make(crypto.randomUUID()),
                   permissionRequest,
                   updatedFromToolCall: false,
+                  opened: false,
+                  // The agent withdrew the request: no card may open for it.
+                  interrupted: false,
                 };
                 const cardMetadataSource = () =>
                   card.updatedFromToolCall ? ("update" as const) : ("request" as const);
@@ -4073,6 +4119,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                               : {}),
                           }
                         : undefined;
+                    if (card.interrupted) return;
+                    card.opened = true;
                     yield* offerRuntimeEvent(
                       makeAcpRequestOpenedEvent({
                         stamp: yield* makeEventStamp(),
@@ -4166,6 +4214,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           permissionRequest: withdrawnPermissionRequest,
                         }),
                       );
+                      if (card.interrupted) return;
+                      card.opened = false;
                       card.requestId = ApprovalRequestId.make(crypto.randomUUID());
                       pendingApprovals.set(card.requestId, {
                         decision,
@@ -4179,6 +4229,25 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 // Gone however the wait ends (an interrupted handler included),
                 // or the quiet watch would hold the agent's turn open forever.
                 const resolved = yield* Deferred.await(decision).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.gen(function* () {
+                      card.interrupted = true;
+                      const { opened, requestId, permissionRequest: asked } = card;
+                      // Settled too, so a card being asked again stops there.
+                      yield* Deferred.succeed(decision, "cancel");
+                      if (!opened) return;
+                      yield* offerRuntimeEvent(
+                        makeAcpRequestResolvedEvent({
+                          stamp: yield* makeEventStamp(),
+                          provider: PROVIDER,
+                          threadId: input.threadId,
+                          turnId: yield* Deferred.await(shown),
+                          requestId: RuntimeRequestId.make(requestId),
+                          permissionRequest: asked,
+                        }),
+                      );
+                    }),
+                  ),
                   Effect.ensuring(
                     Effect.suspend(() => {
                       pendingApprovals.delete(card.requestId);
@@ -6668,6 +6737,142 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         });
       });
 
+    /**
+     * Sends a message into the running turn as another prompt
+     * (`descriptor.steerByPrompt`), and returns once it is written. False
+     * when the turn takes no more, and a failure when the agent went away
+     * before it took the message; the turn then settles without it.
+     */
+    const sendSteerPrompt = (
+      ctx: AcpSessionContext,
+      steers: AcpPromptSteers | undefined,
+      content: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+      resent = false,
+    ): Effect.Effect<boolean, EffectAcpErrors.AcpError> =>
+      Effect.gen(function* () {
+        const steerByPrompt = descriptor.steerByPrompt;
+        if (steerByPrompt === undefined || steers === undefined) return false;
+        const answer = yield* Deferred.make<
+          EffectAcpSchema.PromptResponse,
+          EffectAcpErrors.AcpError
+        >();
+        const sent = yield* Deferred.make<void>();
+        yield* Deferred.await(steers.promptSent);
+        return yield* steers.writing.withPermit(
+          Effect.gen(function* () {
+            if (!steers.open || steers.stopped) return false;
+            const steer = { content, answer, resent };
+            steers.waiting.push(steer);
+            yield* ctx.acp
+              .prompt(
+                { prompt: [...content], _meta: { ...steerByPrompt.meta } },
+                Deferred.succeed(sent, undefined).pipe(Effect.asVoid),
+              )
+              .pipe(
+                Effect.onExit((exit) => Deferred.done(answer, exit)),
+                Effect.ignoreCause({ log: false }),
+                Effect.forkIn(ctx.scope),
+              );
+            const early = yield* Effect.raceFirst(
+              Deferred.await(sent),
+              Effect.exit(Deferred.await(answer)),
+            );
+            if (early === undefined || (yield* Deferred.isDone(sent))) return true;
+            // Answered before it counts as written: only the agent's own
+            // answer says that it took the message.
+            if (Exit.isSuccess(early) || isAcpRequestError(Cause.squash(early.cause))) return true;
+            const at = steers.waiting.indexOf(steer);
+            if (at !== -1) steers.waiting.splice(at, 1);
+            return yield* Effect.failCause(early.cause);
+          }),
+        );
+      });
+
+    /**
+     * Tells the agent an answer its question form can't carry, ahead of the
+     * form's reply. False when the running turn did not take it.
+     */
+    const sendAnswerInWords = (ctx: AcpSessionContext | undefined, text: string) =>
+      Effect.gen(function* () {
+        const steerByPrompt = descriptor.steerByPrompt;
+        if (ctx === undefined || steerByPrompt === undefined) return false;
+        if (!steerByPrompt.supported(yield* ctx.acp.getInitializeResult)) return false;
+        const taken = yield* sendSteerPrompt(ctx, ctx.openPrompt?.steers, [
+          { type: "text", text },
+        ]).pipe(
+          Effect.orElseSucceed(() => false),
+          Effect.timeoutOption(ACP_STEER_DELIVERY_TIMEOUT),
+        );
+        return Option.getOrElse(taken, () => false);
+      });
+
+    /**
+     * A turn's prompt with the messages sent into it: answered once each of
+     * them is, also after one failed, so nothing the agent still says lands
+     * outside the turn. One the turn never took goes again, and one that
+     * started a turn of the agent's own keeps this turn open until that ends.
+     */
+    const promptWithSteers = (
+      ctx: AcpSessionContext,
+      steers: AcpPromptSteers,
+      payload: Parameters<AcpSessionRuntimeShape["prompt"]>[0],
+    ) =>
+      Effect.gen(function* () {
+        const steerByPrompt = descriptor.steerByPrompt!;
+        type Answer = Exit.Exit<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+        const turn: {
+          failed?: Cause.Cause<EffectAcpErrors.AcpError>;
+          result?: EffectAcpSchema.PromptResponse;
+        } = {};
+        const settle = (answer: Answer) => {
+          if (Exit.isFailure(answer)) {
+            turn.failed ??= answer.cause;
+            return;
+          }
+          steers.usage = addPromptUsage(steers.usage, answer.value.usage);
+          turn.result = { ...answer.value, ...(steers.usage ? { usage: steers.usage } : {}) };
+        };
+        settle(
+          yield* Effect.exit(
+            ctx.acp.prompt(
+              payload,
+              Deferred.succeed(steers.promptSent, undefined).pipe(Effect.asVoid),
+            ),
+          ),
+        );
+        // A prompt that failed unwritten still lets go of the ones behind it.
+        if (turn.failed) yield* Deferred.succeed(steers.promptSent, undefined);
+        while (true) {
+          const steer = steers.waiting.shift();
+          if (steer === undefined) {
+            // In the same step as the check above, so none slips in between.
+            steers.open = false;
+            return turn.failed ? yield* Effect.failCause(turn.failed) : turn.result!;
+          }
+          const answer = yield* Effect.exit(Deferred.await(steer.answer));
+          if (Exit.isSuccess(answer)) {
+            if (!steerByPrompt.joinedTurn(answer.value)) settle(answer);
+            continue;
+          }
+          const error = Cause.findErrorOption(answer.cause);
+          if (steer.resent || Option.isNone(error) || !steerByPrompt.undelivered(error.value)) {
+            settle(answer);
+            continue;
+          }
+          if (turn.failed || turn.result?.stopReason === "cancelled") continue;
+          // Not sent when Stop was pressed.
+          const again = yield* Effect.exit(sendSteerPrompt(ctx, steers, steer.content, true));
+          if (Exit.isFailure(again)) settle(Exit.failCause(again.cause));
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.suspend(() => {
+            steers.open = false;
+            return Deferred.succeed(steers.promptSent, undefined);
+          }),
+        ),
+      );
+
     const startTurn = (
       ctx: AcpSessionContext,
       input: Parameters<AcpAdapterShape["sendTurn"]>[0],
@@ -6712,6 +6917,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           closed: yield* Deferred.make<void>(),
           suggestNextMessage,
           suggestionReady: input.suggestionReady,
+          ...(descriptor.steerByPrompt !== undefined
+            ? {
+                steers: {
+                  promptSent: yield* Deferred.make<void>(),
+                  waiting: [],
+                  open: true,
+                  stopped: false,
+                  writing: yield* Semaphore.make(1),
+                  usage: undefined,
+                } satisfies AcpPromptSteers,
+              }
+            : {}),
         };
         ctx.openPrompt = prompt;
         resetTurnState(ctx);
@@ -6753,11 +6970,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ? tokenTelemetry.value.captureConsent()
             : null;
           const promptMeta = descriptor.promptMeta?.(turnId);
+          const promptPayload = {
+            prompt: promptParts,
+            ...(promptMeta ? { _meta: { ...promptMeta } } : {}),
+          };
           const exit = yield* Effect.exit(
-            ctx.acp.prompt({
-              prompt: promptParts,
-              ...(promptMeta ? { _meta: { ...promptMeta } } : {}),
-            }),
+            prompt.steers === undefined
+              ? ctx.acp.prompt(promptPayload)
+              : promptWithSteers(ctx, prompt.steers, promptPayload),
           );
           // Deltas travel through the notification fiber; make sure every one
           // queued before the prompt returned is out before the turn closes.
@@ -6869,8 +7089,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             turnId,
             payload: promptFailurePayload(ctx, failure),
           });
-          // No result, so no tokens; a running cost the agent reported still counts.
-          yield* settleTurnUsage(ctx, turnId, resolvedModel, null);
+          // The prompt has no result, so no tokens, unless an earlier reply of
+          // this turn had one; a running cost the agent reported still counts.
+          yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotalsOf(prompt.steers?.usage));
         }).pipe(
           Effect.ensuring(
             Effect.gen(function* () {
@@ -6943,6 +7164,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* postTurnEvent(ctx, { type: "stopRequested" });
           return;
         }
+        const steers = ctx.openPrompt?.steers;
+        if (steers !== undefined) {
+          steers.stopped = true;
+          // One already on its way goes first: behind the cancel, the agent
+          // would take it for new work.
+          yield* steers.writing
+            .withPermit(Effect.void)
+            .pipe(Effect.timeoutOption(ACP_STEER_WRITE_GRACE));
+        }
         yield* Effect.ignore(
           ctx.acp.cancel.pipe(
             Effect.mapError((error) =>
@@ -6972,66 +7202,104 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
     /**
      * A message sent mid-turn, added to the running turn: by the agent's own
-     * steer (`descriptor.steer`), or as another prompt (`turnMachine`).
+     * steer (`descriptor.steer`), or as another prompt (`steerByPrompt`,
+     * `turnMachine`).
      */
-    const steerTurn: AcpAdapterShape["steerTurn"] = descriptor.steer
-      ? (input) =>
-          Effect.gen(function* () {
-            const ctx = yield* requireSession(input.threadId);
-            const turnId = ctx.activeTurnId;
-            const sessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
-            if (turnId === undefined) {
-              return yield* steerRejectedError(
-                PROVIDER,
-                descriptor.presentation.displayName,
-                "no-active-turn",
+    const steerTurn: AcpAdapterShape["steerTurn"] =
+      descriptor.steer || descriptor.steerByPrompt
+        ? (input) =>
+            Effect.gen(function* () {
+              const ctx = yield* requireSession(input.threadId);
+              const turnId = ctx.activeTurnId;
+              const sessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
+              if (turnId === undefined) {
+                return yield* steerRejectedError(
+                  PROVIDER,
+                  descriptor.presentation.displayName,
+                  "no-active-turn",
+                );
+              }
+              if (turnId !== input.expectedTurnId || !sessionId) {
+                return yield* new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "turn/steer",
+                  detail: `Expected active turn '${input.expectedTurnId}' but ${descriptor.presentation.displayName} is running '${turnId}'.`,
+                });
+              }
+              const text = input.input?.trim() ?? "";
+              const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
+              const content = yield* promptContent(
+                ctx,
+                text.length > 0 ? text : undefined,
+                input.attachments,
+                "turn/steer",
               );
-            }
-            if (turnId !== input.expectedTurnId || !sessionId) {
-              return yield* new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "turn/steer",
-                detail: `Expected active turn '${input.expectedTurnId}' but ${descriptor.presentation.displayName} is running '${turnId}'.`,
-              });
-            }
-            const text = input.input?.trim() ?? "";
-            const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
-            const content = yield* promptContent(
-              ctx,
-              text.length > 0 ? text : undefined,
-              input.attachments,
-              "turn/steer",
-            );
-            // The text of every block: a file travels as a note naming its path.
-            const steerText = content
-              .flatMap((block) => (block.type === "text" ? [block.text] : []))
-              .join("\n\n");
-            ctx.pendingNativeSuggestion = undefined;
-            yield* descriptor.steer!({ acp: ctx.acp, sessionId, text: steerText, content }).pipe(
-              Effect.mapError((cause) =>
-                mapAcpToAdapterError(PROVIDER, input.threadId, "turn/steer", cause),
-              ),
-            );
-            if (userMessageText.length > 0) {
-              pushRecentMessage(ctx, "user", userMessageText);
-            }
-            if (input.suggestNextMessage === true) {
-              ctx.activeTurnSuggestNextMessage = true;
-              ctx.continuationSuggestion = { ready: input.suggestionReady };
-              if (ctx.openPrompt?.turnId === turnId) {
-                ctx.openPrompt.suggestNextMessage = true;
-                ctx.openPrompt.suggestionReady = input.suggestionReady;
+              // The text of every block: a file travels as a note naming its path.
+              const steerText = content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("\n\n");
+              ctx.pendingNativeSuggestion = undefined;
+              if (descriptor.steerByPrompt) {
+                const steerByPrompt = descriptor.steerByPrompt;
+                // Only words can join a running turn; the rest waits for the next one.
+                const taken =
+                  steerByPrompt.supported(yield* ctx.acp.getInitializeResult) &&
+                  content.every((block) => block.type === "text") &&
+                  !steerByPrompt.waitsForTurn(steerText) &&
+                  !steerByPrompt.waitsForTurn(userMessageText)
+                    ? yield* sendSteerPrompt(ctx, ctx.openPrompt?.steers, content).pipe(
+                        Effect.mapError((cause) =>
+                          mapAcpToAdapterError(PROVIDER, input.threadId, "turn/steer", cause),
+                        ),
+                        Effect.timeoutOption(ACP_STEER_DELIVERY_TIMEOUT),
+                      )
+                    : Option.some(false);
+                if (Option.isNone(taken)) {
+                  return yield* new ProviderAdapterRequestError({
+                    provider: PROVIDER,
+                    method: "turn/steer",
+                    detail: `${descriptor.presentation.displayName} did not accept this message in time.`,
+                  });
+                }
+                if (!taken.value) {
+                  return yield* steerRejectedError(
+                    PROVIDER,
+                    descriptor.presentation.displayName,
+                    "turn-finishing",
+                  );
+                }
+              } else {
+                yield* descriptor.steer!({
+                  acp: ctx.acp,
+                  sessionId,
+                  text: steerText,
+                  content,
+                }).pipe(
+                  Effect.mapError((cause) =>
+                    mapAcpToAdapterError(PROVIDER, input.threadId, "turn/steer", cause),
+                  ),
+                );
               }
-              if (ctx.agentTurn?.turnId === turnId) {
-                ctx.agentTurn.suggestNextMessage = true;
-                ctx.agentTurn.suggestionReady = input.suggestionReady;
+              if (userMessageText.length > 0) {
+                pushRecentMessage(ctx, "user", userMessageText);
               }
-            }
-            return { threadId: input.threadId, turnId, resumeCursor: ctx.session.resumeCursor };
-          })
-      : descriptor.turnMachine?.steer === true
-        ? steerTurnByMachine
-        : undefined;
+              if (input.suggestNextMessage === true) {
+                ctx.activeTurnSuggestNextMessage = true;
+                ctx.continuationSuggestion = { ready: input.suggestionReady };
+                if (ctx.openPrompt?.turnId === turnId) {
+                  ctx.openPrompt.suggestNextMessage = true;
+                  ctx.openPrompt.suggestionReady = input.suggestionReady;
+                }
+                if (ctx.agentTurn?.turnId === turnId) {
+                  ctx.agentTurn.suggestNextMessage = true;
+                  ctx.agentTurn.suggestionReady = input.suggestionReady;
+                }
+              }
+              return { threadId: input.threadId, turnId, resumeCursor: ctx.session.resumeCursor };
+            })
+        : descriptor.turnMachine?.steer === true
+          ? steerTurnByMachine
+          : undefined;
 
     const respondToRequest: AcpAdapterShape["respondToRequest"] = (threadId, requestId, decision) =>
       Effect.gen(function* () {
@@ -8000,7 +8268,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         ...(descriptor.earlySessionStart
           ? { earlySessionStart: descriptor.earlySessionStart }
           : {}),
-        ...(descriptor.steer || descriptor.turnMachine?.steer === true
+        ...(descriptor.steer || descriptor.steerByPrompt || descriptor.turnMachine?.steer === true
           ? { activeTurnSteering: "supported" as const }
           : {}),
         get nativeThreadFork(): "supported" | "unsupported" {

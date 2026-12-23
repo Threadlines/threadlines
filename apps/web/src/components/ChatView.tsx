@@ -123,6 +123,7 @@ import { getPickerModelName } from "./chat/providerIconUtils";
 import { workflowRunsAsShown } from "./chat/workflowRunView";
 import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
 import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
+import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
 import { hasAgentRecords } from "@threadlines/shared/threadParticipants";
 import {
   buildOwnAgentLabels,
@@ -7962,7 +7963,10 @@ export default function ChatView(props: ChatViewProps) {
             goal: {
               threadId,
               objective: optimisticObjective,
-              status: input.status ?? currentGoal?.status ?? "active",
+              // Setting a goal that stopped at its limit starts it again.
+              status:
+                input.status ??
+                (goalEndedByLimit(currentGoal) ? "active" : (currentGoal?.status ?? "active")),
               tokenBudget:
                 input.tokenBudget !== undefined
                   ? input.tokenBudget

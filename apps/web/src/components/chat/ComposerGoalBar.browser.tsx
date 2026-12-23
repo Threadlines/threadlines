@@ -70,6 +70,25 @@ describe("ComposerGoalBar", () => {
     expect(page.getByText("12k").elements()).toHaveLength(0);
   });
 
+  it("shows a goal its own limit ended as stopped, with Claude's reason and a way to set it again", async () => {
+    const stopped = goal({
+      status: "complete",
+      endedByLimit: true,
+      checks: 20,
+      lastCheck: "The 20-turn limit ended it. Two tests still fail.",
+    });
+    const { onOpenEditor } = renderBar({ driver: "claudeAgent", goal: stopped });
+    await expect.element(page.getByText("Stopped at its limit")).toBeVisible();
+    await expect.element(page.getByText("Two tests still fail.")).toBeVisible();
+    expect(document.querySelector("[data-goal-complete]")).toBeNull();
+    await page.getByRole("button", { name: "Edit goal" }).click();
+    expect(onOpenEditor).toHaveBeenCalledWith("objective");
+
+    const { onSetGoal } = renderBar({ driver: "claudeAgent", goal: stopped, editorOpen: true });
+    await page.getByRole("button", { name: "Update goal" }).click();
+    expect(onSetGoal).toHaveBeenCalledWith({ objective: stopped.objective, status: "active" });
+  });
+
   it("shows Claude's last evaluator verdict inside the expanded editor and validates clear words", async () => {
     const { onSetGoal } = renderBar({
       driver: "claudeAgent",

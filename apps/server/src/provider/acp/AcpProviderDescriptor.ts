@@ -164,6 +164,31 @@ export type AcpElicitationFormResponse =
 export interface AcpElicitationQuestions {
   readonly questions: ReadonlyArray<UserInputQuestion>;
   readonly responseForAnswers: (answers: ProviderUserInputAnswers) => AcpElicitationFormResponse;
+  /**
+   * What the answers say that the form has no field for (fx takes only its
+   * own choices, so not words the user typed). Sent to the running turn just
+   * before the response (`steerByPrompt`).
+   */
+  readonly messageForAnswers?: (answers: ProviderUserInputAnswers) => string | undefined;
+}
+
+/**
+ * An agent that takes a message mid-turn as another `session/prompt`, marked
+ * as a steer (fx). The prompt it steers is answered first. A steer the turn
+ * took is answered with it; one that came too late is refused, or runs as a
+ * turn of its own, and the thread's turn stays open for that.
+ */
+export interface AcpSteerByPrompt {
+  /** The steer prompt's `_meta`. */
+  readonly meta: NonNullable<EffectAcpSchema.PromptRequest["_meta"]>;
+  /** Whether this version steers, from its `initialize` answer. */
+  readonly supported: (initialized: EffectAcpSchema.InitializeResponse | undefined) => boolean;
+  /** Words the agent refuses mid-turn (some of its own commands): they wait for the turn to end. */
+  readonly waitsForTurn: (text: string) => boolean;
+  /** Whether a steer's answer is the running turn's, not one of a turn it started. */
+  readonly joinedTurn: (response: EffectAcpSchema.PromptResponse) => boolean;
+  /** Whether a steer failed because the turn never took it, so it can go again. */
+  readonly undelivered: (error: EffectAcpErrors.AcpError) => boolean;
 }
 
 /**
@@ -789,6 +814,8 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     readonly text: string;
     readonly content: ReadonlyArray<EffectAcpSchema.ContentBlock>;
   }) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  /** As `steer`, for an agent that takes the message as another prompt. */
+  readonly steerByPrompt?: AcpSteerByPrompt;
   /** Turns run on the turn machine (`AcpTurnMachineOptions`); `steer` and `agentTurns` don't apply. */
   readonly turnMachine?: AcpTurnMachineOptions;
   /** Subagents launched by a tool call, read from the agent's own records. */
