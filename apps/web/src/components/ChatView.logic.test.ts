@@ -721,6 +721,12 @@ describe("automaticSwitchForDraft", () => {
       follows: undefined,
     },
     {
+      name: "moves made on the computer the chat came from",
+      messages: twoMoves.map((message) => ({ ...message, imported: true as const })),
+      draft: "b",
+      follows: undefined,
+    },
+    {
       name: "a restart that followed the move",
       messages: [...twoMoves, { ...sent("4", "c"), trigger: "serverRestart" }],
       draft: "a",

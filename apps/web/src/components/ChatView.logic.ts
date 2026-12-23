@@ -2029,7 +2029,10 @@ export function automaticSwitchForDraft(
   /** The latest message when the draft last followed. A pick made since then stays. */
   followedId?: MessageId,
 ): ModelSelection | undefined {
-  const sent = messages.filter((message) => message.role === "user" && message.notSent !== true);
+  // Messages that moved here with the chat name accounts of the computer it left.
+  const sent = messages.filter(
+    (message) => message.role === "user" && message.notSent !== true && message.imported !== true,
+  );
   const latest = sent.at(-1)?.agentModels?.primary?.modelSelection;
   if (!latest || latest.instanceId === draftInstanceId) return undefined;
   // A cancelled handoff gives the draft back the pick it left, to go on from there.

@@ -54,7 +54,8 @@ retry in a moment instead of moving the thread.
 
 Threadlines goes down the list and uses the first backup that has room. The new agent starts
 from a recap of the thread, as when you pick another provider yourself, so some detail of the
-earlier work can be lost. The transcript marks the message **Automatic switch to a backup**.
+earlier work can be lost. That recap goes to the backup's provider, which may be a different
+company. The transcript marks the message **Automatic switch to a backup**.
 
 - **Which threads move.** Only a thread on an account you listed as a backup or chose under
   **Switch accounts automatically**. An account in the second list also moves a thread before

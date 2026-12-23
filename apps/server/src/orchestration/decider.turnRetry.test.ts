@@ -1252,7 +1252,21 @@ describe("decider continue at reset", () => {
       }),
     );
 
-    it("never takes a second entry for a login this chain already used", async () => {
+    /** The same chat, whose messages came with it from another computer. */
+    const movedHere = makeReadModel({
+      ...makeThread(),
+      session: null,
+      messages: makeThread().messages.map((message) => ({
+        ...message,
+        imported: true as const,
+        sentFrom: { kind: "computer" as const, place: "here" as const },
+      })),
+    });
+
+    it.each([
+      ["a chat", stamped],
+      ["a chat that moved here", movedHere],
+    ])("never gives %s a second entry for a login its chain used", async (_name, chat) => {
       const twin = ProviderInstanceId.make("claude-twin");
       const { providers, ...rest } = routing(50);
       const snapshot: UsageRoutingSnapshot = {
@@ -1261,7 +1275,7 @@ describe("decider continue at reset", () => {
         backups: [original],
         providers: [...providers, { ...providers[0]!, instanceId: twin }],
       };
-      const armed = await run(stamped, limitHit(false), snapshot);
+      const armed = await run(chat, limitHit(false), snapshot);
       const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
       const moved = await run(armed.readModel, attempt, snapshot);
       const again = limitHit(false, "2026-01-01T00:00:08.000Z");

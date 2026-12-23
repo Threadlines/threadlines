@@ -619,7 +619,7 @@ function attempted(
       continue;
     }
     // One a move brought names accounts of the computer it left.
-    if (message.imported === true) return [...used];
+    if (message.imported === true) return everyEntry();
     const stamp = message.agentModels?.[roomAgentKey(null)];
     const instanceId = stamp?.modelSelection.instanceId;
     if (!instanceId && switched) return null;

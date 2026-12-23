@@ -2140,7 +2140,7 @@ const ROWS = [
     parent: "threads.keepingGoing",
     title: "Continue on another provider",
     about:
-      "When no account of a thread's own provider has usage left, the thread goes on with the first of these that has room, starting from a recap.",
+      "When no account of a thread's own provider has usage left, the thread goes on with the first of these that has room. A recap of the conversation goes to that provider, which may be a different company.",
     keywords: ["backup", "fallback", "usage limit", "switch provider", "recap"],
     scope: "computer",
     widensAgents: true,
