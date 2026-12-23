@@ -57,6 +57,8 @@ const HISTORY_INTERVAL_MS = 15 * 60_000;
 const HISTORY_LIVE_INTERVAL_MS = 2 * 60_000;
 /** How many lines of a step's log are asked for at once. */
 const LOG_LINES = Math.min(200, CI_LOG_MAX_LINES);
+/** Short, so a branch pushed just now is there when the list opens. */
+const REFS_STALE_TIME_MS = 10_000;
 
 export type CiErrorReason = CiServiceError["reason"];
 
@@ -120,6 +122,8 @@ export const ciQueryKeys = {
   log: (source: CiSource, runId: string, jobId: string, stepNumber: number | null) =>
     ["ci", "log", ciSourceKey(source), source.environmentId, runId, jobId, stepNumber] as const,
   workflows: (repositoryKey: string) => ["ci", "workflows", repositoryKey] as const,
+  refs: (source: CiSource, query: string) =>
+    ["ci", "refs", ciSourceKey(source), source.environmentId, query] as const,
   histories: (repositoryKey: string) => ["ci", "history", repositoryKey] as const,
   history: (repositoryKey: string, workflowId: string) =>
     [...ciQueryKeys.histories(repositoryKey), workflowId] as const,
@@ -427,6 +431,21 @@ export function ciWorkflowsQueryOptions(repository: CiRepositoryEntry) {
       ),
     retry: false,
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Branches and tags with `query` in their name; an empty one lists the first of each. */
+export function ciRefsQueryOptions(source: CiSource, query: string) {
+  return queryOptions({
+    queryKey: ciQueryKeys.refs(source, query),
+    queryFn: () =>
+      ensureEnvironmentApi(source.environmentId).ci.refs({
+        ...source.repository,
+        ...(query === "" ? {} : { query }),
+      }),
+    retry: false,
+    staleTime: REFS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }

@@ -1852,6 +1852,8 @@ const CiRpcLayer = WsCiRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.ciJobLog, ci.jobLog(input), aggregate),
       [WS_METHODS.ciWorkflows]: (input) =>
         observeRpcEffect(WS_METHODS.ciWorkflows, ci.workflows(input), aggregate),
+      [WS_METHODS.ciRefs]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRefs, ci.refs(input), aggregate),
       [WS_METHODS.ciDispatch]: (input) =>
         observeRpcEffect(WS_METHODS.ciDispatch, ci.dispatch(input), aggregate),
       [WS_METHODS.ciRunAction]: (input) =>
