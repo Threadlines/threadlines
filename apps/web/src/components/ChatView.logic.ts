@@ -2006,6 +2006,12 @@ export function deriveProviderSendPreflight(input: {
     return null;
   }
 
+  // Not checked yet: the placeholder can say "not installed" of an agent that
+  // is (Codex), and holding the message would claim that. The send finds out.
+  if (provider.statusReason === "provider_probe_pending") {
+    return null;
+  }
+
   const availability = getModelPickerProviderAvailability(provider);
   // A CLI that cannot start already has the composer's status notice, which
   // leads to the reinstall; holding the message would add nothing to do here.

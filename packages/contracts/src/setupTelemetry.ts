@@ -2,6 +2,15 @@ import * as Schema from "effect/Schema";
 
 const Step = Schema.Literals(["agents", "connect", "folder"]);
 
+/** The suggested first messages, by name. */
+const FirstChatSuggestion = Schema.Literals([
+  "what_can_you_help_with",
+  "suggest_coding_project",
+  "explain_project",
+  "review_recent_changes",
+]);
+export type FirstChatSuggestion = typeof FirstChatSuggestion.Type;
+
 export const SetupTelemetryEvent = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("step_shown"),
@@ -9,6 +18,8 @@ export const SetupTelemetryEvent = Schema.Union([
     isFirstRun: Schema.Boolean,
     anyAgentFound: Schema.Boolean,
     anyAgentReady: Schema.Boolean,
+    /** A turned-on agent had not been checked yet, so "found" and "ready" may still change. */
+    agentsStillChecking: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("finished"),
@@ -17,5 +28,23 @@ export const SetupTelemetryEvent = Schema.Union([
     connectSkipped: Schema.Boolean,
   }),
   Schema.Struct({ kind: Schema.Literal("dismissed"), step: Step }),
+  // From setup to the first message: what happens in the first chat. Which
+  // step, never the words.
+  Schema.Struct({
+    kind: Schema.Literal("first_chat_shown"),
+    destination: Schema.Literals(["folder", "general_chat"]),
+    agents: Schema.Literals(["ready", "checking", "none"]),
+  }),
+  Schema.Struct({ kind: Schema.Literal("first_chat_typing_started") }),
+  Schema.Struct({
+    kind: Schema.Literal("first_chat_suggestion_clicked"),
+    suggestion: FirstChatSuggestion,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("first_chat_message_held"),
+    reason: Schema.Literals(["notInstalled", "notAuthenticated"]),
+    otherAgentReady: Schema.Boolean,
+  }),
+  Schema.Struct({ kind: Schema.Literal("first_chat_message_failed") }),
 ]);
 export type SetupTelemetryEvent = typeof SetupTelemetryEvent.Type;

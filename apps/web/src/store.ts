@@ -4670,6 +4670,28 @@ export function selectBootstrapCompleteForActiveEnvironment(state: AppState): bo
   return selectEnvironmentState(state, state.activeEnvironmentId).bootstrapComplete;
 }
 
+/**
+ * True once `environmentId` has loaded and no thread on any computer has a
+ * message from the user. Threads alone don't count: starting Threadlines from
+ * a folder opens an empty one there.
+ */
+export function selectIsFirstChat(state: AppState, environmentId: EnvironmentId | null): boolean {
+  return (
+    environmentId !== null &&
+    state.environmentStateById[environmentId]?.bootstrapComplete === true &&
+    !selectHasUserMessage(state)
+  );
+}
+
+/** Whether any thread on any computer has a message from the user. */
+export function selectHasUserMessage(state: AppState): boolean {
+  return Object.values(state.environmentStateById).some((environment) =>
+    environment.threadIds.some(
+      (threadId) => environment.sidebarThreadSummaryById[threadId]?.latestUserMessageAt != null,
+    ),
+  );
+}
+
 export function selectProjectByRef(
   state: AppState,
   ref: ScopedProjectRef | null | undefined,

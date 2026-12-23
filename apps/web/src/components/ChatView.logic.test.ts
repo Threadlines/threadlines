@@ -3563,6 +3563,22 @@ describe("deriveProviderSendPreflight", () => {
     ).toBe("notInstalled");
   });
 
+  it("lets a send through while the instance is still being checked", () => {
+    expect(
+      deriveProviderSendPreflight({
+        instanceId: ProviderInstanceId.make("codex"),
+        providers: [
+          makeProvider({
+            installed: false,
+            status: "warning",
+            auth: { status: "unknown" },
+            statusReason: "provider_probe_pending",
+          }),
+        ],
+      }),
+    ).toBeNull();
+  });
+
   it("offers sign-in for an agent that signs in through the browser", () => {
     // Antigravity has no login command; its Google sign-in runs in the agent.
     expect(
