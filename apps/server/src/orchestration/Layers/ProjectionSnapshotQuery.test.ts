@@ -2032,7 +2032,13 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           ('review', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-requested',
            'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
           ('receipt', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-answered',
-           'Declined request', '{"activityId":"review"}', 1, '2026-01-01T00:00:01.000Z')
+           'Declined request', '{"activityId":"review"}', 1, '2026-01-01T00:00:01.000Z'),
+          ('old-suggestion', 'thread-activity-cap', 'turn-older', 'info',
+           'prompt-suggestion.updated', 'Prompt suggestion', '{"suggestion":"old"}', 0,
+           '2026-01-01T00:00:00.000Z'),
+          ('suggestion', 'thread-activity-cap', 'turn-review', 'info',
+           'prompt-suggestion.updated', 'Prompt suggestion', '{"suggestion":"merge it"}', 2,
+           '2026-01-01T00:00:02.000Z')
       `;
       const withReview = yield* snapshotQuery.getSnapshot();
       const reviewDetail = yield* snapshotQuery.getThreadDetailById(
@@ -2041,8 +2047,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       assert.equal(reviewDetail._tag, "Some");
       if (reviewDetail._tag === "Some") {
         const ids = reviewDetail.value.activities.map((item) => item.id);
-        assert.includeMembers(ids, ["review", "receipt"]);
+        assert.includeMembers(ids, ["review", "receipt", "suggestion"]);
         assert.notInclude(ids, asEventId("old-review"));
+        assert.notInclude(ids, asEventId("old-suggestion"));
         assert.deepEqual(withReview.threads[0]?.activities, reviewDetail.value.activities);
       }
 
