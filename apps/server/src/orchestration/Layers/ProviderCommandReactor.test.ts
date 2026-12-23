@@ -4852,7 +4852,6 @@ describe("ProviderCommandReactor", () => {
             Effect.runSync(Deferred.succeed(release, undefined));
             return pending.harness.drain();
           };
-          onTestFinished(finish);
           await move(pending);
           await Effect.runPromise(Deferred.await(bound).pipe(Effect.timeout("3 seconds")));
           expect((await projectedSession(pending.harness))?.providerInstanceId).toBe(
