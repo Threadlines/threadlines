@@ -292,6 +292,23 @@ describe("selectUsageAccount", () => {
     expect(selected).toEqual({ kind: "selected", instanceId: id("a"), fallback: "usage_stale" });
   });
 
+  it("keeps sending on a long-lived token when the full reading is another login's", () => {
+    const token = makeProvider("a", {
+      weeklyUsed: 100,
+      auth: { type: "longLivedOAuthToken", usageEmail: "other@example.invalid" },
+    });
+
+    const selected = selectUsageAccount({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }],
+      providers: [token],
+      selection: SELECTION,
+      runtimeMode: "full-access",
+    });
+
+    expect(selected).toEqual({ kind: "selected", instanceId: id("a"), fallback: "usage_stale" });
+  });
+
   it("tolerates minor clock skew and provider reset-hour rounding while rejecting invalid timestamps", () => {
     const slightlyAhead = makeProvider("a", {
       accountUsage: {

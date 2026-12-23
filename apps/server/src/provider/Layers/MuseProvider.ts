@@ -240,13 +240,17 @@ export function museAuth(
   account: typeof MuseAccountState.Type | undefined,
   options?: {
     readonly tierName?: string | undefined;
+    readonly subscriptionActive?: boolean | undefined;
     readonly usageCapability?: MuseAuthUsageCapability | undefined;
   },
 ): ServerProviderAuth {
   const tierName = nonEmptyTrimmed(options?.tierName);
-  const capabilities = options?.usageCapability
-    ? { capabilities: { usage: options.usageCapability } }
-    : {};
+  const plan = {
+    ...(options?.subscriptionActive === undefined
+      ? {}
+      : { subscriptionActive: options.subscriptionActive }),
+    ...(options?.usageCapability ? { capabilities: { usage: options.usageCapability } } : {}),
+  };
   switch (account?.state) {
     case "accountLogin": {
       const name = account.label?.trim();
@@ -256,13 +260,13 @@ export function museAuth(
             type: "metaAccount",
             label: tierName ?? "Meta account",
             email: name,
-            ...capabilities,
+            ...plan,
           }
         : {
             status: "authenticated",
             type: "metaAccount",
             label: tierName ?? (name || "Meta account"),
-            ...capabilities,
+            ...plan,
           };
     }
     case "apiKey":
@@ -601,6 +605,7 @@ export const checkMuseProviderStatus = (input: {
     });
     const auth = museAuth(facts.success.account, {
       ...(tierName ? { tierName } : {}),
+      subscriptionActive: usageResult.subscriptionActive,
       ...(usageCapability ? { usageCapability } : {}),
     });
     // The same gate chats use: a sign-in it cannot read stops Muse too.

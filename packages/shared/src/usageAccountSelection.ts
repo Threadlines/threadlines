@@ -16,6 +16,7 @@ import {
   hasPerUseBilling,
   isModelUsageNearLimit,
   readAccountUsageBlock,
+  readsAnotherLogin,
   usageLimitWindowFromMinutes,
   usageResetTimeMs,
   usageScopeHoldsModel,
@@ -451,6 +452,7 @@ export function usageSpent(
   const usage = provider.accountUsage;
   return (
     usage !== undefined &&
+    !readsAnotherLogin(provider) &&
     (readAccountUsageBlock(usage, nowMs).state === "blocked" ||
       usage.limits.some((limit) => Boolean(limit.rateLimitReachedType)) ||
       isModelUsageNearLimit(usage, model.name, nowMs, 100) ||
@@ -480,7 +482,7 @@ export function usageStillSpent(
   nowMs: number,
 ): boolean {
   const usage = provider.accountUsage;
-  if (!usage) return false;
+  if (!usage || readsAnotherLogin(provider)) return false;
   // A window carries its own reset, so an old reading of a full one still counts.
   const { ordinaryUsageAllowed: _refusal, ...windows } = usage;
   if (

@@ -22,6 +22,7 @@ const MODELS: Record<string, string> = {
   acpRegistry: "community-model",
   opencode: "go-model",
   fx: "gateway-model",
+  muse: "muse-model",
 };
 
 /** One login. `used` is its weekly percentage, or null when it reports no usage. */
@@ -122,6 +123,20 @@ const outForMonth = (resetHours: number) =>
       ],
     },
   });
+/** Muse signed in with a Meta account, which has a plan only while a subscription is active. */
+const muse = (subscriptionActive: boolean) =>
+  login("muse", "muse", null, {
+    auth: { status: "authenticated", type: "metaAccount", subscriptionActive },
+  });
+/** A long-lived Claude token whose usage figures come from another login, which is full. */
+const tokenBesideFullLogin = login("claude", "claudeAgent", 100, {
+  auth: {
+    status: "authenticated",
+    type: "longLivedOAuthToken",
+    email: "claude@example.invalid",
+    usageEmail: "other@example.invalid",
+  },
+});
 /** Codex signed in through Google Cloud, which names no account and reports no usage. */
 const onGoogleCloud = login("codex", "codex", null, {
   auth: { status: "authenticated", type: "gcp" },
@@ -266,15 +281,7 @@ describe("selectUsageBackup", () => {
       change: {
         accounts: [{ instanceId: id("codex") }],
         backups: [pick("claude", "claudeAgent")],
-        providers: having(
-          login("claude", "claudeAgent", 100, {
-            auth: {
-              status: "authenticated",
-              email: "claude@example.invalid",
-              usageEmail: "other@example.invalid",
-            },
-          }),
-        ),
+        providers: having(tokenBesideFullLogin),
         current: id("codex"),
       },
       expected: pick("claude", "claudeAgent"),
@@ -305,23 +312,39 @@ describe("selectUsageBackup", () => {
       },
       expected: CARBON,
     },
-    ...["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "env", "fx login"].map((type) => ({
-      name: `never moves to an agent on a gateway billed per use (${type})`,
+    ...[
+      "AI_GATEWAY_API_KEY",
+      "VERCEL_OIDC_TOKEN",
+      "env",
+      "fx login",
+      "GEMINI_API_KEY env",
+      "GOOGLE_API_KEY (environment)",
+      "Gemini API key",
+    ].map((type) => ({
+      name: `never moves to fx billed per use (${type})`,
       change: {
         backups: [pick("fx", "fx"), CARBON],
         providers: having(login("fx", "fx", null, { auth: { status: "authenticated", type } })),
       },
       expected: CARBON,
     })),
-    {
-      name: "moves to an agent signed in to a plan",
+    ...["chatgpt_subscription", "Google AI Ultra"].map((type) => ({
+      name: `moves to fx signed in to a plan (${type})`,
       change: {
         backups: [pick("fx", "fx"), CARBON],
-        providers: having(
-          login("fx", "fx", null, { auth: { status: "authenticated", type: "chatgpt" } }),
-        ),
+        providers: having(login("fx", "fx", null, { auth: { status: "authenticated", type } })),
       },
       expected: pick("fx", "fx"),
+    })),
+    {
+      name: "never moves to a Meta account without a subscription, which is billed per use",
+      change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(false)) },
+      expected: CARBON,
+    },
+    {
+      name: "moves to a Meta account with a subscription",
+      change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(true)) },
+      expected: pick("muse", "muse"),
     },
     {
       name: "never moves to a login billed per use",
@@ -511,6 +534,11 @@ describe("usageExhausted", () => {
         login("claude-work", "claudeAgent", 20),
       ],
       expected: true,
+    },
+    {
+      name: "is false when the full reading is another login's",
+      providers: [tokenBesideFullLogin, login("claude-work", "claudeAgent", 100)],
+      expected: false,
     },
     {
       name: "is false when the chat's own account is signed out",

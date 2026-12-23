@@ -137,6 +137,21 @@ describe("Muse Code provider snapshot", () => {
     ).toBeUndefined();
   });
 
+  it.each([true, false])("says whether the Meta account pays for a plan (%s)", (active) => {
+    const auth = museAuth(
+      { state: "accountLogin", label: "me@example.com" },
+      { subscriptionActive: active },
+    );
+
+    expect(auth).toEqual({
+      status: "authenticated",
+      type: "metaAccount",
+      label: "Meta account",
+      email: "me@example.com",
+      subscriptionActive: active,
+    });
+  });
+
   it("prefers usage/refresh on experimental hosts and falls back to usage/read on older or rate-limited hosts", async () => {
     const makeHost = (
       experimentalApi: boolean,
@@ -341,5 +356,35 @@ describe("Muse Code provider snapshot", () => {
       { subscriptionActive: true, authoritativeRefresh: true },
     );
     expect(emailLessSwitch.accountUsage).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: "keeps the last answer for the same account",
+      email: "me@example.com",
+      expected: false,
+    },
+    { name: "forgets it for another account", email: "you@example.com", expected: undefined },
+  ])("$name when a check can't tell whether there is a plan", ({ email, expected }) => {
+    const signedIn = (auth: Partial<ServerProvider["auth"]>): ServerProvider => ({
+      instanceId: ProviderInstanceId.make("muse"),
+      driver: ProviderDriverKind.make("muse"),
+      enabled: true,
+      installed: true,
+      version: "1.4.28",
+      status: "ready",
+      auth: { status: "authenticated", type: "metaAccount", ...auth },
+      checkedAt: "2026-10-15T12:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+    });
+
+    const reconciled = reconcileMuseSnapshotAccountUsage(
+      signedIn({ email: "me@example.com", subscriptionActive: false }),
+      signedIn({ email }),
+    );
+
+    expect(reconciled.auth.subscriptionActive).toBe(expected);
   });
 });

@@ -170,6 +170,11 @@ export const ServerProviderAuth = Schema.Struct({
    * other. Never shown.
    */
   accountId: Schema.optional(TrimmedNonEmptyString),
+  /**
+   * Whether the account pays for a plan, for a provider that says so (Muse).
+   * Without one, every request is billed. Unset when it isn't known.
+   */
+  subscriptionActive: Schema.optional(Schema.Boolean),
   capabilities: Schema.optional(ServerProviderAuthCapabilities),
   signInEnds: Schema.optional(ServerProviderSignInEnds),
   supportsChatgptAccountSwitching: Schema.optional(Schema.Boolean),

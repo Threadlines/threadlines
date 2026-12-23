@@ -102,14 +102,17 @@ function mayShareCap(
   });
 }
 
-/** Sign-ins billed per use beyond those the account pool refuses: Google Cloud and AI gateways. */
+/** Sign-ins billed per use beyond those the account pool refuses, such as Google Cloud and AI gateways. */
 export function billedPerUse(provider: ServerProvider): boolean {
   const type = (provider.auth.type ?? "").toLowerCase().replace(/[\s_-]+/gu, "");
   return (
     hasPerUseBilling(provider) ||
+    provider.auth.subscriptionActive === false ||
     /^gcp$|apikey$/u.test(type) ||
-    // fx bills through Vercel's gateway unless its sign-in names one of these plans.
-    (provider.driver === "fx" && !/chatgpt|codex|grok|xai|google|gemini/u.test(type))
+    // fx names where its credential came from. Only these plans aren't billed per use,
+    // and a key for one of them, from anywhere, still is.
+    (provider.driver === "fx" &&
+      (/key|env/u.test(type) || !/chatgpt|codex|grok|xai|google|gemini/u.test(type)))
   );
 }
 
@@ -149,8 +152,7 @@ function withRoom(
   const model = availableModel(target, backup, runtimeMode, { requireUsageVerified: false });
   if (!model) return null;
   // Many providers report no usage. Without a reading of this login that says it is out, try it.
-  const readsAnotherLogin = target.auth.email !== undefined && target.auth.usageEmail !== undefined;
-  return readsAnotherLogin || !usageStillSpent(target, model, nowMs) ? backup : null;
+  return usageStillSpent(target, model, nowMs) ? null : backup;
 }
 
 /** The first listed backup with room, or null when the chat should stay where it is. */

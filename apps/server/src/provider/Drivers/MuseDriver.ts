@@ -135,6 +135,11 @@ function clearNoUsageYetNotice(auth: ServerProvider["auth"]): ServerProvider["au
   return hasOtherCaps ? { ...restAuth, capabilities: otherCaps } : restAuth;
 }
 
+/** Usage of a plan arriving live proves there is one, and that it has been used. */
+function withLivePlanUsage(auth: ServerProvider["auth"]): ServerProvider["auth"] {
+  return { ...clearNoUsageYetNotice(auth), subscriptionActive: true };
+}
+
 /**
  * Reconciles live `usage/changed` updates and probe results for Muse Code:
  * - Never carries subscription usage across sign-out or Meta account changes.
@@ -144,7 +149,8 @@ function clearNoUsageYetNotice(auth: ServerProvider["auth"]): ServerProvider["au
  *   a previous reading across transient refresh failures (`unreachable` /
  *   `rate_limited`), or a previous reading on older Muse builds that only speak
  *   `usage/read`.
- * - Preserves `planType` (`tierName`) when a live `usage/changed` omits it.
+ * - Preserves `planType` (`tierName`) when a live `usage/changed` omits it, and
+ *   `subscriptionActive` when a check can't tell.
  */
 export function reconcileMuseSnapshotAccountUsage(
   previous: ServerProvider,
@@ -164,22 +170,24 @@ export function reconcileMuseSnapshotAccountUsage(
     return next;
   }
 
-  const preserveTierLabel = (auth: ServerProvider["auth"]): ServerProvider["auth"] => {
+  const preservePlan = (auth: ServerProvider["auth"]): ServerProvider["auth"] => {
     const prevLabel = previous.auth.label?.trim();
-    if (
-      prevLabel &&
+    const subscriptionActive = auth.subscriptionActive ?? previous.auth.subscriptionActive;
+    return {
+      ...auth,
+      ...(prevLabel &&
       prevLabel !== "Meta account" &&
       (!auth.label || auth.label === "Meta account")
-    ) {
-      return { ...auth, label: prevLabel };
-    }
-    return auth;
+        ? { label: prevLabel }
+        : {}),
+      ...(subscriptionActive === undefined ? {} : { subscriptionActive }),
+    };
   };
 
   const prevUsage = previous.accountUsage;
   const nextUsage = next.accountUsage;
   if (!prevUsage) {
-    return { ...next, auth: preserveTierLabel(next.auth) };
+    return { ...next, auth: preservePlan(next.auth) };
   }
 
   const prevMs = museUsageTimestampMs(prevUsage);
@@ -197,24 +205,24 @@ export function reconcileMuseSnapshotAccountUsage(
     if (isTransientFailure || isNewerLiveUpdate || !isAuthoritativeEmptyRefresh) {
       return {
         ...next,
-        auth: preserveTierLabel(isNewerLiveUpdate ? clearNoUsageYetNotice(next.auth) : next.auth),
+        auth: preservePlan(isNewerLiveUpdate ? clearNoUsageYetNotice(next.auth) : next.auth),
         accountUsage: prevUsage,
       };
     }
-    return { ...next, auth: preserveTierLabel(next.auth) };
+    return { ...next, auth: preservePlan(next.auth) };
   }
 
   const nextMs = museUsageTimestampMs(nextUsage);
   if (prevMs > nextMs) {
     return {
       ...next,
-      auth: preserveTierLabel(next.auth),
+      auth: preservePlan(next.auth),
       accountUsage: withPreservedMusePlanType(prevUsage, nextUsage),
     };
   }
   return {
     ...next,
-    auth: preserveTierLabel(next.auth),
+    auth: preservePlan(next.auth),
     accountUsage: withPreservedMusePlanType(nextUsage, prevUsage),
   };
 }
@@ -362,7 +370,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
             applied = true;
             return {
               ...current,
-              auth: clearNoUsageYetNotice(current.auth),
+              auth: withLivePlanUsage(current.auth),
               accountUsage,
             };
           });
@@ -381,7 +389,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 ...cachedProbe,
                 snapshot: {
                   ...cachedProbe.snapshot,
-                  auth: clearNoUsageYetNotice(cachedProbe.snapshot.auth),
+                  auth: withLivePlanUsage(cachedProbe.snapshot.auth),
                   accountUsage,
                 },
                 checkedAtMs: yield* Clock.currentTimeMillis,
