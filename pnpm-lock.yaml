@@ -92,7 +92,7 @@ patchedDependencies:
     hash: 57ef3afd01e66bcd1559f29953edc8b30d85e67908de9a7d030cb6b2b18aa63c
     path: patches/@electron__universal@3.0.6.patch
   '@legendapp/list@3.10.0':
-    hash: 37bfd797bdccf35b025eba6bf7b0ea36a4c067afea655c0b962adfba56ccee90
+    hash: f610220eb2d659ddb0ce4ec93e65098740ac717d3ed5990e213a6cf611f75e6b
     path: patches/@legendapp__list@3.10.0.patch
   '@xterm/addon-webgl@0.19.0':
     hash: b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183
@@ -366,7 +366,7 @@ importers:
         version: 5.3.1
       '@legendapp/list':
         specifier: 3.10.0
-        version: 3.10.0(patch_hash=37bfd797bdccf35b025eba6bf7b0ea36a4c067afea655c0b962adfba56ccee90)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: 3.10.0(patch_hash=f610220eb2d659ddb0ce4ec93e65098740ac717d3ed5990e213a6cf611f75e6b)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@lexical/react':
         specifier: ^0.54.0
         version: 0.54.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(yjs@13.6.31)
@@ -8745,7 +8745,7 @@ snapshots:
   '@koromix/koffi-win32-x64@3.3.6':
     optional: true
 
-  '@legendapp/list@3.10.0(patch_hash=37bfd797bdccf35b025eba6bf7b0ea36a4c067afea655c0b962adfba56ccee90)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@legendapp/list@3.10.0(patch_hash=f610220eb2d659ddb0ce4ec93e65098740ac717d3ed5990e213a6cf611f75e6b)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       react: 19.3.1
       use-sync-external-store: 1.7.0(react@19.3.1)
