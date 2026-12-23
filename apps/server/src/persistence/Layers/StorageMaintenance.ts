@@ -48,6 +48,13 @@ export const DELETE_BATCH_SIZE = 25;
 const DIFF_BLOB_DELETE_BATCH_SIZE = 20;
 /** Lightweight metadata rows scanned per yielded page when finding settled turns. */
 const ACTIVITY_SCAN_PAGE_SIZE = 500;
+/** Kinds of a turn's steps that pruning compares with each other. */
+const PRUNED_TURN_KINDS: ReadonlySet<string> = new Set([
+  "tool.started",
+  "tool.updated",
+  "tool.completed",
+  "context-window.updated",
+]);
 /** Minimum stored `payload_json` byte size to inspect for historical `tool.*` compaction. */
 export const COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES = 1_200;
 /** Maximum total estimated payload bytes materialized per compaction batch (~512 KiB). */
@@ -244,6 +251,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
   let payloadByteLengthExpr: string | null = null;
   let loggedCompactDbHint = false;
   let deletedThreadsResumeSequence: number | null = null;
+  let activityCapResumeStreamId: string | null = null;
   let supersededResumeThreadId: string | null = null;
   let compactionResumeThreadId: string | null = null;
   let nextStartStageIndex = 0;
@@ -253,9 +261,21 @@ const makeStorageMaintenance = Effect.gen(function* () {
     readonly createdAt: string;
     readonly activityId: string;
   }
+  interface ActivityKeysetCursor extends NullRowKeysetCursor {
+    readonly eventSequence: number | null;
+  }
+  interface NullRowScanProgress extends NullRowKeysetCursor {
+    readonly newestReadingId: string | null;
+  }
   interface HistoricalRevisitProgress {
     readonly nullFinished: boolean;
     readonly nextSequence: number;
+    readonly newestReadingId: string | null;
+  }
+  interface RateLimitReading {
+    readonly activityId: string;
+    readonly eventSequence: number | null;
+    readonly isRunning: boolean;
   }
   interface TurnScopeRow {
     readonly activityId: string;
@@ -263,6 +283,8 @@ const makeStorageMaintenance = Effect.gen(function* () {
     readonly participantId: string | null;
     readonly sideTurnId: string | null;
     readonly eventSequence: number | null;
+    readonly sequence: number | null;
+    readonly createdAt: string;
   }
   interface ToolGroupAccumulator {
     hasStarted: boolean;
@@ -275,7 +297,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
     readonly historical: boolean;
     readonly minAppliedSequence: number;
     scopeDone: boolean;
-    scopeOffset: number;
+    scopeCursor: ActivityKeysetCursor | null;
     scopeRows: TurnScopeRow[];
     bucketIndex: number;
     phase:
@@ -296,23 +318,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
     completedMediaById: Map<string, ReadonlySet<string>>;
     pendingDeletes: Array<{ readonly activityId: string; readonly deleteMedia: boolean }>;
   }
-  interface InFlightRateLimitResume {
-    readonly threadId: string;
-    readonly minAppliedSequence: number;
-    scanDone: boolean;
-    offset: number;
-    rows: Array<{ readonly activityId: string; readonly isRunning: boolean }>;
-    deleteOffset: number;
-  }
 
   const historicalProgressByThread = new Map<string, HistoricalRevisitProgress>();
-  const supersededNullCursors = new Map<string, NullRowKeysetCursor>();
+  const supersededNullCursors = new Map<string, NullRowScanProgress>();
   const compactionNullCursors = new Map<string, NullRowKeysetCursor>();
   let inFlightTurnResume: InFlightTurnResume | null = null;
-  let inFlightRateLimitResume: InFlightRateLimitResume | null = null;
 
   const clearAllResumeState = () => {
     deletedThreadsResumeSequence = null;
+    activityCapResumeStreamId = null;
     supersededResumeThreadId = null;
     compactionResumeThreadId = null;
     nextStartStageIndex = 0;
@@ -320,7 +334,6 @@ const makeStorageMaintenance = Effect.gen(function* () {
     supersededNullCursors.clear();
     compactionNullCursors.clear();
     inFlightTurnResume = null;
-    inFlightRateLimitResume = null;
   };
 
   const isPastDeadline = (deadlineMillis: number): Effect.Effect<boolean> =>
@@ -365,6 +378,24 @@ const makeStorageMaintenance = Effect.gen(function* () {
         input.limit,
       ],
     );
+  };
+
+  /**
+   * Condition for activity rows after `cursor` in (event_sequence, sequence,
+   * created_at, activity_id) order, where SQLite sorts NULLs first. The lower
+   * bound on `event_sequence` stands outside the tie breaker so SQLite seeks
+   * to it instead of walking every earlier index entry. A cursor on a row from
+   * before `event_sequence` existed has no such bound and still walks them.
+   */
+  const afterActivity = (cursor: ActivityKeysetCursor) => {
+    const afterTie = sql`(created_at > ${cursor.createdAt} OR (created_at = ${cursor.createdAt} AND activity_id > ${cursor.activityId}))`;
+    const afterSequence =
+      cursor.sequence === null
+        ? sql`(sequence IS NOT NULL OR ${afterTie})`
+        : sql`(sequence > ${cursor.sequence} OR (sequence = ${cursor.sequence} AND ${afterTie}))`;
+    return cursor.eventSequence === null
+      ? sql`(event_sequence IS NOT NULL OR ${afterSequence})`
+      : sql`event_sequence >= ${cursor.eventSequence} AND (event_sequence > ${cursor.eventSequence} OR ${afterSequence})`;
   };
 
   const resolvePayloadByteLengthExpr = Effect.gen(function* () {
@@ -926,25 +957,49 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * `MAX_THREAD_ACTIVITIES` per thread. Older turn steps remain in
    * `projection_thread_activities` for `getTurnActivities`.
    */
-  const pruneActivityEventsBeyondCap = (minAppliedSequence: number, deadlineMillis: number) =>
+  const pruneActivityEventsBeyondCap = (
+    minAppliedSequence: number,
+    deadlineMillis: number,
+    ignoreResumeCursor: boolean,
+  ) =>
     Effect.gen(function* () {
-      const overCapThreads = yield* sql<{ readonly threadId: string }>`
-        SELECT stream_id AS "threadId"
-        FROM orchestration_events INDEXED BY idx_orch_events_thread_maintenance
-        WHERE aggregate_kind = 'thread'
-          AND event_type = 'thread.activity-appended'
-        GROUP BY stream_id
-        HAVING COUNT(*) > ${MAX_THREAD_ACTIVITIES}
-        ORDER BY stream_id ASC
-      `;
-
+      const startStreamId = ignoreResumeCursor ? null : activityCapResumeStreamId;
       let deletedEvents = 0;
       let processedThreads = 0;
-      for (const thread of overCapThreads) {
+      let lastStreamId: string | null = null;
+
+      const returnBudgetExhausted = (resumeStreamId: string) => {
+        const advancedResume = !ignoreResumeCursor && resumeStreamId !== startStreamId;
+        if (!ignoreResumeCursor) {
+          activityCapResumeStreamId = resumeStreamId;
+        }
+        return { deletedEvents, hitBudget: true, advancedResume };
+      };
+
+      // Seeks to one thread at a time. Counting every thread's events in one
+      // statement read the whole index, which froze the server for seconds
+      // when the file was not in the page cache.
+      for (;;) {
+        const nextRows: ReadonlyArray<{ readonly threadId: string }> = yield* sql<{
+          readonly threadId: string;
+        }>`
+          SELECT stream_id AS "threadId"
+          FROM orchestration_events INDEXED BY idx_orch_events_thread_maintenance
+          WHERE aggregate_kind = 'thread'
+            AND event_type = 'thread.activity-appended'
+            AND ${lastStreamId === null ? sql`stream_id >= ${startStreamId ?? ""}` : sql`stream_id > ${lastStreamId}`}
+          ORDER BY stream_id ASC
+          LIMIT 1
+        `;
+        const thread = nextRows[0];
+        if (thread === undefined) {
+          break;
+        }
         if (processedThreads > 0 && (yield* isPastDeadline(deadlineMillis))) {
-          return { deletedEvents, hitBudget: true };
+          return returnBudgetExhausted(thread.threadId);
         }
         processedThreads += 1;
+        lastStreamId = thread.threadId;
         const cutoffRows = yield* sql<{ readonly sequence: number }>`
           SELECT sequence
           FROM orchestration_events INDEXED BY idx_orch_events_thread_maintenance
@@ -952,10 +1007,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
             AND stream_id = ${thread.threadId}
             AND event_type = 'thread.activity-appended'
           ORDER BY sequence DESC
-          LIMIT 1 OFFSET ${MAX_THREAD_ACTIVITIES - 1}
+          LIMIT 1 OFFSET ${MAX_THREAD_ACTIVITIES}
         `;
+        yield* Effect.yieldNow;
         const cutoffSequence = cutoffRows[0]?.sequence;
         if (cutoffSequence === undefined) {
+          // No event past the cap.
           continue;
         }
 
@@ -969,7 +1026,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
               WHERE aggregate_kind = 'thread'
                 AND stream_id = ${thread.threadId}
                 AND event_type = 'thread.activity-appended'
-                AND sequence < ${cutoffSequence}
+                AND sequence <= ${cutoffSequence}
                 AND sequence <= ${minAppliedSequence}
               LIMIT ${limit}
             )
@@ -978,10 +1035,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
         );
         deletedEvents += res.deleted;
         if (res.hitBudget) {
-          return { deletedEvents, hitBudget: true };
+          return returnBudgetExhausted(thread.threadId);
         }
       }
-      return { deletedEvents, hitBudget: false };
+      const advancedResume = !ignoreResumeCursor && startStreamId !== null;
+      activityCapResumeStreamId = null;
+      return { deletedEvents, hitBudget: false, advancedResume };
     });
 
   const readActivityMediaKeysBatch = (activityIds: ReadonlyArray<string>) =>
@@ -1040,6 +1099,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
         readonly activeTurnId: string | null;
         readonly sideTurnJson: string | null;
         readonly cursorSequence: number | null;
+        readonly newestReadingId: string | null;
         readonly lastCheckedAt: string | null;
         readonly updatedAt: string;
       }>`
@@ -1047,6 +1107,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           t.thread_id AS "threadId",
           s.active_turn_id AS "activeTurnId",
           t.side_turn AS "sideTurnJson",
+          c.newest_rate_limit_activity_id AS "newestReadingId",
           c.updated_at AS "lastCheckedAt",
           t.updated_at AS "updatedAt",
           c.pruned_through_event_sequence AS "cursorSequence"
@@ -1114,7 +1175,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
               historical: input.historical,
               minAppliedSequence,
               scopeDone: false,
-              scopeOffset: 0,
+              scopeCursor: null,
               scopeRows: [],
               bucketIndex: 0,
               phase: "contextWindow",
@@ -1136,60 +1197,39 @@ const makeStorageMaintenance = Effect.gen(function* () {
               inFlightTurnResume = state;
               advancedResume = true;
             }
-            return { hitBudget: true };
+            return { hitBudget: true, readThrough: state.minAppliedSequence };
           };
 
           if (!state.scopeDone) {
             for (;;) {
-              const page =
-                state.turnId === null
-                  ? yield* sql<TurnScopeRow>`
-                      SELECT
-                        activity_id AS "activityId",
-                        kind,
-                        participant_id AS "participantId",
-                        side_turn_id AS "sideTurnId",
-                        event_sequence AS "eventSequence"
-                      FROM projection_thread_activities
-                      WHERE thread_id = ${state.threadId}
-                        AND turn_id IS NULL
-                        AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
-                        AND kind IN (
-                          'tool.started',
-                          'tool.updated',
-                          'tool.completed',
-                          'context-window.updated'
-                        )
-                      ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
-                      LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.scopeOffset}
-                    `
-                  : yield* sql<TurnScopeRow>`
-                      SELECT
-                        activity_id AS "activityId",
-                        kind,
-                        participant_id AS "participantId",
-                        side_turn_id AS "sideTurnId",
-                        event_sequence AS "eventSequence"
-                      FROM projection_thread_activities
-                      WHERE thread_id = ${state.threadId}
-                        AND turn_id = ${state.turnId}
-                        AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
-                        AND kind IN (
-                          'tool.started',
-                          'tool.updated',
-                          'tool.completed',
-                          'context-window.updated'
-                        )
-                      ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
-                      LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.scopeOffset}
-                    `;
-              state.scopeRows.push(...page);
+              // Continue after the last row read. OFFSET walks every earlier
+              // row again, so each page of a long turn cost more than the last.
+              // The kinds are picked afterwards: no index holds them, so a
+              // filter here could read a whole turn to fill one page.
+              const page: ReadonlyArray<TurnScopeRow> = yield* sql<TurnScopeRow>`
+                SELECT
+                  activity_id AS "activityId",
+                  kind,
+                  participant_id AS "participantId",
+                  side_turn_id AS "sideTurnId",
+                  event_sequence AS "eventSequence",
+                  sequence,
+                  created_at AS "createdAt"
+                FROM projection_thread_activities
+                WHERE thread_id = ${state.threadId}
+                  AND ${state.turnId === null ? sql`turn_id IS NULL` : sql`turn_id = ${state.turnId}`}
+                  AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
+                  AND ${state.scopeCursor === null ? sql`1 = 1` : afterActivity(state.scopeCursor)}
+                ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                LIMIT ${ACTIVITY_SCAN_PAGE_SIZE}
+              `;
+              state.scopeRows.push(...page.filter((row) => PRUNED_TURN_KINDS.has(row.kind)));
               yield* Effect.yieldNow;
               if (page.length < ACTIVITY_SCAN_PAGE_SIZE) {
                 state.scopeDone = true;
                 break;
               }
-              state.scopeOffset += page.length;
+              state.scopeCursor = page[page.length - 1]!;
               if (yield* isPastDeadline(deadlineMillis)) {
                 return pauseTurn();
               }
@@ -1587,113 +1627,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           if (inFlightTurnResume === state) {
             inFlightTurnResume = null;
           }
-          return { hitBudget: false };
-        });
-
-      const processResumableRateLimits = (input: {
-        readonly threadId: string;
-        readonly runningTurnIds: ReadonlySet<string>;
-        readonly runningSideTurnIds: ReadonlySet<string>;
-      }) =>
-        Effect.gen(function* () {
-          let state: InFlightRateLimitResume;
-          if (
-            !ignoreResumeCursor &&
-            inFlightRateLimitResume !== null &&
-            inFlightRateLimitResume.threadId === input.threadId
-          ) {
-            state = inFlightRateLimitResume;
-          } else {
-            state = {
-              threadId: input.threadId,
-              minAppliedSequence,
-              scanDone: false,
-              offset: 0,
-              rows: [],
-              deleteOffset: 0,
-            };
-          }
-
-          const pauseRateLimits = () => {
-            if (!ignoreResumeCursor) {
-              inFlightRateLimitResume = state;
-              advancedResume = true;
-            }
-            return { hitBudget: true };
-          };
-
-          if (!state.scanDone) {
-            for (;;) {
-              const rlPage = yield* sql<{
-                readonly activityId: string;
-                readonly kind: string;
-                readonly turnId: string | null;
-                readonly sideTurnId: string | null;
-              }>`
-                SELECT
-                  activity_id AS "activityId",
-                  kind,
-                  turn_id AS "turnId",
-                  side_turn_id AS "sideTurnId"
-                FROM projection_thread_activities
-                WHERE thread_id = ${state.threadId}
-                  AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
-                ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
-                LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.offset}
-              `;
-              for (const row of rlPage) {
-                if (row.kind === "account.rate-limits.updated") {
-                  const isRunning =
-                    (row.turnId !== null && input.runningTurnIds.has(row.turnId)) ||
-                    (row.turnId === null &&
-                      row.sideTurnId !== null &&
-                      input.runningSideTurnIds.has(row.sideTurnId));
-                  state.rows.push({ activityId: row.activityId, isRunning });
-                }
-              }
-              yield* Effect.yieldNow;
-              if (rlPage.length < ACTIVITY_SCAN_PAGE_SIZE) {
-                state.scanDone = true;
-                break;
-              }
-              state.offset += rlPage.length;
-              if (yield* isPastDeadline(deadlineMillis)) {
-                return pauseRateLimits();
-              }
-            }
-          }
-
-          const rateLimitDeletes: Array<{
-            readonly activityId: string;
-            readonly deleteMedia: boolean;
-          }> = [];
-          for (let index = 1; index < state.rows.length; index += 1) {
-            const entry = state.rows[index]!;
-            if (!entry.isRunning) {
-              rateLimitDeletes.push({ activityId: entry.activityId, deleteMedia: false });
-            }
-          }
-          while (state.deleteOffset < rateLimitDeletes.length) {
-            const slice = rateLimitDeletes.slice(
-              state.deleteOffset,
-              state.deleteOffset + DELETE_BATCH_SIZE,
-            );
-            const deleted = yield* deleteActivityIdsBatched(slice, Number.POSITIVE_INFINITY);
-            deletedProjectedActivities += deleted.deletedActivities;
-            deletedProjectedMedia += deleted.deletedMedia;
-            state.deleteOffset += slice.length;
-            if (
-              state.deleteOffset < rateLimitDeletes.length &&
-              (yield* isPastDeadline(deadlineMillis))
-            ) {
-              return pauseRateLimits();
-            }
-          }
-
-          if (inFlightRateLimitResume === state) {
-            inFlightRateLimitResume = null;
-          }
-          return { hitBudget: false };
+          return { hitBudget: false, readThrough: state.minAppliedSequence };
         });
 
       for (const thread of threads) {
@@ -1717,6 +1651,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
             : undefined;
         const hasCursor = !historical && thread.cursorSequence !== null;
         const skipNullScan = hasCursor || savedHistorical?.nullFinished === true;
+        const savedNullScan =
+          skipNullScan || ignoreResumeCursor
+            ? undefined
+            : supersededNullCursors.get(thread.threadId);
         const cursor = historical
           ? (savedHistorical?.nextSequence ?? 0)
           : hasCursor
@@ -1758,9 +1696,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
         const runningSideTurnIds = parseRunningSideTurnIds(thread.sideTurnJson);
 
+        // Finding rows gets half of the time left, so that some is left to
+        // prune what was found. Otherwise a chat that takes longer to read than
+        // one slice is read again by every pass and hardly pruned.
+        const scanStartedAt = yield* Clock.currentTimeMillis;
+        const scanDeadlineMillis = scanStartedAt + (deadlineMillis - scanStartedAt) / 2;
+
         const candidateTurnFirstSeq = new Map<string | null, number | null>();
-        let hasRateLimitActivity = false;
-        let rateLimitFirstSeq: number | null | undefined = undefined;
+        const supersededReadings: Array<RateLimitReading> = [];
+        let newestReading: RateLimitReading | null = null;
         let minSkippedEventSequence: number | null = null;
         let skippedLegacyNullRow = false;
         let maxScannedEventSequence = cursor;
@@ -1769,6 +1713,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
         let nextNullCursorToPersist: NullRowKeysetCursor | null = null;
 
         const recordScannedRow = (row: {
+          readonly activityId: string;
           readonly eventSequence: number | null;
           readonly turnId: string | null;
           readonly sideTurnId: string | null;
@@ -1782,7 +1727,19 @@ const makeStorageMaintenance = Effect.gen(function* () {
             row.turnId === null &&
             row.sideTurnId !== null &&
             runningSideTurnIds.has(row.sideTurnId);
-          if (isRunningForeground || isRunningSide) {
+          const isRunning = isRunningForeground || isRunningSide;
+          if (row.kind === "account.rate-limits.updated") {
+            // Rows arrive oldest first, so this reading replaces the last one.
+            if (newestReading !== null && !newestReading.isRunning) {
+              supersededReadings.push(newestReading);
+            }
+            newestReading = {
+              activityId: row.activityId,
+              eventSequence: row.eventSequence,
+              isRunning,
+            };
+          }
+          if (isRunning) {
             if (row.eventSequence === null) {
               skippedLegacyNullRow = true;
             } else if (
@@ -1792,16 +1749,6 @@ const makeStorageMaintenance = Effect.gen(function* () {
               minSkippedEventSequence = row.eventSequence;
             }
             return;
-          }
-          if (row.kind === "account.rate-limits.updated") {
-            hasRateLimitActivity = true;
-            if (rateLimitFirstSeq === undefined) {
-              rateLimitFirstSeq = row.eventSequence;
-            } else if (row.eventSequence === null) {
-              rateLimitFirstSeq = null;
-            } else if (rateLimitFirstSeq !== null && row.eventSequence < rateLimitFirstSeq) {
-              rateLimitFirstSeq = row.eventSequence;
-            }
           }
           if (
             row.kind === "tool.updated" ||
@@ -1832,9 +1779,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
             readonly sideTurnId: string | null;
             readonly kind: string;
           };
-          let nullCursor: NullRowKeysetCursor | null = ignoreResumeCursor
-            ? null
-            : (supersededNullCursors.get(thread.threadId) ?? null);
+          let nullCursor: NullRowKeysetCursor | null = savedNullScan ?? null;
           for (;;) {
             const nullRows = yield* readNullSequencedActivityPage<NullMetaRow>({
               threadId: thread.threadId,
@@ -1857,7 +1802,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
               createdAt: tail.createdAt,
               activityId: tail.activityId,
             };
-            if (yield* isPastDeadline(deadlineMillis)) {
+            if (yield* isPastDeadline(scanDeadlineMillis)) {
               scanCutShort = true;
               nullScanCutShort = true;
               skippedLegacyNullRow = true;
@@ -1868,42 +1813,38 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
 
         if (!scanCutShort && maxSeq !== null && maxSeq > cursor) {
-          let pageCursor = cursor;
+          interface ScannedRow extends ActivityKeysetCursor {
+            readonly turnId: string | null;
+            readonly sideTurnId: string | null;
+            readonly kind: string;
+          }
+          let pageCursor: ActivityKeysetCursor | null = null;
           for (;;) {
-            const pageRows = yield* sql<{
-              readonly eventSequence: number | null;
-              readonly turnId: string | null;
-              readonly sideTurnId: string | null;
-              readonly kind: string;
-            }>`
+            const pageRows: ReadonlyArray<ScannedRow> = yield* sql<ScannedRow>`
               SELECT
+                activity_id AS "activityId",
                 event_sequence AS "eventSequence",
+                sequence,
+                created_at AS "createdAt",
                 turn_id AS "turnId",
                 side_turn_id AS "sideTurnId",
                 kind
               FROM projection_thread_activities
               WHERE thread_id = ${thread.threadId}
-                AND event_sequence > ${pageCursor}
+                AND ${pageCursor === null ? sql`event_sequence > ${cursor}` : afterActivity(pageCursor)}
                 AND event_sequence <= ${minAppliedSequence}
               ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
               LIMIT ${ACTIVITY_SCAN_PAGE_SIZE}
             `;
-            if (pageRows.length === 0) {
-              break;
-            }
-            let lastSeq = pageCursor;
             for (const row of pageRows) {
               recordScannedRow(row);
-              if (row.eventSequence !== null && row.eventSequence > lastSeq) {
-                lastSeq = row.eventSequence;
-              }
             }
             yield* Effect.yieldNow;
-            if (pageRows.length < ACTIVITY_SCAN_PAGE_SIZE || lastSeq <= pageCursor) {
+            if (pageRows.length < ACTIVITY_SCAN_PAGE_SIZE) {
               break;
             }
-            pageCursor = lastSeq;
-            if (yield* isPastDeadline(deadlineMillis)) {
+            pageCursor = pageRows[pageRows.length - 1]!;
+            if (yield* isPastDeadline(scanDeadlineMillis)) {
               scanCutShort = true;
               break;
             }
@@ -1921,6 +1862,39 @@ const makeStorageMaintenance = Effect.gen(function* () {
             unprocessedMinSeq = seq;
           }
         };
+
+        // Rate-limit readings: keep only the newest. The last pass saved the ID
+        // of the one it kept, so this needs no second look at the thread's older
+        // steps. Without a saved ID, as on a cursor from before that column
+        // existed, the older reading waits for the idle revisit. A running
+        // turn's reading is never saved, because its row must stay untouched.
+        // Runs before the turns, which can use up every slice of a long thread.
+        const earlierReadingId =
+          savedNullScan?.newestReadingId ??
+          (historical ? savedHistorical?.newestReadingId : thread.newestReadingId) ??
+          null;
+        const newestScanned = newestReading as RateLimitReading | null;
+        if (newestScanned !== null && earlierReadingId !== null) {
+          supersededReadings.unshift({
+            activityId: earlierReadingId,
+            eventSequence: cursor,
+            isRunning: false,
+          });
+        }
+        for (let index = 0; index < supersededReadings.length; index += DELETE_BATCH_SIZE) {
+          if (index > 0 && (yield* isPastDeadline(deadlineMillis))) {
+            threadStoppedEarly = true;
+            noteUnprocessed(supersededReadings[index]!.eventSequence);
+            break;
+          }
+          const deleted = yield* deleteActivityIdsBatched(
+            supersededReadings
+              .slice(index, index + DELETE_BATCH_SIZE)
+              .map((reading) => ({ activityId: reading.activityId, deleteMedia: false })),
+            Number.POSITIVE_INFINITY,
+          );
+          deletedProjectedActivities += deleted.deletedActivities;
+        }
 
         const candidateTurnEntries = [...candidateTurnFirstSeq.entries()];
         let turnsProcessed = 0;
@@ -1949,29 +1923,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
             }
             break;
           }
-        }
-
-        if (hasRateLimitActivity) {
-          const isResumingRateLimits =
-            !ignoreResumeCursor &&
-            inFlightRateLimitResume !== null &&
-            inFlightRateLimitResume.threadId === thread.threadId;
-          if (
-            (threadStoppedEarly && !isResumingRateLimits) ||
-            (!isResumingRateLimits && (yield* isPastDeadline(deadlineMillis)))
-          ) {
+          // A turn that was paused never read the steps that arrived since.
+          if (turnRes.readThrough < maxScannedEventSequence) {
             threadStoppedEarly = true;
-            noteUnprocessed(rateLimitFirstSeq);
-          } else {
-            const rlRes = yield* processResumableRateLimits({
-              threadId: thread.threadId,
-              runningTurnIds,
-              runningSideTurnIds,
-            });
-            if (rlRes.hitBudget) {
-              threadStoppedEarly = true;
-              noteUnprocessed(rateLimitFirstSeq);
-            }
+            noteUnprocessed(turnRes.readThrough + 1);
           }
         }
 
@@ -1979,7 +1934,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
         // from the scanned pages were left unprocessed.
         if (!ignoreResumeCursor) {
           if (nullScanCutShort && !unprocessedLegacyNull && nextNullCursorToPersist !== null) {
-            supersededNullCursors.set(thread.threadId, nextNullCursorToPersist);
+            supersededNullCursors.set(thread.threadId, {
+              ...nextNullCursorToPersist,
+              newestReadingId:
+                newestScanned === null
+                  ? earlierReadingId
+                  : newestScanned.isRunning
+                    ? null
+                    : newestScanned.activityId,
+            });
             advancedResume = true;
           } else if (!nullScanCutShort && !unprocessedLegacyNull) {
             supersededNullCursors.delete(thread.threadId);
@@ -1998,6 +1961,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
           earliestBlocker !== null
             ? Math.max(cursor, Math.min(safeScannedMax, earliestBlocker - 1))
             : safeScannedMax;
+        // The next pass reads any reading past the cursor again.
+        const keptReadingId =
+          newestScanned === null
+            ? earlierReadingId
+            : !newestScanned.isRunning && (newestScanned.eventSequence ?? 0) <= nextCursor
+              ? newestScanned.activityId
+              : null;
 
         if (historical) {
           if (threadStoppedEarly) {
@@ -2010,6 +1980,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
               const nextProgress: HistoricalRevisitProgress = {
                 nullFinished: nextNullFinished,
                 nextSequence: nextNullFinished ? nextCursor : 0,
+                newestReadingId: nextNullFinished ? keptReadingId : null,
               };
               if (
                 prevProgress === undefined ||
@@ -2024,16 +1995,22 @@ const makeStorageMaintenance = Effect.gen(function* () {
             historicalProgressByThread.delete(thread.threadId);
             if (!skippedLegacyNullRow && !unprocessedLegacyNull) {
               const finalCursor = Math.max(thread.cursorSequence ?? 0, nextCursor);
+              // While a projector lags behind the stored cursor, this pass did
+              // not get as far as the reading saved with that cursor.
+              const finalReadingId =
+                (nextCursor < finalCursor ? thread.newestReadingId : null) ?? keptReadingId;
               yield* sql`
                 INSERT INTO storage_maintenance_thread_cursors (
                   thread_id,
                   pruned_through_event_sequence,
+                  newest_rate_limit_activity_id,
                   updated_at
                 )
-                VALUES (${thread.threadId}, ${finalCursor}, ${nowIso})
+                VALUES (${thread.threadId}, ${finalCursor}, ${finalReadingId}, ${nowIso})
                 ON CONFLICT (thread_id)
                 DO UPDATE SET
                   pruned_through_event_sequence = excluded.pruned_through_event_sequence,
+                  newest_rate_limit_activity_id = excluded.newest_rate_limit_activity_id,
                   updated_at = excluded.updated_at
               `;
               prunedCursorThreadsAdvanced += 1;
@@ -2046,19 +2023,28 @@ const makeStorageMaintenance = Effect.gen(function* () {
               INSERT INTO storage_maintenance_thread_cursors (
                 thread_id,
                 pruned_through_event_sequence,
+                newest_rate_limit_activity_id,
                 updated_at
               )
-              VALUES (${thread.threadId}, ${nextCursor}, ${nowIso})
+              VALUES (${thread.threadId}, ${nextCursor}, ${keptReadingId}, ${nowIso})
               ON CONFLICT (thread_id)
               DO UPDATE SET
                 pruned_through_event_sequence = excluded.pruned_through_event_sequence,
+                newest_rate_limit_activity_id = excluded.newest_rate_limit_activity_id,
                 updated_at = excluded.updated_at
             `;
             prunedCursorThreadsAdvanced += 1;
           }
         }
 
-        if (threadStoppedEarly) {
+        // The cursor cannot pass a running turn. The other threads get their
+        // turn meanwhile, instead of waiting behind this one until it ends. A
+        // finished turn before it does not wait: the next pass goes on with it.
+        const waitsForRunningTurn =
+          nextCursor === cursor &&
+          earliestBlocker !== null &&
+          earliestBlocker === minSkippedEventSequence;
+        if (threadStoppedEarly && !waitsForRunningTurn) {
           return returnBudgetExhausted(thread.threadId);
         }
       }
@@ -2718,9 +2704,11 @@ const makeStorageMaintenance = Effect.gen(function* () {
               const res = yield* pruneActivityEventsBeyondCap(
                 minAppliedSequence,
                 stageDeadlineMillis,
+                ignoreResumeCursor,
               );
               deletedActivityEvents = res.deletedEvents;
               stageHitBudget = res.hitBudget;
+              advancedResumeCursor ||= res.advancedResume;
             }
             break;
           }

@@ -2355,3 +2355,513 @@ it.layer(NodeServices.layer)("Sqlite incremental auto_vacuum on disk", (it) => {
       }),
   );
 });
+
+layer("Long chats", (it) => {
+  /** Adds steps `first` to `last` to a thread, where `eventSequence` is SQL over the step number `i`. */
+  const insertSteps = (
+    sql: SqlClient.SqlClient,
+    steps: {
+      readonly threadId: string;
+      readonly first: number;
+      readonly last: number;
+      readonly eventSequence: Statement.Fragment;
+      /** What the other steps are. */
+      readonly kind?: "tool.completed" | "context-window.updated";
+      /** Steps that hold a rate-limit reading. */
+      readonly readings: ReadonlyArray<number>;
+      /** The one step that belongs to the turn `live`. */
+      readonly liveStep?: number;
+    },
+  ) => sql`
+    WITH RECURSIVE n(i) AS (SELECT ${steps.first} UNION ALL SELECT i + 1 FROM n WHERE i < ${steps.last})
+    INSERT INTO projection_thread_activities (
+      activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+    )
+    SELECT printf('step-%04d', i) || '@' || ${steps.threadId}, ${steps.threadId},
+      CASE WHEN i = ${steps.liveStep ?? 0} THEN 'live' ELSE 'done' END, 'info',
+      CASE WHEN ${sql.in("i", steps.readings)} THEN 'account.rate-limits.updated' ELSE ${steps.kind ?? "tool.completed"} END,
+      'Step', json_object('usedTokens', i), i, ${NOW_ISO}, ${steps.eventSequence}
+    FROM n
+  `;
+
+  const insertThread = (
+    sql: SqlClient.SqlClient,
+    thread: { readonly threadId: string; readonly updatedAt: string },
+  ) => sql`
+    INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+    VALUES (${thread.threadId}, 'proj', 'Long', ${thread.updatedAt}, ${thread.updatedAt}, '{}')
+  `;
+
+  const startLiveTurn = (sql: SqlClient.SqlClient, threadId: string) => sql`
+    INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, checkpoint_files_json)
+    VALUES (${threadId}, 'live', 'running', ${NOW_ISO}, '[]')
+  `;
+
+  /** The numbers of the steps whose rate-limit reading is still stored, oldest first. */
+  const storedReadings = (sql: SqlClient.SqlClient, threadId: string) =>
+    sql<{ readonly activityId: string }>`
+      SELECT activity_id AS "activityId" FROM projection_thread_activities
+      WHERE thread_id = ${threadId} AND kind = 'account.rate-limits.updated'
+      ORDER BY activity_id
+    `.pipe(Effect.map((rows) => rows.map((row) => Number(row.activityId.slice(5, 9)))));
+
+  /** A pass of five seconds on a clock that only moves by what `costMs` gives for each statement. */
+  const makeSlowMaintenance = (costMs: (query: string, params: ReadonlyArray<unknown>) => number) =>
+    Effect.gen(function* () {
+      const maintenance = yield* StorageMaintenance;
+      const baseClock = yield* Clock.Clock;
+      let virtualNowMs = Date.UTC(2026, 6, 3, 12, 0, 0);
+      const steppingClock: Clock.Clock = {
+        ...baseClock,
+        currentTimeMillis: Effect.sync(() => virtualNowMs),
+        currentTimeMillisUnsafe: () => virtualNowMs,
+      };
+      const slowStatements: Statement.Transformer = (statement) => {
+        const [query, params] = statement.compile();
+        virtualNowMs += costMs(query, params);
+        return Effect.succeed(statement);
+      };
+      return maintenance
+        .run({ maxDurationMillis: 5_000 })
+        .pipe(
+          Effect.provideService(Clock.Clock, steppingClock),
+          Effect.provideService(Statement.CurrentTransformer, slowStatements),
+        );
+    });
+
+  const isPageOfSteps = (query: string, params: ReadonlyArray<unknown>) =>
+    query.includes("FROM projection_thread_activities") && params.includes(500);
+
+  it.effect("prunes a long chat's rate-limit readings without paging through its older steps", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* StorageMaintenance;
+      const steps = { threadId: "long-chat", eventSequence: sql`900000 + i` };
+      yield* insertThread(sql, { threadId: "long-chat", updatedAt: NOW_ISO });
+      yield* startLiveTurn(sql, "long-chat");
+      yield* insertSteps(sql, { ...steps, first: 1, last: 3_000, readings: [1_000, 2_000] });
+      yield* setProjectorCheckpoint(sql, 903_000);
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      assert.deepEqual(yield* storedReadings(sql, "long-chat"), [2_000]);
+
+      const newReadings = [3_001, 3_002, 3_003, 3_004, 3_005, 3_006];
+      yield* insertSteps(sql, {
+        ...steps,
+        first: 3_001,
+        last: 3_006,
+        readings: newReadings,
+        liveStep: 3_005,
+      });
+      yield* setProjectorCheckpoint(sql, 903_006);
+      const runSlowly = yield* makeSlowMaintenance((...statement) =>
+        isPageOfSteps(...statement) ? 5_000 : 0,
+      );
+      yield* runSlowly;
+      assert.deepEqual(yield* storedReadings(sql, "long-chat"), [3_005, 3_006]);
+
+      yield* sql`UPDATE projection_turns SET state = 'completed' WHERE turn_id = 'live'`;
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      assert.deepEqual(yield* storedReadings(sql, "long-chat"), [3_006]);
+
+      // A pass that finds no reading keeps the last one, and the next reading
+      // replaces it.
+      yield* insertSteps(sql, { ...steps, first: 3_007, last: 3_007, readings: [] });
+      yield* setProjectorCheckpoint(sql, 903_007);
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      assert.deepEqual(yield* storedReadings(sql, "long-chat"), [3_006]);
+      yield* insertSteps(sql, { ...steps, first: 3_008, last: 3_008, readings: [3_008] });
+      yield* setProjectorCheckpoint(sql, 903_008);
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      assert.deepEqual(yield* storedReadings(sql, "long-chat"), [3_008]);
+    }),
+  );
+
+  it.effect("keeps the right rate-limit readings when a scan takes several slices", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // Reading 1,200 steps takes three pages. A thread idle since May gets the
+      // idle revisit; legacy rows are older than the `event_sequence` column.
+      const idleSince = "2026-05-01T00:00:00.000Z";
+      const legacy = sql`NULL`;
+      const sharedAtPageEnd = sql`CASE WHEN i BETWEEN 499 AND 502 THEN 920499 ELSE 920000 + i END`;
+      const threads = [
+        {
+          threadId: "idle-legacy-first-page",
+          updatedAt: idleSince,
+          eventSequence: legacy,
+          readings: [100, 400],
+          kept: [400],
+        },
+        {
+          threadId: "idle-legacy-last-page",
+          updatedAt: idleSince,
+          eventSequence: legacy,
+          readings: [100, 1_100],
+          kept: [1_100],
+        },
+        {
+          threadId: "idle-shared-event",
+          updatedAt: idleSince,
+          eventSequence: sharedAtPageEnd,
+          readings: [100, 400, 501, 1_100],
+          kept: [1_100],
+        },
+        {
+          threadId: "idle-many-readings",
+          updatedAt: idleSince,
+          eventSequence: sql`920000 + i`,
+          readings: Array.from({ length: 80 }, (_, index) => index + 1),
+          kept: [80],
+        },
+        {
+          threadId: "legacy-live-turn",
+          updatedAt: NOW_ISO,
+          eventSequence: legacy,
+          readings: [100, 400, 600],
+          liveStep: 400,
+          kept: [400, 600],
+        },
+      ];
+      yield* startLiveTurn(sql, "legacy-live-turn");
+      for (const thread of threads) {
+        yield* insertThread(sql, thread);
+        yield* insertSteps(sql, { ...thread, first: 1, last: 1_200 });
+      }
+      yield* setProjectorCheckpoint(sql, 921_200);
+
+      const runSlowly = yield* makeSlowMaintenance((query, params) =>
+        isPageOfSteps(query, params) || query.includes("DELETE FROM projection_thread_activities")
+          ? 5_000
+          : 0,
+      );
+      let passes = 0;
+      let budgetExhausted = true;
+      while (budgetExhausted && passes < 200) {
+        budgetExhausted = (yield* runSlowly).budgetExhausted;
+        passes += 1;
+      }
+
+      assert.isFalse(budgetExhausted);
+      for (const { threadId, kept } of threads) {
+        assert.deepEqual(yield* storedReadings(sql, threadId), kept, threadId);
+      }
+    }),
+  );
+
+  it.effect("reaches later chats while a long turn is still running", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertThread(sql, { threadId: "waits-1", updatedAt: NOW_ISO });
+      yield* insertThread(sql, { threadId: "waits-2", updatedAt: NOW_ISO });
+      yield* startLiveTurn(sql, "waits-1");
+      yield* insertSteps(sql, {
+        threadId: "waits-1",
+        first: 1,
+        last: 1_200,
+        eventSequence: sql`922000 + i`,
+        readings: [],
+      });
+      yield* sql`UPDATE projection_thread_activities SET turn_id = 'live' WHERE thread_id = 'waits-1'`;
+      yield* insertSteps(sql, {
+        threadId: "waits-2",
+        first: 1,
+        last: 5,
+        eventSequence: sql`924000 + i`,
+        readings: [1, 2, 3],
+      });
+      yield* setProjectorCheckpoint(sql, 925_000);
+
+      const runSlowly = yield* makeSlowMaintenance((...statement) =>
+        isPageOfSteps(...statement) ? 5_000 : 0,
+      );
+      let passes = 0;
+      while ((yield* storedReadings(sql, "waits-2")).length > 1 && passes < 40) {
+        yield* runSlowly;
+        passes += 1;
+      }
+
+      assert.deepEqual(yield* storedReadings(sql, "waits-2"), [3]);
+      // Later tests share this database and expect no running turn.
+      yield* sql`UPDATE projection_turns SET state = 'completed' WHERE thread_id = 'waits-1'`;
+    }),
+  );
+
+  it.effect("finishes a long settled turn while the turn after it is still running", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const [threadId, start] of [
+        ["settled-1", 930_000],
+        ["settled-2", 940_000],
+      ] as const) {
+        yield* insertThread(sql, { threadId, updatedAt: NOW_ISO });
+        yield* startLiveTurn(sql, threadId);
+        yield* insertSteps(sql, {
+          threadId,
+          first: 1,
+          last: 2_400,
+          eventSequence: sql`${start} + i`,
+          kind: "context-window.updated",
+          readings: [],
+          liveStep: 2_400,
+        });
+      }
+      yield* setProjectorCheckpoint(sql, 950_000);
+
+      const runSlowly = yield* makeSlowMaintenance((query, params) =>
+        isPageOfSteps(query, params) || query.includes("DELETE FROM projection_thread_activities")
+          ? 300
+          : 0,
+      );
+      let passes = 0;
+      let budgetExhausted = true;
+      while (budgetExhausted && passes < 40) {
+        budgetExhausted = (yield* runSlowly).budgetExhausted;
+        passes += 1;
+      }
+
+      // Each chat keeps its newest reading and the running turn's step.
+      const stored = yield* sql<{ readonly steps: number }>`
+        SELECT COUNT(*) AS steps FROM projection_thread_activities
+        WHERE thread_id LIKE 'settled-%' GROUP BY thread_id
+      `;
+      assert.deepEqual(
+        stored.map((chat) => chat.steps),
+        [2, 2],
+      );
+      // Later tests share this database and expect no running turn.
+      yield* sql`UPDATE projection_turns SET state = 'completed' WHERE thread_id LIKE 'settled-%'`;
+    }),
+  );
+
+  it.effect("prunes the steps that a turn gained while its pruning was paused", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const steps = {
+        threadId: "gains-steps",
+        eventSequence: sql`970000 + i`,
+        kind: "context-window.updated",
+        readings: [],
+      } as const;
+      yield* insertThread(sql, { threadId: "gains-steps", updatedAt: NOW_ISO });
+      yield* insertSteps(sql, { ...steps, first: 1, last: 1_200 });
+      yield* setProjectorCheckpoint(sql, 971_200);
+      const runSlowly = yield* makeSlowMaintenance((...statement) =>
+        isPageOfSteps(...statement) ? 900 : 0,
+      );
+      // Pauses the turn after the first two of its three pages.
+      yield* runSlowly;
+      yield* insertSteps(sql, { ...steps, first: 1_201, last: 1_210 });
+      yield* setProjectorCheckpoint(sql, 971_210);
+
+      let passes = 0;
+      while ((yield* runSlowly).budgetExhausted && passes < 40) {
+        passes += 1;
+      }
+
+      const stored = yield* sql<{ readonly step: number }>`
+        SELECT sequence AS step FROM projection_thread_activities WHERE thread_id = 'gains-steps'
+      `;
+      assert.deepEqual(
+        stored.map((row) => row.step),
+        [1_210],
+      );
+    }),
+  );
+
+  it.effect("prunes what it found when a chat takes longer to read than one slice", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertThread(sql, { threadId: "slow-chat", updatedAt: NOW_ISO });
+      yield* insertSteps(sql, {
+        threadId: "slow-chat",
+        first: 1,
+        last: 5_000,
+        eventSequence: sql`980000 + i`,
+        readings: Array.from({ length: 100 }, (_, index) => (index + 1) * 50),
+      });
+      yield* sql`
+        UPDATE projection_thread_activities SET turn_id = 'turn-' || ((event_sequence - 980001) / 200),
+          kind = CASE WHEN kind = 'tool.completed' AND event_sequence % 2 = 0 THEN 'tool.updated' ELSE kind END
+        WHERE thread_id = 'slow-chat'
+      `;
+      yield* setProjectorCheckpoint(sql, 990_000);
+
+      const runSlowly = yield* makeSlowMaintenance((query, params) =>
+        isPageOfSteps(query, params) ? 1_000 : 0,
+      );
+      let passes = 0;
+      let budgetExhausted = true;
+      while (budgetExhausted && passes < 60) {
+        budgetExhausted = (yield* runSlowly).budgetExhausted;
+        passes += 1;
+      }
+
+      // Takes 30 passes, and over 100 when the scan can use the whole slice.
+      assert.isFalse(budgetExhausted);
+      assert.deepEqual(yield* storedReadings(sql, "slow-chat"), [5_000]);
+    }),
+  );
+
+  it.effect("reads a long turn in bounded pages even when few of its steps can be pruned", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertThread(sql, { threadId: "sparse-turn", updatedAt: NOW_ISO });
+      yield* insertSteps(sql, {
+        threadId: "sparse-turn",
+        first: 1,
+        last: 1_700,
+        eventSequence: sql`991000 + i`,
+        readings: [],
+      });
+      yield* sql`
+        UPDATE projection_thread_activities SET kind = 'hook.progress'
+        WHERE thread_id = 'sparse-turn' AND event_sequence < 992700
+      `;
+      yield* setProjectorCheckpoint(sql, 993_000);
+
+      let turnPages = 0;
+      const runCounted = yield* makeSlowMaintenance((query, params) => {
+        if (
+          isPageOfSteps(query, params) &&
+          query.includes("turn_id = ") &&
+          params.includes("sparse-turn")
+        ) {
+          turnPages += 1;
+        }
+        return 0;
+      });
+      yield* runCounted;
+
+      assert.equal(turnPages, 4);
+    }),
+  );
+
+  it.effect(
+    "replaces the kept reading after an idle revisit that ran while a projector lagged",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const runPass = yield* makeSlowMaintenance(() => 0);
+        const steps = { threadId: "lagging", eventSequence: sql`995000 + i` };
+        yield* insertThread(sql, { threadId: "lagging", updatedAt: NOW_ISO });
+        yield* insertSteps(sql, { ...steps, first: 1, last: 30, readings: [30] });
+        yield* setProjectorCheckpoint(sql, 995_030);
+        yield* runPass;
+
+        yield* sql`UPDATE projection_threads SET updated_at = '2026-05-01T00:00:00.000Z' WHERE thread_id = 'lagging'`;
+        yield* sql`
+        UPDATE storage_maintenance_thread_cursors SET updated_at = '2026-05-02T00:00:00.000Z'
+        WHERE thread_id = 'lagging'
+      `;
+        yield* setProjectorCheckpoint(sql, 995_027);
+        yield* runPass;
+
+        yield* insertSteps(sql, { ...steps, first: 31, last: 31, readings: [31] });
+        yield* setProjectorCheckpoint(sql, 995_031);
+        yield* runPass;
+
+        assert.deepEqual(yield* storedReadings(sql, "lagging"), [31]);
+      }),
+  );
+
+  it.effect("prunes a rate-limit reading that shares its event with the end of a page", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* StorageMaintenance;
+      yield* insertThread(sql, { threadId: "shared-event", updatedAt: NOW_ISO });
+      yield* insertSteps(sql, {
+        threadId: "shared-event",
+        first: 1,
+        last: 700,
+        eventSequence: sql`CASE WHEN i BETWEEN 499 AND 502 THEN 930499 ELSE 930000 + i END`,
+        readings: [501, 600],
+      });
+      yield* setProjectorCheckpoint(sql, 930_700);
+
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+
+      assert.deepEqual(yield* storedReadings(sql, "shared-event"), [600]);
+    }),
+  );
+
+  it.effect("reads every step of a long turn across pages with tied and missing sequences", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* StorageMaintenance;
+      yield* insertThread(sql, { threadId: "long-turn", updatedAt: NOW_ISO });
+      // Each kind of tie spans the end of one 500-row page: no event sequence
+      // with no, equal and distinct sequences, then one event with no and with
+      // equal sequences, then distinct events. The rows are stored last step
+      // first, so only the ORDER BY puts tied rows in order.
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 3600 UNION ALL SELECT i - 1 FROM n WHERE i > 1)
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+        )
+        SELECT printf('turn-%04d', i), 'long-turn', 'done', 'tool',
+          CASE i % 3 WHEN 1 THEN 'tool.started' WHEN 2 THEN 'tool.updated' ELSE 'tool.completed' END, 'Read',
+          json_object('itemType', 'file_read', 'toolCallId', 'call-' || ((i + 2) / 3)),
+          CASE WHEN i <= 750 THEN NULL WHEN i <= 1250 THEN 7 WHEN i <= 1750 THEN i WHEN i <= 2250 THEN NULL WHEN i <= 2750 THEN 7 ELSE i END,
+          ${NOW_ISO},
+          CASE WHEN i <= 1750 THEN NULL WHEN i <= 2750 THEN 940001 ELSE 940000 + i END
+        FROM n
+      `;
+      yield* setProjectorCheckpoint(sql, 950_000);
+
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+
+      const left = yield* sql<{ readonly kind: string; readonly count: number }>`
+        SELECT kind, COUNT(*) AS "count" FROM projection_thread_activities
+        WHERE thread_id = 'long-turn' GROUP BY kind ORDER BY kind
+      `;
+      assert.deepEqual(left, [
+        { kind: "tool.completed", count: 1_200 },
+        { kind: "tool.started", count: 1_200 },
+      ]);
+    }),
+  );
+
+  it.effect("reaches a chat past the activity cap even when earlier chats use up each slice", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const eventCounts = [1, MAX_THREAD_ACTIVITIES, MAX_THREAD_ACTIVITIES + DELETE_BATCH_SIZE + 5];
+      for (const [index, count] of eventCounts.entries()) {
+        yield* sql`
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+          INSERT INTO orchestration_events (
+            sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+            command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json
+          )
+          SELECT ${960_000 + index * 1_000} + i, printf('cap-%d-%d', ${index}, i), 'thread', ${`cap-${index}`}, i,
+            'thread.activity-appended', ${NOW_ISO}, NULL, NULL, NULL, 'provider', '{}', '{}'
+          FROM n
+        `;
+      }
+      yield* setProjectorCheckpoint(sql, 970_000);
+
+      const runSlowly = yield* makeSlowMaintenance((query) =>
+        query.includes("FROM orchestration_events") && query.includes("OFFSET") ? 5_000 : 0,
+      );
+      const trimmed: Array<number> = [];
+      for (let pass = 0; pass < 4; pass += 1) {
+        const report = yield* runSlowly;
+        assert.isTrue(report.madeProgress);
+        trimmed.push(report.deletedActivityEvents);
+      }
+
+      assert.deepEqual(trimmed, [0, 0, DELETE_BATCH_SIZE, 5]);
+      assert.equal(yield* countEvents(sql, "cap-1"), MAX_THREAD_ACTIVITIES);
+      assert.equal(yield* countEvents(sql, "cap-2"), MAX_THREAD_ACTIVITIES);
+
+      // The next sweep starts from the first chat again.
+      yield* insertEvent(sql, {
+        sequence: 969_000,
+        streamId: "cap-1",
+        eventType: "thread.activity-appended",
+      });
+      const runPass = yield* makeSlowMaintenance(() => 0);
+      yield* runPass;
+      assert.equal(yield* countEvents(sql, "cap-1"), MAX_THREAD_ACTIVITIES);
+    }),
+  );
+});
