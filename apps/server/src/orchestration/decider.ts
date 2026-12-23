@@ -4908,6 +4908,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     modelSelection: messageModel,
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
                     ...(usageRoute?.leaves ? { automaticSwitchFromModel: usageRoute.leaves } : {}),
+                    ...(usageRoute?.leaves && targetThread.latestTurn
+                      ? { automaticSwitchAfterTurn: targetThread.latestTurn.turnId }
+                      : {}),
                     ...(wait && wait.accountSwitch !== "only"
                       ? { resetAfterSwitch: wait.resetsAt }
                       : {}),
@@ -5112,8 +5115,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(usageRoute?.binding ? { usageBinding: usageRoute.binding } : {}),
           // An automatic retry can find the target already prepared by a
           // failed switch. Never pay a pending history debt with a recap,
-          // except on a backup the user listed: that one starts from a recap.
+          // except on a backup the user listed: that one starts from a recap, and
+          // so does the account a called-off move to one gives the chat back to.
           ...(!usageRoute?.binding?.handoff &&
+          !usageRoute?.fromRecap &&
           (usageRoute?.switched ||
             (usageRoute?.binding &&
               (command.trigger === "usageLimitReset" || command.trigger === "serverRestart")))

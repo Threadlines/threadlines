@@ -22,6 +22,7 @@ import type {
   OrchestrationThread,
   ProviderInstanceId,
   ThreadParticipantId,
+  TurnId,
 } from "@threadlines/contracts";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { numberedRoomHandle, roomAgentKey } from "@threadlines/shared/threadParticipants";
@@ -128,6 +129,7 @@ export function messageAgentModels(
     readonly modelSelection: ModelSelection;
     readonly automaticSwitchFrom?: ProviderInstanceId;
     readonly automaticSwitchFromModel?: ModelSelection;
+    readonly automaticSwitchAfterTurn?: TurnId;
     readonly resetAfterSwitch?: string;
   }>,
 ): Record<string, MessageAgentModel> {
@@ -156,6 +158,9 @@ export function messageAgentModels(
       ...(agent.automaticSwitchFrom ? { automaticSwitchFrom: agent.automaticSwitchFrom } : {}),
       ...(agent.automaticSwitchFromModel
         ? { automaticSwitchFromModel: agent.automaticSwitchFromModel }
+        : {}),
+      ...(agent.automaticSwitchAfterTurn
+        ? { automaticSwitchAfterTurn: agent.automaticSwitchAfterTurn }
         : {}),
       ...(agent.resetAfterSwitch ? { resetAfterSwitch: agent.resetAfterSwitch } : {}),
       ...(handle !== undefined ? { handle } : {}),

@@ -459,13 +459,16 @@ export const mergeProviderSnapshot = (
 const withKnownPlan = (
   previous: ServerProvider["auth"],
   next: ServerProvider["auth"],
-): ServerProvider["auth"] =>
-  next.subscriptionActive === undefined &&
-  previous.subscriptionActive !== undefined &&
-  next.email !== undefined &&
-  next.email.trim().toLowerCase() === previous.email?.trim().toLowerCase()
+): ServerProvider["auth"] => {
+  // A failed check names no account, so only two different names mean another one.
+  const [before, now] = [previous, next].map(({ email }) => email?.trim().toLowerCase());
+  const sameAccount = next.status !== "unauthenticated" && (!before || !now || before === now);
+  return sameAccount &&
+    next.subscriptionActive === undefined &&
+    previous.subscriptionActive !== undefined
     ? { ...next, subscriptionActive: previous.subscriptionActive }
     : next;
+};
 
 const shouldPreservePreviousAccountUsage = (
   previousProvider: ServerProvider,

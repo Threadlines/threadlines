@@ -640,6 +640,8 @@ export const MessageAgentModel = Schema.Struct({
   automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /** The pick a switch to a backup left. A switch between accounts keeps its model. */
   automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
+  /** The chat's latest turn at that switch. A newer one means the backup took the message. */
+  automaticSwitchAfterTurn: Schema.optionalKey(TurnId),
   /** The user also chose to retry at reset. An unsent switch can still wait for it. */
   resetAfterSwitch: Schema.optionalKey(IsoDateTime),
   /** An added agent's handle at the time. Its number survives a model switch. */

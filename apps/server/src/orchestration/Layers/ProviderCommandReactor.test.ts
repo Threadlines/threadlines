@@ -4930,6 +4930,40 @@ describe("ProviderCommandReactor", () => {
           expect(held.harness.seedBuildInputs).toHaveLength(recaps + 1);
         });
 
+        it("leaves a wait for the reset after Stop to the first account", async () => {
+          const held = await heldBeforeSend();
+          await stop(held, "thread.turn.interrupt");
+          await held.finish();
+          held.providers[0] = reading(primary);
+          const wait = {
+            threadId: held.threadId,
+            lastErrorAt: (await chat(held)).session!.lastErrorAt!,
+            createdAt: new Date().toISOString(),
+          };
+          await Effect.runPromise(
+            held.harness.engine.dispatch({
+              ...wait,
+              type: "thread.continue-at-reset.set",
+              commandId: CommandId.make("wait-after-stop"),
+              enabled: true,
+            }),
+          );
+
+          await Effect.runPromise(
+            held.harness.engine.dispatch({
+              ...wait,
+              type: "thread.continue-at-reset.fire",
+              commandId: CommandId.make("continue-after-stop"),
+              messageId: asMessageId("continued"),
+              resetEarly: true,
+            }),
+          );
+          await held.harness.drain();
+
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(2);
+          expect(held.harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: own });
+        });
+
         it("gets a newer message in place of the one that moved the chat", async () => {
           const held = await heldBeforeSend();
 

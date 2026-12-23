@@ -1758,6 +1758,7 @@ describe("decider continue at reset", () => {
         readonly later?: OrchestrationThread["messages"];
       }>([
         {
+          // The turn before it left no text to tell it by.
           move: "sent by a phone whose clock runs behind",
           sentAt: "2025-12-31T23:59:00.000Z",
         },
@@ -1779,9 +1780,8 @@ describe("decider continue at reset", () => {
           ],
         },
       ])("ends on Stop for a move $move", async ({ sentAt, later = [] }) => {
-        const latestTurn = { ...makeThread().latestTurn!, turnId: answer!.turnId! };
         const sent = await run(
-          makeReadModel(typed(makeThread({ latestTurn }))),
+          existing,
           { ...movedBySend, createdAt: sentAt ?? movedBySend.createdAt },
           withBackup(),
         );
@@ -1901,6 +1901,14 @@ describe("decider continue at reset", () => {
         createdAt: "2026-01-01T00:00:08.000Z",
       };
 
+      it("waits for a fresh reading for a message sent after the move failed", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const sent = run(failed, next, aged(withBackup(50)));
+
+        await expect(sent).rejects.toThrow("fresh usage reading");
+      });
+
       const sendOvertaking = {
         type: "thread.follow-up.send-queued",
         commandId: CommandId.make("send-overtaking"),
@@ -1938,16 +1946,37 @@ describe("decider continue at reset", () => {
         expect(readModel.threads[0]?.modelSelection).toEqual(row.goesTo);
       });
 
+      const cancel = {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-move"),
+        threadId,
+        enabled: false,
+        lastErrorAt: "2026-01-01T00:00:04.000Z",
+        createdAt: "2026-01-01T00:00:07.000Z",
+      } as const;
+      const roomAgain = { ...withBackup(), accounts: routing(10).accounts };
       it.each([
-        { room: "none", snapshot: withBackup(), goesTo: backup },
         {
-          room: "the account it left",
-          snapshot: { ...withBackup(), accounts: routing(10).accounts },
+          after: "Stop, with no room left",
+          end: stop("thread.turn.interrupt"),
+          snapshot: withBackup(),
+          goesTo: backup,
+        },
+        {
+          after: "Stop, once the account it left has room",
+          end: stop("thread.turn.interrupt"),
+          snapshot: roomAgain,
           goesTo: original,
         },
-      ])("sends the next message where it can go after Stop, with $room left", async (row) => {
-        const stopped = await run(started(await limitMoves()), stop("thread.turn.interrupt"));
-        const settled = started(stopped, { status: "ready" });
+        {
+          after: "Cancel, once the account it left has room",
+          end: cancel,
+          snapshot: roomAgain,
+          goesTo: original,
+        },
+      ])("sends the next message where it can go after $after", async (row) => {
+        const ended = await run(started(await limitMoves()), row.end);
+        const settled = started(ended, { status: "ready" });
         // Without a pick of its own, the message follows the chat's.
         const { modelSelection: _pick, ...unpicked } = next;
 

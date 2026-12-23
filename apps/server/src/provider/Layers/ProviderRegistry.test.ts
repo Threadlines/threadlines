@@ -1712,10 +1712,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         );
       });
 
-      it.each([
-        { name: "keeps a known plan for the same account", email: "Me@example.com", plan: false },
-        { name: "forgets the plan of another account", email: "you@example.com", plan: undefined },
-      ])("$name when a check can't tell whether there is one", ({ email, plan }) => {
+      it.each<{
+        readonly name: string;
+        /** What the checks after the one that knew the plan report. */
+        readonly later: readonly Partial<ServerProvider["auth"]>[];
+        readonly plan: boolean | undefined;
+      }>([
+        {
+          name: "keeps a known plan for the same account",
+          later: [{ email: "Me@example.com" }],
+          plan: false,
+        },
+        {
+          name: "keeps a known plan through a failed check",
+          later: [{ status: "unknown" }, { email: "me@example.com" }],
+          plan: false,
+        },
+        {
+          name: "forgets the plan of another account",
+          later: [{ email: "you@example.com" }],
+          plan: undefined,
+        },
+        {
+          name: "forgets the plan after a sign-out",
+          later: [{ status: "unauthenticated" }, { email: "me@example.com" }],
+          plan: undefined,
+        },
+      ])("$name when a check can't tell whether there is one", ({ later, plan }) => {
         const signedIn = (auth: Partial<ServerProvider["auth"]>): ServerProvider => ({
           instanceId: ProviderInstanceId.make("muse"),
           driver: ProviderDriverKind.make("muse"),
@@ -1730,10 +1753,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           skills: [],
         });
 
-        const merged = mergeProviderSnapshot(
-          signedIn({ email: "me@example.com", subscriptionActive: false }),
-          signedIn({ email }),
-        );
+        const merged = later
+          .map(signedIn)
+          .reduce(
+            mergeProviderSnapshot,
+            signedIn({ email: "me@example.com", subscriptionActive: false }),
+          );
 
         assert.strictEqual(merged.auth.subscriptionActive, plan);
       });
