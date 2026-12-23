@@ -2,10 +2,8 @@
  * "Come back where I was" for the chat shell.
  *
  * Closing and reopening the desktop app used to drop the user on the empty
- * root shell: the only thing that ever navigated away from `/` was the `npx`
- * launch bootstrap (`bootstrapThreadId` on the welcome payload), and a warm
- * relaunch has no bootstrap to replay. Nothing recorded where the user
- * actually was, so nothing could restore it.
+ * root shell. Nothing recorded where the user actually was, so nothing could
+ * restore it.
  *
  * This module records the chat route the user is on and hands it back on the
  * next load. It is deliberately small: one entry per environment, validated on
