@@ -5,7 +5,6 @@ import {
   EllipsisIcon,
   FolderIcon,
   FolderPlusIcon,
-  SearchIcon,
 } from "lucide-react";
 import React, { memo, useCallback, useMemo, useState } from "react";
 import type {
@@ -48,7 +47,6 @@ import type {
 } from "../../sidebarProjectGrouping";
 import type { ProjectScopeOption } from "../Sidebar.logic";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { ChromeTooltip } from "./ChromeIconButton";
 import { openProjectSetupDialog } from "../ProjectSetupDialog";
 import { Button } from "../ui/button";
 import {
@@ -191,18 +189,13 @@ export interface ProjectScopeMenuProps {
   roomsOnly: boolean | null;
   onRoomsOnlyChange: (roomsOnly: boolean) => void;
   grouping: SidebarGrouping | null;
+  offersProjectGrouping?: boolean | undefined;
   onGroupingChange: (grouping: SidebarGrouping) => void;
   sort: InboxSort;
   onSortChange: (sort: InboxSort) => void;
   onResetCustomOrder: () => void;
   /** `opener` is where focus returns when Add project closes. */
   onAddProject: (opener?: HTMLElement) => void;
-  /**
-   * Puts search among these controls, where the list has no search field of its
-   * own above them.
-   */
-  onSearch?: (() => void) | undefined;
-  searchShortcutLabel?: string | null | undefined;
 }
 
 /**
@@ -237,13 +230,12 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
     roomsOnly,
     onRoomsOnlyChange,
     grouping,
+    offersProjectGrouping,
     onGroupingChange,
     sort,
     onSortChange,
     onResetCustomOrder,
     onAddProject,
-    onSearch,
-    searchShortcutLabel = null,
   } = props;
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const { updateSettings } = useUpdateSettings();
@@ -884,7 +876,7 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
 
   return (
     <>
-      <div className={onSearch ? "shrink-0 px-3 pt-3 pb-1" : "px-3 pt-2 pb-2"}>
+      <div className="px-3 pt-2 pb-2">
         <div ref={setControlsRow} className="flex items-center gap-1">
           {showProjectSearch ? (
             <MenuFilterProvider autoHighlight value={projectQuery} onValueChange={setProjectQuery}>
@@ -893,28 +885,6 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
           ) : (
             projectMenu
           )}
-          {onSearch ? (
-            <Tooltip>
-              <TooltipTrigger
-                delay={0}
-                render={
-                  <button
-                    type="button"
-                    aria-haspopup="dialog"
-                    aria-label="Search"
-                    data-testid="command-palette-trigger"
-                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring phone:size-8"
-                    onClick={onSearch}
-                  />
-                }
-              >
-                <SearchIcon className="size-3.5 phone:size-4" />
-              </TooltipTrigger>
-              <TooltipPopup side="bottom">
-                <ChromeTooltip label="Search" shortcut={searchShortcutLabel} />
-              </TooltipPopup>
-            </Tooltip>
-          ) : null}
           <InboxViewMenu
             environmentOptions={environmentOptions}
             disconnectedComputers={disconnectedComputers}
@@ -924,6 +894,7 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
             roomsOnly={roomsOnly}
             onRoomsOnlyChange={onRoomsOnlyChange}
             grouping={grouping}
+            offersProjectGrouping={offersProjectGrouping}
             onGroupingChange={onGroupingChange}
             sort={sort}
             onSortChange={onSortChange}

@@ -9,6 +9,8 @@ import {
   keepOpenTurnListed,
   nextOpenTurn,
   NO_OPEN_TURN,
+  partTurnsByGroup,
+  startedWorkSince,
   type TurnEntry,
   turnPlacesOf,
   turnReasonWord,
@@ -190,6 +192,28 @@ describe("arrangeByTurn", () => {
     ]);
   });
 
+  it("times a resting parent, one that failed too, by its child longest at work", () => {
+    const works = (key: string, minute: number) =>
+      entry(key, pill("Working"), {
+        thread: {
+          latestTurn: {
+            turnId: TurnId.make(`turn-${key}`),
+            state: "running",
+            requestedAt: at(minute),
+            startedAt: at(minute),
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        },
+      });
+    const children = [works("late", 9), works("early", 4), entry("done", null)];
+    const seenFailure = entry("failed", pill("Failed"), { entry: { lastVisitedAt: at(5) } });
+    expect(startedWorkSince(row(entry("rests", null), children))).toBe(at(4));
+    expect(startedWorkSince(row(seenFailure, children))).toBe(at(4));
+    expect(startedWorkSince(row(works("own", 1), children))).toBeUndefined();
+    expect(startedWorkSince(row(entry("quiet", null)))).toBeUndefined();
+  });
+
   it("keeps rows where they were drawn while the pointer holds them, with what is true now", () => {
     const before = arrange([
       row(entry("a", COMPLETED_PILL, { endedAt: at(1) })),
@@ -220,6 +244,41 @@ describe("arrangeByTurn", () => {
       "working c",
     ]);
     expect(drawn(arrange(now))).toEqual(["yours b", "yours c", "yours new", "working a"]);
+  });
+});
+
+describe("partTurnsByGroup", () => {
+  it("runs a computer's rows together inside each section, in the given order", () => {
+    const on = (computer: string, key: string, status: ThreadStatusPill | null, minute: number) =>
+      row(
+        entry(key, status, {
+          endedAt: at(minute),
+          thread: { environmentId: EnvironmentId.make(computer) },
+        }),
+      );
+    const rows = arrange([
+      on("windows", "win-asks", pill("Awaiting Input"), 5),
+      on("mac", "mac-done", COMPLETED_PILL, 1),
+      on("windows", "win-done", COMPLETED_PILL, 2),
+      on("studio", "studio-asks", pill("Awaiting Input"), 6),
+      on("windows", "win-works", pill("Working"), 0),
+      on("mac", "mac-works", pill("Working"), 0),
+      on("mac", "mac-idle", null, 0),
+    ]);
+    const parted = partTurnsByGroup(rows, (item) => item.entry.thread.environmentId, [
+      "mac",
+      "windows",
+    ]);
+    // One without a place in the order goes last.
+    expect(drawn(parted)).toEqual([
+      "yours mac-done",
+      "yours win-asks",
+      "yours win-done",
+      "yours studio-asks",
+      "working mac-works",
+      "working win-works",
+      "idle mac-idle",
+    ]);
   });
 });
 

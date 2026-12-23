@@ -17,7 +17,7 @@ import {
   TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -2063,6 +2063,95 @@ describe("ChatView (full app): Fleet and computer links", () => {
       // One answer per request: the inbox row holds too, until it leaves.
       await expect.element(page.getByTestId("link-request-deny-request-ask")).toBeDisabled();
       expect(windowsLinks.respondRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("parts each section of the experimental sidebar by computer", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const asks = "thread-windows-asks" as ThreadId;
+    const quiet = "thread-windows-quiet-turn" as ThreadId;
+    const onMini = "thread-mini-turn" as ThreadId;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-turn-computers" as MessageId,
+        targetText: "turn computers",
+      }),
+    });
+    // The section headers, computer names and rows, top to bottom.
+    const drawn = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[data-testid="inbox-turn-list"] :is([data-testid="inbox-turn-yours"], [data-testid="inbox-turn-idle"], [data-testid="inbox-turn-computer"], [data-testid^="thread-row-"])',
+        ),
+      ).map((element) =>
+        element.dataset.testid === "inbox-turn-computer"
+          ? element.textContent
+          : element.dataset.testid!.replace(/^(inbox-turn-|thread-row-)/, ""),
+      );
+    const cloud = page.getByTestId(`thread-row-${asks}`).getByLabelText("Windows PC");
+
+    try {
+      await waitForServerConfigToApply();
+      updateSettings({ enableYourTurnSidebar: true, sidebarGrouping: "none" });
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "connected" },
+        {
+          environmentId: FLEET_OFFLINE_ENVIRONMENT_ID,
+          label: "Mac mini",
+          os: "darwin",
+          state: "connected",
+        },
+      ]);
+      injectRemoteEnvironmentThreads(environmentId, [
+        { id: asks, title: "Sign the installer" },
+        { id: quiet, title: "Tidy the notes" },
+      ]);
+      injectRemoteEnvironmentThreads(FLEET_OFFLINE_ENVIRONMENT_ID, [
+        { id: onMini, title: "Index the photos" },
+      ]);
+      setSidebarThreadWork(environmentId, asks, "needs-you");
+      await vi.waitFor(() => expect(drawn().slice(0, 3)).toEqual(["yours", asks, "idle"]));
+      await expect.element(cloud).toBeVisible();
+
+      // Each row names its project, so computers are all there is to group by.
+      await page.getByTestId("inbox-view-trigger").click();
+      await expect.element(page.getByTestId("inbox-grouping-none")).toBeVisible();
+      await expect.element(page.getByTestId("inbox-grouping-project")).not.toBeInTheDocument();
+      await page.getByTestId("inbox-grouping-computer").click();
+      const top = ["yours", "Windows PC", asks, "idle", "This device", THREAD_ID];
+      await vi.waitFor(() =>
+        expect(drawn()).toEqual([...top, "Mac mini", onMini, "Windows PC", quiet]),
+      );
+      // The name above says it, so the row doesn't.
+      await expect.element(cloud).not.toBeInTheDocument();
+      useSavedEnvironmentRuntimeStore
+        .getState()
+        .patch(environmentId, { connectionState: "disconnected" });
+      await vi.waitFor(() => expect(drawn()[1]).toBe("Windows PCOffline"));
+
+      // They go by name, but a rename moves no row under the pointer.
+      await page.getByTestId(`thread-row-${quiet}`).hover();
+      const mini = useSavedEnvironmentRuntimeStore.getState().byId[FLEET_OFFLINE_ENVIRONMENT_ID]!;
+      useSavedEnvironmentRuntimeStore.getState().patch(FLEET_OFFLINE_ENVIRONMENT_ID, {
+        descriptor: { ...mini.descriptor!, label: "Zed" },
+      });
+      await vi.waitFor(() => expect(drawn()).toContain("Zed"));
+      expect(drawn().filter((item) => item === onMini || item === quiet)).toEqual([onMini, quiet]);
+      await userEvent.hover(document.documentElement, { position: { x: 900, y: 10 }, force: true });
+      await vi.waitFor(() =>
+        expect(drawn().filter((item) => item === onMini || item === quiet)).toEqual([
+          quiet,
+          onMini,
+        ]),
+      );
+
+      // Narrowed to one computer, the list has no names to tell apart.
+      await page.getByTestId("inbox-view-trigger").click();
+      await page.getByTestId(`inbox-machine-scope-${environmentId}`).click();
+      await vi.waitFor(() => expect(drawn()).toEqual(["yours", asks, "idle", quiet]));
     } finally {
       await mounted.cleanup();
     }

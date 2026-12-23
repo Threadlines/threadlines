@@ -11,6 +11,22 @@ import { cn } from "../../lib/utils";
 import { NEEDS_USER_STATUS_TONE, type ThreadStatusPill } from "../Sidebar.logic";
 import { INBOX_TURN_LABELS, type InboxTurn, turnReasonWord } from "./yourTurn.logic";
 
+/** What a row's second line leads with: why it waits on the user, or what its agent is doing. */
+export interface TurnNote {
+  readonly word: string;
+  readonly dotClass: string;
+  readonly toneClass: string;
+}
+
+export function turnStatusNote(status: ThreadStatusPill): TurnNote {
+  return {
+    word: turnReasonWord(status),
+    dotClass: status.dotClass,
+    // Its agent works on, so its own colour is the working one.
+    toneClass: status.hasPendingInput === true ? NEEDS_USER_STATUS_TONE : status.colorClass,
+  };
+}
+
 /** Each section's icon, over the projects' marks, in the colour its state has everywhere else. */
 const TURN_ICONS: Readonly<
   Record<InboxTurn, { readonly Icon: LucideIcon; readonly className?: string }>
@@ -64,6 +80,37 @@ export function TurnSectionHeader({
   );
 }
 
+/**
+ * Names the computer the rows under it run on, inside a section, while the list
+ * groups by computer. It says no more than that: the section's header counts
+ * and folds. Drawn as the inbox's own computer headers are.
+ */
+export function TurnComputerLabel({
+  label,
+  icon,
+  status,
+}: {
+  readonly label: string;
+  readonly icon: ReactNode;
+  /** Its connection, while it isn't fine ("Offline"). */
+  readonly status: string | null;
+}) {
+  return (
+    <li
+      data-testid="inbox-turn-computer"
+      className="flex h-6 list-none items-center gap-2 px-3 text-[11px] font-medium text-muted-foreground select-none pointer-coarse:h-8"
+    >
+      <span aria-hidden="true" className="flex size-3.5 shrink-0 items-center justify-center">
+        {icon}
+      </span>
+      <span className="min-w-0 truncate">{label}</span>
+      {/* Tells it from the titles of the rows, which it lines up with. */}
+      <span aria-hidden="true" className="h-px min-w-3 flex-1 bg-border" />
+      {status ? <span className="shrink-0 font-normal">{status}</span> : null}
+    </li>
+  );
+}
+
 /** In the first header's place while no thread waits. */
 export function NothingWaitingLine() {
   return (
@@ -104,9 +151,9 @@ export function IdleFoldLine({
 }
 
 /**
- * The lines of a row. One waiting on the user takes two: the thread, then why
- * it waits, its project and what it produced. The others need nothing from
- * the user and take one.
+ * The lines of a row. One that waits on the user or is at work takes two: the
+ * thread, then why it waits or what it is doing, its project and what it
+ * produced. An idle one has nothing to report and takes one.
  */
 export function TurnRowLines(props: {
   readonly turn: InboxTurn;
@@ -115,15 +162,15 @@ export function TurnRowLines(props: {
   readonly title: ReactNode;
   /** The small glyphs, then the time or the word, and the action that floats in beside them. */
   readonly meta: ReactNode;
-  /** Why it waits; only a row in "Your turn" has one. */
-  readonly reason: ThreadStatusPill | null;
+  /** Null on an idle row, and where only the threads it started are at work. */
+  readonly note: TurnNote | null;
   /** The project, or the thread that started this one. */
   readonly place: ReactNode;
   /** The pull request or the changed lines, and the agent. */
   readonly result: ReactNode;
 }) {
-  const { turn, threadId, favicon, title, meta, reason, place, result } = props;
-  if (turn !== "yours") {
+  const { turn, threadId, favicon, title, meta, note, place, result } = props;
+  if (turn === "idle") {
     return (
       <div className="flex h-[27px] min-w-0 items-center gap-2 pointer-coarse:h-9">
         {favicon}
@@ -145,20 +192,16 @@ export function TurnRowLines(props: {
       >
         {/* The dot sits under the middle of the project's mark. */}
         <span className="flex w-3.5 shrink-0 justify-center">
-          {reason ? (
-            <span aria-hidden="true" className={cn("size-[7px] rounded-full", reason.dotClass)} />
+          {note ? (
+            <span aria-hidden="true" className={cn("size-[7px] rounded-full", note.dotClass)} />
           ) : null}
         </span>
-        {reason ? (
+        {note ? (
           <span
             data-testid={`thread-reason-${threadId}`}
-            className={cn(
-              "shrink-0 font-medium",
-              // Its agent works on, so its own colour is the working one.
-              reason.hasPendingInput === true ? NEEDS_USER_STATUS_TONE : reason.colorClass,
-            )}
+            className={cn("shrink-0 font-medium", note.toneClass)}
           >
-            {turnReasonWord(reason)}
+            {note.word}
           </span>
         ) : null}
         <span className="flex min-w-0 flex-1 items-center text-muted-foreground">{place}</span>

@@ -329,7 +329,7 @@ const AWAITING_INPUT_PILL: ThreadStatusPill = Object.freeze({
   pulse: false,
 });
 
-const WORKING_PILL: ThreadStatusPill = Object.freeze({
+export const WORKING_PILL: ThreadStatusPill = Object.freeze({
   label: "Working",
   colorClass: "text-primary-readable",
   dotClass: THREAD_STATUS_DOT_CLASSES.blue,

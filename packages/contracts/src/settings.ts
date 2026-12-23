@@ -339,7 +339,8 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GENERAL_CHATS_PLACEMENT)),
   ),
   // Experimental: the thread list sorted by whose turn it is (Your turn,
-  // Working, Idle) in place of the inbox. While on, `sidebarGrouping` waits.
+  // Working, Idle) in place of the inbox. While on, a `sidebarGrouping` of
+  // "computer" parts the rows inside each section, and "project" waits.
   enableYourTurnSidebar: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   inboxSort: InboxSort.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_INBOX_SORT))),
   // The inbox's custom order, as scoped thread keys. Kept on this device: the

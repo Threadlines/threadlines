@@ -265,15 +265,18 @@ describe("the Your turn thread list", () => {
       expect(drawn().slice(-2).toSorted()).toEqual([THREAD_ID, IDLE].toSorted());
       await expect.element(page.getByTestId("inbox-turn-yours")).toHaveTextContent("Your turn2");
 
-      // A row that waits says why and where; the others take one line.
+      // A row that waits or works says so, and where; an idle one takes one line.
       await expect
         .element(page.getByTestId(`thread-reason-${FINISHED}`))
         .toHaveTextContent("Finished");
       await expect
         .element(page.getByTestId(`thread-detail-${FINISHED}`))
         .toHaveTextContent("FinishedProject");
+      await expect
+        .element(page.getByTestId(`thread-detail-${WORKING}`))
+        .toHaveTextContent("WorkingProject");
       expect(heightOf(FINISHED)).toBeGreaterThan(40);
-      expect(heightOf(WORKING)).toBeLessThan(32);
+      expect(heightOf(WORKING)).toBeGreaterThan(40);
       expect(heightOf(IDLE)).toBeLessThan(32);
 
       // On one line the Wrap up button floats in beside the pull request's icon, not over it.
@@ -340,7 +343,7 @@ describe("the Your turn thread list", () => {
     }
   });
 
-  it("folds a section under its count, keeps search in the top row, and leaves out Group", async () => {
+  it("folds a section under its count, keeps the search field, and leaves out Group with one computer", async () => {
     const mounted = await mountTurnList();
     try {
       await page.getByTestId("inbox-turn-yours").click();
@@ -352,7 +355,9 @@ describe("the Your turn thread list", () => {
       await expect.element(page.getByText("Group", { exact: true })).not.toBeInTheDocument();
       await userEvent.keyboard("{Escape}");
 
-      await page.getByTestId("command-palette-trigger").click();
+      const search = page.getByTestId("command-palette-trigger");
+      await expect.element(search).toMatchTextContent("Search");
+      await search.click();
       await vi.waitFor(() => expect(useCommandPaletteStore.getState().open).toBe(true));
     } finally {
       await mounted.cleanup();

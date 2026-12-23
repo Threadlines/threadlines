@@ -22,7 +22,7 @@ Check screenshots of every user-facing change against this list before shipping 
 - The whole row is the hit target (collapsible headers collapse from anywhere on the row; list rows navigate from anywhere outside inner buttons).
 - Never auto-hide, auto-collapse, or reorder under the user's pointer. A toggle that moves its row to another group waits until pointer/focus leaves the list so a misclick takes one click to undo.
 - Never hide the routed row when collapsing a section, and never hide blocked-on-you work.
-- Manage list volume by folding (fewer rows), never by flattening rows to one line and dropping their secondary info. The experimental sidebar is the exception: only rows that need nothing from the user take one line.
+- Manage list volume by folding (fewer rows), never by flattening rows to one line and dropping their secondary info. The experimental sidebar is the exception: idle rows take one line.
 - Labels and chrome are `select-none` so click-drag never underlines chrome text.
 
 ## Scroll, drawing, and copy

@@ -16,6 +16,7 @@ import {
   isChildThreadNeedingYou,
   isChildThreadWorking,
   isWaitingOnUserStatus,
+  orderInboxLiveRowsByGroup,
   resolveThreadAttention,
   type ThreadStatusPill,
 } from "../Sidebar.logic";
@@ -59,7 +60,7 @@ export interface TurnReason {
   readonly since: string | null;
 }
 
-/** Why it is the user's turn, as the row says it. */
+/** A status as a row's second line says it, where its label reads too long or too grand. */
 const TURN_REASON_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Pending Approval": "Approval",
   "Awaiting Input": "Question",
@@ -136,9 +137,28 @@ function childNeedingYou(row: InboxLiveRow<TurnEntry>) {
 export function inboxRowTurn(row: InboxLiveRow<TurnEntry>): InboxTurn {
   const own = ownTurn(row.entry);
   if (own === "yours" || childNeedingYou(row) !== undefined) return "yours";
-  const childWorks =
-    row.children.some(isChildThreadWorking) || row.remoteChildren.some(isChildThreadWorking);
-  return childWorks ? "working" : own;
+  return hasChildAtWork(row) ? "working" : own;
+}
+
+/** Whether a thread this one started is at work. */
+function hasChildAtWork(row: InboxLiveRow<TurnEntry>): boolean {
+  return row.children.some(isChildThreadWorking) || row.remoteChildren.some(isChildThreadWorking);
+}
+
+/**
+ * For a row that is under "Working" only for the threads it started: when the
+ * one at it longest began, or null when that isn't known. Undefined for a
+ * thread whose own agent works or that has none at work.
+ */
+export function startedWorkSince(row: InboxLiveRow<TurnEntry>): string | null | undefined {
+  if (ownTurn(row.entry) !== "idle" || !hasChildAtWork(row)) return undefined;
+  const starts = row.children.flatMap((child) => {
+    const turn = child.thread.latestTurn;
+    return isChildThreadWorking(child) && turn?.state === "running"
+      ? [turn.startedAt ?? turn.requestedAt]
+      : [];
+  });
+  return starts.toSorted()[0] ?? null;
 }
 
 /** When a thread began waiting for the user; null while its agent still works. */
@@ -409,6 +429,25 @@ export function arrangeByTurn<E extends TurnEntry>(
     }
   }
   return INBOX_TURNS.flatMap((turn) => sections[turn]);
+}
+
+/**
+ * The sections with each one's rows run together by group (its computer), the
+ * groups in `groupOrder`. A row keeps its place among its group's, so what
+ * leads a section leads each group in it.
+ */
+export function partTurnsByGroup<E extends TurnEntry>(
+  rows: readonly TurnRow<E>[],
+  groupKeyOf: (row: InboxLiveRow<E>) => string,
+  groupOrder: readonly string[],
+): TurnRow<E>[] {
+  return INBOX_TURNS.flatMap((turn) =>
+    orderInboxLiveRowsByGroup(
+      rows.filter((item) => item.turn === turn),
+      (item) => groupKeyOf(item.row),
+      groupOrder,
+    ),
+  );
 }
 
 // ── The short "Idle" ─────────────────────────────────────────────────

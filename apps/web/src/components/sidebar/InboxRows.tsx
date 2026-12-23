@@ -82,6 +82,7 @@ import {
   remoteChildStatusText,
   THREAD_STATUS_DOT_CLASSES,
   WAITING_STATUS_TONE,
+  WORKING_PILL,
   type ChildThreadsSummary,
   type InboxRemoteChild,
   type ThreadStatusPill,
@@ -96,7 +97,7 @@ import {
   threadMoveStatusWord,
 } from "../../threadMoveStatus";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { TurnRowLines } from "./YourTurnRows";
+import { type TurnNote, TurnRowLines, turnStatusNote } from "./YourTurnRows";
 import type { InboxTurn } from "./yourTurn.logic";
 import {
   ThreadHoverCard,
@@ -555,6 +556,7 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
       ? (status.checkBackAt ?? null)
       : null;
   return {
+    moveWord,
     statusWord,
     /** The status slot's colour while it says something; null leaves the resting tone. */
     statusTone: moveWord !== null ? "text-muted-foreground" : (status?.colorClass ?? null),
@@ -588,6 +590,32 @@ export function threadWorkingClockStartedAt(
   return parts.statusWord === null && parts.checkBackAt === null && parts.liveWord === "working"
     ? parts.liveClockStartedAt
     : null;
+}
+
+/**
+ * What a row under "Working" says its thread is doing, in the words the status
+ * slot uses elsewhere, written out: "Working", "Moving", "Waiting on 2 agents".
+ */
+function workingNote(
+  status: ThreadStatusPill | null,
+  { moveWord, liveWord }: { moveWord: string | null; liveWord: string },
+): TurnNote | null {
+  const sentenceCase = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+  if (moveWord !== null) {
+    return {
+      word: sentenceCase(moveWord),
+      dotClass: "bg-muted-foreground/45",
+      toneClass: "text-muted-foreground",
+    };
+  }
+  if (status === null) return null;
+  const note = turnStatusNote(status);
+  if (status.label !== "Waiting" || status.hasPendingInput === true) return note;
+  // A wait that counts what it is for ("2 agents"), or doesn't ("waiting").
+  return {
+    ...note,
+    word: /^\d/u.test(liveWord) ? `Waiting on ${liveWord}` : sentenceCase(liveWord),
+  };
 }
 
 /** The jump shortcut a row shows in its status slot while the modifier is held. */
@@ -737,10 +765,13 @@ function ChildFamilySummaryLine({
   threadId,
   family,
   onToggle,
+  indented,
 }: {
   threadId: string;
   family: InboxThreadFamily;
   onToggle: () => void;
+  /** Lines it up with the parent's title, and with the children it opens. */
+  indented: boolean;
 }) {
   const { summary, open } = family;
   return (
@@ -749,7 +780,10 @@ function ChildFamilySummaryLine({
       data-thread-selection-safe
       data-testid={`thread-family-${threadId}`}
       aria-expanded={open}
-      className="group/family flex w-full min-w-0 cursor-pointer items-center gap-1.5 px-3 pt-[3px] pb-2 text-left text-[11px] text-muted-foreground/60 outline-hidden transition-colors hover:text-foreground focus-ring focus-visible:ring-inset pointer-coarse:pt-1.5 pointer-coarse:pb-3"
+      className={cn(
+        "group/family flex w-full min-w-0 cursor-pointer items-center gap-1.5 px-3 pt-[3px] pb-2 text-left text-[11px] text-muted-foreground/60 outline-hidden transition-colors hover:text-foreground focus-ring focus-visible:ring-inset pointer-coarse:pt-1.5 pointer-coarse:pb-3",
+        indented && ROW_INDENT_CLASS_NAME,
+      )}
       onClick={(event) => {
         event.stopPropagation();
         onToggle();
@@ -796,25 +830,21 @@ function ChildFamilySummaryLine({
 }
 
 /**
- * A family on a one-line row, in the time's place: how many threads it holds,
- * or how many failed. Opens the children in place, as
- * {@link ChildFamilySummaryLine} does. A child that needs the user moves the
- * row to "Your turn", so this never has to say so.
+ * A family on an idle, one-line row, in the time's place: how many threads it
+ * holds, or how many failed. Opens the children in place, as
+ * {@link ChildFamilySummaryLine} does. A child that needs the user or works
+ * moves the row out of "Idle"; held there, one at work only turns it cyan.
  */
 function FamilyCountButton({
   threadId,
   family,
-  waiting,
   onToggle,
 }: {
   threadId: string;
   family: InboxThreadFamily;
-  /** The parent itself waits on them. */
-  waiting: boolean;
   onToggle: () => void;
 }) {
   const { summary, open } = family;
-  const kind = summary.highlight?.kind;
   return (
     <button
       type="button"
@@ -823,9 +853,9 @@ function FamilyCountButton({
       aria-expanded={open}
       className={cn(
         "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm font-mono text-[11px] leading-none tabular-nums underline-offset-2 hover:underline focus-ring pointer-coarse:py-2",
-        kind === "failed"
+        summary.highlight?.kind === "failed"
           ? CHILD_SUMMARY_HIGHLIGHT_TONES.failed
-          : kind === "working" || waiting
+          : summary.highlight?.kind === "working"
             ? WAITING_STATUS_TONE
             : "text-muted-foreground",
       )}
@@ -935,6 +965,16 @@ export interface InboxThreadRowProps {
   /** Why it is in "Your turn", and since when (`TurnReason`). */
   turnReason?: ThreadStatusPill | null | undefined;
   turnSince?: string | null | undefined;
+  /**
+   * Set while its own agent rests and it is under "Working" for a thread it
+   * started, which it then speaks for: when that one began (`startedWorkSince`).
+   */
+  startedWorkSince?: string | null | undefined;
+  /**
+   * Whether a row from another computer carries the cloud. Off under a label
+   * that already names the computer. Default on; only read with `turn`.
+   */
+  showComputerMark?: boolean | undefined;
 }
 
 /** See InboxThreadRowProps.remoteParent. */
@@ -989,6 +1029,8 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     turn,
     turnReason = null,
     turnSince = null,
+    startedWorkSince,
+    showComputerMark = true,
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
@@ -1082,6 +1124,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   const isPinned = thread.pinnedAt !== null;
   const isRenaming = renamingThreadKey === threadKey;
   const {
+    moveWord,
     statusWord,
     statusTone,
     checkBackAt,
@@ -1487,13 +1530,20 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     remoteParent !== null
       ? `${remoteParent.title} on ${remoteParent.computerLabel}`
       : wrappedParentTitle;
-  const oneLine = turn === "working" || turn === "idle";
+  const oneLine = turn === "idle";
   const countsFamily = family !== null && oneLine && !jumpLabel;
+  const turnNote =
+    turn !== "working"
+      ? turnReason && turnStatusNote(turnReason)
+      : startedWorkSince !== undefined
+        ? turnStatusNote(WORKING_PILL)
+        : workingNote(status, { moveWord, liveWord });
+  const workingSince = startedWorkSince !== undefined ? startedWorkSince : liveClockStartedAt;
   const turnLines = turn !== undefined && (
     <TurnRowLines
       turn={turn}
       threadId={thread.id}
-      reason={turnReason}
+      note={turnNote}
       favicon={
         threadProject ? (
           <ProjectFavicon
@@ -1532,14 +1582,14 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         <span className={ROW_META_SLOT_CLASS_NAME}>
           <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground/60 empty:hidden">
             {terminalMark}
-            <ThreadEnvironmentBadge thread={thread} />
+            {showComputerMark ? <ThreadEnvironmentBadge thread={thread} /> : null}
             {scheduledRunLabel === null ? null : (
               <span role="img" aria-label={scheduledRunLabel} className="inline-flex">
                 <ScheduledRunIcon event={thread.scheduledRun?.event === true} className="size-3" />
               </span>
             )}
             {/* On two lines, the second names it in the project's place. */}
-            {startedByTitle !== null && turn !== "yours" ? (
+            {startedByTitle !== null && oneLine ? (
               <span role="img" aria-label={`Started by ${startedByTitle}`} className="inline-flex">
                 <CornerDownRightIcon className="size-3" />
               </span>
@@ -1554,16 +1604,17 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                 <CrownIcon className="size-3" />
               </span>
             ) : null}
-            {turn === "idle" ? pullRequestBadge : null}
+            {oneLine ? pullRequestBadge : null}
           </span>
           {/* A family's count takes the time's place, never a status word's. */}
-          {countsFamily && statusWord === null ? null : (
+          {countsFamily && !hasStatusLabel ? null : (
             <span
               data-testid={`thread-meta-${thread.id}`}
               className={cn(
                 "shrink-0 font-mono text-[11px] leading-none text-muted-foreground tabular-nums",
-                turn !== "yours" && (statusWord !== null || checkBackAt !== null) && statusTone,
-                turn !== "yours" && status?.label === "Waiting" && WAITING_STATUS_TONE,
+                // On two lines, the second carries the status and its colour.
+                (oneLine ? hasStatusLabel : turn === "working" && checkBackAt !== null) &&
+                  statusTone,
               )}
             >
               {jumpLabel ? (
@@ -1574,17 +1625,19 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                 ) : isLive ? (
                   liveWord
                 ) : null
+              ) : turn === "working" ? (
+                // A countdown or a running clock, never the age of a message.
+                checkBackAt !== null ? (
+                  <RowCheckBackStatus at={checkBackAt} />
+                ) : workingSince !== null ? (
+                  <ThreadElapsedLabel startedAt={workingSince} />
+                ) : null
               ) : statusWord !== null ? (
                 statusWord
               ) : checkBackAt !== null ? (
                 <RowCheckBackStatus at={checkBackAt} />
               ) : isLive ? (
-                // Whole minutes: nothing in a working row needs watching.
-                liveClockStartedAt !== null && status?.label !== "Waiting" ? (
-                  <RelativeTimeLabel at={liveClockStartedAt} compact />
-                ) : (
-                  liveWord
-                )
+                liveWord
               ) : (
                 <RelativeTimeLabel
                   at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
@@ -1594,12 +1647,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
             </span>
           )}
           {countsFamily ? (
-            <FamilyCountButton
-              threadId={thread.id}
-              family={family}
-              waiting={status?.label === "Waiting"}
-              onToggle={handleToggleFamily}
-            />
+            <FamilyCountButton threadId={thread.id} family={family} onToggle={handleToggleFamily} />
           ) : null}
           {wrapUpAction}
         </span>
@@ -1661,7 +1709,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                 "px-3",
                 turn === undefined
                   ? ["pt-1.5", family ? "pb-0" : "pb-2"]
-                  : turn === "yours" && ["pt-[5px]", family ? "pb-0" : "pb-1.5"],
+                  : !oneLine && ["pt-[5px]", family ? "pb-0" : "pb-1.5"],
               )}
               onClick={handleRowClick}
               onKeyDown={handleRowKeyDown}
@@ -1675,6 +1723,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
               threadId={thread.id}
               family={family}
               onToggle={handleToggleFamily}
+              indented={turn !== undefined}
             />
           ) : null}
         </div>
@@ -1722,7 +1771,7 @@ export interface InboxChildRowProps {
   computerLabel?: string | null | undefined;
   /** See InboxThreadRowProps.onSwipeAction. */
   onSwipeAction?: ThreadRowSwipeHandler | undefined;
-  /** Lines it up under its parent's title, where the parent is one line too. */
+  /** Lines it up under its parent's title, in the experimental sidebar. */
   indented?: boolean | undefined;
 }
 
