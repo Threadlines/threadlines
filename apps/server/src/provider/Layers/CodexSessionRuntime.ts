@@ -818,20 +818,6 @@ function buildCodexCollaborationMode(input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
-  /** Session runs in a git worktree Threadlines created and must not delete. */
-  readonly managedWorktree?: boolean;
-  /** The session has the page tools; their images go in this folder. */
-  readonly agentPageAssetsDir?: string;
-  /** The session has `ask_user_to_run`. */
-  readonly commandRequests?: boolean;
-  /** The session has the device tools. */
-  readonly deviceTools?: boolean;
-  /** The thread's own runtime has the room tools, schedule tools among them. */
-  readonly scheduleTools?: boolean;
-  /** The thread's own runtime has the room endpoint, so the app guide. */
-  readonly guide?: boolean;
-  /** A locked-down side answer or review: no browser, pages, commands, device, schedule, guide, or worktree guidance. */
-  readonly lockdown?: boolean;
 }): EffectCodexSchema.V2TurnStartParams__CollaborationMode | undefined {
   if (input.interactionMode === undefined) {
     return undefined;
@@ -842,47 +828,16 @@ function buildCodexCollaborationMode(input: {
     settings: {
       model,
       ...(input.effort ? { reasoning_effort: input.effort } : {}),
-      developer_instructions: [
+      developer_instructions:
         input.interactionMode === "plan"
           ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
           : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
-        ...(input.lockdown
-          ? []
-          : [
-              ...(input.agentPageAssetsDir !== undefined
-                ? [
-                    buildAgentPageInstructions({
-                      assetsDir: input.agentPageAssetsDir,
-                      rival: CODEX_PAGE_RIVAL,
-                    }),
-                  ]
-                : []),
-              ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
-              ...(input.deviceTools ? [buildDeviceInstructions()] : []),
-              ...(input.scheduleTools
-                ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
-                : []),
-              ...(input.guide
-                ? [buildGuideInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
-                : []),
-            ]),
-        FILE_LINK_INSTRUCTIONS,
-        ...(!input.lockdown && input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
-      ].join("\n\n"),
     },
   };
 }
 
-export function buildTurnStartParams(input: {
-  readonly threadId: string;
-  readonly runtimeMode: RuntimeMode;
-  readonly prompt?: string;
-  readonly skills?: ReadonlyArray<CodexTurnSkillInput>;
-  readonly attachments?: ReadonlyArray<CodexTurnAttachmentInput>;
-  readonly clientUserMessageId?: string;
-  readonly model?: string;
-  readonly serviceTier?: CodexServiceTierOverride;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+/** What the session can use, so what Threadlines tells the agent about. */
+interface CodexContextInput {
   readonly interactionMode?: ProviderInteractionMode;
   /** Session runs in a git worktree Threadlines created and must not delete. */
   readonly managedWorktree?: boolean;
@@ -898,9 +853,62 @@ export function buildTurnStartParams(input: {
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
   readonly guide?: boolean;
-  /** A side answer: every turn is read-only with no approvals. */
+  /** A side answer or review: every turn is read-only with no approvals. */
   readonly lockdown?: boolean;
-}): Effect.Effect<
+}
+
+/** Threadlines' own instructions as Codex application context, an entry per tool or feature. */
+function buildCodexApplicationContext(input: CodexContextInput) {
+  // Codex can keep the mode's instructions without showing them to the model:
+  // GPT-6 models bring their own text for Default mode. Application context
+  // reaches every model, on resumed turns too. Codex before 0.174 cuts an entry
+  // at 1,000 tokens, so each section gets its own.
+  const roomTools = { toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` };
+  const sections: Record<string, string | false | undefined> = input.lockdown
+    ? { threadlines_file_links_instructions: FILE_LINK_INSTRUCTIONS }
+    : {
+        threadlines_controls: [
+          CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+          ...(input.computerTools ? [buildComputerInstructions()] : []),
+        ]
+          .filter((section) => section.length > 0)
+          .join("\n\n"),
+        threadlines_browser_demos: input.interactionMode === "default" && browserDemoInstructions(),
+        threadlines_pages_instructions:
+          input.agentPageAssetsDir !== undefined &&
+          buildAgentPageInstructions({
+            assetsDir: input.agentPageAssetsDir,
+            rival: CODEX_PAGE_RIVAL,
+          }),
+        threadlines_commands_instructions:
+          input.commandRequests && buildCommandRequestInstructions({}),
+        threadlines_devices_instructions: input.deviceTools && buildDeviceInstructions(),
+        threadlines_schedules_instructions:
+          input.scheduleTools && buildScheduleInstructions(roomTools),
+        threadlines_guide_instructions: input.guide && buildGuideInstructions(roomTools),
+        threadlines_file_links_instructions: FILE_LINK_INSTRUCTIONS,
+        threadlines_worktree_instructions: input.managedWorktree && MANAGED_WORKTREE_INSTRUCTION,
+      };
+  return Object.fromEntries(
+    Object.entries(sections).flatMap(([key, value]) =>
+      value ? [[key, { kind: "application" as const, value }]] : [],
+    ),
+  );
+}
+
+export function buildTurnStartParams(
+  input: CodexContextInput & {
+    readonly threadId: string;
+    readonly runtimeMode: RuntimeMode;
+    readonly prompt?: string;
+    readonly skills?: ReadonlyArray<CodexTurnSkillInput>;
+    readonly attachments?: ReadonlyArray<CodexTurnAttachmentInput>;
+    readonly clientUserMessageId?: string;
+    readonly model?: string;
+    readonly serviceTier?: CodexServiceTierOverride;
+    readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  },
+): Effect.Effect<
   CodexTurnStartParamsWithCollaborationMode,
   CodexErrors.CodexAppServerProtocolParseError
 > {
@@ -925,44 +933,12 @@ export function buildTurnStartParams(input: {
     ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
-    ...(input.managedWorktree && !input.lockdown ? { managedWorktree: true } : {}),
-    ...(input.agentPageAssetsDir !== undefined && !input.lockdown
-      ? { agentPageAssetsDir: input.agentPageAssetsDir }
-      : {}),
-    ...(input.commandRequests && !input.lockdown ? { commandRequests: true } : {}),
-    ...(input.deviceTools && !input.lockdown ? { deviceTools: true } : {}),
-    ...(input.scheduleTools && !input.lockdown ? { scheduleTools: true } : {}),
-    ...(input.guide && !input.lockdown ? { guide: true } : {}),
-    ...(input.lockdown ? { lockdown: true } : {}),
   });
 
   return decodeCodexTurnStartParams({
     threadId: input.threadId,
     input: turnInput,
-    // Codex 0.177.3 can store collaboration instructions without delivering
-    // them to the model. Application context reaches the agent on resumed turns too.
-    // A side answer can resume a copy of the parent. Clear inherited fragments.
-    additionalContext: input.lockdown
-      ? {}
-      : {
-          threadlines_controls: {
-            kind: "application",
-            value: [
-              CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
-              ...(input.computerTools ? [buildComputerInstructions()] : []),
-            ]
-              .filter((section) => section.length > 0)
-              .join("\n\n"),
-          },
-          ...(input.interactionMode === "default"
-            ? {
-                threadlines_browser_demos: {
-                  kind: "application",
-                  value: browserDemoInstructions(),
-                },
-              }
-            : {}),
-        },
+    additionalContext: buildCodexApplicationContext(input),
     ...(input.clientUserMessageId ? { clientUserMessageId: input.clientUserMessageId } : {}),
     approvalPolicy: config.approvalPolicy,
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),

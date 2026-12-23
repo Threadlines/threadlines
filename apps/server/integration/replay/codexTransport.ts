@@ -104,17 +104,12 @@ function normalizeCodexFrame(frame: unknown): unknown {
         },
       };
     }
-    // Earlier recordings predate the browser instructions in application context.
+    // Earlier recordings predate Threadlines' instructions in application context.
     // Keep comparing any other context the client sends.
-    if (
-      params?.additionalContext?.threadlines_controls ||
-      params?.additionalContext?.threadlines_browser_demos
-    ) {
-      const {
-        threadlines_controls: _controls,
-        threadlines_browser_demos: _demos,
-        ...other
-      } = params.additionalContext;
+    if (params?.additionalContext) {
+      const other = Object.fromEntries(
+        Object.entries(params.additionalContext).filter(([key]) => !key.startsWith("threadlines_")),
+      );
       const { additionalContext: _context, ...rest } = normalized.params as Record<string, unknown>;
       normalized.params = Object.keys(other).length ? { ...rest, additionalContext: other } : rest;
     }
