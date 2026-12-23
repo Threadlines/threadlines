@@ -124,9 +124,13 @@ const outForMonth = (resetHours: number) =>
     },
   });
 /** Muse signed in with a Meta account, which has a plan only while a subscription is active. */
-const muse = (subscriptionActive: boolean) =>
-  login("muse", "muse", null, {
-    auth: { status: "authenticated", type: "metaAccount", subscriptionActive },
+const muse = (subscriptionActive?: boolean, used: number | null = null) =>
+  login("muse", "muse", used, {
+    auth: {
+      status: "authenticated",
+      type: "metaAccount",
+      ...(subscriptionActive === undefined ? {} : { subscriptionActive }),
+    },
   });
 /** A long-lived Claude token whose usage figures come from another login, which is full. */
 const tokenBesideFullLogin = login("claude", "claudeAgent", 100, {
@@ -344,6 +348,25 @@ describe("selectUsageBackup", () => {
     {
       name: "moves to a Meta account with a subscription",
       change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(true)) },
+      expected: pick("muse", "muse"),
+    },
+    {
+      name: "passes over a Meta account while nothing says whether it has a subscription",
+      change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse()) },
+      expected: CARBON,
+    },
+    {
+      name: "passes over an included Meta account like that too",
+      change: {
+        accounts: [...base.accounts, { instanceId: id("muse") }],
+        backups: [pick("muse", "muse"), CARBON],
+        providers: having(muse()),
+      },
+      expected: CARBON,
+    },
+    {
+      name: "moves to a Meta account whose usage shows it has a subscription",
+      change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(undefined, 40)) },
       expected: pick("muse", "muse"),
     },
     {

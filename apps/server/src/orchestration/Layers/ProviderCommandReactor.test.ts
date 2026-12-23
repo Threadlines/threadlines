@@ -3223,12 +3223,12 @@ describe("ProviderCommandReactor", () => {
       beforeThreadRead?: () => Effect.Effect<void>,
       usageSwitchBackups: readonly ModelSelection[] = [],
       usageSwitchAccounts = accounts,
-      seedUnavailable = false,
+      seedUnavailable = () => false,
     ) =>
       createHarness({
         serverSettings: { usageSwitchAccounts, usageSwitchBackups },
         getProviders: () => providers,
-        seedUnavailable: () => seedUnavailable,
+        seedUnavailable,
         ...(beforeThreadRead ? { beforeThreadRead } : {}),
       });
 
@@ -4069,7 +4069,7 @@ describe("ProviderCommandReactor", () => {
       spare = reading(alternate.instanceId, 25, 22),
       backups: readonly ModelSelection[] = [],
       included = accounts,
-      seedUnavailable = false,
+      seedUnavailable = () => false,
     ) => {
       const providers = [reading(primary), spare];
       const harness = await enrolled(
@@ -4690,7 +4690,7 @@ describe("ProviderCommandReactor", () => {
     });
 
     describe("a listed backup on another provider", () => {
-      const pendingHandoff = (seedUnavailable = false) =>
+      const pendingHandoff = (seedUnavailable = () => false) =>
         pendingSwitch(true, undefined, backupReading(), [backup], accounts, seedUnavailable);
 
       it("starts from a recap and gets the message", async () => {
@@ -4708,7 +4708,7 @@ describe("ProviderCommandReactor", () => {
       });
 
       it("never starts without the recap", async () => {
-        const { harness, fire } = await pendingHandoff(true);
+        const { harness, fire } = await pendingHandoff(() => true);
 
         await fire();
         await harness.drain();
@@ -4731,18 +4731,29 @@ describe("ProviderCommandReactor", () => {
         expect((await projectedSession(harness))?.lastError).toContain(reason);
       });
 
+      const withoutRecap = {
+        reason: "recap",
+        seedUnavailable: true,
+        live: { pendingBackgroundTaskCount: 0 },
+      };
+      const withWork = {
+        reason: "background work",
+        seedUnavailable: false,
+        live: { pendingBackgroundTaskCount: 1 },
+      };
+      // Each row: what holds the move back first, and what does by the time of the Retry.
       it.each([
-        { reason: "recap", seedUnavailable: true, live: {} },
-        {
-          reason: "background work",
-          seedUnavailable: false,
-          live: { pendingBackgroundTaskCount: 1 },
-        },
-      ])("checks again on Retry after the $reason held it back", async (held) => {
-        const { harness, threadId, fire } = await pendingHandoff(held.seedUnavailable);
-        harness.runtimeSessions[0] = { ...harness.runtimeSessions[0]!, ...held.live };
+        { held: withoutRecap, now: withWork },
+        { held: withWork, now: withoutRecap },
+      ])("checks again on Retry after the $held.reason held it back", async ({ held, now }) => {
+        let { seedUnavailable } = held;
+        const { harness, threadId, fire } = await pendingHandoff(() => seedUnavailable);
+        const live = harness.runtimeSessions[0]!;
+        harness.runtimeSessions[0] = { ...live, ...held.live };
         await fire();
         await harness.drain();
+        seedUnavailable = now.seedUnavailable;
+        harness.runtimeSessions[0] = { ...live, ...now.live };
 
         await Effect.runPromise(
           harness.engine.dispatch({
@@ -4755,7 +4766,7 @@ describe("ProviderCommandReactor", () => {
         await harness.drain();
 
         expect(harness.startSession).toHaveBeenCalledTimes(1);
-        expect((await projectedSession(harness))?.lastError).toContain(held.reason);
+        expect((await projectedSession(harness))?.lastError).toContain(now.reason);
       });
 
       it.each<{
@@ -4810,7 +4821,10 @@ describe("ProviderCommandReactor", () => {
         type Pending = Awaited<ReturnType<typeof pendingHandoff>>;
 
         /** Holds a move after the backup's session is up and before the message goes to it. */
-        const heldBeforeSend = async (move = (pending: Pending) => pending.fire()) => {
+        const heldBeforeSend = async (
+          move = (pending: Pending) => pending.fire(),
+          seedUnavailable = () => false,
+        ) => {
           const release = Effect.runSync(Deferred.make<void>());
           const bound = Effect.runSync(Deferred.make<void>());
           let launch: Fiber.Fiber<unknown, unknown> | undefined;
@@ -4819,7 +4833,14 @@ describe("ProviderCommandReactor", () => {
             launch = undefined;
             return Deferred.succeed(bound, undefined).pipe(Effect.andThen(Deferred.await(release)));
           };
-          const pending = await pendingSwitch(true, beforeThreadRead, backupReading(), [backup]);
+          const pending = await pendingSwitch(
+            true,
+            beforeThreadRead,
+            backupReading(),
+            [backup],
+            accounts,
+            seedUnavailable,
+          );
           const start = pending.harness.startSession.getMockImplementation()!;
           pending.harness.startSession.mockImplementationOnce((key, input) =>
             Effect.withFiber((fiber) => {
@@ -4842,9 +4863,9 @@ describe("ProviderCommandReactor", () => {
         const chat = async ({ harness, threadId }: Pending) =>
           (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
         const own = createModelSelection(primary, alternate.model);
-        /** A message the user sends with the first account still picked. */
-        const send = ({ harness }: Pending, id: string) =>
-          startTurn(harness, id, { modelSelection: own, createdAt: new Date().toISOString() });
+        /** A message the user sends, with the first account still picked unless told otherwise. */
+        const send = ({ harness }: Pending, id: string, modelSelection = own) =>
+          startTurn(harness, id, { modelSelection, createdAt: new Date().toISOString() });
         const stops = ["thread.turn.interrupt", "thread.session.stop"] as const;
         const stop = ({ harness, threadId }: Pending, type: (typeof stops)[number]) =>
           Effect.runPromise(
@@ -4977,6 +4998,61 @@ describe("ProviderCommandReactor", () => {
             input: expect.stringContaining("newer"),
             modelSelection: backup,
           });
+        });
+
+        const third = createModelSelection(ProviderInstanceId.make("third"), backup.model);
+        // Each row: why the newer message can't go yet, and the account it was sent with.
+        it.each([
+          {
+            why: "no account is left for it",
+            pick: own,
+            apply: ({ harness }: Pending) =>
+              harness.updateServerSettings({ usageSwitchBackups: [] }),
+          },
+          {
+            why: "the account picked for it is full",
+            pick: third,
+            apply: async ({ harness, providers }: Pending) => {
+              providers.push({
+                ...backupReading(100),
+                instanceId: third.instanceId,
+                continuation: { groupKey: "claude:home:/third" },
+              });
+              await harness.updateServerSettings({
+                usageSwitchAccounts: [...accounts, { instanceId: third.instanceId }],
+              });
+            },
+          },
+        ])("gets nothing when a newer message has to wait, as $why", async ({ pick, apply }) => {
+          const held = await heldBeforeSend();
+          await apply(held);
+
+          await send(held, "newer", pick);
+          await held.finish();
+
+          const thread = await chat(held);
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect(thread.messages.find(({ id }) => id === "automatic-switch")?.notSent).toBe(true);
+          expect(thread.modelSelection).toEqual(own);
+          expect(thread.queuedFollowUps).toMatchObject([{ messageId: "user-message-newer" }]);
+          expect(thread.session?.status).not.toBe("starting");
+        });
+
+        it("never gets the message on Retry without the recap its lost session held", async () => {
+          let seedUnavailable = false;
+          const held = await heldBeforeSend(undefined, () => seedUnavailable);
+          held.providers[1] = backupReading(100);
+          await held.finish();
+          held.providers[1] = backupReading();
+          held.harness.runtimeSessions.length = 0;
+          nextStart(held.harness, { resumeFailed: true });
+          seedUnavailable = true;
+
+          await retry(held);
+          await held.harness.drain();
+
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect((await projectedSession(held.harness))?.lastError).toContain("recap");
         });
 
         it.each([

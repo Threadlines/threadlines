@@ -6,6 +6,7 @@ import {
   isModelUsageNearLimit,
   listProviderUsageWindows,
   readAccountUsageBlock,
+  readsAnotherLogin,
   sameUsageWorkspace,
   usageLimitForModel,
   usageLimitFromAccountUsage,
@@ -31,6 +32,25 @@ const reading = (
   ],
 });
 const inAnHour = Math.floor(NOW_MS / 1000) + 3600;
+
+describe("readsAnotherLogin", () => {
+  // Each row: the login the provider chats as, and the one its usage figures name.
+  it.each([
+    { figures: "name another login", usageEmail: "you@example.invalid", expected: true },
+    { figures: "name its own login", usageEmail: " Me@example.invalid", expected: false },
+    { figures: "name none", usageEmail: undefined, expected: false },
+  ])("is $expected when the figures $figures", ({ usageEmail, expected }) => {
+    const reads = readsAnotherLogin({
+      auth: {
+        status: "authenticated",
+        email: "me@example.invalid",
+        ...(usageEmail === undefined ? {} : { usageEmail }),
+      },
+    });
+
+    expect(reads).toBe(expected);
+  });
+});
 
 describe("isAccountUsageNearLimit", () => {
   it("is near from the given percent of a window, until that window resets", () => {

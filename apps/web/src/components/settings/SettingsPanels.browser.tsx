@@ -5145,14 +5145,27 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     });
   });
 
-  it("says threads skip a backup that is billed per use", async () => {
+  it.each([
+    {
+      why: "is billed per use",
+      login: { auth: { status: "authenticated" as const, type: "apiKey" } },
+      note: "This account is billed per use, so threads skip it.",
+    },
+    {
+      why: "may lack a subscription",
+      login: {
+        driver: ProviderDriverKind.make("muse"),
+        accountUsage: undefined,
+        auth: { status: "authenticated" as const, type: "metaAccount" },
+      },
+      note: "Threads skip this account until Muse Code says it has a subscription.",
+    },
+  ])("says threads skip a backup that $why", async ({ login, note }) => {
     await mountWith({ usageSwitchBackups: [astra] }, undefined, [
-      { ...codexWithAstra(), auth: { status: "authenticated", type: "apiKey" } },
+      { ...codexWithAstra(), ...login },
     ]);
 
-    await expect
-      .element(page.getByText("This account is billed per use, so threads skip it."))
-      .toBeInTheDocument();
+    await expect.element(page.getByText(note)).toBeInTheDocument();
   });
 
   it("offers no backup to add while the only provider is turned off", async () => {

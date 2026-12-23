@@ -116,6 +116,22 @@ export function billedPerUse(provider: ServerProvider): boolean {
   );
 }
 
+/** A Meta account that may lack a subscription, and so be billed per use: Muse can't always say. */
+export function planUnknown({ driver, auth, accountUsage }: ServerProvider): boolean {
+  return (
+    driver === "muse" &&
+    auth.type === "metaAccount" &&
+    auth.subscriptionActive === undefined &&
+    // Only a subscription has usage to show.
+    accountUsage === undefined
+  );
+}
+
+/** Whether a move to this login could cost the user more than their plans do. */
+function mayBill(provider: ServerProvider): boolean {
+  return billedPerUse(provider) || planUnknown(provider);
+}
+
 /** The backup as it can run now, on the listed login or on one its pool prefers. */
 function withRoom(
   input: UsageBackupInput,
@@ -137,13 +153,13 @@ function withRoom(
     });
     if (selected.kind !== "selected") return null;
     const chosen = onlyProvider(providers, selected.instanceId);
-    return chosen && !billedPerUse(chosen) ? { ...backup, instanceId: selected.instanceId } : null;
+    return chosen && !mayBill(chosen) ? { ...backup, instanceId: selected.instanceId } : null;
   }
   const target = onlyProvider(providers, backup.instanceId);
   if (
     !target ||
     excluded.includes(backup.instanceId) ||
-    billedPerUse(target) ||
+    mayBill(target) ||
     mayShareCap(target, accounts, providers)
   ) {
     return null;

@@ -719,6 +719,10 @@ export const NATIVE_SESSION_RESEND_REFUSED_WORDS =
 export const MOVED_CONTEXT_UNSENT_WORDS =
   "Couldn't give the agent this conversation, so the message wasn't sent.";
 
+/** Shown when a move to a backup stops for want of the recap that tells it about the chat. */
+const BACKUP_RECAP_UNBUILT_WORDS =
+  "Couldn't build a recap of this thread for the backup. Retry to try again.";
+
 export function providerErrorLabel(value: string | undefined): string {
   const normalized = value?.trim();
   return normalized && normalized.length > 0 ? normalized : "unknown";
@@ -2888,7 +2892,7 @@ const make = Effect.gen(function* () {
         return yield* new ProviderAdapterRequestError({
           provider: preferredProvider,
           method: "thread.turn.start",
-          detail: "Couldn't build a recap of this thread for the backup. Retry to try again.",
+          detail: BACKUP_RECAP_UNBUILT_WORDS,
         });
       }
       yield* Effect.logInfo("provider command reactor seeded handoff", {
@@ -4104,6 +4108,22 @@ const make = Effect.gen(function* () {
         provider: providerErrorLabel(activeSession?.provider),
         method: "thread.turn.start",
         detail: MOVED_CONTEXT_UNSENT_WORDS,
+      });
+    }
+    // A backup knows the chat only from its recap. One that lost its session since the move
+    // is owed that recap here, and gets no message without it either.
+    if (
+      input.usageHandoff &&
+      !turnThread.first &&
+      !roomPaysHistory &&
+      owedCandidate !== undefined &&
+      owedCandidate.carriedBy === undefined &&
+      !builtSeed?.entries.length
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: providerErrorLabel(activeSession?.provider),
+        method: "thread.turn.start",
+        detail: BACKUP_RECAP_UNBUILT_WORDS,
       });
     }
     const owedSeed = movedSeedEmpty ? undefined : owedCandidate;
@@ -5650,10 +5670,14 @@ const make = Effect.gen(function* () {
       if (!isAutomaticContinue(message)) {
         return false;
       }
-      const latest = yield* resolveThreadTurnStartGuard(event.payload.threadId);
-      const overtaking = (latest?.queuedFollowUps ?? []).find(
-        (queued) => queued.overtakes === event.payload.messageId,
+      const waitingMessage = resolveThreadTurnStartGuard(event.payload.threadId).pipe(
+        Effect.map((latest) =>
+          (latest?.queuedFollowUps ?? []).find(
+            (queued) => queued.overtakes === event.payload.messageId,
+          ),
+        ),
       );
+      const overtaking = yield* waitingMessage;
       if (overtaking === undefined) {
         return false;
       }
@@ -5686,7 +5710,12 @@ const make = Effect.gen(function* () {
           ),
         );
       if (!sent) {
-        return yield* stoppedSinceRequested;
+        if (yield* stoppedSinceRequested) return true;
+        // A backup never takes a message meant for another account. Its move is called off
+        // instead, and the message waits for that account.
+        const callsOff =
+          event.payload.usageBinding?.handoff === true && (yield* waitingMessage) !== undefined;
+        if (!callsOff) return false;
       }
       yield* orchestrationEngine
         .dispatch({

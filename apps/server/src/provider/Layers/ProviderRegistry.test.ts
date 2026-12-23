@@ -1724,9 +1724,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           plan: false,
         },
         {
-          name: "keeps a known plan through a failed check",
+          name: "forgets a known plan after a failed check, which names no account",
           later: [{ status: "unknown" }, { email: "me@example.com" }],
-          plan: false,
+          plan: undefined,
+        },
+        {
+          name: "forgets a known plan when the account goes unnamed",
+          later: [{}],
+          plan: undefined,
         },
         {
           name: "forgets the plan of another account",

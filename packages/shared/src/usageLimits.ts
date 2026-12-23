@@ -297,7 +297,8 @@ function readAccountUsageBlockAt(
 
 /** Whether the usage shown was read for another account than the one it chats as, so says nothing of its own limit. */
 export function readsAnotherLogin({ auth }: Pick<ServerProvider, "auth">): boolean {
-  return auth.usageEmail !== undefined && auth.email !== undefined;
+  const [own, shown] = [auth.email, auth.usageEmail].map((email) => email?.trim().toLowerCase());
+  return !!own && !!shown && own !== shown;
 }
 
 /** `readAccountUsageBlock` for a provider instance, from its own account's usage only. */

@@ -7581,6 +7581,23 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         ];
       }
+      // The move to a backup that wrote this message ends with it, unless a newer message made its own.
+      const handoff = preparingHandoff(thread);
+      const unsent =
+        handoff?.message.id === command.messageId
+          ? undoHandoff(
+              thread,
+              handoff,
+              () =>
+                withEventBase({
+                  aggregateKind: "thread",
+                  aggregateId: thread.id,
+                  occurredAt: command.createdAt,
+                  commandId: command.commandId,
+                }),
+              command.createdAt,
+            )
+          : [skipped];
       // A request bound to that continue will never get its answer from it:
       // the user took over before it could continue.
       const parent =
@@ -7594,7 +7611,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           request.status === "running" &&
           request.childMessageId === command.messageId,
       );
-      if (parent === undefined || bound.length === 0) return skipped;
+      if (parent === undefined || bound.length === 0) return unsent;
       const ended = yield* decideCommandSequence({
         readModel,
         commands: bound.map((request): OrchestrationCommand => ({
@@ -7608,7 +7625,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           createdAt: command.createdAt,
         })),
       });
-      return [skipped, ...ended];
+      return [...unsent, ...ended];
     }
 
     // One decision checks the wait and starts the turn, so a message the user

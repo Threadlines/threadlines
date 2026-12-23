@@ -72,8 +72,9 @@ don't fit are left out.
 - **Caps still hold.** A backup you also chose under **Switch accounts automatically** keeps
   its caps, and the account in its group that resets first is used.
 - **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
-  unless a reading says it is out. Accounts it knows are billed per use are never picked, but
-  it can't tell this for every provider: check that an OpenCode model is one you want used.
+  unless a reading says it is out. Accounts it knows are billed per use are never picked, and
+  neither is a Meta account in Muse Code until Muse shows that it has a subscription. It can't
+  tell this for every provider: check that an OpenCode model is one you want used.
 - **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
   added as backups.
 - **It stays there.** Messages already waiting for the account the thread leaves, or for one it
@@ -91,9 +92,10 @@ If the provider reports a usage limit with a known reset, Threadlines tries anot
 selected account right away, at most once per account in that sequence, even across restarts.
 Stop, **Cancel automatic switch**, a new message, or moving the thread cancels a pending or
 preparing switch. If you press Stop or **Cancel automatic switch** while a backup on another
-provider is starting, the thread goes back to the account it was leaving. **Retry** then uses
-that account, and your next message can go to a backup again if the account still has no room.
-**Continue at reset** stays independent.
+provider is starting, the thread goes back to the account it was leaving. Your next message can
+go to a backup again if that account still has no room. **Retry**, shown when a message of yours
+started the move, uses only the account the thread went back to. **Continue at reset** stays
+independent.
 
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the

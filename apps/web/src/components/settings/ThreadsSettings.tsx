@@ -27,7 +27,7 @@ import {
   agentThreadsMode,
   agentThreadsShareWorktrees,
 } from "@threadlines/shared/serverSettings";
-import { billedPerUse } from "@threadlines/shared/usageBackupSelection";
+import { billedPerUse, planUnknown } from "@threadlines/shared/usageBackupSelection";
 import * as Equal from "effect/Equal";
 import { useState } from "react";
 
@@ -435,15 +435,20 @@ export function UsageSwitchBackupsRow() {
           <>
             <ol className="divide-y divide-group-divider" aria-label="Backups, first choice first">
               {backups.map((backup, index) => {
-                const perUse = serverProviders.some(
-                  (provider) => provider.instanceId === backup.instanceId && billedPerUse(provider),
+                const logins = serverProviders.filter(
+                  ({ instanceId }) => instanceId === backup.instanceId,
                 );
+                const billingNote = logins.some(billedPerUse)
+                  ? "This account is billed per use, so threads skip it."
+                  : logins.some(planUnknown)
+                    ? "Threads skip this account until Muse Code says it has a subscription."
+                    : null;
                 const unusable =
                   unusableDefaultNote(
                     serverProviders,
                     backup,
                     "Threads skip it until it's back.",
-                  ) ?? (perUse ? "This account is billed per use, so threads skip it." : null);
+                  ) ?? billingNote;
                 return (
                   <li key={backup.instanceId} className="flex flex-col gap-0.5 py-1">
                     <div className="flex flex-wrap items-center gap-1.5">

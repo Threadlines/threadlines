@@ -455,15 +455,14 @@ export const mergeProviderSnapshot = (
   };
 };
 
-/** Keeps whether an account has a plan through a check that couldn't tell, over a restart too. */
+/** Keeps whether an account has a plan through a check that couldn't tell but names the same account. */
 const withKnownPlan = (
   previous: ServerProvider["auth"],
   next: ServerProvider["auth"],
 ): ServerProvider["auth"] => {
-  // A failed check names no account, so only two different names mean another one.
   const [before, now] = [previous, next].map(({ email }) => email?.trim().toLowerCase());
-  const sameAccount = next.status !== "unauthenticated" && (!before || !now || before === now);
-  return sameAccount &&
+  return before &&
+    before === now &&
     next.subscriptionActive === undefined &&
     previous.subscriptionActive !== undefined
     ? { ...next, subscriptionActive: previous.subscriptionActive }
