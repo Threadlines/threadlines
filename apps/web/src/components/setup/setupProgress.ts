@@ -21,6 +21,11 @@ const SetupProgressEntrySchema = Schema.Struct({
   step: Schema.Literals(["agents", "connect", "folder"]),
   /** Driver kinds the user picked; absent until they touched a tile. */
   picks: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Of the agents left out of `picks`, the ones a first run was still checking
+   * for. Nobody has turned those down, so one that turns up is picked after all.
+   */
+  unchecked: Schema.optional(Schema.Array(Schema.String)),
   connectSkipped: Schema.Boolean,
   /** The folder chosen on the Folder step, when it isn't the workspace's first. */
   projectId: Schema.optional(Schema.String),
@@ -89,7 +94,7 @@ export const useSetupProgressStore = create<SetupProgressStore>((set, get) => ({
     const key = String(environmentId);
     const entry = get().byEnvironmentId[key];
     if (entry?.picks === undefined) return;
-    const { picks: _picks, ...rest } = entry;
+    const { picks: _picks, unchecked: _unchecked, ...rest } = entry;
     const next = { ...get().byEnvironmentId, [key]: rest };
     writeDocument({ byEnvironmentId: next });
     set({ byEnvironmentId: next });

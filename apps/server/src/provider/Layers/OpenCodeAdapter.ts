@@ -152,10 +152,15 @@ import {
   openCodeFormQuestions,
 } from "../opencode/OpenCodeQuestions.ts";
 import {
+  parseReadOnlyShellCommand,
+  resolveReadOnlyShellPaths,
+} from "../opencode/OpenCodeReadOnlyShell.ts";
+import {
   isOpenCodeRule,
   type OpenCodeRule,
   openCodeBrowserServerName,
   openCodeRoomServerName,
+  openCodeRuleEffect,
   openCodeCommandsServerName,
   openCodeComputerServerName,
   openCodeDeviceServerName,
@@ -450,7 +455,7 @@ interface SessionContext {
   readonly blocks: Map<string, Block>;
   readonly approvals: Map<ApprovalRequestId, PendingApproval>;
   readonly approvalIds: Map<string, ApprovalRequestId>;
-  /** Full-access auto-approvals currently in flight (permissionId -> sessionId). */
+  /** Approvals answered without the user, currently in flight (permissionId -> sessionId). */
   readonly inFlightAutoApprovals: Map<string, string>;
   readonly questions: Map<ApprovalRequestId, PendingQuestion>;
   readonly questionIds: Map<string, ApprovalRequestId>;
@@ -511,6 +516,42 @@ interface AgentInfo {
 interface ModelInfo {
   readonly ref: { readonly providerID: string; readonly id: string };
   readonly contextLimit: number | undefined;
+}
+
+/**
+ * Whether commands that only look around can run without a question. PowerShell
+ * and cmd read a command their own way, and the files of a server elsewhere
+ * can't be checked from here.
+ */
+const runsLookOnlyCommands = (ctx: SessionContext): boolean =>
+  process.platform !== "win32" && !ctx.external;
+
+const SHELL_CALL_FIELDS = new Set(["command", "workdir", "timeout", "description"]);
+
+/**
+ * The exact command a shell ask is for, as the agent called the tool. The ask
+ * itself lists only the parts OpenCode's rules match on, which leaves out
+ * things that change what runs (`export PATH=...`). Undefined when the call
+ * isn't known, or says something this doesn't understand.
+ */
+function openCodeShellCall(
+  ctx: SessionContext,
+  permission: OpenCodePermissionRequest,
+): { readonly command: string; readonly workdir: string | undefined } | undefined {
+  const callId = permission.source?.id;
+  if (permission.action !== "shell" || callId === undefined) return undefined;
+  const tool = ctx.tools.get(callId);
+  if (!tool || tool.done || tool.name !== "shell" || tool.sessionId !== permission.sessionID) {
+    return undefined;
+  }
+  const input = tool.input;
+  if (!isRecord(input) || !Object.keys(input).every((field) => SHELL_CALL_FIELDS.has(field))) {
+    return undefined;
+  }
+  const { command, workdir } = input;
+  if (typeof command !== "string") return undefined;
+  if (workdir !== undefined && typeof workdir !== "string") return undefined;
+  return { command, workdir };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1189,6 +1230,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           commandRequests: ctx.localToolServers && ctx.commandRequests,
           deviceTools: ctx.localToolServers && ctx.deviceTools,
           computerTools: ctx.localToolServers && ctx.computerTools,
+          runsLookOnlyCommands: runsLookOnlyCommands(ctx),
         });
       });
 
@@ -1625,6 +1667,64 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         });
       });
 
+    /**
+     * Auto-accept edits: whether a shell ask is for a command that only looks
+     * around the project, which needs no click. The user's own OpenCode rules
+     * still count: a command, search or file they want to be asked about asks.
+     */
+    const onlyLooksAround = (ctx: SessionContext, permission: OpenCodePermissionRequest) =>
+      Effect.gen(function* () {
+        if (ctx.runtimeMode !== "auto-accept-edits" && ctx.runtimeMode !== "auto") return false;
+        if (!runsLookOnlyCommands(ctx)) return false;
+        const call = openCodeShellCall(ctx, permission);
+        const command = call && parseReadOnlyShellCommand(call.command);
+        if (!command) return false;
+
+        const agentId =
+          permission.sessionID === ctx.rootSessionId
+            ? ctx.agent
+            : ctx.children.get(permission.sessionID)?.agent;
+        const agents = yield* loadAgents(ctx.client, ctx.directory, ctx.generation).pipe(
+          Effect.timeout(Duration.seconds(2)),
+          Effect.orElseSucceed((): ReadonlyArray<AgentInfo> => []),
+        );
+        const rules = agents.find((agent) => agent.id === agentId)?.rules;
+        if (!rules || permission.resources.length === 0) return false;
+        const allows = (action: string, resource: string) =>
+          openCodeRuleEffect(rules, action, resource) === "allow";
+        if (!permission.resources.every((resource) => allows("shell", resource))) return false;
+        if (!command.searches.every((text) => allows("grep", text))) return false;
+        // The user's own ripgrep options could reach hidden files or run a program.
+        if (command.usesRipgrep && process.env.RIPGREP_CONFIG_PATH) return false;
+
+        // An agent that may change git's config could have git run anything. In a
+        // worktree, .git is a file that says where that config is. A session
+        // whose rules are being replaced has none here, and may.
+        const gitConfigEditable = Array.from(ctx.rulesLocks.keys()).some((sessionId) => {
+          const sessionRules = ctx.rules.get(sessionId);
+          return (
+            sessionRules === undefined ||
+            [".git", ".git/config", ".git/config.worktree"].some(
+              (path) => openCodeRuleEffect(sessionRules, "edit", path) === "allow",
+            )
+          );
+        });
+        if (command.usesGit && gitConfigEditable) return false;
+
+        const paths = yield* Effect.promise(() =>
+          resolveReadOnlyShellPaths({
+            root: ctx.directory,
+            cwd: NodePath.resolve(ctx.directory, call.workdir ?? "."),
+            words: command.paths,
+            usesGit: command.usesGit,
+          }),
+        );
+        return (
+          paths !== null &&
+          command.reads.every((word) => paths.get(word)?.every((path) => allows("read", path)))
+        );
+      });
+
     const openApproval = (ctx: SessionContext, permission: OpenCodePermissionRequest) =>
       Effect.gen(function* () {
         if (ctx.approvalIds.has(permission.id) || ctx.inFlightAutoApprovals.has(permission.id)) {
@@ -1694,7 +1794,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         // Full access approves whatever OpenCode would ask; the user's own
         // denies never reach here, so they still hold. Fork the HTTP reply off
         // the session's event loop so streaming deltas don't stall behind it.
-        if (ctx.runtimeMode === "full-access" && !uninspectableRestrictedShell) {
+        if (
+          !uninspectableRestrictedShell &&
+          (ctx.runtimeMode === "full-access" || (yield* onlyLooksAround(ctx, permission)))
+        ) {
           ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
           yield* replyPermission(ctx, permission, "once").pipe(
             Effect.retry({ times: 1 }),

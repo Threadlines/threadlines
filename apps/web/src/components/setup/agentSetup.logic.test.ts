@@ -20,6 +20,7 @@ import {
   quickInstallAgents,
   deriveInitialPicks,
   deriveSetupAgents,
+  describeUnfinishedPicks,
   setupEnablementChanges,
   stepAfterAgents,
 } from "./agentSetup.logic";
@@ -88,10 +89,8 @@ describe("agent setup", () => {
       [CURSOR]: "offFound",
     });
     expect(deriveInitialPicks(stillChecking)).toBeNull();
-    // After the bounded wait, an agent that is already on counts as picked.
-    expect(deriveInitialPicks(stillChecking, { force: true })).toEqual(
-      new Set([CODEX, CLAUDE, CURSOR]),
-    );
+    // After the bounded wait, an agent nobody has seen yet doesn't count as found.
+    expect(deriveInitialPicks(stillChecking, { force: true })).toEqual(new Set([CLAUDE, CURSOR]));
 
     const checked = agentsFor({
       [CODEX]: "missing",
@@ -102,12 +101,23 @@ describe("agent setup", () => {
     expect(deriveInitialPicks(checked)).toEqual(new Set([CLAUDE, CURSOR]));
   });
 
-  it("skips Connect only when every picked agent already works", () => {
+  it("skips Connect when an agent works and nothing the user added is left to connect", () => {
     const agents = agentsFor({ [CODEX]: "signedOut", [CLAUDE]: "ready" });
 
     expect(stepAfterAgents(agents, new Set([CLAUDE]))).toBe("folder");
     expect(stepAfterAgents(agents, new Set([CLAUDE, CODEX]))).toBe("connect");
     expect(stepAfterAgents(agents, new Set())).toBe("connect");
+
+    // Setup picked the signed-out one itself: it doesn't hold up the one that
+    // works. One the user added is there to be connected.
+    const both = new Set([CLAUDE, CODEX]);
+    expect(stepAfterAgents(agents, both, both)).toBe("folder");
+    expect(stepAfterAgents(agents, both, new Set([CLAUDE]))).toBe("connect");
+    expect(stepAfterAgents(agents, new Set([CODEX]), both)).toBe("connect");
+    expect(describeUnfinishedPicks(agents, both)).toBe(
+      "Codex isn't signed in yet. You can sign in later in Settings.",
+    );
+    expect(describeUnfinishedPicks(agents, new Set([CLAUDE]))).toBeNull();
 
     // A ready agent with an open data-sharing choice still stops on Connect,
     // where the choice is asked once.
@@ -120,6 +130,14 @@ describe("agent setup", () => {
         : agent,
     );
     expect(stepAfterAgents(unanswered, new Set([CLAUDE]))).toBe("connect");
+  });
+
+  it("leaves an agent it is still checking for as it is on a first run", () => {
+    const agents = agentsFor({ [CODEX]: "pending", [CLAUDE]: "missing", [OPENCODE]: "offFound" });
+    const changes = setupEnablementChanges(agents, new Set([OPENCODE]), { keepUnchecked: true });
+    expect(changes.some((change) => change.row.driver === CODEX)).toBe(false);
+    expect(changes.find((change) => change.row.driver === CLAUDE)?.enabled).toBe(false);
+    expect(changes.find((change) => change.row.driver === OPENCODE)?.enabled).toBe(true);
   });
 
   it("turns picked agents on and the rest off in one write that keeps custom instances", () => {

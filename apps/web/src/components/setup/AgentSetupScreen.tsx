@@ -100,7 +100,9 @@ import {
   deriveInitialPicks,
   deriveSetupAgents,
   describeFoundAgents,
+  describeUnfinishedPicks,
   hasOpenSetupChoice,
+  joinNames,
   setupEnablementChanges,
   stepAfterAgents,
   type SetupAgent,
@@ -110,7 +112,7 @@ import { dismissFirstRunSetup } from "./firstRunGate";
 import { SETUP_ROUTE_PATH, useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
 import { useSetupProgress, useSetupProgressStore } from "./setupProgress";
 
-/** How long the scan may take before still-checking agents count as picked. */
+/** How long setup waits for every agent's check before it goes on without the rest. */
 const INITIAL_PICKS_WAIT_MS = 5_000;
 
 const STEP_LABELS: Record<SetupStep, string> = {
@@ -661,10 +663,10 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   const [saving, setSaving] = useState(false);
   const { handleNewThread } = useNewThreadHandler();
 
-  // The scan's picks settle once every turned-on agent has been checked (or
-  // after a short wait), then freeze, so a late probe never reshuffles the grid.
-  // The wait starts when the settings arrive, so a slow connection doesn't
-  // use it up before there is anything to check.
+  // The scan's picks freeze once every turned-on agent has been checked. After
+  // a short wait setup goes on with what it has found, and an agent found later
+  // joins the picks. The wait starts when the settings arrive, so a slow
+  // connection doesn't use it up before there is anything to check.
   const [forceInitialPicks, setForceInitialPicks] = useState(false);
   useEffect(() => {
     if (!serverSettingsLoaded) return;
@@ -695,17 +697,29 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   const [frozenScanPicks, setFrozenScanPicks] = useState<ReadonlySet<ProviderDriverKind> | null>(
     null,
   );
-  if (frozenScanPicks === null && scannedPicks !== null) {
+  const scanSettled = !isFirstRun || !agents.some((agent) => agent.status.kind === "checking");
+  if (frozenScanPicks === null && scannedPicks !== null && scanSettled) {
     // Adjusting state while rendering: the first settled scan wins, once.
     setFrozenScanPicks(scannedPicks);
   }
-  const picks = useMemo<ReadonlySet<ProviderDriverKind> | null>(
-    () =>
-      progress.picks
-        ? new Set(progress.picks.map((value) => value as ProviderDriverKind))
-        : frozenScanPicks,
-    [frozenScanPicks, progress.picks],
-  );
+  const scanPicks = frozenScanPicks ?? scannedPicks;
+  const picks = useMemo<ReadonlySet<ProviderDriverKind> | null>(() => {
+    if (!progress.picks) return scanPicks;
+    const late = (progress.unchecked ?? []).filter((kind) =>
+      scanPicks?.has(kind as ProviderDriverKind),
+    );
+    return new Set([...progress.picks, ...late].map((value) => value as ProviderDriverKind));
+  }, [progress.picks, progress.unchecked, scanPicks]);
+  /** Saved with the picks: the agents they say nothing about yet. */
+  const uncheckedNow = (): ReadonlyArray<string> => {
+    if (!isFirstRun) return [];
+    if (progress.picks) return progress.unchecked ?? [];
+    return agents
+      .filter((agent) => agent.status.kind === "checking")
+      .map((agent) => agent.driverKind);
+  };
+  // What the user picked or dropped by hand on this visit.
+  const toggledByHand = useRef(new Set<ProviderDriverKind>());
 
   const workspaceProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
   const generalChatsProject = useStore((state) =>
@@ -827,7 +841,11 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     const next = new Set(picks);
     if (next.has(driverKind)) next.delete(driverKind);
     else next.add(driverKind);
-    updateProgress(environmentId, { picks: [...next].map(String) });
+    toggledByHand.current.add(driverKind);
+    updateProgress(environmentId, {
+      picks: [...next].map(String),
+      unchecked: uncheckedNow().filter((kind) => kind !== driverKind),
+    });
   };
 
   const continueFromAgents = async (install?: SetupAgent) => {
@@ -835,16 +853,28 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     if (!selected?.size || saving) return;
     const patch = buildProviderEnablementPatch({
       settings,
-      changes: setupEnablementChanges(agents, selected),
+      changes: setupEnablementChanges(agents, selected, { keepUnchecked: isFirstRun }),
     });
     setSaving(true);
     try {
       if (Object.keys(patch).length > 0) {
         await updateSettingsAndPersist(patch);
       }
-      const next = stepAfterAgents(agents, selected);
+      const next = stepAfterAgents(
+        agents,
+        selected,
+        new Set(
+          [...(isFirstRun ? (scanPicks ?? []) : [])].filter(
+            (kind) => !toggledByHand.current.has(kind),
+          ),
+        ),
+      );
       pendingInstall.current = install?.driverKind ?? null;
-      goTo(next, { picks: [...selected].map(String), connectSkipped: next === "folder" });
+      goTo(next, {
+        picks: [...selected].map(String),
+        unchecked: uncheckedNow(),
+        connectSkipped: next === "folder",
+      });
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -907,13 +937,20 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
 
   const pickedAgents = picks ? agents.filter((agent) => picks.has(agent.driverKind)) : [];
   const readyPicks = picks ? countReadyPicks(agents, picks) : 0;
-  // After the short wait, agents still being checked start picked too. They
-  // are not "found" until their check says so.
-  const startPicked = agents.filter((agent) => frozenScanPicks?.has(agent.driverKind));
-  const stillLooking = startPicked.some((agent) => agent.status.kind === "checking");
-  const foundNames = startPicked
-    .filter((agent) => agent.status.kind !== "checking" && agent.status.kind !== "notInstalled")
+  // Until every check is in, more agents may turn up; those join the picks.
+  const stillLooking = isFirstRun && frozenScanPicks === null;
+  const foundNames = agents
+    .filter(
+      (agent) =>
+        scanPicks?.has(agent.driverKind) &&
+        agent.status.kind !== "checking" &&
+        agent.status.kind !== "notInstalled",
+    )
     .map((agent) => agent.definition.label);
+  const checkingNames = agents
+    .filter((agent) => agent.status.kind === "checking")
+    .map((agent) => agent.definition.label);
+  const unfinishedPicks = picks ? describeUnfinishedPicks(agents, picks) : null;
 
   let body: ReactNode;
   let footer: ReactNode;
@@ -965,6 +1002,11 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
                 );
               })}
             </div>
+            {checkingNames.length > 0 ? (
+              <p className="mt-4 text-center text-xs text-muted-foreground">
+                Still checking for {joinNames(checkingNames)}.
+              </p>
+            ) : null}
           </>
         );
         footer = (
@@ -1138,6 +1180,11 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
               <SourceControlRows environmentId={environmentId} />
             </div>
           </div>
+          {unfinishedPicks ? (
+            <p className="mt-5 text-center text-xs text-balance text-muted-foreground">
+              {unfinishedPicks}
+            </p>
+          ) : null}
         </>
       );
       footer = (
