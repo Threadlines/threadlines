@@ -2,7 +2,14 @@ import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { DeviceName, ProjectId, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
+import {
+  DeviceName,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TrimmedString,
+} from "./baseSchemas.ts";
 import { DictationModelId } from "./dictation.ts";
 import {
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
@@ -198,6 +205,25 @@ export const GitHubStarProgress = Schema.Struct({
 });
 export type GitHubStarProgress = typeof GitHubStarProgress.Type;
 export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { turnKeys: [] };
+
+/**
+ * A new install's first weeks: the next step under its first answer, the short
+ * list in the sidebar, and the way back into its threads on a later day.
+ */
+export const GettingStarted = Schema.Struct({
+  /** Local day (YYYY-MM-DD) of the first message, sent from this device. */
+  startedDay: TrimmedNonEmptyString,
+  /** The thread that message started. */
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  /** The last local day the app was opened. */
+  lastDay: TrimmedNonEmptyString,
+  /** Steps done, by name. Names, not a fixed set, so an older version keeps a newer one's. */
+  done: Schema.Array(TrimmedNonEmptyString),
+  /** Parts the user closed for good, by name. */
+  closed: Schema.Array(TrimmedNonEmptyString),
+});
+export type GettingStarted = typeof GettingStarted.Type;
 
 export const ClientSettingsSchema = Schema.Struct({
   // Sites the browser panel may be driven to, per project, while that project
@@ -410,6 +436,9 @@ export const ClientSettingsSchema = Schema.Struct({
   githubStarProgress: GitHubStarProgress.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROGRESS)),
   ),
+  // Set when this device sends an install's first message. Absent on every
+  // install that already had messages.
+  gettingStarted: Schema.optionalKey(GettingStarted),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -1927,5 +1956,6 @@ export const ClientSettingsPatch = Schema.Struct({
   githubStarPromptStatus: Schema.optionalKey(GitHubStarPromptStatus),
   githubStarPromptLastDay: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   githubStarProgress: Schema.optionalKey(GitHubStarProgress),
+  gettingStarted: Schema.optionalKey(GettingStarted),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

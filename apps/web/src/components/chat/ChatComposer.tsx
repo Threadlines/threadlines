@@ -17,6 +17,7 @@ import type {
   ServerProvider,
   SideTurnId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
 import { resolveFollowUpDelivery, useFollowUpDeliveryStore } from "../../followUpDeliveryStore";
@@ -459,6 +460,11 @@ export interface ChatComposerHandle {
   openModelPicker: () => void;
   openGoalEditor: (focus?: GoalEditorFocusField) => void;
   openRoomReview: (threadRef: ScopedThreadRef) => void;
+  /** Adds an agent to the thread and aims the next message at it. Null: not now. */
+  addRoomAgent: (
+    instanceId: ProviderInstanceId,
+    model: string,
+  ) => Promise<ThreadParticipantId | null>;
   toggleModelPicker: () => void;
   isModelPickerOpen: () => boolean;
   readSnapshot: () => {
@@ -607,6 +613,8 @@ export interface ChatComposerProps {
    * render inside the composer form, above the input.
    */
   stackedAbove?: ReactNode;
+  /** The lines above already suggest a reply, so the box doesn't suggest another. */
+  promptSuggestionHidden?: boolean;
   sideBoxHost?: (node: HTMLDivElement | null) => void;
 
   // Misc
@@ -754,6 +762,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     notices,
     pullRequests,
     stackedAbove,
+    promptSuggestionHidden = false,
     sideBoxHost,
     resolvedTheme,
     settings,
@@ -1288,6 +1297,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     workingId: roomWorkingId,
     sideTurns: activeThread?.sideTurns,
   });
+  const { addRoomAgent } = useStableHandlers({ addRoomAgent: roomAgents.add });
   // An agent's invite waiting for the user, with every agent it names. Shown
   // whether or not this device shows rooms: the thread waits on it either way.
   const pendingInvite = useMemo(
@@ -2082,7 +2092,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     suggestionKey ?? "codexSuggestions",
   );
-  const recipientSuggestionsOff = suggestionKey === undefined || !suggestionsOn;
+  const recipientSuggestionsOff =
+    promptSuggestionHidden || suggestionKey === undefined || !suggestionsOn;
   const suggestionInput = useMemo(
     () => ({
       recipientDriverKind,
@@ -3908,6 +3919,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           setReviewThreadKey(scopedThreadKey(threadRef));
         }
       },
+      addRoomAgent: (instanceId, model) => addRoomAgent(instanceId, model),
       toggleModelPicker: () => {
         setIsComposerModelPickerOpen((open) => !open);
       },
@@ -4055,6 +4067,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }),
     [
       activeThread,
+      addRoomAgent,
       canAttachDrawing,
       routeThreadRef,
       addComposerDraftTerminalContext,

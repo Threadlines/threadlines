@@ -81,7 +81,11 @@ export interface RoomAgents {
   /** Scoped key of the thread, for "Add agent" asked for from the palette. */
   readonly threadRef: ScopedThreadRef;
   readonly choose: (id: ThreadParticipantId | null) => void;
-  readonly add: (instanceId: ProviderInstanceId, model: string) => Promise<void>;
+  /** The new agent's id, or null when the thread can't take one now. */
+  readonly add: (
+    instanceId: ProviderInstanceId,
+    model: string,
+  ) => Promise<ThreadParticipantId | null>;
   readonly remove: (row: RoomAgentRow, queue?: RoomQueueDecision) => Promise<void>;
   /** An empty name clears it. */
   readonly rename: (row: RoomAgentRow, typed: string) => Promise<void>;
@@ -248,7 +252,7 @@ export function useRoomAgents(input: {
   };
 
   const add = async (instanceId: ProviderInstanceId, model: string) => {
-    if (!editable) return;
+    if (!editable) return null;
     const modelSelection = { instanceId, model };
     const handle = nameOnModel(modelSelection, undefined);
     const id = ThreadParticipantId.make(randomUUID());
@@ -258,7 +262,7 @@ export function useRoomAgents(input: {
         agents: [...room.agents, { id, handle, modelSelection }],
       }));
       choose(id);
-      return;
+      return id;
     }
     await dispatchToServer(threadRef, {
       type: "thread.participant.add",
@@ -268,6 +272,7 @@ export function useRoomAgents(input: {
       createdAt: new Date().toISOString(),
     });
     choose(id);
+    return id;
   };
 
   const remove = async (row: RoomAgentRow, queue?: RoomQueueDecision) => {

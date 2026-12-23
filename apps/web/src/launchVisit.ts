@@ -22,3 +22,7 @@ export function isLaunchVisitConsumed(): boolean {
 export function markLaunchVisitConsumed(): void {
   consumed = true;
 }
+
+export function resetLaunchVisitForTests(): void {
+  consumed = false;
+}

@@ -13,7 +13,7 @@ import {
   providerNotReady,
   providerNotReadySentence,
 } from "@threadlines/shared/providerAuth";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { readEnvironmentConnection } from "../../environments/runtime";
@@ -65,6 +65,7 @@ import {
   type WebhookForm,
   webhookFormWithContext,
 } from "./scheduled.logic";
+import { clearNewTaskPrefill, readNewTaskPrefill } from "./newTaskPrefill";
 import { ScheduleButton } from "./ScheduleButton";
 import { ScheduledEventFields } from "./ScheduledEventFields";
 import { FieldRow } from "./ScheduledFormRow";
@@ -132,27 +133,35 @@ export function ScheduledTaskForm({ editing }: { readonly editing: LocatedTask |
 
   const [draftForm, setForm] = useState<FormState>(() => {
     if (editing) return taskForm(editing.task, editing.environment.environmentId);
-    const environmentId = environments[0]?.environmentId ?? null;
-    const project =
-      environmentId === null
-        ? undefined
-        : projects.find(
-            (entry) => entry.environmentId === environmentId && entry.kind !== "general-chat",
-          );
-    return emptyTaskForm({
+    const prefill = readNewTaskPrefill();
+    const environment = prefill
+      ? environments.find((entry) => entry.environmentId === prefill.environmentId)
+      : environments[0];
+    const environmentId = prefill?.environmentId ?? environment?.environmentId ?? null;
+    const projectId =
+      prefill?.projectId ??
+      projects.find(
+        (entry) => entry.environmentId === environmentId && entry.kind !== "general-chat",
+      )?.id ??
+      null;
+    const form = emptyTaskForm({
       environmentId,
-      projectId: project?.id ?? null,
+      projectId,
       modelSelection:
         environmentId === null
           ? null
           : defaultModelFor(
               providersOn(environmentId),
-              environments[0]?.isPrimary === true ? settings.newThreadModelSelection : null,
+              environment?.isPrimary === true ? settings.newThreadModelSelection : null,
             ),
       runtimeMode: DEFAULT_NEW_THREAD_RUNTIME_MODE,
       timeZone: viewerTimeZone(),
     });
+    return prefill
+      ? { ...form, name: prefill.name, prompt: prefill.prompt, cadenceKind: "daily" }
+      : form;
   });
+  useEffect(clearNewTaskPrefill, []);
   const computerZones = useScheduledTasksStore((state) => state.byEnvironment);
   // A computer, project or agent the page didn't have yet when the editor
   // opened (right after a reload) is filled in once it arrives; a choice the

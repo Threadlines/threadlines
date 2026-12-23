@@ -159,6 +159,10 @@ export function emitWelcome(payload: ServerLifecycleWelcomePayload): void {
   appAtomRegistry.set(welcomeAtom, payload);
 }
 
+/** Whether the server was started from a folder, whose thread it opens. */
+export const isFolderLaunch = (): boolean =>
+  appAtomRegistry.get(welcomeAtom)?.bootstrapThreadId !== undefined;
+
 export function onWelcome(listener: (payload: ServerLifecycleWelcomePayload) => void): () => void {
   return subscribeLatest(welcomeAtom, listener);
 }

@@ -1,6 +1,7 @@
 import type {
   ClientSettings,
   ClientSettingsPatch,
+  GettingStarted,
   GitHubStarProgress,
   GitHubStarPromptStatus,
 } from "@threadlines/contracts/settings";
@@ -83,6 +84,23 @@ export function isGitHubStarProgressEligible(progress: GitHubStarProgress): bool
 }
 
 /**
+ * Keeps every step done and part closed when two windows write at once. The
+ * first start wins: an install only has one.
+ */
+export function mergeGettingStarted(
+  current: GettingStarted | undefined,
+  incoming: GettingStarted,
+): GettingStarted {
+  if (current === undefined) return incoming;
+  return {
+    ...current,
+    lastDay: incoming.lastDay > current.lastDay ? incoming.lastDay : current.lastDay,
+    done: [...new Set([...current.done, ...incoming.done])],
+    closed: [...new Set([...current.closed, ...incoming.closed])],
+  };
+}
+
+/**
  * Merges a client settings patch while preserving monotonic star status and
  * set-union progress across concurrent windows.
  */
@@ -116,6 +134,9 @@ export function mergeClientSettingsPatch(
             patch.githubStarProgress,
           ),
         }
+      : {}),
+    ...(patch.gettingStarted !== undefined
+      ? { gettingStarted: mergeGettingStarted(current.gettingStarted, patch.gettingStarted) }
       : {}),
   };
   return next;

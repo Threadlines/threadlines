@@ -45,6 +45,14 @@ export function starterPrompts(isGeneralChat: boolean): ReadonlyArray<StarterPro
   return isGeneralChat ? GENERAL_CHAT_PROMPTS : PROJECT_PROMPTS;
 }
 
+/** Which suggestion a message was, if it was one. */
+export function suggestionOf(text: string): FirstChatSuggestion | null {
+  const sent = text.trim();
+  return (
+    [...PROJECT_PROMPTS, ...GENERAL_CHAT_PROMPTS].find((prompt) => prompt.text === sent)?.id ?? null
+  );
+}
+
 const FIRST_MESSAGE_SENT_STORAGE_KEY = "threadlines:first-message-sent:v1";
 
 /**
@@ -72,6 +80,11 @@ function markFirstMessageSent(): void {
   } catch {
     // Remembered until the app closes, then.
   }
+}
+
+/** Whether a message sent now is the first anyone sent from this app, on any computer. */
+export function isInstallsFirstMessage(environmentId: EnvironmentId): boolean {
+  return !isFirstMessageSent() && selectIsFirstChat(useStore.getState(), environmentId);
 }
 
 type FirstChatStep = Extract<SetupTelemetryEvent, { readonly kind: `first_chat_${string}` }>;
