@@ -96,6 +96,9 @@ html.electron.mac:not([data-marketing-capture]) {
      instead of presenting a frame every vsync. */
   --animate-status-pulse: status-pulse 2s infinite;
   --animate-status-ping: status-ping 2s infinite;
+  /* The soft light around a running CI job: slow enough to read as breathing,
+     in steps of its own so it makes about 20 frames a second and rests between. */
+  --animate-status-glow: status-glow 2.6s infinite;
   /* A drawn text caret, on and off like a native one: two steps a cycle, so it
      produces two frames a second, and only while its field has focus. */
   --animate-caret-blink: caret-blink 1.06s infinite step-end;
@@ -194,6 +197,21 @@ html.electron.mac:not([data-marketing-capture]) {
   @keyframes caret-blink {
     50% {
       opacity: 0;
+    }
+  }
+  @keyframes status-glow {
+    0%,
+    100% {
+      opacity: 0.35;
+      animation-timing-function: steps(16);
+    }
+    35%,
+    55% {
+      opacity: 1;
+      animation-timing-function: steps(16);
+    }
+    90% {
+      opacity: 0.35;
     }
   }
   @keyframes status-ping {

@@ -16,7 +16,7 @@ import * as Schema from "effect/Schema";
 const NullableString = Schema.NullOr(Schema.String);
 
 /** The part of a run we use. The whole object is over 13 KB, this is under 600 bytes. */
-export const RUN_JQ = `{id, run_attempt, run_number, display_title, name, workflow_id, path, event, status, conclusion, head_branch, head_sha, commit: ((.head_commit.message // "") | split("\\n")[0]), actor: ((.triggering_actor // .actor) | if . then {login, avatar_url} else null end), pull_request: (.pull_requests[0].number // null), created_at, run_started_at, updated_at, html_url}`;
+export const RUN_JQ = `{id, run_attempt, run_number, display_title, name, workflow_id, path, event, status, conclusion, head_branch, head_repository: (.head_repository.full_name // null), head_sha, commit: ((.head_commit.message // "") | split("\\n")[0]), actor: ((.triggering_actor // .actor) | if . then {login, avatar_url} else null end), pull_request: (.pull_requests[0].number // null), created_at, run_started_at, updated_at, html_url}`;
 
 const RawRun = Schema.Struct({
   id: Schema.Int,
@@ -30,6 +30,7 @@ const RawRun = Schema.Struct({
   status: NullableString,
   conclusion: NullableString,
   head_branch: NullableString,
+  head_repository: Schema.optional(NullableString),
   head_sha: Schema.String,
   commit: Schema.optional(NullableString),
   actor: Schema.NullOr(Schema.Struct({ login: Schema.String, avatar_url: NullableString })),
@@ -205,6 +206,15 @@ const firstText = (...values: ReadonlyArray<string | null | undefined>): string 
   values.find((value) => value !== null && value !== undefined && value.trim() !== "")?.trim() ??
   "Untitled";
 
+/** GitHub cuts a push's long title, and the pull request's number goes with the end of it. */
+function isCutShort({ event, display_title: title, commit }: RawRun): boolean {
+  return (
+    event === "push" &&
+    title?.endsWith("…") === true &&
+    commit?.startsWith(title.slice(0, -1)) === true
+  );
+}
+
 export function toRun(
   raw: RawRun,
   context: {
@@ -223,7 +233,7 @@ export function toRun(
     number: Math.max(1, raw.run_number),
     // A merge queue run is titled after its workflow; its commit names the pull request.
     title:
-      kind === "merge-queue"
+      kind === "merge-queue" || isCutShort(raw)
         ? firstText(raw.commit, raw.display_title, raw.name)
         : firstText(raw.display_title, raw.name),
     workflowId,
@@ -234,6 +244,7 @@ export function toRun(
     kind,
     status: toStatus(raw.status, raw.conclusion),
     branch,
+    ...(raw.head_repository?.trim() ? { headRepository: raw.head_repository.trim() } : {}),
     commitSha: raw.head_sha,
     actor:
       raw.actor === null || raw.actor.login.trim() === ""
