@@ -4805,6 +4805,187 @@ describe("ProviderCommandReactor", () => {
         // The old conversation may be closed, so no wait for the reset is left behind.
         expect(session?.continueAtReset ?? null).toBeNull();
       });
+
+      describe("before its first message", () => {
+        type Pending = Awaited<ReturnType<typeof pendingHandoff>>;
+
+        /** Holds a move after the backup's session is up and before the message goes to it. */
+        const heldBeforeSend = async (move = (pending: Pending) => pending.fire()) => {
+          const release = Effect.runSync(Deferred.make<void>());
+          const bound = Effect.runSync(Deferred.make<void>());
+          let launch: Fiber.Fiber<unknown, unknown> | undefined;
+          const beforeThreadRead = () => {
+            if (!launch?.pollUnsafe()) return Effect.void;
+            launch = undefined;
+            return Deferred.succeed(bound, undefined).pipe(Effect.andThen(Deferred.await(release)));
+          };
+          const pending = await pendingSwitch(true, beforeThreadRead, backupReading(), [backup]);
+          const start = pending.harness.startSession.getMockImplementation()!;
+          pending.harness.startSession.mockImplementationOnce((key, input) =>
+            Effect.withFiber((fiber) => {
+              launch = fiber;
+              return start(key, input);
+            }),
+          );
+          const finish = () => {
+            Effect.runSync(Deferred.succeed(release, undefined));
+            return pending.harness.drain();
+          };
+          onTestFinished(finish);
+          await move(pending);
+          await Effect.runPromise(Deferred.await(bound).pipe(Effect.timeout("3 seconds")));
+          expect((await projectedSession(pending.harness))?.providerInstanceId).toBe(
+            backup.instanceId,
+          );
+          return { ...pending, finish };
+        };
+        const chat = async ({ harness, threadId }: Pending) =>
+          (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+        const own = createModelSelection(primary, alternate.model);
+        /** A message the user sends with the first account still picked. */
+        const send = ({ harness }: Pending, id: string) =>
+          startTurn(harness, id, { modelSelection: own, createdAt: new Date().toISOString() });
+        const stops = ["thread.turn.interrupt", "thread.session.stop"] as const;
+        const stop = ({ harness, threadId }: Pending, type: (typeof stops)[number]) =>
+          Effect.runPromise(
+            harness.engine.dispatch({
+              type,
+              commandId: CommandId.make("stop-before-send"),
+              threadId,
+              createdAt: new Date().toISOString(),
+            }),
+          );
+        const retry = ({ harness, threadId }: Pending) =>
+          Effect.runPromiseExit(
+            harness.engine.dispatch({
+              type: "thread.turn.retry",
+              commandId: CommandId.make("retry-move"),
+              threadId,
+              createdAt: new Date().toISOString(),
+            }),
+          );
+
+        it.each(stops)("gives the chat its first account back on %s", async (type) => {
+          const held = await heldBeforeSend();
+
+          await stop(held, type);
+          await held.finish();
+
+          const thread = await chat(held);
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect(thread.modelSelection).toEqual(own);
+          expect(thread.messages.at(-1)).toMatchObject({ id: "automatic-switch", notSent: true });
+          expect(thread.session?.status).toBe("stopped");
+        });
+
+        it.each(stops)("does not get the user's own message after %s", async (type) => {
+          const held = await heldBeforeSend((pending) => send(pending, "moved"));
+
+          await stop(held, type);
+          await held.finish();
+
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+          const thread = await chat(held);
+          expect(thread.modelSelection).toEqual(own);
+          expect(thread.session?.status).not.toBe("starting");
+        });
+
+        it("lets go when the user stops it to move the chat to another computer", async () => {
+          const held = await heldBeforeSend();
+
+          await Effect.runPromise(
+            held.harness.engine.dispatch({
+              type: "thread.move.queue",
+              commandId: CommandId.make("move-before-send"),
+              threadId: held.threadId,
+              requestId: ThreadMoveRequestId.make("move-before-send"),
+              target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
+              agent: own,
+              mode: "stop-now",
+              requestedBy: { kind: "user" },
+              createdAt: new Date().toISOString(),
+            }),
+          );
+          await held.finish();
+
+          const thread = await chat(held);
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+          expect(thread.modelSelection).toEqual(own);
+          expect(thread.session?.status).not.toBe("starting");
+        });
+
+        it("leaves the next message after Stop to the first account", async () => {
+          const held = await heldBeforeSend();
+          await stop(held, "thread.turn.interrupt");
+          await held.finish();
+          held.providers[0] = reading(primary);
+          const recaps = held.harness.seedBuildInputs.length;
+
+          await send(held, "next");
+          await held.harness.drain();
+
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(2);
+          expect(held.harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: own });
+          expect(held.harness.seedBuildInputs).toHaveLength(recaps + 1);
+        });
+
+        it("gets a newer message in place of the one that moved the chat", async () => {
+          const held = await heldBeforeSend();
+
+          await send(held, "newer");
+          await held.finish();
+
+          const { messages } = await chat(held);
+          expect(messages.find(({ id }) => id === "automatic-switch")?.notSent).toBe(true);
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(2);
+          expect(held.harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+            input: expect.stringContaining("newer"),
+            modelSelection: backup,
+          });
+        });
+
+        it.each([
+          {
+            change: "it leaves the list",
+            apply: ({ harness }: Pending) =>
+              harness.updateServerSettings({ usageSwitchBackups: [] }),
+          },
+          {
+            change: "its sign-in becomes an API key",
+            apply: async ({ providers }: Pending) => {
+              providers[1] = {
+                ...backupReading(),
+                auth: { status: "authenticated", type: "apiKey" },
+              };
+            },
+          },
+        ])("gets nothing on Retry after $change", async ({ apply }) => {
+          const held = await heldBeforeSend();
+          await apply(held);
+          await held.finish();
+
+          const retried = await retry(held);
+          await held.harness.drain();
+
+          expect(retried._tag).toBe("Failure");
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(1);
+        });
+
+        it("gets the message on Retry once it has room again", async () => {
+          const held = await heldBeforeSend();
+          held.providers[1] = backupReading(100);
+          await held.finish();
+          held.providers[1] = backupReading();
+
+          await retry(held);
+          await held.harness.drain();
+
+          expect(held.harness.sendTurn).toHaveBeenCalledTimes(2);
+          expect(held.harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+            modelSelection: backup,
+          });
+        });
+      });
     });
 
     it("reopens the chat on an included account when its own login is only a backup", async () => {

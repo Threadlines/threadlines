@@ -90,11 +90,14 @@ stops a turn, the thread doesn't move by itself, to a backup or to another accou
 If the provider reports a usage limit with a known reset, Threadlines tries another eligible
 selected account right away, at most once per account in that sequence, even across restarts.
 Stop, **Cancel automatic switch**, a new message, or moving the thread cancels a pending or
-preparing switch. **Continue at reset** stays independent.
+preparing switch. If you press Stop or **Cancel automatic switch** while a backup on another
+provider is starting, the thread goes back to the account it was leaving. **Continue at reset**
+stays independent.
 
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the
-error with **Retry** instead. If a retry comes due and usage is stale, or still at a cap with no
+error with **Retry** instead. Retry checks that the backup is still listed, isn't billed per use
+and has room before it sends. If a retry comes due and usage is stale, or still at a cap with no
 backup that has room, Threadlines checks again in five minutes. At startup it gives selected
 accounts and backups up to 90 seconds to finish their first usage checks.
 

@@ -5843,12 +5843,7 @@ const make = Effect.gen(function* () {
                   : {}),
                 messageText: message.text,
                 requireSharedHistory: event.payload.requireSharedHistory === true,
-                // A Retry has no binding, but its message still names the handoff,
-                // unless the message moved here: that handoff was the other computer's.
-                usageHandoff:
-                  event.payload.usageBinding?.handoff === true ||
-                  (message.imported !== true &&
-                    message.agentModels?.primary?.automaticSwitchFromModel !== undefined),
+                usageHandoff: event.payload.usageBinding?.handoff === true,
                 roomAccountSwitch: roomBackup !== undefined,
                 ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
                 ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),

@@ -3,6 +3,7 @@ import { createHmac, randomBytes } from "node:crypto";
 
 import type {
   ModelSelection,
+  OrchestrationMessage,
   OrchestrationQueuedFollowUp,
   OrchestrationSession,
   OrchestrationThread,
@@ -28,6 +29,7 @@ import {
 import {
   listedBackup,
   selectUsageBackup,
+  usageBackupReady,
   usagePool,
   usedLogins,
 } from "@threadlines/shared/usageBackupSelection";
@@ -185,6 +187,92 @@ function handoffRoute(
     redirected: redirectWaiting(thread, left, modelSelection),
   };
 }
+
+/** A move to a backup on another provider that its message has not completed. */
+export interface UnsentHandoff {
+  readonly message: OrchestrationMessage;
+  /** The pick the chat leaves. */
+  readonly leaves: ModelSelection;
+  readonly backup: ModelSelection;
+}
+
+/** The chat's latest move to a backup, until the backup takes the message that made it. */
+export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const queued = new Set((thread.queuedFollowUps ?? []).map(({ messageId }) => messageId));
+  const index = thread.messages.findLastIndex(
+    (message) =>
+      message.role === "user" &&
+      message.participantId == null &&
+      !isTurnAside(message) &&
+      !queued.has(message.id),
+  );
+  const message = thread.messages[index];
+  const stamp = message?.agentModels?.[roomAgentKey(null)];
+  // One a move brought names logins of the computer it left.
+  if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
+  const backup = stamp.modelSelection;
+  // A turn or a reply after the message means the backup has it. The reply still
+  // tells when the message carries the time of a phone whose clock runs ahead.
+  const answered =
+    (thread.latestTurn !== null &&
+      Date.parse(thread.latestTurn.requestedAt) >= Date.parse(message.createdAt)) ||
+    thread.messages
+      .slice(index + 1)
+      .some((later) => later.role === "assistant" && !isTurnAside(later));
+  return answered && thread.session?.providerInstanceId === backup.instanceId
+    ? undefined
+    : { message, leaves: stamp.automaticSwitchFromModel, backup };
+}
+
+/** A move to a backup that is still being prepared, so Stop can call it off. */
+export function preparingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const session = thread.session;
+  if (
+    !session ||
+    (session.status !== "starting" && session.status !== "ready") ||
+    session.activeTurnId !== null
+  )
+    return undefined;
+  const handoff = unsentHandoff(thread);
+  // A move already called off gave the chat its account back.
+  return handoff?.message.notSent !== true &&
+    sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
+    ? handoff
+    : undefined;
+}
+
+/** Retry sends an unfinished move to the same backup, once its list, billing and usage pass again. */
+export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
+  thread: OrchestrationThread,
+  { leaves, backup }: UnsentHandoff,
+  commandType: OrchestrationCommand["type"],
+): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
+  const snapshot = yield* yield* UsageRouting;
+  const refuse = (detail: string) =>
+    new OrchestrationCommandInvariantError({ commandType, detail, refusal: "usage_routing" });
+  if (snapshot && "blocked" in snapshot) {
+    return yield* refuse("Couldn't check the backup. Check your settings and retry.");
+  }
+  if (
+    !snapshot ||
+    !usageBackupReady(
+      { ...snapshot, current: leaves.instanceId, runtimeMode: thread.runtimeMode },
+      backup,
+    )
+  ) {
+    return yield* refuse(
+      "This backup can no longer take the message. Check Usage or choose another account.",
+    );
+  }
+  return {
+    modelSelection: backup,
+    switched: false,
+    binding: {
+      ...usageBinding(snapshot.providers, leaves.instanceId, backup.instanceId),
+      handoff: true,
+    },
+  };
+});
 
 function sharedHistoryBetween(
   providers: readonly ServerProvider[],
@@ -491,6 +579,12 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     (thread ? sentAgentModel(thread, null).instanceId : selection.instanceId);
   const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
+  // A backup can be up before the message that moves the chat there. A new message replaces that one.
+  const unsent = thread ? unsentHandoff(thread) : undefined;
+  const stillLeaving =
+    bound === unsent?.backup.instanceId &&
+    (selection.instanceId === unsent.leaves.instanceId ||
+      sharedHistoryBetween(snapshot.providers, unsent.leaves.instanceId, selection.instanceId));
   const cannotSwitchYet =
     "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.";
   if (selected.kind === "unavailable") {
@@ -509,6 +603,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       (start !== undefined || waitDue) &&
       // A session on another account than the pick has to be on a listed one, which counts below.
       (!changedBinding ||
+        stillLeaving ||
         (boundEnrolled && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))) &&
       usageExhausted({
         ...snapshot,
