@@ -1,6 +1,7 @@
 import type { StorageItem, StorageReport } from "@threadlines/contracts";
 import { type ComponentProps, type ReactNode, useId, useState } from "react";
 
+import { useRelativeTimeTick } from "../../../hooks/useRelativeTimeTick";
 import { cn } from "../../../lib/utils";
 import { SETTINGS_GROUP_ROW_CLASS, SettingsGroup } from "../../settings/settingsLayout";
 import {
@@ -17,9 +18,12 @@ import { Checkbox } from "../../ui/checkbox";
 import { Spinner } from "../../ui/spinner";
 import {
   clearButtonLabel,
+  countChosenParts,
   describeFreed,
+  describeItemSize,
   describeStorageSum,
   EMPTY_STORAGE_SELECTION,
+  hasOnlyPart,
   isClearable,
   isPartChosen,
   itemTick,
@@ -32,8 +36,10 @@ import {
   sumStorageItems,
   toggleItem,
   togglePart,
+  toggleParts,
 } from "./storage.logic";
 import { RowChevron, STORAGE_SIZE_CLASS, StorageSizeLine } from "./StorageBreakdown";
+import { describeUse } from "./storageTime";
 import type { StorageActions, StorageNotice } from "./useComputerStorage";
 
 interface Row {
@@ -80,7 +86,7 @@ function SizeText({ size, className }: { readonly size: string; readonly classNa
 }
 
 function itemSize(item: StorageItem, selection: StorageSelection): string {
-  return describeStorageSum(sumStorageItems([item], selection)) ?? UNREAD_SIZE;
+  return describeItemSize(item, selection) ?? UNREAD_SIZE;
 }
 
 /** What stands where the size was: progress, then what came free. */
@@ -148,21 +154,28 @@ function RowWords({
   );
 }
 
+/** A longer list folds to these, the biggest, and can be ticked as a whole. */
+const SHOWN_PARTS = 10;
+
 /** What is inside a row: a checkbox on each part when there is a choice to make. */
 function RowParts({
   item,
   selection,
-  onToggle,
+  onSelect,
   locked,
+  button = null,
 }: {
   readonly item: StorageItem;
   readonly selection: StorageSelection;
-  readonly onToggle: ((partId: string) => void) | null;
+  readonly onSelect: ((next: StorageSelection) => void) | null;
   readonly locked: boolean;
+  /** What acts on the parts, under them. */
+  readonly button?: ReactNode;
 }) {
+  const [showsAll, setShowsAll] = useState(false);
+  const nowMs = useRelativeTimeTick(30_000);
   if (item.parts.length === 0) return null;
-  // The row above already has the size of its only part, and its checkbox.
-  if (item.parts.length === 1) {
+  if (hasOnlyPart(item)) {
     return (
       <p className="min-w-0 text-[12.5px] leading-[18px] wrap-anywhere text-muted-foreground">
         {item.parts[0]!.title}
@@ -170,28 +183,76 @@ function RowParts({
     );
   }
   const rowOff = selection.unticked.has(item.id);
+  const folds = item.parts.length > SHOWN_PARTS;
+  const shown = folds && !showsAll ? item.parts.slice(0, SHOWN_PARTS) : item.parts;
+  const tick = itemTick(item, selection);
+  const labelClass = cn("flex items-start gap-2.5 py-1", !locked && "cursor-pointer");
   return (
-    <ul className="min-w-0 pe-6">
-      {item.parts.map((part) => (
-        <li key={part.id}>
-          {part.selectable === true && onToggle !== null ? (
-            <label className={cn("flex items-start gap-2.5 py-1", !locked && "cursor-pointer")}>
-              <Checkbox
-                aria-label={part.title}
-                checked={!rowOff && isPartChosen(item, part, selection)}
-                disabled={locked}
-                onCheckedChange={() => onToggle(part.id)}
-              />
-              <StorageSizeLine title={part.title} bytes={part.bytes} />
-            </label>
-          ) : (
-            <span className="flex py-1">
-              <StorageSizeLine title={part.title} bytes={part.bytes} />
+    <>
+      <div className="min-w-0 pe-6">
+        {folds && onSelect !== null ? (
+          <label className={labelClass}>
+            <Checkbox
+              aria-label={`All in ${item.title}`}
+              checked={tick === "on"}
+              indeterminate={tick === "some"}
+              disabled={locked}
+              onCheckedChange={() => onSelect(toggleParts(selection, item))}
+            />
+            <span className="flex min-w-0 flex-1 justify-between gap-3 text-[12.5px] leading-[18px] text-foreground">
+              Select all
+              <span className={cn(STORAGE_SIZE_CLASS, "text-muted-foreground")}>
+                {rowOff ? 0 : countChosenParts(item, selection)} of {item.parts.length}
+              </span>
             </span>
-          )}
-        </li>
-      ))}
-    </ul>
+          </label>
+        ) : null}
+        <ul>
+          {shown.map((part) => {
+            const line = (
+              <StorageSizeLine
+                title={part.title}
+                bytes={part.bytes}
+                use={describeUse(part, nowMs)}
+              />
+            );
+            return (
+              <li key={part.id}>
+                {part.selectable === true && onSelect !== null ? (
+                  <label className={labelClass}>
+                    <Checkbox
+                      aria-label={part.title}
+                      checked={!rowOff && isPartChosen(item, part, selection)}
+                      disabled={locked}
+                      onCheckedChange={() => onSelect(togglePart(selection, item, part.id))}
+                    />
+                    {line}
+                  </label>
+                ) : (
+                  <span className="flex py-1">{line}</span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+      {folds || button !== null ? (
+        <div className="flex items-center justify-between gap-3">
+          {folds ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="-ms-2 text-muted-foreground"
+              aria-expanded={showsAll}
+              onClick={() => setShowsAll(!showsAll)}
+            >
+              {showsAll ? "Show fewer" : `Show all ${item.parts.length}`}
+            </Button>
+          ) : null}
+          {button === null ? null : <span className="ms-auto flex">{button}</span>}
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -248,10 +309,7 @@ function SafeRow({
             <span />
           ) : null}
           <RowWords row={row} detailId={detailId} />
-          <RowOutcome
-            row={row}
-            size={itemSize(item, tick === "off" ? EMPTY_STORAGE_SELECTION : selection)}
-          />
+          <RowOutcome row={row} size={itemSize(item, selection)} />
         </label>
         {opens ? (
           <button
@@ -275,7 +333,7 @@ function SafeRow({
           <RowParts
             item={item}
             selection={selection}
-            onToggle={actionable ? (partId) => onSelect(togglePart(selection, item, partId)) : null}
+            onSelect={actionable ? onSelect : null}
             locked={locked || state.status !== "idle"}
           />
         </div>
@@ -312,6 +370,7 @@ function CheckRow({
   const sizeId = useId();
   const bodyId = useId();
   const empty = nothingChosen(item, selection);
+  const hasList = item.parts.length > 0 && !hasOnlyPart(item);
   const action = actionable && state.status === "idle" ? item.action : undefined;
   const opens = checkRowOpens(row, actionable);
   const button =
@@ -333,10 +392,7 @@ function CheckRow({
   const waitsForStart = item.bytes === null && item.action?.destructive === false;
   const outcome = (
     <span id={sizeId} className="flex shrink-0">
-      <RowOutcome
-        row={row}
-        size={waitsForStart ? null : itemSize(item, empty ? EMPTY_STORAGE_SELECTION : selection)}
-      />
+      <RowOutcome row={row} size={waitsForStart ? null : itemSize(item, selection)} />
     </span>
   );
   const rowClass = "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left";
@@ -368,18 +424,17 @@ function CheckRow({
             className={cn(
               "gap-x-3 gap-y-1.5 px-3.5 pb-3",
               open && "flex",
-              item.parts.length > 1 ? "flex-col" : "items-center justify-between",
+              hasList ? "flex-col" : "items-center justify-between",
             )}
           >
             <RowParts
               item={item}
               selection={selection}
-              onToggle={
-                actionable ? (partId) => onSelect(togglePart(selection, item, partId)) : null
-              }
+              onSelect={actionable ? onSelect : null}
               locked={waiting || item.blocked !== undefined}
+              button={hasList ? button : null}
             />
-            {button === null ? null : <span className="ms-auto flex">{button}</span>}
+            {hasList || button === null ? null : <span className="ms-auto flex">{button}</span>}
           </div>
         </>
       ) : (
@@ -455,22 +510,32 @@ type Confirming =
   | { readonly kind: "safe"; readonly scanId: string }
   | { readonly kind: "check"; readonly scanId: string; readonly itemId: string };
 
-/** The names and sizes a dialog is about to clear. */
+/** The names and sizes a dialog is about to clear. A list that scrolls says how many there are. */
 function ConfirmList({
   lines,
+  total,
 }: {
   readonly lines: ReadonlyArray<{ id: string; title: string; size: string }>;
+  readonly total: string;
 }) {
   if (lines.length === 0) return null;
   return (
-    <ul className="max-h-60 space-y-1.5 overflow-y-auto px-6 pb-4 text-[13px] leading-[18px]">
-      {lines.map((line) => (
-        <li key={line.id} className="flex justify-between gap-3">
-          <span className="min-w-0 wrap-anywhere text-foreground">{line.title}</span>
-          <SizeText size={line.size} className="text-muted-foreground" />
-        </li>
-      ))}
-    </ul>
+    <div className="px-6 pb-4 text-[13px] leading-[18px]">
+      <ul className="-mx-6 max-h-60 space-y-1.5 overflow-y-auto px-6">
+        {lines.map((line) => (
+          <li key={line.id} className="flex justify-between gap-3">
+            <span className="min-w-0 wrap-anywhere text-foreground">{line.title}</span>
+            <SizeText size={line.size} className="text-muted-foreground" />
+          </li>
+        ))}
+      </ul>
+      {lines.length > SHOWN_PARTS ? (
+        <p className="flex justify-between gap-3 pt-3 font-medium text-foreground">
+          {lines.length} in total
+          <SizeText size={total} className="text-foreground" />
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -633,6 +698,7 @@ export function StorageItems({
                   title: item.title,
                   size: itemSize(item, selection),
                 }))}
+                total={describeStorageSum(chosenSum) ?? UNREAD_SIZE}
               />
               <AlertDialogFooter>
                 <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
@@ -668,6 +734,7 @@ export function StorageItems({
                     title: part.title,
                     size: itemSize({ ...checkRow.item, bytes: part.bytes, parts: [] }, selection),
                   }))}
+                total={itemSize(checkRow.item, selection)}
               />
               <AlertDialogFooter>
                 <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>

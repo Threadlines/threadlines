@@ -2,6 +2,7 @@ import type { TimestampFormat } from "@threadlines/contracts/settings";
 
 import {
   formatDateAndTime,
+  formatRelativeTimeLabel,
   formatShortTimestamp,
   startOfLocalDayMs,
 } from "../../../timestampFormat";
@@ -15,6 +16,15 @@ export function formatScanTime(
   return Date.parse(isoDate) >= startOfLocalDayMs(nowMs)
     ? formatShortTimestamp(isoDate, timestampFormat)
     : formatDateAndTime(isoDate, timestampFormat);
+}
+
+/** "Used 2d ago", then why it stays when that is known. */
+export function describeUse(
+  entry: { readonly usedAt?: string | undefined; readonly note?: string | undefined },
+  nowMs: number,
+): string | undefined {
+  const used = entry.usedAt && `Used ${formatRelativeTimeLabel(entry.usedAt, nowMs)}`;
+  return [used, entry.note].filter(Boolean).join(". ") || undefined;
 }
 
 /** "Scanned at 3:23 AM", or "Scanned Dec 21, 3:23 AM". */

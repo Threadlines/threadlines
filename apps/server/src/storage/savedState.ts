@@ -26,6 +26,8 @@ const Size = Schema.Struct({
 export const SavedReport = Schema.Struct({
   version: Schema.Literal(1),
   report: StorageReport,
+  /** When the scan began, in epoch ms. `report.scannedAt` is when it ended. */
+  scannedFromMs: Schema.optionalKey(Schema.Number),
   /** A clear left rows that may say too much. The next visit to the page scans again. */
   unsure: Schema.optionalKey(Schema.Boolean),
   sizes: Schema.Record(Schema.String, Size),

@@ -117,6 +117,12 @@ export type AutoCleanupUnusedWorktreesDays = typeof AutoCleanupUnusedWorktreesDa
 export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS: AutoCleanupUnusedWorktreesDays = 0;
 export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH = false;
 
+/** What the app offers. Any other whole number works too. */
+export const WORKTREE_BUILD_FILES_LIMIT_GB_OPTIONS = [0, 10, 25, 50, 100, 200] as const;
+export const WorktreeBuildFilesLimitGb = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 100_000 }),
+);
+
 /**
  * Where agents may take the built-in browser without asking: `ask` stops at a
  * site this project has not been allowed and asks the user; `any` goes
@@ -1257,6 +1263,14 @@ export const ServerSettings = Schema.Struct({
   autoCleanupUnusedWorktreesDays: AutoCleanupUnusedWorktreesDays.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS)),
   ),
+  /**
+   * Gigabytes (1e9 bytes) of packages and build files all worktrees may hold
+   * together. Over it, the ones used longest ago lose theirs. `0` is no limit.
+   * Needs `worktreeRebuildDependencies`.
+   */
+  worktreeBuildFilesLimitGb: WorktreeBuildFilesLimitGb.pipe(
+    Schema.withDecodingDefault(Effect.succeed(0)),
+  ),
   /** Also delete shipped local branches when automatic worktree cleanup removes a merged worktree. */
   autoCleanupUnusedWorktreesDeleteBranch: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH)),
@@ -1709,6 +1723,7 @@ export const ServerSettingsPatch = Schema.Struct({
   worktreeStorageMode: Schema.optionalKey(WorktreeStorageMode),
   worktreeRebuildDependencies: Schema.optionalKey(Schema.Boolean),
   autoCleanupUnusedWorktreesDays: Schema.optionalKey(AutoCleanupUnusedWorktreesDays),
+  worktreeBuildFilesLimitGb: Schema.optionalKey(WorktreeBuildFilesLimitGb),
   autoCleanupUnusedWorktreesDeleteBranch: Schema.optionalKey(Schema.Boolean),
   sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),

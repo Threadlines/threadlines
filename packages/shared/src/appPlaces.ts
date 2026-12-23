@@ -2512,6 +2512,23 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "sourceControl.buildFilesLimit",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Size limit for packages and build files",
+    about:
+      "When packages and build files in all worktrees together pass this size, the worktrees used longest ago lose theirs first. Any in use, used in the last 24 hours or with uncommitted work keep theirs. Runs even when the automatic cleanups are off.",
+    keywords: ["limit", "size", "node_modules", "worktree", "storage", "disk space", "GB"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        settings.worktreeBuildFilesLimitGb === 0
+          ? "No limit"
+          : `${settings.worktreeBuildFilesLimitGb} GB`,
+    },
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.autoCleanupWorktrees",
     kind: "row",
     parent: "worktrees.cleanup",

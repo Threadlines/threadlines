@@ -100,6 +100,9 @@ export const describeSource = (
 ): Effect.Effect<Described> =>
   source.collect.pipe(Effect.map((collected) => collected.describe(sizes)));
 
+/** When the scan behind these tests began. */
+export const SCANNED_FROM_MS = 1_700_000_000_000;
+
 export const clearSource = (
   source: StorageSource,
   itemId: string,
@@ -118,6 +121,7 @@ export const clearSource = (
         collected.describe(sizes).items.find(({ item }) => item.id === itemId)?.paths ??
         [],
       sizes,
+      scannedFromMs: SCANNED_FROM_MS,
       progress: () => Effect.void,
     });
     return clear === null ? null : yield* clear;

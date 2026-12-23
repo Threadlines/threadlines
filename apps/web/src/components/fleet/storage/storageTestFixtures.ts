@@ -120,6 +120,34 @@ export const TEST_CHECK_ITEMS: ReadonlyArray<StorageItem> = [
   }),
 ];
 
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+
+/** 12 worktrees, biggest first. The second was used today. */
+export const TEST_RECENT_ITEM: StorageItem = testItem({
+  id: "recent",
+  group: "check",
+  title: "Packages and build files in 12 recent worktrees",
+  detail:
+    "From worktrees used in the last 7 days, with nothing running. The next setup or build makes them again.",
+  bytes: 78 * GB,
+  parts: Array.from({ length: 12 }, (_, index) => ({
+    id: `tree-${index + 1}`,
+    title: `Shop, feat/part-${index + 1}`,
+    bytes: (12 - index) * GB,
+    selectable: true,
+    usedAt: hoursAgo(index === 1 ? 5 : 24 * (1 + (index % 6)) + 1),
+    ...(index === 1 ? { startsOff: true } : {}),
+  })),
+  action: {
+    label: "Clear",
+    destructive: false,
+    confirm: {
+      title: "Clear packages and build files?",
+      text: "Code, branches and chats stay.",
+    },
+  },
+});
+
 export function testReport(overrides: Partial<StorageReport> = {}): StorageReport {
   return {
     scanId: "scan-1",
@@ -134,7 +162,22 @@ export function testReport(overrides: Partial<StorageReport> = {}): StorageRepor
         title: "Worktrees",
         bytes: 164.2 * GB,
         lines: [
-          { id: "used", title: "31 in use or with unsaved work", bytes: 96.4 * GB },
+          {
+            id: "used",
+            title: "31 still in use",
+            bytes: 96.4 * GB,
+            entries: [
+              {
+                id: "checkout",
+                title: "Shop, feat/checkout",
+                bytes: 14.2 * GB,
+                usedAt: hoursAgo(50),
+                note: "In use by a running program.",
+              },
+              { id: "search", title: "Shop, feat/search", bytes: 9.1 * GB, usedAt: hoursAgo(3) },
+            ],
+            moreEntries: 29,
+          },
           { id: "idle", title: "12 idle", bytes: 67.8 * GB },
           { id: "locked", title: "On a locked folder", bytes: null },
         ],

@@ -9,6 +9,7 @@ import type {
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { threadLastActivityAt } from "@threadlines/shared/threadFiling";
 import { resolveWorktreeLatestActivityMs } from "@threadlines/shared/worktreeAutoCleanup";
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 import * as Clock from "effect/Clock";
@@ -17,13 +18,16 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import { ChildProcessSpawner } from "effect/process";
 
 import { ServerConfig } from "../config.ts";
+import { readAllProcessRows } from "../diagnostics/ProcessDiagnostics.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { readUserProcessCwdsStrict, type StrictProcessCwdsResult } from "../preview/processCwd.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { makeRemoveWorker } from "../storage/removeWorker.ts";
+import { runsFromFolder } from "../storage/toolProcesses.ts";
 import { GitVcsDriver } from "./GitVcsDriver.ts";
 import {
   type ClearProjectInput,
@@ -31,6 +35,7 @@ import {
   WorktreeBuildFiles,
   type WorktreeBuildFilesShape,
   type WorktreeBuildFilesSurvey,
+  type WorktreeKeptFor,
 } from "./WorktreeBuildFiles.ts";
 import {
   findClearableFolders,
@@ -53,7 +58,9 @@ import {
 import { resolveLinkedWorktreeAdminDir } from "./worktreeRoots.ts";
 import { IDLE_WORKTREE_DAYS, selectIdleOwners, storageActivity } from "./worktreeStoragePolicy.ts";
 
-const IDLE_MS = IDLE_WORKTREE_DAYS * 86_400_000;
+const DAY_MS = 86_400_000;
+/** However short the wait: a build that still runs writes something in this time. */
+const QUIET_MS = 10 * 60_000;
 /** Each one is two git commands, and other work goes on meanwhile. */
 const SURVEY_CONCURRENCY = 4;
 /** Starts wait at the gate meanwhile, so checks that hang must give up. */
@@ -65,6 +72,8 @@ export interface WorktreeBuildFilesLiveOptions extends WorktreeOwnershipOptions 
   readonly platform?: NodeJS.Platform;
   readonly rename?: Rename;
   readonly readUserProcessCwds?: () => Promise<StrictProcessCwdsResult>;
+  /** What every program was started with. Null when that can't be read. */
+  readonly readCommands?: () => Promise<ReadonlyArray<{ readonly command: string }> | null>;
   readonly readMounts?: () => Promise<ReadonlyArray<string>>;
   readonly permitWaitMs?: number;
   /** Deletes a folder set aside. In a process of its own unless given. */
@@ -75,6 +84,8 @@ export interface WorktreeBuildFilesLiveOptions extends WorktreeOwnershipOptions 
 interface Usage {
   readonly ownership: WorktreeOwnership;
   readonly programs: StrictProcessCwdsResult;
+  /** Command lines, which a wait of 7 days does without. Null when they could not be read. */
+  readonly commands: ReadonlyArray<{ readonly command: string }> | null;
   /** Null when they could not be read. */
   readonly mounts: ReadonlyArray<string> | null;
   readonly nowMs: number;
@@ -84,6 +95,18 @@ interface Inspected {
   readonly lastUsedMs: number;
   readonly folders: ReadonlyArray<FoundFolder>;
   readonly blocked: string | null;
+  readonly keptFor: WorktreeKeptFor | null;
+  /** `readSigns` at the check, to tell whether anything happened there since. */
+  readonly signs: ReadonlyArray<number>;
+  /** When a thread there last did something. Someone only looking at one doesn't count. */
+  readonly workedMs: number;
+}
+
+interface InspectOptions {
+  /** How long nobody may have used it for. */
+  readonly idleMs: number;
+  /** As in `survey`. */
+  readonly kept: boolean;
 }
 
 /** A folder that was checked, with what tells it from another at the same place. */
@@ -101,8 +124,9 @@ interface ProjectCheckout {
   readonly otherWorktrees: ReadonlyArray<string>;
 }
 
-const releaseIdle: ReleaseWorktreeOwners = (input) =>
-  selectIdleOwners({ ...input, needsBranch: false });
+/** Whatever its age: `inspect` has the wait, and counts a thread's own activity in it. */
+const releaseUnused: ReleaseWorktreeOwners = (input) =>
+  selectIdleOwners({ ...input, needsBranch: false, idleDays: 0 });
 
 const isCargoFolder = (ignored: string) => ignored === "target/" || ignored.endsWith("/target/");
 
@@ -127,10 +151,27 @@ async function areStillThere(realPath: string, folders: ReadonlyArray<CheckedFol
   return true;
 }
 
+/** When what shows use last changed: the worktree folder, Git's files and the build files. */
+async function readSigns(
+  realPath: string,
+  folders: ReadonlyArray<FoundFolder>,
+): Promise<ReadonlyArray<number>> {
+  const timestamps = await readWorktreeActivityTimestampsMs(realPath);
+  const builtMs = await newestChangeInFolders(
+    folders.map((folder) => NodePath.join(realPath, folder.path)),
+    Infinity,
+  );
+  return [...(timestamps ?? [Infinity]), builtMs];
+}
+
 const NOTHING_LEFT = "Nothing left to clear.";
 const CHANGED = "Files changed during the check.";
+const CHANGED_SINCE_SCAN = "Used since the scan.";
+const NO_PROGRAMS = "Could not check for running programs.";
 const BUSY = "The repository was busy.";
-const RECENT = `Used in the last ${IDLE_WORKTREE_DAYS} days.`;
+const BUILDING = "Packages or build files changed in the last 10 minutes.";
+const usedLately = (idleMs: number) =>
+  idleMs === DAY_MS ? "Used in the last 24 hours." : `Used in the last ${idleMs / DAY_MS} days.`;
 
 export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) =>
   Effect.gen(function* () {
@@ -142,6 +183,18 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
     const readOwnership = yield* makeReadWorktreeOwnership(options);
     const readUserProcessCwds = options?.readUserProcessCwds ?? readUserProcessCwdsStrict;
     const readMounts = options?.readMounts ?? readMountPoints;
+    const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    const readCommands =
+      options?.readCommands ??
+      (() =>
+        Option.isNone(spawner)
+          ? Promise.resolve(null)
+          : Effect.runPromise(
+              readAllProcessRows().pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+                Effect.orElseSucceed(() => null),
+              ),
+            ));
     const platform = options?.platform ?? process.platform;
     const permitWaitMs = options?.permitWaitMs ?? PERMIT_WAIT_MS;
     const cleared = makeClearedWorktrees(stateDir);
@@ -157,19 +210,21 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
     const readUsage = (
       operation: string,
       release?: ReleaseWorktreeOwners,
+      withCommands = false,
     ): Effect.Effect<Usage, GitCommandError> =>
       Effect.gen(function* () {
         const ownership = yield* readOwnership(operation, undefined, release);
-        const [programs, mounts] = yield* Effect.promise(() =>
+        const [programs, mounts, commands] = yield* Effect.promise(() =>
           Promise.all([
             readUserProcessCwds().catch(() => ({
               complete: false,
               cwds: new Map<number, string>(),
             })),
             readMounts().catch(() => null),
+            withCommands ? readCommands().catch(() => null) : null,
           ]),
         );
-        return { ownership, programs, mounts, nowMs: yield* Clock.currentTimeMillis };
+        return { ownership, programs, commands, mounts, nowMs: yield* Clock.currentTimeMillis };
       });
 
     /** Cheap checks first: most worktrees never get as far as git. */
@@ -177,84 +232,120 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       worktree: VcsWorktreeStatus,
       realPath: string,
       usage: Usage,
+      options: InspectOptions,
     ): Effect.Effect<Inspected> =>
       Effect.gen(function* () {
-        const { ownership, programs, mounts, nowMs } = usage;
+        const { ownership, programs, commands, mounts, nowMs } = usage;
         const [timestamps, adminDir] = yield* Effect.promise(() =>
           Promise.all([
             readWorktreeActivityTimestampsMs(realPath),
             resolveLinkedWorktreeAdminDir(realPath),
           ]),
         );
-        const activity = ownership.threads
-          .filter(
-            (thread) =>
-              thread.worktreePath === worktree.path ||
-              [thread.worktreePath, thread.effectiveCwd].some(
-                (folder) => folder && isWorkspacePathAtOrInside(folder, realPath),
-              ),
-          )
-          .map(storageActivity)
-          .filter(Number.isFinite);
+        const threads = ownership.threads.filter(
+          (thread) =>
+            thread.worktreePath === worktree.path ||
+            [thread.worktreePath, thread.effectiveCwd].some(
+              (folder) => folder && isWorkspacePathAtOrInside(folder, realPath),
+            ),
+        );
+        const activity = threads.map(storageActivity).filter(Number.isFinite);
+        const workedMs = Math.max(
+          0,
+          ...threads
+            .flatMap((thread) => [thread.createdAt, threadLastActivityAt(thread)])
+            .map(Date.parse)
+            .filter(Number.isFinite),
+        );
         let lastUsedMs = Math.max(
           0,
           ...activity,
           resolveWorktreeLatestActivityMs([worktree.createdAt, ...(timestamps ?? [])]) ?? 0,
         );
-        const isRecent = () => nowMs - lastUsedMs < IDLE_MS;
-        const blocked = (reason: string): Inspected => ({
-          lastUsedMs,
-          folders: [],
-          blocked: reason,
-        });
+        const isRecent = () => options.idleMs > 0 && nowMs - lastUsedMs < options.idleMs;
+        const blocked = (
+          reason: string,
+          keptFor: WorktreeKeptFor = "other",
+          folders: ReadonlyArray<FoundFolder> = [],
+        ): Inspected => ({ lastUsedMs, folders, blocked: reason, keptFor, signs: [], workedMs });
+        /** One that stays, with what it holds when that was asked for. */
+        const kept = (reason: string, keptFor: WorktreeKeptFor) =>
+          Effect.gen(function* () {
+            const ignored =
+              options.kept && mounts !== null && git.readIgnoredPaths
+                ? yield* git.readIgnoredPaths(realPath)
+                : null;
+            return blocked(
+              reason,
+              keptFor,
+              ignored === null
+                ? []
+                : yield* Effect.promise(() => findClearableFolders(realPath, ignored, mounts!)),
+            );
+          });
 
-        if (ownership.excludeStandbyRealPaths.has(realPath)) {
-          return blocked("Kept ready for a new thread.");
-        }
         if (!worktree.managed) return blocked("Not made by Threadlines.");
-        if (worktree.lockReason !== null) return blocked("Locked in Git.");
+        if (ownership.excludeStandbyRealPaths.has(realPath)) {
+          return yield* kept("Kept ready for a new thread.", "other");
+        }
+        if (worktree.lockReason !== null) return yield* kept("Locked in Git.", "other");
         if (worktree.prunable) return blocked("No longer listed by Git.");
         if (adminDir === null) return blocked("Jujutsu workspaces can't be cleared.");
         if (timestamps === null) {
           return blocked("Could not tell the time of last use.");
         }
-        if (isRecent()) return blocked(RECENT);
+        if (isRecent() && !options.kept) return blocked(usedLately(options.idleMs), "recent");
         if (ownership.ownerRealPaths.some((owner) => isWorkspacePathAtOrInside(owner, realPath))) {
-          return blocked("Still needed by a thread, terminal or agent.");
+          return yield* kept("Still needed by a thread, terminal or agent.", "use");
         }
         if ([...programs.cwds.values()].some((cwd) => isWorkspacePathAtOrInside(cwd, realPath))) {
-          return blocked("In use by a running program.");
+          return yield* kept("In use by a running program.", "use");
         }
-        if (!programs.complete || mounts === null) {
-          return blocked("Could not check for running programs.");
+        if (!programs.complete || mounts === null) return yield* kept(NO_PROGRAMS, "other");
+        // A server or build started from another folder still names its files here.
+        if (options.kept || options.idleMs < IDLE_WORKTREE_DAYS * DAY_MS) {
+          if (commands === null) return yield* kept(NO_PROGRAMS, "other");
+          if ([realPath, worktree.path].some((at) => runsFromFolder(commands, at, platform))) {
+            return yield* kept("In use by a running program.", "use");
+          }
         }
         const state = git.readCleanWorktree ? yield* git.readCleanWorktree(realPath) : null;
         if (state === null) {
-          return blocked("Uncommitted or untracked files, or Git could not check for them.");
+          return yield* kept(
+            "Uncommitted or untracked files, or Git could not check for them.",
+            "changes",
+          );
         }
         lastUsedMs = Math.max(
           lastUsedMs,
           resolveWorktreeLatestActivityMs([state.lastCommitAt]) ?? 0,
         );
-        if (isRecent()) return blocked(RECENT);
+        if (isRecent() && !options.kept) return blocked(usedLately(options.idleMs), "recent");
         const folders = yield* Effect.promise(() =>
           findClearableFolders(realPath, state.ignored, mounts),
         );
-        lastUsedMs = Math.max(
-          lastUsedMs,
-          yield* Effect.promise(() =>
-            newestChangeInFolders(
-              folders.map((folder) => NodePath.join(realPath, folder.path)),
-              nowMs - IDLE_MS,
-            ),
+        const quietMs = Math.max(options.idleMs, QUIET_MS);
+        const builtMs = yield* Effect.promise(() =>
+          newestChangeInFolders(
+            folders.map((folder) => NodePath.join(realPath, folder.path)),
+            options.kept ? Infinity : nowMs - quietMs,
           ),
         );
-        if (!Number.isFinite(lastUsedMs)) {
+        if (!Number.isFinite(builtMs)) {
           lastUsedMs = nowMs;
           return blocked("Could not read the build files.");
         }
-        if (isRecent()) return blocked(RECENT);
-        return { lastUsedMs, folders, blocked: null };
+        lastUsedMs = Math.max(lastUsedMs, builtMs);
+        if (isRecent()) return blocked(usedLately(options.idleMs), "recent", folders);
+        if (nowMs - builtMs < quietMs) return blocked(BUILDING, "use", folders);
+        return {
+          lastUsedMs,
+          folders,
+          blocked: null,
+          keptFor: null,
+          signs: [...timestamps, builtMs],
+          workedMs,
+        };
       });
 
     const listWorktrees = (
@@ -305,27 +396,33 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         });
       });
 
-    const survey: WorktreeBuildFilesShape["survey"] = Effect.gen(function* () {
-      const usage = yield* readUsage("WorktreeBuildFiles.survey", releaseIdle);
-      return yield* Effect.forEach(
-        yield* listAll(usage.ownership.workspaceProjects),
-        ({ project, worktree, realPath }) =>
-          inspect(worktree, realPath, usage).pipe(
-            Effect.map((found): WorktreeBuildFilesSurvey => ({
-              path: worktree.path,
-              projectTitle: project.title,
-              branch: worktree.refName,
-              lastUsedMs: found.lastUsedMs,
-              folders: found.folders.map((folder) => ({
-                path: NodePath.join(realPath, folder.path),
-                kind: folder.kind,
+    const survey: WorktreeBuildFilesShape["survey"] = ({ kept, only }) =>
+      Effect.gen(function* () {
+        const usage = yield* readUsage("WorktreeBuildFiles.survey", releaseUnused, kept);
+        const listed = yield* listAll(usage.ownership.workspaceProjects);
+        return yield* Effect.forEach(
+          only ? listed.filter(({ worktree }) => only.has(worktree.path)) : listed,
+          ({ project, worktree, realPath }) =>
+            inspect(worktree, realPath, usage, {
+              idleMs: IDLE_WORKTREE_DAYS * DAY_MS,
+              kept,
+            }).pipe(
+              Effect.map((found): WorktreeBuildFilesSurvey => ({
+                path: worktree.path,
+                projectTitle: project.title,
+                branch: worktree.refName,
+                lastUsedMs: found.lastUsedMs,
+                folders: found.folders.map((folder) => ({
+                  path: NodePath.join(realPath, folder.path),
+                  kind: folder.kind,
+                })),
+                blocked: found.blocked,
+                keptFor: found.keptFor,
               })),
-              blocked: found.blocked,
-            })),
-          ),
-        { concurrency: SURVEY_CONCURRENCY },
-      );
-    }).pipe(Effect.withSpan("WorktreeBuildFiles.survey"));
+            ),
+          { concurrency: SURVEY_CONCURRENCY },
+        );
+      }).pipe(Effect.withSpan("WorktreeBuildFiles.survey", { attributes: { kept } }));
 
     const listProjectCheckouts = (projects: ReadonlyArray<OrchestrationProjectShell>) =>
       Effect.gen(function* () {
@@ -406,24 +503,25 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           ),
         );
         const lastUsedMs = Math.max(0, ...activity, ...touched);
-        const blocked = (reason: string): Inspected => ({
+        const blocked = (reason: string, keptFor: WorktreeKeptFor = "other"): Inspected => ({
           lastUsedMs,
           folders: [],
           blocked: reason,
+          keptFor,
+          signs: [],
+          workedMs: 0,
         });
         const isInside = (folder: string) => isWorkspacePathAtOrInside(folder, realPath);
         if (ownership.activeRealPaths.some(isInside)) {
-          return blocked("In use by an open agent or terminal.");
+          return blocked("In use by an open agent or terminal.", "use");
         }
         // This server's own folder is wherever `threadlines` was started. On
         // Windows the list has its program file instead, which has to stay.
         const isOwnFolder = (pid: number) => pid === process.pid && platform !== "win32";
         if ([...programs.cwds].some(([pid, cwd]) => !isOwnFolder(pid) && isInside(cwd))) {
-          return blocked("In use by a running program.");
+          return blocked("In use by a running program.", "use");
         }
-        if (!programs.complete || mounts === null) {
-          return blocked("Could not check for running programs.");
-        }
+        if (!programs.complete || mounts === null) return blocked(NO_PROGRAMS);
         const ignored = git.readIgnoredPaths ? yield* git.readIgnoredPaths(realPath) : null;
         if (ignored === null) return blocked("Git could not read the files.");
         const found = yield* Effect.promise(() =>
@@ -455,6 +553,9 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           lastUsedMs: Math.min(nowMs, Math.max(lastUsedMs, builtMs)),
           folders,
           blocked: null,
+          keptFor: null,
+          signs: [],
+          workedMs: 0,
         };
       });
 
@@ -474,6 +575,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
                 kind: folder.kind,
               })),
               blocked: found.blocked,
+              keptFor: found.keptFor,
             })),
           ),
         { concurrency: SURVEY_CONCURRENCY },
@@ -572,7 +674,13 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           path: input.path,
           reason,
         });
-        const usage = yield* readUsage("WorktreeBuildFiles.clear", releaseIdle);
+        const { seenAtMs } = input;
+        const idleMs = seenAtMs === undefined ? (input.idleDays ?? IDLE_WORKTREE_DAYS) * DAY_MS : 0;
+        const usage = yield* readUsage(
+          "WorktreeBuildFiles.clear",
+          releaseUnused,
+          idleMs < IDLE_WORKTREE_DAYS * DAY_MS,
+        );
         const include = new Set([input.path, realPath]);
         let found: { project: OrchestrationProjectShell; worktree: VcsWorktreeStatus } | undefined;
         for (const project of usage.ownership.workspaceProjects) {
@@ -586,11 +694,26 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         }
         if (!found) return skipped("Not a worktree of an open project.");
         const { project, worktree } = found;
-        const inspected = yield* inspect(worktree, realPath, usage);
+        const inspected = yield* inspect(worktree, realPath, usage, { idleMs, kept: false });
         if (inspected.blocked !== null) return skipped(inspected.blocked);
+        // Another install or build at the same path is not what they were shown,
+        // and another thread may have taken it over.
+        if (
+          seenAtMs !== undefined &&
+          [...inspected.signs, inspected.workedMs].some((at) => at > seenAtMs)
+        ) {
+          return skipped(CHANGED_SINCE_SCAN);
+        }
+        const shown =
+          input.folders && new Set(input.folders.map(normalizeFilesystemPathForComparison));
         const folders = yield* readIdentities(
           realPath,
-          inspected.folders.filter((folder) => input.kinds.includes(folder.kind)),
+          inspected.folders.filter(
+            ({ kind, path }) =>
+              input.kinds.includes(kind) &&
+              shown?.has(normalizeFilesystemPathForComparison(NodePath.join(realPath, path))) !==
+                false,
+          ),
         );
         if (folders.length === 0) return skipped(NOTHING_LEFT);
 
@@ -631,13 +754,11 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           // Everything git can't see: a link in place of a folder, or a build.
           const unchanged = yield* Effect.promise(async () => {
             if (!(await areStillThere(realPath, folders))) return false;
-            const paths = folders.map((folder) => NodePath.join(realPath, folder.path));
-            const timestamps = await readWorktreeActivityTimestampsMs(realPath);
-            const newest = Math.max(
-              ...(timestamps ?? [Infinity]),
-              await newestChangeInFolders(paths, nowMs - IDLE_MS),
+            const signs = await readSigns(realPath, inspected.folders);
+            return (
+              signs.length === inspected.signs.length &&
+              signs.every((at, index) => at === inspected.signs[index])
             );
-            return nowMs - newest >= IDLE_MS;
           });
           if (!unchanged) return changed;
 

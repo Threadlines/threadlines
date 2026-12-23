@@ -1,10 +1,12 @@
-import type { StorageCategory, StorageDrive } from "@threadlines/contracts";
+import type { StorageCategory, StorageDrive, StorageLine } from "@threadlines/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import { useId, useState } from "react";
 
+import { useRelativeTimeTick } from "../../../hooks/useRelativeTimeTick";
 import { cn } from "../../../lib/utils";
 import { formatStorageSize, storageCategoryColor } from "./storage.logic";
 import { DriveHeadline, DriveMeter, StorageBar } from "./StorageBar";
+import { describeUse } from "./storageTime";
 
 export const STORAGE_SIZE_CLASS =
   "font-mono text-[12.5px] leading-[18px] tabular-nums whitespace-nowrap";
@@ -14,15 +16,19 @@ export function StorageSizeLine({
   title,
   bytes,
   note,
+  use,
 }: {
   readonly title: string;
   readonly bytes: number | null;
   readonly note?: string | undefined;
+  /** When it was last used, under a name that stands out from it. */
+  readonly use?: string | undefined;
 }) {
   return (
     <span className="flex min-w-0 flex-1 justify-between gap-3 text-[12.5px] leading-[18px] text-muted-foreground">
       <span className="min-w-0 wrap-anywhere">
-        {title}
+        {use ? <span className="text-foreground">{title}</span> : title}
+        {use ? <span className="block">{use}</span> : null}
         {bytes !== null && note ? <span className="block">{note}</span> : null}
       </span>
       {bytes === null ? (
@@ -47,12 +53,53 @@ export function RowChevron({ open }: { readonly open: boolean }) {
   );
 }
 
+/** A line of a category. One that counts several things opens to the biggest of them. */
+function CategoryLine({ line, nowMs }: { readonly line: StorageLine; readonly nowMs: number }) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+  const size = <StorageSizeLine title={line.title} bytes={line.bytes} note={line.note} />;
+  if (!line.entries?.length) return <li className="flex">{size}</li>;
+  return (
+    <li>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        // Its chevron goes under the category's, so all sizes stay in line.
+        className="group/fold flex w-[calc(100%+1.5rem)] cursor-pointer items-center gap-2.5 rounded-md text-left focus-ring pointer-coarse:py-1.5"
+        onClick={() => setOpen(!open)}
+      >
+        {size}
+        <RowChevron open={open} />
+      </button>
+      <ul id={listId} hidden={!open} className="space-y-1.5 ps-3.5 pt-1.5 pb-2">
+        {line.entries.map((entry) => (
+          <li key={entry.id} className="flex">
+            <StorageSizeLine
+              title={entry.title}
+              bytes={entry.bytes}
+              use={describeUse(entry, nowMs)}
+            />
+          </li>
+        ))}
+        {line.moreEntries ? (
+          <li className="text-[12.5px] leading-[18px] text-muted-foreground">
+            And {line.moreEntries.toLocaleString()} smaller
+          </li>
+        ) : null}
+      </ul>
+    </li>
+  );
+}
+
 function CategoryRow({
   category,
   onHighlight,
+  nowMs,
 }: {
   readonly category: StorageCategory;
   readonly onHighlight: (id: string | null) => void;
+  readonly nowMs: number;
 }) {
   const [open, setOpen] = useState(false);
   const detailId = useId();
@@ -99,9 +146,7 @@ function CategoryRow({
         {category.lines.length > 0 ? (
           <ul className="space-y-1">
             {category.lines.map((line) => (
-              <li key={line.id} className="flex">
-                <StorageSizeLine title={line.title} bytes={line.bytes} note={line.note} />
-              </li>
+              <CategoryLine key={line.id} line={line} nowMs={nowMs} />
             ))}
           </ul>
         ) : null}
@@ -124,6 +169,7 @@ export function StorageBreakdown({
   readonly otherDrives: ReadonlyArray<StorageDrive>;
 }) {
   const [highlighted, setHighlighted] = useState<string | null>(null);
+  const nowMs = useRelativeTimeTick(30_000);
   return (
     <section aria-label="Used space" className="flex flex-col gap-3">
       <div className="space-y-2 px-1">
@@ -133,7 +179,12 @@ export function StorageBreakdown({
       {categories.length > 0 ? (
         <div data-testid="storage-categories">
           {categories.map((category) => (
-            <CategoryRow key={category.id} category={category} onHighlight={setHighlighted} />
+            <CategoryRow
+              key={category.id}
+              category={category}
+              onHighlight={setHighlighted}
+              nowMs={nowMs}
+            />
           ))}
         </div>
       ) : null}

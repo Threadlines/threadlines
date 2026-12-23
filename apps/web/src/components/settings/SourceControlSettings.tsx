@@ -220,6 +220,7 @@ import {
   type Icon,
 } from "../Icons";
 import { JujutsuIcon } from "../ToolIcons";
+import { BuildFilesLimitSelect } from "./BuildFilesLimitSelect";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -1795,6 +1796,7 @@ const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
   "sourceControl.worktreesDirectory",
   "sourceControl.worktreeStorage",
   "sourceControl.rebuildDependencies",
+  "sourceControl.buildFilesLimit",
   "sourceControl.autoCleanupWorktrees",
   "sourceControl.autoCleanupWorktreesDeleteBranch",
   "sourceControl.providers",
@@ -2576,6 +2578,29 @@ export function RebuildDependenciesRow() {
   );
 }
 
+export function BuildFilesLimitRow({
+  nested = false,
+}: {
+  /** Drawn under Clear packages and build files. */
+  readonly nested?: boolean;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.buildFilesLimit"
+      nested={nested}
+      control={
+        <BuildFilesLimitSelect
+          limitGb={settings.worktreeBuildFilesLimitGb}
+          onChange={(worktreeBuildFilesLimitGb) => updateSettings({ worktreeBuildFilesLimitGb })}
+          disabled={!isConfigReady || !settings.worktreeRebuildDependencies}
+          className="w-full sm:w-36"
+        />
+      }
+    />
+  );
+}
+
 export function AutoCleanupWorktreesRow() {
   const { settings, environmentId, isConfigReady, updateSettings } =
     useScopedSourceControlServerSettings();
@@ -3109,6 +3134,7 @@ function WorktreeCleanupSection({ description }: { readonly description?: ReactN
       <AutoCleanupWorktreesRow />
       <AutoCleanupWorktreesDeleteBranchRow nested />
       {descriptor?.capabilities.worktreeStorage ? <RebuildDependenciesRow /> : null}
+      {descriptor?.capabilities.worktreeBuildFilesLimit ? <BuildFilesLimitRow nested /> : null}
     </SettingsSection>
   );
   if (isPrimaryBackend) return <ShownPlace place="worktrees.cleanup">{content}</ShownPlace>;

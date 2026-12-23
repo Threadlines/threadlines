@@ -4,7 +4,9 @@ import * as NodePath from "node:path";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 
 import type {
   ClearWorktreeInput,
@@ -20,6 +22,7 @@ import {
   makeHome,
   put,
   recordingClearing,
+  SCANNED_FROM_MS,
   size,
 } from "./testKit.ts";
 import type { Described } from "./source.ts";
@@ -51,13 +54,14 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
           { path: NodePath.join(path, "target"), kind: "build" },
         ],
         blocked: null,
+        keptFor: null,
         ...more,
       } satisfies WorktreeBuildFilesSurvey;
     };
     const trees: WorktreeBuildFilesSurvey[] = [
       tree("a"),
       tree("b"),
-      tree("used", { folders: [], blocked: "In use." }),
+      tree("used", { folders: [], blocked: "In use.", keptFor: "use" }),
     ];
     const [a, b, used] = trees.map(({ path }) => path) as [string, string, string];
     /** Changes what the next look at the disk finds. */
@@ -72,7 +76,7 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
     const { asked, clearing } = recordingClearing(() => answer ?? "cleared");
     const deps: WorktreeSourceDeps = {
       buildFiles: {
-        survey: Effect.sync(() => [...trees]),
+        survey: () => Effect.sync(() => [...trees]),
         surveyProjects: Effect.succeed([]),
         clear: (input) =>
           Effect.sync((): ClearWorktreeResult => {
@@ -80,7 +84,10 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
             const { path } = input;
             const { folders } = trees.find((entry) => entry.path === path)!;
             const gone = folders.filter(
-              (folder) => input.kinds.includes(folder.kind) && !stuck.has(folder.path),
+              ({ kind, path: folder }) =>
+                input.kinds.includes(kind) &&
+                !stuck.has(folder) &&
+                (input.folders?.includes(folder) ?? true),
             );
             if (gone.length === 0) return { status: "skipped", path, reason: "In use by git." };
             for (const folder of gone) NodeFs.rmSync(folder.path, { recursive: true });
@@ -135,7 +142,7 @@ describe("worktrees", () => {
       const { source, sizes } = yield* setUp();
       assert.deepStrictEqual(summary(yield* describeSource(source, sizes)), {
         lines: [
-          "1 in use, recent or kept, 20",
+          "1 still in use, 20",
           "2 idle, packages and build files, 16",
           "2 idle, everything else, 4",
         ],
@@ -163,7 +170,7 @@ describe("worktrees", () => {
       assert.isUndefined(outcome?.message);
       assert.deepStrictEqual(summary(yield* describeSource(source, outcome?.sizes)), {
         lines: [
-          "1 in use, recent or kept, 20",
+          "1 still in use, 20",
           "2 idle, packages and build files, 10",
           "2 idle, everything else, 4",
         ],
@@ -201,7 +208,7 @@ describe("worktrees", () => {
       const { items } = yield* describeSource(source, sizes);
       const clear = (id: string, partIds: ReadonlyArray<string>) =>
         clearSource(source, id, sizes, partIds, items.find(({ item }) => item.id === id)?.paths);
-      now(b, { blocked: "In use by a running program." });
+      now(b, { blocked: "In use by a running program.", keptFor: "use" });
       const outcome = yield* clear("worktree-build-files", ["packages", "build"]);
       assert.deepStrictEqual(
         cleared.map(({ path }) => path),
@@ -268,7 +275,7 @@ describe("worktrees", () => {
     Effect.gen(function* () {
       const { source, sizes } = yield* setUp(() => ({
         buildFiles: {
-          survey: Effect.succeed([]),
+          survey: () => Effect.succeed([]),
           surveyProjects: Effect.succeed([]),
           clear: ({ path }) => Effect.succeed({ status: "skipped", path, reason: "no" }),
           clearProject: ({ path }) => Effect.succeed({ status: "skipped", path, reason: "no" }),
@@ -304,7 +311,7 @@ describe("worktrees", () => {
       assert.deepStrictEqual(outcome?.clearedPartIds, [partIdOf(b)]);
       assert.deepStrictEqual(summary(yield* describeSource(source, outcome?.sizes)), {
         lines: [
-          "1 in use, recent or kept, 20",
+          "1 still in use, 20",
           "1 idle, packages and build files, 8",
           "1 idle, everything else, 2",
         ],
@@ -316,6 +323,121 @@ describe("worktrees", () => {
           ],
         ],
       });
+    }),
+  );
+});
+
+describe("worktrees that stay", () => {
+  const HOUR = 3_600_000;
+  /** One for each reason, all with 8 GB of packages and build files, of 10. */
+  const kept = Effect.gen(function* () {
+    const all = yield* setUp();
+    const { root, trees, sizes } = all;
+    const now = yield* Clock.currentTimeMillis;
+    const add = (name: string, more: Partial<WorktreeBuildFilesSurvey>, bytes = 10) => {
+      const path = NodePath.join(root, "app", name);
+      const names = ["node_modules", "target"].map((folder) => NodePath.join(path, folder));
+      for (const folder of names) NodeFs.mkdirSync(folder, { recursive: true });
+      trees.push({
+        ...trees[0]!,
+        path,
+        branch: name,
+        folders: [
+          { path: names[0]!, kind: "packages" },
+          { path: names[1]!, kind: "build" },
+        ],
+        ...more,
+      });
+      const folders = [folderSize(names[0]!, 5), folderSize(names[1]!, 3)];
+      sizes.set(`worktree:${path}`, size(path, bytes, { folders }));
+      return path;
+    };
+    const recent = { blocked: "Used in the last 7 days.", keptFor: "recent" } as const;
+    return {
+      ...all,
+      now,
+      today: add("today", { ...recent, lastUsedMs: now - 23 * HOUR }, 12),
+      monday: add("monday", { ...recent, lastUsedMs: now - 70 * HOUR }),
+      dirty: add("dirty", { blocked: "Uncommitted files.", keptFor: "changes" }),
+    };
+  });
+
+  it.effect("say why, biggest first, and offer those that only wait", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_800_000_000_000);
+      const { source, sizes, now, today, monday } = yield* kept;
+      const { lines, items, worktreeBuildFiles } = yield* describeSource(source, sizes);
+      const line = (id: string) => lines.find((entry) => entry.id === id);
+      assert.strictEqual(line("worktrees:recent")?.title, "2 used in the last 7 days");
+      assert.deepStrictEqual(line("worktrees:recent")?.entries, [
+        {
+          id: partIdOf(today),
+          title: "App, today",
+          bytes: 12 * GB,
+          usedAt: new Date(now - 23 * HOUR).toISOString(),
+        },
+        {
+          id: partIdOf(monday),
+          title: "App, monday",
+          bytes: 10 * GB,
+          usedAt: new Date(now - 70 * HOUR).toISOString(),
+        },
+      ]);
+      assert.strictEqual(line("worktrees:changes")?.title, "1 with uncommitted work");
+      assert.strictEqual(line("worktrees:use")?.entries?.[0]?.note, "In use.");
+      // What the size limit counts: the two idle ones and the one with changes too.
+      assert.strictEqual(worktreeBuildFiles?.bytes, 40 * GB);
+
+      const row = items.find(({ item }) => item.id === "worktree-recent-build-files")!;
+      assert.deepInclude(row.item, { group: "check", bytes: 16 * GB });
+      assert.deepStrictEqual(
+        row.item.parts.map(({ title, bytes, startsOff }) => [title, bytes, startsOff]),
+        [
+          ["App, today", 8 * GB, true],
+          ["App, monday", 8 * GB, undefined],
+        ],
+      );
+    }),
+  );
+
+  it.effect("lose only what was picked, as the scan saw it", () =>
+    Effect.gen(function* () {
+      const { source, sizes, monday, today, dirty, cleared, trees } = yield* kept;
+      const { items } = yield* describeSource(source, sizes);
+      const row = items.find(({ item }) => item.id === "worktree-recent-build-files")!;
+      // Another target since the scan is not among what was shown.
+      const at = trees.findIndex(({ path }) => path === monday);
+      const later = { path: NodePath.join(monday, "sub", "target"), kind: "build" } as const;
+      const shown = trees[at]!.folders;
+      trees[at] = { ...trees[at]!, folders: [...shown, later] };
+      const pick = (...paths: string[]) =>
+        clearSource(source, row.item.id, sizes, paths.map(partIdOf), row.paths);
+      const outcome = yield* pick(monday, dirty);
+      assert.deepStrictEqual(cleared, [
+        {
+          path: monday,
+          kinds: ["packages", "build"],
+          folders: shown.map(({ path }) => path),
+          seenAtMs: SCANNED_FROM_MS,
+        },
+      ]);
+      assert.deepStrictEqual(outcome?.clearedPartIds, [partIdOf(monday)]);
+      assert.strictEqual(outcome?.freedBytes, 8 * GB);
+      const after = yield* describeSource(source, outcome?.sizes);
+      assert.deepStrictEqual(
+        after.items
+          .find(({ item }) => item.id === row.item.id)
+          ?.item.parts.map((part) => part.title),
+        ["App, today"],
+      );
+      // In use by now.
+      const used = trees.findIndex(({ path }) => path === today);
+      trees[used] = { ...trees[used]!, blocked: "In use by a program.", keptFor: "use" };
+      assert.deepInclude(yield* pick(today), {
+        status: "skipped",
+        message: "1 skipped: In use by a program.",
+      });
+      assert.lengthOf(cleared, 1);
     }),
   );
 });
@@ -378,7 +500,7 @@ describe("folders Git doesn't list", () => {
       const { home, asked, source } = yield* setUp((at) => ({
         ...withStrays(at),
         buildFiles: {
-          survey: Effect.fail(noGit),
+          survey: () => Effect.fail(noGit),
           surveyProjects: Effect.succeed([]),
           clear: () => assert.fail("cleared"),
           clearProject: () => assert.fail("cleared"),
@@ -404,11 +526,12 @@ describe("project folders", () => {
         lastUsedMs: 0,
         folders: [{ path: NodePath.join(home, name, "target"), kind: "build" }],
         blocked: null,
+        keptFor: null,
       });
       const asked: string[] = [];
       const { home, source } = yield* setUp((at) => ({
         buildFiles: {
-          survey: Effect.succeed([]),
+          survey: () => Effect.succeed([]),
           surveyProjects: Effect.succeed([
             project(at, "one"),
             {
@@ -419,7 +542,7 @@ describe("project folders", () => {
                 kind: "build" as const,
               })),
             },
-            { ...project(at, "busy"), blocked: "cargo is running." },
+            { ...project(at, "busy"), blocked: "cargo is running.", keptFor: "use" },
           ]),
           clear: () => assert.fail("cleared"),
           clearProject: ({ path, folders }) =>
