@@ -6,6 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerSettings,
   UsageDay,
   UsageProviderKind,
   type UsageSummary,
@@ -137,9 +140,13 @@ function codexRollout(input: {
  * cache lives in. Real files on disk: the whole point of the service is what it
  * finds by walking them.
  */
-const makeFixture = Effect.fn("makeFixture")(function* () {
-  const root = yield* Effect.promise(() =>
-    NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-usage-")),
+const makeFixture = Effect.fn("makeFixture")(function* (
+  /** Settings in place of the two homes set the old way, given the fixture's folder. */
+  makeSettings?: (root: string) => Partial<ServerSettings>,
+) {
+  // The page names folders by their real path, and macOS links its temp folder.
+  const root = yield* Effect.promise(async () =>
+    NodeFSP.realpath(await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-usage-"))),
   );
   // Pi and Grok sessions come from the process environment, not settings.
   // Point both at empty folders so this machine's own sessions stay out.
@@ -148,6 +155,11 @@ const makeFixture = Effect.fn("makeFixture")(function* () {
   // Muse's sessions and OpenCode's database live under the XDG data folder.
   vi.stubEnv("XDG_DATA_HOME", NodePath.join(root, "xdg-data"));
   vi.stubEnv("OPENCODE_DB", "");
+  // The terminal's own Claude and Codex count too, so their homes move here.
+  vi.stubEnv("HOME", NodePath.join(root, "user-home"));
+  vi.stubEnv("USERPROFILE", NodePath.join(root, "user-home"));
+  vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+  vi.stubEnv("CODEX_HOME", undefined);
   const claudeHome = NodePath.join(root, "claude-home");
   const claudeProjects = NodePath.join(claudeHome, ".claude", "projects", "-tmp-project");
   const codexHome = NodePath.join(root, "codex-home");
@@ -248,6 +260,7 @@ const makeFixture = Effect.fn("makeFixture")(function* () {
       claudeAgent: { ...DEFAULT_SERVER_SETTINGS.providers.claudeAgent, homePath: claudeHome },
       codex: { ...DEFAULT_SERVER_SETTINGS.providers.codex, homePath: codexHome },
     },
+    ...makeSettings?.(root),
   };
 
   const layer = UsageServiceLive.pipe(
@@ -623,6 +636,94 @@ describe("UsageService.readSummary", () => {
 
         yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
       }),
+  );
+
+  it.live("counts every Claude and Codex set up here, and the terminal's own, once each", () =>
+    Effect.gen(function* () {
+      const codex = ProviderDriverKind.make("codex");
+      const claudeAgent = ProviderDriverKind.make("claudeAgent");
+      const fixture = yield* makeFixture((root) => ({
+        // As Settings saves them: under the instance, with the old spot reset.
+        providers: DEFAULT_SERVER_SETTINGS.providers,
+        providerInstances: {
+          [ProviderInstanceId.make("codex")]: {
+            driver: codex,
+            config: { homePath: NodePath.join(root, "codex-home") },
+          },
+          [ProviderInstanceId.make("codex_work")]: {
+            driver: codex,
+            environment: [
+              { name: "CODEX_HOME", value: NodePath.join(root, "codex-work"), sensitive: false },
+            ],
+          },
+          // Another way to a folder that is already counted.
+          [ProviderInstanceId.make("codex_link")]: {
+            driver: codex,
+            config: { homePath: NodePath.join(root, "codex-link") },
+          },
+          // An account that had conversations before it was added keeps them.
+          [ProviderInstanceId.make("codex_account")]: {
+            driver: codex,
+            config: {
+              homePath: NodePath.join(root, "codex-home"),
+              shadowHomePath: NodePath.join(root, "codex-account"),
+            },
+          },
+          [ProviderInstanceId.make("claudeAgent")]: {
+            driver: claudeAgent,
+            config: { homePath: NodePath.join(root, "claude-home") },
+          },
+        },
+      }));
+      const { root } = fixture;
+      const rollout = (home: string, sessionId: string, outputTokens: number) => {
+        const day = NodePath.join(root, home, "sessions", "2026", "08", "07");
+        return NodeFSP.mkdir(day, { recursive: true }).then(() =>
+          NodeFSP.writeFile(
+            NodePath.join(day, `rollout-${sessionId}.jsonl`),
+            codexRollout({
+              sessionId,
+              openedAt: "2026-08-07T12:00:00.000Z",
+              events: [["2026-08-07T12:00:10.000Z", 10, outputTokens]],
+            }),
+          ),
+        );
+      };
+      yield* Effect.promise(async () => {
+        await rollout("codex-work", "codex-work", 100);
+        await rollout(NodePath.join("user-home", ".codex"), "codex-terminal", 1_000);
+        await rollout("codex-account", "codex-account", 10_000);
+        await NodeFSP.symlink(
+          NodePath.join(root, "codex-home"),
+          NodePath.join(root, "codex-link"),
+          "junction",
+        );
+      });
+
+      const summary = yield* Effect.provide(
+        Effect.flatMap(UsageService, (usage) => usage.readSummary(window)),
+        fixture.layer,
+      );
+
+      // The fixture's own two turns (20 + 35), then work's, the terminal's and the account's.
+      const codexOutput = summary.buckets
+        .filter((bucket) => bucket.provider === "codex")
+        .reduce((total, bucket) => total + bucket.totals.outputTokens, 0);
+      expect(codexOutput).toBe(20 + 35 + 100 + 1_000 + 10_000);
+      expect(bucketFor(summary, "claude")?.totals.outputTokens).toBe(40);
+      expect(
+        summary.sources.map(({ fingerprint, status }) => [
+          NodePath.relative(root, fingerprint.resolvedHomePath),
+          status,
+        ]),
+      ).toEqual([
+        [NodePath.join("claude-home", ".claude", "projects"), "ok"],
+        [NodePath.join("codex-home", "sessions"), "ok"],
+        [NodePath.join("codex-work", "sessions"), "ok"],
+        [NodePath.join("user-home", ".codex", "sessions"), "ok"],
+        [NodePath.join("codex-account", "sessions"), "ok"],
+      ]);
+    }),
   );
 
   it.effect(

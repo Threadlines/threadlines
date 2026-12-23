@@ -280,14 +280,16 @@ describe("the Your turn thread list", () => {
       expect(heightOf(IDLE)).toBeLessThan(32);
 
       // On one line the Wrap up button floats in beside the pull request's icon, not over it.
+      // The icon is drawn a moment after its row.
+      const pullRequest = await waitForElement(
+        () => document.querySelector(`[data-testid="thread-row-${IDLE}"] [aria-label*="#7"]`),
+        "Unable to find the pull request's icon on the idle row.",
+      );
       await page.getByTestId(`thread-row-${IDLE}`).hover();
       const wrapUp = document
         .querySelector(`[data-testid="thread-done-${IDLE}"]`)!
         .getBoundingClientRect();
-      const pullRequest = document
-        .querySelector(`[data-testid="thread-row-${IDLE}"] [aria-label*="#7"]`)!
-        .getBoundingClientRect();
-      expect(wrapUp.right).toBeLessThanOrEqual(pullRequest.left);
+      expect(wrapUp.right).toBeLessThanOrEqual(pullRequest.getBoundingClientRect().left);
       await userEvent.hover(document.documentElement, { position: { x: 900, y: 10 }, force: true });
 
       // The working thread's details load in the background and rewrite its

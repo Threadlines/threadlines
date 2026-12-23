@@ -70,10 +70,10 @@ import { dismissFirstRunSetup } from "./firstRunGate";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
 import { AgentQuestionRow, hasSetupAction, SetupAgentRow } from "./SetupAgentRow";
 import { type FirstMessage, StartWork, WITHOUT_PROJECT } from "./StartWork";
-import { turnOffMissingAgents, useSetupAgents } from "./useSetupAgents";
+import { useSetupAgents } from "./useSetupAgents";
 
-/** How long the page waits for every agent's check before it goes on without the rest. */
-const AGENT_CHECKS_WAIT_MS = 5_000;
+/** How long the page waits for the agents' checks and the folders before it goes on without the rest. */
+const CHECKS_WAIT_MS = 5_000;
 
 /** The folders used with Claude Code and Codex. An older server lists none. */
 function useRecentAgentFolders(environmentId: EnvironmentId | null, isSupported: boolean) {
@@ -114,7 +114,7 @@ export function AgentSetupScreen() {
   // Until the computer's settings arrive, every agent shows its default, and
   // nothing can be said about which are here.
   const config = useServerConfig();
-  const { agents, providers, pending, install, turnOn } = useSetupAgents({
+  const { agents, providers, pending, install, turnOn, turnOffMissing } = useSetupAgents({
     turnOnFound: isFirstRun && config !== null,
   });
   const updateRunner = useProviderUpdateRunner(providers);
@@ -141,7 +141,7 @@ export function AgentSetupScreen() {
   const isLoaded = config !== null && gate !== "unknown";
   useEffect(() => {
     if (!isLoaded) return;
-    const timeout = window.setTimeout(() => setChecksTimedOut(true), AGENT_CHECKS_WAIT_MS);
+    const timeout = window.setTimeout(() => setChecksTimedOut(true), CHECKS_WAIT_MS);
     return () => window.clearTimeout(timeout);
   }, [isLoaded]);
 
@@ -150,6 +150,7 @@ export function AgentSetupScreen() {
     environmentId,
     descriptor?.capabilities.recentAgentFolders === true,
   );
+  const awaitsFolders = foldersLoading && !checksTimedOut;
   const [pickedPaths, setPickedPaths] = useState<ReadonlyArray<string>>([]);
   const [chosenProject, setChosenProject] = useState<string | null>(null);
   const projects = listStartProjects({
@@ -163,7 +164,7 @@ export function AgentSetupScreen() {
     chosenProject === WITHOUT_PROJECT || projects.some(({ key }) => key === chosenProject)
       ? chosenProject
       : (projects[0]?.key ?? null);
-  if (choice !== null && choice !== chosenProject && isLoaded && !foldersLoading) {
+  if (choice !== null && choice !== chosenProject && isLoaded && !awaitsFolders) {
     // Kept from here on: a project that turns busy moves up the list, and the
     // selection must not move with it.
     setChosenProject(choice);
@@ -175,7 +176,7 @@ export function AgentSetupScreen() {
   const [hasActed, setHasActed] = useState(false);
   const isLooking =
     !isLoaded ||
-    (anyAgentReady ? foldersLoading : agentsStillChecking && !checksTimedOut && !hasActed);
+    (anyAgentReady ? awaitsFolders : agentsStillChecking && !checksTimedOut && !hasActed);
   const phase = isLooking ? "looking" : anyAgentReady ? "work" : "agents";
   const [showAllAgents, setShowAllAgents] = useState(false);
   const [signingIn, setSigningIn] = useState<ReadonlySet<ProviderDriverKind>>(new Set());
@@ -289,7 +290,7 @@ export function AgentSetupScreen() {
           ? scopeProjectRef(environmentId, generalChatsProject.id)
           : scopeGeneralChatsProjectRef(environmentId);
       if (projectRef === null) return;
-      if (isFirstRun) turnOffMissingAgents(agents);
+      if (isFirstRun) turnOffMissing();
       record({
         kind: "finished",
         isFirstRun,

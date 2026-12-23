@@ -397,7 +397,51 @@ describe("AgentSetupScreen", () => {
     expect(updateSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("turns off what is missing at the end, but nothing someone tried to install", async () => {
+    setCapabilities({ recentAgentFolders: true });
+    const { updateSettings } = stubServer({
+      listRecentAgentFolders: async () => ({
+        folders: [{ path: "/code/api", agent: "codex", lastUsedAt: new Date().toISOString() }],
+      }),
+      updateProvider: async () => {
+        throw new Error("npm isn't working.");
+      },
+    });
+    let finishProject = () => {};
+    const dispatchCommand = vi.fn(
+      (_command: { projectId?: string }) =>
+        new Promise((resolve) => {
+          finishProject = () => resolve({ sequence: 1 });
+        }),
+    );
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      orchestration: { dispatchCommand },
+    } as unknown as EnvironmentApi);
+    const settings = switched(DEFAULT_SERVER_SETTINGS, "opencode", true);
+    const withAgents = (...agents: ReadonlyArray<ServerProvider>) => ({
+      ...serverConfig([provider("opencode"), ...agents]),
+      settings,
+    });
+    setServerConfigSnapshot(withAgents(missing("codex"), missing("claudeAgent")));
+    mounted = await renderSetup().mounted;
+    await page.getByRole("button", { name: "See all agents" }).click();
+    await page.getByRole("button", { name: "Install Codex" }).click();
+    await expect.element(page.getByText("Couldn't install Codex")).toBeVisible();
+
+    await page.getByRole("button", { name: "Explain this project" }).click();
+    await vi.waitFor(() => expect(dispatchCommand).toHaveBeenCalledTimes(1));
+    const { projectId } = dispatchCommand.mock.calls[0]![0];
+    showProjects({ id: projectId!, name: "api", cwd: "/code/api" });
+    finishProject();
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
+    const { providerInstances } = updateSettings.mock.calls[0]![0] as Partial<ServerSettings>;
+    expect(providerInstances).toMatchObject({ claudeAgent: { enabled: false } });
+    expect(providerInstances).not.toHaveProperty("codex");
+  });
+
   it("says it is looking while checks run, and goes on without a slow one", async () => {
+    setCapabilities({ recentAgentFolders: true });
+    stubServer({ listRecentAgentFolders: () => new Promise(() => {}) });
     const pending = provider("codex", {
       installed: false,
       statusReason: "provider_probe_pending",
@@ -416,6 +460,10 @@ describe("AgentSetupScreen", () => {
     setServerConfigSnapshot(serverConfig([signedOut("codex"), missing("claudeAgent")]));
     await expect.element(heading("Sign in to start")).toBeVisible();
     expect(agentRows()).toEqual(["codex", "opencode"]);
+
+    // The folders it was used with never do.
+    setServerConfigSnapshot(serverConfig([provider("codex"), missing("claudeAgent")]));
+    await expect.element(heading("Open a project to start")).toBeVisible();
   });
 
   it("calls only the folder Threadlines was started from its launch folder", async () => {
