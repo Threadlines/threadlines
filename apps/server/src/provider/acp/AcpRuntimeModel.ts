@@ -1123,6 +1123,20 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
   return { ...(modeId !== undefined ? { modeId } : {}), events };
 }
 
+/** Two prompts' `usage` as one, for a turn that took more than one prompt. */
+export function addPromptUsage(
+  first: EffectAcpSchema.Usage | null | undefined,
+  second: EffectAcpSchema.Usage | null | undefined,
+): EffectAcpSchema.Usage | null | undefined {
+  if (!first || !second) return first ?? second;
+  const total: Record<string, unknown> = { ...first };
+  for (const [key, value] of Object.entries(second)) {
+    const before = total[key];
+    if (typeof value === "number") total[key] = typeof before === "number" ? before + value : value;
+  }
+  return total as EffectAcpSchema.Usage;
+}
+
 /**
  * A turn's token counts from the `usage` an agent puts on its
  * `session/prompt` result, in the usage page's terms, or `null` when it

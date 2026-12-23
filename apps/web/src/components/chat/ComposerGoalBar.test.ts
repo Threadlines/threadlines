@@ -53,6 +53,10 @@ describe("validateGoalObjective", () => {
     expect(validateGoalObjective("clear", claudeControls)).toContain("clearing the goal");
     expect(validateGoalObjective("STOP", claudeControls)).toContain("clearing the goal");
     expect(validateGoalObjective("a".repeat(4_001), claudeControls)).toContain("4,000");
+    // A server that names its Claude Code's limit is taken at its word.
+    const longGoals = { ...claudeControls, maxObjectiveChars: 8_000 };
+    expect(validateGoalObjective("a".repeat(8_000), longGoals)).toBeNull();
+    expect(validateGoalObjective("a".repeat(8_001), longGoals)).toContain("8,000");
     expect(validateGoalObjective("Get tests green", claudeControls)).toBeNull();
     expect(validateGoalObjective("clear", codexControls)).toBeNull();
   });

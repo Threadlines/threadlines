@@ -21,6 +21,7 @@ import {
   type ServerProviderAccountUsage,
   type ServerProviderAuth,
   type ServerProviderSpendControlLimit,
+  type ProviderUserInputAnswers,
   type ServerProviderUsageCredits,
 } from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
@@ -34,6 +35,7 @@ import {
 } from "@threadlines/shared/wsl";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -57,9 +59,12 @@ import {
   type CommandResult,
 } from "../providerSnapshot.ts";
 import type {
+  AcpElicitationFormRequest,
+  AcpElicitationQuestions,
   AcpModelOptionMapping,
   AcpProviderDescriptor,
   AcpProviderProbeOutcome,
+  AcpSteerByPrompt,
 } from "./AcpProviderDescriptor.ts";
 import {
   flattenSessionConfigSelectOptions,
@@ -928,12 +933,157 @@ const fetchFxLatestRelease = Effect.fn("fetchFxLatestRelease")(function* () {
   return release.tag_name.trim().replace(/^v/u, "") || null;
 });
 
+// ── Messages mid-turn ────────────────────────────────────────────────
+
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+
+/** fx's own part of a message's `_meta`. */
+function fxSteeringMeta(meta: { readonly [key: string]: unknown } | null | undefined): unknown {
+  const fx = meta?.fx;
+  return typeof fx === "object" && fx !== null
+    ? (fx as { readonly steering?: unknown }).steering
+    : undefined;
+}
+
+export const FX_STEER_BY_PROMPT: AcpSteerByPrompt = {
+  meta: { fx: { steer: true } },
+  supported: (initialized) => fxSteeringMeta(initialized?.agentCapabilities?._meta) === true,
+  waitsForTurn: (text) => /^\/(?:compact|rename)(?:\s|$)/u.test(text.trim()),
+  joinedTurn: (response) => fxSteeringMeta(response._meta) !== undefined,
+  // "Steering prompt was not delivered because the turn ended first", "Steering queue is full".
+  undelivered: (error) => isAcpRequestError(error) && /^Steering /u.test(error.errorMessage),
+};
+
+// ── Questions (`ask_user_question`, fx 0.0.21) ──────────────────────
+
+/** The choice fx puts last in every question, for an answer that is none of its own. */
+const FX_OTHER = "Other";
+
+/**
+ * fx's question form: one required `answer_N` per question, with its choices.
+ * What each choice means is only in the form's message, as `- choice: meaning`
+ * under its question. fx refuses any answer but its choices, so an answer the
+ * user typed goes as "Other", with the words in a message to the running turn.
+ */
+export function extractFxQuestionForm(
+  request: AcpElicitationFormRequest,
+): AcpElicitationQuestions | undefined {
+  const properties = request.requestedSchema?.properties;
+  if (!properties || !request.message.startsWith("fx asks: ")) return undefined;
+  const keys = Object.keys(properties);
+  if (keys.length === 0) return undefined;
+
+  const parsed: Array<{ key: string; question: string; choices: ReadonlyArray<string> }> = [];
+  for (let number = 1; number <= keys.length; number += 1) {
+    const field = properties[`answer_${number}`] as
+      | { readonly type?: unknown; readonly title?: unknown; readonly oneOf?: unknown }
+      | null
+      | undefined;
+    if (
+      field?.type !== "string" ||
+      typeof field.title !== "string" ||
+      field.title.trim() === "" ||
+      !Array.isArray(field.oneOf)
+    ) {
+      return undefined;
+    }
+    const choices = field.oneOf.map((choice: { readonly const?: unknown } | null) => choice?.const);
+    if (!choices.every((choice) => typeof choice === "string" && choice.trim() !== "")) {
+      return undefined;
+    }
+    if (choices.at(-1) !== FX_OTHER || new Set(choices).size !== choices.length) return undefined;
+    parsed.push({ key: `answer_${number}`, question: field.title, choices: choices as string[] });
+  }
+
+  const meanings = fxChoiceMeanings(request.message, parsed);
+  const answerTo = (item: (typeof parsed)[number], answers: ProviderUserInputAnswers) => {
+    const raw = answers[item.key];
+    const text = (Array.isArray(raw) ? raw.join(", ") : typeof raw === "string" ? raw : "").trim();
+    const choice = item.choices.find((candidate) => candidate.trim() === text);
+    return { text, choice };
+  };
+  const dismissed = (answers: ProviderUserInputAnswers) =>
+    parsed.every((item) => answerTo(item, answers).text === "");
+
+  return {
+    questions: parsed.map((item, index) => ({
+      id: item.key,
+      header: parsed.length > 1 ? `Question ${index + 1}` : "Question",
+      question: item.question.trim(),
+      // The card has its own row for an answer in the user's words.
+      options: item.choices.slice(0, -1).map((choice) => ({
+        label: choice.trim(),
+        description: meanings.get(`${item.key}\n${choice}`) ?? choice.trim(),
+      })),
+      multiSelect: false,
+    })),
+    responseForAnswers: (answers) =>
+      dismissed(answers)
+        ? { action: "cancel" }
+        : {
+            action: "accept",
+            content: Object.fromEntries(
+              parsed.map((item) => [item.key, answerTo(item, answers).choice ?? FX_OTHER]),
+            ),
+          },
+    messageForAnswers: (answers) => {
+      if (dismissed(answers)) return undefined;
+      const lines = parsed.flatMap((item) => {
+        const { text, choice } = answerTo(item, answers);
+        if (choice !== undefined) return [];
+        return text === ""
+          ? [`I skipped your question "${item.question.trim()}".`]
+          : [`My answer to "${item.question.trim()}": ${text}`];
+      });
+      return lines.length > 0 ? lines.join("\n") : undefined;
+    },
+  };
+}
+
+/** What each choice means, by `answer_N\nchoice`, from the form's message. */
+function fxChoiceMeanings(
+  message: string,
+  questions: ReadonlyArray<{ key: string; question: string; choices: ReadonlyArray<string> }>,
+): ReadonlyMap<string, string> {
+  const meanings = new Map<string, string>();
+  const starts: number[] = [];
+  let from = 0;
+  for (const { question } of questions) {
+    const start = message.indexOf(question, from);
+    if (start === -1) return meanings;
+    starts.push(start);
+    from = start + question.length;
+  }
+  questions.forEach(({ key, question, choices }, index) => {
+    const next = starts[index + 1];
+    const section = message.slice(
+      starts[index]! + question.length,
+      // Up to the blank line and number in front of the next question.
+      next === undefined ? undefined : message.lastIndexOf("\n\n", next),
+    );
+    const marks = choices
+      .slice(0, -1)
+      .map((choice) => ({ choice, mark: `\n- ${choice}: ` }))
+      .map((entry) => ({ ...entry, at: section.indexOf(entry.mark) }))
+      .filter((entry) => entry.at !== -1)
+      .toSorted((a, b) => a.at - b.at);
+    marks.forEach(({ choice, mark, at }, position) => {
+      const meaning = section.slice(at + mark.length, marks[position + 1]?.at).trim();
+      if (meaning !== "") meanings.set(`${key}\n${choice}`, meaning);
+    });
+  });
+  return meanings;
+}
+
 const fxUpdate = buildFxCommand(null, ["upgrade"]);
 
 export const FX_ACP_DESCRIPTOR: AcpProviderDescriptor<FxSettings> = {
   driverKind: FX_DRIVER_KIND,
   // fx stopped keeping usage on disk in 0.0.14; its prompt results still say.
   usageLedger: { provider: "fx" },
+  steerByPrompt: FX_STEER_BY_PROMPT,
+  clientCapabilities: { elicitation: { form: {} } },
+  classifyElicitationForm: extractFxQuestionForm,
   presentation: {
     displayName: "fx",
     planUpgradeUrl: "https://vercel.com/ai-gateway",

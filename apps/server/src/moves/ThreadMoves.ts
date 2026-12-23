@@ -108,6 +108,7 @@ import {
   participantSessionKey,
   sessionSlotParticipantId,
 } from "@threadlines/shared/threadParticipants";
+import { goalUnfinished } from "@threadlines/shared/threadGoal";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { makeThreadMoveContextReader } from "./threadMoveView.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
@@ -339,7 +340,7 @@ export function targetNotesOf(
         instanceIds: [agent.instanceId],
       });
     }
-    if (goal !== null && goal.status !== "complete" && agent.threadGoals === false) {
+    if (goalUnfinished(goal) && agent.threadGoals === false) {
       notes.push({
         words: `${agent.name} on ${peer.label} can't keep goals, so its goal stays behind.`,
         instanceIds: [agent.instanceId],

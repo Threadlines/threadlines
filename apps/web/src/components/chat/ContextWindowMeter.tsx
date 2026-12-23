@@ -198,8 +198,9 @@ function AccountUsageBar(props: {
   );
 }
 
-/** Swatches keyed by the provider's category name so a category looks the same
- *  in every thread: conversation content is the primary color, the things the
+/** Swatches keyed by the provider's own id for a category, or by its name when that
+ *  is unknown (an id reads as its name), so a category looks the same in every
+ *  thread: conversation content is the primary color, the things the
  *  session was given (prompt, tools, memory, skills) each get a fixed hue, and
  *  reserved-but-empty space is gray. Unknown names share one fallback. */
 const CONTEXT_CATEGORY_COLOR_CLASS_NAMES: Readonly<Record<string, string>> = {
@@ -209,15 +210,45 @@ const CONTEXT_CATEGORY_COLOR_CLASS_NAMES: Readonly<Record<string, string>> = {
   "mcp tools": "bg-context-mcp-tools",
   "memory files": "bg-context-memory-files",
   skills: "bg-context-skills",
-  "autocompact buffer": "bg-muted-foreground/45",
+  files: "bg-primary/70",
+  commands: "bg-primary/45",
+  reasoning: "bg-primary/30",
 };
+const CONTEXT_BUFFER_COLOR_CLASS_NAME = "bg-muted-foreground/45";
 const CONTEXT_CATEGORY_FALLBACK_COLOR_CLASS_NAME = "bg-context-other";
 
-function contextCategoryColorClassName(name: string): string {
+type ContextCategory = NonNullable<ContextWindowSnapshot["contextCategories"]>[number];
+
+/** Space held back for compaction. Older servers send only the row's name. */
+function isContextBuffer(category: ContextCategory): boolean {
+  return category.reserved ?? /^(?:auto)?compact buffer$/iu.test(category.name.trim());
+}
+
+function contextCategoryColorClassName(category: ContextCategory): string {
+  if (isContextBuffer(category)) return CONTEXT_BUFFER_COLOR_CLASS_NAME;
   return (
-    CONTEXT_CATEGORY_COLOR_CLASS_NAMES[name.trim().toLowerCase()] ??
+    CONTEXT_CATEGORY_COLOR_CLASS_NAMES[category.id?.replaceAll("_", " ") ?? ""] ??
+    CONTEXT_CATEGORY_COLOR_CLASS_NAMES[category.name.trim().toLowerCase()] ??
     CONTEXT_CATEGORY_FALLBACK_COLOR_CLASS_NAME
   );
+}
+
+/** What is left once the space held back for compaction is taken off, so the
+ *  rows of the breakdown add up to the window. */
+function contextFreeSpace(usage: ContextWindowSnapshot | null): {
+  readonly tokens: number | null;
+  readonly percentage: number | null;
+} {
+  const remaining = usage?.remainingTokens ?? null;
+  const maxTokens = usage?.maxTokens ?? null;
+  const buffer = (usage?.contextCategories ?? [])
+    .filter(isContextBuffer)
+    .reduce((sum, category) => sum + category.tokens, 0);
+  if (remaining === null || maxTokens === null || maxTokens <= 0 || buffer === 0) {
+    return { tokens: remaining, percentage: usage?.remainingPercentage ?? null };
+  }
+  const tokens = Math.max(0, remaining - buffer);
+  return { tokens, percentage: (tokens / maxTokens) * 100 };
 }
 
 type ContextBreakdownSegment = {
@@ -241,17 +272,29 @@ function buildContextBreakdownSegments(
   const toPercentage = (tokens: number) => Math.max(0, Math.min(100, (tokens / maxTokens) * 100));
   const categories = usage.contextCategories ?? null;
   if (categories && categories.length > 0) {
-    // The bar and legend display largest-first; colors come from the name, so
-    // the sort never reshuffles them.
+    // The bar and legend display largest-first, with the space held back last,
+    // next to the free space. Colors come from the name, so the sort never
+    // reshuffles them.
     return categories
-      .map((category, index) => ({
-        key: `${index}-${category.name}`,
-        name: category.name,
-        tokens: category.tokens,
-        percentage: toPercentage(category.tokens),
-        colorClassName: contextCategoryColorClassName(category.name),
-      }))
-      .sort((left, right) => right.tokens - left.tokens);
+      .map((category, index) => {
+        const reserved = isContextBuffer(category);
+        // Used tokens can eat into the space held back, down to none.
+        const tokens = reserved
+          ? Math.min(category.tokens, usage.remainingTokens ?? category.tokens)
+          : category.tokens;
+        return {
+          key: `${index}-${category.name}`,
+          name: category.name,
+          tokens,
+          percentage: toPercentage(tokens),
+          colorClassName: contextCategoryColorClassName(category),
+          reserved,
+        };
+      })
+      .sort(
+        (left, right) =>
+          Number(left.reserved) - Number(right.reserved) || right.tokens - left.tokens,
+      );
   }
 
   if (usage.usedTokens <= 0) {
@@ -368,6 +411,7 @@ export function ContextWindowMeter(props: {
   const showContextDot =
     contextRoundedPercent !== null && contextRoundedPercent >= CONTEXT_DOT_THRESHOLD_PERCENT;
   const breakdownSegments = buildContextBreakdownSegments(usage);
+  const freeSpace = contextFreeSpace(usage);
   const hasContextCategories = (usage?.contextCategories?.length ?? 0) > 0;
   const threadUsage = usage?.threadUsage ?? null;
   const threadUsageSummary = useMemo(() => {
@@ -729,8 +773,8 @@ export function ContextWindowMeter(props: {
                 <ContextBreakdownLegendRow
                   swatchClassName="bg-muted"
                   name="Free space"
-                  tokens={usage?.remainingTokens ?? null}
-                  percentage={usage?.remainingPercentage ?? null}
+                  tokens={freeSpace.tokens}
+                  percentage={freeSpace.percentage}
                 />
               </div>
             ) : null}

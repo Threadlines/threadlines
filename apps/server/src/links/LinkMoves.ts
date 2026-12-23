@@ -112,6 +112,7 @@ import {
   commandRunIdOfOutputMessage,
 } from "@threadlines/shared/commandRuns";
 import { findPastedRanges, pastedTextsIn } from "@threadlines/shared/pastedText";
+import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
 import {
   secretAnswerMessageId,
   secretRequestIdOfAnswerMessage,
@@ -3128,7 +3129,9 @@ const make = Effect.gen(function* () {
               : carriedGoal.status;
           goal = { ...record, threadId: row.threadId, status };
           if (pickUp) goalToTell = { objective: carriedGoal.objective };
-          if (carriedGoal.status !== "complete") {
+          if (goalEndedByLimit(carriedGoal)) {
+            brought.push("its goal, stopped at its limit");
+          } else if (carriedGoal.status !== "complete") {
             brought.push(status === "paused" ? "its goal, paused" : "its goal");
           }
         }

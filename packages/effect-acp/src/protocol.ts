@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -27,6 +28,9 @@ export interface AcpProtocolLogEvent {
 }
 
 const LEGACY_ELICITATION_COMPLETE_METHOD = "session/elicitation/complete" as const;
+/** How either side withdraws a request it made. */
+const CANCEL_REQUEST_METHOD = "$/cancel_request" as const;
+const isCancelRequest = Schema.is(AcpSchema.CancelRequestNotification);
 
 export type AcpIncomingNotification =
   | {
@@ -175,6 +179,35 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         if (frame.requestId !== undefined) yield* takeOrderedPending(frame.requestId);
         if (frame.written !== undefined) yield* Deferred.fail(frame.written, error);
       }
+    });
+
+  /**
+   * The agent's requests still being answered: an extension request with the
+   * fiber that answers it, or `"rpc"` for one the RPC server runs. An agent
+   * withdraws one with `$/cancel_request` (fx does when a question goes
+   * unanswered). Whoever takes a request out of here answers it, so it gets
+   * one answer even when it is withdrawn as its answer is on the way.
+   */
+  interface AnsweringExtRequest {
+    fiber: Fiber.Fiber<void, AcpError.AcpError> | undefined;
+  }
+  const answering = new Map<string | number, AnsweringExtRequest | "rpc">();
+  const withdrawn = new Set<string | number>();
+  const withdrawRequest = (requestId: string | number) =>
+    Effect.suspend((): Effect.Effect<void> => {
+      const running = answering.get(requestId);
+      if (running === undefined || withdrawn.has(requestId)) return Effect.void;
+      if (running === "rpc") {
+        withdrawn.add(requestId);
+        return Queue.offer(serverQueue, { _tag: "Interrupt", requestId }).pipe(Effect.asVoid);
+      }
+      answering.delete(requestId);
+      return respondWithError(requestId, AcpError.AcpRequestError.requestCancelled()).pipe(
+        Effect.ignore,
+        Effect.andThen(running.fiber ? Fiber.interrupt(running.fiber) : Effect.void),
+        Effect.forkIn(protocolScope),
+        Effect.asVoid,
+      );
     });
 
   const logIncoming = options.logIncoming === true;
@@ -354,14 +387,23 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       },
     });
 
-  const handleExtRequest = (message: RpcMessage.RequestEncoded) => {
+  const handleExtRequest = (message: RpcMessage.RequestEncoded, request: AnsweringExtRequest) => {
+    const answer = (send: () => Effect.Effect<void, AcpError.AcpError>) =>
+      Effect.suspend(() => {
+        if (answering.get(message.id) !== request) return Effect.void;
+        answering.delete(message.id);
+        return send();
+      });
     if (!options.onExtRequest) {
-      return respondWithError(message.id, AcpError.AcpRequestError.methodNotFound(message.tag));
+      return answer(() =>
+        respondWithError(message.id, AcpError.AcpRequestError.methodNotFound(message.tag)),
+      );
     }
     return options.onExtRequest(message.tag, message.payload).pipe(
       Effect.matchEffect({
-        onFailure: (error) => respondWithError(message.id, normalizeToRequestError(error)),
-        onSuccess: (value) => respondWithSuccess(message.id, value),
+        onFailure: (error) =>
+          answer(() => respondWithError(message.id, normalizeToRequestError(error))),
+        onSuccess: (value) => answer(() => respondWithSuccess(message.id, value)),
       }),
     );
   };
@@ -433,6 +475,10 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
           Effect.flatMap(dispatchNotification),
         );
       }
+      if (message.tag === CANCEL_REQUEST_METHOD) {
+        const requestId = isCancelRequest(message.payload) ? message.payload.requestId : null;
+        return requestId === null ? Effect.void : withdrawRequest(requestId);
+      }
       return dispatchNotification({
         _tag: "ExtNotification",
         method: message.tag,
@@ -444,13 +490,18 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       // A handler can wait on a person (a question card), so it runs beside
       // the reader: every later message, including the answer to our own
       // requests, must not wait for it. It ends with the protocol's scope.
-      return handleExtRequest(message).pipe(
+      const request: AnsweringExtRequest = { fiber: undefined };
+      answering.set(message.id, request);
+      return handleExtRequest(message, request).pipe(
         Effect.catch(() => respondWithError(message.id, AcpError.AcpRequestError.internalError())),
         Effect.forkIn(protocolScope),
-        Effect.asVoid,
+        Effect.map((fiber) => {
+          request.fiber = fiber;
+        }),
       );
     }
 
+    answering.set(message.id, "rpc");
     return Queue.offer(serverQueue, message).pipe(Effect.asVoid);
   };
 
@@ -657,7 +708,15 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         Effect.forever,
       ),
     disconnects,
-    send: (_clientId, response) => offerOutgoing(response).pipe(Effect.orDie),
+    send: (_clientId, response) => {
+      if (response._tag !== "Exit") return offerOutgoing(response).pipe(Effect.orDie);
+      answering.delete(response.requestId);
+      return (
+        withdrawn.delete(response.requestId)
+          ? respondWithError(response.requestId, AcpError.AcpRequestError.requestCancelled())
+          : offerOutgoing(response)
+      ).pipe(Effect.orDie);
+    },
     end: (_clientId) => Queue.end(outgoing),
     clientIds: Effect.succeed(new Set([0])),
     initialMessage: Effect.succeedNone,

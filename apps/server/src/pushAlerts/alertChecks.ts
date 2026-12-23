@@ -19,6 +19,7 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
 import {
   isVerificationLive,
   undecidedTestsRun,
@@ -68,6 +69,13 @@ export interface ScheduleRequestsSeen {
   readonly seen: boolean;
   readonly waiting: ReadonlySet<string>;
 }
+
+/** The latest turn ended with its goal stopped at a limit, so the work isn't done. A later turn just finishes. */
+const turnStoppedGoal = ({ goal, latestTurn }: OrchestrationThread): boolean =>
+  goal != null &&
+  latestTurn != null &&
+  goalEndedByLimit(goal) &&
+  Date.parse(goal.updatedAt) >= Date.parse(latestTurn.startedAt ?? latestTurn.requestedAt);
 
 /** A finished turn whose thread still has work going is looked at again after this. */
 export const LIVE_WORK_RECHECK_MS = 10_000;
@@ -236,7 +244,8 @@ export const makeAlertChecks = Effect.gen(function* () {
           return undecidedTestsRun(thread.verification, alert.subjectId) !== undefined
             ? send("needs_you", "verification-tests")
             : DROP;
-        case "finished": {
+        case "finished":
+        case "goal-stopped": {
           if (alert.alertId.startsWith("turn:")) {
             // A newer turn took over: that one alerts for itself.
             if (thread.latestTurn?.turnId !== alert.subjectId) return DROP;
@@ -272,7 +281,13 @@ export const makeAlertChecks = Effect.gen(function* () {
           if (childHasLiveWork(thread)) {
             return { type: "defer", untilMs: now + LIVE_WORK_RECHECK_MS } satisfies AlertVerdict;
           }
-          return send("finished", "finished");
+          // A side answer is its own news, whatever the turn before it did.
+          return send(
+            "finished",
+            alert.alertId.startsWith("turn:") && turnStoppedGoal(thread)
+              ? "goal-stopped"
+              : "finished",
+          );
         }
         default:
           return send(alert.kind, alert.reason as PushAlertReason);

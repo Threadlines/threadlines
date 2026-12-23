@@ -171,6 +171,9 @@ export interface WorkLogEntry {
   outputPreview?: string;
   /** ISO timestamp of the latest streamed command output update, when available. */
   outputUpdatedAt?: string;
+  /** What the call last said about its progress while it ran ("Scanning 3 of
+   *  10"), kept when a later update of the same call replaces `detail`. */
+  progressText?: string;
   /**
    * What an MCP tool call answered, as text: its structured result when the
    * provider kept one (Codex), else its text content (Codex, Claude's
@@ -3227,6 +3230,7 @@ function toDerivedWorkLogEntry(
   const requestKind = extractWorkLogRequestKind(payload);
   if (detail) {
     entry.detail = detail;
+    if (activity.kind === "tool.progress") entry.progressText = detail;
   }
   if (commandPreview.command) {
     entry.command = commandPreview.command;

@@ -116,6 +116,21 @@ export interface CodexGatewayConfig {
   readonly definition?: unknown;
 }
 
+/**
+ * Whether a gateway counts spend itself (`usage_url`). A ChatGPT limit reset
+ * would then be used up without lifting the limit the user hit, so none is
+ * offered, as in Codex's own usage menu.
+ */
+function codexGatewayMetersSpend({ definition }: CodexGatewayConfig): boolean {
+  return (
+    typeof definition === "object" &&
+    definition !== null &&
+    "usage_url" in definition &&
+    typeof definition.usage_url === "string" &&
+    definition.usage_url.trim() !== ""
+  );
+}
+
 const REASONING_EFFORT_LABELS: Record<CodexSchema.V2ModelListResponse__ReasoningEffort, string> = {
   none: "None",
   minimal: "Minimal",
@@ -1386,6 +1401,8 @@ export interface CodexModelProviderMemory {
         readonly model?: string | undefined;
         /** Absent when the config was never read, or the provider needs Codex's stored sign-in. */
         readonly launch?: CodexModelProviderLaunch | undefined;
+        /** Counts spend itself (`codexGatewayMetersSpend`). */
+        readonly metersSpend?: true;
       }
     | undefined;
 }
@@ -1470,6 +1487,7 @@ export function codexGatewayForCheck(
       confirmedAtMs: nowMs,
       model: gateway.model,
       launch: codexModelProviderLaunch(gateway),
+      ...(codexGatewayMetersSpend(gateway) ? { metersSpend: true } : {}),
     };
   } else {
     memory.last = {
@@ -1982,7 +2000,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     modelProviderUnknown,
   });
   const accountUsage = normalizeCodexAccountUsage(
-    snapshot.rateLimits,
+    gateway?.metersSpend === true && snapshot.rateLimits
+      ? { ...snapshot.rateLimits, rateLimitResetCredits: null }
+      : snapshot.rateLimits,
     snapshot.tokenUsage,
     checkedAt,
   );

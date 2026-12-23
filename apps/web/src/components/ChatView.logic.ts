@@ -1650,9 +1650,10 @@ export function deriveProviderBackgroundRuns(input: {
   return applyMessageBackgroundRunSeeds(deriveActivityBackgroundRunsCore(input), input.messages);
 }
 
-/** Claude's task types for a command and a workflow: never an agent. */
+/** Claude's task types for a command and a workflow, and OpenCode's renders: never an agent. */
+const NOT_AGENT_TASK_TYPES = ["local_bash", "local_workflow", "image", "video"];
 function isDefinitelyNotAgentTaskType(taskType: string | null): boolean {
-  return taskType !== null && ["local_bash", "local_workflow"].includes(taskType.toLowerCase());
+  return taskType !== null && NOT_AGENT_TASK_TYPES.includes(taskType.toLowerCase());
 }
 
 function isSubagentProviderTask(input: {

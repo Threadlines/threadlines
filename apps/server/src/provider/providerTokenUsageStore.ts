@@ -7,6 +7,7 @@
  * Each read folds what it saw into the saved days and gets the union back, so a
  * day keeps its total after its files are gone. A day only ever grows: a lower
  * reading for a saved day means files went missing, not that usage went down.
+ * The one exception is a repair a provider asks for, which runs once per file.
  *
  * The file lives in the server's state folder (one per source folder), apart
  * from the provider status cache: a status check that comes back signed out or
@@ -41,6 +42,10 @@ const SavedTokenHistory = Schema.Struct({
   completeFrom: Schema.optionalKey(Schema.String),
   /** The day of the last reading that saw its days in full. */
   completeThrough: Schema.optionalKey(Schema.String),
+  // The one-time repair ran. The version stays 1 on purpose: an older build
+  // stops using a file with a version it doesn't know, but skips fields it
+  // doesn't know. It drops them on its next save, so the repair then runs again.
+  repairDone: Schema.optionalKey(Schema.Boolean),
 });
 type SavedTokenHistory = typeof SavedTokenHistory.Type;
 
@@ -48,7 +53,7 @@ const decodeSavedTokenHistory = Schema.decodeUnknownEffect(
   Schema.fromJsonString(SavedTokenHistory),
 );
 
-type DayTotals = ReadonlyMap<string, number>;
+export type DayTotals = ReadonlyMap<string, number>;
 
 /** The days a history has seen in full: every day in it has its true total, zeros included. */
 export interface TokenUsageCompleteRange {
@@ -124,6 +129,21 @@ export const mergeTokenUsageDays = (
   return merged;
 };
 
+/**
+ * Add the totals a provider keeps in its own cache. A day the history has seen
+ * in full already has its true total, so the cache can't raise it: the cache
+ * may hold an older, wrong count, and may start its days at another hour.
+ */
+export const addProviderCacheDays = (
+  days: Iterable<readonly [string, number]>,
+  cacheDays: Iterable<readonly [string, number]>,
+  range: TokenUsageCompleteRange | undefined,
+): Map<string, number> =>
+  mergeTokenUsageDays([
+    days,
+    [...cacheDays].filter(([dateKey]) => !range || dateKey < range.from || dateKey > range.through),
+  ]);
+
 const sameDays = (left: DayTotals, right: DayTotals): boolean =>
   left.size === right.size && [...left].every(([dateKey, tokens]) => right.get(dateKey) === tokens);
 
@@ -145,7 +165,10 @@ const sessionRanges = new Map<string, TokenUsageCompleteRange>();
  * reading into it, saves the last 366 days, and returns every day from the
  * reading and the saved history together, sorted by date, with the range of
  * days the history has seen in full. A reading passes `completeFrom` only when
- * it saw every day from there through today in full.
+ * it saw every day from there through today in full. `cacheDays` are totals from
+ * the provider's own cache, used only for days not seen in full. `repair` gets
+ * the saved days and returns new totals for them, which count even when lower,
+ * or undefined when it can't tell yet. It runs until it returned totals once.
  */
 export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStore")(
   function* (input: {
@@ -175,7 +198,7 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
     // format, a damaged file): it is left alone and tried again next time.
     const load = Effect.gen(function* () {
       const exists = yield* fileSystem.exists(filePath).pipe(Effect.orElseSucceed(() => true));
-      const empty = { days: new Map<string, number>(), range: undefined };
+      const empty = { days: new Map<string, number>(), range: undefined, repaired: false };
       if (!exists) return { ...empty, writable: true };
       const raw = yield* fileSystem
         .readFileString(filePath)
@@ -199,6 +222,7 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
             document.completeFrom <= document.completeThrough
               ? { from: document.completeFrom, through: document.completeThrough }
               : undefined,
+          repaired: document.repairDone === true,
           writable: true,
         })),
         Effect.catchCause(() =>
@@ -209,7 +233,7 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
       );
     });
 
-    const save = (days: DayTotals, range: TokenUsageCompleteRange | undefined) =>
+    const save = (days: DayTotals, range: TokenUsageCompleteRange | undefined, repaired: boolean) =>
       writeFileStringAtomically({
         filePath,
         contents: `${JSON.stringify({
@@ -217,6 +241,7 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
           source: input.source,
           days: Object.fromEntries(days),
           ...(range ? { completeFrom: range.from, completeThrough: range.through } : {}),
+          ...(repaired ? { repairDone: true } : {}),
         } satisfies SavedTokenHistory)}\n`,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -230,6 +255,8 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
       readonly reading: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
       readonly today: string;
       readonly completeFrom?: string;
+      readonly cacheDays?: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
+      readonly repair?: (saved: DayTotals) => DayTotals | undefined;
     }): Effect.Effect<{
       readonly buckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
       readonly completeRange?: TokenUsageCompleteRange;
@@ -239,11 +266,24 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
           const { reading } = input;
           const file = yield* load;
           const readingDays = reading.map((bucket) => [bucket.startDate, bucket.tokens] as const);
-          const merged = mergeTokenUsageDays([
-            file.days,
-            sessionDays.get(filePath) ?? [],
+          const saved = mergeTokenUsageDays([file.days, sessionDays.get(filePath) ?? []]);
+          // Decided under the lock from the file's own mark: a second reader
+          // finds it set, and after a failed save the repair runs again.
+          const corrections = file.writable && !file.repaired ? input.repair?.(saved) : undefined;
+          for (const [dateKey, tokens] of corrections ?? []) saved.set(dateKey, tokens);
+          const repaired = file.repaired || corrections !== undefined;
+          // This process may know a range a failed save left out of the file.
+          const knownRange = combineKnownRanges(file.range, sessionRanges.get(filePath));
+          const range =
+            input.completeFrom === undefined
+              ? knownRange
+              : extendTokenUsageCompleteRange(knownRange, input.completeFrom, input.today);
+          const seen = addProviderCacheDays(
             readingDays,
-          ]);
+            (input.cacheDays ?? []).map((bucket) => [bucket.startDate, bucket.tokens] as const),
+            range,
+          );
+          const merged = mergeTokenUsageDays([saved, seen]);
           // A reading can carry an older "today" than days already saved: it
           // started before another finished, or the clock was set back. Those
           // later days stay, and the year kept counts from the latest of them
@@ -261,26 +301,32 @@ export const makeProviderTokenUsageStore = Effect.fn("makeProviderTokenUsageStor
               left.localeCompare(right),
             ),
           );
-          // This process may know a range a failed save left out of the file.
-          const knownRange = combineKnownRanges(file.range, sessionRanges.get(filePath));
-          const range =
-            input.completeFrom === undefined
-              ? knownRange
-              : extendTokenUsageCompleteRange(knownRange, input.completeFrom, input.today);
           sessionDays.set(filePath, kept);
           if (range) sessionRanges.set(filePath, range);
-          if (file.writable && (!sameDays(kept, file.days) || !sameRange(range, file.range))) {
-            yield* save(kept, range);
+          if (
+            file.writable &&
+            (!sameDays(kept, file.days) ||
+              !sameRange(range, file.range) ||
+              repaired !== file.repaired)
+          ) {
+            yield* save(kept, range, repaired);
           }
           // Older days in the reading (Claude's own stats cache keeps them)
           // still count toward streaks, so they come back too.
           return {
-            buckets: toBuckets(mergeTokenUsageDays([readingDays, kept])),
+            buckets: toBuckets(mergeTokenUsageDays([seen, kept])),
             ...(range ? { completeRange: range } : {}),
           };
         }),
       );
 
-    return { filePath, remember } as const;
+    /** What is saved, and whether its repair ran. Undefined when it can't be read right now. */
+    const history = load.pipe(
+      Effect.map((file) =>
+        file.writable ? { days: file.days as DayTotals, repaired: file.repaired } : undefined,
+      ),
+    );
+
+    return { filePath, remember, history } as const;
   },
 );

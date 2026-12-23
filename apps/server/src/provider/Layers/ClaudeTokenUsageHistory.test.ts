@@ -9,14 +9,16 @@ import { afterEach, vi } from "vite-plus/test";
 import * as reader from "../../usage/usageTranscriptReader.ts";
 import { UsageAggregator } from "../../usage/usageAggregation.ts";
 import { parseClaudeLine, totalTokens } from "../../usage/usageTranscripts.ts";
+import { makeProviderTokenUsageStore } from "../providerTokenUsageStore.ts";
 import { makeClaudeTokenUsageHistoryReader } from "./ClaudeTokenUsageHistory.ts";
 import { aggregateClaudeDays, summarizeClaudeFile } from "./ClaudeTranscriptCache.ts";
 
 const today = "2026-04-15";
+// 11:00 UTC falls on the same date in nearly every time zone.
 const line = (id: string | undefined, tokens: number, day = today) =>
   JSON.stringify({
     type: "assistant",
-    timestamp: day + "T12:00:00Z",
+    timestamp: day + "T11:00:00Z",
     sessionId: "private-session",
     message: { id, model: "private-model", usage: { input_tokens: tokens } },
   }) + "\n";
@@ -219,6 +221,141 @@ describe("Claude transcript history", () => {
         const retry = yield* restart;
         assert.strictEqual((yield* retry)?.coverageEndDate, today);
         assert.strictEqual(reads.mock.calls.length, 2);
+      }),
+    );
+
+    // Claude Code before 2.1.354 counted a response once per transcript line.
+    const history = Effect.gen(function* () {
+      const context = yield* setup;
+      const { fs, path, a, stateDir } = context;
+      const dataDir = path.dirname(path.dirname(a));
+      const { filePath } = yield* makeProviderTokenUsageStore({
+        stateDir,
+        provider: "claude",
+        source: dataDir,
+      });
+      const readSaved = fs
+        .readFileString(filePath)
+        .pipe(Effect.map((raw) => JSON.parse(raw) as Record<string, unknown>));
+      return {
+        ...context,
+        readSaved,
+        /** What an earlier build left behind, or a build that knows no repair marks. */
+        writeSaved: (days: Record<string, number>) =>
+          fs
+            .makeDirectory(path.dirname(filePath), { recursive: true })
+            .pipe(
+              Effect.andThen(
+                fs.writeFileString(filePath, JSON.stringify({ version: 1, source: dataDir, days })),
+              ),
+            ),
+        writeCache: (dailyModelTokensVersion: number, days: Record<string, number>) =>
+          fs.writeFileString(
+            path.join(dataDir, "stats-cache.json"),
+            JSON.stringify({
+              version: 5,
+              dailyModelTokensVersion,
+              lastComputedDate: "2026-04-14",
+              dailyModelTokens: Object.entries(days).map(([date, tokens]) => ({
+                date,
+                tokensByModel: { model: tokens },
+              })),
+              modelUsage: {
+                model: { inputTokens: Object.values(days).reduce((sum, n) => sum + n, 0) },
+              },
+            }),
+          ),
+        read: Effect.gen(function* () {
+          const usage = yield* yield* context.restart;
+          return {
+            days: Object.fromEntries(
+              (usage?.dailyBuckets ?? []).map((bucket) => [bucket.startDate, bucket.tokens]),
+            ),
+            lifetime: usage?.summary.lifetimeTokens,
+            peak: usage?.summary.peakDailyTokens,
+          };
+        }),
+      };
+    });
+    const recent = "2026-04-10";
+    const old = "2026-02-01";
+    const older = "2026-01-20";
+
+    // The transcript left on disk holds 10 tokens on three lines.
+    it.effect.each([
+      ["a transcript was deleted by hand", 330, 5, { [recent]: 330 }],
+      ["the corrected cache knows more than the transcripts", 25, 6, { [recent]: 25 }],
+      ["the transcripts never added up to it", 330, 5, { [recent]: 30 }],
+      ["the transcripts only explain part of it", 25, 6, { [recent]: 10 }],
+      ["Claude's corrected cache still has a double count", 100, 6, { [recent]: 300 }],
+      ["Claude's cache never counted that day", 30, 5, {}],
+      ["Claude has no cache", 30, undefined, {}],
+    ] as const)("keeps a higher saved day when %s", ([, saved, version, cache]) =>
+      Effect.gen(function* () {
+        const { fs, a, writeSaved, writeCache, read } = yield* history;
+        yield* fs.writeFileString(a, line("a", 10, recent).repeat(3));
+        yield* writeSaved({ [recent]: saved });
+        if (version !== undefined) yield* writeCache(version, cache);
+        assert.deepStrictEqual(yield* read, {
+          days: { [recent]: saved },
+          lifetime: saved,
+          peak: saved,
+        });
+      }),
+    );
+
+    it.effect("replaces an overcounted day once, and only after a complete scan", () =>
+      Effect.gen(function* () {
+        const { fs, a, b, reads, readSaved, writeSaved, writeCache, read } = yield* history;
+        yield* fs.writeFileString(a, line("a", 100, recent).repeat(3));
+        yield* fs.writeFileString(b, line("b", 7));
+        yield* writeSaved({ [old]: 50, [recent]: 300 });
+        yield* writeCache(5, { [recent]: 300 });
+
+        reads.mockResolvedValueOnce(null);
+        yield* read;
+        assert.deepInclude(yield* readSaved, { days: { [old]: 50, [recent]: 300, [today]: 7 } });
+
+        const repaired = {
+          days: { [old]: 50, [recent]: 100, [today]: 7 },
+          lifetime: 157,
+          peak: 100,
+        };
+        assert.deepStrictEqual(yield* read, repaired);
+        // Deleting the transcript later must not lower the day again.
+        yield* fs.remove(a);
+        assert.deepStrictEqual(yield* read, repaired);
+        // Claude can't correct a day whose transcript is gone, so its cache may
+        // reach version 6 with the old total. That must not raise the day.
+        yield* writeCache(6, { [recent]: 300 });
+        assert.deepStrictEqual((yield* read).days, repaired.days);
+      }),
+    );
+
+    it.effect("repairs again after an older build saved over the file", () =>
+      Effect.gen(function* () {
+        const { fs, a, readSaved, writeSaved, writeCache, read } = yield* history;
+        yield* fs.writeFileString(a, line("a", 100, recent).repeat(3));
+        yield* writeSaved({ [recent]: 300 });
+        yield* writeCache(5, { [recent]: 300 });
+        yield* read;
+        // Older builds read version 1 only.
+        assert.strictEqual((yield* readSaved)["version"], 1);
+
+        yield* writeSaved({ [recent]: 300 });
+        assert.deepStrictEqual((yield* read).days, { [recent]: 100 });
+      }),
+    );
+
+    it.effect("leaves days past the cleanup window alone, whatever Claude's cache says", () =>
+      Effect.gen(function* () {
+        const { writeSaved, writeCache, read } = yield* history;
+        yield* writeSaved({ [older]: 90, [old]: 300 });
+        yield* writeCache(5, { [older]: 90, [old]: 300 });
+        yield* read;
+        // Corrected, or built anew from what was left: the cache doesn't say.
+        yield* writeCache(6, { [older]: 90, [old]: 100 });
+        assert.deepStrictEqual((yield* read).days, { [older]: 90, [old]: 300 });
       }),
     );
   });

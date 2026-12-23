@@ -55,6 +55,7 @@ import {
 } from "@threadlines/shared/pendingRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
+import { goalUnfinished } from "@threadlines/shared/threadGoal";
 import { isVerificationLive } from "@threadlines/shared/threadVerification";
 import { isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
@@ -406,7 +407,7 @@ export function threadMoveRefusals(
   if (carry.planWaiting && !takesState) {
     found.push(blocked("plan", "Implement or dismiss the plan first."));
   }
-  if (carry.goal !== null && carry.goal.status !== "complete" && !takesState) {
+  if (goalUnfinished(carry.goal) && !takesState) {
     found.push(blocked("goal", "This thread has a goal set. Clear it first."));
   }
   if (carry.checkBacks.length > 0 && !takesState) {

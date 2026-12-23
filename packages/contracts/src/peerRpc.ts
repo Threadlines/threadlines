@@ -618,6 +618,8 @@ export const PeerMoveThreadState = Schema.Struct({
       updatedAt: IsoDateTime,
       checks: Schema.optional(NonNegativeInt),
       lastCheck: Schema.optional(TrimmedNonEmptyString),
+      /** With `complete`: its own limit ended it (OrchestrationThreadGoal). A peer that predates this reads `complete`. */
+      endedByLimit: Schema.optional(Schema.Literal(true)),
       pickUp: Schema.Boolean,
       /** A room's: the agent that held the goal (a room agent's id in the manifest). Absent: the thread's own. */
       participantId: Schema.optional(ThreadParticipantId),

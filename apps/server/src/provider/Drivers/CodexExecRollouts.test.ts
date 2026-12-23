@@ -106,6 +106,15 @@ describe("matchCodexExecCommand", () => {
     assert.deepEqual(matchCodexExecCommand(`cd /tmp/work && /usr/local/bin/codex exec "go"`), {
       prompt: "go",
     });
+    assert.deepEqual(
+      matchCodexExecCommand(
+        `codex exec -s read-only --effort high --service-tier fast -o /tmp/out.md "go" < /dev/null`,
+      ),
+      { reasoningEffort: "high", prompt: "go" },
+    );
+    assert.deepEqual(matchCodexExecCommand(`codex exec --effort=xhigh < prompt.md`), {
+      reasoningEffort: "xhigh",
+    });
   });
 
   it("rejects commands that only mention codex exec", () => {
@@ -232,6 +241,102 @@ describe("mapCodexExecRolloutTranscript", () => {
       ],
     );
     assert.equal(transcript.entries[0]?.at, "2026-08-10T06:07:13.000Z");
+  });
+
+  it("reads the prompt, replies and work from rollouts that record finished items", () => {
+    const item = (value: unknown) =>
+      line({ type: "event_msg", payload: { type: "item_completed", item: value } });
+    const script = (callId: string, input: string) =>
+      line({
+        type: "response_item",
+        payload: { type: "custom_tool_call", name: "exec", call_id: callId, input },
+      });
+    const scriptOutput = (callId: string, text: string) =>
+      line({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call_output",
+          call_id: callId,
+          output: [{ type: "input_text", text }],
+        },
+      });
+    const lines = [
+      sessionMeta({ sessionId: SESSION_A, cwd: "/tmp/work" }),
+      item({ type: "UserMessage", content: [{ type: "text", text: "Verify the usage page" }] }),
+      // Code Mode: the script's work is recorded as items before it returns.
+      script("call-1", "text(await tools.exec_command({cmd:'vp test'}))"),
+      item({
+        type: "CommandExecution",
+        command: ["/bin/zsh", "-lc", "vp test"],
+        aggregated_output: "1 failed",
+        exit_code: 1,
+      }),
+      item({
+        type: "FileChange",
+        changes: { "/tmp/work/usage.tsx": { type: "update" } },
+        status: "completed",
+      }),
+      scriptOutput("call-1", "1 failed"),
+      // A call the model made itself is recorded as an item too.
+      line({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          namespace: "mcp__docs",
+          name: "search",
+          call_id: "call-3",
+          arguments: '{"query":"usage"}',
+        },
+      }),
+      item({
+        type: "McpToolCall",
+        server: "docs",
+        tool: "search",
+        arguments: { query: "usage" },
+        result: { content: [{ type: "text", text: "2 pages" }] },
+        status: "completed",
+      }),
+      line({
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "call-3", output: "2 pages" },
+      }),
+      // A script that leaves no items is the only record of what it did.
+      script("call-2", "text(load('notes'))"),
+      scriptOutput("call-2", "remembered"),
+      item({ type: "AgentMessage", content: [{ type: "Text", text: "The page renders." }] }),
+    ];
+    const transcript = mapCodexExecRolloutTranscript(lines);
+
+    assert.equal(transcript.prompt, "Verify the usage page");
+    assert.deepEqual(transcript.entries, [
+      { role: "user", text: "Verify the usage page", toolUses: [] },
+      {
+        role: "assistant",
+        text: "",
+        toolUses: [{ name: "shell_command", summary: "vp test" }],
+        outputPreview: "1 failed",
+        outputIsError: true,
+      },
+      {
+        role: "assistant",
+        text: "",
+        toolUses: [{ name: "apply_patch", summary: "update /tmp/work/usage.tsx" }],
+      },
+      {
+        role: "assistant",
+        text: "",
+        toolUses: [{ name: "docs.search", summary: '{"query":"usage"}' }],
+        outputPreview: "2 pages",
+      },
+      {
+        role: "assistant",
+        text: "",
+        toolUses: [{ name: "exec", summary: "text(load('notes'))" }],
+        outputPreview: "remembered",
+      },
+      { role: "assistant", text: "The page renders.", toolUses: [] },
+    ]);
+    assert.equal(readCodexExecFinalMessage(lines), "The page renders.");
   });
 });
 

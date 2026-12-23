@@ -403,8 +403,10 @@ export interface AcpSessionRuntimeShape {
   readonly getInitializeResult: Effect.Effect<EffectAcpSchema.InitializeResponse | undefined>;
   readonly getModeState: Effect.Effect<AcpSessionModeState | undefined>;
   readonly getConfigOptions: Effect.Effect<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>;
+  /** `onSent` runs once the prompt is written to the agent, before its answer. */
   readonly prompt: (
     payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
+    onSent?: Effect.Effect<void>,
   ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
   /**
    * Sends a prompt whose answer the reader sees in its place among the
@@ -629,6 +631,20 @@ const makeAcpSessionRuntime = (
           ),
         ),
       );
+
+    /** `session/prompt`, running `onSent` once the agent's stdin took it. */
+    const promptWritten = (payload: EffectAcpSchema.PromptRequest, onSent: Effect.Effect<void>) =>
+      Effect.gen(function* () {
+        const answered = yield* Deferred.make<
+          EffectAcpSchema.PromptResponse,
+          EffectAcpErrors.AcpError
+        >();
+        yield* acp.raw.requestInOrder("session/prompt", payload, (answer) =>
+          Deferred.done(answered, decodePromptAnswer(answer)).pipe(Effect.asVoid),
+        );
+        yield* onSent;
+        return yield* Deferred.await(answered);
+      });
 
     const runLoggedRequest = <A>(
       method: string,
@@ -1623,7 +1639,7 @@ const makeAcpSessionRuntime = (
         }),
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: readConfigOptions,
-      prompt: (payload) =>
+      prompt: (payload, onSent) =>
         getStartedState.pipe(
           Effect.flatMap((started) => {
             const requestPayload = {
@@ -1638,7 +1654,9 @@ const makeAcpSessionRuntime = (
                 runLoggedRequest(
                   "session/prompt",
                   requestPayload,
-                  acp.agent.prompt(requestPayload),
+                  onSent === undefined
+                    ? acp.agent.prompt(requestPayload)
+                    : promptWritten(requestPayload, onSent),
                 ),
               ).pipe(
                 Effect.catch((error) =>
@@ -1703,19 +1721,7 @@ const makeAcpSessionRuntime = (
               ) {
                 yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
               }
-              const decoded: Exit.Exit<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError> =
-                Exit.isSuccess(answer)
-                  ? Exit.mapError(
-                      decodePromptResponse(answer.value),
-                      (issue) =>
-                        new EffectAcpErrors.AcpProtocolParseError({
-                          detail: "Invalid session/prompt response",
-                          cause: issue,
-                        }),
-                    )
-                  : isAcpRequestCancelledError(Cause.squash(answer.cause))
-                    ? Exit.succeed({ stopReason: "cancelled" })
-                    : Exit.failCause(answer.cause);
+              const decoded = decodePromptAnswer(answer);
               const failed = Exit.isFailure(decoded) ? decoded : undefined;
               const fatal = failed === undefined ? undefined : yield* Ref.get(fatalRef);
               const settled =
@@ -2095,6 +2101,23 @@ const ensureActiveAssistantSegment = ({
   );
 
 const decodePromptResponse = Schema.decodeUnknownExit(EffectAcpSchema.PromptResponse);
+
+/** A raw `session/prompt` answer. A cancelled request ended the turn as cancelled. */
+const decodePromptAnswer = (
+  answer: Exit.Exit<unknown, EffectAcpErrors.AcpError>,
+): Exit.Exit<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError> =>
+  Exit.isSuccess(answer)
+    ? Exit.mapError(
+        decodePromptResponse(answer.value),
+        (issue) =>
+          new EffectAcpErrors.AcpProtocolParseError({
+            detail: "Invalid session/prompt response",
+            cause: issue,
+          }),
+      )
+    : isAcpRequestCancelledError(Cause.squash(answer.cause))
+      ? Exit.succeed({ stopReason: "cancelled" })
+      : Exit.failCause(answer.cause);
 
 const closeActiveAssistantSegment = ({
   queue,
