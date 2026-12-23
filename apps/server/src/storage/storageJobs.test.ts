@@ -308,6 +308,44 @@ describe("clearing", () => {
     }),
   );
 
+  it.effect("says when all it freed was on another drive", () =>
+    Effect.gen(function* () {
+      const freed = (id: string): FakeSource => ({
+        id,
+        mb: 10,
+        clear: () => Effect.succeed({ status: "done", freedBytes: 10 * MB, lineIds: [id] }),
+      });
+      const { jobs, scanned, finished } = yield* setUp(
+        [
+          freed("npm"),
+          freed("gradle"),
+          {
+            ...freed("build"),
+            clear: ({ sizes }) =>
+              Effect.succeed({
+                status: "done",
+                freedBytes: 10 * MB,
+                sizes: new Map([...sizes].filter(([key]) => key !== "build")),
+              }),
+          },
+        ],
+        { onMainDrive: (path) => Effect.succeed(path === "/caches/npm") },
+      );
+      const { scanId } = yield* scanned;
+      const items = ["npm", "gradle", "build"].map((itemId) => ({ itemId }));
+      yield* jobs.run({ scanId, requestId: "one", items });
+      const { job } = yield* finished;
+      assert.deepStrictEqual(
+        job?.items.map(({ itemId, onOtherDrive }) => [itemId, onOtherDrive]),
+        [
+          ["npm", undefined],
+          ["gradle", true],
+          ["build", true],
+        ],
+      );
+    }),
+  );
+
   it.effect("runs a request once, however often it is sent", () =>
     Effect.gen(function* () {
       let runs = 0;
