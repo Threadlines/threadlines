@@ -2025,7 +2025,7 @@ export function deriveProviderSendPreflight(input: {
 /** The model a draft follows to when automatic switches, one after another, left its account. */
 export function automaticSwitchForDraft(
   messages: Thread["messages"],
-  draftInstanceId: ProviderInstanceId | null,
+  draft: ModelSelection | null,
   /** The latest message when the draft last followed. A pick made since then stays. */
   followedId?: MessageId,
 ): ModelSelection | undefined {
@@ -2034,15 +2034,22 @@ export function automaticSwitchForDraft(
     (message) => message.role === "user" && message.notSent !== true && message.imported !== true,
   );
   const latest = sent.at(-1)?.agentModels?.primary?.modelSelection;
-  if (!latest || latest.instanceId === draftInstanceId) return undefined;
-  // A cancelled handoff gives the draft back the pick it left, to go on from there.
+  if (!draft || latest?.instanceId === draft.instanceId) return undefined;
+  // A cancelled switch gives the draft back the pick it left, to go on from there. A draft
+  // on another model than the switch chose was picked by hand, so it stays.
   const undone = messages.find((message) => message.id === followedId && message.notSent === true)
     ?.agentModels?.primary;
   const returned =
-    undone?.modelSelection.instanceId === draftInstanceId
-      ? undone?.automaticSwitchFromModel
+    undone?.automaticSwitchFrom &&
+    undone.modelSelection.instanceId === draft.instanceId &&
+    undone.modelSelection.model === draft.model
+      ? (undone.automaticSwitchFromModel ?? {
+          ...undone.modelSelection,
+          instanceId: undone.automaticSwitchFrom,
+        })
       : undefined;
-  const left = returned?.instanceId ?? draftInstanceId;
+  if (!latest) return returned;
+  const left = returned?.instanceId ?? draft.instanceId;
   // A message the user sent without a switch settles where the thread stood. One Threadlines
   // sent after a restart or a reset only carries on from the last move.
   const settled = sent.findLastIndex(

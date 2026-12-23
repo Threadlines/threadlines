@@ -208,6 +208,7 @@ import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import { isAutomaticContinue, latestTurnStartFor, triggerHere } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
 import {
+  attemptedLogins,
   awaitingUsageProbe,
   STARTUP_PROBE_GRACE_NS,
   usageBinding,
@@ -10968,6 +10969,8 @@ const make = Effect.gen(function* () {
       selection: ModelSelection;
       runtimeMode: RuntimeMode;
       messageId: MessageId;
+      /** The accounts this turn's chain already ran on. Null: the chain can't be read. */
+      used: readonly ProviderInstanceId[] | null;
     };
   }> = [];
   // Stop does not always raise the chain epoch on a single-agent thread.
@@ -11201,16 +11204,18 @@ const make = Effect.gen(function* () {
         const interrupted = yield* resolveThreadWithAllMessages(thread.id);
         const activities = interrupted?.activities ?? [];
         const message = interrupted && latestTurnStartFor(interrupted, null);
+        const selection = interrupted && sentAgentModel(interrupted, null);
         turnsCutByRestart.push({
           threadId: thread.id,
           turnId: session.activeTurnId,
           participantId: sessionSlotParticipantId(session),
-          ...(interrupted && message && !isRoomThread(interrupted)
+          ...(interrupted && selection && message && !isRoomThread(interrupted)
             ? {
                 source: {
-                  selection: sentAgentModel(interrupted, null),
+                  selection,
                   runtimeMode: interrupted.runtimeMode,
                   messageId: message.id,
+                  used: attemptedLogins({ providers: [] }, interrupted, selection.instanceId),
                 },
               }
             : {}),
@@ -11282,12 +11287,18 @@ const make = Effect.gen(function* () {
       const initial = lists.accounts.length && registry ? yield* registry.getProviders : [];
       /** Backups hold a turn back only once its own accounts have no room. */
       const awaitingProbe = Effect.fnUntraced(function* (
-        { selection, runtimeMode }: { selection: ModelSelection; runtimeMode: RuntimeMode },
+        { selection, runtimeMode, used }: NonNullable<(typeof turnsCutByRestart)[number]["source"]>,
         providers: readonly ServerProvider[],
       ) {
         const { accounts, backups } = lists;
-        const nowMs = yield* Clock.currentTimeMillis;
-        const out = usageExhausted({ accounts, providers, selection, runtimeMode, nowMs });
+        const out = usageExhausted({
+          accounts,
+          providers,
+          selection,
+          runtimeMode,
+          nowMs: yield* Clock.currentTimeMillis,
+          ...(used ? { excluded: used } : {}),
+        });
         return awaitingUsageProbe(selection.instanceId, accounts, providers, out ? backups : []);
       });
       for (const { threadId, turnId, participantId, waitingOnUser, source } of cut) {

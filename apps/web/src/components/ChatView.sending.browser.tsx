@@ -58,6 +58,7 @@ import {
   withPrimaryCapabilities,
   setDraftThreadWithoutWorktree,
   createSnapshotWithPendingUserInput,
+  createSnapshotWithPlanFollowUpPrompt,
   waitForLayout,
   waitForElement,
   waitForURL,
@@ -370,6 +371,72 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       await mounted.cleanup();
     }
   });
+
+  it.each([
+    {
+      name: "a typed message",
+      prompt: "Ship it",
+      snapshot: () =>
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("earlier-message"),
+          targetText: "Earlier message",
+        }),
+      sendButton: waitForSendButton,
+    },
+    {
+      name: "a plan's Implement",
+      prompt: "",
+      snapshot: () => createSnapshotWithPlanFollowUpPrompt(),
+      sendButton: () => waitForButtonByText("Implement"),
+    },
+  ])(
+    "names the message a changed model went out with when it saves the pick after $name",
+    async ({ prompt, snapshot, sendButton }) => {
+      const codex = ProviderInstanceId.make("codex");
+      const base = snapshot();
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: withCodexModels,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            modelSelection: createModelSelection(codex, "gpt-5.6-sol"),
+          })),
+        },
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+            : undefined,
+      });
+      const sent = (type: string) =>
+        wsRequests.find(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand && request.type === type,
+        );
+      try {
+        const pick = createModelSelection(codex, "gpt-6-astra");
+        useComposerDraftStore.getState().setModelSelection(THREAD_REF, pick);
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, prompt);
+
+        (await sendButton()).click();
+        await vi.waitFor(() => expect(sent("thread.meta.update")).toBeDefined(), {
+          timeout: 8_000,
+          interval: 16,
+        });
+
+        const { message } = sent("thread.turn.start") as unknown as {
+          message: { messageId: string };
+        };
+        expect(sent("thread.meta.update")).toMatchObject({
+          modelSelection: pick,
+          sentWith: message.messageId,
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("starts a new thread as a room from the model picker when the computer has Rooms on", async () => {
     setDraftThreadWithoutWorktree();

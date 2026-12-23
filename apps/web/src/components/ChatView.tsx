@@ -5472,6 +5472,8 @@ export default function ChatView(props: ChatViewProps) {
       threadId: ThreadId;
       createdAt: string;
       modelSelection?: ModelSelection;
+      /** The message `modelSelection` went out with, which may have moved to a backup. */
+      sentWith?: MessageId;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
     }) => {
@@ -5497,6 +5499,7 @@ export default function ChatView(props: ChatViewProps) {
             commandId: newCommandId(),
             threadId: input.threadId,
             modelSelection: input.modelSelection,
+            ...(input.sentWith ? { sentWith: input.sentWith } : {}),
           }),
         );
       }
@@ -7194,6 +7197,7 @@ export default function ChatView(props: ChatViewProps) {
               threadId: threadIdForSend,
               createdAt: messageCreatedAt,
               modelSelection: ctxSelectedModelSelection,
+              sentWith: messageIdForSend,
             });
           }
         },
@@ -8742,7 +8746,7 @@ export default function ChatView(props: ChatViewProps) {
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
     const moved = automaticSwitchForDraft(
       activeThread.messages,
-      draft?.activeProvider ?? null,
+      composerDraftActiveModelSelection(draft),
       followed,
     );
     if (moved) setComposerDraftModelSelection(threadRef, moved);
@@ -9276,6 +9280,7 @@ export default function ChatView(props: ChatViewProps) {
             threadId: threadIdForSend,
             createdAt: messageCreatedAt,
             modelSelection: ctxSelectedModelSelection,
+            sentWith: messageIdForSend,
           });
         }
       } catch (err) {

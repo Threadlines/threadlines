@@ -683,6 +683,8 @@ describe("automaticSwitchForDraft", () => {
     readonly name: string;
     readonly messages: ChatMessage[];
     readonly draft: string | null;
+    /** The draft's model, when it isn't the one the messages ran on. */
+    readonly model?: string;
     /** The last message this view already followed. */
     readonly followed?: string;
     readonly follows: string | undefined;
@@ -753,6 +755,43 @@ describe("automaticSwitchForDraft", () => {
       follows: "a",
     },
     {
+      name: "the first switch in a chat that moved here was cancelled",
+      messages: [{ ...sent("1", "a"), imported: true }, cancelled],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "a move between accounts it followed was cancelled",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "a move to an account the user had picked with another model was cancelled",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "b",
+      model: "other",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a handoff was cancelled after the user changed the backup's model",
+      messages: [sent("1", "a"), cancelled],
+      draft: "b",
+      model: "other",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a move between accounts was cancelled and the chat then went to a backup",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }, handoff("3", "c", "a")],
+      draft: "b",
+      followed: "2",
+      follows: "c",
+    },
+    {
       name: "a cancelled handoff that was sent again",
       messages: [sent("1", "a"), cancelled, handoff("3", "b", "a")],
       draft: "b",
@@ -773,10 +812,10 @@ describe("automaticSwitchForDraft", () => {
       followed: "2",
       follows: undefined,
     },
-  ])("settles a draft after $name", ({ messages, draft, followed, follows }) => {
+  ])("settles a draft after $name", ({ messages, draft, model = "m", followed, follows }) => {
     const moved = automaticSwitchForDraft(
       messages,
-      draft === null ? null : login(draft),
+      draft === null ? null : { instanceId: login(draft), model },
       followed as MessageId | undefined,
     );
 

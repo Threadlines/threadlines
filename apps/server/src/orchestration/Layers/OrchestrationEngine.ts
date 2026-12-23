@@ -144,6 +144,10 @@ function isShellOnlyCommand(
   command: OrchestrationCommand,
   readModel: OrchestrationReadModel,
 ): boolean {
+  // A pick saved after a send depends on what became of that message.
+  if (command.type === "thread.meta.update" && command.sentWith !== undefined) {
+    return false;
+  }
   if (SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
     return true;
   }

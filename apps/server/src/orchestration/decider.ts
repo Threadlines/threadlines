@@ -4,6 +4,7 @@ import {
   EventId,
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
   MessageId,
+  type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationContinueAtReset,
   type OrchestrationEvent,
@@ -51,6 +52,7 @@ import {
   isRoomThread,
   isValidParticipantId,
   resolveMainParticipantId,
+  roomAgentKey,
   sessionSlotParticipantId,
 } from "@threadlines/shared/threadParticipants";
 import {
@@ -1111,6 +1113,17 @@ function continueStillStarting(
   return started !== undefined && isAutomaticContinue(started) && started.notSent !== true
     ? started.id
     : null;
+}
+
+/** Whether this message left the picked account for a backup on another provider. */
+function leftForBackup(
+  thread: OrchestrationThread,
+  messageId: MessageId | undefined,
+  pick: ModelSelection | undefined,
+): boolean {
+  const message = thread.messages.findLast((entry) => entry.id === messageId);
+  const left = message?.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
+  return left !== undefined && left.instanceId === pick?.instanceId;
 }
 
 /** Even a solo thread needs Stop to invalidate a switch that is still being prepared. */
@@ -4397,6 +4410,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : normalizeWorktreePath(command.worktreePath, project.workspaceRoot);
       const occurredAt = yield* nowIso;
       const checkoutChanged = worktreePath !== undefined && movesCheckout(thread, worktreePath);
+      // A composer saves its pick after the send, which may have moved the thread by then.
+      // A send still waiting behind a switch counts as moved. If it goes out itself instead,
+      // its own start saves the pick.
+      const waiting = thread.queuedFollowUps?.find((entry) => entry.messageId === command.sentWith);
+      const keepsBackup = leftForBackup(
+        thread,
+        waiting?.overtakes ?? command.sentWith,
+        command.modelSelection,
+      );
       const metaUpdatedEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4408,7 +4430,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           ...(command.title !== undefined ? { title: command.title } : {}),
-          ...(command.modelSelection !== undefined
+          ...(command.modelSelection !== undefined && !keepsBackup
             ? { modelSelection: command.modelSelection }
             : {}),
           ...(command.branch !== undefined ? { branch: command.branch } : {}),
@@ -4831,8 +4853,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
           ? command.modelSelection
           : undefined;
+      // While this message waited behind a move to a backup, its pick was not saved.
+      const savedModelSelection =
+        routedModelSelection ??
+        (participantId === null &&
+        leftForBackup(targetThread, drained?.overtakes, command.modelSelection)
+          ? command.modelSelection
+          : undefined);
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =
-        nextTitle !== undefined || routedModelSelection !== undefined
+        nextTitle !== undefined || savedModelSelection !== undefined
           ? {
               ...withEventBase({
                 aggregateKind: "thread",
@@ -4845,8 +4874,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               payload: {
                 threadId: command.threadId,
                 ...(nextTitle !== undefined ? { title: nextTitle } : {}),
-                ...(routedModelSelection !== undefined
-                  ? { modelSelection: routedModelSelection }
+                ...(savedModelSelection !== undefined
+                  ? { modelSelection: savedModelSelection }
                   : {}),
                 updatedAt: command.createdAt,
               },

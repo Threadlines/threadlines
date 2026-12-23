@@ -3804,6 +3804,7 @@ describe("ProviderCommandReactor", () => {
       pending: "source" | "peer" | "backup",
       beforeThreadRead?: () => Effect.Effect<void>,
       usedAtRestart = 25,
+      switchedFrom?: ModelSelection,
     ) => {
       const clockScope = await Effect.runPromise(Scope.make());
       onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
@@ -3811,14 +3812,20 @@ describe("ProviderCommandReactor", () => {
       await Effect.runPromise(clock.setTime(Date.now()));
       const advance = (duration: Duration.Input) => Effect.runPromise(clock.adjust(duration));
       const ready = pending === "backup" ? backupReading() : reading(alternate.instanceId, 25, 22);
-      const providers = [reading(primary), ready];
+      const providers = [
+        reading(primary),
+        ready,
+        // It resets first, so the first message goes to it.
+        ...(switchedFrom ? [reading(switchedFrom.instanceId, 25, 12)] : []),
+      ];
       const index = pending === "source" ? 0 : 1;
       const recovery = Effect.runSync(Deferred.make<Fiber.Fiber<unknown, unknown>>());
       const { harness, threadId } = await restartHarness({
         settingOn: true,
         restartClock: clock,
-        usageSwitchAccounts: pending === "peer" ? accounts : accounts.slice(0, 1),
+        usageSwitchAccounts: pending === "peer" || switchedFrom ? accounts : accounts.slice(0, 1),
         usageSwitchBackups: pending === "backup" ? [backup] : [],
+        switchedFrom,
         getProviders: () => providers,
         beforeThreadRead: () =>
           Effect.gen(function* () {
@@ -3907,11 +3914,15 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
-    it("continues on a backup that was still starting when the turn's account has no room", async () => {
+    it.each([
+      ["the turn's account has no room", undefined],
+      ["only an account it was switched from has room", alternate],
+    ])("continues on a backup that was still starting when %s", async (_name, switchedFrom) => {
       const { harness, threadId, finishProbe, advance } = await restartDuringProbe(
         "backup",
         undefined,
         100,
+        switchedFrom,
       );
       finishProbe();
 
@@ -11693,8 +11704,11 @@ describe("ProviderCommandReactor", () => {
     beforeRestart,
     restartClock,
     beforeThreadRead,
+    switchedFrom,
   }: {
     settingOn: boolean;
+    /** The account whose limit moved the chat to the turn that is cut. */
+    switchedFrom?: ModelSelection | undefined;
     waitingOnApproval?: boolean;
     choice?: boolean | undefined;
     usageSwitchAccounts?: ServerSettingsPatch["usageSwitchAccounts"];
@@ -11707,6 +11721,7 @@ describe("ProviderCommandReactor", () => {
     const now = new Date().toISOString();
     const threadId = ThreadId.make("thread-cut-by-restart");
     const turnId = asTurnId("turn-cut-by-restart");
+    const selection = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5-codex");
     const harness = await createHarness({
       serverSettings: {
         continueAfterRestart: settingOn,
@@ -11733,17 +11748,14 @@ describe("ProviderCommandReactor", () => {
             threadId,
             projectId: asProjectId("project-cut"),
             title: "Cut Thread",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("codex"),
-              model: "gpt-5-codex",
-            },
+            modelSelection: switchedFrom ?? selection,
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             runtimeMode: "approval-required",
             branch: null,
             worktreePath: null,
             createdAt: now,
           });
-          yield* engine.dispatch({
+          const start = {
             type: "thread.turn.start",
             commandId: CommandId.make("cmd-turn-start-cut"),
             threadId,
@@ -11757,6 +11769,35 @@ describe("ProviderCommandReactor", () => {
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             runtimeMode: "approval-required",
             createdAt: now,
+          } as const;
+          if (switchedFrom) {
+            yield* engine.dispatch({
+              ...start,
+              commandId: CommandId.make("cmd-turn-start-before-switch"),
+              message: { ...start.message, messageId: asMessageId("user-message-before-switch") },
+            });
+            yield* engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-session-set-before-switch"),
+              threadId,
+              session: {
+                threadId,
+                status: "error",
+                providerName: "codex",
+                providerInstanceId: switchedFrom.instanceId,
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                lastError: "Usage limit reached",
+                updatedAt: now,
+              },
+              createdAt: now,
+            });
+          }
+          yield* engine.dispatch({
+            ...start,
+            ...(switchedFrom
+              ? { trigger: "usageLimitReset" as const, modelSelection: selection }
+              : {}),
           });
           yield* engine.dispatch({
             type: "thread.session.set",

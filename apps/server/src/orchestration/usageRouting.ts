@@ -466,15 +466,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // wins over a probe that has not caught up with it yet.
   const prior =
     thread && start?.trigger === "serverRestart"
-      ? attempted(snapshot, thread, selection.instanceId)
+      ? attemptedLogins(snapshot, thread, selection.instanceId)
       : undefined;
+  const excluded = prior?.filter((id) => id !== selection.instanceId);
   const selected = selectUsageAccount({
     ...snapshot,
     accounts: pool,
     selection,
     runtimeMode: subject.runtimeMode,
     onlyCurrent: manualChoice || !thread || prior === null,
-    ...(prior ? { excluded: prior.filter((id) => id !== selection.instanceId) } : {}),
+    ...(excluded ? { excluded } : {}),
   });
   if (selected.kind === "manual") {
     return manual(
@@ -489,15 +490,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     session?.providerInstanceId ??
     (thread ? sentAgentModel(thread, null).instanceId : selection.instanceId);
   const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
+  const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
   const cannotSwitchYet =
     "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.";
   if (selected.kind === "unavailable") {
     // Leave the provider only for a send or a wait that is due, and only once
     // no account here has room. A pick of another provider stays the user's own.
-    const leaves = { ...selection, instanceId: changedBinding ? bound : selection.instanceId };
     const waitDue = commandType === "thread.continue-at-reset.fire";
     // A wait belongs to the chain that hit the limit, which uses each login once.
-    const used = thread && waitDue ? attempted(snapshot, thread, leaves.instanceId) : prior;
+    const used =
+      thread && waitDue ? attemptedLogins(snapshot, thread, selection.instanceId) : prior;
     const backup =
       thread &&
       !manualChoice &&
@@ -505,11 +507,18 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       !hasOpenGoal(thread) &&
       used !== null &&
       (start !== undefined || waitDue) &&
-      (!changedBinding || sharedHistoryBetween(snapshot.providers, bound, selection.instanceId)) &&
-      usageExhausted({ ...snapshot, selection: leaves, runtimeMode: subject.runtimeMode })
+      // A session on another account than the pick has to be on a listed one, which counts below.
+      (!changedBinding ||
+        (boundEnrolled && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))) &&
+      usageExhausted({
+        ...snapshot,
+        selection,
+        runtimeMode: subject.runtimeMode,
+        ...(excluded ? { excluded } : {}),
+      })
         ? selectUsageBackup({
             ...snapshot,
-            current: leaves.instanceId,
+            current: selection.instanceId,
             runtimeMode: subject.runtimeMode,
             ...(used ? { excluded: used } : {}),
           })
@@ -520,13 +529,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       if (
         start &&
         start.trigger === undefined &&
-        awaitingUsageProbe(leaves.instanceId, snapshot.accounts, snapshot.providers)
+        awaitingUsageProbe(selection.instanceId, snapshot.accounts, snapshot.providers)
       ) {
         return yield* refuse(
           "An account that could take this message is still starting. Retry in a moment or choose another account.",
         );
       }
-      return handoffRoute(snapshot, thread, leaves, backup);
+      return handoffRoute(snapshot, thread, selection, backup);
     }
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;
@@ -558,7 +567,6 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     binding: usageBinding(snapshot.providers, instanceId, instanceId),
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
-  const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
     return unchangedFor(bound);
   }
@@ -629,7 +637,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
 });
 
 /** The original turn and each automatic continuation can use an account only once, by any entry for it. */
-function attempted(
+export function attemptedLogins(
   { providers }: Pick<UsageRoutingSnapshot, "providers">,
   thread: OrchestrationThread,
   current: ProviderInstanceId,
@@ -692,7 +700,7 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
       sharedHistoryBetween(snapshot.providers, prepared, selection.instanceId) &&
       snapshot.accounts.some(({ instanceId }) => instanceId === prepared);
   }
-  const excluded = attempted(snapshot, thread, selection.instanceId);
+  const excluded = attemptedLogins(snapshot, thread, selection.instanceId);
   if (!excluded) return null;
   if (poolHasHistory) {
     const selected = selectUsageAccount({

@@ -2979,7 +2979,42 @@ describe("OrchestrationEngine", () => {
       expect(hydrated2).not.toContain("thread-settled-cmd");
     });
 
-    it("skips message hydration for thread.sent-model.record and plain thread.session.set, but hydrates when turnStartedBy is present", async () => {
+    /** Commands that are usually shell-only, with the field that makes each one read messages. */
+    const readsMessages: ReadonlyArray<
+      readonly [field: string, command: (createdAt: string) => OrchestrationCommand]
+    > = [
+      [
+        "a session names turnStartedBy",
+        (createdAt) => ({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-ls-session-named"),
+          threadId: ThreadId.make("thread-ls"),
+          turnStartedBy: { messageId: asMessageId("msg-ls-1"), turnId: asTurnId("turn-ls-1") },
+          session: {
+            threadId: ThreadId.make("thread-ls"),
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: asTurnId("turn-ls-1"),
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      ],
+      [
+        "a saved pick names sentWith",
+        () => ({
+          type: "thread.meta.update",
+          commandId: CommandId.make("cmd-ls-saved-pick"),
+          threadId: ThreadId.make("thread-ls"),
+          sentWith: asMessageId("msg-ls-1"),
+        }),
+      ],
+    ];
+
+    it.each(readsMessages)("hydrates messages only when %s", async (_field, command) => {
       const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-session-"));
       onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
       const dbPath = path.join(dir, "state.sqlite");
@@ -3083,26 +3118,7 @@ describe("OrchestrationEngine", () => {
 
       expect(detailHydrationReads(probed.queries)).toEqual([]);
 
-      // A session update carrying `turnStartedBy` inspects message history and must hydrate.
-      await restarted.run(
-        restarted.engine.dispatch({
-          type: "thread.session.set",
-          commandId: CommandId.make("cmd-ls-session-named"),
-          threadId: ThreadId.make("thread-ls"),
-          turnStartedBy: { messageId: asMessageId("msg-ls-1"), turnId: asTurnId("turn-ls-1") },
-          session: {
-            threadId: ThreadId.make("thread-ls"),
-            status: "running",
-            providerName: "codex",
-            providerInstanceId: ProviderInstanceId.make("codex"),
-            runtimeMode: "approval-required",
-            activeTurnId: asTurnId("turn-ls-1"),
-            lastError: null,
-            updatedAt: createdAt,
-          },
-          createdAt,
-        }),
-      );
+      await restarted.run(restarted.engine.dispatch(command(createdAt)));
 
       expect(
         detailHydrationReads(probed.queries).some(({ sql }) =>

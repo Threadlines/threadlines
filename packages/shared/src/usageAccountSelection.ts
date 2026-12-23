@@ -520,13 +520,16 @@ export function usageExhausted(input: {
   readonly selection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly nowMs: number;
+  /** Accounts the pool won't move this chat back to. Its own still counts. */
+  readonly excluded?: readonly ProviderInstanceId[];
 }): boolean {
-  const { accounts, providers, selection, runtimeMode, nowMs } = input;
+  const { accounts, providers, selection, runtimeMode, nowMs, excluded } = input;
   const source = providers.find((provider) => provider.instanceId === selection.instanceId);
   const movable = source !== undefined && canChangeAccount(source, selection);
   let sawCurrent = false;
   for (const account of accounts) {
     const isCurrent = account.instanceId === selection.instanceId;
+    if (!isCurrent && excluded?.includes(account.instanceId)) continue;
     const provider = providers.find((entry) => entry.instanceId === account.instanceId);
     if (!provider || !sharesUsageHistory(source, provider)) continue;
     const model = availableModel(provider, selection, runtimeMode, { requireUsageVerified: false });

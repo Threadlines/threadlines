@@ -1408,6 +1408,167 @@ describe("decider continue at reset", () => {
       expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
     });
 
+    // Where the session sat when the app closed. A switch still starting leaves it on the old account.
+    it.each([
+      ["the account it moved to", alternate],
+      ["the account it left", primary],
+    ])(
+      "continues on the backup after a restart on %s, when only a used login has room",
+      async (_where, providerInstanceId) => {
+        const armed = await run(stamped, limitHit(false), routing());
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const switched = await run(armed.readModel, attempt, routing());
+        const thread = switched.readModel.threads[0]!;
+        const cut = makeReadModel({
+          ...thread,
+          session: { ...thread.session!, status: "interrupted", providerInstanceId },
+        });
+
+        const { events } = await run(cut, restart, {
+          ...withBackup(90),
+          accounts: routing().accounts,
+        });
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      },
+    );
+
+    describe("a chat whose session is on another account than its pick", () => {
+      const elsewhere = makeReadModel({
+        ...typed(makeThread()),
+        session: {
+          ...failedSession,
+          status: "ready",
+          lastError: null,
+          providerInstanceId: alternate,
+        },
+      });
+
+      const signedOut = {
+        ...withBackup(),
+        providers: withBackup().providers.map((provider) =>
+          provider.instanceId === alternate
+            ? { ...provider, auth: { ...provider.auth, status: "unauthenticated" as const } }
+            : provider,
+        ),
+      };
+
+      it.each([
+        ["at its cap", withBackup()],
+        ["signed out", signedOut],
+      ])("records the pick as the account a send left, with the other %s", async (_name, usage) => {
+        const { readModel } = await run(elsewhere, { ...send, modelSelection: original }, usage);
+
+        expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+          modelSelection: backup,
+          automaticSwitchFrom: primary,
+          automaticSwitchFromModel: original,
+        });
+      });
+
+      it("refuses a send while the session's account is still starting", async () => {
+        const sent = run(elsewhere, { ...send, modelSelection: original }, starting());
+
+        await expect(sent).rejects.toThrow("still starting");
+      });
+
+      it("refuses a send while the session's account isn't listed", async () => {
+        const sent = run(
+          elsewhere,
+          { ...send, modelSelection: original },
+          { ...withBackup(), accounts: [cap] },
+        );
+
+        await expect(sent).rejects.toThrow("usage cap");
+      });
+    });
+
+    describe("the pick the composer saves after a send", () => {
+      const save = {
+        type: "thread.meta.update",
+        commandId: CommandId.make("save-pick"),
+        threadId,
+        modelSelection: original,
+      } as const;
+      const sentWith = send.message.messageId;
+      const onAnotherModel = makeReadModel(
+        typed(makeThread({ modelSelection: { ...original, model: "claude-opus-4-6" } })),
+      );
+
+      it.each([
+        ["keeps the backup the send moved to", withBackup(), { ...save, sentWith }, backup],
+        [
+          "saves the pick when the send only changed accounts",
+          withBackup(89),
+          { ...save, sentWith },
+          original,
+        ],
+        ["saves a pick made apart from a send", withBackup(), save, original],
+      ])("%s", async (_name, snapshot, command, expected) => {
+        const sent = await run(onAnotherModel, { ...send, modelSelection: original }, snapshot);
+
+        const { readModel } = await run(sent.readModel, command);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(expected);
+      });
+
+      /** A send that waits behind an automatic switch still starting. */
+      const waitBehindSwitch = async (
+        modelSelection: ModelSelection,
+        snapshot: UsageRoutingSnapshot,
+      ) => {
+        const armed = await run(existing, limitHit(true), snapshot);
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const moving = await run(armed.readModel, attempt, snapshot);
+        return run(moving.readModel, { ...send, modelSelection });
+      };
+      /** The waiting send goes out as its own turn, in place of the switch. */
+      const goesOut = {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("send-waiting"),
+        threadId,
+        messageId: sentWith,
+        createdAt: "2026-01-01T00:00:06.000Z",
+      } as const;
+      const withRoomAgain = { ...withBackup(), accounts: routing().accounts };
+
+      const onAnotherBackupModel = { ...backup, model: "gpt-5.4" };
+
+      it.each([
+        ["keeps the backup over the account it left", original, backup],
+        ["saves another provider", opencode, opencode],
+        ["saves another model on the backup", onAnotherBackupModel, onAnotherBackupModel],
+      ])("%s when the send waits behind the switch", async (_name, picked, expected) => {
+        const waiting = await waitBehindSwitch(picked, withBackup());
+
+        const { readModel } = await run(waiting.readModel, {
+          ...save,
+          modelSelection: picked,
+          sentWith,
+        });
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(expected);
+      });
+
+      it("saves the account the switch left once the waiting send goes out on it", async () => {
+        const waiting = await waitBehindSwitch(original, withBackup());
+        const saved = await run(waiting.readModel, { ...save, sentWith });
+
+        const { readModel } = await run(saved.readModel, goesOut, withRoomAgain);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      });
+
+      it("leaves a later pick alone when the switch only changed accounts", async () => {
+        const waiting = await waitBehindSwitch(original, withBackup(89));
+        const saved = await run(waiting.readModel, { ...save, modelSelection: opencode });
+
+        const { readModel } = await run(saved.readModel, goesOut, withRoomAgain);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(opencode);
+      });
+    });
+
     it("never goes back to a login this chain already used once a wait is due", async () => {
       const armed = await run(stamped, limitHit(false), onlyBackups());
       const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");

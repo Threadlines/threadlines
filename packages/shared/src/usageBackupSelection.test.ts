@@ -428,8 +428,21 @@ describe("usageExhausted", () => {
     readonly name: string;
     readonly accounts?: readonly UsageSwitchAccount[];
     readonly providers: readonly ServerProvider[];
+    readonly excluded?: readonly ProviderInstanceId[];
     readonly expected: boolean;
   }> = [
+    {
+      name: "does not wait for an account the chat may not go back to",
+      providers: [login("claude", "claudeAgent", 100), login("claude-work", "claudeAgent", 40)],
+      excluded: [id("claude-work")],
+      expected: true,
+    },
+    {
+      name: "is false while the chat's own account has room, though the chat already used it",
+      providers: [login("claude", "claudeAgent", 40), login("claude-work", "claudeAgent", 100)],
+      excluded: [id("claude")],
+      expected: false,
+    },
     {
       name: "is true once every account is spent",
       providers: [login("claude", "claudeAgent", 100), login("claude-work", "claudeAgent", 100)],
@@ -508,11 +521,12 @@ describe("usageExhausted", () => {
       expected: false,
     },
   ];
-  it.each(cases)("$name", ({ accounts = both, providers, expected }) => {
+  it.each(cases)("$name", ({ accounts = both, providers, excluded, expected }) => {
     expect(
       usageExhausted({
         accounts,
         providers,
+        ...(excluded ? { excluded } : {}),
         selection: pick("claude", "claudeAgent"),
         runtimeMode: "full-access",
         nowMs: NOW_MS,
