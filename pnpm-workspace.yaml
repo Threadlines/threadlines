@@ -62,7 +62,10 @@ overrides:
   "@types/node": "catalog:"
   brace-expansion: 5.0.12
   cross-spawn@7: 7.1.2
-  # Move svgo and css-select off vulnerable css-what 7 (CVE-2026-141399, CVE-2026-141400, CVE-2026-141401; fixed in 8.1.0).
+  # Move svgo off css-select 6, whose domutils 3 has no fix for six alerts (GHSA-67qx-9g9r-35qr,
+  # GHSA-42h4-gpjh-8xhf and four more, fixed in domutils 4.1.0). Drop once svgo uses css-select 7.
+  css-select@6: ^7.0.0
+  # Move svgo off vulnerable css-what 7 (CVE-2026-141399, CVE-2026-141400, CVE-2026-141401; fixed in 8.1.0).
   css-what@7: ^8.1.0
   effect: "catalog:"
   fast-uri: 3.1.9
