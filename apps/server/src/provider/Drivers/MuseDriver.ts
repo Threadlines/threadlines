@@ -149,8 +149,7 @@ function withLivePlanUsage(auth: ServerProvider["auth"]): ServerProvider["auth"]
  *   a previous reading across transient refresh failures (`unreachable` /
  *   `rate_limited`), or a previous reading on older Muse builds that only speak
  *   `usage/read`.
- * - Preserves `planType` (`tierName`) when a live `usage/changed` omits it, and
- *   `subscriptionActive` when a check can't tell.
+ * - Preserves `planType` (`tierName`) when a live `usage/changed` omits it.
  */
 export function reconcileMuseSnapshotAccountUsage(
   previous: ServerProvider,
@@ -170,24 +169,22 @@ export function reconcileMuseSnapshotAccountUsage(
     return next;
   }
 
-  const preservePlan = (auth: ServerProvider["auth"]): ServerProvider["auth"] => {
+  const preserveTierLabel = (auth: ServerProvider["auth"]): ServerProvider["auth"] => {
     const prevLabel = previous.auth.label?.trim();
-    const subscriptionActive = auth.subscriptionActive ?? previous.auth.subscriptionActive;
-    return {
-      ...auth,
-      ...(prevLabel &&
+    if (
+      prevLabel &&
       prevLabel !== "Meta account" &&
       (!auth.label || auth.label === "Meta account")
-        ? { label: prevLabel }
-        : {}),
-      ...(subscriptionActive === undefined ? {} : { subscriptionActive }),
-    };
+    ) {
+      return { ...auth, label: prevLabel };
+    }
+    return auth;
   };
 
   const prevUsage = previous.accountUsage;
   const nextUsage = next.accountUsage;
   if (!prevUsage) {
-    return { ...next, auth: preservePlan(next.auth) };
+    return { ...next, auth: preserveTierLabel(next.auth) };
   }
 
   const prevMs = museUsageTimestampMs(prevUsage);
@@ -205,24 +202,24 @@ export function reconcileMuseSnapshotAccountUsage(
     if (isTransientFailure || isNewerLiveUpdate || !isAuthoritativeEmptyRefresh) {
       return {
         ...next,
-        auth: preservePlan(isNewerLiveUpdate ? clearNoUsageYetNotice(next.auth) : next.auth),
+        auth: preserveTierLabel(isNewerLiveUpdate ? clearNoUsageYetNotice(next.auth) : next.auth),
         accountUsage: prevUsage,
       };
     }
-    return { ...next, auth: preservePlan(next.auth) };
+    return { ...next, auth: preserveTierLabel(next.auth) };
   }
 
   const nextMs = museUsageTimestampMs(nextUsage);
   if (prevMs > nextMs) {
     return {
       ...next,
-      auth: preservePlan(next.auth),
+      auth: preserveTierLabel(next.auth),
       accountUsage: withPreservedMusePlanType(prevUsage, nextUsage),
     };
   }
   return {
     ...next,
-    auth: preservePlan(next.auth),
+    auth: preserveTierLabel(next.auth),
     accountUsage: withPreservedMusePlanType(nextUsage, prevUsage),
   };
 }
@@ -567,9 +564,8 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 checkedAtMs: nowMs,
                 mayHaveSubscriptionUsage:
                   checked.accountUsage !== undefined ||
-                  (checked.auth.status === "authenticated" &&
-                    checked.auth.type !== "apiKey" &&
-                    lastSubscriptionActive !== false),
+                  // A plan can start at any time, and changes no file here.
+                  (checked.auth.status === "authenticated" && checked.auth.type !== "apiKey"),
                 earliestResetMs: earliestUsageResetMs(checked.accountUsage),
               }
             : undefined;

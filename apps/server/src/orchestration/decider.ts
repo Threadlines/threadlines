@@ -4939,7 +4939,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const savedModelSelection =
         routedModelSelection ??
         (participantId === null &&
-        leftForBackup(targetThread, drained?.overtakes, command.modelSelection)
+        leftForBackup(targetThread, drained?.overtakes, drained?.modelSelection)
           ? command.modelSelection
           : undefined);
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =

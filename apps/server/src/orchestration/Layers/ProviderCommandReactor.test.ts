@@ -4921,7 +4921,8 @@ describe("ProviderCommandReactor", () => {
           held.providers[0] = reading(primary);
           const recaps = held.harness.seedBuildInputs.length;
 
-          await send(held, "next");
+          // Without a pick of its own, the message follows the chat's.
+          await startTurn(held.harness, "next", { createdAt: new Date().toISOString() });
           await held.harness.drain();
 
           expect(held.harness.sendTurn).toHaveBeenCalledTimes(2);

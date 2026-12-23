@@ -1712,6 +1712,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         );
       });
 
+      it.each([
+        { name: "keeps a known plan for the same account", email: "Me@example.com", plan: false },
+        { name: "forgets the plan of another account", email: "you@example.com", plan: undefined },
+      ])("$name when a check can't tell whether there is one", ({ email, plan }) => {
+        const signedIn = (auth: Partial<ServerProvider["auth"]>): ServerProvider => ({
+          instanceId: ProviderInstanceId.make("muse"),
+          driver: ProviderDriverKind.make("muse"),
+          enabled: true,
+          installed: true,
+          version: "1.4.28",
+          status: "ready",
+          auth: { status: "authenticated", type: "metaAccount", ...auth },
+          checkedAt: "2026-10-15T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        });
+
+        const merged = mergeProviderSnapshot(
+          signedIn({ email: "me@example.com", subscriptionActive: false }),
+          signedIn({ email }),
+        );
+
+        assert.strictEqual(merged.auth.subscriptionActive, plan);
+      });
+
       it("never carries one account's usage to another with no email to compare", () => {
         const usage: ServerProviderAccountUsage = {
           source: "grok-billing",

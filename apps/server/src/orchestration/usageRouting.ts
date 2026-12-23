@@ -203,6 +203,7 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
     (message) =>
       message.role === "user" &&
       message.participantId == null &&
+      message.requestOutcome !== "cancelled" &&
       !isTurnAside(message) &&
       !queued.has(message.id),
   );
@@ -211,17 +212,26 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
   // One a move brought names logins of the computer it left.
   if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
   const backup = stamp.modelSelection;
-  // A turn or a reply after the message means the backup has it. The reply still
-  // tells when the message carries the time of a phone whose clock runs ahead.
-  const answered =
-    (thread.latestTurn !== null &&
-      Date.parse(thread.latestTurn.requestedAt) >= Date.parse(message.createdAt)) ||
-    thread.messages
-      .slice(index + 1)
-      .some((later) => later.role === "assistant" && !isTurnAside(later));
-  return answered && thread.session?.providerInstanceId === backup.instanceId
+  const leaves = stamp.automaticSwitchFromModel;
+  // A turn or a reply after the message means the backup has it. The message can carry the
+  // time of a phone, so a turn the chat already showed is not that turn, whatever the clocks say.
+  const turn = thread.latestTurn;
+  const turnAfter =
+    turn !== null &&
+    Date.parse(turn.requestedAt) >= Date.parse(message.createdAt) &&
+    !thread.messages.slice(0, index).some((earlier) => earlier.turnId === turn.turnId);
+  // A request waits in the chat while the pick still answers the message before it.
+  const replied = thread.messages
+    .slice(index + 1)
+    .some(
+      (later) =>
+        later.role === "assistant" &&
+        !isTurnAside(later) &&
+        later.agentModels?.[roomAgentKey(null)]?.modelSelection.instanceId !== leaves.instanceId,
+    );
+  return (turnAfter || replied) && thread.session?.providerInstanceId === backup.instanceId
     ? undefined
-    : { message, leaves: stamp.automaticSwitchFromModel, backup };
+    : { message, leaves, backup };
 }
 
 /** A move to a backup that is still being prepared, so Stop can call it off. */
@@ -253,15 +263,21 @@ export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
   if (snapshot && "blocked" in snapshot) {
     return yield* refuse("Couldn't check the backup. Check your settings and retry.");
   }
+  if (!snapshot || !listedBackup(snapshot, backup)) {
+    return yield* refuse(
+      "This backup can no longer take the message. Check your settings or choose another account.",
+    );
+  }
   if (
-    !snapshot ||
     !usageBackupReady(
       { ...snapshot, current: leaves.instanceId, runtimeMode: thread.runtimeMode },
       backup,
     )
   ) {
+    // Its last reading may be too old, or its first check still running.
+    if (snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
     return yield* refuse(
-      "This backup can no longer take the message. Check Usage or choose another account.",
+      "This backup can't take the message now. Check Usage, then retry in a moment or choose another account.",
     );
   }
   return {
@@ -585,6 +601,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     bound === unsent?.backup.instanceId &&
     (selection.instanceId === unsent.leaves.instanceId ||
       sharedHistoryBetween(snapshot.providers, unsent.leaves.instanceId, selection.instanceId));
+  // While that move is under way, the message goes wherever the move would, without asking for a retry.
+  const underWay = stillLeaving && !!thread && preparingHandoff(thread) !== undefined;
   const cannotSwitchYet =
     "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.";
   if (selected.kind === "unavailable") {
@@ -605,12 +623,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       (!changedBinding ||
         stillLeaving ||
         (boundEnrolled && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))) &&
-      usageExhausted({
-        ...snapshot,
-        selection,
-        runtimeMode: subject.runtimeMode,
-        ...(excluded ? { excluded } : {}),
-      })
+      (underWay ||
+        usageExhausted({
+          ...snapshot,
+          selection,
+          runtimeMode: subject.runtimeMode,
+          ...(excluded ? { excluded } : {}),
+        }))
         ? selectUsageBackup({
             ...snapshot,
             current: selection.instanceId,
@@ -624,6 +643,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       if (
         start &&
         start.trigger === undefined &&
+        !underWay &&
         awaitingUsageProbe(selection.instanceId, snapshot.accounts, snapshot.providers)
       ) {
         return yield* refuse(
@@ -662,6 +682,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     binding: usageBinding(snapshot.providers, instanceId, instanceId),
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
+  // The backup's session holds nothing yet, so any account here starts from a recap.
+  if (stillLeaving) return unchangedFor(selected.instanceId);
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
     return unchangedFor(bound);
   }
@@ -739,6 +761,8 @@ export function attemptedLogins(
 ) {
   const used = new Set([current]);
   const everyEntry = () => usedLogins({ providers, current, excluded: [...used] });
+  /** The login that ran the message being read. */
+  let ran = current;
   let switched = false;
   for (let i = thread.messages.length - 1; i >= 0; i--) {
     const message = thread.messages[i]!;
@@ -753,7 +777,9 @@ export function attemptedLogins(
     // One a move brought names accounts of the computer it left.
     if (message.imported === true) return everyEntry();
     const stamp = message.agentModels?.[roomAgentKey(null)];
-    const instanceId = stamp?.modelSelection.instanceId;
+    // A move that was called off names a backup the message never ran on.
+    const calledOff = stamp?.automaticSwitchFromModel?.instanceId === ran;
+    const instanceId = calledOff ? ran : stamp?.modelSelection.instanceId;
     if (!instanceId && switched) return null;
     if (instanceId) used.add(instanceId);
     if (message.trigger === "serverRestart") continue;
@@ -762,6 +788,7 @@ export function attemptedLogins(
     // Retry and Resend keep the original message's stamp. A continuation
     // records which account actually reached the limit on that attempt.
     used.add(stamp.automaticSwitchFrom);
+    ran = stamp.automaticSwitchFrom;
     switched = true;
   }
   return switched ? null : everyEntry();
