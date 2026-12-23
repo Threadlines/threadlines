@@ -41,7 +41,7 @@ export function __setStorageClientForTests(
   else clientOverridesForTests.set(environmentId, client);
 }
 
-const readStorageClient = (environmentId: EnvironmentId): StorageClient | null =>
+export const readStorageClient = (environmentId: EnvironmentId): StorageClient | null =>
   clientOverridesForTests.get(environmentId) ??
   readEnvironmentConnection(environmentId)?.client.storage ??
   null;

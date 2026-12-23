@@ -21,10 +21,13 @@ import {
   type PushAlertKind,
   type PushRegisterInput,
   type PushSendTestResult,
+  RELAY_PUSH_MAX_TTL_SECONDS,
   type RelayDeviceAlertResult,
   type ScheduledTasksSnapshot,
+  type StorageLowSpace,
   type ThreadId,
 } from "@threadlines/contracts";
+import { describeLowSpace } from "@threadlines/shared/storageText";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -110,6 +113,15 @@ export interface PushAlertsShape {
     notice: PushNotice,
     settled: ReadonlySet<string>,
   ) => Effect.Effect<ReadonlyArray<PushNoticeResult>, PushAlertsError>;
+  /**
+   * Tells the phones not in `told` that drives ran low. Returns the ones that
+   * need not be asked again. A phone that is quiet now, or that could not be
+   * reached, is not among them.
+   */
+  readonly sendLowSpace: (
+    warnings: ReadonlyArray<StorageLowSpace>,
+    told: ReadonlySet<string>,
+  ) => Effect.Effect<ReadonlyArray<string>>;
   /** This connection shows `threadId` now, or no thread (`presence.setViewing`). */
   readonly setViewing: (
     viewerId: string,
@@ -378,6 +390,43 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.mapError(
         () => new PushAlertsError({ code: "invalid", detail: "Couldn't read who to alert." }),
+      ),
+    );
+
+  const sendLowSpace: PushAlertsShape["sendLowSpace"] = (warnings, told) =>
+    Effect.gen(function* () {
+      const environmentId = yield* environment.getEnvironmentId;
+      const label = yield* computerLabel;
+      const key = alertKey(`low-space:${warnings.map(({ id }) => id).join()}`);
+      const done: string[] = [];
+      for (const registration of yield* activeRegistrations) {
+        // A new subscription of a phone that was told, or the same one paired again.
+        if (told.has(registration.deviceId) || told.has(registration.registrationId)) continue;
+        const now = yield* Clock.currentTimeMillis;
+        if (registration.quietAtComputer && presence.computerInUse(now)) continue;
+        const text = noticePayload({
+          ...describeLowSpace(label, warnings),
+          navigate: `${registration.appOrigin}/fleet/${environmentId}/storage`,
+          alertId: key,
+        });
+        const { outcome } = yield* sealAndSend(registration, text, {
+          kind: "needs_you",
+          ttlSeconds: RELAY_PUSH_MAX_TTL_SECONDS,
+          urgency: "normal",
+          topic: alertTopic(`low-space:${environmentId}`),
+          alertKey: key,
+        }).pipe(Effect.orElseSucceed(() => ({ outcome: "retry" as const })));
+        // A phone with a newer subscription registers again, and is told then.
+        if (outcome === "sent" || outcome === "muted" || outcome === "rejected") {
+          done.push(registration.deviceId, registration.registrationId);
+        }
+      }
+      return done;
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("push alerts: telling phones about low space failed", { cause }).pipe(
+          Effect.as<ReadonlyArray<string>>([]),
+        ),
       ),
     );
 
@@ -739,6 +788,7 @@ const make = Effect.gen(function* () {
     sendTest,
     hasPhone,
     sendNotice,
+    sendLowSpace,
     setViewing: (viewerId, threadId, isComputer) =>
       Clock.currentTimeMillis.pipe(
         Effect.map((now) => presence.set(viewerId, threadId, now, isComputer)),

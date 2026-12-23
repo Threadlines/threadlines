@@ -18,7 +18,12 @@ export function ComputerFreeSpace({ environmentId }: { readonly environmentId: E
       className={cn("mt-px block", pending && "invisible")}
       data-testid={`fleet-list-free-${environmentId}`}
     >
-      <span className="block truncate text-[12px] leading-4 text-muted-foreground">
+      <span
+        className={cn(
+          "block truncate text-[12px] leading-4",
+          !pending && drive.low ? "text-warning-foreground" : "text-muted-foreground",
+        )}
+      >
         {pending ? "0 GB free" : `${formatFreeSpace(drive.freeBytes)} free`}
       </span>
       {pending ? (

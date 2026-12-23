@@ -469,7 +469,7 @@ export function alertPayload(input: {
 export const cleanName = (text: string, max: number): string =>
   clip(text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, " "), max);
 
-/** An alert that is about no thread (PushAlerts.sendNotice), in the shape push-sw.js reads. */
+/** An alert that is about no thread, in the shape push-sw.js reads. */
 export function noticePayload(input: {
   readonly title: string;
   readonly body: string;
@@ -483,7 +483,7 @@ export function noticePayload(input: {
         body: cleanName(input.body, bodyMax),
         navigate: input.navigate,
         alertId: input.alertId,
-        // Another computer may send the same one hours later.
+        // Another computer, or a later try, may send the same one hours later.
         once: true,
       },
     });

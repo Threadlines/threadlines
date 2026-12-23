@@ -224,6 +224,8 @@ import {
   StorageCancelScanInput,
   StorageError,
   StorageJob,
+  StorageLowSpaceState,
+  StorageMarkLowSpaceSeenInput,
   StorageMovePicturesInput,
   StorageReadSpaceInput,
   StorageRunInput,
@@ -1126,6 +1128,8 @@ export const WS_METHODS = {
   storageRun: "storage.run",
   storageUseDrive: "storage.useDrive",
   storageMovePictures: "storage.movePictures",
+  storageSubscribeLowSpace: "storage.subscribeLowSpace",
+  storageMarkLowSpaceSeen: "storage.markLowSpaceSeen",
 
   // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
@@ -4137,6 +4141,17 @@ export const WsStorageMovePicturesRpc = Rpc.make(WS_METHODS.storageMovePictures,
   error: StorageError,
 });
 
+/** Drives that ran low, until someone has seen it. On servers reporting `lowSpaceWarnings`. */
+export const WsStorageSubscribeLowSpaceRpc = Rpc.make(WS_METHODS.storageSubscribeLowSpace, {
+  payload: Schema.Struct({}),
+  success: StorageLowSpaceState,
+  stream: true,
+});
+
+export const WsStorageMarkLowSpaceSeenRpc = Rpc.make(WS_METHODS.storageMarkLowSpaceSeen, {
+  payload: StorageMarkLowSpaceSeenInput,
+});
+
 /** A computer's disk space. Its own group for the same reason as project checks. */
 export const WsStorageRpcGroup = RpcGroup.make(
   WsStorageReadSpaceRpc,
@@ -4146,6 +4161,8 @@ export const WsStorageRpcGroup = RpcGroup.make(
   WsStorageRunRpc,
   WsStorageUseDriveRpc,
   WsStorageMovePicturesRpc,
+  WsStorageSubscribeLowSpaceRpc,
+  WsStorageMarkLowSpaceSeenRpc,
 );
 
 export const WsIssuesRpcGroup = RpcGroup.make(

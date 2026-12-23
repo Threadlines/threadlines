@@ -233,6 +233,8 @@ To carry on a thread on a linked computer, for example before shutting this one 
       "disk space",
       "disk full",
       "free space",
+      "low disk space",
+      "low on space",
       "clean up",
       "cache",
       "build files",
@@ -243,6 +245,8 @@ To carry on a thread on a linked computer, for example before shutting this one 
       "emulator",
     ],
     body: `Fleet's Computers list shows each computer's free space, when this app connects to it and its Threadlines is recent enough. {place:fleet.storage} on a computer's page shows how full its disk is and how much is safe to clear. Review opens the Storage page.
+
+When a drive that Threadlines or its agents use drops under 25 GB free (or 5% on a smaller drive), open apps connected to that computer show a notice. They warn again under 5 GB (or 1%). Review opens that computer's Storage page. Closing the notice or opening the Storage page clears it on every device. Phones with {place:general.alertNeedsYou} on get an alert. Each drive warns once per level until there is room again. While a drive is low, its free space stays amber in Fleet and on the Storage page.
 
 The Storage page shows what fills the disk: worktrees, Docker, emulators and virtual machines, package caches, the Recycle Bin on Windows, agents and Threadlines, and apps and your files. The lines for worktrees that stay open to the biggest ones, and show when each was last used and why it stays. Opening the page scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
 

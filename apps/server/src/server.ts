@@ -83,6 +83,7 @@ import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
 import { WorktreeBuildFilesLive } from "./vcs/WorktreeBuildFilesLive.ts";
 import { BuildFilesLimitLive } from "./storage/BuildFilesLimit.ts";
+import { LowSpaceWatchLive } from "./storage/LowSpaceWatch.ts";
 import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
 import { StorageMeasureLive } from "./storage/StorageMeasureLive.ts";
 import { WorktreeCleanupScriptsLive } from "./vcs/WorktreeCleanupScripts.ts";
@@ -487,6 +488,7 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
 // Both clear build files, which first asks the scheduler, links and sessions
 // who uses a worktree.
 const WorktreeStorageLayerLive = StorageInsightsLive.pipe(
+  Layer.provideMerge(LowSpaceWatchLive),
   Layer.provideMerge(WorktreeAutoCleanupSweeperLive),
   Layer.provide(BuildFilesLimitLive),
   Layer.provide(StorageMeasureLive),

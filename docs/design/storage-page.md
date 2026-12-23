@@ -238,6 +238,65 @@ New fields are optional: a line's worktrees, a part's time of last use, a part t
 - The limit clears the longest unused first and stops once under it. It leaves one used today, clears none twice in a week, and does nothing with sizes that are not exact, on battery, or while the switch or the limit is off.
 - Turning the limit off during a sweep stops it before the next worktree.
 
+## Low disk warning
+
+A computer that runs out of space fails builds, and Threadlines can no longer save. Nothing said so before it happened, because a drive's free space only shows to someone who opens Fleet.
+
+### When
+
+| A drive is             | Below, whichever is less  | On 256 GB | On 512 GB and up |
+| ---------------------- | ------------------------- | --------- | ---------------- |
+| `low` on space         | 5% of the drive, or 25 GB | 12.8 GB   | 25 GB            |
+| `full`, almost no room | 1% of the drive, or 5 GB  | 2.6 GB    | 5 GB             |
+
+Only drives Threadlines and its agents write to count: the system drive, and those with the home folder, Threadlines' data, a project, or the worktrees, including those of threads that are still on an older worktree drive. A full drive of films is nobody's problem.
+
+Which drive a folder is on comes from its path, with links followed. Each folder is asked about once, for at most a second, because a network drive that is gone never answers. After two such folders no more are asked about, since each keeps one of Node's few file threads busy, and the rest count for the drive their path names. Bind mounts on Linux are not seen through.
+
+macOS counts space it can free by itself, such as old snapshots, as used. When the start-up drive looks low, or has warned, the server also asks macOS how much it would make available, and goes by the larger number. It takes a tenth of a second.
+
+### How often
+
+Each drive warns once for each level. It can warn again once the free space was above one and a half times the limit, so a drive that hovers around the limit stays quiet. What the user saw about `full` covers `low` too. The server keeps this in `state/storage/low-space.json`, so a restart repeats nothing. A full drive may refuse to save that file, so every later reading tries again.
+
+The server looks every 5 minutes, and whenever something else reads the free space: a list on screen, a scan, the end of a clear. A look reads one number for each drive. On Windows it reuses the list of drives for an hour, so it doesn't start PowerShell each time. A drive added in between is seen within the hour, or when someone looks at Fleet.
+
+### What the user sees
+
+- **In every open window** connected to that computer, one notice that stays: "Home PC is low on space", "18 GB free on C:.", with **Review**, which opens its Storage page. It names every drive of that computer that is low. A window nobody is looking at also gives a system notification, once for each warning, where the system already allows those.
+- **On the phone**, one alert with the same words that opens the same page. It follows the phone's "Needs you" switch and "Quiet while I'm at a computer", so it needs no new switch and no change to the relay.
+- **On Fleet and the Storage page**, the free space is amber while the drive is low. That stays after the notice is closed.
+
+Closing the notice, or opening the Storage page, on any device closes it on all of them, and a phone that was not told yet is not told anymore. A swipe and Escape close it too. The notice also goes away when there is room again, and while its computer is not connected.
+
+A Storage page that was already open can show an older reading. It counts as seen only when it shows the drive as low itself. Until then the notice appears there too.
+
+There is no setting to turn it off. A drive warns at most twice until there is room again.
+
+### Server
+
+- `storage/lowSpace.ts`: the limits and what each reading changes. Pure.
+- `storage/LowSpaceWatch.ts`: `take(drives)` for every reading of the free space, `changes`, `markSeen(ids)` and `start(tellPhones)` for the loop. Startup passes it `PushAlerts.sendLowSpace`, because phone alerts are built on top of the storage layer.
+- `PushAlerts.sendLowSpace` seals the alert for each phone not told yet, and returns the phones that need not be asked again. One that is quiet or could not be reached is tried again on the next look.
+- `storage.subscribeLowSpace` streams the open warnings, and `storage.markLowSpaceSeen` takes their ids. `StorageDrive` gets an optional `low`. Apps go by the `lowSpaceWarnings` capability.
+- `shared/storageText.ts`: the words, for the notice and the phone alert.
+
+### Limits
+
+- Phone alerts have the limits of those about chats. The push service keeps one for an hour, so a phone that is off for longer misses it. The notice still shows there when Threadlines is opened. If the relay's answer is lost, the next try can show the alert again. It makes no second sound within three hours.
+- An older app shows no notice. A phone with an older app still gets the alert.
+- A computer that is off or asleep doesn't warn.
+
+### Tests
+
+- A drive warns once at each level, stays quiet while it hovers, and warns again after there was room.
+- A restart repeats nothing.
+- A drive that holds nothing of Threadlines never warns, and folders on drives that never answer hold up nothing.
+- A warning someone closed while the drive was too full to save it stays closed after a restart.
+- On a Mac, space that macOS can free itself prevents the warning, and counts as room again.
+- A phone alert waits while someone is at a computer, is tried again after a failure, reaches each phone once, and is not sent after someone saw the warning.
+- The notice stays while the free space changes. Closing it, or opening a Storage page that shows the drive as low, marks it as seen.
+
 ## Order of work
 
 1. Fix the leftover worktree folders on Windows (below), because clearing depends on the same delete behaviour.

@@ -50,6 +50,7 @@ import { ContinueAtResetSweeper } from "./orchestration/Services/ContinueAtReset
 import { PullRequestAutomationWatcher } from "./orchestration/Services/PullRequestAutomationWatcher.ts";
 import { ThreadPullRequestLinker } from "./orchestration/Services/ThreadPullRequestLinker.ts";
 import { AutomaticGitFetchSupervisor } from "./vcs/AutomaticGitFetchSupervisor.ts";
+import { LowSpaceWatch } from "./storage/LowSpaceWatch.ts";
 import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeper } from "./vcs/WorktreeAutoCleanupSweeper.ts";
 import { pauseActiveThreadGoalForStop } from "./orchestration/threadGoalLifecycle.ts";
@@ -480,6 +481,7 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
   const threadPullRequestLinker = yield* ThreadPullRequestLinker;
   const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const worktreeAutoCleanupSweeper = yield* Effect.serviceOption(WorktreeAutoCleanupSweeper);
+  const lowSpaceWatch = yield* Effect.serviceOption(LowSpaceWatch);
   const automaticGitFetchSupervisor = yield* AutomaticGitFetchSupervisor;
   const sleepInhibitor = yield* SleepInhibitor;
   const projectMedia = yield* ProjectMedia;
@@ -573,6 +575,13 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
         }
         if (Option.isSome(worktreeAutoCleanupSweeper)) {
           yield* worktreeAutoCleanupSweeper.value.start().pipe(Scope.provide(reactorScope));
+        }
+        if (Option.isSome(lowSpaceWatch)) {
+          const tellPhones = Option.match(pushAlerts, {
+            onNone: () => () => Effect.succeed([]),
+            onSome: ({ sendLowSpace }) => sendLowSpace,
+          });
+          yield* lowSpaceWatch.value.start(tellPhones).pipe(Scope.provide(reactorScope));
         }
         yield* sleepInhibitor.start().pipe(Scope.provide(reactorScope));
         // Older chats' pictures for the Media tab, a little at a time.

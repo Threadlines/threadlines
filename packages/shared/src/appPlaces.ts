@@ -1399,7 +1399,8 @@ const ROWS = [
     kind: "row",
     parent: "general.alerts",
     title: "Needs you",
-    about: "An approval, a question, a plan to review or a settings change.",
+    about:
+      "An approval, a question, a plan to review, a settings change or a computer low on disk space.",
     keywords: ["approval", "question", "notifications"],
     scope: "device",
     edit: editableAlert("needs_you"),

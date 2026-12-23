@@ -737,6 +737,9 @@ export interface WsRpcClient {
     readonly run: RpcUnaryMethod<typeof WS_METHODS.storageRun>;
     readonly useDrive: RpcUnaryMethod<typeof WS_METHODS.storageUseDrive>;
     readonly movePictures: RpcUnaryMethod<typeof WS_METHODS.storageMovePictures>;
+    /** Drives that ran low, on servers reporting `lowSpaceWarnings`. */
+    readonly subscribeLowSpace: RpcStreamMethod<typeof WS_METHODS.storageSubscribeLowSpace>;
+    readonly markLowSpaceSeen: RpcUnaryMethod<typeof WS_METHODS.storageMarkLowSpaceSeen>;
   };
   /** A project's own ports in each worktree, on servers reporting `worktreePorts`. */
   readonly worktreePorts: {
@@ -1957,6 +1960,16 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.requestWithReconnectRetry(
           (client) => client[WS_METHODS.storageMovePictures](input),
           { label: WS_METHODS.storageMovePictures },
+        ),
+      subscribeLowSpace: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.storageSubscribeLowSpace]({}), listener, {
+          ...options,
+          tag: WS_METHODS.storageSubscribeLowSpace,
+        }),
+      markLowSpaceSeen: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.storageMarkLowSpaceSeen](input),
+          { label: WS_METHODS.storageMarkLowSpaceSeen },
         ),
     },
     worktreePorts: {

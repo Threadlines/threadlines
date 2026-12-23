@@ -203,6 +203,10 @@
       "types": "./src/fileAttachments.ts",
       "import": "./src/fileAttachments.ts"
     },
+    "./storageText": {
+      "types": "./src/storageText.ts",
+      "import": "./src/storageText.ts"
+    },
     "./phoneAlerts": {
       "types": "./src/phoneAlerts.ts",
       "import": "./src/phoneAlerts.ts"

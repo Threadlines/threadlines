@@ -601,7 +601,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       cancelScan,
       run,
       useDrive,
-    } satisfies Omit<StorageInsightsShape, "movePictures">;
+    } satisfies Omit<StorageInsightsShape, "movePictures" | "lowSpace" | "markLowSpaceSeen">;
   });
 
 /** Saved under its key already. */

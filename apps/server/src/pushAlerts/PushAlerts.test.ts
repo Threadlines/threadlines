@@ -286,6 +286,53 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
       ),
   );
 
+  it.effect("tells a phone about a full drive once it can, unless it was told", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { harness, pushAlerts } = yield* startedWithPhone;
+        const drive = (name: string, gigabytes: number) => ({
+          id: name,
+          name,
+          totalBytes: 1e12,
+          freeBytes: gigabytes * 1e9,
+          main: false,
+        });
+        const send = (told: ReadonlyArray<string> = []) =>
+          pushAlerts.sendLowSpace(
+            [
+              { id: "warning-1", level: "low", drive: drive("C:", 18) },
+              { id: "warning-2", level: "full", drive: drive("D:", 1.8) },
+            ],
+            new Set(told),
+          );
+        yield* pushAlerts.noteComputerActive(0);
+        assert.deepStrictEqual(yield* send(), []);
+        yield* settleMinutes(6);
+        assert.lengthOf(harness.sent, 0);
+        harness.state.outcome = "retry";
+        assert.deepStrictEqual(yield* send(), []);
+        assert.lengthOf(harness.sent, 1);
+
+        harness.state.outcome = "sent";
+        const told = yield* send();
+        assert.include(told, PHONE);
+        assert.deepStrictEqual(yield* send(told), []);
+        assert.lengthOf(harness.sent, 2);
+        const { notification } = openAlert(
+          harness.sent[0]!.payload,
+          harness.receiver.getPrivateKey(),
+          harness.auth,
+        );
+        assert.strictEqual(notification.title, "Studio Mac is almost out of space");
+        assert.include(notification.body, "1.8 GB free on D:, 18 GB free on C:.");
+        assert.strictEqual(
+          notification.navigate,
+          "https://nightly.app.threadlines.dev/fleet/env-mac/storage",
+        );
+      }),
+    ),
+  );
+
   it.effect("goes by the phone's own switch, and an older phone's silence changes nothing", () =>
     Effect.scoped(
       Effect.gen(function* () {

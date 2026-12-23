@@ -1749,6 +1749,14 @@ const StorageRpcLayer = WsStorageRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.storageUseDrive, storage.useDrive(input), aggregate),
       [WS_METHODS.storageMovePictures]: (input) =>
         observeRpcEffect(WS_METHODS.storageMovePictures, storage.movePictures(input), aggregate),
+      [WS_METHODS.storageSubscribeLowSpace]: () =>
+        observeRpcStream(WS_METHODS.storageSubscribeLowSpace, storage.lowSpace, aggregate),
+      [WS_METHODS.storageMarkLowSpaceSeen]: ({ ids }) =>
+        observeRpcEffect(
+          WS_METHODS.storageMarkLowSpaceSeen,
+          storage.markLowSpaceSeen(ids),
+          aggregate,
+        ),
     });
   }),
 );
