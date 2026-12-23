@@ -62,6 +62,7 @@ import { ProjectThreadMap, THREAD_MAP_GUTTER_X, useOpenThreadKey } from "./Proje
 import { THREAD_MAP_MIN_DRAWN_WIDTH } from "./ProjectThreadMap.logic";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { DraftLiveLine } from "./DraftLiveLine";
+import { PickUp, WhatChangedPrompt } from "./PickUp";
 import { recordFirstChatStep, starterPrompts } from "./firstChat";
 import {
   useDraftScreenNoticeLifetime,
@@ -93,6 +94,8 @@ interface DraftEmptyStateProps {
 
 /** The narrow layout's text indent, clear of the gutter line (see THREAD_MAP_GUTTER_X). */
 const NARROW_INDENT_CLASS = "group-data-[draft-narrow]/draft:ps-5";
+/** The first messages to click, between the question and the composer. */
+const STARTER_ROW_CLASS = cn("mt-3 flex flex-wrap gap-2", NARROW_INDENT_CLASS);
 const DRAFT_GUTTERS_CLASS =
   "page-gutters [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]";
 const SCROLL_FADE_PX = 20;
@@ -378,6 +381,7 @@ export function DraftEmptyState({
             {home === null && !isGeneralChat ? (
               <WorktreePickupSlot worktreePickup={worktreePickup} />
             ) : null}
+            {home !== null ? <PickUp project={isGeneralChat ? null : currentProject} /> : null}
             {map}
             {/* Where the gutter line starts when nothing above draws one (Home's rows on a phone). */}
             {home !== null ? (
@@ -479,6 +483,14 @@ export function DraftEmptyState({
             onStarter={onStarter}
             isGeneralChat={isGeneralChat}
           />
+          {home !== null ? (
+            <WhatChangedPrompt
+              project={isGeneralChat ? null : currentProject}
+              composerTarget={composerTarget}
+              className={STARTER_ROW_CLASS}
+              onStarter={onStarter}
+            />
+          ) : null}
         </div>
       </div>
     </div>
@@ -504,10 +516,7 @@ function StarterPrompts({
     return null;
   }
   return (
-    <div
-      className={cn("mt-3 flex flex-wrap gap-2", NARROW_INDENT_CLASS)}
-      data-testid="starter-prompts"
-    >
+    <div className={STARTER_ROW_CLASS} data-testid="starter-prompts">
       {starterPrompts(isGeneralChat).map(({ id, text }) => (
         <Button
           key={id}

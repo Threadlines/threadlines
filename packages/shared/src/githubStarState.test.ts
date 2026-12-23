@@ -1,3 +1,4 @@
+import { EnvironmentId, ThreadId } from "@threadlines/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@threadlines/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -79,5 +80,29 @@ describe("githubStarState", () => {
     expect(merged.githubStarPromptStatus).toBe("starred");
     expect(merged.githubStarPromptLastDay).toBe("2026-12-08");
     expect(merged.githubStarProgress).toEqual({ turnKeys: ["env:t1:turn1", "env:t1:turn2"] });
+  });
+
+  it("keeps what another window closed or finished in a new install's first steps", () => {
+    const started = {
+      startedDay: "2026-12-08",
+      environmentId: EnvironmentId.make("env"),
+      threadId: ThreadId.make("t1"),
+      lastDay: "2026-12-09",
+      done: ["answer"],
+      closed: ["list"],
+    };
+    const merged = mergeClientSettingsPatch(
+      { ...DEFAULT_CLIENT_SETTINGS, gettingStarted: started },
+      {
+        gettingStarted: {
+          ...started,
+          threadId: ThreadId.make("t2"),
+          lastDay: "2026-12-08",
+          done: ["second_agent"],
+          closed: [],
+        },
+      },
+    );
+    expect(merged.gettingStarted).toEqual({ ...started, done: ["answer", "second_agent"] });
   });
 });

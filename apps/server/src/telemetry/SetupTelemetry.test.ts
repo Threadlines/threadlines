@@ -30,6 +30,12 @@ describe("setup telemetry", () => {
       { kind: "first_chat_suggestion_clicked", suggestion: "explain_project" },
       { kind: "first_chat_message_held", reason: "notAuthenticated", otherAgentReady: true },
       { kind: "first_chat_message_failed", error: "private words" },
+      { kind: "next_steps_shown", followUp: true, secondAgent: "ask", agent: "private" },
+      { kind: "next_steps_clicked", action: "ask_agent", prompt: "private words" },
+      { kind: "next_steps_list_step_done", step: "second_agent" },
+      { kind: "next_steps_list_closed" },
+      { kind: "pick_up_shown", threads: 2, titles: ["private words"] },
+      { kind: "pick_up_clicked", action: "review", title: "private words" },
     ]) {
       const input = decode({ ...event, path: "/private", repo: "secret" });
       const extra = { ...input, account: "secret" };
@@ -46,6 +52,12 @@ describe("setup telemetry", () => {
       ["first_chat.suggestion_clicked", { suggestion: "explain_project" }],
       ["first_chat.message_held", { reason: "notAuthenticated", otherAgentReady: true }],
       ["first_chat.message_failed"],
+      ["next_steps.shown", { followUp: true, secondAgent: "ask" }],
+      ["next_steps.clicked", { action: "ask_agent" }],
+      ["next_steps.list_step_done", { step: "second_agent" }],
+      ["next_steps.list_closed"],
+      ["pick_up.shown", { threads: 2 }],
+      ["pick_up.clicked", { action: "review" }],
     ]);
   });
   it("rejects free text and mistyped fields", () => {

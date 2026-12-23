@@ -50,6 +50,18 @@ Threadlines sends product and reliability events such as:
   agent isn't installed or signed in, and whether another agent was ready
   (`first_chat.message_held`), and that a message couldn't be sent
   (`first_chat.message_failed`). Never what you typed or the error text;
+- which first steps a new install takes, for two weeks after its first message:
+  that a next step was shown under an answer (`next_steps.shown`, with whether it
+  had a follow-up and whether it could `ask` a second agent, `add` one, or
+  `none`) and what you clicked (`next_steps.clicked`: `follow_up`, `ask_agent`,
+  `add_agent` or `close`), which item of the Getting started list you finished
+  (`next_steps.list_step_done`: `answer`, `second_agent`, `another_thread` or
+  `phone`) or that you closed the list (`next_steps.list_closed`), and on a later
+  day, that "Pick up where you left off" was shown (`pick_up.shown`, with how many
+  threads it listed) and which button you clicked there, on the "What changed"
+  suggestion or on the morning tip (`pick_up.clicked`: `reply`, `review`,
+  `continue`, `open`, `what_changed`, `set_up_schedule` or `close_schedule`).
+  Never a thread's title, a message, or the name of an agent or project;
 - What's new: when the notice after an update is shown
   (`whats_new.notice_shown`), when the What's new window opens
   (`whats_new.opened`) and from where (`notice`, `settings`,

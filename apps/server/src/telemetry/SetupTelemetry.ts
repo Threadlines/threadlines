@@ -43,5 +43,20 @@ export function recordSetupEvent(analytics: AnalyticsServiceShape, event: SetupT
       });
     case "first_chat_message_failed":
       return analytics.record("first_chat.message_failed");
+    case "next_steps_shown":
+      return analytics.record("next_steps.shown", {
+        followUp: event.followUp,
+        secondAgent: event.secondAgent,
+      });
+    case "next_steps_clicked":
+      return analytics.record("next_steps.clicked", { action: event.action });
+    case "next_steps_list_step_done":
+      return analytics.record("next_steps.list_step_done", { step: event.step });
+    case "next_steps_list_closed":
+      return analytics.record("next_steps.list_closed");
+    case "pick_up_shown":
+      return analytics.record("pick_up.shown", { threads: event.threads });
+    case "pick_up_clicked":
+      return analytics.record("pick_up.clicked", { action: event.action });
   }
 }
