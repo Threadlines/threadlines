@@ -255,6 +255,21 @@ export const APP_COMMANDS = {
       "jira",
     ],
   },
+  "navigate.ci": {
+    title: "Open CI",
+    group: "goTo",
+    keywords: [
+      "ci",
+      "github actions",
+      "actions",
+      "workflow runs",
+      "run workflow",
+      "builds",
+      "nightly",
+      "release",
+      "failed run",
+    ],
+  },
   "thread.pullRequest": {
     title: "Open pull request",
     group: "panels",

@@ -36,7 +36,7 @@ import { useSettings } from "../hooks/useSettings";
 import {
   gitWorkingTreeDiffQueryOptions,
   invalidateGitWorkingTreeDiffQueries,
-} from "../lib/gitReactQuery";
+} from "../lib/gitQueryBasics";
 import {
   RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY,
   draftRightPanelStateKey,

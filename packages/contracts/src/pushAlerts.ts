@@ -25,6 +25,11 @@ export const PushRegisterInput = Schema.Struct({
    * An older phone leaves it out: the computer keeps what it has, else on.
    */
   quietAtComputer: Schema.optional(Schema.Boolean),
+  /**
+   * This phone's app has the CI page, so an alert about a failed run may open
+   * it there. An older phone leaves it out and its alerts open the app itself.
+   */
+  opensCi: Schema.optional(Schema.Boolean),
 });
 export type PushRegisterInput = typeof PushRegisterInput.Type;
 

@@ -100,6 +100,22 @@ import type {
   JiraCredentialsSaveInput,
 } from "./issue.ts";
 import type {
+  CiAlertsSnapshot,
+  CiAlertsUpdateInput,
+  CiDispatchInput,
+  CiDispatchResult,
+  CiJobLog,
+  CiJobLogInput,
+  CiRepositoriesResult,
+  CiRunActionInput,
+  CiRunDetail,
+  CiRunInput,
+  CiRunsInput,
+  CiRunsResult,
+  CiWorkflowsInput,
+  CiWorkflowsResult,
+} from "./ci.ts";
+import type {
   PullRequestActionInput,
   PullRequestActionResult,
   PullRequestActivity,
@@ -2895,6 +2911,16 @@ export interface EnvironmentApi {
     jiraStatus: () => Promise<JiraAuthStatusResult>;
     jiraSaveCredentials: (input: JiraCredentialsSaveInput) => Promise<JiraAuthStatusResult>;
     jiraClearCredentials: (input: JiraCredentialsClearInput) => Promise<JiraAuthStatusResult>;
+  };
+  ci: {
+    repositories: () => Promise<CiRepositoriesResult>;
+    runs: (input: CiRunsInput) => Promise<CiRunsResult>;
+    run: (input: CiRunInput) => Promise<CiRunDetail>;
+    jobLog: (input: CiJobLogInput) => Promise<CiJobLog>;
+    workflows: (input: CiWorkflowsInput) => Promise<CiWorkflowsResult>;
+    dispatch: (input: CiDispatchInput) => Promise<CiDispatchResult>;
+    runAction: (input: CiRunActionInput) => Promise<void>;
+    updateAlerts: (input: CiAlertsUpdateInput) => Promise<CiAlertsSnapshot>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;

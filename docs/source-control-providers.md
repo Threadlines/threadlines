@@ -128,6 +128,14 @@ Threadlines supports Jujutsu (`jj` v0.22+) for pure `.jj` repositories, secondar
 - **Create pull requests with a preview.** **New PR** in the Source tab opens a preview dialog before pushing or creating the request. You can edit the generated title and body, pick from repository templates (`.github/`, `.gitlab/merge_request_templates/`, `.azuredevops/pull_request_template.md`, `.gitea/`, `.forgejo/`, or Bitbucket Cloud's `.bitbucket/pull_request_template.md` from the source branch with fallback to the target branch, plus `.bitbucket/`, root, and `docs/` template choices in Threadlines; Bitbucket's web-only repository default description setting has no public REST API), confirm the target branch, and toggle **Draft** (remembered per repository). **Repository conventions** writing style samples recent merged PRs or MRs across all five hosts.
 - **Review code.** Open the **Pull Requests** view to browse and review PRs across projects. Use **Review changes** or right-click a commit in the Source tab to start a review thread with any enabled provider and model, or set a standing reviewer under **Default code review agent**.
 
+## CI runs and failure alerts
+
+The **CI** page shows GitHub Actions runs from your projects on every connected computer. It supports GitHub and GitHub Enterprise Server through the `gh` sign-in on each computer. Other hosts are not supported yet.
+
+- **Runs.** Open a run to see its jobs, their current steps, and the logs of finished steps. A job's log is available once that job finishes.
+- **Actions.** With write access to the repository, you can start a workflow that has a `workflow_dispatch` trigger, cancel a run, and re-run its failed jobs or all of them.
+- **Failure alerts.** Threadlines alerts you when a workflow goes from passing to failing on the default branch or in a release, and at most once every 12 hours while it keeps failing. Each repository has its own switch on the CI page, on by default only for repositories you administer. The choice applies to all your connected computers. Pull request and merge queue runs do not alert.
+
 ## Per-project overrides and Fleet management
 
 - **Per-project overrides.** Use the scope picker at the top of the three Code tabs (**Source Control**, **Commits & pull requests** and **Worktrees**) to switch from computer defaults to an individual project. Projects inherit computer defaults for commits, branch naming, worktree base branch, PR automation, writing style, and Agent Git rules until you override a field. Reset individual overrides or click **Reset all** to inherit everything again.

@@ -53,6 +53,7 @@ export const DESTINATION_LISTS: Record<NavigationDestinationId, DestinationList 
   terminals: null,
   "pull-requests": null,
   issues: null,
+  ci: null,
   fleet: { body: FleetComputersList.Component, inPhoneSheet: true },
   scheduled: { body: ScheduledTasksList.Component, inPhoneSheet: true },
   usage: null,

@@ -1,0 +1,553 @@
+import type { CiRunsFilter } from "@threadlines/contracts";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { PlayIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { useIsMobile, useMediaQuery } from "../../hooks/useMediaQuery";
+import { markCiFailuresSeen, useCiFailures } from "../../lib/ciAlerts";
+import {
+  ciErrorText,
+  ciRunsQueryOptions,
+  isCiSignInError,
+  useCiRepositories,
+} from "../../lib/ciReactQuery";
+import { usePageAttended } from "../../lib/pageAttention";
+import { cn } from "../../lib/utils";
+import { glassPage } from "../../theme/glassPage";
+import { PageTitlebar } from "../PageTitlebar";
+import { TEXT_BUTTON_CLASS } from "../pull-requests/pullRequestPresentation";
+import { Button } from "../ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
+import { PageTabButton, pageTabId } from "../ui/page-tabs";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { CiAlertsMenu } from "./CiAlertsMenu";
+import { CiRunList, CiRunListSkeleton } from "./CiRunList";
+import { CiPanelFrame, CiRunPanel, CiRunSkeleton } from "./CiRunPanel";
+import { CiSignIn } from "./CiSignIn";
+import { CiWorkflowsPanel } from "./CiWorkflowsPanel";
+import { ciRepositoryLabels, type CiRunRow } from "./ci.logic";
+import { ciRepositoryKey, type CiRunSelection } from "./ciRoute.logic";
+
+const TABS = [
+  { filter: "all", label: "All", empty: "No runs yet." },
+  { filter: "pull-requests", label: "Pull requests", empty: "No pull request runs." },
+  { filter: "main", label: "Main and releases", empty: "No main or release runs." },
+] as const satisfies readonly { filter: CiRunsFilter; label: string; empty: string }[];
+
+const LIST_PANEL_ID = "ci-list";
+const ALL_PROJECTS = "";
+/** How long the list says a workflow started, when it can't open the run itself. */
+const STARTED_NOTE_MS = 30_000;
+
+/** The GitHub Actions runs of every project on every connected computer. */
+export function CiView({
+  filter,
+  project,
+  selection,
+  isStarting,
+  onFilterChange,
+  onProjectChange,
+  onSelectionChange,
+  onStartingChange,
+}: {
+  readonly filter: CiRunsFilter;
+  /** A repository key off the address; null shows every project. */
+  readonly project: string | null;
+  readonly selection: CiRunSelection | null;
+  /** Run a workflow is open. */
+  readonly isStarting: boolean;
+  readonly onFilterChange: (filter: CiRunsFilter) => void;
+  readonly onProjectChange: (project: string | null) => void;
+  readonly onSelectionChange: (selection: CiRunSelection | null) => void;
+  readonly onStartingChange: (isStarting: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const attended = usePageAttended();
+  const { environments, repositories, failures, isPending, retry } = useCiRepositories();
+  const labels = ciRepositoryLabels(repositories);
+  const chosen = repositories.find((entry) => entry.key === project) ?? null;
+  const shown = chosen ? [chosen] : repositories;
+
+  const hasDetail = selection !== null || isStarting;
+  const isMobile = useIsMobile();
+  const showsBoth = useMediaQuery("lg");
+  // Behind an open run on a phone the list is not on screen, so it isn't read either.
+  const listShown = showsBoth || !hasDetail;
+
+  // Older pages belong to the list they were asked for.
+  const pagesFor = `${filter} ${shown.map((entry) => entry.key).join(" ")}`;
+  const [older, setOlder] = useState({ pagesFor, pages: 1 });
+  const pages = older.pagesFor === pagesFor && shown.length === 1 ? older.pages : 1;
+
+  const results = useQueries({
+    queries: shown.map((repository) =>
+      ciRunsQueryOptions({
+        repository,
+        filter,
+        pages,
+        repositoryCount: shown.length,
+        enabled: listShown,
+        queryClient,
+      }),
+    ),
+  });
+  const rows: readonly CiRunRow[] = shown.flatMap(({ key }, index) => {
+    const answer = results[index]?.data;
+    return (answer?.runs ?? []).map((run) => ({
+      repositoryKey: key,
+      environmentId: answer!.source.environmentId,
+      run,
+    }));
+  });
+  const runFailures = shown.flatMap((repository, index) => {
+    const error = results[index]?.error;
+    return error ? [{ repository, error }] : [];
+  });
+  const answered = results.filter((result) => result.data !== undefined);
+  const canStart = answered.some((result) => result.data!.access.canWrite);
+  // One that said no is left out; one that has not answered may still say yes.
+  const startable = shown.filter(
+    (_entry, index) => results[index]?.data?.access.canWrite !== false,
+  );
+
+  // Which rows a press of the user's own opened: only then does the cursor follow.
+  const [pressedRunId, setPressedRunId] = useState<string | null>(null);
+  const [startedRunId, setStartedRunId] = useState<string | null>(null);
+  const [startedName, setStartedName] = useState<string | null>(null);
+  useEffect(() => {
+    if (startedName === null) return;
+    const timer = setTimeout(() => setStartedName(null), STARTED_NOTE_MS);
+    return () => clearTimeout(timer);
+  }, [startedName]);
+
+  // What opened the detail gets the cursor back: the row, which stops saying
+  // it is current by then, or the button, which a phone draws anew.
+  const refocus = useRef<(() => HTMLElement | null) | null>(null);
+  const closeDetail = () => {
+    const row = document.querySelector<HTMLElement>(
+      '[data-testid="ci-run-row"][aria-current="true"]',
+    );
+    refocus.current = () =>
+      isStarting ? document.querySelector<HTMLElement>('[data-testid="ci-start-open"]') : row;
+    setPressedRunId(null);
+    if (isStarting) onStartingChange(false);
+    else onSelectionChange(null);
+  };
+  useEffect(() => {
+    if (hasDetail) return;
+    refocus.current?.()?.focus();
+    refocus.current = null;
+  }, [hasDetail]);
+
+  const closeRef = useRef(closeDetail);
+  useEffect(() => {
+    closeRef.current = closeDetail;
+  });
+  useEffect(() => {
+    if (!hasDetail) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      // Something on top closes itself first, and a field being typed in keeps its words.
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+        )
+      ) {
+        return;
+      }
+      if (event.target instanceof HTMLElement && event.target.matches("input, textarea")) return;
+      closeRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasDetail]);
+
+  // Looking at a failure, open or in the list, is what takes its dot away.
+  const selectionKey = selection ? ciRepositoryKey(selection) : null;
+  const seenNow = useCiFailures()
+    .filter((failure) => {
+      if (failure.seen || !attended) return false;
+      const key = ciRepositoryKey(failure);
+      return (
+        (selection !== null && key === selectionKey && failure.runId === selection.runId) ||
+        (listShown && rows.some((row) => row.repositoryKey === key && row.run.id === failure.runId))
+      );
+    })
+    .map((failure) => failure.id)
+    .join("\n");
+  useEffect(() => {
+    if (seenNow !== "") markCiFailuresSeen(seenNow.split("\n"));
+  }, [seenNow]);
+
+  const retryAll = () => {
+    retry();
+    for (const result of results) if (result.isError) void result.refetch();
+  };
+  const lastRunAt = new Map<string, string>();
+  for (const { run } of rows) {
+    const known = lastRunAt.get(run.workflowId);
+    if (known === undefined || run.updatedAt > known) lastRunAt.set(run.workflowId, run.updatedAt);
+  }
+
+  const activeTab = TABS.find((tab) => tab.filter === filter) ?? TABS[0];
+  // Every computer or every repository failed, so the page says so itself.
+  const isUnavailable =
+    rows.length === 0 &&
+    answered.length === 0 &&
+    (shown.length > 0 ? runFailures.length === shown.length : failures.length > 0 && !isPending);
+  const needsSignIn =
+    isUnavailable &&
+    runFailures.length > 0 &&
+    runFailures.every(({ error }) => isCiSignInError(error));
+
+  const body = (() => {
+    if (environments.length === 0) {
+      return <CiEmpty text="CI needs a newer Threadlines server." />;
+    }
+    if (needsSignIn) return <CiSignIn error={runFailures[0]!.error} />;
+    if (isUnavailable) {
+      const reasons = [
+        ...runFailures.map(({ error }) => ciErrorText(error)),
+        ...failures.map(({ message }) => message),
+      ];
+      return (
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>Couldn't load runs</EmptyTitle>
+            <EmptyDescription className="wrap-anywhere">{reasons[0]}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button variant="outline" size="sm" onClick={retryAll}>
+              Try again
+            </Button>
+          </EmptyContent>
+        </Empty>
+      );
+    }
+    if (rows.length === 0 && (isPending || results.some((result) => result.isLoading))) {
+      return <CiRunListSkeleton />;
+    }
+    if (repositories.length === 0) {
+      return <CiEmpty text="Add a GitHub project to see its runs." />;
+    }
+    if (rows.length === 0) return <CiEmpty text={activeTab.empty} />;
+    const [only] = results;
+    return (
+      <CiRunList
+        rows={rows}
+        repositoryLabels={labels}
+        showsRepository={shown.length > 1}
+        selectedRow={selection ? { repositoryKey: selectionKey!, runId: selection.runId } : null}
+        onSelect={({ repositoryKey, run }) => {
+          const repository = repositories.find((entry) => entry.key === repositoryKey);
+          if (!repository) return;
+          setPressedRunId(run.id);
+          onSelectionChange({
+            host: repository.host,
+            repository: repository.repository,
+            runId: run.id,
+          });
+        }}
+        older={
+          shown.length === 1 &&
+          (only?.data?.hasMore === true || (pages > 1 && only?.isPlaceholderData))
+            ? {
+                isLoading: only?.isPlaceholderData === true,
+                load: () => setOlder({ pagesFor, pages: pages + 1 }),
+              }
+            : null
+        }
+      />
+    );
+  })();
+
+  const controls = (
+    <div className="ms-auto flex shrink-0 items-center gap-1.5">
+      <CiAlertsMenu />
+      {canStart ? (
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="ci-start-open"
+          onClick={() => {
+            setStartedName(null);
+            onStartingChange(true);
+          }}
+        >
+          <PlayIcon className="size-3.5" />
+          Run a workflow
+        </Button>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col" data-testid="ci-view">
+      <PageTitlebar label="CI">{isMobile && !hasDetail ? controls : null}</PageTitlebar>
+      <div className="flex min-h-0 min-w-0 flex-1">
+        <div
+          {...glassPage.content}
+          className={cn(
+            "min-h-0 min-w-0 flex-1 overflow-y-auto",
+            hasDetail
+              ? "hidden lg:block lg:w-[400px] lg:flex-none lg:border-r lg:border-border"
+              : "page-gutters",
+          )}
+        >
+          <div
+            {...glassPage.column}
+            className={cn(
+              "mx-auto flex min-h-full w-full flex-col py-6 desktop:py-8",
+              hasDetail ? "px-4" : "max-w-3xl px-4 sm:px-6",
+            )}
+          >
+            {/* On a phone the strip above has the name and the controls. */}
+            {isMobile ? null : (
+              <div className="flex items-center gap-2">
+                <h1 className="min-w-0 flex-1 text-lg font-medium tracking-tight">CI</h1>
+                {controls}
+              </div>
+            )}
+
+            {environments.length > 0 ? (
+              <div
+                role="tablist"
+                aria-label="Runs"
+                className="mt-5 flex items-end gap-5 border-b border-border max-[340px]:gap-1.5! phone:mt-0 phone:gap-3 [&>button]:whitespace-nowrap"
+              >
+                {TABS.map((tab) => (
+                  <PageTabButton
+                    key={tab.filter}
+                    label={tab.label}
+                    active={filter === tab.filter}
+                    panelId={LIST_PANEL_ID}
+                    onClick={() => onFilterChange(tab.filter)}
+                  />
+                ))}
+              </div>
+            ) : null}
+            {repositories.length > 1 ? (
+              <Select
+                value={chosen?.key ?? ALL_PROJECTS}
+                onValueChange={(value) => onProjectChange(value === ALL_PROJECTS ? null : value)}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="mt-4 w-auto max-w-full min-w-0 self-start"
+                  aria-label="Project"
+                >
+                  <SelectValue>{chosen ? labels.get(chosen.key) : "All projects"}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  <SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
+                  {repositories.map((entry) => (
+                    <SelectItem key={entry.key} value={entry.key}>
+                      {labels.get(entry.key)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            ) : null}
+
+            {startedName === null ? null : (
+              <p role="status" className="mt-4 text-xs wrap-anywhere text-muted-foreground">
+                {startedName} started. Its run appears here in a moment.
+              </p>
+            )}
+            {isUnavailable ? null : (
+              <CiNotice
+                problems={[
+                  ...runFailures.map(({ repository, error }) => ({
+                    kind: "project" as const,
+                    key: repository.key,
+                    name: labels.get(repository.key) ?? repository.repository,
+                    text: ciErrorText(error),
+                  })),
+                  ...failures.map(({ environmentId, label, message }) => ({
+                    kind: "computer" as const,
+                    key: environmentId,
+                    name: label,
+                    text: message,
+                  })),
+                ]}
+                onRetry={retryAll}
+              />
+            )}
+
+            <div
+              id={LIST_PANEL_ID}
+              role="tabpanel"
+              className="flex flex-1 flex-col"
+              aria-labelledby={pageTabId(LIST_PANEL_ID, activeTab.label)}
+            >
+              {body}
+            </div>
+          </div>
+        </div>
+
+        {hasDetail ? (
+          <div {...glassPage.content} className="page-gutters min-h-0 min-w-0 flex-1">
+            {isStarting ? (
+              <CiPanelFrame name="" onClose={closeDetail}>
+                <h2 className="mt-1 mb-4 text-base leading-snug font-semibold">Run a workflow</h2>
+                {isPending ? (
+                  <CiRunSkeleton label="Loading projects" />
+                ) : startable.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    You need write access to a repository to start its workflows.
+                  </p>
+                ) : (
+                  <CiWorkflowsPanel
+                    repositories={startable}
+                    repositoryLabels={labels}
+                    initialRepositoryKey={chosen?.key ?? null}
+                    lastRunAt={lastRunAt}
+                    onStarted={({ repository, workflowName, runId }) => {
+                      if (runId === null) {
+                        setStartedName(workflowName);
+                        onStartingChange(false);
+                        return;
+                      }
+                      setStartedRunId(runId);
+                      setPressedRunId(runId);
+                      onSelectionChange({
+                        host: repository.host,
+                        repository: repository.repository,
+                        runId,
+                      });
+                    }}
+                  />
+                )}
+              </CiPanelFrame>
+            ) : selection ? (
+              <CiSelectedRun
+                key={`${selectionKey} ${selection.runId}`}
+                selection={selection}
+                repository={repositories.find((entry) => entry.key === selectionKey) ?? null}
+                isPending={isPending}
+                isUnsure={environments.length === 0 || failures.length > 0}
+                justStarted={selection.runId === startedRunId}
+                autoFocusTitle={selection.runId === pressedRunId}
+                onClose={closeDetail}
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** The run the address names, which may be in a repository no connected computer has. */
+function CiSelectedRun({
+  selection,
+  repository,
+  isPending,
+  isUnsure,
+  ...panel
+}: {
+  readonly selection: CiRunSelection;
+  readonly repository: Parameters<typeof CiRunPanel>[0]["repository"] | null;
+  readonly isPending: boolean;
+  /** A computer that may have the repository can't be asked now. */
+  readonly isUnsure: boolean;
+} & Pick<Parameters<typeof CiRunPanel>[0], "justStarted" | "autoFocusTitle" | "onClose">) {
+  if (repository) {
+    return (
+      <CiRunPanel
+        repository={repository}
+        repositoryName={repository.repository}
+        runId={selection.runId}
+        {...panel}
+      />
+    );
+  }
+  return (
+    <CiPanelFrame name={selection.repository} onClose={panel.onClose}>
+      {isPending ? (
+        <CiRunSkeleton label="Loading run" />
+      ) : (
+        <CiEmpty
+          text={
+            isUnsure
+              ? `Couldn't reach a computer with ${selection.repository}. Check that it's connected.`
+              : `No connected computer has a project for ${selection.repository}. Add it, or connect the computer that has it.`
+          }
+        />
+      )}
+    </CiPanelFrame>
+  );
+}
+
+function CiEmpty({ text }: { readonly text: string }) {
+  return (
+    <Empty>
+      <EmptyHeader>
+        <EmptyDescription className="wrap-anywhere">{text}</EmptyDescription>
+      </EmptyHeader>
+    </Empty>
+  );
+}
+
+function ciProblemCount(problems: readonly { readonly kind: "project" | "computer" }[]): string {
+  return (["project", "computer"] as const)
+    .flatMap((kind) => {
+      const count = problems.filter((problem) => problem.kind === kind).length;
+      return count === 0 ? [] : [`${count} ${kind}${count === 1 ? "" : "s"}`];
+    })
+    .join(" and ");
+}
+
+/** What could not be read, above everything that could. */
+function CiNotice({
+  problems,
+  onRetry,
+}: {
+  readonly problems: readonly {
+    readonly kind: "project" | "computer";
+    readonly key: string;
+    readonly name: string;
+    readonly text: string;
+  }[];
+  readonly onRetry: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (problems.length === 0) return null;
+  const [first] = problems;
+  return (
+    <div className="mt-4 text-xs text-muted-foreground" data-testid="ci-notice">
+      <div className="flex items-baseline gap-3">
+        {problems.length === 1 ? (
+          <span className="min-w-0 wrap-anywhere">
+            Couldn't load {first!.name}: {first!.text}
+          </span>
+        ) : (
+          <button
+            type="button"
+            className={cn(TEXT_BUTTON_CLASS, "underline decoration-dotted underline-offset-2")}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            Couldn't load {ciProblemCount(problems)}
+          </button>
+        )}
+        <button
+          type="button"
+          className={cn(TEXT_BUTTON_CLASS, "shrink-0 underline underline-offset-2")}
+          onClick={onRetry}
+        >
+          Try again
+        </button>
+      </div>
+      {expanded && problems.length > 1 ? (
+        <ul className="mt-1.5 flex flex-col gap-1">
+          {problems.map((problem) => (
+            <li key={problem.key} className="wrap-anywhere">
+              {problem.name}: {problem.text}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}

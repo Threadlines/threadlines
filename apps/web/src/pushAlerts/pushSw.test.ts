@@ -37,6 +37,8 @@ function loadPushSw(options?: {
     readonly data?: Record<string, unknown>;
   }>;
   readonly windows?: MockWindowClient[];
+  /** The browser's own storage, which outlives a worker. */
+  readonly caches?: unknown;
 }) {
   const listeners = new Map<string, (event: Record<string, unknown>) => void>();
   const showNotification = vi.fn<
@@ -59,6 +61,7 @@ function loadPushSw(options?: {
       openWindow,
     },
     skipWaiting: vi.fn(),
+    caches: options?.caches,
     addEventListener: (type: string, handler: (event: Record<string, unknown>) => void) => {
       listeners.set(type, handler);
     },
@@ -67,6 +70,8 @@ function loadPushSw(options?: {
   vm.runInNewContext(PUSH_SW_SOURCE, {
     self: selfObj,
     URL,
+    Date,
+    Response,
     MessageChannel: class extends MessageChannel {
       constructor() {
         super();
@@ -178,6 +183,62 @@ describe("push-sw.js", () => {
         alertId: "alert-1",
       },
     });
+  });
+
+  it("makes a sound once for an alert several computers send, for three hours, across worker restarts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-23T12:00:00Z") });
+    try {
+      const stored = new Set<string>();
+      const caches = {
+        open: async () => ({
+          keys: async () => [...stored].map((url) => ({ url })),
+          put: async (url: string) => void stored.add(url),
+          delete: async (request: { url: string }) => stored.delete(request.url),
+        }),
+      };
+      const silent = async (
+        notification: { readonly alertId: string; readonly once?: boolean },
+        storage: unknown = caches,
+      ) => {
+        // Each push finds a new worker, and the last alert already dismissed.
+        const sw = loadPushSw({ caches: storage });
+        await sw.dispatch("push", {
+          data: {
+            json: () => ({
+              notification: {
+                title: "Release failed",
+                body: "owner/repo",
+                navigate: "https://app.threadlines.dev/ci/github.com/owner/repo/1",
+                ...notification,
+              },
+            }),
+          },
+        });
+        expect(sw.showNotification).toHaveBeenCalledOnce();
+        return sw.showNotification.mock.calls[0]![1]?.silent === true;
+      };
+
+      const failure = { alertId: "failure-1", once: true };
+      expect(await silent(failure)).toBe(false);
+      vi.setSystemTime(Date.parse("2026-12-23T14:00:00Z"));
+      expect(await silent(failure)).toBe(true);
+      expect(await silent({ alertId: "failure-2", once: true })).toBe(false);
+      // A thread's alert keeps to its own rules and leaves nothing behind.
+      expect(await silent({ alertId: "failure-1" })).toBe(false);
+      expect(stored.size).toBe(2);
+
+      vi.setSystemTime(Date.parse("2026-12-23T15:30:00Z"));
+      expect(await silent(failure)).toBe(false);
+      expect(stored.size).toBe(2);
+
+      // Storage that fails or never answers doesn't keep the alert back.
+      const broken = { open: () => Promise.reject(new Error("no storage")) };
+      expect(await silent(failure, broken)).toBe(false);
+      expect(await silent(failure, { open: () => new Promise(() => undefined) })).toBe(false);
+      expect(await silent(failure, null)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("switches an open web app to the alert's thread via postMessage without reloading, even if focus() rejects", async () => {

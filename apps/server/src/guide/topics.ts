@@ -662,6 +662,30 @@ Switch between Maintained (every repository or project you can write to, includi
 A blue dot on the Issues icon marks new open issues or comments on local workspace repositories. Opening Issues clears the dot across your connected devices until newer activity arrives. Connect or remove Jira Cloud sites in {place:sourceControl.issueTrackers} using your *.atlassian.net site, email, and an Atlassian API token (classic or scoped).`,
   },
   {
+    id: "ci",
+    title: "CI",
+    keywords: [
+      "ci",
+      "github actions",
+      "actions",
+      "workflow run",
+      "run workflow",
+      "build",
+      "nightly",
+      "release",
+      "failed run",
+      "failure alert",
+      "re-run",
+      "cancel run",
+      "log",
+    ],
+    body: `{place:ci}, beside Issues in the left bar, shows GitHub Actions runs from your projects on every connected computer, newest first, with what is running at the top. It covers GitHub and GitHub Enterprise Server only.
+
+Open a run to see its jobs, the step each one is on, and the logs of finished steps. GitHub gives out a job's log only once that job finishes, so a running job shows its step and timer, not live output. With write access to the repository you can cancel a run, re-run its failed jobs or all of them, and start any workflow that can run manually, with its own inputs and a branch or tag. A failed run can go to an agent as a draft in a new thread; nothing is sent until you send it.
+
+Threadlines can tell you when a run fails on the default branch or in a release. Each repository has its own switch for this on {place:ci}, on by default only for repositories you administer, and it applies on all your connected computers. You get an alert when a workflow goes from passing to failing, and at most one every 12 hours while it keeps failing: a notice in the app, a system notification when you aren't looking at the window, and an alert on phones that have {place:general.alertFailed} on. A blue dot on the CI icon stays until you've looked at the failure or a later run passes. Pull request and merge queue runs don't alert here.`,
+  },
+  {
     id: "pages-and-command-requests",
     title: "Agent pages and command requests",
     keywords: ["page", "chart", "diagram", "mockup", "run command", "card", "artifact"],

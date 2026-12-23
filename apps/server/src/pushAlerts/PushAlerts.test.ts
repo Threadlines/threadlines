@@ -9,7 +9,9 @@ import {
   EventId,
   type OrchestrationEvent,
   type OrchestrationThread,
+  ProjectId,
   type RelayDeviceAlertInput,
+  type RelayDeviceAlertOutcome,
   ThreadId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
@@ -28,7 +30,7 @@ import { OrchestrationEngineService } from "../orchestration/Services/Orchestrat
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { RelayHost } from "../relay/RelayHost.ts";
-import { PushAlerts, PushAlertsLive } from "./PushAlerts.ts";
+import { PushAlerts, PushAlertsLive, type PushNoticeResult } from "./PushAlerts.ts";
 import { FINISHED_HOLD_MS } from "./pushAlertRules.ts";
 import { makePushPresence } from "./pushPresence.ts";
 
@@ -69,6 +71,7 @@ function openAlert(body: string, receiverPrivateKey: Buffer, auth: Buffer) {
       readonly body: string;
       readonly navigate: string;
       readonly alertId?: string | undefined;
+      readonly once?: boolean | undefined;
     };
   };
 }
@@ -108,6 +111,7 @@ const makeHarness = Effect.gen(function* () {
     phoneActive: true,
     failReads: 0,
     projectMuted: false,
+    outcome: "sent" as RelayDeviceAlertOutcome,
     linkRows: [] as Array<Partial<LinkRequestRow>>,
   };
   const receiver = createECDH("prime256v1");
@@ -144,7 +148,7 @@ const makeHarness = Effect.gen(function* () {
             Effect.sync(() => {
               sent.push(input);
               sentDevices.push(deviceId);
-              return { outcome: "sent" as const };
+              return { outcome: state.outcome };
             }),
         }),
         Layer.mock(LinkRequestRepository)({
@@ -442,6 +446,83 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
         yield* askForApproval("request-3");
         yield* settle();
         assert.strictEqual(harness.sent.length, 1);
+      }),
+    ),
+  );
+
+  it.effect("sends a notice about no thread by the same rules, and opens CI only where it is", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { harness, pushAlerts, register } = yield* startedWithPhone;
+        const send = (settled: ReadonlyArray<string> = []) =>
+          Effect.gen(function* () {
+            harness.sent.length = 0;
+            const now = yield* Clock.currentTimeMillis;
+            return yield* pushAlerts.sendNotice(
+              {
+                alertId: "github.com/owner/repo/123/1",
+                projectId: ProjectId.make("project-1"),
+                title: "Desktop Release nightly failed",
+                body: "owner/repo: Build\u202e\nWindows x64 installer",
+                ciPath: "/ci/github.com/owner/repo/123",
+                expiresAtMs: now + 2 * 60 * 60_000,
+              },
+              new Set(settled),
+            );
+          });
+        const outcome = (value: PushNoticeResult["outcome"]) => [
+          { registrationId: "registration-1", outcome: value },
+        ];
+        const opened = () =>
+          openAlert(harness.sent[0]!.payload, harness.receiver.getPrivateKey(), harness.auth)
+            .notification;
+
+        // An older phone doesn't say it has a CI page: the alert opens the app.
+        assert.deepStrictEqual(yield* send(), outcome("delivered"));
+        const [alert] = harness.sent;
+        assert.strictEqual(alert!.kind, "failed");
+        assert.strictEqual(alert!.ttlSeconds, 3600);
+        const { alertId, ...shown } = opened();
+        assert.strictEqual(alertId, alert!.alertKey);
+        assert.deepStrictEqual(shown, {
+          title: "Desktop Release nightly failed",
+          body: "owner/repo: Build Windows x64 installer",
+          navigate: "https://nightly.app.threadlines.dev/",
+          once: true,
+        });
+
+        yield* pushAlerts.register(PHONE_SESSION, {
+          registrationId: "registration-1",
+          p256dh: harness.receiver.getPublicKey().toString("base64url"),
+          auth: harness.auth.toString("base64url"),
+          keyId: "key-nightly",
+          appOrigin: "https://nightly.app.threadlines.dev",
+          opensCi: true,
+        });
+        yield* send();
+        assert.strictEqual(
+          opened().navigate,
+          "https://nightly.app.threadlines.dev/ci/github.com/owner/repo/123",
+        );
+
+        // One that got it is left alone, and a busy relay is worth another try.
+        assert.deepStrictEqual(yield* send(["registration-1"]), []);
+        harness.state.outcome = "retry";
+        assert.deepStrictEqual(yield* send(), outcome("retry"));
+        // Switched off on the phone.
+        harness.state.outcome = "muted";
+        assert.deepStrictEqual(yield* send(), outcome("dropped"));
+
+        harness.state.outcome = "sent";
+        harness.state.projectMuted = true;
+        assert.deepStrictEqual(yield* send(), outcome("dropped"));
+        assert.strictEqual(harness.sent.length, 0);
+        harness.state.projectMuted = false;
+        yield* pushAlerts.noteComputerActive(0);
+        assert.deepStrictEqual(yield* send(), outcome("dropped"));
+        assert.strictEqual(harness.sent.length, 0);
+        yield* register(false);
+        assert.deepStrictEqual(yield* send(), outcome("delivered"));
       }),
     ),
   );

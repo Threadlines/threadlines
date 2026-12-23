@@ -1,0 +1,57 @@
+/**
+ * The CI page's address: `/ci/<host>/<owner>/<repo>/<run>` with the tab and the
+ * project in the search. Its own small file because routes load at startup.
+ */
+import type { CiRunsFilter } from "@threadlines/contracts";
+
+/** The run the address names. */
+export interface CiRunSelection {
+  readonly host: string;
+  readonly repository: string;
+  readonly runId: string;
+}
+
+export interface CiSearch {
+  /** Absent for the All tab. */
+  readonly tab?: Exclude<CiRunsFilter, "all">;
+  /** A repository key; absent for every project. */
+  readonly project?: string;
+  /** Set while Run a workflow is open. */
+  readonly start?: true;
+}
+
+export function parseCiSearch(search: Record<string, unknown>): CiSearch {
+  return {
+    ...(search.tab === "pull-requests" || search.tab === "main" ? { tab: search.tab } : {}),
+    ...(typeof search.project === "string" && search.project.length > 0
+      ? { project: search.project.toLowerCase() }
+      : {}),
+    ...(search.start === true ? { start: true as const } : {}),
+  };
+}
+
+const HOST = /^[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?$/iu;
+const NAME = /^(?!\.{1,2}$)[\w.-]+$/u;
+const RUN_ID = /^[0-9]{1,20}$/u;
+
+/** The run after `/ci/`, or null for anything that isn't one: the page then shows its list. */
+export function parseCiRunTail(tail: string | undefined): CiRunSelection | null {
+  const [host = "", owner = "", name = "", runId = "", ...rest] = (tail ?? "")
+    .replace(/\/$/u, "")
+    .split("/");
+  if (rest.length > 0 || !HOST.test(host) || !RUN_ID.test(runId)) return null;
+  if (!NAME.test(owner) || !NAME.test(name)) return null;
+  return { host: host.toLowerCase(), repository: `${owner}/${name}`, runId };
+}
+
+export function formatCiRunTail(selection: CiRunSelection): string {
+  return `${selection.host}/${selection.repository}/${selection.runId}`;
+}
+
+/** One repository however many computers have it, and however each spells it. */
+export function ciRepositoryKey(ref: {
+  readonly host: string;
+  readonly repository: string;
+}): string {
+  return `${ref.host}/${ref.repository}`.toLowerCase();
+}

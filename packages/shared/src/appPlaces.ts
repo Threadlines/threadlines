@@ -704,6 +704,25 @@ const PAGES = [
       "codeberg",
     ],
   },
+  {
+    id: "ci",
+    kind: "page",
+    title: "CI",
+    about:
+      "GitHub Actions runs across projects, with live steps and the logs of finished ones. Starts workflows, cancels and re-runs runs, and has each repository's switch for failure alerts.",
+    route: { to: "/ci" },
+    keywords: [
+      "github actions",
+      "actions",
+      "workflow",
+      "build",
+      "run",
+      "nightly",
+      "release",
+      "failed",
+      "failure alerts",
+    ],
+  },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 
 // ----- sections --------------------------------------------------------------------
@@ -1402,7 +1421,7 @@ const ROWS = [
     kind: "row",
     parent: "general.alerts",
     title: "Failed",
-    about: "A turn stopped with an error, or couldn't start.",
+    about: "A turn stopped with an error or couldn't start, or a watched CI run failed.",
     keywords: ["error", "notifications"],
     scope: "device",
     edit: editableAlert("failed"),

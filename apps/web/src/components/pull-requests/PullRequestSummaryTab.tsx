@@ -23,6 +23,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDownIcon,
+  ChevronRightIcon,
   ExternalLinkIcon,
   MessagesSquareIcon,
   PencilIcon,
@@ -39,9 +40,12 @@ import {
   pullRequestReviewMutationOptions,
   pullRequestUpdateMutationOptions,
 } from "../../lib/pullRequestsReactQuery";
+import { useCiEnvironments } from "../../lib/ciReactQuery";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { cn, pluralize } from "../../lib/utils";
 import ChatMarkdown from "../ChatMarkdown";
+import { CiJobSteps } from "../ci/CiJobs";
+import { parseCiCheckUrl, type CiCheckJob } from "../ci/ciCheckUrl.logic";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { Textarea } from "../ui/textarea";
@@ -495,6 +499,20 @@ function PullRequestChecksSection({
       ? null
       : CHECK_TONES[summary.state === "success" ? "success" : summary.state];
   const rows = showAll ? checks : summary.attention;
+  // Steps are read from GitHub only, though Gitea's check links look the same. An older
+  // server has none to show. Those checks open on the host, as before.
+  const hasCi = useCiEnvironments().some((entry) => entry.environmentId === environmentId);
+  const showsSteps = hasCi && detail.provider === "github";
+  const renderCheck = (check: PullRequestCheck, key: string) => (
+    <PullRequestCheckRow
+      key={key}
+      check={check}
+      environmentId={environmentId}
+      projectId={reference.projectId}
+      job={showsSteps && detail.host ? parseCiCheckUrl(check.url, detail.host) : null}
+      {...(onFixCheck ? { onFixCheck } : {})}
+    />
+  );
 
   return (
     // Named so the header's rollup, which counts the same checks, can bring
@@ -544,13 +562,9 @@ function PullRequestChecksSection({
       ) : null}
       {rows.length > 0 ? (
         <div className="mt-1 flex flex-col divide-y divide-border/50">
-          {rows.map((check, index) => (
-            <PullRequestCheckRow
-              key={check.id ?? `${check.name}:${check.url ?? index}`}
-              check={check}
-              {...(onFixCheck ? { onFixCheck } : {})}
-            />
-          ))}
+          {rows.map((check, index) =>
+            renderCheck(check, check.id ?? `${check.name}:${check.url ?? index}`),
+          )}
         </div>
       ) : null}
       {queueRemoval ? (
@@ -563,13 +577,9 @@ function PullRequestChecksSection({
           </p>
           {queueRemoval.failedChecks.length > 0 ? (
             <div className="mt-1 flex flex-col divide-y divide-border/50">
-              {queueRemoval.failedChecks.map((check, index) => (
-                <PullRequestCheckRow
-                  key={check.id ?? `queue:${check.name}:${check.url ?? index}`}
-                  check={check}
-                  {...(onFixCheck ? { onFixCheck } : {})}
-                />
-              ))}
+              {queueRemoval.failedChecks.map((check, index) =>
+                renderCheck(check, check.id ?? `queue:${check.name}:${check.url ?? index}`),
+              )}
             </div>
           ) : null}
         </div>
@@ -578,16 +588,24 @@ function PullRequestChecksSection({
   );
 }
 
+/** A check, opening in place on its job's steps and log when this app can read them. */
 function PullRequestCheckRow({
   check,
+  environmentId,
+  projectId,
+  job,
   onFixCheck,
 }: {
   readonly check: PullRequestCheck;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: PullRequestRef["projectId"];
+  readonly job: CiCheckJob | null;
   readonly onFixCheck?: (check: PullRequestCheck) => void;
 }) {
+  const [open, setOpen] = useState(false);
   const tone = CHECK_TONES[check.status];
-  return (
-    <div className="group/pr-check flex min-w-0 items-center gap-2 py-1.5 text-xs">
+  const label = (
+    <>
       <span className={cn("shrink-0", tone.className)}>
         <tone.Icon aria-hidden className="size-3.5" />
         <span className="sr-only">{check.expected ? "expected" : check.status}</span>
@@ -604,6 +622,30 @@ function PullRequestCheckRow({
         </span>
       ) : (
         <span className="min-w-0 flex-1" />
+      )}
+    </>
+  );
+  const row = (
+    <div className="group/pr-check flex min-w-0 items-center gap-2 text-xs">
+      {job ? (
+        <button
+          type="button"
+          className="-mx-1.5 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-muted focus-ring"
+          aria-expanded={open}
+          data-testid="pull-request-check-steps"
+          onClick={() => setOpen(!open)}
+        >
+          {label}
+          <ChevronRightIcon
+            aria-hidden
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
+              open && "rotate-90",
+            )}
+          />
+        </button>
+      ) : (
+        <div className="flex min-w-0 flex-1 items-center gap-2 py-1.5">{label}</div>
       )}
       {/* Only a red row: a passing check is not a finding to hand anyone. */}
       {onFixCheck && check.status === "failure" ? (
@@ -629,6 +671,21 @@ function PullRequestCheckRow({
         >
           <ExternalLinkIcon />
         </Button>
+      ) : null}
+    </div>
+  );
+  return (
+    <div>
+      {row}
+      {job && open ? (
+        <div className="pb-3 pl-5.5">
+          <CiJobSteps
+            environmentId={environmentId}
+            repository={{ projectId, repository: job.repository, host: job.host }}
+            runId={job.runId}
+            jobId={job.jobId}
+          />
+        </div>
       ) : null}
     </div>
   );

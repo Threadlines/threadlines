@@ -34,6 +34,7 @@ export * from "./setupTelemetry.ts";
 export * from "./repositoryStar.ts";
 export * from "./pullRequest.ts";
 export * from "./issue.ts";
+export * from "./ci.ts";
 export * from "./workflow.ts";
 export * from "./swarm.ts";
 export * from "./orchestration.ts";

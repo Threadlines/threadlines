@@ -217,6 +217,8 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
+import { CiService } from "./ci/CiService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
 import { CheckReceipts } from "./verification/CheckReceipts.ts";
@@ -1162,6 +1164,8 @@ const buildAppUnderTest = (options?: {
             remove: ({ removeWorktree }) => removeWorktree({}),
           }),
           Layer.mock(IssueService)({}),
+          Layer.mock(CiService)({}),
+          Layer.mock(CiFailureAlerts)({}),
           Layer.mock(StorageInsights)({}),
           PullRequestObservations.layer,
         ),

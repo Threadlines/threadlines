@@ -70,5 +70,8 @@ it.each(["replaced", "superseded", "accepted"])(
     await reconcilePushAlerts();
     expect(put).toHaveBeenCalledOnce();
     expect(fixtures.register).toHaveBeenCalledTimes(outcome === "accepted" ? 1 : 0);
+    if (outcome === "accepted") {
+      expect(fixtures.register).toHaveBeenCalledWith(expect.objectContaining({ opensCi: true }));
+    }
   },
 );

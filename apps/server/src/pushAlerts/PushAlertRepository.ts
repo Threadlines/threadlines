@@ -1,5 +1,5 @@
 /**
- * Storage for phone alerts (migration 088): each paired phone's sealing keys,
+ * Storage for phone alerts (migrations 088, 100 and 144): each paired phone's sealing keys,
  * how far through the event log alerts were looked for, the alerts, and their
  * deliveries. Times are ISO strings (UTC), so they compare as text.
  */
@@ -28,6 +28,8 @@ export const PushRegistrationRow = Schema.Struct({
   appOrigin: Schema.String,
   /** The phone stays quiet while someone uses Threadlines on a computer. */
   quietAtComputer: Schema.BooleanFromBit,
+  /** The phone's app has the CI page, so an alert may open a run there. */
+  opensCi: Schema.BooleanFromBit,
 });
 export type PushRegistrationRow = typeof PushRegistrationRow.Type;
 
@@ -158,7 +160,8 @@ const make = Effect.gen(function* () {
 
   const registrationColumns = sql`
     pr.device_id AS "deviceId", pr.registration_id AS "registrationId", pr.p256dh, pr.auth,
-    pr.key_id AS "keyId", pr.app_origin AS "appOrigin", pr.quiet_at_computer AS "quietAtComputer"
+    pr.key_id AS "keyId", pr.app_origin AS "appOrigin", pr.quiet_at_computer AS "quietAtComputer",
+    pr.opens_ci AS "opensCi"
   `;
 
   const saveRegistration: PushAlertRepositoryShape["saveRegistration"] = (row) => {
@@ -206,10 +209,10 @@ const make = Effect.gen(function* () {
           yield* sql`
             INSERT INTO push_registrations (
               device_id, registration_id, p256dh, auth, key_id, app_origin, quiet_at_computer,
-              updated_at
+              opens_ci, updated_at
             ) VALUES (
               ${row.deviceId}, ${row.registrationId}, ${row.p256dh}, ${row.auth}, ${row.keyId},
-              ${row.appOrigin}, ${quietColumn}, ${row.now}
+              ${row.appOrigin}, ${quietColumn}, ${row.opensCi ? 1 : 0}, ${row.now}
             )
             ON CONFLICT(device_id) DO UPDATE SET
               registration_id = excluded.registration_id,
@@ -218,6 +221,7 @@ const make = Effect.gen(function* () {
               key_id = excluded.key_id,
               app_origin = excluded.app_origin,
               quiet_at_computer = ${row.quietAtComputer === undefined ? sql`push_registrations.quiet_at_computer` : quietColumn},
+              opens_ci = excluded.opens_ci,
               updated_at = excluded.updated_at
           `;
         }),

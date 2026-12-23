@@ -13,6 +13,9 @@ export function getRouter(history: RouterHistory) {
   subscribeSourceControlAuthChanges((environmentId) => {
     evictPullRequestQueriesForEnvironment(queryClient, environmentId);
     evictIssueQueriesForEnvironment(queryClient, environmentId);
+    // Another computer may answer for a repository now, so all of CI is read again.
+    queryClient.removeQueries({ queryKey: ["ci"], type: "inactive" });
+    void queryClient.resetQueries({ queryKey: ["ci"] }, { cancelRefetch: true });
   });
 
   // Console preview tools for the updater surfaces; the dynamic import keeps
