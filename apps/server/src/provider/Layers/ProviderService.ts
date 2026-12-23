@@ -832,6 +832,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   : {}),
               }
             : {}),
+          ...(latency.agentAcceptMs !== undefined ? { agentAcceptMs: latency.agentAcceptMs } : {}),
           firstOutputMs: latency.firstOutputMs,
         });
 
@@ -2895,6 +2896,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               }),
             ),
           );
+        const acceptedAtMs = yield* Clock.currentTimeMillis;
         if (managedTurnRunning.get(input.threadId) === sendRunningEntry) {
           sendRunningEntry.turnId = turn.turnId;
         }
@@ -2915,7 +2917,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         // (the reactor would then call a message the agent read unsent).
         yield* Effect.gen(function* () {
           if (latencySendId !== undefined) {
-            yield* recordTurnLatency(turnLatency.sent(input.threadId, latencySendId, turn.turnId));
+            yield* recordTurnLatency(
+              turnLatency.sent(input.threadId, latencySendId, turn.turnId, acceptedAtMs),
+            );
           }
           yield* directory.upsert({
             threadId: input.threadId,

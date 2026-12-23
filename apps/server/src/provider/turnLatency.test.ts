@@ -39,13 +39,14 @@ const turn = {
   attachmentCount: 0,
   sessionStartedEarly: false,
 };
-const sample = (firstOutputMs: number) => ({
+const sample = (firstOutputMs: number, agentAcceptMs = 0) => ({
   provider: "claudeAgent",
   model: "claude-opus-5-5",
   attachmentCount: 0,
   sessionStarted: false,
   sessionStartedEarly: false,
   handoffMs: 400,
+  agentAcceptMs,
   firstOutputMs,
 });
 
@@ -57,10 +58,12 @@ describe("makeTurnLatencyTracker", () => {
     // The previous turn still streaming, and a turn the provider ran on its own ending.
     expect(tracker.observe(assistantDelta("turn-1", "evt-late"), 1_500)).toBeUndefined();
     expect(tracker.observe(turnCompleted("turn-own", "evt-own-done"), 1_550)).toBeUndefined();
-    expect(tracker.sent(threadId, sendId, TurnId.make("turn-2"))).toBeUndefined();
+    expect(tracker.sent(threadId, sendId, TurnId.make("turn-2"), 1_590)).toBeUndefined();
     expect(tracker.observe(assistantDelta("turn-1", "evt-later"), 1_600)).toBeUndefined();
 
-    expect(tracker.observe(assistantDelta("turn-2", "evt-first"), 3_000)).toEqual(sample(2_000));
+    expect(tracker.observe(assistantDelta("turn-2", "evt-first"), 3_000)).toEqual(
+      sample(2_000, 190),
+    );
     expect(tracker.observe(assistantDelta("turn-2", "evt-second"), 3_100)).toBeUndefined();
   });
 
@@ -68,7 +71,7 @@ describe("makeTurnLatencyTracker", () => {
     const tracker = makeTurnLatencyTracker();
     const handoffSteps = { queueMs: 300, prepareMs: 20, checkpointMs: 70 };
     const { sendId } = tracker.sending(threadId, { ...turn, handoffSteps, nowMs: 1_400 });
-    tracker.sent(threadId, sendId, TurnId.make("turn-2"));
+    tracker.sent(threadId, sendId, TurnId.make("turn-2"), 1_400);
     expect(tracker.observe(assistantDelta("turn-2", "evt-first"), 3_000)).toEqual({
       ...sample(2_000),
       handoffSteps,
@@ -79,10 +82,10 @@ describe("makeTurnLatencyTracker", () => {
     const tracker = makeTurnLatencyTracker();
     const older = tracker.sending(threadId, { ...turn, nowMs: 1_400 });
     const newer = tracker.sending(threadId, { ...turn, requestedAtMs: 2_000, nowMs: 2_400 });
-    expect(tracker.sent(threadId, older.sendId, TurnId.make("turn-a"))).toBeUndefined();
+    expect(tracker.sent(threadId, older.sendId, TurnId.make("turn-a"), 2_450)).toBeUndefined();
     tracker.notSent(threadId, older.sendId);
     expect(tracker.observe(assistantDelta("turn-a", "evt-a"), 2_500)).toBeUndefined();
-    expect(tracker.sent(threadId, newer.sendId, TurnId.make("turn-b"))).toBeUndefined();
+    expect(tracker.sent(threadId, newer.sendId, TurnId.make("turn-b"), 2_400)).toBeUndefined();
     expect(tracker.observe(assistantDelta("turn-b", "evt-b"), 3_000)).toEqual(sample(1_000));
   });
 
@@ -90,7 +93,7 @@ describe("makeTurnLatencyTracker", () => {
     const tracker = makeTurnLatencyTracker();
     const { sendId } = tracker.sending(threadId, { ...turn, nowMs: 1_400 });
     expect(tracker.observe(assistantDelta("turn-2", "evt-first"), 1_700)).toBeUndefined();
-    expect(tracker.sent(threadId, sendId, TurnId.make("turn-2"))).toEqual(sample(700));
+    expect(tracker.sent(threadId, sendId, TurnId.make("turn-2"), 1_750)).toEqual(sample(700, 300));
     expect(tracker.observe(assistantDelta("turn-2", "evt-second"), 1_800)).toBeUndefined();
   });
 
@@ -105,7 +108,7 @@ describe("makeTurnLatencyTracker", () => {
       timing: coldStart,
     });
     const cold = tracker.sending(threadId, { ...turn, nowMs: 1_400 });
-    tracker.sent(threadId, cold.sendId, TurnId.make("turn-1"));
+    tracker.sent(threadId, cold.sendId, TurnId.make("turn-1"), 1_400);
     expect(tracker.observe(assistantDelta("turn-1", "evt-1"), 2_000)).toEqual({
       ...sample(1_000),
       sessionStarted: true,
@@ -114,7 +117,7 @@ describe("makeTurnLatencyTracker", () => {
 
     // The next message goes to the agent already running.
     const warm = tracker.sending(threadId, { ...turn, requestedAtMs: 3_000, nowMs: 3_400 });
-    tracker.sent(threadId, warm.sendId, TurnId.make("turn-2"));
+    tracker.sent(threadId, warm.sendId, TurnId.make("turn-2"), 3_400);
     expect(tracker.observe(assistantDelta("turn-2", "evt-2"), 4_000)).toEqual(sample(1_000));
 
     // A start already underway when the message came was only partly its wait.
@@ -125,7 +128,7 @@ describe("makeTurnLatencyTracker", () => {
       timing: { kind: "resume", startMs: 800 },
     });
     const overlapping = tracker.sending(threadId, { ...turn, requestedAtMs: 5_000, nowMs: 5_400 });
-    tracker.sent(threadId, overlapping.sendId, TurnId.make("turn-3"));
+    tracker.sent(threadId, overlapping.sendId, TurnId.make("turn-3"), 5_400);
     expect(tracker.observe(assistantDelta("turn-3", "evt-3"), 6_000)).toEqual({
       ...sample(1_000),
       sessionStarted: true,
@@ -145,7 +148,7 @@ describe("makeTurnLatencyTracker", () => {
       nowMs: 7_400,
       sessionStartedEarly: true,
     });
-    tracker.sent(threadId, early.sendId, TurnId.make("turn-4"));
+    tracker.sent(threadId, early.sendId, TurnId.make("turn-4"), 7_400);
     expect(tracker.observe(assistantDelta("turn-4", "evt-4"), 8_000)).toEqual({
       ...sample(1_000),
       sessionStartedEarly: true,
@@ -163,7 +166,7 @@ describe("makeTurnLatencyTracker", () => {
       timing: start,
     });
     const { sendId } = tracker.sending(threadId, { ...turn, nowMs: 1_400 });
-    tracker.sent(threadId, sendId, TurnId.make("turn-1"));
+    tracker.sent(threadId, sendId, TurnId.make("turn-1"), 1_400);
     // The old runtime's exit, stamped while the new one was starting, arrives now.
     const lateExit: ProviderRuntimeEvent = {
       eventId: EventId.make("evt-old-exit"),
