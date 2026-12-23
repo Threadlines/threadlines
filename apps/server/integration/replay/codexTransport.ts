@@ -193,6 +193,8 @@ export function makeCodexRecordingSpawner(
       if (!isCodexAppServer(command)) return handle;
       const channel = channels++;
       let killed = false;
+      // Closing the session ends the process through its scope, not `kill`.
+      yield* Effect.addFinalizer(() => Effect.sync(() => void (killed = true)));
       const recordOut = lineSplitter((line) => recorder.out(channel, JSON.parse(line)));
       const recordIn = lineSplitter((line) => {
         const frame = JSON.parse(line) as Frame;
