@@ -7,7 +7,9 @@
  *
  *   TOOL <name> <json-args>  one tool call, then "done: <result>" after it runs
  *   SLOW <ms> <text>         streams <text> over <ms>
+ *   SLOWTOOL <ms> <name> <json-args>  "On it.", then a call whose arguments take <ms>
  *   a line REPLY <text>      exactly <text> (the line may sit inside a longer prompt)
+ *   TWICE <name> <json-args>  that call in two messages, both with the id "call_same"
  *   anything else            "echo: <text>"
  *
  * @module provider/pi/testing/PiTestServers
@@ -61,8 +63,9 @@ const textOf = (content: unknown): string =>
 
 /**
  * An OpenAI chat-completions server that answers from a script in the prompt:
- * `REPLY <text>`, `SLOW <ms> <text>`, `TOOL <name> <json args>`, or
- * `STATUS <code> <body>` for a refused request.
+ * `REPLY <text>`, `SLOW <ms> <text>`, `TOOL <name> <json args>`,
+ * `SLOWTOOL <ms> <name> <json args>`, or `STATUS <code> <body>` for a refused
+ * request.
  */
 export async function startTestModelServer(): Promise<TestServer> {
   const requests: Array<Record<string, unknown>> = [];
@@ -114,32 +117,36 @@ export async function startTestModelServer(): Promise<TestServer> {
       }
       finish("stop");
     };
+    const twice = /^TWICE (\S+) ([\s\S]*)$/u.exec(textOf(lastUser?.content).trim());
+    const answered = messages.slice(messages.findLastIndex((m) => m.role === "user") + 1);
+    if (twice && answered.filter((message) => message.role === "tool").length < 2) {
+      const call = { name: twice[1], arguments: twice[2] };
+      const tool_calls = [{ index: 0, id: "call_same", type: "function", function: call }];
+      send({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls } }] });
+      finish("tool_calls");
+      return;
+    }
     if (last?.role === "tool") {
       await sendText(`done: ${textOf(last.content).slice(0, 80)}`);
       return;
     }
     const text = textOf(lastUser?.content).trim();
-    const tool = /^TOOL (\S+) ([\s\S]*)$/u.exec(text);
+    const tool = /^(?:SLOWTOOL (\d+)|TOOL) (\S+) ([\s\S]*)$/u.exec(text);
     if (tool) {
-      send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: null } }] });
-      send({
-        ...base,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: [
-                {
-                  index: 0,
-                  id: `call_${calls}`,
-                  type: "function",
-                  function: { name: tool[1], arguments: tool[2] },
-                },
-              ],
-            },
-          },
-        ],
+      const [, delayMs, name, args] = tool;
+      const sendCall = (call: Record<string, unknown>) =>
+        send({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] } }] });
+      const content = delayMs ? "On it." : null;
+      send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content } }] });
+      sendCall({
+        id: `call_${calls}`,
+        type: "function",
+        function: { name, arguments: delayMs ? "" : args },
       });
+      if (delayMs) {
+        await new Promise((resolve) => setTimeout(resolve, Number(delayMs)));
+        sendCall({ function: { arguments: args } });
+      }
       finish("tool_calls");
       return;
     }

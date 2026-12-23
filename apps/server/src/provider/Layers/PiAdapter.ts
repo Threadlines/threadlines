@@ -292,17 +292,25 @@ interface MessageState {
   readonly turnId: TurnId;
   text: string;
   textStarted: boolean;
+  /** The text block being streamed: Pi's index for it, and where it begins in `text`. */
+  block: { readonly index: number | undefined; readonly start: number } | undefined;
   reasoning: string;
   reasoningStarted: boolean;
+  /** Set when a tool row split Pi's message: its earlier text has its own row. */
+  continued: boolean;
 }
 
 interface ToolState {
   readonly itemId: RuntimeItemId;
+  /** Which call this is under its id, counted from 1. */
+  readonly repeat: number;
   readonly turnId: TurnId | undefined;
   readonly name: string;
   readonly identity: PiToolIdentity;
   args: unknown;
   streamed: string;
+  /** False while the model is still writing the call. */
+  running: boolean;
   completed: boolean;
   /** `write`: whether its file was there when the call started; unknown counts as there. */
   existedBefore: boolean | undefined;
@@ -373,6 +381,12 @@ interface SessionContext {
   readonly lifecycle: Semaphore.Semaphore;
   stopped: boolean;
 }
+
+/** What `streamed` lacks of `full`, when it holds the start of it. */
+const missedText = (full: string | undefined, streamed: string) =>
+  full !== undefined && full.length > streamed.length && full.startsWith(streamed)
+    ? full.slice(streamed.length)
+    : undefined;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -667,9 +681,16 @@ export function makePiAdapter(options: PiAdapterOptions) {
       });
 
     /** Ends a tool row a turn left open, so no row spins forever. */
-    const closeOpenTools = (ctx: SessionContext, turnId: TurnId, failed: boolean) =>
+    const closeOpenTools = (
+      ctx: SessionContext,
+      turnId: TurnId,
+      failed: boolean,
+      only: (state: ToolState) => boolean = () => true,
+    ) =>
       Effect.forEach(
-        [...ctx.tools.values()].filter((state) => state.turnId === turnId && !state.completed),
+        [...ctx.tools.values()].filter(
+          (state) => state.turnId === turnId && !state.completed && only(state),
+        ),
         (state) =>
           Effect.gen(function* () {
             state.completed = true;
@@ -679,7 +700,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
               itemId: state.itemId,
               payload: {
                 itemType: state.identity.itemType,
-                status: failed ? "failed" : "completed",
+                status: failed || !state.running ? "failed" : "completed",
                 title: state.identity.title,
               },
             });
@@ -978,12 +999,87 @@ export function makePiAdapter(options: PiAdapterOptions) {
         turnId: turn.turnId,
         text: "",
         textStarted: false,
+        block: undefined,
         reasoning: "",
         reasoningStarted: false,
+        continued: false,
       };
       ctx.message = message;
       return message;
     };
+
+    const toolKey = (turnId: TurnId | undefined, toolCallId: string) =>
+      `${turnId ?? "none"}:${toolCallId}`;
+
+    const makeTool = (
+      ctx: SessionContext,
+      turnId: TurnId | undefined,
+      toolCallId: string,
+      name: string,
+    ) => {
+      const key = toolKey(turnId, toolCallId);
+      // Some models number their calls afresh in every message of a turn.
+      const repeat = (ctx.tools.get(key)?.repeat ?? 0) + 1;
+      const state: ToolState = {
+        itemId: RuntimeItemId.make(repeat > 1 ? `${key}#${repeat}` : key),
+        repeat,
+        turnId,
+        name,
+        identity: identifyPiTool(name),
+        args: undefined,
+        streamed: "",
+        running: false,
+        completed: false,
+        existedBefore: undefined,
+      };
+      ctx.tools.set(key, state);
+      return state;
+    };
+
+    const emitTool = (
+      ctx: SessionContext,
+      state: ToolState,
+      type: "item.started" | "item.updated",
+    ) =>
+      Effect.gen(function* () {
+        // Left out until the call is written: the chat joins calls that say the same.
+        const detail = state.running ? piToolDetail(state.identity, state.args) : undefined;
+        yield* emit({
+          type,
+          ...(yield* eventBase(ctx, state.turnId)),
+          itemId: state.itemId,
+          payload: {
+            itemType: state.identity.itemType,
+            status: "inProgress",
+            title: state.identity.title,
+            ...(detail ? { detail } : {}),
+            data: piToolData({
+              name: state.name,
+              identity: state.identity,
+              directory: ctx.directory,
+              args: state.args,
+            }),
+          },
+        });
+      });
+
+    /** Shows a tool row once the model starts writing the call: a long file can take a minute. */
+    const openToolEarly = (
+      ctx: SessionContext,
+      message: MessageState,
+      call: { readonly id?: string | undefined; readonly toolName?: string | undefined },
+    ) =>
+      Effect.gen(function* () {
+        const turn = ctx.activeTurn;
+        if (!turn || !call.id || !call.toolName) return;
+        if (ctx.tools.get(toolKey(turn.turnId, call.id))?.completed === false) return;
+        // What the model said first is its own row, above the tool's.
+        if (message.textStarted || message.reasoningStarted) {
+          yield* closeMessage(ctx, false);
+          openMessage(ctx, turn).continued = message.continued || message.textStarted;
+        }
+        yield* emitTool(ctx, makeTool(ctx, turn.turnId, call.id, call.toolName), "item.started");
+      });
 
     const applyMessageUpdate = (ctx: SessionContext, update: typeof PiMessageUpdate.Type) =>
       Effect.gen(function* () {
@@ -991,8 +1087,25 @@ export function makePiAdapter(options: PiAdapterOptions) {
         if (!turn) return;
         const message = ctx.message ?? openMessage(ctx, turn);
         const event = update.assistantMessageEvent;
+        if (event.type === "toolcall_start") {
+          yield* openToolEarly(ctx, message, event);
+          return;
+        }
+        if (event.type === "text_start") {
+          message.block = { index: event.contentIndex, start: message.text.length };
+          return;
+        }
         const base = yield* eventBase(ctx, message.turnId);
-        if (event.type === "text_delta" && event.delta) {
+        // Some providers end a text block only after the calls that follow it,
+        // when its row is already closed.
+        const block = message.block;
+        const delta =
+          event.type === "text_delta"
+            ? event.delta
+            : event.type === "text_end" && block !== undefined && block.index === event.contentIndex
+              ? missedText(event.content, message.text.slice(block.start))
+              : undefined;
+        if (delta) {
           if (!message.textStarted) {
             message.textStarted = true;
             yield* emit({
@@ -1002,12 +1115,12 @@ export function makePiAdapter(options: PiAdapterOptions) {
               payload: { itemType: "assistant_message", status: "inProgress" },
             });
           }
-          message.text += event.delta;
+          message.text += delta;
           yield* emit({
             type: "content.delta",
             ...base,
             itemId: message.itemId,
-            payload: { streamKind: "assistant_text", delta: event.delta },
+            payload: { streamKind: "assistant_text", delta },
           });
           return;
         }
@@ -1043,10 +1156,11 @@ export function makePiAdapter(options: PiAdapterOptions) {
         const state = ctx.message;
         // A final text the deltas missed is made up here.
         const text = piContentText(message.content);
-        if (turn && state && text.startsWith(state.text) && text.length > state.text.length) {
+        const missed = state && !state.continued ? missedText(text, state.text) : undefined;
+        if (turn && missed) {
           yield* applyMessageUpdate(ctx, {
             type: "message_update",
-            assistantMessageEvent: { type: "text_delta", delta: text.slice(state.text.length) },
+            assistantMessageEvent: { type: "text_delta", delta: missed },
           });
         }
         if (turn && text.trim()) turn.finalText = text;
@@ -1054,30 +1168,26 @@ export function makePiAdapter(options: PiAdapterOptions) {
           turn.failure = message.errorMessage ?? "The model request failed.";
         }
         yield* closeMessage(ctx, message.stopReason === "error");
+        // Pi runs none of the calls in a message that failed or was stopped.
+        if (turn && (message.stopReason === "error" || message.stopReason === "aborted")) {
+          yield* closeOpenTools(ctx, turn.turnId, true, (tool) => !tool.running);
+        }
         yield* reportMessageUsage(ctx, message);
       });
-
-    const toolKey = (turnId: TurnId | undefined, toolCallId: string) =>
-      `${turnId ?? "none"}:${toolCallId}`;
 
     const applyTool = (ctx: SessionContext, event: typeof PiToolExecution.Type) =>
       Effect.gen(function* () {
         const turnId = ctx.activeTurn?.turnId;
         const key = toolKey(turnId, event.toolCallId);
-        let state = ctx.tools.get(key);
-        if (!state) {
-          if (event.type === "tool_execution_end" && event.args === undefined) return;
-          state = {
-            itemId: RuntimeItemId.make(key),
-            turnId,
-            name: event.toolName,
-            identity: identifyPiTool(event.toolName),
-            args: event.args,
-            streamed: "",
-            completed: false,
-            existedBefore: undefined,
-          };
-          ctx.tools.set(key, state);
+        const latest = ctx.tools.get(key);
+        // A finished call's late events are dropped; a new start is a new call.
+        if (latest?.completed && event.type !== "tool_execution_start") return;
+        const known = latest?.completed ? undefined : latest;
+        if (!known && event.type === "tool_execution_end" && event.args === undefined) return;
+        const state = known ?? makeTool(ctx, turnId, event.toolCallId, event.toolName);
+        if (event.args !== undefined) state.args = event.args;
+        if (!state.running) {
+          state.running = true;
           // Looked at as early as Threadlines can; a write that already
           // happened reads as "there", which only leaves its counts out.
           const writePath =
@@ -1093,27 +1203,9 @@ export function makePiAdapter(options: PiAdapterOptions) {
           }
           // A message's text before its tool calls is its own row.
           yield* closeMessage(ctx, false);
-          const detail = piToolDetail(state.identity, state.args);
-          yield* emit({
-            type: "item.started",
-            ...(yield* eventBase(ctx, turnId)),
-            itemId: state.itemId,
-            payload: {
-              itemType: state.identity.itemType,
-              status: "inProgress",
-              title: state.identity.title,
-              ...(detail ? { detail } : {}),
-              data: piToolData({
-                name: state.name,
-                identity: state.identity,
-                directory: ctx.directory,
-                args: state.args,
-              }),
-            },
-          });
+          // A row opened while the model wrote the call now says what it does.
+          yield* emitTool(ctx, state, known ? "item.updated" : "item.started");
         }
-        if (state.completed) return;
-        if (event.args !== undefined) state.args = event.args;
         const base = yield* eventBase(ctx, state.turnId);
         if (event.type === "tool_execution_update" && state.identity.kind === "shell") {
           const output = piCommandOutput(event.partialResult);
