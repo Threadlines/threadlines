@@ -22,6 +22,7 @@ import {
 import { usePrimaryEnvironmentId } from "../environments/primary";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
+import { useCiAvailable } from "../lib/ciAlertsStore";
 import { openExternalUrl } from "../lib/externalLinks";
 import {
   recordGitHubStarEvent,
@@ -49,6 +50,7 @@ export function useNavigationCommands(): void {
   const scheduledTaskEnvironments = useScheduledTaskEnvironments();
   const pullRequestEnvironments = usePullRequestEnvironments();
   const issueEnvironments = useIssueEnvironments();
+  const ciAvailable = useCiAvailable();
   // Heard from only for this computer's owner, where its server takes outside agents.
   const managesOutsideAgents = useOutsideAgentsSnapshot() !== null;
   const thisComputerNaming = useComputerNaming(primaryEnvironmentId);
@@ -140,6 +142,7 @@ export function useNavigationCommands(): void {
     "navigate.issues": issueEnvironments.length > 0 && {
       run: () => navigate({ to: "/issues", search: { scope: "maintained", state: "open" } }),
     },
+    "navigate.ci": ciAvailable && { run: () => navigate({ to: "/ci" }) },
     "threads.moveMany": moveThreadsOffered &&
       primaryEnvironmentId !== null && {
         run: () => openMoveThreadsDialog({ sourceEnvironmentId: primaryEnvironmentId }),

@@ -201,6 +201,10 @@ import * as IssueProviderRegistry from "./issue/IssueProviderRegistry.ts";
 import * as IssuesSeenStore from "./issue/IssuesSeenStore.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as JiraApi from "./issue/JiraApi.ts";
+import * as CiFailureAlerts from "./ci/CiFailureAlerts.ts";
+import * as CiRequestBudget from "./ci/ciRequestBudget.ts";
+import * as CiService from "./ci/CiService.ts";
+import * as GitHubCiProvider from "./ci/GitHubCiProvider.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -494,8 +498,12 @@ const ReactorLayerLive = Layer.empty.pipe(
   // the relay; started with the other reactors. The assistants' event record
   // (docs/design/assistants.md) reads the same log with the same checks, from
   // its own cursor, while an assistant connection or an alert target that's
-  // on exists.
-  Layer.provideMerge(Layer.mergeAll(PushAlertsLive, AssistantEventsLive)),
+  // on exists. The CI watcher sends a failed main or release run the same way.
+  Layer.provideMerge(
+    CiFailureAlerts.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(PushAlertsLive, AssistantEventsLive)),
+    ),
+  ),
   Layer.provideMerge(OrchestrationReactorLive),
   Layer.provideMerge(
     CheckReceiptsLive.pipe(
@@ -690,6 +698,11 @@ const IssueServiceLayerLive = IssueService.layer.pipe(
   ),
 );
 
+const CiServiceLayerLive = CiService.layer.pipe(
+  Layer.provide(GitHubCiProvider.layer.pipe(Layer.provide(GitHubCli.layer))),
+  Layer.provide(CiRequestBudget.layer),
+);
+
 const VcsLayerLive = Layer.empty.pipe(
   Layer.provideMerge(VcsProjectConfig.layer),
   Layer.provideMerge(VcsDriverRegistryLayerLive),
@@ -797,6 +810,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       SourceControlProviderRegistryLayerLive,
       PullRequestServiceLayerLive,
       IssueServiceLayerLive,
+      CiServiceLayerLive,
     ),
   ),
   Layer.provideMerge(GitLayerLive),
@@ -987,6 +1001,8 @@ const RuntimeServicesLive = Layer.mergeAll(
 const makeSourceControlAuthInvalidation = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const issues = yield* Effect.serviceOption(IssueService.IssueService);
+  const ci = yield* Effect.serviceOption(CiService.CiService);
+  const ciAlerts = yield* Effect.serviceOption(CiFailureAlerts.CiFailureAlerts);
   const identityResolver = yield* Effect.serviceOption(RepositoryIdentityResolver);
   const providerRegistry = yield* Effect.serviceOption(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
@@ -998,6 +1014,12 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
     }
     if (Option.isSome(issues)) {
       yield* issues.value.invalidateAuthCaches;
+    }
+    if (Option.isSome(ci)) {
+      yield* ci.value.invalidateAuthCaches;
+    }
+    if (Option.isSome(ciAlerts)) {
+      yield* ciAlerts.value.invalidateAuthCaches;
     }
     if (Option.isSome(identityResolver) && identityResolver.value.invalidateAuthCache) {
       yield* identityResolver.value.invalidateAuthCache;

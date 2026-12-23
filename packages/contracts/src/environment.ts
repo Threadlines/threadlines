@@ -462,6 +462,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   issuesGitea: Schema.optionalKey(Schema.Boolean),
   /**
+   * The CI page, its failure alerts and the `ci.*` RPCs (docs/design/ci-page.md).
+   * Older servers omit it; clients then leave their repositories off the page
+   * and open a pull request's checks on the host as before.
+   */
+  ci: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
    * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.
    */

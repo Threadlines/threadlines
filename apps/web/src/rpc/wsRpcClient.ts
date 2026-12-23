@@ -301,6 +301,18 @@ export interface WsRpcClient {
     readonly jiraSaveCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraSaveCredentials>;
     readonly jiraClearCredentials: RpcUnaryMethod<typeof WS_METHODS.issuesJiraClearCredentials>;
   };
+  /** Only on servers reporting the `ci` capability. */
+  readonly ci: {
+    readonly repositories: RpcUnaryNoArgMethod<typeof WS_METHODS.ciRepositories>;
+    readonly runs: RpcUnaryMethod<typeof WS_METHODS.ciRuns>;
+    readonly run: RpcUnaryMethod<typeof WS_METHODS.ciRun>;
+    readonly jobLog: RpcUnaryMethod<typeof WS_METHODS.ciJobLog>;
+    readonly workflows: RpcUnaryMethod<typeof WS_METHODS.ciWorkflows>;
+    readonly dispatch: RpcUnaryMethod<typeof WS_METHODS.ciDispatch>;
+    readonly runAction: RpcUnaryMethod<typeof WS_METHODS.ciRunAction>;
+    readonly subscribeAlerts: RpcStreamMethod<typeof WS_METHODS.ciSubscribeAlerts>;
+    readonly updateAlerts: RpcUnaryMethod<typeof WS_METHODS.ciUpdateAlerts>;
+  };
   readonly server: {
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
     /**
@@ -1235,6 +1247,28 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.issuesJiraSaveCredentials](input)),
       jiraClearCredentials: (input) =>
         transport.request((client) => client[WS_METHODS.issuesJiraClearCredentials](input)),
+    },
+    ci: {
+      repositories: () => transport.request((client) => client[WS_METHODS.ciRepositories]({})),
+      runs: (input) =>
+        transport.request((client) => client[WS_METHODS.ciRuns](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
+      run: (input) => transport.request((client) => client[WS_METHODS.ciRun](input)),
+      jobLog: (input) =>
+        transport.request((client) => client[WS_METHODS.ciJobLog](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
+      workflows: (input) => transport.request((client) => client[WS_METHODS.ciWorkflows](input)),
+      dispatch: (input) => transport.request((client) => client[WS_METHODS.ciDispatch](input)),
+      runAction: (input) => transport.request((client) => client[WS_METHODS.ciRunAction](input)),
+      subscribeAlerts: (listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.ciSubscribeAlerts]({}), listener, {
+          ...options,
+          tag: WS_METHODS.ciSubscribeAlerts,
+        }),
+      updateAlerts: (input) =>
+        transport.request((client) => client[WS_METHODS.ciUpdateAlerts](input)),
     },
     server: {
       // Pure read, and the only thing standing between adding a computer and a

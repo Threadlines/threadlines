@@ -414,6 +414,7 @@ async function registerWith(environmentId: EnvironmentId, phone: PhoneSubscripti
         keyId: phone.keyId,
         appOrigin: window.location.origin,
         quietAtComputer: usePushAlertsStore.getState().quietAtComputer,
+        opensCi: true,
       }),
       REGISTER_TIMEOUT_MS,
       "That computer didn't answer.",

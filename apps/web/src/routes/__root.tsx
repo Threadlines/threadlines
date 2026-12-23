@@ -875,13 +875,24 @@ function EnvironmentConnectionManagerBootstrap() {
     // Each connected computer's latest freeze or sleep, for its notice and Fleet.
     const stopComputerStalls = startComputerStallsSync();
     // Pull request records, the return-to-window refresh and the sidebar's
-    // watch (pullRequestBackground.ts), loaded after first paint.
+    // watch (pullRequestBackground.ts), and failed CI runs (ciAlerts.ts),
+    // loaded after first paint.
     let stopPullRequestBackground: (() => void) | null = null;
+    let stopCiAlerts: (() => void) | null = null;
     let disposed = false;
     const cancelPullRequestBackground = whenIdleAfterFirstPaint(() => {
       void import("../lib/pullRequestBackground")
         .then((module) => {
           if (!disposed) stopPullRequestBackground = module.startPullRequestBackground(queryClient);
+        })
+        .catch(() => undefined);
+      void import("../lib/ciAlerts")
+        .then((module) => {
+          if (disposed) return;
+          stopCiAlerts = module.startCiAlerts({
+            pathname: () => router.state.location.pathname,
+            open: (href) => void router.navigate({ href }),
+          });
         })
         .catch(() => undefined);
     });
@@ -894,6 +905,7 @@ function EnvironmentConnectionManagerBootstrap() {
       disposed = true;
       cancelPullRequestBackground();
       stopPullRequestBackground?.();
+      stopCiAlerts?.();
       stopComputerStalls();
       stopProjectSetups();
       stopComputerLinks();

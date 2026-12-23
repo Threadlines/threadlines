@@ -4,10 +4,13 @@
  * Push only, on purpose: there is no fetch handler, so this worker never
  * serves, caches or intercepts the app; every page and request still comes
  * from the network as before. It shows alerts and switches an open window to
- * their thread without reloading.
+ * their thread without reloading. The one thing it keeps in the Cache API is
+ * which "once" alerts it showed lately.
  *
  * Alerts arrive as:
- *   { "notification": { "title", "body", "navigate", "alertId"? } }
+ *   { "notification": { "title", "body", "navigate", "alertId"?, "once"? } }
+ * With "once", several computers may send the same alertId, minutes or hours
+ * apart: only the first makes a sound.
  * Routing all platforms (including iOS 18.4+ Home Screen web apps) through
  * this worker keeps per-thread tag replacement, duplicate-retry suppression,
  * and in-app thread switching working without reloading the web app.
@@ -51,6 +54,10 @@ const PER_WINDOW_ACK_MS = 1000;
 const RECENT_ALERT_TTL_MS = 10 * 60 * 1000;
 const RECENT_ALERT_MAX_ENTRIES = 200;
 
+const ONCE_CACHE = "threadlines-alerts-shown-once";
+const ONCE_TTL_MS = 3 * 60 * 60 * 1000;
+const ONCE_TIMEOUT_MS = 250;
+
 /** Recent alertIds shown by this worker instance, independent of getNotifications(). */
 const recentAlertIds = new Map();
 let displayOrder = 0;
@@ -73,6 +80,45 @@ function rememberAlert(alertId, now) {
   recentAlertIds.delete(alertId);
   recentAlertIds.set(alertId, { shownAt: now, order: ++displayOrder });
   pruneRecentAlerts(now);
+}
+
+/** Where a "once" alert is remembered: the address is the whole record. */
+const onceUrl = (alertId, shownAt) =>
+  `${self.location.origin}/alerts-shown-once/${encodeURIComponent(alertId)}?at=${shownAt}`;
+
+/** Whether a "once" alert was shown lately, also by an earlier instance of this worker. */
+async function wasShownOnce(alertId, now) {
+  const look = async () => {
+    const cache = await self.caches.open(ONCE_CACHE);
+    const { pathname } = new URL(onceUrl(alertId, 0));
+    let shown = false;
+    for (const request of await cache.keys()) {
+      const url = new URL(request.url);
+      if (Math.abs(now - Number(url.searchParams.get("at"))) >= ONCE_TTL_MS) {
+        await cache.delete(request);
+      } else if (url.pathname === pathname) {
+        shown = true;
+      }
+    }
+    return shown;
+  };
+  try {
+    return await withTimeout(look(), ONCE_TIMEOUT_MS, false);
+  } catch {
+    return false;
+  }
+}
+
+async function rememberShownOnce(alertId, now) {
+  const save = async () => {
+    const cache = await self.caches.open(ONCE_CACHE);
+    await cache.put(onceUrl(alertId, now), new Response(""));
+  };
+  try {
+    await withTimeout(save(), ONCE_TIMEOUT_MS, undefined);
+  } catch {
+    // It may make a sound again.
+  }
 }
 
 function withTimeout(promise, ms, fallback) {
@@ -120,6 +166,7 @@ async function showAlert(event) {
   const navigate = sameOrigin(alert && alert.navigate) || self.registration.scope;
   const tag = new URL(navigate).pathname;
   const alertId = alert && typeof alert.alertId === "string" ? alert.alertId : null;
+  const once = alertId !== null && alert.once === true;
   await enqueueByTag(tag, async () => {
     const now = Date.now();
     pruneRecentAlerts(now);
@@ -130,7 +177,9 @@ async function showAlert(event) {
     const key = alertId === null ? null : JSON.stringify([tag, alertId]);
     const alreadyShowing =
       key !== null &&
-      (recentAlertIds.has(key) || existing.some((item) => item.data?.alertId === alertId));
+      (recentAlertIds.has(key) ||
+        existing.some((item) => item.data?.alertId === alertId) ||
+        (once && (await wasShownOnce(alertId, now))));
     // A retry of A after B should leave B visible. Keep the newer copy when
     // the system can still supply it, even if the original push was dismissed.
     let newer;
@@ -170,6 +219,7 @@ async function showAlert(event) {
       },
     );
     if (!newer) rememberAlert(key, Date.now());
+    if (once && !alreadyShowing) await rememberShownOnce(alertId, Date.now());
   });
 }
 

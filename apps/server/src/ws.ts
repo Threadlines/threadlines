@@ -77,6 +77,7 @@ import {
   WsPresenceRpcGroup,
   WsEventTasksRpcGroup,
   WsCheckReceiptsRpcGroup,
+  WsCiRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
   WsPullRequestsRpcGroup,
@@ -180,6 +181,8 @@ import {
   patchTouchesComputerControlSettings,
 } from "./computerUse/trustedApprovalClient.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
+import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
+import { CiService } from "./ci/CiService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import { PullRequestObservations } from "./pullRequest/PullRequestObservations.ts";
@@ -1823,6 +1826,33 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   }),
 );
 
+const CiRpcLayer = WsCiRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const ci = yield* CiService;
+    const alerts = yield* CiFailureAlerts;
+    const aggregate = { "rpc.aggregate": "ci" };
+    return WsCiRpcGroup.of({
+      [WS_METHODS.ciRepositories]: () =>
+        observeRpcEffect(WS_METHODS.ciRepositories, ci.repositories, aggregate),
+      [WS_METHODS.ciRuns]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRuns, ci.runs(input), aggregate),
+      [WS_METHODS.ciRun]: (input) => observeRpcEffect(WS_METHODS.ciRun, ci.run(input), aggregate),
+      [WS_METHODS.ciJobLog]: (input) =>
+        observeRpcEffect(WS_METHODS.ciJobLog, ci.jobLog(input), aggregate),
+      [WS_METHODS.ciWorkflows]: (input) =>
+        observeRpcEffect(WS_METHODS.ciWorkflows, ci.workflows(input), aggregate),
+      [WS_METHODS.ciDispatch]: (input) =>
+        observeRpcEffect(WS_METHODS.ciDispatch, ci.dispatch(input), aggregate),
+      [WS_METHODS.ciRunAction]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRunAction, ci.runAction(input), aggregate),
+      [WS_METHODS.ciSubscribeAlerts]: () =>
+        observeRpcStream(WS_METHODS.ciSubscribeAlerts, alerts.snapshots, aggregate),
+      [WS_METHODS.ciUpdateAlerts]: (input) =>
+        observeRpcEffect(WS_METHODS.ciUpdateAlerts, alerts.updateAlerts(input), aggregate),
+    });
+  }),
+);
+
 const EventTasksRpcLayer = WsEventTasksRpcGroup.toLayer(
   Effect.gen(function* () {
     const scheduledTasks = yield* ScheduledTasks;
@@ -1944,6 +1974,7 @@ const makeWsRpcLayer = (
     ProjectSetupsRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
+    CiRpcLayer,
     ProjectChecksRpcLayer,
     StorageRpcLayer,
     EventTasksRpcLayer,
@@ -2088,6 +2119,8 @@ const makeCoreRpcLayer = (
       const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
       const issueService = yield* Effect.serviceOption(IssueService);
+      const ciService = yield* Effect.serviceOption(CiService);
+      const ciFailureAlerts = yield* Effect.serviceOption(CiFailureAlerts);
       const sourceControlProviderRegistry = yield* Effect.serviceOption(
         SourceControlProviderRegistry.SourceControlProviderRegistry,
       );
@@ -2106,6 +2139,12 @@ const makeCoreRpcLayer = (
           }
           if (Option.isSome(issueService)) {
             yield* issueService.value.invalidateAuthCaches;
+          }
+          if (Option.isSome(ciService)) {
+            yield* ciService.value.invalidateAuthCaches;
+          }
+          if (Option.isSome(ciFailureAlerts)) {
+            yield* ciFailureAlerts.value.invalidateAuthCaches;
           }
           if (repositoryIdentityResolver.invalidateAuthCache) {
             yield* repositoryIdentityResolver.invalidateAuthCache;

@@ -36,6 +36,23 @@ import {
   JiraCredentialsClearInput,
   JiraCredentialsSaveInput,
 } from "./issue.ts";
+import {
+  CiAlertsSnapshot,
+  CiAlertsUpdateInput,
+  CiDispatchInput,
+  CiDispatchResult,
+  CiJobLog,
+  CiJobLogInput,
+  CiRepositoriesResult,
+  CiRunActionInput,
+  CiRunDetail,
+  CiRunInput,
+  CiRunsInput,
+  CiRunsResult,
+  CiServiceError,
+  CiWorkflowsInput,
+  CiWorkflowsResult,
+} from "./ci.ts";
 import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
@@ -815,6 +832,15 @@ export const WS_METHODS = {
   issuesJiraStatus: "issues.jiraStatus",
   issuesJiraSaveCredentials: "issues.jiraSaveCredentials",
   issuesJiraClearCredentials: "issues.jiraClearCredentials",
+  ciRepositories: "ci.repositories",
+  ciRuns: "ci.runs",
+  ciRun: "ci.run",
+  ciJobLog: "ci.jobLog",
+  ciWorkflows: "ci.workflows",
+  ciDispatch: "ci.dispatch",
+  ciRunAction: "ci.runAction",
+  ciSubscribeAlerts: "ci.subscribeAlerts",
+  ciUpdateAlerts: "ci.updateAlerts",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -2243,6 +2269,61 @@ export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraCle
   payload: JiraCredentialsClearInput,
   success: JiraAuthStatusResult,
   error: IssueServiceError,
+});
+
+export const WsCiRepositoriesRpc = Rpc.make(WS_METHODS.ciRepositories, {
+  payload: Schema.Struct({}),
+  success: CiRepositoriesResult,
+  error: CiServiceError,
+});
+
+export const WsCiRunsRpc = Rpc.make(WS_METHODS.ciRuns, {
+  payload: CiRunsInput,
+  success: CiRunsResult,
+  error: CiServiceError,
+});
+
+export const WsCiRunRpc = Rpc.make(WS_METHODS.ciRun, {
+  payload: CiRunInput,
+  success: CiRunDetail,
+  error: CiServiceError,
+});
+
+export const WsCiJobLogRpc = Rpc.make(WS_METHODS.ciJobLog, {
+  payload: CiJobLogInput,
+  success: CiJobLog,
+  error: CiServiceError,
+});
+
+export const WsCiWorkflowsRpc = Rpc.make(WS_METHODS.ciWorkflows, {
+  payload: CiWorkflowsInput,
+  success: CiWorkflowsResult,
+  error: CiServiceError,
+});
+
+export const WsCiDispatchRpc = Rpc.make(WS_METHODS.ciDispatch, {
+  payload: CiDispatchInput,
+  success: CiDispatchResult,
+  error: CiServiceError,
+});
+
+export const WsCiRunActionRpc = Rpc.make(WS_METHODS.ciRunAction, {
+  payload: CiRunActionInput,
+  success: Schema.Void,
+  error: CiServiceError,
+});
+
+export const WsCiSubscribeAlertsRpc = Rpc.make(WS_METHODS.ciSubscribeAlerts, {
+  payload: Schema.Struct({}),
+  success: CiAlertsSnapshot,
+  error: CiServiceError,
+  stream: true,
+});
+
+export const WsCiUpdateAlertsRpc = Rpc.make(WS_METHODS.ciUpdateAlerts, {
+  payload: CiAlertsUpdateInput,
+  success: CiAlertsSnapshot,
+  error: CiServiceError,
 });
 
 export const WsVcsListRefsRpc = Rpc.make(WS_METHODS.vcsListRefs, {
@@ -4122,6 +4203,22 @@ export const WsCheckReceiptsRpcGroup = RpcGroup.make(
   WsCheckReceiptsAddToPullRequestRpc,
 );
 
+/**
+ * The CI page and its failure alerts. A group of its own for the same reason
+ * as WsPullRequestsRpcGroup.
+ */
+export const WsCiRpcGroup = RpcGroup.make(
+  WsCiRepositoriesRpc,
+  WsCiRunsRpc,
+  WsCiRunRpc,
+  WsCiJobLogRpc,
+  WsCiWorkflowsRpc,
+  WsCiDispatchRpc,
+  WsCiRunActionRpc,
+  WsCiSubscribeAlertsRpc,
+  WsCiUpdateAlertsRpc,
+);
+
 export const WsPresenceRpcGroup = RpcGroup.make(
   WsPresenceSetViewingRpc,
   WsPresenceSuggestionRetryRpc,
@@ -4159,6 +4256,7 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProjectSetupsRpcGroup,
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
+  WsCiRpcGroup,
   WsProjectChecksRpcGroup,
   WsStorageRpcGroup,
   WsEventTasksRpcGroup,

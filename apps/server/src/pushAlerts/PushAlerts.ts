@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 
 import {
   type AuthSessionId,
+  type ProjectId,
   PushAlertsError,
   type PushAlertKind,
   type PushRegisterInput,
@@ -55,12 +56,36 @@ import {
   type PushAlertAction,
   pushAlertActionsForEvent,
   MAX_DELIVERY_ATTEMPTS,
+  noticePayload,
   retryDelayMs,
   scheduleRequestAlertId,
   testAlertPayload,
 } from "./pushAlertRules.ts";
 import { makePushPresence } from "./pushPresence.ts";
 import { encryptWebPushPayload } from "./webPushEncryption.ts";
+
+/** Something that failed outside any thread. */
+export interface PushNotice {
+  /** The same on every computer that sends it, so a phone shows it once. */
+  readonly alertId: string;
+  /** Its phone alerts switch counts here too. */
+  readonly projectId: ProjectId;
+  readonly title: string;
+  readonly body: string;
+  /** Where a tap leads on a phone whose app has the CI page; others open the app. */
+  readonly ciPath: string;
+  /** When it is no longer worth a buzz. */
+  readonly expiresAtMs: number;
+}
+
+/**
+ * What became of a notice on one phone. `dropped`: on purpose, or trying again
+ * won't help. `retry`: it may still go out.
+ */
+export interface PushNoticeResult {
+  readonly registrationId: string;
+  readonly outcome: "delivered" | "dropped" | "retry";
+}
 
 export interface PushAlertsShape {
   /** Keeps the calling phone's sealing keys (`push.register`). */
@@ -74,6 +99,17 @@ export interface PushAlertsShape {
   readonly sendTest: (
     sessionId: AuthSessionId,
   ) => Effect.Effect<PushSendTestResult, PushAlertsError>;
+  /** Whether a paired phone wants alerts from this computer. */
+  readonly hasPhone: Effect.Effect<boolean>;
+  /**
+   * Sends a "failed" alert that is about no thread, by the rules of thread
+   * alerts, to every phone not in `settled`. The caller keeps what came back
+   * and calls again for the phones to retry; an error means nothing was sent.
+   */
+  readonly sendNotice: (
+    notice: PushNotice,
+    settled: ReadonlySet<string>,
+  ) => Effect.Effect<ReadonlyArray<PushNoticeResult>, PushAlertsError>;
   /** This connection shows `threadId` now, or no thread (`presence.setViewing`). */
   readonly setViewing: (
     viewerId: string,
@@ -191,6 +227,7 @@ const make = Effect.gen(function* () {
           keyId: input.keyId,
           appOrigin,
           quietAtComputer: input.quietAtComputer,
+          opensCi: input.opensCi === true,
           now: iso(yield* Clock.currentTimeMillis),
         })
         .pipe(Effect.mapError(storageFailed));
@@ -296,6 +333,53 @@ const make = Effect.gen(function* () {
       );
       return { outcome: result.outcome };
     });
+
+  const hasPhone: PushAlertsShape["hasPhone"] = activeRegistrations.pipe(
+    Effect.map((registrations) => registrations.length > 0),
+    Effect.orElseSucceed(() => false),
+  );
+
+  const sendNotice: PushAlertsShape["sendNotice"] = (notice, settled) =>
+    Effect.gen(function* () {
+      const registrations = (yield* activeRegistrations).filter(
+        (registration) => !settled.has(registration.registrationId),
+      );
+      const muted =
+        registrations.length > 0 && (yield* snapshots.isProjectPhoneAlertsMuted(notice.projectId));
+      const key = alertKey(notice.alertId);
+      const results: PushNoticeResult[] = [];
+      for (const registration of registrations) {
+        const now = yield* Clock.currentTimeMillis;
+        const quiet = registration.quietAtComputer && presence.computerInUse(now);
+        const ttlSeconds = Math.min(3600, Math.floor((notice.expiresAtMs - now) / 1000));
+        if (muted || quiet || ttlSeconds <= 0) {
+          results.push({ registrationId: registration.registrationId, outcome: "dropped" });
+          continue;
+        }
+        const text = noticePayload({
+          title: notice.title,
+          body: notice.body,
+          navigate: `${registration.appOrigin}${registration.opensCi ? notice.ciPath : "/"}`,
+          alertId: key,
+        });
+        const { outcome } = yield* sealAndSend(registration, text, {
+          kind: "failed",
+          ttlSeconds,
+          urgency: "normal",
+          topic: alertTopic(notice.alertId),
+          alertKey: key,
+        }).pipe(Effect.orElseSucceed(() => ({ outcome: "retry" as const })));
+        results.push({
+          registrationId: registration.registrationId,
+          outcome: outcome === "sent" ? "delivered" : outcome === "retry" ? "retry" : "dropped",
+        });
+      }
+      return results;
+    }).pipe(
+      Effect.mapError(
+        () => new PushAlertsError({ code: "invalid", detail: "Couldn't read who to alert." }),
+      ),
+    );
 
   // ----- finding alerts ----------------------------------------------------------
 
@@ -653,6 +737,8 @@ const make = Effect.gen(function* () {
     register,
     unregister,
     sendTest,
+    hasPhone,
+    sendNotice,
     setViewing: (viewerId, threadId, isComputer) =>
       Clock.currentTimeMillis.pipe(
         Effect.map((now) => presence.set(viewerId, threadId, now, isComputer)),
