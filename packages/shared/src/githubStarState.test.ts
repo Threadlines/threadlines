@@ -2,6 +2,8 @@ import { DEFAULT_CLIENT_SETTINGS } from "@threadlines/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  canAskForGitHubStarOn,
+  gitHubStarStatusAfterAsk,
   isGitHubStarProgressEligible,
   mergeClientSettingsPatch,
   mergeGitHubStarProgress,
@@ -18,16 +20,15 @@ describe("githubStarState", () => {
   });
 
   it("unions progress across concurrent windows and deduplicates identical turn keys", () => {
-    const base = { days: ["2026-12-07"], turnKeys: ["env:t1:turn1", "env:t1:turn2"] };
-    const windowA = { days: ["2026-12-07"], turnKeys: ["env:t1:turn2", "env:t1:turn3"] };
-    const windowB = { days: ["2026-12-08"], turnKeys: ["env:t2:turn4", "env:t2:turn5"] };
+    const base = { turnKeys: ["env:t1:turn1", "env:t1:turn2"] };
+    const windowA = { turnKeys: ["env:t1:turn2", "env:t1:turn3"] };
+    const windowB = { turnKeys: ["env:t2:turn4", "env:t2:turn5"] };
 
     const afterA = mergeGitHubStarProgress(base, windowA);
     expect(afterA.turnKeys).toEqual(["env:t1:turn1", "env:t1:turn2", "env:t1:turn3"]);
     expect(isGitHubStarProgressEligible(afterA)).toBe(false);
 
     const afterB = mergeGitHubStarProgress(afterA, windowB);
-    expect(afterB.days).toEqual(["2026-12-07", "2026-12-08"]);
     expect(afterB.turnKeys).toEqual([
       "env:t1:turn1",
       "env:t1:turn2",
@@ -42,20 +43,41 @@ describe("githubStarState", () => {
     expect(afterDuplicate.turnKeys).toEqual(["env:t1:turn1", "env:t1:turn2", "env:t1:turn3"]);
   });
 
+  it("asks again once on another day, unless it was dismissed or starred", () => {
+    const today = "2026-12-23";
+    const asked = (
+      githubStarPromptStatus: "pending" | "shown" | "dismissed" | "starred",
+      githubStarPromptLastDay: string | null,
+    ) => ({ githubStarPromptStatus, githubStarPromptLastDay });
+
+    expect(canAskForGitHubStarOn(asked("pending", null), today)).toBe(true);
+    expect(canAskForGitHubStarOn(asked("shown", today), today)).toBe(false);
+    expect(canAskForGitHubStarOn(asked("shown", "2026-12-22"), today)).toBe(true);
+    expect(canAskForGitHubStarOn(asked("dismissed", "2026-12-22"), today)).toBe(false);
+    expect(canAskForGitHubStarOn(asked("starred", "2026-12-22"), today)).toBe(false);
+
+    // An older version keeps the status but drops the day. A client it leaves
+    // after the first ask has one more; after the second it has none.
+    const afterFirst = gitHubStarStatusAfterAsk("pending");
+    const afterSecond = gitHubStarStatusAfterAsk(afterFirst);
+    expect(canAskForGitHubStarOn(asked(afterFirst, null), today)).toBe(true);
+    expect(canAskForGitHubStarOn(asked(afterSecond, null), today)).toBe(false);
+  });
+
   it("preserves monotonic star state when merging a full ClientSettingsPatch", () => {
     const current = {
       ...DEFAULT_CLIENT_SETTINGS,
       githubStarPromptStatus: "starred" as const,
-      githubStarProgress: { days: ["2026-12-07"], turnKeys: ["env:t1:turn1"] },
+      githubStarPromptLastDay: "2026-12-08",
+      githubStarProgress: { turnKeys: ["env:t1:turn1"] },
     };
     const merged = mergeClientSettingsPatch(current, {
       githubStarPromptStatus: "shown",
-      githubStarProgress: { days: ["2026-12-08"], turnKeys: ["env:t1:turn2"] },
+      githubStarPromptLastDay: "2026-12-07",
+      githubStarProgress: { turnKeys: ["env:t1:turn2"] },
     });
     expect(merged.githubStarPromptStatus).toBe("starred");
-    expect(merged.githubStarProgress).toEqual({
-      days: ["2026-12-07", "2026-12-08"],
-      turnKeys: ["env:t1:turn1", "env:t1:turn2"],
-    });
+    expect(merged.githubStarPromptLastDay).toBe("2026-12-08");
+    expect(merged.githubStarProgress).toEqual({ turnKeys: ["env:t1:turn1", "env:t1:turn2"] });
   });
 });

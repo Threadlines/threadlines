@@ -64,14 +64,16 @@ function openGitHubLinkProps(label: string, onOpen: () => void) {
 }
 
 /**
- * Displays the one-time top-right downtime notification inviting the user to
- * star Threadlines. Uses a neutral star glyph and normal stack priority so it
- * never jumps ahead of errors, warnings, or in-progress work.
+ * Displays the top-right notification inviting the user to star Threadlines.
+ * Uses a neutral star glyph and normal stack priority so it never jumps ahead
+ * of errors, warnings, or in-progress work.
  */
-export function showDowntimeStarPromptToast(input: {
+export function showStarPromptToast(input: {
   readonly environmentId: EnvironmentId | null;
   readonly initialLogin: string | null;
   readonly initialExternalReason?: GitHubStarPromptExternalReason;
+  /** The second and last ask, after a first one nobody answered. */
+  readonly repeat?: boolean;
 }): string {
   let closed = false;
   let starred = false;
@@ -79,13 +81,15 @@ export function showDowntimeStarPromptToast(input: {
   let dismissalHandled = false;
   let activeLogin = input.initialLogin;
 
+  const repeat = input.repeat ? { repeat: true } : {};
   void recordGitHubStarEvent(
     activeLogin !== null
-      ? { kind: "prompt_shown", mode: "one_click" }
+      ? { kind: "prompt_shown", mode: "one_click", ...repeat }
       : {
           kind: "prompt_shown",
           mode: "external_link",
           ghStatus: input.initialExternalReason ?? "signed_out",
+          ...repeat,
         },
     input.environmentId,
   );

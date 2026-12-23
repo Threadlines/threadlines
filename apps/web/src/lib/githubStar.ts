@@ -9,7 +9,11 @@ import type {
   SourceControlDiscoveryResult,
   StarRepositoryResult,
 } from "@threadlines/contracts";
-import { isGitHubStarProgressEligible } from "@threadlines/shared/githubStarState";
+import {
+  canAskForGitHubStarOn,
+  gitHubStarStatusAfterAsk,
+  isGitHubStarProgressEligible,
+} from "@threadlines/shared/githubStarState";
 import { THREADLINES_GITHUB_URL, THREADLINES_SPONSOR_URL } from "@threadlines/shared/reportIssue";
 import * as Option from "effect/Option";
 import { useEffect, useSyncExternalStore } from "react";
@@ -29,6 +33,7 @@ import {
 } from "../hooks/useSettings";
 import { ensureLocalApi } from "../localApi";
 import { openExternalUrl } from "./externalLinks";
+import { formatLocalCalendarDay } from "./githubStarPrompt.logic";
 import {
   readSourceControlServer,
   subscribeSourceControlAuthChanges,
@@ -53,6 +58,7 @@ const inFlightStatusFetchByEnv = new Map<string, Promise<RepositoryStarStatus | 
 const attemptedPassiveFetchByEnv = new Set<string>();
 const cacheListeners = new Set<() => void>();
 let authEpoch = 0;
+let askedInSession = false;
 let eligibleReportedInSession = false;
 let skippedReportedInSession = false;
 let inFlightEligibleReport: Promise<boolean> | null = null;
@@ -108,6 +114,7 @@ export function setCachedRepositoryStarStatus(
 
 export function resetGitHubStarCacheForTests(): void {
   authEpoch += 1;
+  askedInSession = false;
   eligibleReportedInSession = false;
   skippedReportedInSession = false;
   inFlightEligibleReport = null;
@@ -448,24 +455,19 @@ async function withStarPromptClaimLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Records newly completed turns and days atomically once durable client
- * settings have loaded successfully.
+ * Records newly completed turns atomically once durable client settings have
+ * loaded successfully.
  */
 export async function recordGitHubStarCompletedTurns(
-  entries: ReadonlyArray<{ readonly turnKey: string; readonly day: string }>,
+  turnKeys: ReadonlyArray<string>,
 ): Promise<boolean> {
-  if (entries.length === 0) return false;
+  if (turnKeys.length === 0) return false;
   const hydrated = await ensureClientSettingsHydrated();
   if (!hydrated) return false;
   if (getClientSettings().githubStarPromptStatus !== "pending") return false;
 
-  const days = entries.map((entry) => entry.day);
-  const turnKeys = entries.map((entry) => entry.turnKey);
-
   try {
-    await updateClientSettingsAndPersist({
-      githubStarProgress: { days, turnKeys },
-    });
+    await updateClientSettingsAndPersist({ githubStarProgress: { turnKeys } });
     return true;
   } catch {
     return false;
@@ -473,24 +475,40 @@ export async function recordGitHubStarCompletedTurns(
 }
 
 /**
- * Atomically transitions `githubStarPromptStatus` from `pending` to `shown`
- * across tabs/windows so only one window ever claims and displays the prompt.
+ * Whether this window may ask for a star today. Never twice in one run of the
+ * app: a prompt left open overnight is still there to answer.
  */
-export async function claimGitHubStarPrompt(): Promise<boolean> {
+export function canAskForGitHubStarNow(): boolean {
+  return (
+    !askedInSession &&
+    canAskForGitHubStarOn(getClientSettings(), formatLocalCalendarDay(new Date()))
+  );
+}
+
+/**
+ * Atomically uses one ask across tabs/windows, so only one window displays the
+ * prompt. Resolves to null when there is no ask left for today.
+ */
+export async function claimGitHubStarPrompt(): Promise<{ readonly repeat: boolean } | null> {
   const hydrated = await ensureClientSettingsHydrated();
-  if (!hydrated) return false;
+  if (!hydrated) return null;
 
   try {
     return await withStarPromptClaimLock(async () => {
-      const stored = await ensureLocalApi().persistence.getClientSettings();
-      const currentStatus =
-        stored?.githubStarPromptStatus ?? getClientSettings().githubStarPromptStatus;
-      if (currentStatus !== "pending") return false;
-      await updateClientSettingsAndPersist({ githubStarPromptStatus: "shown" });
-      return true;
+      const current =
+        (await ensureLocalApi().persistence.getClientSettings()) ?? getClientSettings();
+      const day = formatLocalCalendarDay(new Date());
+      if (askedInSession || !canAskForGitHubStarOn(current, day)) return null;
+      const before = current.githubStarPromptStatus;
+      await updateClientSettingsAndPersist({
+        githubStarPromptStatus: gitHubStarStatusAfterAsk(before),
+        githubStarPromptLastDay: day,
+      });
+      askedInSession = true;
+      return { repeat: before !== "pending" };
     });
   } catch {
-    return false;
+    return null;
   }
 }
 

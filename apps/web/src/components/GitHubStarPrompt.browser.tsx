@@ -2,6 +2,11 @@ import "../index.css";
 
 import {
   DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ThreadId,
+  TurnId,
   type ClientSettings,
   type GitHubStarTelemetryEvent,
   type LocalApi,
@@ -34,11 +39,13 @@ import {
   setCachedRepositoryStarStatus,
   THREADLINES_GITHUB_URL,
 } from "../lib/githubStar";
-import { showDowntimeStarPromptToast } from "../lib/githubStarActions";
+import { showStarPromptToast } from "../lib/githubStarActions";
 import { resetSourceControlDiscoveryStateForTests } from "../lib/sourceControlDiscoveryState";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 import { __resetLocalApiForTests } from "../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../rpc/atomRegistry";
+import { useStore } from "../store";
+import type { SidebarThreadSummary } from "../types";
 import { GitHubStarPromptRuntime } from "./GitHubStarPromptRuntime";
 import { OpenSourceSupportLinks } from "./OpenSourceSupportLinks";
 import { GitHubRepositoryRow } from "./settings/SettingsPanels";
@@ -53,7 +60,6 @@ function stubOwnerEnvironment(options: {
   starStatus?: RepositoryStarStatus;
   starRepository?: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
   desktopBridge?: boolean;
-  getSystemIdleMs?: () => Promise<number>;
   initialClientSettings?: Partial<ClientSettings>;
 }) {
   storedClientSettings = {
@@ -81,7 +87,6 @@ function stubOwnerEnvironment(options: {
         isWindowFocused: () => true,
         onWindowFocusChange: () => () => {},
         openExternal,
-        ...(options.getSystemIdleMs ? { getSystemIdleMs: options.getSystemIdleMs } : {}),
       },
     });
   } else {
@@ -112,6 +117,128 @@ function stubOwnerEnvironment(options: {
   return { openExternal, starRepository, getRepositoryStarStatus, recordGitHubStarEvent };
 }
 
+const ENVIRONMENT_ID = EnvironmentId.make("star-prompt-test");
+const PROJECT_ID = ProjectId.make("star-prompt-project");
+const OPEN_THREAD_ID = ThreadId.make("finished-chat");
+
+function threadSummary(id: ThreadId, state: "completed" | "error"): SidebarThreadSummary {
+  const at = "2026-12-23T10:00:00.000Z";
+  const status = state === "error" ? ("error" as const) : ("ready" as const);
+  return {
+    id,
+    environmentId: ENVIRONMENT_ID,
+    projectId: PROJECT_ID,
+    title: id,
+    interactionMode: "default",
+    session: {
+      provider: ProviderDriverKind.make("claudeAgent"),
+      status,
+      orchestrationStatus: status,
+      createdAt: at,
+      updatedAt: at,
+    },
+    latestTurn: {
+      turnId: TurnId.make(`${id}-turn`),
+      state,
+      requestedAt: at,
+      startedAt: at,
+      completedAt: at,
+      assistantMessageId: null,
+    },
+    createdAt: at,
+    updatedAt: at,
+    archivedAt: null,
+    pinnedAt: null,
+    doneOverride: null,
+    lastSeenAt: null,
+    branch: null,
+    worktreePath: null,
+    effectiveCwd: null,
+    latestUserMessageAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    hasActionableProposedPlan: false,
+    cumulativeDiffStat: null,
+    parentThreadId: null,
+  };
+}
+
+/** A chat with a finished reply, open by default in `mountWithToast`, and another that failed. */
+function seedThreads() {
+  const failedId = ThreadId.make("failed-chat");
+  const threadIds = [OPEN_THREAD_ID, failedId];
+  useStore.setState({
+    activeEnvironmentId: ENVIRONMENT_ID,
+    environmentStateById: {
+      [ENVIRONMENT_ID]: {
+        projectIds: [PROJECT_ID],
+        projectById: {
+          [PROJECT_ID]: {
+            id: PROJECT_ID,
+            environmentId: ENVIRONMENT_ID,
+            name: "demo",
+            cwd: "/repo/demo",
+            kind: "workspace",
+            repositoryIdentity: null,
+            defaultModelSelection: null,
+            scripts: [],
+          },
+        },
+        threadIds,
+        threadIdsByProjectId: { [PROJECT_ID]: threadIds },
+        threadShellById: {},
+        threadSessionById: {},
+        threadTurnStateById: {},
+        messagesByThreadId: {},
+        activitiesByThreadId: {},
+        proposedPlanIdsByThreadId: {},
+        proposedPlanByThreadId: {},
+        turnDiffIdsByThreadId: {},
+        turnDiffSummaryByThreadId: {},
+        agentRequestsByThreadId: {},
+        childRequestsByThreadId: {},
+        sidebarThreadSummaryById: {
+          [OPEN_THREAD_ID]: threadSummary(OPEN_THREAD_ID, "completed"),
+          [failedId]: threadSummary(failedId, "error"),
+        },
+        bootstrapComplete: true,
+      },
+    },
+  } as never);
+}
+
+/** Settles one more turn in the open chat. */
+function finishAnotherReply() {
+  useStore.setState((state) => {
+    const environment = state.environmentStateById[ENVIRONMENT_ID]!;
+    const thread = environment.sidebarThreadSummaryById[OPEN_THREAD_ID]!;
+    return {
+      environmentStateById: {
+        ...state.environmentStateById,
+        [ENVIRONMENT_ID]: {
+          ...environment,
+          sidebarThreadSummaryById: {
+            ...environment.sidebarThreadSummaryById,
+            [OPEN_THREAD_ID]: {
+              ...thread,
+              latestTurn: { ...thread.latestTurn!, turnId: TurnId.make("another-turn") },
+            },
+          },
+        },
+      },
+    };
+  });
+}
+
+/** The open chat as `ChatView` lays it out: `hidden` is how the expanded browser covers it. */
+const OpenChat = ({ hidden = false }: { readonly hidden?: boolean }) => (
+  <div data-chat-column="" className={hidden ? "hidden" : undefined}>
+    <p data-message-role="assistant">Done.</p>
+  </div>
+);
+
+const scrollChat = () => window.dispatchEvent(new WheelEvent("wheel", { deltaY: 40 }));
+
 async function mountWithToast(element: React.ReactNode = null) {
   const queryClient = new QueryClient();
   const rootRoute = createRootRoute({
@@ -126,8 +253,10 @@ async function mountWithToast(element: React.ReactNode = null) {
     ),
   });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([createRoute({ getParentRoute: () => rootRoute, path: "/" })]),
-    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: rootRoute.addChildren([
+      createRoute({ getParentRoute: () => rootRoute, path: "/$environmentId/$threadId" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${OPEN_THREAD_ID}`] }),
   });
   mounted = await render(<RouterProvider router={router} />);
 }
@@ -140,6 +269,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     Reflect.deleteProperty(window, "nativeApi");
     Reflect.deleteProperty(window, "desktopBridge");
     window.localStorage.removeItem("threadlines:github-star-prompt:cooldown-at");
+    useStore.setState({ activeEnvironmentId: null, environmentStateById: {} });
     __resetClientSettingsPersistenceForTests();
     resetGitHubStarCacheForTests();
     resetSourceControlDiscoveryStateForTests();
@@ -149,11 +279,11 @@ describe("GitHub star prompts and UI surfaces", () => {
     vi.restoreAllMocks();
   });
 
-  it("stars in one click from the downtime toast and updates in place", async () => {
+  it("stars in one click from the prompt and updates in place", async () => {
     const { starRepository, recordGitHubStarEvent } = stubOwnerEnvironment({});
     await mountWithToast();
 
-    showDowntimeStarPromptToast({ environmentId: null, initialLogin: "octocat" });
+    showStarPromptToast({ environmentId: null, initialLogin: "octocat" });
 
     await expect.element(page.getByText("Enjoying Threadlines?")).toBeVisible();
     await expect
@@ -186,7 +316,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     });
     await mountWithToast();
 
-    showDowntimeStarPromptToast({ environmentId: null, initialLogin: "octocat" });
+    showStarPromptToast({ environmentId: null, initialLogin: "octocat" });
     await page.getByRole("button", { name: "Star on GitHub" }).click();
 
     await expect
@@ -219,7 +349,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     vi.spyOn(window, "open").mockReturnValue(null);
     await mountWithToast();
 
-    showDowntimeStarPromptToast({ environmentId: null, initialLogin: "octocat" });
+    showStarPromptToast({ environmentId: null, initialLogin: "octocat" });
     await page.getByRole("button", { name: "Star on GitHub" }).click();
 
     const link = page.getByRole("link", { name: "Open GitHub" });
@@ -247,14 +377,14 @@ describe("GitHub star prompts and UI surfaces", () => {
     const { recordGitHubStarEvent } = stubOwnerEnvironment({});
     await mountWithToast();
 
-    showDowntimeStarPromptToast({ environmentId: null, initialLogin: "octocat" });
+    showStarPromptToast({ environmentId: null, initialLogin: "octocat" });
     await page.getByRole("button", { name: "Dismiss", exact: true }).click();
     await vi.waitFor(() => {
       expect(recordGitHubStarEvent).toHaveBeenCalledWith({ kind: "prompt_dismissed" });
     });
 
     recordGitHubStarEvent.mockClear();
-    showDowntimeStarPromptToast({
+    showStarPromptToast({
       environmentId: null,
       initialLogin: null,
       initialExternalReason: "no_github_cli",
@@ -285,7 +415,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     const { recordGitHubStarEvent } = stubOwnerEnvironment({});
     await mountWithToast();
 
-    showDowntimeStarPromptToast({
+    showStarPromptToast({
       environmentId: null,
       initialLogin: null,
       initialExternalReason: "signed_out",
@@ -320,7 +450,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     });
     await mountWithToast();
 
-    showDowntimeStarPromptToast({ environmentId: null, initialLogin: "octocat" });
+    showStarPromptToast({ environmentId: null, initialLogin: "octocat" });
     await page.getByRole("button", { name: "Star on GitHub" }).click();
 
     await vi.waitFor(() => {
@@ -433,7 +563,7 @@ describe("GitHub star prompts and UI surfaces", () => {
     expect(recordGitHubStarEvent).not.toHaveBeenCalled();
   });
 
-  it("allows only one concurrent caller to claim the one-time star prompt", async () => {
+  it("allows only one concurrent caller to claim the star prompt", async () => {
     stubOwnerEnvironment({});
     await mountWithToast();
 
@@ -442,19 +572,22 @@ describe("GitHub star prompts and UI surfaces", () => {
     expect(storedClientSettings.githubStarPromptStatus).toBe("shown");
   });
 
-  it("claims and displays the downtime toast end-to-end when eligible", async () => {
+  it("asks someone reading a finished reply, even while another chat has failed", async () => {
     const { getRepositoryStarStatus, recordGitHubStarEvent } = stubOwnerEnvironment({
-      getSystemIdleMs: async () => 500,
       initialClientSettings: {
         githubStarPromptStatus: "pending",
-        githubStarProgress: {
-          days: ["2026-12-06", "2026-12-07"],
-          turnKeys: ["t1", "t2", "t3", "t4", "t5"],
-        },
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
       },
     });
+    seedThreads();
     await ensureClientSettingsHydrated();
-    await mountWithToast(<GitHubStarPromptRuntime idleMs={20} />);
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+      </>,
+    );
+    scrollChat();
 
     await expect.element(page.getByText("Enjoying Threadlines?")).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Star on GitHub" })).toBeVisible();
@@ -467,17 +600,20 @@ describe("GitHub star prompts and UI surfaces", () => {
   it("records prompt_skipped_already_starred when an eligible user already starred", async () => {
     const { recordGitHubStarEvent } = stubOwnerEnvironment({
       starStatus: { status: "signedIn", login: "octocat", starred: true },
-      getSystemIdleMs: async () => 500,
       initialClientSettings: {
         githubStarPromptStatus: "pending",
-        githubStarProgress: {
-          days: ["2026-12-06", "2026-12-07"],
-          turnKeys: ["t1", "t2", "t3", "t4", "t5"],
-        },
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
       },
     });
     await ensureClientSettingsHydrated();
-    await mountWithToast(<GitHubStarPromptRuntime idleMs={20} />);
+    seedThreads();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+      </>,
+    );
+    scrollChat();
 
     await vi.waitFor(() => {
       expect(recordGitHubStarEvent).toHaveBeenCalledWith({
@@ -498,19 +634,15 @@ describe("GitHub star prompts and UI surfaces", () => {
   it("records prompt_skipped_already_starred when Settings discovers an already-starred account after eligibility", async () => {
     const { recordGitHubStarEvent } = stubOwnerEnvironment({
       starStatus: { status: "signedIn", login: "octocat", starred: true },
-      getSystemIdleMs: async () => 0,
       initialClientSettings: {
         githubStarPromptStatus: "pending",
-        githubStarProgress: {
-          days: ["2026-12-06", "2026-12-07"],
-          turnKeys: ["t1", "t2", "t3", "t4", "t5"],
-        },
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
       },
     });
     await ensureClientSettingsHydrated();
     await mountWithToast(
       <>
-        <GitHubStarPromptRuntime idleMs={60_000} />
+        <GitHubStarPromptRuntime />
         <SettingsSection place="general.about">
           <GitHubRepositoryRow />
         </SettingsSection>
@@ -526,28 +658,134 @@ describe("GitHub star prompts and UI surfaces", () => {
     expect(storedClientSettings.githubStarPromptStatus).toBe("starred");
   });
 
-  it("does not display the downtime toast when desktop idle detection fails", async () => {
+  it("does not ask while nobody is there or they are typing", async () => {
     const { getRepositoryStarStatus, recordGitHubStarEvent } = stubOwnerEnvironment({
-      getSystemIdleMs: async () => {
-        throw new Error("IPC idle unavailable");
-      },
       initialClientSettings: {
         githubStarPromptStatus: "pending",
-        githubStarProgress: {
-          days: ["2026-12-06", "2026-12-07"],
-          turnKeys: ["t1", "t2", "t3", "t4", "t5"],
-        },
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
       },
     });
     await ensureClientSettingsHydrated();
-    await mountWithToast(<GitHubStarPromptRuntime idleMs={20} />);
+    seedThreads();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+        <textarea aria-label="Message" />
+      </>,
+    );
 
+    await new Promise((resolve) => window.setTimeout(resolve, 100));
+    scrollChat();
+    page
+      .getByLabelText("Message")
+      .element()
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await new Promise((resolve) => window.setTimeout(resolve, 100));
     expect(getRepositoryStarStatus).not.toHaveBeenCalled();
     expect(storedClientSettings.githubStarPromptStatus).toBe("pending");
-    // Eligibility was still reached and reported once despite idle failing.
+    // Eligibility was still reached and reported once.
     expect(recordGitHubStarEvent).toHaveBeenCalledWith({ kind: "prompt_eligible" });
     expect(recordGitHubStarEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ask while the browser covers the chat", async () => {
+    const { getRepositoryStarStatus } = stubOwnerEnvironment({
+      initialClientSettings: {
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
+      },
+    });
+    await ensureClientSettingsHydrated();
+    seedThreads();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat hidden />
+      </>,
+    );
+
+    scrollChat();
+    await new Promise((resolve) => window.setTimeout(resolve, 100));
+    expect(getRepositoryStarStatus).not.toHaveBeenCalled();
+  });
+
+  it("counts a scroll made before the fifth reply finished", async () => {
+    stubOwnerEnvironment({
+      initialClientSettings: {
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4"] },
+      },
+    });
+    await ensureClientSettingsHydrated();
+    seedThreads();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+      </>,
+    );
+    scrollChat();
+    await new Promise((resolve) => window.setTimeout(resolve, 100));
+    expect(storedClientSettings.githubStarPromptStatus).toBe("pending");
+
+    finishAnotherReply();
+    await expect.element(page.getByText("Enjoying Threadlines?")).toBeVisible();
+  });
+
+  it("asks at the next scroll when saving the first ask failed", async () => {
+    const { recordGitHubStarEvent } = stubOwnerEnvironment({
+      initialClientSettings: {
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
+      },
+    });
+    await ensureClientSettingsHydrated();
+    const save = vi
+      .spyOn(window.nativeApi!.persistence, "updateClientSettings")
+      .mockRejectedValueOnce(new Error("disk full"));
+    seedThreads();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+      </>,
+    );
+    scrollChat();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => window.setTimeout(resolve, 50));
+    expect(recordGitHubStarEvent).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "prompt_shown" }),
+    );
+
+    scrollChat();
+    await expect.element(page.getByText("Enjoying Threadlines?")).toBeVisible();
+    expect(storedClientSettings.githubStarPromptStatus).toBe("shown");
+  });
+
+  it("asks a second and last time on another day when nobody answered the first", async () => {
+    const { recordGitHubStarEvent } = stubOwnerEnvironment({
+      initialClientSettings: {
+        githubStarPromptStatus: "shown",
+        githubStarPromptLastDay: "2026-12-06",
+        githubStarProgress: { turnKeys: ["t1", "t2", "t3", "t4", "t5"] },
+      },
+    });
+    seedThreads();
+    await ensureClientSettingsHydrated();
+    await mountWithToast(
+      <>
+        <GitHubStarPromptRuntime pauseMs={20} />
+        <OpenChat />
+      </>,
+    );
+    scrollChat();
+
+    await expect.element(page.getByText("Enjoying Threadlines?")).toBeVisible();
+    // Final from here on, also for versions that never ask twice.
+    expect(storedClientSettings.githubStarPromptStatus).toBe("dismissed");
+    expect(recordGitHubStarEvent).toHaveBeenCalledWith({
+      kind: "prompt_shown",
+      mode: "one_click",
+      repeat: true,
+    });
   });
 
   it("offers one-click Star on GitHub when cached active account has not starred despite prior starred status", async () => {
