@@ -1001,6 +1001,15 @@ describe("a move to a backup that Stop called off", () => {
 
     expect(followed?.moved).toEqual(goesTo);
   });
+
+  it.each([
+    { saved: "back when it had followed the move", draft: backup, goesTo: first },
+    { saved: "nowhere when it holds another pick", draft: firstsOther, goesTo: undefined },
+  ])("sends a saved draft $saved, the first time the chat is opened", ({ draft, goesTo }) => {
+    const followed = followAutomaticSwitches(chat([asked, moved]), draft, undefined);
+
+    expect(followed?.moved).toEqual(goesTo);
+  });
 });
 
 describe("shouldShowThreadErrorNotice", () => {

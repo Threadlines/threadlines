@@ -719,6 +719,8 @@ function sameComposerThread(kept: Thread | undefined, next: Thread | undefined):
     if (key === "messages" || key === "updatedAt") continue;
     if (!Object.is(keptRecord[key], nextRecord[key])) return false;
   }
+  // The messages say whether a move to a backup was called off, and so whose session this is.
+  if (settledSession(kept) !== settledSession(next)) return false;
   const invite = next.agentRequests ? awaitingInvite(next.agentRequests) : undefined;
   if (invite !== undefined) {
     const keptInviteMessage = kept.messages.find((entry) => entry.id === invite.requestMessageId);
@@ -3449,8 +3451,10 @@ export default function ChatView(props: ChatViewProps) {
   // `codex_personal`) surfaces its own status/message in the banner rather
   // than the default Codex's. Falls back to first-match-by-kind when no
   // saved instance id is available or the instance no longer exists.
+  // A room agent's session is its own. The chat's may sit on a backup that was called off.
+  const shownSession = activeThread?.session?.participantId ? activeThread.session : ownSession;
   const activeProviderInstanceId =
-    activeThread?.session?.providerInstanceId ?? activeThread?.modelSelection.instanceId ?? null;
+    shownSession?.providerInstanceId ?? activeThread?.modelSelection.instanceId ?? null;
   const activeProviderStatus = useMemo(() => {
     if (activeProviderInstanceId) {
       return (
@@ -3461,7 +3465,7 @@ export default function ChatView(props: ChatViewProps) {
     return providerStatuses.find((status) => status.instanceId === defaultInstanceId) ?? null;
   }, [activeProviderInstanceId, providerStatuses, selectedProvider]);
   const activeProviderDriver =
-    activeProviderStatus?.driver ?? activeThread?.session?.provider ?? selectedProvider;
+    activeProviderStatus?.driver ?? shownSession?.provider ?? selectedProvider;
   const activeProviderLabel =
     activeProviderStatus?.displayName?.trim() ||
     formatProviderDriverKindLabel(activeProviderDriver);

@@ -2103,7 +2103,8 @@ export function followAutomaticSwitches(
         }
       : message;
   const messages = thread.messages.filter(counts).map(settle);
-  const newlyCalledOff = before && calledOffId !== before.calledOffId ? calledOffId : undefined;
+  // On a first view too: a draft saved before Stop can still name the backup it had followed.
+  const newlyCalledOff = calledOffId !== before?.calledOffId ? calledOffId : undefined;
   return {
     follows: { latestId, calledOffId },
     moved: automaticSwitchForDraft(messages, draft, newlyCalledOff ?? before?.latestId),

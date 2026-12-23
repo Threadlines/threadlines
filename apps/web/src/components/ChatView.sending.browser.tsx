@@ -948,7 +948,8 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     "sends to the first account once a move is called off, with $box",
     async ({ box, drafted }) => {
       const first = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6-sol");
-      const backup = createModelSelection(ProviderInstanceId.make("backup"), "gpt-6-astra");
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const backup = createModelSelection(ProviderInstanceId.make("backup"), "claude-fable-5");
       const base = createSnapshotForTargetUser({
         targetMessageId: MessageId.make("moved"),
         targetText: "Earlier message",
@@ -963,6 +964,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             nameIndex: 1,
             automaticSwitchFrom: first.instanceId,
             automaticSwitchFromModel: first,
+            ...(thread.latestTurn ? { automaticSwitchAfterTurn: thread.latestTurn.turnId } : {}),
           },
         },
       };
@@ -979,8 +981,9 @@ describe("ChatView (full app): first sends and worktree setup", () => {
               {
                 ...codex!,
                 instanceId: backup.instanceId,
-                driver: ProviderDriverKind.make("claudeAgent"),
+                driver: claude,
                 displayName: "Backup",
+                models: [{ ...codex!.models[0]!, slug: backup.model, name: backup.model }],
               },
             ],
           };
@@ -992,7 +995,11 @@ describe("ChatView (full app): first sends and worktree setup", () => {
               ...thread,
               messages: [moved],
               modelSelection: backup,
-              session: { ...thread.session!, providerInstanceId: backup.instanceId },
+              session: {
+                ...thread.session!,
+                providerName: claude,
+                providerInstanceId: backup.instanceId,
+              },
             },
           ],
         },

@@ -1734,6 +1734,14 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           driver: ProviderDriverKind.make("claudeAgent"),
           displayName: "Backup",
           continuation: { groupKey: "backup" },
+          models: [
+            {
+              slug: backup.model,
+              name: backup.model,
+              isCustom: false,
+              capabilities: createModelCapabilities({ optionDescriptors: [] }),
+            },
+          ],
         };
         next.serverConfig = {
           ...next.serverConfig,
@@ -1780,6 +1788,8 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     try {
       await expect.element(page.getByRole("button", { name: /Use .*Team/ })).toBeVisible();
       await expect.element(page.getByRole("button", { name: /Spare/ })).not.toBeInTheDocument();
+      // The notice speaks of the account that hit the limit, not of the backup that never ran.
+      await expect.element(page.getByText(/Codex.*weekly limit/)).toBeVisible();
     } finally {
       await mounted.cleanup();
     }
