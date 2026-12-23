@@ -1923,10 +1923,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
             }
             break;
           }
-          // A turn that was paused never read the steps that arrived since.
+          // A turn that was paused never read the steps that arrived since. The
+          // cursor stops before them for the next sweep. Reading them at once
+          // could hold up the other threads for as long as the turn gains steps.
           if (turnRes.readThrough < maxScannedEventSequence) {
-            threadStoppedEarly = true;
             noteUnprocessed(turnRes.readThrough + 1);
+            threadStoppedEarly ||= historical;
           }
         }
 

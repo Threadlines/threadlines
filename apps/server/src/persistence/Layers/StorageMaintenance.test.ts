@@ -2648,14 +2648,13 @@ layer("Long chats", (it) => {
       const runSlowly = yield* makeSlowMaintenance((...statement) =>
         isPageOfSteps(...statement) ? 900 : 0,
       );
-      // Pauses the turn after the first two of its three pages.
+      // This pass runs out of time before it has read the whole turn.
       yield* runSlowly;
       yield* insertSteps(sql, { ...steps, first: 1_201, last: 1_210 });
       yield* setProjectorCheckpoint(sql, 971_210);
 
-      let passes = 0;
-      while ((yield* runSlowly).budgetExhausted && passes < 40) {
-        passes += 1;
+      for (let pass = 0; pass < 10; pass += 1) {
+        yield* runSlowly;
       }
 
       const stored = yield* sql<{ readonly step: number }>`
@@ -2665,6 +2664,40 @@ layer("Long chats", (it) => {
         stored.map((row) => row.step),
         [1_210],
       );
+    }),
+  );
+
+  it.effect("reaches later chats while a long turn keeps gaining steps", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const steps = {
+        threadId: "grows-1",
+        eventSequence: sql`972000 + i`,
+        readings: [],
+      } as const;
+      yield* insertThread(sql, { threadId: "grows-1", updatedAt: NOW_ISO });
+      yield* insertThread(sql, { threadId: "grows-2", updatedAt: NOW_ISO });
+      yield* insertSteps(sql, { ...steps, first: 1, last: 3_000 });
+      yield* insertSteps(sql, {
+        threadId: "grows-2",
+        first: 1,
+        last: 5,
+        eventSequence: sql`971900 + i`,
+        readings: [1, 2, 3],
+      });
+
+      const runSlowly = yield* makeSlowMaintenance((...statement) =>
+        isPageOfSteps(...statement) ? 1_000 : 0,
+      );
+      let step = 3_000;
+      while ((yield* storedReadings(sql, "grows-2")).length > 1 && step < 3_040) {
+        step += 1;
+        yield* insertSteps(sql, { ...steps, first: step, last: step });
+        yield* setProjectorCheckpoint(sql, 972_000 + step);
+        yield* runSlowly;
+      }
+
+      assert.deepEqual(yield* storedReadings(sql, "grows-2"), [3]);
     }),
   );
 
