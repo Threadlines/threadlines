@@ -186,6 +186,7 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
   plain("threads.wrapUpChildren", "wrapUpChildThreadsOnFinish", "Wrap up finished child threads"),
   plain("threads.confirmArchive", "confirmThreadArchive", "Confirm archive"),
   plain("threads.confirmDelete", "confirmThreadDelete", "Confirm delete"),
+  plain("threads.yourTurnSidebar", "enableYourTurnSidebar"),
   plain("threads.generalChats", "generalChatsPlacement"),
   // Set from the sidebar, not a row here.
   plain("threads.sidebar", "sidebarThreadPreviewCount", "Visible threads"),

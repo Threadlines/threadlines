@@ -49,7 +49,7 @@ const FIRST_LINE_MAX_CHARS = 512 * 1_024;
 export interface CodexExecInvocation {
   /** Model from an explicit `-m`/`--model` flag. */
   readonly model?: string;
-  /** Effort from an explicit `-c model_reasoning_effort=…`. */
+  /** Effort from an explicit `--effort` or `-c model_reasoning_effort=…`. */
   readonly reasoningEffort?: string;
   /** The prompt argument, when it is a plain positional. */
   readonly prompt?: string;
@@ -219,6 +219,37 @@ export function matchCodexExecCommand(command: string): CodexExecInvocation | nu
   return null;
 }
 
+/** `codex exec` options whose value is the next word (0.180). Without this list
+ *  the value of `-s read-only` reads as the prompt. */
+const CODEX_EXEC_VALUE_FLAGS = new Set([
+  "-C",
+  "-i",
+  "-o",
+  "-p",
+  "-s",
+  "--add-dir",
+  "--approvals-reviewer",
+  "--cd",
+  "--color",
+  "--cyber-access-program",
+  "--disable",
+  "--enable",
+  "--env",
+  "--image",
+  "--local-provider",
+  "--output-last-message",
+  "--output-schema",
+  "--profile",
+  "--reasoning-summary",
+  "--remote",
+  "--remote-auth-token-env",
+  "--sandbox",
+  "--service-tier",
+  "--thread-source",
+  "--verbosity",
+  "--web-search",
+]);
+
 function readCodexExecFlags(tokens: ReadonlyArray<ShellToken>): CodexExecInvocation {
   let model: string | undefined;
   let reasoningEffort: string | undefined;
@@ -236,6 +267,15 @@ function readCodexExecFlags(tokens: ReadonlyArray<ShellToken>): CodexExecInvocat
       model = unquotedFlagValue(text.slice("--model=".length));
       continue;
     }
+    if (text === "--effort") {
+      reasoningEffort = unquotedFlagValue(tokens[index + 1]?.text ?? "") ?? reasoningEffort;
+      index += 1;
+      continue;
+    }
+    if (text.startsWith("--effort=")) {
+      reasoningEffort = unquotedFlagValue(text.slice("--effort=".length)) ?? reasoningEffort;
+      continue;
+    }
     if (text === "-c" || text === "--config") {
       const override = tokens[index + 1]?.text ?? "";
       reasoningEffort = readReasoningEffortOverride(override) ?? reasoningEffort;
@@ -247,8 +287,16 @@ function readCodexExecFlags(tokens: ReadonlyArray<ShellToken>): CodexExecInvocat
         readReasoningEffortOverride(text.slice("--config=".length)) ?? reasoningEffort;
       continue;
     }
+    if (CODEX_EXEC_VALUE_FLAGS.has(text)) {
+      index += 1;
+      continue;
+    }
     if (text.startsWith("-")) {
       continue;
+    }
+    // `codex exec … < prompt.md`: from here on the words are files, not a prompt.
+    if (token.bare && /^\d*[<>]/u.test(text)) {
+      break;
     }
     if (prompt === undefined && text.trim().length > 0) {
       prompt = text.trim();
@@ -372,6 +420,17 @@ export function readCodexExecTurnContext(lines: Iterable<string>): CodexExecTurn
   return null;
 }
 
+/** The finished item in an `item_completed` event. Newer rollouts record the
+ *  whole turn this way in place of `user_message` and `agent_message`. */
+function readCompletedItem(
+  record: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): Record<string, unknown> | null {
+  return record.type === "event_msg" && payload.type === "item_completed"
+    ? readRecord(payload.item)
+    : null;
+}
+
 /** Codex's own last word on the run, for the agent row's result line. */
 export function readCodexExecFinalMessage(lines: Iterable<string>): string | null {
   let latest: string | null = null;
@@ -390,6 +449,11 @@ export function readCodexExecFinalMessage(lines: Iterable<string>): string | nul
     }
     if (record.type === "event_msg" && payload.type === "agent_message") {
       latest = readText(payload.message) ?? latest;
+      continue;
+    }
+    const item = readCompletedItem(record, payload);
+    if (item?.type === "AgentMessage") {
+      latest = readText(readContentText(item.content)) ?? latest;
     }
   }
   return latest;
@@ -425,6 +489,87 @@ export interface CodexExecTranscript {
   readonly prompt?: string;
 }
 
+interface CompletedItemWork {
+  readonly name: string;
+  readonly summary: string;
+  readonly output?: string;
+  readonly failed?: boolean;
+}
+
+/** The command a shell wrapper (`/bin/zsh -lc "…"`) was asked to run. */
+function readItemCommand(value: unknown): string {
+  if (!Array.isArray(value)) {
+    return readText(value) ?? "";
+  }
+  const words = value.filter((word): word is string => typeof word === "string");
+  return words.length === 3 && /^-l?c$/u.test(words[1]!) ? words[2]! : words.join(" ");
+}
+
+/** What a finished item did, named the way the native Codex transcript names it. */
+function readCompletedItemWork(item: Record<string, unknown>): CompletedItemWork | null {
+  switch (item.type) {
+    case "CommandExecution": {
+      const summary = readItemCommand(item.command);
+      return summary.length === 0
+        ? null
+        : {
+            name: "shell_command",
+            summary,
+            output: readText(item.aggregated_output) ?? "",
+            failed: typeof item.exit_code === "number" && item.exit_code !== 0,
+          };
+    }
+    case "FileChange": {
+      const changes = Object.entries(readRecord(item.changes) ?? {});
+      return changes.length === 0
+        ? null
+        : {
+            name: "apply_patch",
+            summary: changes
+              .map(([path, change]) => `${readText(readRecord(change)?.type) ?? "update"} ${path}`)
+              .join(", "),
+            failed: item.status === "failed",
+          };
+    }
+    case "McpToolCall": {
+      const tool = readText(item.tool);
+      return tool === null
+        ? null
+        : {
+            name: [readText(item.server), tool].filter(Boolean).join("."),
+            summary: item.arguments === undefined ? "" : (JSON.stringify(item.arguments) ?? ""),
+            output: readContentText(readRecord(item.result)?.content),
+            failed: item.status === "failed",
+          };
+    }
+    // Web search arrives as an extension item.
+    case "WebSearch":
+    case "Extension": {
+      const query = readText(item.query);
+      return query === null ? null : { name: "web_search", summary: query };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Calls that only carry work Codex also records as items of its own. Code Mode
+ *  wraps every command and patch in JavaScript passed to `exec`. */
+const ITEMIZED_CALL_NAMES = new Set([
+  "apply_patch",
+  "exec",
+  "exec_command",
+  "shell",
+  "shell_command",
+]);
+
+/** A call to an MCP tool, whose server is the call's namespace or in its name. */
+function isMcpCall(payload: Record<string, unknown>): boolean {
+  return [payload.namespace, payload.name].some(
+    (part) => typeof part === "string" && part.startsWith("mcp__"),
+  );
+}
+
 /**
  * Map a rollout JSONL into renderable transcript entries.
  *
@@ -434,12 +579,19 @@ export interface CodexExecTranscript {
  * finished messages, without the developer-instruction preamble) and the
  * response items for the work (reasoning summaries and tool calls). Tool
  * output is folded back into the call it belongs to by `call_id`.
+ *
+ * Newer rollouts record finished items instead of those summaries, including
+ * each command and patch. A raw call whose work was recorded that way is
+ * dropped, so the reader sees the commands and not the script around them.
  */
 export function mapCodexExecRolloutTranscript(lines: Iterable<string>): CodexExecTranscript {
   const entries: Array<
     ProviderSubagentTranscriptEntry & { toolUses: Array<{ name: string; summary: string }> }
   > = [];
   const toolEntryByCallId = new Map<string, number>();
+  const itemizedCalls = new Set<number>();
+  let itemizedWork = 0;
+  const itemizedWorkAtCall = new Map<number, number>();
   let model: string | undefined;
   let cwd: string | undefined;
   let prompt: string | undefined;
@@ -474,16 +626,37 @@ export function mapCodexExecRolloutTranscript(lines: Iterable<string>): CodexExe
       continue;
     }
     if (record.type === "event_msg") {
-      if (payload.type === "user_message") {
-        const text = readText(payload.message);
+      const item = readCompletedItem(record, payload);
+      const work = item === null ? null : readCompletedItemWork(item);
+      if (work !== null) {
+        itemizedWork += 1;
+        const outputPreview = capText(work.output ?? "", TRANSCRIPT_OUTPUT_PREVIEW_MAX_CHARS);
+        push(
+          withAt({
+            role: "assistant" as const,
+            text: "",
+            toolUses: [
+              {
+                name: work.name,
+                summary: capText(work.summary, TRANSCRIPT_OUTPUT_PREVIEW_MAX_CHARS),
+              },
+            ],
+            ...(outputPreview.length > 0 ? { outputPreview } : {}),
+            ...(work.failed ? { outputIsError: true } : {}),
+          }),
+        );
+        continue;
+      }
+      if (payload.type === "user_message" || item?.type === "UserMessage") {
+        const text = readText(item === null ? payload.message : readContentText(item.content));
         if (text) {
           prompt = prompt ?? text;
           push(withAt({ role: "user" as const, text: capText(text, TRANSCRIPT_TEXT_MAX_CHARS) }));
         }
         continue;
       }
-      if (payload.type === "agent_message") {
-        const text = readText(payload.message);
+      if (payload.type === "agent_message" || item?.type === "AgentMessage") {
+        const text = readText(item === null ? payload.message : readContentText(item.content));
         if (text) {
           push(
             withAt({ role: "assistant" as const, text: capText(text, TRANSCRIPT_TEXT_MAX_CHARS) }),
@@ -574,12 +747,19 @@ export function mapCodexExecRolloutTranscript(lines: Iterable<string>): CodexExe
         if (callId) {
           toolEntryByCallId.set(callId, index);
         }
+        if (ITEMIZED_CALL_NAMES.has(name) || isMcpCall(payload)) {
+          itemizedWorkAtCall.set(index, itemizedWork);
+        }
         break;
       }
       case "custom_tool_call_output":
       case "function_call_output": {
         const callId = readText(payload.call_id);
         const index = callId === null ? undefined : toolEntryByCallId.get(callId);
+        if (index !== undefined && itemizedWork > (itemizedWorkAtCall.get(index) ?? Infinity)) {
+          itemizedCalls.add(index);
+          break;
+        }
         const preview = capText(
           readContentText(payload.output),
           TRANSCRIPT_OUTPUT_PREVIEW_MAX_CHARS,
@@ -596,7 +776,7 @@ export function mapCodexExecRolloutTranscript(lines: Iterable<string>): CodexExe
   }
 
   return {
-    entries,
+    entries: entries.filter((_, index) => !itemizedCalls.has(index)),
     ...(model ? { model } : {}),
     ...(cwd ? { cwd } : {}),
     ...(prompt ? { prompt } : {}),

@@ -882,6 +882,7 @@ it.effect(
         handoffStageMs: 720,
         handoffFallbackMs: 150,
         handoffRouteMs: 0,
+        agentAcceptMs: 0,
       });
       const firstOutputMs = Number(sample?.firstOutputMs);
       assert.isAtLeast(firstOutputMs, 2_700);

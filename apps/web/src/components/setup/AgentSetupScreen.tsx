@@ -648,7 +648,8 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   const providers = useServerProviders();
   // Until the computer's settings arrive, `settings` holds the defaults, and
   // picks frozen from those would turn the wrong agents on or off.
-  const serverSettingsLoaded = useServerConfig() !== null;
+  const serverConfig = useServerConfig();
+  const serverSettingsLoaded = serverConfig !== null;
   const rows = useMemo(() => deriveMaintainedProviderRows(settings), [settings]);
   const agents = useMemo(() => deriveSetupAgents({ rows, providers }), [rows, providers]);
   const updateRunner = useProviderUpdateRunner(providers);
@@ -726,7 +727,9 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
       : undefined) ??
     environmentProjects[0] ??
     null;
-  const isLaunchFolder = project !== null && environmentProjects.length === 1;
+  // Not any only project: one picked here or added earlier is not where
+  // Threadlines was started.
+  const isLaunchFolder = project !== null && project.cwd === serverConfig?.cwd;
 
   const goTo = (next: SetupStep, patch: Parameters<typeof updateProgress>[1] = {}) => {
     if (environmentId) updateProgress(environmentId, { step: next, ...patch });
@@ -735,6 +738,7 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
 
   const anyAgentReady = agents.some((agent) => isAgentReady(agent.status));
   const anyAgentFound = agents.some(agentFound);
+  const agentsStillChecking = agents.some((agent) => agent.status.kind === "checking");
   const canRecord = descriptor?.capabilities.setupTelemetry === true;
   const record = useCallback(
     (event: SetupTelemetryEvent) => {
@@ -749,8 +753,24 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   useEffect(() => {
     if (!canRecord || !scannedPicks || lastShown.current === step) return;
     lastShown.current = step;
-    record({ kind: "step_shown", step, isFirstRun, anyAgentFound, anyAgentReady });
-  }, [record, canRecord, scannedPicks, step, isFirstRun, anyAgentFound, anyAgentReady]);
+    record({
+      kind: "step_shown",
+      step,
+      isFirstRun,
+      anyAgentFound,
+      anyAgentReady,
+      agentsStillChecking,
+    });
+  }, [
+    record,
+    canRecord,
+    scannedPicks,
+    step,
+    isFirstRun,
+    anyAgentFound,
+    anyAgentReady,
+    agentsStillChecking,
+  ]);
 
   const [showAll, setShowAll] = useState(false);
   // Disabled agents only advertise install support after the first full check.
@@ -887,11 +907,13 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
 
   const pickedAgents = picks ? agents.filter((agent) => picks.has(agent.driverKind)) : [];
   const readyPicks = picks ? countReadyPicks(agents, picks) : 0;
-  const foundNames = frozenScanPicks
-    ? agents
-        .filter((agent) => frozenScanPicks.has(agent.driverKind))
-        .map((agent) => agent.definition.label)
-    : [];
+  // After the short wait, agents still being checked start picked too. They
+  // are not "found" until their check says so.
+  const startPicked = agents.filter((agent) => frozenScanPicks?.has(agent.driverKind));
+  const stillLooking = startPicked.some((agent) => agent.status.kind === "checking");
+  const foundNames = startPicked
+    .filter((agent) => agent.status.kind !== "checking" && agent.status.kind !== "notInstalled")
+    .map((agent) => agent.definition.label);
 
   let body: ReactNode;
   let footer: ReactNode;
@@ -963,7 +985,9 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
               picks === null
                 ? `Looking for agents on ${computerName}…`
                 : isFirstRun
-                  ? describeFoundAgents({ found: foundNames, computer: computerName })
+                  ? stillLooking
+                    ? `Still looking for agents on ${computerName}. You can pick yours now.`
+                    : describeFoundAgents({ found: foundNames, computer: computerName })
                   : `Picked agents are turned on for ${computerName}. Change the picks to turn agents on or off.`
             }
           />
@@ -979,7 +1003,7 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
             ))}
           </div>
           <p className="mt-4 text-center text-xs text-muted-foreground/62">
-            {isFirstRun && foundNames.length === 0 && picks !== null
+            {isFirstRun && foundNames.length === 0 && picks !== null && !stillLooking
               ? "Not sure where to start? OpenCode's free models work without an account."
               : "Agents you don't pick stay in Settings › Providers, ready to add later."}
           </p>

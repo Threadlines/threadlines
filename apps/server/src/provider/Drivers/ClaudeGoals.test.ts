@@ -4,6 +4,7 @@ import {
   applyClaudeGoalRecord,
   type ClaudeGoalState,
   claudeGoalCommandReply,
+  claudeGoalMaxConditionChars,
   claudeGoalSnapshot,
   isClaudeGoalClearReply,
   parseClaudeGoalTranscript,
@@ -73,6 +74,28 @@ describe("ClaudeGoals", () => {
     assert.isNull(fold([set, ...checks, cleared].join("\n")));
   });
 
+  // The verdict Claude Code 2.1.354 gives "…, or stop after 20 turns" when the turns ran out.
+  it("tells a goal its own limit ended from one that was met", () => {
+    const verdict = {
+      met: true,
+      condition: "Tests pass, or stop after 20 turns",
+      reason: "The 20-turn limit ended it. Two tests still fail.",
+      iterations: 20,
+      durationMs: 90_000,
+      tokens: 4_000,
+    };
+    const at = "2026-10-18T08:12:00.000Z";
+    const stopped = fold(line({ ...verdict, unfinished: true }, at));
+    assert.isNotNull(stopped);
+    assert.deepInclude(claudeGoalSnapshot(stopped!, 0), {
+      status: "complete",
+      endedByLimit: true,
+      lastCheck: "The 20-turn limit ended it. Two tests still fail.",
+    });
+    const met = fold(line(verdict, at));
+    assert.notProperty(claudeGoalSnapshot(met!, 0), "endedByLimit");
+  });
+
   it("reads the CLI's answer to a /goal command and nothing else", () => {
     const answer = {
       type: "assistant",
@@ -100,5 +123,10 @@ describe("ClaudeGoals", () => {
     assert.isTrue(supportsClaudeGoals("2.1.296"));
     assert.isTrue(supportsClaudeGoals("2.1.305"));
     assert.isFalse(supportsClaudeGoals("2.1.295"));
+
+    assert.equal(claudeGoalMaxConditionChars("2.1.354"), 8_000);
+    assert.equal(claudeGoalMaxConditionChars("2.1.353"), 4_000);
+    assert.equal(claudeGoalMaxConditionChars(undefined), 4_000);
+    assert.equal(claudeGoalMaxConditionChars("unknown"), 4_000);
   });
 });

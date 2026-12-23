@@ -10769,8 +10769,10 @@ describe("ClaudeAdapterLive", () => {
         { name: "System prompt", tokens: 3000, color: "#111111", kind: "used" },
         { name: "MCP tools", tokens: 700, color: "#444444", isDeferred: true, kind: "deferred" },
         { name: "System tools (deferred)", tokens: 5000, color: "#555555", kind: "deferred" },
-        { name: "Messages", tokens: 19000, color: "#222222", kind: "used" },
-        { name: "Free space", tokens: 178000, color: "#333333", kind: "free" },
+        { id: "messages", name: "Messages", tokens: 19000, color: "#222222", kind: "used" },
+        { name: "Compact buffer", tokens: 33000, color: "#666666", kind: "buffer" },
+        // Rows are told apart by `kind`: Claude Code can reword their names.
+        { name: "Unused", tokens: 145000, color: "#333333", kind: "free" },
       ] satisfies SDKControlGetContextUsageResponse["categories"];
       harness.query.setContextUsageResponses([
         makeContextUsageResponse({
@@ -10823,7 +10825,8 @@ describe("ClaudeAdapterLive", () => {
           // part of the used total, so both are filtered out here.
           contextCategories: [
             { name: "System prompt", tokens: 3000 },
-            { name: "Messages", tokens: 19000 },
+            { id: "messages", name: "Messages", tokens: 19000 },
+            { name: "Compact buffer", tokens: 33000, reserved: true },
           ],
           compactsAutomatically: true,
         },
@@ -16259,6 +16262,28 @@ describe("ClaudeAdapterLive goals", () => {
     },
   );
 
+  it.effect("takes a long goal on a cold session by the installed Claude Code's limit", () => {
+    const refusalOn = (installedCliVersion: string, length: number) =>
+      Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        return yield* adapter.setThreadGoal!({
+          threadId: THREAD_ID,
+          objective: "a".repeat(length),
+          origin: "user",
+        }).pipe(Effect.flip);
+      }).pipe(Effect.provide(makeHarness({ installedCliVersion }).layer));
+    return Effect.gen(function* () {
+      assert.include((yield* refusalOn("2.1.354", 8_001)).message, "at most 8,000 characters");
+      assert.include((yield* refusalOn("2.1.353", 4_001)).message, "at most 4,000 characters");
+    }).pipe(Effect.provideService(Random.Random, makeDeterministicRandomService()));
+  });
+
   it.effect("restores a goal on resume and reads its verdict when the turn ends", () => {
     const sessionId = "550e8400-e29b-41d4-a716-446655440000";
     const seeded = seedClaudeTranscript(
@@ -16814,6 +16839,42 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
       assert.equal(updates[0]?.startedAt, undefined);
       assert.equal(updates[0]?.endedAt, undefined);
       assert.equal(updates[0]?.statusReason, undefined);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+  it.effect("says so when Claude ended the conversation", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events = yield* Stream.takeUntil(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runCollect, Effect.forkChild);
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hello", attachments: [] });
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        num_turns: 1,
+        result: "",
+        terminal_reason: "conversation_ended",
+        session_id: "sdk-session-ended",
+        uuid: "result-ended",
+      } as unknown as SDKMessage);
+
+      const warnings = Array.from(yield* Fiber.join(events)).flatMap((event) =>
+        event.type === "runtime.warning" ? [event.payload.message] : [],
+      );
+      assert.deepEqual(warnings, [
+        "Claude ended this conversation. Start a new thread to continue.",
+      ]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

@@ -15,7 +15,7 @@ import {
 import { readLocalApi } from "../localApi";
 import { selectRunningSidebarThreadsAcrossEnvironments, useStore } from "../store";
 import { reconnectComputer } from "./computerConnectionNotices";
-import { savedComputerNeedsNewCode } from "./fleet/fleet.logic";
+import { savedComputerNeedsNewCode } from "./fleet/savedComputerConnection";
 import { openConnectComputerDialog } from "./settings/connections/JoinComputerDialog";
 import { failureNotice, stackedThreadToast, toastManager } from "./ui/toast";
 

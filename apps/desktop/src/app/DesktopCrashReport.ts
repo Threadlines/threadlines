@@ -163,7 +163,9 @@ const makeDesktopCrashReport = Effect.gen(function* () {
     const existing = yield* fileSystem
       .readFileString(anonymousIdPath)
       .pipe(Effect.map(Option.some), Effect.orElseSucceed(Option.none<string>));
-    if (Option.isSome(existing)) {
+    // A blank file (cut short by a crash) is replaced, like the server does:
+    // hashed as it is, every such install would report as the same one.
+    if (Option.isSome(existing) && existing.value.trim() !== "") {
       return Option.some(hashIdentifier(existing.value));
     }
     const generated = Crypto.randomUUID();

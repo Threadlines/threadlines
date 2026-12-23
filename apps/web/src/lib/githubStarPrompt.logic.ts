@@ -1,11 +1,11 @@
 /**
- * Pure eligibility, live turn-completion, and attention-cooldown rules for the
- * one-time GitHub star prompt.
+ * Pure live turn-completion, timing, and attention-cooldown rules for the
+ * GitHub star prompt.
  *
  * Unlike alert sounds (which react to UI status transitions like Waiting ->
- * Completed), star progress counts distinct completed turn IDs once each, using
- * each turn's `completedAt` local calendar day, and excludes bootstrap/snapshot
- * replays, failed or interrupted turns, and filed/child threads.
+ * Completed), star progress counts distinct completed turn IDs once each, and
+ * excludes bootstrap/snapshot replays, failed or interrupted turns, and
+ * filed/child threads.
  */
 import type { EnvironmentId, ThreadId } from "@threadlines/contracts";
 
@@ -13,8 +13,10 @@ import type { AlertSoundPhase } from "./alertSound";
 import { alertSoundPhaseOf } from "./alertSound";
 import type { SidebarThreadSummary } from "../types";
 
-/** Quiet time without user input while the app is attended before asking. */
-export const STAR_PROMPT_IDLE_MS = 30_000;
+/** How long a click, scroll or return to the window says someone is there to see the prompt. */
+export const STAR_PROMPT_PRESENCE_MS = 20_000;
+/** A pause this long before asking, so it never lands in the middle of something. */
+export const STAR_PROMPT_PAUSE_MS = 2_000;
 /** Minimum calm window after an error or approval/input request. */
 export const STAR_PROMPT_COOLDOWN_MS = 3 * 60_000;
 
@@ -23,12 +25,11 @@ export interface StarPromptThreadState {
   readonly threadId: ThreadId;
   /** Settled turn id when `latestTurn.state === "completed"`, else null. */
   readonly completedTurnId: string | null;
-  readonly completedAt: string | null;
-  /** Separate alert phase used only for attention/error suppression. */
+  /** What the thread's row would show: a finished reply, or one that needs the user. */
   readonly alertPhase: AlertSoundPhase;
   /** Filed (wrapped) or child threads do not count toward user turn progress. */
   readonly excludedFromCount: boolean;
-  /** Filed (wrapped) or archived threads are put away and should not block prompts. */
+  /** Filed (wrapped) or archived threads are put away and should not start a cooldown. */
   readonly archivedOrFiled: boolean;
   /** Shell snapshot count for this computer so reconnect replays never count. */
   readonly snapshot: number;
@@ -36,18 +37,8 @@ export interface StarPromptThreadState {
 
 export type StarPromptThreadSnapshot = ReadonlyMap<string, StarPromptThreadState>;
 
-export interface ObservedCompletedTurn {
-  readonly turnKey: string;
-  readonly day: string;
-}
-
-/** Local YYYY-MM-DD calendar date for a timestamp or ISO string. */
-export function formatLocalCalendarDay(value: string | number | Date): string {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    const fallback = new Date();
-    return `${fallback.getFullYear()}-${String(fallback.getMonth() + 1).padStart(2, "0")}-${String(fallback.getDate()).padStart(2, "0")}`;
-  }
+/** Local YYYY-MM-DD calendar date. */
+export function formatLocalCalendarDay(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
@@ -70,7 +61,6 @@ export function starPromptThreadStateOf(input: {
     environmentId: thread.environmentId,
     threadId: thread.id,
     completedTurnId: isSettledSuccess ? latestTurn.turnId : null,
-    completedAt: isSettledSuccess ? latestTurn.completedAt : null,
     alertPhase: alertSoundPhaseOf(thread),
     excludedFromCount: isArchivedOrFiled || isChildThread || isAutomatedThread,
     archivedOrFiled: isArchivedOrFiled,
@@ -85,16 +75,15 @@ export function starPromptThreadStateOf(input: {
 export function detectStarPromptThreadChanges(
   prev: StarPromptThreadSnapshot | null,
   next: StarPromptThreadSnapshot,
-  nowMs: number,
 ): {
-  readonly completedTurns: ReadonlyArray<ObservedCompletedTurn>;
+  readonly completedTurnKeys: ReadonlyArray<string>;
   readonly hadNegativeTransition: boolean;
 } {
   if (prev === null) {
-    return { completedTurns: [], hadNegativeTransition: false };
+    return { completedTurnKeys: [], hadNegativeTransition: false };
   }
 
-  const completedTurns: ObservedCompletedTurn[] = [];
+  const completedTurnKeys: string[] = [];
   let hadNegativeTransition = false;
 
   for (const [threadKey, thread] of next) {
@@ -114,26 +103,50 @@ export function detectStarPromptThreadChanges(
       thread.completedTurnId !== null &&
       thread.completedTurnId !== before.completedTurnId
     ) {
-      completedTurns.push({
-        turnKey: `${thread.environmentId}:${thread.threadId}:${thread.completedTurnId}`,
-        day: formatLocalCalendarDay(thread.completedAt ?? nowMs),
-      });
+      completedTurnKeys.push(
+        `${thread.environmentId}:${thread.threadId}:${thread.completedTurnId}`,
+      );
     }
   }
 
-  return { completedTurns, hadNegativeTransition };
+  return { completedTurnKeys, hadNegativeTransition };
 }
 
-/** True when any open (unfiled, unarchived) thread needs the user or failed. */
-export function hasBlockingStarPromptAttention(snapshot: StarPromptThreadSnapshot | null): boolean {
-  if (snapshot === null) return false;
-  for (const thread of snapshot.values()) {
-    if (thread.archivedOrFiled) continue;
-    if (thread.alertPhase === "needs-you" || thread.alertPhase === "failed") {
-      return true;
-    }
+/**
+ * Names the finished reply the open chat shows, or null when it is working,
+ * failed or needs the user. Only the open chat counts: another thread that
+ * failed or waits can stay that way for weeks.
+ */
+export function finishedReplyKeyOf(
+  snapshot: StarPromptThreadSnapshot,
+  openThreadKey: string | null,
+): string | null {
+  const thread = openThreadKey === null ? undefined : snapshot.get(openThreadKey);
+  if (thread === undefined || thread.alertPhase !== "finished" || thread.completedTurnId === null) {
+    return null;
   }
-  return false;
+  return `${openThreadKey}:${thread.completedTurnId}`;
+}
+
+/**
+ * Milliseconds until the prompt may ask someone reading a finished reply, 0
+ * for now, or null when only their next touch can tell: nobody has touched the
+ * app lately, or they would be gone by the time the wait is over.
+ */
+export function starPromptWaitMs(input: {
+  readonly nowMs: number;
+  /** Their last click, scroll or return to the window. Null once they type. */
+  readonly lastTouchAtMs: number | null;
+  /** When the open chat started showing its finished reply, or null without one. */
+  readonly replyShownAtMs: number | null;
+  readonly cooldownRemainingMs: number;
+  readonly pauseMs: number;
+}): number | null {
+  const { nowMs, lastTouchAtMs, replyShownAtMs, cooldownRemainingMs, pauseMs } = input;
+  if (lastTouchAtMs === null || replyShownAtMs === null) return null;
+  const pausedAtMs = Math.max(lastTouchAtMs, replyShownAtMs) + pauseMs;
+  const waitMs = Math.max(0, pausedAtMs - nowMs, cooldownRemainingMs);
+  return nowMs + waitMs - lastTouchAtMs > STAR_PROMPT_PRESENCE_MS ? null : waitMs;
 }
 
 /** Remaining cooldown milliseconds after an error or approval prompt, or 0. */

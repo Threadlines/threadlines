@@ -1650,9 +1650,10 @@ export function deriveProviderBackgroundRuns(input: {
   return applyMessageBackgroundRunSeeds(deriveActivityBackgroundRunsCore(input), input.messages);
 }
 
-/** Claude's task types for a command and a workflow: never an agent. */
+/** Claude's task types for a command and a workflow, and OpenCode's renders: never an agent. */
+const NOT_AGENT_TASK_TYPES = ["local_bash", "local_workflow", "image", "video"];
 function isDefinitelyNotAgentTaskType(taskType: string | null): boolean {
-  return taskType !== null && ["local_bash", "local_workflow"].includes(taskType.toLowerCase());
+  return taskType !== null && NOT_AGENT_TASK_TYPES.includes(taskType.toLowerCase());
 }
 
 function isSubagentProviderTask(input: {
@@ -2003,6 +2004,12 @@ export function deriveProviderSendPreflight(input: {
 
   const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
   if (!provider) {
+    return null;
+  }
+
+  // Not checked yet: the placeholder can say "not installed" of an agent that
+  // is (Codex), and holding the message would claim that. The send finds out.
+  if (provider.statusReason === "provider_probe_pending") {
     return null;
   }
 

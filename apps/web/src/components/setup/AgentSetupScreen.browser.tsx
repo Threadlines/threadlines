@@ -315,6 +315,7 @@ describe("AgentSetupScreen", () => {
           isFirstRun: true,
           anyAgentFound: false,
           anyAgentReady: false,
+          agentsStillChecking: false,
         },
       ],
       [
@@ -324,6 +325,7 @@ describe("AgentSetupScreen", () => {
           isFirstRun: true,
           anyAgentFound: false,
           anyAgentReady: false,
+          agentsStillChecking: false,
         },
       ],
       [{ kind: "dismissed", step: "connect" }],
@@ -446,6 +448,60 @@ describe("AgentSetupScreen", () => {
       "codex",
       "cursor",
     ]);
+  });
+
+  it("says it is still looking while a slow check runs, then names what it found", async () => {
+    const pending = { statusReason: "provider_probe_pending", installed: false } as const;
+    setServerConfigSnapshot(
+      serverConfig([provider("codex", pending), provider("claudeAgent", pending)]),
+    );
+    mounted = await renderSetup().mounted;
+    await expect.element(page.getByText(/^Looking for agents/)).toBeVisible();
+    // Past the short wait the agents can be picked, but none has been found.
+    await expect
+      .element(page.getByText(/^Still looking for agents on Test Mac/), { timeout: 8_000 })
+      .toBeVisible();
+    await expect.element(page.getByTestId("setup-continue")).toBeEnabled();
+    setServerConfigSnapshot(
+      serverConfig([
+        provider("codex", { installed: false, status: "error", auth: { status: "unknown" } }),
+        provider("claudeAgent"),
+      ]),
+    );
+    await expect.element(page.getByText(/We found Claude on Test Mac/)).toBeVisible();
+  });
+
+  it("calls only the folder Threadlines was started from its launch folder", async () => {
+    const showOnlyProject = (cwd: string) =>
+      useStore.setState(
+        (state) =>
+          ({
+            environmentStateById: {
+              [ENVIRONMENT_ID]: {
+                ...state.environmentStateById[ENVIRONMENT_ID]!,
+                projectIds: ["shop"],
+                projectById: {
+                  shop: {
+                    id: "shop",
+                    environmentId: ENVIRONMENT_ID,
+                    name: "Shop",
+                    cwd,
+                    scripts: [],
+                  },
+                },
+              },
+            },
+          }) as never,
+      );
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    showOnlyProject("/repo/project");
+    mounted = await renderSetup("/setup?step=folder").mounted;
+    const row = page.getByTestId("setup-folder-row");
+    const launchFolder = row.getByText("You started Threadlines from this folder.");
+    await expect.element(launchFolder).toBeVisible();
+    showOnlyProject("/repo/shop");
+    await expect.element(row.getByText("/repo/shop")).toBeVisible();
+    await expect.element(launchFolder).not.toBeInTheDocument();
   });
 
   it("keeps its top bar clear of the window's own buttons", async () => {

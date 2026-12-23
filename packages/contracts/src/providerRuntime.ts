@@ -533,6 +533,10 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
       Schema.Struct({
         name: TrimmedNonEmptyStringSchema,
         tokens: NonNegativeInt,
+        /** The provider's stable key for the row, where its name can change. */
+        id: Schema.optional(TrimmedNonEmptyStringSchema),
+        /** Space held back for compaction: empty, but not free. */
+        reserved: Schema.optional(Schema.Boolean),
       }),
     ),
   ),
@@ -569,6 +573,11 @@ export const RuntimeThreadGoalSnapshot = Schema.Struct({
   checks: Schema.optional(NonNegativeInt),
   /** Claude: the evaluator's latest reason (not met yet, or why it is done). */
   lastCheck: Schema.optional(TrimmedNonEmptyStringSchema),
+  /**
+   * Claude: with `complete`, a limit in the goal's own text ended it before it
+   * was met. A field, not a status: older peers can't read a new status.
+   */
+  endedByLimit: Schema.optional(Schema.Literal(true)),
 });
 export type RuntimeThreadGoalSnapshot = typeof RuntimeThreadGoalSnapshot.Type;
 

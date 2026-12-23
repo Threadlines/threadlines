@@ -1480,6 +1480,7 @@ export function moveThreadStateOf(
             updatedAt: goal.updatedAt,
             ...(goal.checks !== undefined ? { checks: goal.checks } : {}),
             ...(goal.lastCheck !== undefined ? { lastCheck: goal.lastCheck } : {}),
+            ...(goal.endedByLimit === true ? { endedByLimit: goal.endedByLimit } : {}),
             pickUp: carry.goalWorking && (goal.status === "active" || goal.status === "paused"),
             ...(goalHolder !== null ? { participantId: goalHolder } : {}),
           },

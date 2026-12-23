@@ -815,7 +815,8 @@ const buildStableAgentOptions = ({
     ...(events && workerSupportsInteractiveCallbacks ? { onMcpElicitation: events.onMcpElicitation } : {}),
     ...(toolApprovalEnabled && workerSupportsInteractiveCallbacks ? { onToolApproval: events.onToolApproval } : {}),
     enableAgentRetries: true,
-    ...(hostMcpBridgeUrls && hostMcpBridgeUrls.length > 0 ? { hostMcpBridgeUrls: [...hostMcpBridgeUrls] } : {}),
+    // The SDK reuses a warmed workspace only for the same URLs in the same order.
+    ...(hostMcpBridgeUrls && hostMcpBridgeUrls.length > 0 ? { hostMcpBridgeUrls: [...hostMcpBridgeUrls].sort() } : {}),
     ...(onConnectionStateChange ? { onConnectionStateChange } : {}),
   },
 });

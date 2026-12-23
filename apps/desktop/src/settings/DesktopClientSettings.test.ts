@@ -47,6 +47,7 @@ const clientSettings: ClientSettings = {
   suppressCrossProviderSwitchWarning: false,
   sidebarGrouping: "none",
   generalChatsPlacement: "page",
+  enableYourTurnSidebar: false,
   inboxSort: "recent",
   inboxCustomOrder: [],
   inboxGroupOrder: [],
@@ -63,7 +64,8 @@ const clientSettings: ClientSettings = {
   themeMotion: "live",
   themeSameEverywhere: false,
   githubStarPromptStatus: "pending",
-  githubStarProgress: { days: [], turnKeys: [] },
+  githubStarPromptLastDay: null,
+  githubStarProgress: { turnKeys: [] },
 };
 
 const decodeClientSettingsJson = Schema.decodeEffect(Schema.fromJsonString(ClientSettingsSchema));

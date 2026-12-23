@@ -495,6 +495,10 @@
       "types": "./src/goalWaitPause.ts",
       "import": "./src/goalWaitPause.ts"
     },
+    "./threadGoal": {
+      "types": "./src/threadGoal.ts",
+      "import": "./src/threadGoal.ts"
+    },
     "./projectLead": {
       "types": "./src/projectLead.ts",
       "import": "./src/projectLead.ts"

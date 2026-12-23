@@ -58,6 +58,24 @@ describe("ProviderActivityProjection", () => {
     });
   });
 
+  it("keeps one row for a call's progress, holding its last message", () => {
+    const progress = (eventId: string, itemId: string) =>
+      projectRuntimeEventToActivities({
+        type: "tool.progress",
+        eventId: EventId.make(eventId),
+        itemId: RuntimeItemId.make(itemId),
+        provider: ProviderDriverKind.make("codex"),
+        threadId: ThreadId.make("thread-1"),
+        createdAt: "2026-12-23T00:00:00.000Z",
+        payload: { toolUseId: itemId, summary: eventId },
+      } satisfies ProviderRuntimeEvent)[0]!;
+    const first = progress("Scanning 1 of 10", "call-1");
+    const second = progress("Scanning 2 of 10", "call-1");
+    expect(second.id).toBe(first.id);
+    expect(second.payload).toMatchObject({ toolCallId: "call-1", detail: "Scanning 2 of 10" });
+    expect(progress("Scanning 1 of 10", "call-2").id).not.toBe(first.id);
+  });
+
   it("projects provider-authored subagent metadata for durable roster updates", () => {
     const activities = projectRuntimeEventToActivities({
       type: "subagent.metadata.updated",

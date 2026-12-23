@@ -588,6 +588,43 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect("offers no ChatGPT limit reset on a gateway that counts its own spend", () =>
+        Effect.gen(function* () {
+          const memory: CodexModelProviderMemory = {};
+          const resetsOn = (definition: Record<string, unknown> | undefined) =>
+            checkCodexProviderStatus(
+              defaultCodexSettings,
+              () =>
+                Effect.succeed(
+                  makeCodexProbeSnapshot({
+                    modelProviders: { canChangeDefault: true, defaultProviderId: "acme", data: [] },
+                    gateway: {
+                      providerId: "acme",
+                      configRead: definition !== undefined,
+                      definition,
+                    },
+                    rateLimits: {
+                      rateLimits: { limitId: "codex", primary: { usedPercent: 100 } },
+                      rateLimitResetCredits: { availableCount: 2 },
+                    },
+                  }),
+                ),
+              undefined,
+              undefined,
+              undefined,
+              memory,
+            ).pipe(Effect.map((status) => status.accountUsage?.rateLimitResetCredits));
+
+          assert.strictEqual((yield* resetsOn({ name: "Acme" }))?.availableCount, 2);
+          assert.strictEqual(
+            yield* resetsOn({ name: "Acme", usage_url: "https://llm.acme.example/usage" }),
+            undefined,
+          );
+          // A check that couldn't read the config goes by the last one that did.
+          assert.strictEqual(yield* resetsOn(undefined), undefined);
+        }),
+      );
+
       it("makes the model Codex's config names the one default on a gateway", () => {
         const catalog = [
           { slug: "gpt-6.1-sol", name: "GPT-6.1-Sol", isCustom: false, isDefault: true },
@@ -4473,6 +4510,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect("names the installed Claude Code's goal length limit", () =>
+        Effect.gen(function* () {
+          const status = yield* checkClaudeProviderStatus(
+            defaultClaudeSettings,
+            claudeCapabilities({ subscriptionType: "pro" }),
+          );
+          assert.strictEqual(status.goalCapabilities?.maxObjectiveChars, 8_000);
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.354\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
       it.effect("attaches subscription account usage from the usage resolver", () =>
         Effect.gen(function* () {
           const usage: ServerProviderAccountUsage = {
@@ -4550,7 +4605,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
       it("normalizes Claude's local stats cache into daily token buckets", () => {
         assert.deepStrictEqual(
           parseClaudeStatsTokenUsage({
-            version: 2,
+            version: 5,
+            dailyModelTokensVersion: 6,
             lastComputedDate: "2026-08-11",
             firstSessionDate: "2025-12-03T09:30:00.000Z",
             dailyModelTokens: [
@@ -4580,6 +4636,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             firstSessionDate: "2025-12-03",
             lastComputedDate: "2026-08-11",
             lifetimeTokens: 1000,
+          },
+        );
+        // An older cache counted responses more than once. Its dates still hold.
+        assert.deepStrictEqual(
+          parseClaudeStatsTokenUsage({
+            version: 5,
+            lastComputedDate: "2026-08-11",
+            dailyModelTokens: [{ date: "2026-08-10", tokensByModel: { "claude-opus-4-6": 6000 } }],
+            modelUsage: { "claude-opus-4-6": { inputTokens: 6000 } },
+          }),
+          {
+            dailyBuckets: [],
+            lastComputedDate: "2026-08-11",
+            overcountedBuckets: [{ startDate: "2026-08-10", tokens: 6000 }],
           },
         );
       });

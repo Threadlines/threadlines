@@ -12,6 +12,7 @@ import {
 import { isAttachedChild } from "@threadlines/shared/childThreads";
 import { goalWaitOf } from "@threadlines/shared/goalWaitPause";
 import { isQuestionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
+import { goalUnfinished } from "@threadlines/shared/threadGoal";
 import { resolveMainParticipantId } from "@threadlines/shared/threadParticipants";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import {
@@ -171,7 +172,7 @@ function hasWork(thread: OrchestrationThread, requesting: boolean): boolean {
     check.agentRequests.open.length > 0 ||
     (check.childRequests.owedReports?.length ?? 0) > 0 ||
     goalWaitOf(check, false) !== null ||
-    (check.goal != null && check.goal.status !== "complete") ||
+    goalUnfinished(check.goal) ||
     check.voiceActive === true ||
     (check.checkBacks ?? []).some((job) => !job.dormant) ||
     (check.workflowRuns ?? []).some((run) => run.status === "running") ||

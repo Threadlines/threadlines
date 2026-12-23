@@ -17,12 +17,14 @@
 import { randomBytes } from "node:crypto";
 
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import { compareSemverVersions } from "@threadlines/shared/semver";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -80,11 +82,32 @@ export function isOpenCodeOneVersion(version: string): boolean {
   return compareSemverVersions(version, "2.0.0") < 0;
 }
 
+const decodeConfigContent = Schema.decodeUnknownOption(
+  fromLenientJson(Schema.Record(Schema.String, Schema.Unknown)),
+);
+
+/**
+ * Turns OpenCode's automations off for one server, on top of any config the
+ * user passes the same way. A private server stops when idle, so an automation
+ * made in a thread might never fire, or fire where nobody sees its output and
+ * asks. OpenCode then drops the tools and leaves the scheduler to the user's
+ * own OpenCode, whose automations keep running there. Versions without
+ * automations ignore the key. Content we cannot read stays as the user wrote
+ * it: replacing it would drop their settings.
+ */
+function withoutAutomations(content: string | undefined): string {
+  if (!content?.trim()) return JSON.stringify({ automations: false });
+  return Option.match(decodeConfigContent(content), {
+    onNone: () => content,
+    onSome: (config) => JSON.stringify({ ...config, automations: false }),
+  });
+}
+
 /**
  * The child's environment: our password replaces any inherited one (OpenCode
  * 2 prefers `OPENCODE_PASSWORD` over the 1.x `OPENCODE_SERVER_PASSWORD`, and a
- * stale one of either would lock us out), and the client id names us in
- * OpenCode's outbound requests.
+ * stale one of either would lock us out), the client id names us in
+ * OpenCode's outbound requests, and automations are off.
  */
 export function openCodeServerEnvironment(
   base: NodeJS.ProcessEnv,
@@ -103,6 +126,7 @@ export function openCodeServerEnvironment(
     OPENCODE_PASSWORD: password,
     OPENCODE_CLIENT: "threadlines",
     OPENCODE_FLAGS: flags.join(","),
+    OPENCODE_CONFIG_CONTENT: withoutAutomations(base.OPENCODE_CONFIG_CONTENT),
   };
 }
 

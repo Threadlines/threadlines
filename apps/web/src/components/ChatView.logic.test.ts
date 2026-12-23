@@ -1605,10 +1605,15 @@ describe("deriveProviderBackgroundRuns", () => {
           { taskId: "task-long-runner", detail: "Step 3 of 9", stoppable: true },
           7,
         ),
+        taskActivity(
+          "task.started",
+          { taskId: "task-image", taskType: "image", detail: "Image: A red bird", stoppable: true },
+          8,
+        ),
       ],
       messages: [],
-      pendingBackgroundTaskCount: 5,
-      // An agent at work does not turn commands and workflows into agents.
+      pendingBackgroundTaskCount: 6,
+      // An agent at work does not turn commands, workflows and renders into agents.
       activeSubagentCount: 1,
     });
 
@@ -1616,6 +1621,7 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(providerTaskIdOf("provider:task-dev-server")).toBe("task-dev-server");
     expect(providerTaskIdOf("provider:task-workflow")).toBe("task-workflow");
     expect(providerTaskIdOf("provider:task-long-runner")).toBe("task-long-runner");
+    expect(providerTaskIdOf("provider:task-image")).toBe("task-image");
     // Started where the driver could not say: Stop falls back to the process.
     expect(runs.some((run) => run.id === "provider:task-old-cli")).toBe(true);
     expect(providerTaskIdOf("provider:task-old-cli")).toBeUndefined();
@@ -3735,6 +3741,22 @@ describe("deriveProviderSendPreflight", () => {
         ],
       })?.reason,
     ).toBe("notInstalled");
+  });
+
+  it("lets a send through while the instance is still being checked", () => {
+    expect(
+      deriveProviderSendPreflight({
+        instanceId: ProviderInstanceId.make("codex"),
+        providers: [
+          makeProvider({
+            installed: false,
+            status: "warning",
+            auth: { status: "unknown" },
+            statusReason: "provider_probe_pending",
+          }),
+        ],
+      }),
+    ).toBeNull();
   });
 
   it("offers sign-in for an agent that signs in through the browser", () => {

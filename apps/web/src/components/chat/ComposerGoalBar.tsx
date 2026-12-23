@@ -5,6 +5,7 @@ import {
   type ServerProviderGoalCapabilities,
   type ThreadGoalStatus,
 } from "@threadlines/contracts";
+import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
 import { CheckIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -36,7 +37,8 @@ const CLAUDE_GOAL_CONTROLS: ThreadGoalControls = {
   progress: "checks",
 };
 
-const CLAUDE_GOAL_MAX_CHARS = 4_000;
+/** Claude's limit when the server doesn't name one: an older server, which refuses more. */
+const CLAUDE_GOAL_FALLBACK_MAX_CHARS = 4_000;
 const CLAUDE_GOAL_CLEAR_WORDS = new Set(["clear", "stop", "off", "reset", "none", "cancel"]);
 
 /**
@@ -66,6 +68,10 @@ export function formatGoalChecks(checks: number): string {
   return `${checks} ${checks === 1 ? "check" : "checks"}`;
 }
 
+function claudeGoalMaxChars(controls: ThreadGoalControls): number {
+  return controls.maxObjectiveChars ?? CLAUDE_GOAL_FALLBACK_MAX_CHARS;
+}
+
 export function validateGoalObjective(
   objective: string,
   controls: ThreadGoalControls,
@@ -75,8 +81,9 @@ export function validateGoalObjective(
     return null;
   }
   if (controls.progress === "checks") {
-    if (trimmed.length > CLAUDE_GOAL_MAX_CHARS) {
-      return `Claude goals can be at most ${CLAUDE_GOAL_MAX_CHARS.toLocaleString("en-US")} characters.`;
+    const maxChars = claudeGoalMaxChars(controls);
+    if (trimmed.length > maxChars) {
+      return `Claude goals can be at most ${maxChars.toLocaleString("en-US")} characters. Shorten the goal.`;
     }
     if (CLAUDE_GOAL_CLEAR_WORDS.has(trimmed.toLowerCase())) {
       return `Claude reads "${trimmed}" as clearing the goal, not as an objective.`;
@@ -101,14 +108,13 @@ interface ComposerGoalBarProps {
   readonly onClearGoal: () => void;
 }
 
-const STATUS_PRESENTATION: Record<
-  ThreadGoalStatus,
-  {
-    readonly label: string;
-    readonly dotClassName: string;
-    readonly statusTextClassName: string;
-  }
-> = {
+interface GoalPresentation {
+  readonly label: string;
+  readonly dotClassName: string;
+  readonly statusTextClassName: string;
+}
+
+const STATUS_PRESENTATION: Record<ThreadGoalStatus, GoalPresentation> = {
   active: {
     label: "Active",
     dotClassName: "bg-success",
@@ -140,6 +146,16 @@ const STATUS_PRESENTATION: Record<
     statusTextClassName: "text-muted-foreground",
   },
 };
+
+const ENDED_BY_LIMIT_PRESENTATION: GoalPresentation = {
+  label: "Stopped at its limit",
+  dotClassName: "bg-warning",
+  statusTextClassName: "text-warning-foreground",
+};
+
+function goalPresentation(goal: OrchestrationThreadGoal): GoalPresentation {
+  return goalEndedByLimit(goal) ? ENDED_BY_LIMIT_PRESENTATION : STATUS_PRESENTATION[goal.status];
+}
 
 export function formatGoalTokensCompact(value: number): string {
   if (value >= 1_000_000) {
@@ -285,7 +301,10 @@ export function ComposerGoalBar({
     return null;
   }
 
-  const presentation = STATUS_PRESENTATION[goal.status];
+  const presentation = goalPresentation(goal);
+  const endedByLimit = goalEndedByLimit(goal);
+  // What is left undone, said in the bar itself: a phone has no tooltip.
+  const stopReason = endedByLimit ? goal.lastCheck : undefined;
   const pauseResumeAction = !controls.pause
     ? null
     : goal.status === "active"
@@ -305,7 +324,7 @@ export function ComposerGoalBar({
       className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 text-xs select-none sm:flex-nowrap sm:px-4"
     >
       <div className="flex min-w-0 flex-1 basis-[10rem] items-center gap-2">
-        {goal.status === "complete" ? (
+        {goal.status === "complete" && !endedByLimit ? (
           <CheckIcon
             className="size-3 shrink-0 text-primary-graph"
             aria-label="Goal complete"
@@ -313,7 +332,12 @@ export function ComposerGoalBar({
           />
         ) : (
           <span
-            className={cn("size-1.5 shrink-0 rounded-full", presentation.dotClassName)}
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              presentation.dotClassName,
+              // Beside the objective's line, not between it and the reason.
+              stopReason !== undefined && "mt-[5px] self-start",
+            )}
             aria-label={`Goal ${presentation.label.toLowerCase()}`}
             role="img"
           />
@@ -323,11 +347,16 @@ export function ComposerGoalBar({
             render={
               <button
                 type="button"
-                className="min-w-0 flex-1 truncate text-left text-foreground hover:text-foreground focus-visible:outline-none focus-visible:underline"
+                className="min-w-0 flex-1 text-left text-foreground hover:text-foreground focus-visible:outline-none focus-visible:underline"
                 aria-label="Edit goal"
                 onClick={() => onOpenEditor("objective")}
               >
-                {goal.objective}
+                <span className="block truncate">{goal.objective}</span>
+                {stopReason !== undefined ? (
+                  <span className="line-clamp-2 text-muted-foreground" data-goal-stop-reason="true">
+                    {stopReason}
+                  </span>
+                ) : null}
               </button>
             }
           />
@@ -338,7 +367,9 @@ export function ComposerGoalBar({
           >
             <div className="space-y-1">
               <div className="font-medium">
-                {presentation.label} goal: {truncateTooltipText(goal.objective, 200)}
+                {presentation.label}
+                {endedByLimit ? ": " : " goal: "}
+                {truncateTooltipText(goal.objective, 200)}
               </div>
               {goal.lastCheck ? (
                 <div className="text-muted-foreground">
@@ -550,8 +581,9 @@ function ComposerGoalEditor({
     });
   };
 
-  const showCharCount =
-    controls.progress === "checks" && trimmedObjective.length >= CLAUDE_GOAL_MAX_CHARS - 800;
+  const maxChars = claudeGoalMaxChars(controls);
+  const showCharCount = controls.progress === "checks" && trimmedObjective.length >= maxChars - 800;
+  const goalStatus = goal ? goalPresentation(goal) : null;
 
   return (
     <div data-composer-goal-editor="true" className="space-y-2 px-3 py-2.5 sm:px-4">
@@ -559,10 +591,8 @@ function ComposerGoalEditor({
         <span className="text-xs font-medium text-foreground">
           {goal ? "Edit goal" : "Set a goal"}
         </span>
-        {goal ? (
-          <span className={cn("text-xs", STATUS_PRESENTATION[goal.status].statusTextClassName)}>
-            {STATUS_PRESENTATION[goal.status].label}
-          </span>
+        {goalStatus ? (
+          <span className={cn("text-xs", goalStatus.statusTextClassName)}>{goalStatus.label}</span>
         ) : null}
         <span className="min-w-0 flex-1" />
         <Button size="icon-xs" variant="ghost" aria-label="Close goal editor" onClick={onClose}>
@@ -638,7 +668,7 @@ function ComposerGoalEditor({
           <span className="text-xs text-muted-foreground select-none">
             Checked each time the agent stops
             {showCharCount
-              ? ` · ${trimmedObjective.length.toLocaleString("en-US")} / ${CLAUDE_GOAL_MAX_CHARS.toLocaleString("en-US")}`
+              ? ` · ${trimmedObjective.length.toLocaleString("en-US")} / ${maxChars.toLocaleString("en-US")}`
               : null}
           </span>
         )}

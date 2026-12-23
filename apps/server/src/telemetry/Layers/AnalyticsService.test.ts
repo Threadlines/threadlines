@@ -74,6 +74,24 @@ function makeBatchServerLayer(capturedRequests: Array<RecordedBatchRequest>) {
 }
 
 it.layer(NodeServices.layer)("AnalyticsService test", (it) => {
+  it.effect("replaces an empty install id instead of sharing one with every other install", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { anonymousIdPath } = yield* ServerConfig;
+      yield* fileSystem.writeFileString(anonymousIdPath, "");
+      const replaced = yield* getTelemetryIdentifier;
+      const saved = yield* fileSystem.readFileString(anonymousIdPath);
+      assert.notEqual(saved, "");
+      // The new id is kept from then on.
+      assert.equal(yield* getTelemetryIdentifier, replaced);
+      assert.equal(yield* fileSystem.readFileString(anonymousIdPath), saved);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-telemetry-id-" }),
+      ),
+    ),
+  );
+
   it.effect("flush drains all buffered events across multiple batches", () =>
     Effect.gen(function* () {
       const capturedRequests: Array<RecordedBatchRequest> = [];

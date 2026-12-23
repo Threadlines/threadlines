@@ -30,11 +30,20 @@ Threadlines sends product and reliability events such as:
   finish and again when an answer changes;
 - which setup step you see (`setup.step_shown`). We record the step
   (`agents`, `connect`, or `folder`), whether this is the first run, whether
-  we found any agents and whether any are ready. When you finish
+  we found any agents, whether any are ready and whether some were still being
+  checked. When you finish
   (`setup.finished`), we record whether this is the first run (`isFirstRun`),
   whether you chose `folder` or `general_chat` and whether you skipped Connect.
   When you click "Set up later" (`setup.dismissed`), we record the step.
   These events exclude folder paths, repository names, accounts and free text;
+- how far you get in your first chat, until you have sent one message: that it
+  was shown (`first_chat.shown`, with `folder` or `general_chat` and whether an
+  agent was `ready`, still `checking`, or `none`), that you started typing
+  (`first_chat.typing_started`), which of the four suggested messages you
+  clicked (`first_chat.suggestion_clicked`), that a message was held because its
+  agent isn't installed or signed in, and whether another agent was ready
+  (`first_chat.message_held`), and that a message couldn't be sent
+  (`first_chat.message_failed`). Never what you typed or the error text;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with
@@ -121,8 +130,8 @@ Threadlines sends product and reliability events such as:
 - how long a sent message waited, in milliseconds, before Threadlines handed it
   to the agent and before the agent's first output, how much of the first wait
   went to each step (waiting behind the chat's earlier work, getting the agent
-  ready, saving the code snapshot), whether that snapshot failed to save,
-  whether the agent had to
+  ready, saving the code snapshot), whether that snapshot failed to save, how
+  long the agent then took to accept the message, whether the agent had to
   start up for it, and whether it was started early while you typed. When it
   was started for the message or early, also how long that start took and what
   kind of start it was (a new conversation, an existing one reopened, or a
@@ -182,9 +191,10 @@ Threadlines sends product and reliability events such as:
   star status on this computer, whether the GitHub CLI is signed in, signed
   out, missing, or unavailable (and whether this account already starred
   Threadlines), sent once per server run and again only if that answer changes;
-  for the one-time star prompt, when eligibility is reached, when it is skipped
-  because you already starred, when it is shown (one-click or external link,
-  plus GitHub CLI status), and when it is dismissed; when you click one-click
+  for the star prompt, when eligibility is reached, when it is skipped because
+  you already starred, when it is shown (one-click or external link, GitHub CLI
+  status, and whether it is asking a second and last time), and when it is
+  dismissed; when you click one-click
   Star on GitHub, which placement it came from (`popup`, `settings`,
   `empty_state`, or `command_palette`), whether it was a retry, and the
   categorized outcome (such as `starred`, `permission_denied`,

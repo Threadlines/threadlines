@@ -116,6 +116,16 @@ const ShellInfo = Schema.Struct({
   ),
 });
 
+/** Work OpenCode runs in the background; every kind but renders has events of its own. */
+const JobInfo = Schema.Struct({
+  id: Id,
+  kind: Schema.String,
+  sessionID: Id,
+  status: Schema.String,
+  title: OptionalString,
+});
+export type OpenCodeJob = typeof JobInfo.Type;
+
 const Location = Schema.Struct({
   directory: OptionalString,
 });
@@ -241,6 +251,10 @@ const OpenCodeEventSchema = Schema.Union([
       status: OptionalString,
     }),
   }),
+  Schema.Struct({
+    type: Schema.Literal("experimental.job.updated"),
+    data: Schema.Struct({ info: JobInfo }),
+  }),
 ]);
 
 export type OpenCodeEvent = typeof OpenCodeEventSchema.Type;
@@ -324,6 +338,8 @@ export function openCodeEventSessionId(event: OpenCodeEvent): string | undefined
       return event.data.form.sessionID;
     case "shell.created":
       return event.data.info.metadata?.sessionID;
+    case "experimental.job.updated":
+      return event.data.info.sessionID;
     default:
       return event.data.sessionID;
   }

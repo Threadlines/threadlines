@@ -249,10 +249,12 @@ export function InboxReorderGroup(props: {
  */
 export function InboxReorderRow(props: {
   readonly threadKey: string;
+  /** False for a row whose place isn't the user's to choose. */
+  readonly movable?: boolean;
   readonly children: ReactNode;
 }) {
   const context = useContext(InboxDragContext);
-  if (context === null) {
+  if (context === null || props.movable === false) {
     return <>{props.children}</>;
   }
   const { threadKey } = props;

@@ -11,14 +11,16 @@
  * Local SDK sessions never stream the goal's progress (the CLI emits
  * `active_goal` only in its own cloud sessions), but every change lands in
  * the session transcript as a `goal_status` attachment: set, each failed
- * check with the evaluator's reason, met, impossible, and cleared. Folding
+ * check with the evaluator's reason, met, unfinished (a limit in the condition
+ * ended it, 2.1.354), impossible, and cleared. Folding
  * those records is how the adapter knows the goal's state, including goals
  * the model set itself and goals restored when a session resumes.
  *
- * Verified against Claude Code 2.1.301 through the Agent SDK.
+ * Verified against Claude Code 2.1.301 through the Agent SDK; the unfinished
+ * verdict and the longer condition against 2.1.357.
  */
 import type { RuntimeThreadGoalSnapshot } from "@threadlines/contracts";
-import { compareSemverVersions } from "@threadlines/shared/semver";
+import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
 
 /**
  * The oldest Claude Code known to tag its answer to `/goal`
@@ -34,8 +36,16 @@ export function supportsClaudeGoals(cliVersion: string | null | undefined): bool
   return cliVersion == null || compareSemverVersions(cliVersion, MINIMUM_CLAUDE_GOALS_VERSION) >= 0;
 }
 
-/** The CLI's limit on a goal condition. */
-export const CLAUDE_GOAL_MAX_CONDITION_CHARS = 4_000;
+const MINIMUM_CLAUDE_LONG_GOALS_VERSION = "2.1.354";
+
+/** The CLI's limit on a goal condition. An unknown version gets the older one, which every CLI takes. */
+export function claudeGoalMaxConditionChars(cliVersion: string | null | undefined): number {
+  return cliVersion != null &&
+    parseSemver(cliVersion) !== null &&
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_LONG_GOALS_VERSION) >= 0
+    ? 8_000
+    : 4_000;
+}
 
 /** Arguments the CLI reads as "clear the goal" rather than as a condition. */
 const CLAUDE_GOAL_CLEAR_WORDS = new Set(["clear", "stop", "off", "reset", "none", "cancel"]);
@@ -136,6 +146,8 @@ export type ClaudeGoalRecord =
       readonly iterations?: number;
       readonly durationMs?: number;
       readonly tokens?: number;
+      /** With `met`: a limit in the condition ended it, the rest isn't done. */
+      readonly unfinished?: true;
       readonly at?: string;
     }
   | { readonly kind: "cleared"; readonly condition: string; readonly at?: string };
@@ -176,6 +188,9 @@ export function parseClaudeGoalTranscriptLine(line: string): ClaudeGoalRecord | 
       ...(iterations !== undefined ? { iterations } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(tokens !== undefined ? { tokens } : {}),
+      ...(attachment.met === true && attachment.unfinished === true
+        ? { unfinished: true as const }
+        : {}),
     };
   }
   return { kind: "check-failed", ...base, ...(reason !== undefined ? { reason } : {}) };
@@ -212,6 +227,8 @@ export interface ClaudeGoalState {
   readonly tokensUsed?: number;
   /** Time spent on the goal, known once it finishes. */
   readonly durationMs?: number;
+  /** With `complete`: a limit in the condition ended it before it was met. */
+  readonly endedByLimit?: true;
 }
 
 /**
@@ -256,6 +273,7 @@ export function applyClaudeGoalRecord(
         ...(goalRecord.reason !== undefined ? { lastCheck: goalRecord.reason } : {}),
         ...(goalRecord.tokens !== undefined ? { tokensUsed: goalRecord.tokens } : {}),
         ...(goalRecord.durationMs !== undefined ? { durationMs: goalRecord.durationMs } : {}),
+        ...(goalRecord.unfinished === true ? { endedByLimit: true as const } : {}),
       };
     }
     case "cleared":
@@ -275,7 +293,8 @@ export function sameClaudeGoalState(
     left.checks === right.checks &&
     left.lastCheck === right.lastCheck &&
     left.tokensUsed === right.tokensUsed &&
-    left.durationMs === right.durationMs
+    left.durationMs === right.durationMs &&
+    left.endedByLimit === right.endedByLimit
   );
 }
 
@@ -304,5 +323,6 @@ export function claudeGoalSnapshot(
     updatedAt: state.updatedAt,
     checks: state.checks,
     ...(lastCheck !== undefined ? { lastCheck } : {}),
+    ...(state.endedByLimit === true ? { endedByLimit: true as const } : {}),
   };
 }

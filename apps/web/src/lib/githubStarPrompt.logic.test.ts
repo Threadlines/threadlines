@@ -10,12 +10,14 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SidebarThreadSummary } from "../types";
 import {
   detectStarPromptThreadChanges,
-  hasBlockingStarPromptAttention,
+  finishedReplyKeyOf,
   remainingStarPromptCooldownMs,
   STAR_PROMPT_COOLDOWN_MS,
+  STAR_PROMPT_PRESENCE_MS,
   type StarPromptThreadSnapshot,
   type StarPromptThreadState,
   starPromptThreadStateOf,
+  starPromptWaitMs,
 } from "./githubStarPrompt.logic";
 
 const ENV_ID = EnvironmentId.make("env-1");
@@ -76,7 +78,7 @@ describe("githubStarPrompt.logic", () => {
     const first = snap([
       ["k1", starPromptThreadStateOf({ thread: completed, filed: false, snapshot: 1 })],
     ]);
-    expect(detectStarPromptThreadChanges(null, first, Date.now()).completedTurns).toEqual([]);
+    expect(detectStarPromptThreadChanges(null, first).completedTurnKeys).toEqual([]);
 
     const reconnected = snap([
       [
@@ -97,9 +99,7 @@ describe("githubStarPrompt.logic", () => {
         }),
       ],
     ]);
-    expect(detectStarPromptThreadChanges(first, reconnected, Date.now()).completedTurns).toEqual(
-      [],
-    );
+    expect(detectStarPromptThreadChanges(first, reconnected).completedTurnKeys).toEqual([]);
   });
 
   it("counts a settled turn once even when Waiting clears back to Completed, and counts Plan Ready", () => {
@@ -161,18 +161,16 @@ describe("githubStarPrompt.logic", () => {
       ["k1", starPromptThreadStateOf({ thread: planReadyTurn, filed: false, snapshot: 1 })],
     ]);
 
-    const firstDone = detectStarPromptThreadChanges(s0, s1, Date.now());
-    expect(firstDone.completedTurns).toHaveLength(1);
-    expect(firstDone.completedTurns[0]?.turnKey).toBe("env-1:thread-1:turn-1");
+    const firstDone = detectStarPromptThreadChanges(s0, s1);
+    expect(firstDone.completedTurnKeys).toEqual(["env-1:thread-1:turn-1"]);
 
     // Child returned on the same settled turnId -> must NOT double-count.
-    const afterChild = detectStarPromptThreadChanges(s1, s2, Date.now());
-    expect(afterChild.completedTurns).toEqual([]);
+    const afterChild = detectStarPromptThreadChanges(s1, s2);
+    expect(afterChild.completedTurnKeys).toEqual([]);
 
     // Plan Ready settled turn -> counts turn-2 cleanly.
-    const planDone = detectStarPromptThreadChanges(s2, s3, Date.now());
-    expect(planDone.completedTurns).toHaveLength(1);
-    expect(planDone.completedTurns[0]?.turnKey).toBe("env-1:thread-1:turn-2");
+    const planDone = detectStarPromptThreadChanges(s2, s3);
+    expect(planDone.completedTurnKeys).toEqual(["env-1:thread-1:turn-2"]);
   });
 
   it("excludes failed, interrupted, filed, and child turns, and tracks cooldowns", () => {
@@ -235,17 +233,16 @@ describe("githubStarPrompt.logic", () => {
       ["k2", starPromptThreadStateOf({ thread: childCompleted, filed: false, snapshot: 1 })],
     ]);
 
-    const diff = detectStarPromptThreadChanges(prev, next, Date.now());
-    expect(diff.completedTurns).toEqual([]);
+    const diff = detectStarPromptThreadChanges(prev, next);
+    expect(diff.completedTurnKeys).toEqual([]);
     expect(diff.hadNegativeTransition).toBe(true);
-    expect(hasBlockingStarPromptAttention(next)).toBe(true);
     expect(remainingStarPromptCooldownMs(1_000, 1_000 + 60_000)).toBe(
       STAR_PROMPT_COOLDOWN_MS - 60_000,
     );
     expect(remainingStarPromptCooldownMs(1_000, 1_000 + STAR_PROMPT_COOLDOWN_MS)).toBe(0);
   });
 
-  it("does not let wrapped or archived failed threads block attention checks", () => {
+  it("does not start a cooldown when a wrapped or archived thread fails", () => {
     const failedThread = makeThread({
       session: {
         provider: CLAUDE,
@@ -270,10 +267,72 @@ describe("githubStarPrompt.logic", () => {
       latestTurn: failedThread.latestTurn,
     });
 
+    const before = snap([
+      ["k1", starPromptThreadStateOf({ thread: makeThread(), filed: true, snapshot: 1 })],
+      [
+        "k2",
+        starPromptThreadStateOf({
+          thread: { ...archivedFailedThread, session: makeThread().session, latestTurn: null },
+          filed: false,
+          snapshot: 1,
+        }),
+      ],
+    ]);
     const wrappedOnly = snap([
       ["k1", starPromptThreadStateOf({ thread: failedThread, filed: true, snapshot: 1 })],
       ["k2", starPromptThreadStateOf({ thread: archivedFailedThread, filed: false, snapshot: 1 })],
     ]);
-    expect(hasBlockingStarPromptAttention(wrappedOnly)).toBe(false);
+    expect(detectStarPromptThreadChanges(before, wrappedOnly).hadNegativeTransition).toBe(false);
+  });
+
+  it("reads a finished reply from the open chat alone, whatever other chats need", () => {
+    const finishedTurn = {
+      turnId: TurnId.make("turn-1"),
+      state: "completed" as const,
+      requestedAt: "2026-12-07T10:00:00.000Z",
+      startedAt: "2026-12-07T10:00:01.000Z",
+      completedAt: "2026-12-07T10:01:00.000Z",
+      assistantMessageId: null,
+    };
+    const threads = snap([
+      [
+        "finished",
+        starPromptThreadStateOf({
+          thread: makeThread({ latestTurn: finishedTurn }),
+          filed: false,
+          snapshot: 1,
+        }),
+      ],
+      [
+        "asking",
+        starPromptThreadStateOf({
+          thread: makeThread({ latestTurn: finishedTurn, hasPendingApprovals: true }),
+          filed: false,
+          snapshot: 1,
+        }),
+      ],
+    ]);
+    expect(finishedReplyKeyOf(threads, "finished")).toBe("finished:turn-1");
+    expect(finishedReplyKeyOf(threads, "asking")).toBeNull();
+    expect(finishedReplyKeyOf(threads, null)).toBeNull();
+  });
+
+  it("waits for a pause while someone is there, and gives up once they are gone", () => {
+    const moment = {
+      nowMs: 100_000,
+      lastTouchAtMs: 99_000,
+      replyShownAtMs: 50_000,
+      cooldownRemainingMs: 0,
+      pauseMs: 2_000,
+    };
+    expect(starPromptWaitMs(moment)).toBe(1_000);
+    expect(starPromptWaitMs({ ...moment, nowMs: 101_000 })).toBe(0);
+    // A reply that lands while they scroll gets its own pause.
+    expect(starPromptWaitMs({ ...moment, replyShownAtMs: 100_000 })).toBe(2_000);
+    // Typing, no finished reply, nobody touching the app, or a cooldown that outlasts their visit.
+    expect(starPromptWaitMs({ ...moment, lastTouchAtMs: null })).toBeNull();
+    expect(starPromptWaitMs({ ...moment, replyShownAtMs: null })).toBeNull();
+    expect(starPromptWaitMs({ ...moment, nowMs: 99_000 + STAR_PROMPT_PRESENCE_MS + 1 })).toBeNull();
+    expect(starPromptWaitMs({ ...moment, cooldownRemainingMs: 60_000 })).toBeNull();
   });
 });

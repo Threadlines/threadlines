@@ -578,6 +578,8 @@ export interface ChatComposerProps {
   lockedProvider: ProviderDriverKind | null;
   providerStatuses: ServerProvider[];
   activeThreadModelSelection: ModelSelection | null | undefined;
+  /** A new chat's agent until one is picked (fallbackNewThreadInstanceId); null once it is a thread. */
+  newThreadInstanceId?: ProviderInstanceId | null;
 
   // Context window
   activeThreadActivities: Thread["activities"] | undefined;
@@ -744,6 +746,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedProvider,
     providerStatuses,
     activeThreadModelSelection,
+    newThreadInstanceId = null,
     activeThreadActivities,
     notices,
     pullRequests,
@@ -933,6 +936,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerDraft.activeProvider,
           ownSession?.providerInstanceId,
           activeThreadModelSelection?.instanceId,
+          // Only with nothing picked: a pick that is off gives way to the same
+          // agent's other account first.
+          composerDraft.activeProvider ? null : newThreadInstanceId,
         ],
         lockedProvider,
         fallbackDriverKind: ownSession?.provider ?? ProviderDriverKind.make("codex"),
@@ -941,6 +947,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       activeThreadModelSelection?.instanceId,
       composerDraft.activeProvider,
       lockedProvider,
+      newThreadInstanceId,
       ownSession?.provider,
       ownSession?.providerInstanceId,
       providerInstanceEntries,

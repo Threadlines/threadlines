@@ -16,13 +16,16 @@ import {
   GitForkIcon,
   MonitorIcon,
   TerminalIcon,
+  UsersRoundIcon,
   WorkflowIcon,
   type LucideIcon,
 } from "lucide-react";
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 
+import { activeParticipants } from "@threadlines/shared/threadParticipants";
+
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
-import { resolveSessionProviderDetails } from "../chat/providerIconUtils";
+import { getPickerModelName, resolveSessionProviderDetails } from "../chat/providerIconUtils";
 import { describedAwaitedTasks, formatAwaitedTasks } from "../../sessionShellLogic";
 import {
   useSavedEnvironmentRegistryStore,
@@ -30,6 +33,9 @@ import {
 } from "../../environments/runtime";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useEnvironmentProviders } from "../../hooks/useEnvironmentProviders";
+import { useSettings } from "../../hooks/useSettings";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { buildRoomAgentLabels, roomAgentKey } from "../../rooms";
 import { selectProjectByRef, useStore } from "../../store";
 import { LEAD_MENU_SUBLABEL, projectLeadRef } from "../../leadChat";
 import { useThreadTitle } from "../../hooks/useThreadTitle";
@@ -195,8 +201,42 @@ function AwaitedTaskLines({ tasks }: { tasks: ReadonlyArray<OrchestrationAwaited
   );
 }
 
+/**
+ * The other agents in a room, by the names the chat gives them. The "Your
+ * turn" list draws no room mark, so its card says it here.
+ */
+function RoomAgentsLine({ thread }: { thread: SidebarThreadSummary }) {
+  const providersOn = useEnvironmentProviders();
+  const providers = providersOn(thread.environmentId);
+  const threadRef = useMemo(
+    () => scopeThreadRef(thread.environmentId, thread.id),
+    [thread.environmentId, thread.id],
+  );
+  const modelSelection = useStore(
+    useMemo(() => createThreadSelectorByRef(threadRef), [threadRef]),
+  )?.modelSelection;
+  const names = useMemo(() => {
+    if (modelSelection === undefined) return [];
+    const labels = buildRoomAgentLabels(
+      { participants: thread.participants ?? [], modelSelection },
+      deriveProviderInstanceEntries(providers),
+      (model, entry) => getPickerModelName(model, entry.driverKind),
+    );
+    return activeParticipants({ participants: thread.participants ?? [] }).flatMap(
+      ({ id }) => labels?.get(roomAgentKey(id))?.name ?? [],
+    );
+  }, [modelSelection, providers, thread.participants]);
+  if (names.length === 0) return null;
+  return (
+    <HoverCardDetailRow icon={<UsersRoundIcon className="size-3.5" />}>
+      Room with {names.join(", ")}
+    </HoverCardDetailRow>
+  );
+}
+
 function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayload) {
   const nowMs = useRelativeTimeTick(60_000);
+  const sortsByTurn = useSettings((s) => s.enableYourTurnSidebar);
   const projectRef = useMemo(
     () => scopeProjectRef(thread.environmentId, thread.projectId),
     [thread.environmentId, thread.projectId],
@@ -400,6 +440,7 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
             ) : null}
           </HoverCardDetailRow>
         ) : null}
+        {sortsByTurn ? <RoomAgentsLine thread={thread} /> : null}
       </HoverCardDetails>
     </>
   );

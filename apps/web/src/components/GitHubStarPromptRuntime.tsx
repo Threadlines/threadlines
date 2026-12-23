@@ -1,10 +1,15 @@
 /**
  * Mounted once at the app root (outside `/setup`). Observes live completed turns
  * across connected computers and, once the user has completed enough successful
- * work across multiple days on desktop, invites them once during quiet downtime
- * to star Threadlines on GitHub.
+ * work on desktop, invites them to star Threadlines on GitHub while they read a
+ * finished reply. Left unanswered, it asks once more on another day.
  */
-import { isGitHubStarProgressEligible } from "@threadlines/shared/githubStarState";
+import { scopedThreadKey } from "@threadlines/client-runtime";
+import {
+  hasGitHubStarAskLeft,
+  isGitHubStarProgressEligible,
+} from "@threadlines/shared/githubStarState";
+import { useParams } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -13,32 +18,34 @@ import { subscribeEnvironmentConnections } from "../environments/runtime";
 import { usePrimarySessionAccess } from "../hooks/useAuthAccess";
 import { useInboxThreads } from "../hooks/useInboxThreads";
 import { useIsMobile } from "../hooks/useMediaQuery";
-import { getClientSettings, useSettings } from "../hooks/useSettings";
+import { useSettings } from "../hooks/useSettings";
+import { isEditableEventTarget } from "../lib/editableTarget";
 import {
+  canAskForGitHubStarNow,
   claimGitHubStarPrompt,
   fetchRepositoryStarStatus,
   readCachedRepositoryStarStatus,
   recordGitHubStarCompletedTurns,
   reportGitHubStarPromptEligible,
-  reportGitHubStarPromptSkipped,
 } from "../lib/githubStar";
-import { showDowntimeStarPromptToast } from "../lib/githubStarActions";
+import { showStarPromptToast } from "../lib/githubStarActions";
 import {
   detectStarPromptThreadChanges,
-  hasBlockingStarPromptAttention,
+  finishedReplyKeyOf,
   remainingStarPromptCooldownMs,
-  STAR_PROMPT_IDLE_MS,
+  STAR_PROMPT_PAUSE_MS,
   type StarPromptThreadSnapshot,
   type StarPromptThreadState,
   starPromptThreadStateOf,
+  starPromptWaitMs,
 } from "../lib/githubStarPrompt.logic";
 import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
 import { selectShellSnapshotCounts, useStore } from "../store";
+import { resolveThreadRouteTarget } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
 
 const COOLDOWN_STORAGE_KEY = "threadlines:github-star-prompt:cooldown-at";
-const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "focus"] as const;
-const SYSTEM_IDLE_POLL_MS = 5_000;
+const TOUCH_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
 
 function readStoredCooldownAt(): number | null {
   try {
@@ -59,142 +66,22 @@ function writeStoredCooldownAt(atMs: number): void {
   }
 }
 
-/**
- * Resolves once the user has been idle for `idleMs` while the window is
- * attended and any post-error/approval cooldown has elapsed. On desktop, also
- * polls `getSystemIdleMs` so input inside a browser `<webview>` resets idle.
- */
-function waitForDowntime(options: {
-  readonly signal: AbortSignal;
-  readonly idleMs: number;
-  readonly getCooldownRemainingMs: () => number;
-  readonly isBlockedNow: () => boolean;
-}): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (options.signal.aborted) {
-      resolve(false);
-      return;
-    }
-
-    let timer: number | null = null;
-    let pollId: number | null = null;
-    let lastDomActivityAt = Date.now();
-
-    const cleanup = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      if (pollId !== null) window.clearInterval(pollId);
-      for (const eventType of ACTIVITY_EVENTS) {
-        window.removeEventListener(eventType, onDomActivity, true);
-      }
-      stopAttention();
-      options.signal.removeEventListener("abort", onAbort);
-    };
-
-    const finish = (ready: boolean) => {
-      cleanup();
-      resolve(ready);
-    };
-
-    const onAbort = () => finish(false);
-
-    const scheduleCheck = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-      if (options.signal.aborted) return;
-      if (!isPageAttended() || options.isBlockedNow()) return;
-
-      const domRemaining = Math.max(0, lastDomActivityAt + options.idleMs - Date.now());
-      const cooldownRemaining = options.getCooldownRemainingMs();
-      const waitMs = Math.max(domRemaining, cooldownRemaining);
-
-      timer = window.setTimeout(() => {
-        timer = null;
-        if (options.signal.aborted) return;
-        if (!isPageAttended() || options.isBlockedNow()) return;
-        if (options.getCooldownRemainingMs() > 0) {
-          scheduleCheck();
-          return;
-        }
-        const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
-        if (!readSystemIdle) {
-          // On plain web, ignore idle if focus sits inside a cross-origin iframe.
-          if (document.activeElement?.matches("iframe, webview")) return;
-          finish(true);
-          return;
-        }
-        void readSystemIdle()
-          .then((systemIdleMs) => {
-            if (options.signal.aborted) return;
-            if (!isPageAttended() || options.isBlockedNow()) return;
-            if (systemIdleMs >= options.idleMs && options.getCooldownRemainingMs() === 0) {
-              finish(true);
-            } else {
-              lastDomActivityAt = Date.now() - Math.max(0, systemIdleMs);
-              scheduleCheck();
-            }
-          })
-          .catch(() => {
-            if (!options.signal.aborted) {
-              // Treat idle as unknown rather than interrupting possible webview input.
-              lastDomActivityAt = Date.now();
-              scheduleCheck();
-            }
-          });
-      }, waitMs);
-    };
-
-    const onDomActivity = () => {
-      lastDomActivityAt = Date.now();
-      scheduleCheck();
-    };
-
-    const stopAttention = onPageAttentionChange(() => {
-      if (isPageAttended()) {
-        // Returning focus starts a fresh downtime window.
-        lastDomActivityAt = Date.now();
-        scheduleCheck();
-      } else if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    });
-
-    for (const eventType of ACTIVITY_EVENTS) {
-      window.addEventListener(eventType, onDomActivity, { capture: true, passive: true });
-    }
-    options.signal.addEventListener("abort", onAbort, { once: true });
-
-    const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
-    if (readSystemIdle) {
-      pollId = window.setInterval(() => {
-        if (!isPageAttended() || options.signal.aborted) return;
-        void readSystemIdle()
-          .then((systemIdleMs) => {
-            if (options.signal.aborted) return;
-            if (systemIdleMs < SYSTEM_IDLE_POLL_MS) {
-              lastDomActivityAt = Date.now() - systemIdleMs;
-              scheduleCheck();
-            }
-          })
-          .catch(() => undefined);
-      }, SYSTEM_IDLE_POLL_MS);
-    }
-
-    scheduleCheck();
-  });
+/** Whether the open chat shows a reply, not a loading state or the browser over it. */
+function isReplyOnScreen(): boolean {
+  const replies = document.querySelectorAll('[data-chat-column] [data-message-role="assistant"]');
+  return [...replies].some((reply) => reply.checkVisibility());
 }
 
 interface GitHubStarPromptRuntimeProps {
-  /** Override idle wait in tests; production defaults to STAR_PROMPT_IDLE_MS. */
-  readonly idleMs?: number;
+  /** Override the pause before asking in tests; production defaults to STAR_PROMPT_PAUSE_MS. */
+  readonly pauseMs?: number;
 }
 
 export function GitHubStarPromptRuntime({
-  idleMs = STAR_PROMPT_IDLE_MS,
+  pauseMs = STAR_PROMPT_PAUSE_MS,
 }: GitHubStarPromptRuntimeProps = {}) {
   const promptStatus = useSettings((settings) => settings.githubStarPromptStatus);
+  const hasAskLeft = useSettings(hasGitHubStarAskLeft);
   const progress = useSettings((settings) => settings.githubStarProgress);
   const isMobile = useIsMobile();
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
@@ -210,9 +97,18 @@ export function GitHubStarPromptRuntime({
 
   const { entries, generalChatEntries } = useInboxThreads();
   const snapshotCounts = useStore(useShallow(selectShellSnapshotCounts));
+  const openThreadKey = useParams({
+    strict: false,
+    select: (params) => {
+      const target = resolveThreadRouteTarget(params);
+      return target?.kind === "server" ? scopedThreadKey(target.threadRef) : null;
+    },
+  });
 
   const latestThreadsRef = useRef<StarPromptThreadSnapshot | null>(null);
   const lastNegativeAtRef = useRef<number | null>(readStoredCooldownAt());
+  const replyShownAtRef = useRef<number | null>(null);
+  const checkMomentRef = useRef<(() => void) | null>(null);
   const sessionAbortedRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -240,49 +136,37 @@ export function GitHubStarPromptRuntime({
     return next;
   }, [entries, generalChatEntries, snapshotCounts]);
 
-  const blockingAttention = hasBlockingStarPromptAttention(currentSnapshot);
+  const finishedReplyKey = finishedReplyKeyOf(currentSnapshot, openThreadKey);
 
-  const isProgressReady =
-    promptStatus === "pending" && isGitHubStarProgressEligible(progress) && !isMobile && isOwner;
+  const isEligible = isGitHubStarProgressEligible(progress);
+  const canWatch = !isMobile && isOwner && hasAskLeft;
+  const isFirstAskReady = isEligible && canWatch && promptStatus === "pending";
 
-  const isEligibleNow = isProgressReady && !blockingAttention;
-
-  const isBlockedNow = useEffectEvent(
-    () =>
-      hasBlockingStarPromptAttention(latestThreadsRef.current) ||
-      getClientSettings().githubStarPromptStatus !== "pending",
-  );
-
-  const getCooldownRemainingMs = useEffectEvent(() =>
-    remainingStarPromptCooldownMs(lastNegativeAtRef.current, Date.now()),
-  );
-
-  // Track live completed turns and negative transitions while prompt is still pending.
+  // Track live completed turns and negative transitions while there is an ask left.
   useEffect(() => {
-    if (promptStatus !== "pending") return;
+    if (!hasAskLeft) return;
 
-    const nowMs = Date.now();
-    const { completedTurns, hadNegativeTransition } = detectStarPromptThreadChanges(
+    const { completedTurnKeys, hadNegativeTransition } = detectStarPromptThreadChanges(
       latestThreadsRef.current,
       currentSnapshot,
-      nowMs,
     );
     latestThreadsRef.current = currentSnapshot;
 
     if (hadNegativeTransition) {
+      const nowMs = Date.now();
       lastNegativeAtRef.current = nowMs;
       writeStoredCooldownAt(nowMs);
     }
 
-    if (completedTurns.length > 0) {
-      void recordGitHubStarCompletedTurns(completedTurns);
+    if (completedTurnKeys.length > 0) {
+      void recordGitHubStarCompletedTurns(completedTurnKeys);
     }
-  }, [currentSnapshot, promptStatus]);
+  }, [currentSnapshot, hasAskLeft]);
 
-  // Report once per client when the 2-day / 5-turn threshold is reached,
-  // independent of blocking attention or idle time, to measure prompt reach.
+  // Report once per client when the 5-turn threshold is reached, whether or not
+  // a good moment to ask follows, to measure prompt reach.
   useEffect(() => {
-    if (!isProgressReady || !supportsStarTelemetry) return;
+    if (!isFirstAskReady || !supportsStarTelemetry) return;
     let cancelled = false;
     let reported = false;
     let inFlight = false;
@@ -304,106 +188,126 @@ export function GitHubStarPromptRuntime({
       cancelled = true;
       unsubscribe();
     };
-  }, [isProgressReady, primaryEnvironmentId, supportsStarTelemetry]);
+  }, [isFirstAskReady, primaryEnvironmentId, supportsStarTelemetry]);
 
-  // Arm downtime check once eligible on desktop for the owner session.
+  /** Milliseconds until a good moment to ask, 0 for now, or null to wait for the next touch. */
+  const momentWaitMs = useEffectEvent((lastTouchAtMs: number | null) => {
+    if (!isEligible || !isPageAttended() || !canAskForGitHubStarNow()) return null;
+    // Busy in the browser panel, whose clicks and keys never reach this page.
+    if (document.activeElement?.matches("iframe, webview")) return null;
+    const nowMs = Date.now();
+    const waitMs = starPromptWaitMs({
+      nowMs,
+      lastTouchAtMs,
+      replyShownAtMs: replyShownAtRef.current,
+      cooldownRemainingMs: remainingStarPromptCooldownMs(lastNegativeAtRef.current, nowMs),
+      pauseMs,
+    });
+    // The chat may still be loading, or behind the expanded browser.
+    return waitMs === 0 && !isReplyOnScreen() ? null : waitMs;
+  });
+
+  // Watch for a moment when someone is there, reading a finished reply. It starts
+  // before enough replies are in, so a scroll while the last one runs counts.
   useEffect(() => {
-    if (!isEligibleNow || sessionAbortedRef.current) return;
+    if (!canWatch) return;
 
-    const controller = new AbortController();
+    let timer: number | null = null;
+    let lastTouchAtMs: number | null = null;
+    let asking = false;
+    let disposed = false;
 
-    const run = async () => {
-      while (!controller.signal.aborted) {
-        const ready = await waitForDowntime({
-          signal: controller.signal,
-          idleMs,
-          getCooldownRemainingMs,
-          isBlockedNow,
-        });
-        if (!ready || controller.signal.aborted) return;
-
-        // Check GitHub star status once (reusing cache if user became active while in flight).
-        let sawActivityDuringFetch = false;
-        const markActivity = () => {
-          sawActivityDuringFetch = true;
-        };
-        let starStatus = readCachedRepositoryStarStatus(primaryEnvironmentId);
-        if (starStatus === null) {
-          for (const eventType of ACTIVITY_EVENTS) {
-            window.addEventListener(eventType, markActivity, { capture: true, passive: true });
-          }
-          try {
-            starStatus = await fetchRepositoryStarStatus(primaryEnvironmentId);
-          } finally {
-            for (const eventType of ACTIVITY_EVENTS) {
-              window.removeEventListener(eventType, markActivity, true);
-            }
-          }
-          if (starStatus === null) {
-            if (controller.signal.aborted) return;
-            // Server unavailable or pre-feature: skip this session without dismissing.
-            sessionAbortedRef.current = true;
-            return;
-          }
-        }
-
-        if (starStatus.status === "signedIn" && starStatus.starred) {
-          if (mountedRef.current) {
-            void reportGitHubStarPromptSkipped(primaryEnvironmentId);
-          }
-          return;
-        }
-        if (controller.signal.aborted) return;
-
-        // Re-verify attention, activity, cooldown, and desktop webview idle right before display.
-        if (
-          sawActivityDuringFetch ||
-          !isPageAttended() ||
-          isBlockedNow() ||
-          getCooldownRemainingMs() > 0
-        ) {
-          continue;
-        }
-        const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
-        if (readSystemIdle) {
-          const currentIdle = await readSystemIdle().catch(() => -1);
-          if (controller.signal.aborted) return;
-          if (currentIdle < idleMs) {
-            continue;
-          }
-        }
-
-        if (controller.signal.aborted) return;
-        const claimed = await claimGitHubStarPrompt();
-        // Claiming sets `githubStarPromptStatus` to `"shown"`, which legitimately
-        // flips `isEligibleNow` to false and aborts `controller`. Only skip
-        // showing the toast if the claim failed or this component unmounted.
-        if (!claimed || !mountedRef.current) return;
-
-        const initialExternalReason =
-          starStatus.status === "signedIn"
-            ? undefined
-            : starStatus.status === "signedOut"
-              ? ("signed_out" as const)
-              : starStatus.status === "noGitHubCli"
-                ? ("no_github_cli" as const)
-                : ("unavailable" as const);
-
-        showDowntimeStarPromptToast({
-          environmentId: primaryEnvironmentId,
-          initialLogin: starStatus.status === "signedIn" ? starStatus.login : null,
-          ...(initialExternalReason !== undefined ? { initialExternalReason } : {}),
-        });
+    const check = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (asking || disposed || sessionAbortedRef.current) return;
+      const waitMs = momentWaitMs(lastTouchAtMs);
+      if (waitMs === null) return;
+      if (waitMs > 0) {
+        timer = window.setTimeout(check, waitMs);
         return;
       }
+      asking = true;
+      void ask().then((momentPassed) => {
+        asking = false;
+        // Anything else that kept it from asking waits for their next touch.
+        if (momentPassed) check();
+      });
     };
 
-    void run();
+    /** Resolves to true when the moment passed before it could ask. */
+    const ask = async (): Promise<boolean> => {
+      const starStatus =
+        readCachedRepositoryStarStatus(primaryEnvironmentId) ??
+        (await fetchRepositoryStarStatus(primaryEnvironmentId));
+      if (disposed) return false;
+      if (starStatus === null) {
+        // Server unavailable or pre-feature: skip this session without dismissing.
+        sessionAbortedRef.current = true;
+        return false;
+      }
+      if (starStatus.status === "signedIn" && starStatus.starred) return false;
+      // They may have moved on while GitHub answered.
+      if (momentWaitMs(lastTouchAtMs) !== 0) return true;
+
+      const claimed = await claimGitHubStarPrompt();
+      if (claimed === null || !mountedRef.current) return false;
+
+      const initialExternalReason =
+        starStatus.status === "signedIn"
+          ? undefined
+          : starStatus.status === "signedOut"
+            ? ("signed_out" as const)
+            : starStatus.status === "noGitHubCli"
+              ? ("no_github_cli" as const)
+              : ("unavailable" as const);
+
+      showStarPromptToast({
+        environmentId: primaryEnvironmentId,
+        initialLogin: starStatus.status === "signedIn" ? starStatus.login : null,
+        ...(initialExternalReason !== undefined ? { initialExternalReason } : {}),
+        repeat: claimed.repeat,
+      });
+      return false;
+    };
+
+    const onTouch = (event: Event) => {
+      // Typing means they are on to the next message, not reading this one.
+      const isTyping = event.type === "keydown" && isEditableEventTarget(event.target);
+      lastTouchAtMs = isTyping ? null : Date.now();
+      check();
+    };
+    const stopAttention = onPageAttentionChange(() => {
+      if (isPageAttended()) lastTouchAtMs = Date.now();
+      check();
+    });
+    for (const eventType of TOUCH_EVENTS) {
+      window.addEventListener(eventType, onTouch, { capture: true, passive: true });
+    }
+    checkMomentRef.current = check;
 
     return () => {
-      controller.abort();
+      disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      checkMomentRef.current = null;
+      stopAttention();
+      for (const eventType of TOUCH_EVENTS) {
+        window.removeEventListener(eventType, onTouch, true);
+      }
     };
-  }, [idleMs, isEligibleNow, primaryEnvironmentId]);
+  }, [canWatch, primaryEnvironmentId]);
+
+  useEffect(() => {
+    replyShownAtRef.current = finishedReplyKey === null ? null : Date.now();
+    checkMomentRef.current?.();
+  }, [finishedReplyKey]);
+
+  // The reply that makes it eligible is on screen before it is counted.
+  useEffect(() => {
+    if (isEligible) checkMomentRef.current?.();
+  }, [isEligible]);
 
   return null;
 }

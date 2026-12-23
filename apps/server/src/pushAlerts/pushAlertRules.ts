@@ -29,6 +29,7 @@ export type PushAlertReason =
   | "secret"
   | "peer-message"
   | "finished"
+  | "goal-stopped"
   | "error"
   | "restart"
   | "start-failed"
@@ -395,6 +396,7 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   secret: "Wants a key from you",
   "peer-message": "Wants to send a message to another thread",
   finished: "Finished",
+  "goal-stopped": "Goal stopped at its limit",
   error: "Stopped with an error",
   restart: "Stopped when Threadlines restarted",
   "start-failed": "Couldn't start",

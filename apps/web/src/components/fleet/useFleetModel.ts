@@ -53,8 +53,8 @@ import {
   linkedDeviceInputs,
   primaryConnectionFrom,
   savedComputerInput,
-  savedComputerNeedsNewCode,
 } from "./fleet.logic";
+import { savedComputerNeedsNewCode } from "./savedComputerConnection";
 import {
   buildFleetDirectory,
   buildFleetGraphEdges,

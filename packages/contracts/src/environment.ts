@@ -102,6 +102,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */
   githubStarTelemetry: Schema.optionalKey(Schema.Boolean),
   setupTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** `server.recordSetupEvent` also takes the `first_chat_*` steps. */
+  firstChatTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`). */

@@ -1409,6 +1409,51 @@ describe("other steps", () => {
     expect(room("package.json")).toMatchObject({ label: "Used a tool" });
   });
 
+  it("shows what a running MCP call last said, and drops it once the call ends", () => {
+    const row = (n: number, kind: string, payload: Record<string, unknown>) => ({
+      id: EventId.make(`scan-${n}`),
+      createdAt: "2026-12-23T00:00:00.000Z",
+      kind,
+      summary: "MCP tool call",
+      tone: "tool" as const,
+      payload: { itemType: "mcp_tool_call", toolCallId: "call-scan", ...payload },
+      turnId: TurnId.make("turn-scan"),
+      sequence: n,
+    });
+    const item = { server: "scanner", tool: "scan", arguments: { path: "/srv" } };
+    const started = row(1, "tool.started", { status: "inProgress", data: { item } });
+    const progress = (n: number, detail: string) =>
+      row(n, "tool.progress", { status: "inProgress", detail });
+    const step = (...rows: ReadonlyArray<ReturnType<typeof row>>) => {
+      const entries = deriveWorkLogEntries(rows);
+      expect(entries).toHaveLength(1);
+      return activityStepFromWorkLogEntry(entries[0]!)!;
+    };
+
+    const quiet = step(started);
+    expect(step(started, progress(2, "Scanning 3 of 10")).liveLabel).toBe(
+      `${quiet.liveLabel} · Scanning 3 of 10`,
+    );
+    // A later update of the same call says nothing about progress.
+    expect(
+      step(
+        started,
+        progress(2, "Scanning 3 of 10"),
+        row(3, "tool.updated", { status: "inProgress", detail: "scan", data: { item } }),
+      ).liveLabel,
+    ).toBe(`${quiet.liveLabel} · Scanning 3 of 10`);
+    // Codex's filler for a tool that gave no words, and a Claude tick's task id.
+    expect(step(started, progress(2, "Working")).liveLabel).toBe(quiet.liveLabel);
+    expect(step(started, progress(2, "task:a46aeb71")).liveLabel).toBe(quiet.liveLabel);
+    const done = step(
+      started,
+      progress(2, "Scanning 3 of 10"),
+      row(3, "tool.completed", { status: "completed", data: { item } }),
+    );
+    expect(done.running).toBe(false);
+    expect(done.liveLabel).toBe(quiet.liveLabel);
+  });
+
   it("words Claude's own tools by what they did, in the chat and in an agent's transcript", () => {
     const step = (
       itemType: "dynamic_tool_call" | "mcp_tool_call",

@@ -5,12 +5,9 @@ import type {
   GitHubStarPromptStatus,
 } from "@threadlines/contracts/settings";
 
-/** Distinct local calendar days with completed work before asking for a star. */
-export const GITHUB_STAR_REQUIRED_DAYS = 2;
 /** Distinct completed turns before asking for a star. */
 export const GITHUB_STAR_REQUIRED_TURNS = 5;
 
-const MAX_STORED_DAYS = 8;
 const MAX_STORED_TURN_KEYS = 20;
 
 const STATUS_RANK: Record<GitHubStarPromptStatus, number> = {
@@ -31,23 +28,43 @@ export function mergeGitHubStarPromptStatus(
   return STATUS_RANK[incoming] > STATUS_RANK[current] ? incoming : current;
 }
 
+/** Keeps the later day, so a stale window never earns another ask today. */
+function laterDay(current: string | null, incoming: string | null): string | null {
+  if (current === null || incoming === null) return current ?? incoming;
+  return incoming > current ? incoming : current;
+}
+
+/** Whether an ask is left: the first one, or a second after a first nobody answered. */
+export function hasGitHubStarAskLeft(
+  state: Pick<ClientSettings, "githubStarPromptStatus">,
+): boolean {
+  return state.githubStarPromptStatus === "pending" || state.githubStarPromptStatus === "shown";
+}
+
+/** Whether it may ask on this local calendar day: an ask is left, and none was used today. */
+export function canAskForGitHubStarOn(
+  state: Pick<ClientSettings, "githubStarPromptStatus" | "githubStarPromptLastDay">,
+  day: string,
+): boolean {
+  return hasGitHubStarAskLeft(state) && state.githubStarPromptLastDay !== day;
+}
+
 /**
- * Set-union merge for observed days and completed turn keys so concurrent
- * windows deduplicate the same turn and never drop each other's completions.
+ * The status to store once it asks. The second ask is the last, so it counts as
+ * dismissed at once: versions that know nothing of a second ask keep that too.
+ */
+export function gitHubStarStatusAfterAsk(current: GitHubStarPromptStatus): GitHubStarPromptStatus {
+  return current === "pending" ? "shown" : mergeGitHubStarPromptStatus(current, "dismissed");
+}
+
+/**
+ * Set-union merge for completed turn keys so concurrent windows deduplicate
+ * the same turn and never drop each other's completions.
  */
 export function mergeGitHubStarProgress(
   current: GitHubStarProgress,
   incoming: GitHubStarProgress,
 ): GitHubStarProgress {
-  const daySet = new Set<string>();
-  for (const day of current.days) {
-    if (day.length > 0) daySet.add(day);
-  }
-  for (const day of incoming.days) {
-    if (day.length > 0) daySet.add(day);
-  }
-  const days = [...daySet].toSorted().slice(-MAX_STORED_DAYS);
-
   const turnSet = new Set<string>();
   for (const key of current.turnKeys) {
     if (key.length > 0) turnSet.add(key);
@@ -57,15 +74,12 @@ export function mergeGitHubStarProgress(
   }
   const turnKeys = [...turnSet].slice(-MAX_STORED_TURN_KEYS);
 
-  return { days, turnKeys };
+  return { turnKeys };
 }
 
-/** Whether recorded progress satisfies the threshold to ask once for a star. */
+/** Whether recorded progress satisfies the threshold to ask for a star. */
 export function isGitHubStarProgressEligible(progress: GitHubStarProgress): boolean {
-  return (
-    progress.days.length >= GITHUB_STAR_REQUIRED_DAYS &&
-    progress.turnKeys.length >= GITHUB_STAR_REQUIRED_TURNS
-  );
+  return progress.turnKeys.length >= GITHUB_STAR_REQUIRED_TURNS;
 }
 
 /**
@@ -84,6 +98,14 @@ export function mergeClientSettingsPatch(
           githubStarPromptStatus: mergeGitHubStarPromptStatus(
             current.githubStarPromptStatus,
             patch.githubStarPromptStatus,
+          ),
+        }
+      : {}),
+    ...(patch.githubStarPromptLastDay !== undefined
+      ? {
+          githubStarPromptLastDay: laterDay(
+            current.githubStarPromptLastDay,
+            patch.githubStarPromptLastDay,
           ),
         }
       : {}),

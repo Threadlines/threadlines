@@ -562,6 +562,7 @@ describe("wsApi", () => {
       suppressCrossProviderSwitchWarning: false,
       sidebarGrouping: "none" as const,
       generalChatsPlacement: "page" as const,
+      enableYourTurnSidebar: false,
       inboxSort: "recent" as const,
       inboxCustomOrder: [],
       inboxGroupOrder: [],
@@ -578,7 +579,8 @@ describe("wsApi", () => {
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
       githubStarPromptStatus: "pending" as const,
-      githubStarProgress: { days: [], turnKeys: [] },
+      githubStarPromptLastDay: null,
+      githubStarProgress: { turnKeys: [] },
     };
     const getClientSettings = vi.fn().mockResolvedValue({
       ...clientSettings,
@@ -974,6 +976,7 @@ describe("wsApi", () => {
       suppressCrossProviderSwitchWarning: false,
       sidebarGrouping: "none" as const,
       generalChatsPlacement: "page" as const,
+      enableYourTurnSidebar: false,
       inboxSort: "recent" as const,
       inboxCustomOrder: [],
       inboxGroupOrder: [],
@@ -990,7 +993,8 @@ describe("wsApi", () => {
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
       githubStarPromptStatus: "pending" as const,
-      githubStarProgress: { days: [], turnKeys: [] },
+      githubStarPromptLastDay: null,
+      githubStarProgress: { turnKeys: [] },
     };
 
     await expect(api.persistence.updateClientSettings(clientSettings)).resolves.toEqual(

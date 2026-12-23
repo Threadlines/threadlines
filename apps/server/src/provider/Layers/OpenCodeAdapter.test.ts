@@ -39,6 +39,7 @@ import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { stageOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
 import { openCodeRoomServerName, openCodeThreadToolKey } from "../opencode/OpenCodeRules.ts";
 import type { OpenCodeClient } from "../opencode/OpenCodeClient.ts";
+import { OPENCODE_SESSION_TOOL_DENIES } from "../opencode/OpenCodeRules.ts";
 import { openCodeServerEnvironment } from "../opencode/OpenCodeServer.ts";
 import { decodeOpenCodeFrame } from "../opencode/OpenCodeEvents.ts";
 import type {
@@ -101,7 +102,11 @@ function fakeClient(
         add: call("mcp.add"),
         remove: call("mcp.remove"),
       },
-      session: { instructions: { entry: { put: call("instructions.put") } } },
+      session: {
+        instructions: { entry: { put: call("instructions.put") } },
+        contextUsage: call("session.contextUsage", () => Promise.reject(new Error("not found"))),
+      },
+      job: { list: call("job.list", () => []), cancel: call("job.cancel") },
     },
     command: { list: call("command.list", () => ({ data: [] })) },
     permission: { reply: call("permission.reply"), list: call("permission.list", () => []) },
@@ -282,6 +287,18 @@ describe("OpenCodeAdapter", () => {
     expect(flags("rich_media")).toBe("rich_media,mcp_apps");
     expect(flags("mcp_apps")).toBe("mcp_apps");
     expect(flags("rich_media, -mcp_apps")).toBe("rich_media,-mcp_apps");
+  });
+
+  it("turns automations off on managed servers and keeps the user's inline config", () => {
+    const content = (value?: string) =>
+      openCodeServerEnvironment({ OPENCODE_CONFIG_CONTENT: value }, "pw").OPENCODE_CONFIG_CONTENT!;
+    expect(JSON.parse(content())).toEqual({ automations: false });
+    expect(JSON.parse(content('{ "model": "a/b", /* mine */ "automations": true, }'))).toEqual({
+      model: "a/b",
+      automations: false,
+    });
+    // Unreadable content is OpenCode's to report, not ours to replace.
+    expect(content("{ broken")).toBe("{ broken");
   });
 
   it.live("keeps app data separate from the model output and ignores ordinary tool results", () =>
@@ -777,6 +794,82 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("tracks images and videos made in the background until they end or are stopped", () =>
+    Effect.gen(function* () {
+      let listed: ReadonlyArray<Record<string, unknown>> = [];
+      const { adapter, calls, send, signals, next, threadId, cwd } = yield* harnessWith({
+        "job.list": () => listed,
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      const job = (id: string, kind: string, status: string, title?: string) =>
+        send("experimental.job.updated", {
+          info: { id, kind, sessionID: ROOT, status, title, time: { started: 1 } },
+        });
+      const ended = (id: string) =>
+        next((event) => event.type === "task.completed" && event.payload.taskId === id);
+      const pending = Effect.map(
+        adapter.listSessions(),
+        (all) => all[0]?.pendingBackgroundTaskCount,
+      );
+
+      // Shells and subagents have events of their own.
+      yield* job("sh_1", "shell", "running", "npm test");
+      yield* job("image_1", "image", "running", "A red bird,\non a wire");
+      yield* job("image_2", "image", "running", "A blue bird");
+      yield* job("video_1", "video", "running");
+      const snapshot = yield* next(
+        (event) => event.type === "task.snapshot.updated" && event.payload.tasks.length === 3,
+      );
+      expect(snapshot.payload).toMatchObject({
+        tasks: [
+          { taskId: "image_1", kind: "other", description: "Image: A red bird, on a wire" },
+          { taskId: "image_2", stoppable: true },
+          { taskId: "video_1", description: "Generating video" },
+        ],
+      });
+      // An idle session with a render left is not closed.
+      expect(yield* pending).toBe(3);
+
+      yield* job("image_1", "image", "completed", "A red bird");
+      expect((yield* ended("image_1")).payload).toMatchObject({ status: "completed" });
+
+      expect(yield* adapter.stopBackgroundTask!(threadId, RuntimeTaskId.make("image_2"))).toBe(
+        true,
+      );
+      expect(calls.find((call) => call.method === "job.cancel")?.input).toMatchObject({
+        id: "image_2",
+        quiet: false,
+      });
+      expect((yield* ended("image_2")).payload).toMatchObject({ status: "stopped" });
+
+      // One ended and one began while the stream was down.
+      listed = [
+        { id: "video_1", kind: "video", sessionID: ROOT, status: "error" },
+        { id: "video_2", kind: "video", sessionID: ROOT, status: "running", title: "A river" },
+      ];
+      yield* PubSub.publish(signals, { _tag: "StreamOpened", generation: 1 });
+      expect((yield* ended("video_1")).payload).toMatchObject({ status: "failed" });
+      // An update still queued from before brings nothing back.
+      yield* job("video_1", "video", "running");
+      const found = yield* next((event) => event.type === "task.started");
+      expect(found.payload).toMatchObject({ taskId: "video_2", description: "Video: A river" });
+      expect(yield* pending).toBe(1);
+
+      // Stopping the thread cancels it, and counts only once OpenCode agrees.
+      yield* adapter.stopSession(threadId);
+      expect(calls.findLast((call) => call.method === "job.cancel")?.input).toMatchObject({
+        id: "video_2",
+        quiet: true,
+      });
+      expect(yield* adapter.confirmThreadStopped!(threadId, [])).toEqual({
+        confirmed: false,
+        reason: "OpenCode is still making an image or video",
+      });
+      listed = [];
+      expect(yield* adapter.confirmThreadStopped!(threadId, [])).toEqual({ confirmed: true });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("says how a background shell ended", () =>
     Effect.gen(function* () {
       const { adapter, send, next, threadId, cwd } = yield* harness;
@@ -924,6 +1017,180 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("tracks a subagent in the background when its call returns before it ends", () =>
+    Effect.gen(function* () {
+      // Shapes as OpenCode 2.6.7 sends them: no `background` input.
+      const { adapter, allEvents, send, next, drain, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m1"), input: "delegate" });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: "call_bg" };
+      const metadata = { sessionID: "ses_bg", status: "running" };
+      yield* send("session.tool.input.started", { ...call, name: "subagent" });
+      yield* send("session.tool.called", {
+        ...call,
+        input: { agent: "general", description: "Audit deps", prompt: "Audit" },
+        executed: false,
+      });
+      yield* send("session.created", { sessionID: "ses_bg", parentID: ROOT, agent: "general" });
+      yield* send("session.tool.progress", { sessionID: ROOT, id: "call_bg", metadata });
+      yield* send("session.tool.success", {
+        ...call,
+        content: [{ type: "text", text: "The subagent is working in the background. DO NOT poll" }],
+        metadata,
+      });
+
+      const returned = yield* next(
+        (event) => event.type === "item.completed" && event.itemId === "call_bg",
+      );
+      expect(returned.payload).toMatchObject({
+        data: { item: { agentsStates: { ses_bg: { status: "running" } } } },
+      });
+      expect(JSON.stringify(returned.payload)).not.toContain("DO NOT poll");
+      const pending = Effect.map(
+        adapter.listSessions(),
+        (listed) => listed[0]?.pendingBackgroundTaskCount,
+      );
+      expect(yield* pending).toBe(1);
+
+      yield* send("session.text.ended", {
+        sessionID: "ses_bg",
+        assistantMessageID: "msg_c",
+        ordinal: 0,
+        text: "All deps are current.",
+      });
+      yield* send("session.execution.succeeded", { sessionID: "ses_bg" });
+      yield* drain;
+      expect(yield* pending).toBe(0);
+      const ended = allEvents.filter(
+        (event) =>
+          event.type === "subagent.metadata.updated" && event.payload.status === "completed",
+      );
+      expect(ended.map((event) => event.payload)).toMatchObject([
+        { agentThreadId: "ses_bg", resultBody: "All deps are current." },
+      ]);
+      const taskEvents = () =>
+        allEvents.flatMap((event) =>
+          event.type === "task.started" || event.type === "task.completed" ? [event.type] : [],
+        );
+      expect(taskEvents()).toEqual(["task.started", "task.completed"]);
+
+      // Its own subagent's report wakes it: busy again, so it counts again.
+      yield* send("session.execution.started", { sessionID: "ses_bg" });
+      yield* drain;
+      expect(yield* pending).toBe(1);
+      expect(taskEvents()).toEqual(["task.started", "task.completed", "task.started"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("shows a quick background subagent as finished when its call answers after it", () =>
+    Effect.gen(function* () {
+      const { adapter, allEvents, send, drain, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m1"), input: "delegate" });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: "call_quick" };
+      yield* send("session.tool.input.started", { ...call, name: "subagent" });
+      yield* send("session.tool.called", { ...call, input: { agent: "general" }, executed: false });
+      yield* send("session.created", { sessionID: "ses_quick", parentID: ROOT, agent: "general" });
+      yield* send("session.execution.succeeded", { sessionID: "ses_quick" });
+      yield* send("session.tool.success", {
+        ...call,
+        content: [],
+        metadata: { sessionID: "ses_quick", status: "running" },
+      });
+      yield* drain;
+      expect((yield* adapter.listSessions())[0]?.pendingBackgroundTaskCount ?? 0).toBe(0);
+      const statuses = allEvents.flatMap((event) =>
+        event.type === "subagent.metadata.updated" ? [event.payload.status] : [],
+      );
+      expect(statuses.at(-1)).toBe("completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("knows subagents of subagents again after a restart", () =>
+    Effect.gen(function* () {
+      const families: Record<string, ReadonlyArray<string>> = {
+        [ROOT]: ["ses_child"],
+        ses_child: ["ses_grandchild"],
+      };
+      let resumedDir = "";
+      const general = [{ action: "*", resource: "*", effect: "allow" }];
+      const { adapter, calls, send, next, drain, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => ({
+          data: [
+            { id: "build", mode: "primary" },
+            { id: "general", mode: "subagent", permissions: general },
+          ],
+        }),
+        "session.get": () => ({ id: ROOT, location: { directory: resumedDir } }),
+        "session.list": ({ parentID }: { parentID: string }) => ({
+          data: (families[parentID] ?? []).map((id) => ({ id, agent: "general" })),
+        }),
+      });
+      resumedDir = cwd;
+      yield* adapter.startSession({
+        threadId,
+        cwd,
+        runtimeMode: "approval-required",
+        resumeCursor: { schemaVersion: 1, sessionId: ROOT },
+      });
+      const transcript = yield* adapter.readSubagentTranscript!(threadId, {
+        threadId,
+        agentId: "ses_grandchild",
+      });
+      expect(transcript.agent).toMatchObject({ id: "ses_grandchild" });
+      yield* send("permission.asked", {
+        id: "per_deep",
+        sessionID: "ses_grandchild",
+        action: "shell",
+        resources: ["npm audit"],
+        save: [],
+        source: { type: "tool", messageID: "msg_g", id: "call_deep" },
+      });
+      const asked = yield* next((event) => event.type === "request.opened");
+      expect(asked.providerRefs).toMatchObject({ providerThreadId: "ses_grandchild" });
+      yield* adapter.respondToRequest(
+        threadId,
+        ApprovalRequestId.make(asked.requestId!),
+        "acceptForSession",
+      );
+      expect(calls).toContainEqual({
+        method: "session.update",
+        input: {
+          sessionID: "ses_grandchild",
+          permissions: expect.arrayContaining([
+            { action: "shell", resource: "npm audit", effect: "allow" },
+            ...OPENCODE_SESSION_TOOL_DENIES,
+          ]),
+        },
+      });
+      general.push({ action: "shell", resource: "npm audit", effect: "deny" });
+      yield* send("agent.updated", {});
+      yield* drain;
+      const audits = calls.findLast(
+        (made) =>
+          made.method === "session.update" &&
+          (made.input as { sessionID: string }).sessionID === "ses_grandchild",
+      )?.input as { readonly permissions: ReadonlyArray<{ resource: string; effect: string }> };
+      expect(audits.permissions.findLast((rule) => rule.resource === "npm audit")?.effect).toBe(
+        "deny",
+      );
+
+      // Working again, it is held to this build's rules, not to those it was left with.
+      yield* send("session.execution.started", { sessionID: "ses_child" });
+      yield* drain;
+      const ruled = calls.findLast(
+        (made) =>
+          made.method === "session.update" &&
+          (made.input as { sessionID: string }).sessionID === "ses_child",
+      )?.input as { readonly permissions: ReadonlyArray<unknown> } | undefined;
+      expect(ruled?.permissions.slice(-OPENCODE_SESSION_TOOL_DENIES.length)).toEqual(
+        OPENCODE_SESSION_TOOL_DENIES,
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("answers OpenCode's asks itself in full access and shows them otherwise", () =>
     Effect.gen(function* () {
       const { adapter, calls, send, next, threadId, cwd } = yield* harness;
@@ -962,6 +1229,170 @@ describe("OpenCodeAdapter", () => {
       yield* next(
         (event) => event.type === "request.resolved" && event.payload.decision === "decline",
       );
+
+      // A session grant keeps the denies nothing may override.
+      yield* send("permission.asked", { ...ask, id: "per_3" });
+      const third = yield* next((event) => event.type === "request.opened");
+      yield* adapter.respondToRequest(
+        threadId,
+        ApprovalRequestId.make(third.requestId!),
+        "acceptForSession",
+      );
+      const granted = calls.findLast((call) => call.method === "session.update")?.input as {
+        readonly permissions: ReadonlyArray<unknown>;
+      };
+      expect(granted.permissions).toEqual(
+        expect.arrayContaining([
+          { action: "shell", resource: "echo *", effect: "allow" },
+          ...OPENCODE_SESSION_TOOL_DENIES,
+        ]),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("holds what the user allowed for the session to a deny they add later", () =>
+    Effect.gen(function* () {
+      const permissions = [{ action: "*", resource: "*", effect: "allow" }];
+      const agents = () => ({
+        data: [{ id: "build", mode: "primary", permissions: [...permissions] }],
+      });
+      /** Answers to give before the real one. */
+      const answers: Array<() => unknown> = [];
+      const { adapter, calls, send, next, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => (answers.shift() ?? agents)(),
+      });
+      const settle = Effect.sleep(Duration.millis(30));
+      const deny = (resource: string) => {
+        permissions.push({ action: "shell", resource, effect: "deny" });
+        return send("agent.updated", {});
+      };
+      /** The npm rules on the session, in the order that decides. */
+      const npmRules = () =>
+        (
+          calls.findLast((call) => call.method === "session.update")?.input as {
+            readonly permissions: ReadonlyArray<{ resource: string; effect: string }>;
+          }
+        ).permissions
+          .filter((rule) => rule.resource.startsWith("npm"))
+          .map((rule) => `${rule.effect} ${rule.resource}`);
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+      yield* send("permission.asked", {
+        id: "per_npm",
+        sessionID: ROOT,
+        action: "shell",
+        resources: ["npm test"],
+        save: ["npm *"],
+        source: { type: "tool", messageID: "msg_a", id: "call_1" },
+      });
+      const asked = yield* next((event) => event.type === "request.opened");
+      yield* adapter.respondToRequest(
+        threadId,
+        ApprovalRequestId.make(asked.requestId!),
+        "acceptForSession",
+      );
+      expect(npmRules()).toEqual(["allow npm *"]);
+
+      // An answer from before the deny arrives after it.
+      const before = agents();
+      let release = () => {};
+      answers.push(() => new Promise((resolve) => (release = () => resolve(before))));
+      yield* send("agent.updated", {});
+      yield* settle;
+      yield* deny("npm publish *");
+      yield* settle;
+      release();
+      yield* settle;
+      expect(npmRules()).toEqual(["allow npm *", "deny npm publish *"]);
+
+      // OpenCode fails to answer once.
+      answers.push(() => Promise.reject(new Error("connection reset")));
+      yield* deny("npm unpublish *");
+      yield* Effect.sleep(Duration.millis(400));
+      expect(npmRules()).toEqual(["allow npm *", "deny npm publish *", "deny npm unpublish *"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("leaves a stopped session's rules to the runtime that has it next", () =>
+    Effect.gen(function* () {
+      let release: (() => void) | undefined;
+      let hold = false;
+      const agents = {
+        data: [
+          {
+            id: "build",
+            mode: "primary",
+            permissions: [{ action: "shell", resource: "rm *", effect: "deny" }],
+          },
+        ],
+      };
+      const { adapter, calls, send, drain, threadId, cwd } = yield* harnessWith({
+        "agent.list": () =>
+          hold
+            ? new Promise((resolve) => (release = () => resolve(agents)))
+            : { data: [{ id: "build", mode: "primary" }] },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      hold = true;
+      yield* send("agent.updated", {});
+      yield* drain;
+      expect(release).toBeDefined();
+      yield* adapter.stopSession(threadId);
+      calls.length = 0;
+      release!();
+      yield* drain;
+      expect(calls.some((call) => call.method === "session.update")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("never plans on the build agent's rules after a switch that failed halfway", () =>
+    Effect.gen(function* () {
+      let refuse = false;
+      const { adapter, calls, threadId, cwd } = yield* harnessWith({
+        "session.update": () => {
+          if (refuse) throw new Error("connection reset");
+        },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      const plan = {
+        threadId,
+        messageId: MessageId.make("m1"),
+        input: "plan it",
+        interactionMode: "plan" as const,
+      };
+      refuse = true;
+      yield* adapter.sendTurn(plan).pipe(Effect.flip);
+      expect(calls.some((call) => call.method === "session.prompt")).toBe(false);
+
+      refuse = false;
+      calls.length = 0;
+      yield* adapter.sendTurn(plan);
+      const sent = calls.map((call) => call.method);
+      expect(sent.indexOf("session.update")).toBeGreaterThanOrEqual(0);
+      expect(sent.indexOf("session.update")).toBeLessThan(sent.indexOf("session.prompt"));
+      expect(calls.find((call) => call.method === "session.update")?.input).toMatchObject({
+        permissions: expect.arrayContaining([{ action: "edit", resource: "*", effect: "deny" }]),
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("switches back to the build agent when the answer to a switch was lost", () =>
+    Effect.gen(function* () {
+      let lost = true;
+      const { adapter, calls, send, threadId, cwd } = yield* harnessWith({
+        "session.switchAgent": () => {
+          if (lost) throw new Error("connection reset");
+        },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      const turn = { threadId, messageId: MessageId.make("m1"), input: "go" };
+      yield* adapter.sendTurn({ ...turn, interactionMode: "plan" }).pipe(Effect.flip);
+      lost = false;
+      yield* send("agent.updated", {});
+      yield* Effect.sleep(Duration.millis(30));
+      yield* adapter.sendTurn(turn);
+      expect(calls.findLast((call) => call.method === "session.switchAgent")?.input).toMatchObject({
+        agent: "build",
+      });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -1370,6 +1801,56 @@ describe("OpenCodeAdapter", () => {
       const usageEvent = yield* next((event) => event.type === "thread.token-usage.updated");
       expect(usageEvent.payload).toMatchObject({
         usage: { usedTokens: 2000, lastInputTokens: 1200, lastCachedInputTokens: 500 },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("says what fills the context, scaled to what the model counted", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harnessWith({
+        "session.contextUsage": async () => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return contextUsage;
+        },
+      });
+      const contextUsage = {
+        window: { measured: 9_000, limit: 100_000, reserve: 16_000 },
+        buckets: [
+          { id: "files", tokens: 6_000 },
+          { id: "agents_global", tokens: 1_000 },
+          { id: "agents_local", tokens: 2_000 },
+          { id: "chat", tokens: 990 },
+          { id: "agents", tokens: 6 },
+          { id: "new-in-a-later-version", tokens: 4 },
+          { id: "media", tokens: 0 },
+        ],
+      };
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m1"), input: "read" });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_m1" });
+      yield* send("session.step.ended", {
+        sessionID: ROOT,
+        assistantMessageID: "msg-root-1",
+        tokens: { input: 4_500, output: 500, cache: { read: 0 } },
+      });
+      yield* send("session.execution.succeeded", { sessionID: ROOT });
+      // A goal's budget needs the reading before the turn ends.
+      const reading = yield* next(
+        (event) => event.type === "thread.token-usage.updated" || event.type === "turn.completed",
+      );
+      expect(reading.payload).toMatchObject({
+        usage: {
+          usedTokens: 5_000,
+          maxTokens: 100_000,
+          contextCategories: [
+            { id: "files", name: "Files", tokens: 3_000 },
+            { id: "memory_files", name: "Instruction files", tokens: 1_500 },
+            { id: "messages", name: "Messages", tokens: 495 },
+            { id: "other", name: "Other", tokens: 5 },
+            { id: "compact_buffer", name: "Compact buffer", tokens: 16_000, reserved: true },
+          ],
+        },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

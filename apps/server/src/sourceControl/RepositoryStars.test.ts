@@ -371,6 +371,7 @@ it.effect("records categorized attempt outcomes and client telemetry events with
       kind: "prompt_shown",
       mode: "external_link",
       ghStatus: "no_github_cli",
+      repeat: true,
     });
     yield* stars.recordEvent({ kind: "prompt_dismissed" });
     yield* stars.recordEvent({
@@ -408,11 +409,11 @@ it.effect("records categorized attempt outcomes and client telemetry events with
       { event: "github_star.prompt.skipped", properties: { reason: "already_starred" } },
       {
         event: "github_star.prompt.shown",
-        properties: { mode: "one_click", ghStatus: "signed_in" },
+        properties: { mode: "one_click", ghStatus: "signed_in", repeat: false },
       },
       {
         event: "github_star.prompt.shown",
-        properties: { mode: "external_link", ghStatus: "no_github_cli" },
+        properties: { mode: "external_link", ghStatus: "no_github_cli", repeat: true },
       },
       { event: "github_star.prompt.dismissed", properties: {} },
       {

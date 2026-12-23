@@ -116,6 +116,7 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
       </SettingsSection>
 
       <SettingsSection place="threads.sidebar">
+        <YourTurnSidebarRow />
         <GeneralChatsPlacementRow />
       </SettingsSection>
     </SettingsPageContainer>
@@ -1542,6 +1543,32 @@ export function ConfirmDeleteRow() {
           checked={settings.confirmThreadDelete}
           onCheckedChange={(checked) => updateSettings({ confirmThreadDelete: Boolean(checked) })}
           aria-label="Confirm thread deletion"
+        />
+      }
+    />
+  );
+}
+
+/** The experimental thread list, sorted by whose turn it is. Off unless chosen, on this device. */
+export function YourTurnSidebarRow() {
+  const on = useSettings((settings) => settings.enableYourTurnSidebar);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="threads.yourTurnSidebar"
+      resetAction={
+        on ? (
+          <SettingResetButton
+            label="new sidebar"
+            onClick={() => updateSettings({ enableYourTurnSidebar: false })}
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={on}
+          onCheckedChange={(checked) => updateSettings({ enableYourTurnSidebar: Boolean(checked) })}
+          aria-label="Use the new sidebar"
         />
       }
     />
