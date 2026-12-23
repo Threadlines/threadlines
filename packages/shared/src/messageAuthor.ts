@@ -99,21 +99,16 @@ export function messageAuthor(
     return { author: outsideAgentAuthor(message.fromOutside), origin: "user" };
   }
   if (message.fromThread !== undefined) {
-    if (message.fromThread.peer === true && message.fromThread.environmentId !== undefined) {
-      return {
-        author: `Request from thread ${message.fromThread.threadId} on computer ${message.fromThread.environmentId}`,
-        origin: "thread_request",
-      };
-    }
-    return message.fromThread.kind === "request"
-      ? {
-          author: `Request from ${quotedThread(names, message.fromThread.threadId)}`,
-          origin: "thread_request",
-        }
-      : {
-          author: `Report from ${quotedThread(names, message.fromThread.threadId)}`,
-          origin: "thread_report",
-        };
+    const { threadId, environmentId, kind } = message.fromThread;
+    // One on another computer is never named by a title from here: the id is
+    // that computer's word, and could be any thread's.
+    const thread =
+      environmentId !== undefined
+        ? `thread ${threadId} on computer ${environmentId}`
+        : quotedThread(names, threadId);
+    return kind === "request"
+      ? { author: `Request from ${thread}`, origin: "thread_request" }
+      : { author: `Report from ${thread}`, origin: "thread_report" };
   }
   if (isAgentOrigin(message)) {
     return { author: names.agentName(message.fromAgent?.participantId), origin: "agent" };

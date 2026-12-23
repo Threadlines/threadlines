@@ -503,6 +503,7 @@ function storedRequestCeiling(
   message: {
     readonly requestCeiling?: OrchestrationMessage["requestCeiling"];
     readonly fromThread?: OrchestrationMessage["fromThread"];
+    readonly imported?: OrchestrationMessage["imported"];
   },
 ): OrchestrationMessage["requestCeiling"] {
   if (message.requestCeiling !== undefined) {
@@ -511,6 +512,17 @@ function storedRequestCeiling(
   const origin = message.fromThread;
   if (origin?.kind !== "request" || origin.ceiling !== undefined) {
     return undefined;
+  }
+  // One a move brought limits this thread only while its sender is still the
+  // parent; from any other thread it is history.
+  if (message.imported === true) {
+    const parentId =
+      origin.environmentId === undefined
+        ? thread.parentThreadId
+        : thread.remoteOrigin?.environmentId === origin.environmentId
+          ? thread.remoteOrigin.threadId
+          : null;
+    if (parentId !== origin.threadId) return undefined;
   }
   if (origin.environmentId === undefined) {
     const parent = readModel.threads.find((entry) => entry.id === origin.threadId);
@@ -1265,6 +1277,8 @@ function reportsToTopLevel(
 ): boolean {
   return (
     startedBy.fromThread?.kind === "report" &&
+    // One a move brought started no turn here.
+    startedBy.imported !== true &&
     (thread.remoteOrigin ?? null) === null &&
     sessionSlotParticipantId(session) === null
   );
@@ -5281,6 +5295,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "This peer message cannot run again here. Ask the sender to send a new request.",
+        });
+      }
+      // Another thread's words from before a move are history: they would run
+      // without the access limit and the delivery they had there.
+      if (lastUserMessage.fromThread !== undefined && lastUserMessage.imported === true) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            "Another thread sent this message before this one moved here, so it can't run again. Write it yourself to run it.",
         });
       }
       // A message that never reached the agent stays out of its history for

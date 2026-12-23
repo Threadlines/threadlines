@@ -6749,7 +6749,8 @@ export const ThreadImportMessage = Schema.Struct({
    * A room's, with the receiving
    * computer's agent ids: the agent it was to or from, the agent that sent
    * it to another, and the request it made or answered and how that ended.
-   * Only to a computer that takes rooms.
+   * Only to a computer that takes rooms, except the outcome of another
+   * thread's message, which goes to any.
    */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   fromAgent: Schema.optional(RoomAgentRef),
@@ -6760,13 +6761,34 @@ export const ThreadImportMessage = Schema.Struct({
   /**
    * A family's: a request or report
    * between threads that move together, with the receiving computer's ids.
-   * One naming a thread outside the family arrives as a plain message.
+   * One naming a thread outside the family travels as `threadAuthor`.
    */
   fromThread: Schema.optional(
     Schema.Struct({
       threadId: ThreadId,
       requestId: ChildRequestId,
       kind: Schema.Literals(["request", "report"]),
+      /**
+       * Written by the receiving computer only, from a `threadAuthor`: the
+       * computer that thread lives on, when it is another one.
+       */
+      environmentId: Schema.optional(EnvironmentId),
+    }),
+  ),
+  /**
+   * The thread whose agent wrote a request or report, when it doesn't move
+   * along (its parent or child, or a lead chat that passed it on). Kept so
+   * the message is never taken for the user's: it makes no thread a parent
+   * or child, and nothing is owed for it. Its id is the one it has where it
+   * lives. A computer on an older version shows the message as the user's.
+   */
+  threadAuthor: Schema.optional(
+    Schema.Struct({
+      threadId: ThreadId,
+      requestId: ChildRequestId,
+      kind: Schema.Literals(["request", "report"]),
+      /** The computer that thread lives on. Absent: the one this move leaves. */
+      environmentId: Schema.optional(EnvironmentId),
     }),
   ),
   /** The author of a past peer wake. The source's approval and execution ceiling stay there. */

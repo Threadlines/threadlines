@@ -565,6 +565,75 @@ describe("LinkMoves", () => {
     },
   );
 
+  it.live("names the thread that wrote a message when that thread didn't move along", () => {
+    const repos = makeRepos();
+    const dispatched: OrchestrationCommand[] = [];
+    const thread = movingThread();
+    const author = (threadId: string, kind: "request" | "report") => ({
+      threadId: ThreadId.make(threadId),
+      requestId: ChildRequestId.make(`request-${threadId}`),
+      kind,
+    });
+    const parent = author("parent-there", "request");
+    // `env-test` is the computer it arrives on (ServerEnvironment.layerTest).
+    const here = EnvironmentId.make("env-test");
+    const childHere = author("child-here", "report");
+    const unrelated = { ...author("other-project", "report"), environmentId: here };
+    const third = { ...author("third", "report"), environmentId: EnvironmentId.make("third-pc") };
+    return Effect.gen(function* () {
+      const { manifest, payload } = yield* pack(repos, null, undefined, {
+        thread: {
+          ...thread,
+          messages: [parent, { ...childHere, environmentId: here }, unrelated, third].map(
+            (fromThread, index) => ({
+              ...thread.messages[0]!,
+              id: MessageId.make(`from-thread-${index}`),
+              fromThread,
+            }),
+          ),
+        },
+      });
+      const state = yield* deliver(manifest, payload);
+      assert.equal(state.status, "committed", state.reason);
+      const command = dispatched.find((entry) => entry.type === "thread.import");
+      assert(command?.type === "thread.import");
+      assert.deepEqual(
+        command.messages.map((message) => message.fromThread),
+        [
+          { ...parent, environmentId: EnvironmentId.make("environment-windows") },
+          childHere,
+          // Another project's thread is no writer of this one, whatever the
+          // other computer says: it never reads as one from here.
+          unrelated,
+          third,
+        ],
+      );
+      // Who wrote it only: nothing here became its parent or its child.
+      assert.isUndefined(command.lineage);
+      assert.isUndefined(command.remoteOrigin);
+      assert.isUndefined(command.adoptsChildren);
+    }).pipe(
+      Effect.provide(
+        testLayer(repos, dispatched, "allowed", () => false, [], {
+          home: os.tmpdir(),
+          adopted: [],
+          threadsHere: [
+            {
+              threadId: childHere.threadId,
+              projectId: ProjectId.make("project-b"),
+              deletedAt: null,
+            },
+            {
+              threadId: unrelated.threadId,
+              projectId: ProjectId.make("project-c"),
+              deletedAt: null,
+            },
+          ],
+        }),
+      ),
+    );
+  });
+
   it.live("rebuilds the moved checkout in a worktree of its own and imports the thread", () => {
     const repos = makeRepos();
     const dispatched: OrchestrationCommand[] = [];
