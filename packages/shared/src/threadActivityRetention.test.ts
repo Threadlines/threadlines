@@ -16,6 +16,22 @@ describe("retainThreadActivities", () => {
     ]);
   });
 
+  it("keeps only the latest prompt suggestion from before the recent window", () => {
+    const activities = [
+      { id: "suggestion-old", kind: "prompt-suggestion.updated", turnId: "turn-1" },
+      { id: "suggestion", kind: "prompt-suggestion.updated", turnId: "turn-2" },
+      { id: "side-1", kind: "tool.started", turnId: "side" },
+      { id: "side-2", kind: "tool.completed", turnId: "side" },
+    ];
+
+    // A side agent or background work adds rows while the composer still offers it.
+    expect(retainThreadActivities(activities, 2).map((activity) => activity.id)).toEqual([
+      "suggestion",
+      "side-1",
+      "side-2",
+    ]);
+  });
+
   it("keeps only the latest plan update from before the recent window", () => {
     const activities = [
       { id: "plan-1", kind: "turn.plan.updated", payload: { plan: [] } },

@@ -7,6 +7,7 @@ import type {
   ThreadParticipantId,
 } from "@threadlines/contracts";
 import { isAttachedChild } from "@threadlines/shared/childThreads";
+import { commandRunIdOfOutputMessage } from "@threadlines/shared/commandRuns";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 
 import { isAutomaticContinue, triggerHere } from "./continueTurns.ts";
@@ -120,6 +121,11 @@ export function continuesPersonTurn(input: {
   return false;
 }
 
+/** The output of a command the user ran from the chat (a request card or a code block). */
+function isCommandOutput(message: { readonly id?: MessageId | undefined }): boolean {
+  return message.id !== undefined && commandRunIdOfOutputMessage(message.id) !== null;
+}
+
 /**
  * Whether a completed turn's reply will wait for a person in the composer, so
  * the provider can suggest the next message.
@@ -128,10 +134,11 @@ export function continuesPersonTurn(input: {
  * attached child, remote child, scheduled run, outside-agent thread, or an
  * agent answering a hand-off), turns that finish back to the user also qualify:
  * a child thread's report waking its parent (such as a Lead chat), a room
- * hand-off or review reply returning control to the agent, or an automatic
- * continue after a server restart or usage-limit reset. On non-top-level
- * threads, continues and room replies still qualify when the turn they carry
- * forward was started by a person.
+ * hand-off or review reply returning control to the agent, an automatic
+ * continue after a server restart or usage-limit reset, or the output of a
+ * command the user ran from the chat. On non-top-level threads, all but the
+ * child's report still qualify when the turn they carry forward was started by
+ * a person.
  */
 export function shouldSuggestNextMessage(input: {
   readonly origin: ProviderTurnOrigin;
@@ -171,10 +178,11 @@ export function shouldSuggestNextMessage(input: {
 
   const effectiveFromThread = input.fromThread ?? input.message.fromThread;
   const isChildReport = effectiveFromThread?.kind === "report";
-  const isContinueOrRoomReply =
+  const carriesTurnForward =
     (input.message.fromAgent !== undefined && input.message.requestKind === "reply") ||
-    (input.origin === "automatic" && isAutomaticContinue(input.message));
-  if (!isChildReport && !isContinueOrRoomReply) return false;
+    (input.origin === "automatic" &&
+      (isAutomaticContinue(input.message) || isCommandOutput(input.message)));
+  if (!isChildReport && !carriesTurnForward) return false;
 
   const isNonTopLevelThread =
     isAttachedChild(input.thread) ||
@@ -182,10 +190,14 @@ export function shouldSuggestNextMessage(input: {
     (input.thread.scheduledRun ?? null) !== null ||
     (input.thread.outsideOrigin ?? null) !== null;
   if (!isNonTopLevelThread) return true;
-  if (!isContinueOrRoomReply) return false;
+  if (!carriesTurnForward) return false;
 
   return continuesPersonTurn({
-    messages: input.thread.messages ?? [],
+    // Earlier output is left out here, not in continuesPersonTurn: that one
+    // also decides what an agent may do as the user's own request.
+    messages: (input.thread.messages ?? []).filter(
+      (entry) => entry.id === input.message.id || !isCommandOutput(entry),
+    ),
     queuedMessageIds: new Set((input.thread.queuedFollowUps ?? []).map((entry) => entry.messageId)),
     currentMessageId: input.message.id,
     participantId: targetParticipantId,

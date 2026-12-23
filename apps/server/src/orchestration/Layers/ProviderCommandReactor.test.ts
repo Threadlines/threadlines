@@ -12989,6 +12989,8 @@ describe("ProviderCommandReactor", () => {
       await waitFor(
         async () => (await readThread(harness))?.commandRuns?.[0]?.heldReason === "undelivered",
       );
+      // The user ran it, so the reply waits for them and can suggest what to say next.
+      expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({ suggestNextMessage: true });
       expect((await readThread(harness))?.commandRuns?.[0]).toMatchObject({
         autoSend: false,
         outputSentAt: null,
