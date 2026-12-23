@@ -121,12 +121,17 @@ function looksLikeGlob(pattern: string): boolean {
 }
 
 export function searchPhrase(query: string | null): Phrase {
-  if (!query) {
-    return phrase("Searched the code", "Searching the code");
-  }
-  if (looksLikeGlob(query)) {
+  if (query && looksLikeGlob(query)) {
     const pattern = truncate(query, 48);
     return phrase(`Found files matching ${pattern}`, `Finding files matching ${pattern}`);
+  }
+  return textSearchPhrase(query);
+}
+
+/** For a search known to look inside files, where `user?.name` is no glob. */
+export function textSearchPhrase(query: string | null): Phrase {
+  if (!query) {
+    return phrase("Searched the code", "Searching the code");
   }
   const { term, more } = searchTerm(query);
   const suffix = more > 0 ? ` and ${more} more` : "";

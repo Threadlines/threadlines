@@ -310,7 +310,7 @@ export const RoomDiffTool = loadedUpFront(
   readsRoom(
     Tool.make("room_diff", {
       description:
-        "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`; optional `search` for `-S`, plus `regex: true` for `-G`), `show` (`base` or HEAD), `blame` (`path` required, optional `base`, `startLine`/`endLine`). `path` narrows to a relative path.",
+        "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`; optional `search` for `-S`, plus `regex: true` for `-G`), `show` (`base` or HEAD), `blame` (`path` required, optional `base`, `startLine`/`endLine`), `grep` (`search` or regex in the current files; use this, not `log`, to find callers). `path` narrows to a relative path.",
       parameters: Schema.Struct({
         view: Schema.Literals(ROOM_DIFF_VIEWS),
         base: Schema.optionalKey(Schema.String),
