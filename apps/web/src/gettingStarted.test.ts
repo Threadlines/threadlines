@@ -43,15 +43,36 @@ describe("gettingStarted", () => {
   });
 
   it("ticks a second agent off only once it finished a turn, not when it joins", () => {
+    type ThreadForSteps = Parameters<typeof stepsDoneByThreads>[0][number];
     const thread = {
       latestUserMessageAt: "2026-12-23T10:00:00.000Z",
-      latestTurn: { state: "completed" },
-      session: {},
-    } as unknown as Parameters<typeof stepsDoneByThreads>[0][number];
+      latestTurn: { state: "completed", requestedAt: "2026-12-23T10:00:00.000Z" },
+      session: { orchestrationStatus: "ready" },
+    } as unknown as ThreadForSteps;
     const child = { ...thread, parentThreadId: ThreadId.make("thread") };
     expect(stepsDoneByThreads([thread, child])).toEqual(["answer"]);
-    const checked = { ...thread, session: { participantId: "agent" } } as unknown as typeof thread;
-    expect(stepsDoneByThreads([checked])).toEqual(["answer", "second_agent"]);
     expect(stepsDoneByThreads([thread, thread])).toEqual(["answer", "another_thread"]);
+
+    /** The thread once the agent has it, by its session and when the last turn was asked for. */
+    const withAgent = (orchestrationStatus: string, requestedAt: string, lastError?: string) =>
+      ({
+        ...thread,
+        latestTurn: { state: "completed", requestedAt },
+        participants: [{ id: "agent", joinedAt: "2026-12-23T10:05:00.000Z" }],
+        session: { orchestrationStatus, participantId: "agent", lastError },
+      }) as unknown as ThreadForSteps;
+    // The finished turn is still the first agent's: from before the other one
+    // joined, or from after, while the other one starts or fails to.
+    for (const waiting of [
+      withAgent("ready", "2026-12-23T10:00:00.000Z"),
+      withAgent("starting", "2026-12-23T10:06:00.000Z"),
+      withAgent("ready", "2026-12-23T10:06:00.000Z", "Could not start"),
+    ]) {
+      expect(stepsDoneByThreads([waiting])).toEqual(["answer"]);
+    }
+    expect(stepsDoneByThreads([withAgent("ready", "2026-12-23T10:06:00.000Z")])).toEqual([
+      "answer",
+      "second_agent",
+    ]);
   });
 });
