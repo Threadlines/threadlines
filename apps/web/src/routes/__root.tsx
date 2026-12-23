@@ -119,6 +119,7 @@ import {
   type AppState,
   isThreadOnPrimaryEnvironment,
   selectBootstrapCompleteForActiveEnvironment,
+  selectIsFirstChat,
   selectRunningSidebarThreadsAcrossEnvironments,
   useStore,
 } from "../store";
@@ -157,7 +158,6 @@ import { hasHostedPairingRouteIntent, isHostedStaticApp } from "../hostedPairing
 import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { isLaunchVisitConsumed } from "../launchVisit";
 import { composerDraftHasUserContent, DraftId, useComposerDraftStore } from "../composerDraftStore";
-import { selectIsFirstChat } from "../components/chat/firstChat";
 import { useFirstRunSetupDismissalStore } from "../components/setup/firstRunGate";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { resolveThreadRouteRef } from "../threadRoutes";

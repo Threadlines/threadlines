@@ -310,8 +310,8 @@ import {
   moveDraftToSetUpProject,
   canRunOnComputer,
   resolveNewThreadDefaults,
-  useDraftFallbackInstanceId,
 } from "../newThreadDefaults";
+import { useDraftFallbackInstanceId } from "./chat/useDraftFallbackInstanceId";
 import {
   type AppModelOption,
   getAppModelOptionsForInstance,

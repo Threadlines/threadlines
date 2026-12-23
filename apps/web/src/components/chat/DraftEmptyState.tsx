@@ -44,6 +44,7 @@ import {
   selectGeneralChatsProjectAcrossEnvironments,
   selectProjectByRef,
   selectProjectsAcrossEnvironments,
+  selectIsFirstChat,
   useStore,
 } from "../../store";
 import { projectLeadRef } from "../../leadChat";
@@ -61,7 +62,7 @@ import { ProjectThreadMap, THREAD_MAP_GUTTER_X, useOpenThreadKey } from "./Proje
 import { THREAD_MAP_MIN_DRAWN_WIDTH } from "./ProjectThreadMap.logic";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { DraftLiveLine } from "./DraftLiveLine";
-import { recordFirstChatStep, selectIsFirstChat, starterPrompts } from "./firstChat";
+import { recordFirstChatStep, starterPrompts } from "./firstChat";
 import {
   useDraftScreenNoticeLifetime,
   useDraftScreenNoticeStore,

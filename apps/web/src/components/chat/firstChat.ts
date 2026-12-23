@@ -22,7 +22,7 @@ import {
 } from "../../environments/primary";
 import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
 import { readLocalApi } from "../../localApi";
-import { type AppState, useStore } from "../../store";
+import { selectHasUserMessage, selectIsFirstChat, useStore } from "../../store";
 import { isProviderReady } from "../settings/agentStatus";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "../setup/firstRunGateState";
 
@@ -42,27 +42,6 @@ const PROJECT_PROMPTS: ReadonlyArray<StarterPrompt> = [
 
 export function starterPrompts(isGeneralChat: boolean): ReadonlyArray<StarterPrompt> {
   return isGeneralChat ? GENERAL_CHAT_PROMPTS : PROJECT_PROMPTS;
-}
-
-/**
- * True once `environmentId` has loaded and no thread on any computer has a
- * message from the user. Threads alone don't count: starting Threadlines from
- * a folder opens an empty one there.
- */
-export function selectIsFirstChat(state: AppState, environmentId: EnvironmentId | null): boolean {
-  return (
-    environmentId !== null &&
-    state.environmentStateById[environmentId]?.bootstrapComplete === true &&
-    !selectHasUserMessage(state)
-  );
-}
-
-function selectHasUserMessage(state: AppState): boolean {
-  return Object.values(state.environmentStateById).some((environment) =>
-    environment.threadIds.some(
-      (threadId) => environment.sidebarThreadSummaryById[threadId]?.latestUserMessageAt != null,
-    ),
-  );
 }
 
 const FIRST_MESSAGE_SENT_STORAGE_KEY = "threadlines:first-message-sent:v1";
