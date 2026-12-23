@@ -8,6 +8,7 @@
 import type {
   StorageError,
   StorageJob,
+  StorageLowSpaceState,
   StorageMovePicturesInput,
   StorageRunInput,
   StorageSnapshot,
@@ -31,6 +32,9 @@ export interface StorageInsightsShape {
   readonly run: (input: StorageRunInput) => Effect.Effect<StorageJob, StorageError>;
   readonly useDrive: (input: StorageUseDriveInput) => Effect.Effect<void, StorageError>;
   readonly movePictures: (input: StorageMovePicturesInput) => Effect.Effect<void, StorageError>;
+  /** Drives that ran low and nobody has seen yet, now and after each change. */
+  readonly lowSpace: Stream.Stream<StorageLowSpaceState>;
+  readonly markLowSpaceSeen: (ids: ReadonlyArray<string>) => Effect.Effect<void>;
 }
 
 export class StorageInsights extends Context.Service<StorageInsights, StorageInsightsShape>()(

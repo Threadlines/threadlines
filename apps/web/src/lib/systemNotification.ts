@@ -10,6 +10,7 @@ export function showSystemNotification(input: {
   readonly title: string;
   readonly body: string;
   readonly tag?: string;
+  readonly onClick?: () => void;
 }): boolean {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
   try {
@@ -20,6 +21,7 @@ export function showSystemNotification(input: {
     notification.addEventListener("click", () => {
       window.focus();
       notification.close();
+      input.onClick?.();
     });
     return true;
   } catch {

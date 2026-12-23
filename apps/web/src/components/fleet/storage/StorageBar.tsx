@@ -22,7 +22,7 @@ export function DriveMeter({
       className={cn("block h-[3px] overflow-hidden rounded-full bg-foreground/13", className)}
     >
       <span
-        className="block h-full bg-muted-foreground"
+        className={cn("block h-full", drive.low ? "bg-warning" : "bg-muted-foreground")}
         style={{ width: `${Math.max(drivePercentFull(drive), 0.6)}%` }}
       />
     </span>
@@ -95,7 +95,8 @@ export function DriveHeadline({
     <p className="flex flex-wrap items-baseline gap-x-1.5">
       <span
         className={cn(
-          "font-semibold text-foreground",
+          "font-semibold",
+          drive.low ? "text-warning-foreground" : "text-foreground",
           large ? "text-[18px] leading-6 tracking-[-0.01em]" : "text-[15px] leading-5",
         )}
       >

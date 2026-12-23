@@ -195,6 +195,10 @@ const GitHubStarPromptRuntimeLazy = lazyWithPreload(() =>
   import("../components/GitHubStarPromptRuntime").then((module) => module.GitHubStarPromptRuntime),
 );
 
+const LowSpaceNoticesLazy = lazyWithPreload(() =>
+  import("../components/fleet/storage/LowSpaceNotices").then((module) => module.LowSpaceNotices),
+);
+
 export const Route = createRootRouteWithContext<{
   queryClient: QueryClient;
 }>()({
@@ -356,6 +360,11 @@ function RootRouteView() {
           {primaryEnvironmentAuthenticated ? <SourceControlToolUpdateLaunchNotification /> : null}
           {primaryEnvironmentAuthenticated ? <WebSocketConnectionCoordinator /> : null}
           <ComputerStallNotices />
+          {shownRouteId !== "/setup" ? (
+            <OptionalChunk>
+              <LowSpaceNoticesLazy.Component />
+            </OptionalChunk>
+          ) : null}
           {primaryEnvironmentAuthenticated ? (
             <WebSocketConnectionSurface>{appShell}</WebSocketConnectionSurface>
           ) : (

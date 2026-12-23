@@ -15,28 +15,11 @@ import type {
   StorageSnapshot,
   StorageSpace,
 } from "@threadlines/contracts";
+import { formatFreeSpace, formatStorageSize } from "@threadlines/shared/storageText";
 
 // ----- sizes ---------------------------------------------------------------
 
-/**
- * A size on a disk, in the decimal units drives are sold in and Finder shows:
- * "34.5 GB", "1.87 TB". Each unit starts where the one below would round up to
- * 1000.
- */
-export function formatStorageSize(bytes: number): string {
-  if (bytes >= 999.95e9) return `${(bytes / 1e12).toFixed(2)} TB`;
-  if (bytes >= 999.5e6) return `${(bytes / 1e9).toFixed(1)} GB`;
-  if (bytes >= 999.5e3) return `${Math.round(bytes / 1e6)} MB`;
-  if (bytes >= 1000) return `${Math.round(bytes / 1e3)} KB`;
-  return `${bytes} B`;
-}
-
-/** Free space in a list, where the decimals say nothing: "204 GB". */
-export function formatFreeSpace(bytes: number): string {
-  return bytes >= 9.95e9 && bytes < 999.5e9
-    ? `${Math.round(bytes / 1e9)} GB`
-    : formatStorageSize(bytes);
-}
+export { formatFreeSpace, formatStorageSize };
 
 export function drivePercentFull(drive: Pick<StorageDrive, "totalBytes" | "freeBytes">): number {
   if (drive.totalBytes <= 0) return 0;

@@ -9,6 +9,10 @@ import * as Schema from "effect/Schema";
 
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+/** How short of space a drive is. `full`: there is almost none left. */
+export const StorageLowLevel = Schema.Literals(["low", "full"]);
+export type StorageLowLevel = typeof StorageLowLevel.Type;
+
 export const StorageDrive = Schema.Struct({
   /** Its mount point, such as `/` or `C:\\`. */
   id: TrimmedNonEmptyString,
@@ -18,6 +22,8 @@ export const StorageDrive = Schema.Struct({
   freeBytes: NonNegativeInt,
   /** The drive the report describes: the one the user's home folder is on. */
   main: Schema.Boolean,
+  /** Set while it is short of space and Threadlines or its agents write to it. */
+  low: Schema.optionalKey(StorageLowLevel),
 });
 export type StorageDrive = typeof StorageDrive.Type;
 
@@ -27,6 +33,25 @@ export const StorageSpace = Schema.Struct({
   readAt: IsoDateTime,
 });
 export type StorageSpace = typeof StorageSpace.Type;
+
+/** A drive that ran low, which nobody has looked at yet. */
+export const StorageLowSpace = Schema.Struct({
+  /** The same for as long as the drive stays at this level. */
+  id: TrimmedNonEmptyString,
+  level: StorageLowLevel,
+  drive: StorageDrive,
+});
+export type StorageLowSpace = typeof StorageLowSpace.Type;
+
+/** `storage.subscribeLowSpace`: every open warning, now and after each change. */
+export const StorageLowSpaceState = Schema.Struct({ warnings: Schema.Array(StorageLowSpace) });
+export type StorageLowSpaceState = typeof StorageLowSpaceState.Type;
+
+/** `storage.markLowSpaceSeen`: closes these warnings on every device. */
+export const StorageMarkLowSpaceSeenInput = Schema.Struct({
+  ids: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(100)),
+});
+export type StorageMarkLowSpaceSeenInput = typeof StorageMarkLowSpaceSeenInput.Type;
 
 /** One of the things a line counts, such as a worktree. */
 export const StorageEntry = Schema.Struct({

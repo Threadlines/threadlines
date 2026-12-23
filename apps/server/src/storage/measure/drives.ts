@@ -290,10 +290,12 @@ export function parseWindowsVolumes(output: string): ReadonlyArray<WindowsVolume
 let windowsVolumes: { readonly at: number; readonly volumes: ReadonlyArray<WindowsVolume> } | null =
   null;
 
-/** Kept for a few minutes. Only the free space needs to be new each time. */
-export async function readWindowsVolumes(): Promise<ReadonlyArray<WindowsVolume>> {
+/** Kept for a few minutes, or `keptMs`. Only the free space needs to be new each time. */
+export async function readWindowsVolumes(
+  keptMs = WINDOWS_LIST_KEPT_MS,
+): Promise<ReadonlyArray<WindowsVolume>> {
   const now = performance.now();
-  if (windowsVolumes !== null && now - windowsVolumes.at < WINDOWS_LIST_KEPT_MS) {
+  if (windowsVolumes !== null && now - windowsVolumes.at < keptMs) {
     return windowsVolumes.volumes;
   }
   const output = await runWindowsPowerShellQuery(
@@ -305,9 +307,12 @@ export async function readWindowsVolumes(): Promise<ReadonlyArray<WindowsVolume>
   return volumes;
 }
 
-async function readWindowsDrives(home: string): Promise<ReadonlyArray<StorageDrive>> {
+async function readWindowsDrives(
+  home: string,
+  listKeptMs?: number,
+): Promise<ReadonlyArray<StorageDrive>> {
   const homeRoot = NodePath.win32.parse(home).root.toUpperCase();
-  const roots = (await readWindowsVolumes()).map((volume) => volume.root);
+  const roots = (await readWindowsVolumes(listKeptMs)).map((volume) => volume.root);
   const drive = (root: string, main: boolean) =>
     readDrive({ id: root, name: root.replace(/\\+$/u, ""), main });
   return mainFirst(
@@ -318,12 +323,16 @@ async function readWindowsDrives(home: string): Promise<ReadonlyArray<StorageDri
   );
 }
 
-export function readDrives(home = NodeOs.homedir()): Promise<ReadonlyArray<StorageDrive>> {
+/** `listKeptMs`: how old Windows' list of drives may be. */
+export function readDrives(
+  home = NodeOs.homedir(),
+  listKeptMs?: number,
+): Promise<ReadonlyArray<StorageDrive>> {
   switch (process.platform) {
     case "darwin":
       return readMacDrives(home);
     case "win32":
-      return readWindowsDrives(home);
+      return readWindowsDrives(home, listKeptMs);
     default:
       return readLinuxDrives(home);
   }

@@ -8,18 +8,9 @@ import { type ReceivedComputerStall, receiveComputerStall } from "@threadlines/c
 import type { EnvironmentId, ServerStall } from "@threadlines/contracts";
 import { create } from "zustand";
 
-import { knownComputerIds, readConnectedComputerCapability } from "../computerCapabilities";
-import {
-  readPrimaryEnvironmentDescriptor,
-  subscribePrimaryEnvironmentDescriptor,
-} from "../primary";
-import {
-  readEnvironmentConnection,
-  readLocalEnvironmentId,
-  subscribeEnvironmentConnections,
-  useSavedEnvironmentRegistryStore,
-  useSavedEnvironmentRuntimeStore,
-} from "../runtime";
+import { startComputerStreams, withoutForgotten } from "../computerStreams";
+import { readPrimaryEnvironmentDescriptor } from "../primary";
+import { readLocalEnvironmentId, useSavedEnvironmentRegistryStore } from "../runtime";
 
 interface ComputerStallsState {
   readonly byEnvironmentId: Readonly<Partial<Record<EnvironmentId, ReceivedComputerStall>>>;
@@ -66,54 +57,14 @@ export function readStallComputer(environmentId: EnvironmentId): {
  * environment connections.
  */
 export function startComputerStallsSync(): () => void {
-  const streams = new Map<EnvironmentId, () => void>();
-
-  const reconcile = () => {
-    const known = knownComputerIds();
-    const wanted = new Set(
-      known.filter(
-        (environmentId) =>
-          readConnectedComputerCapability(environmentId, "stallReports") &&
-          readEnvironmentConnection(environmentId) !== null,
-      ),
-    );
-    for (const [environmentId, stop] of streams) {
-      if (wanted.has(environmentId)) continue;
-      stop();
-      streams.delete(environmentId);
-    }
-    for (const environmentId of wanted) {
-      if (streams.has(environmentId)) continue;
-      const connection = readEnvironmentConnection(environmentId);
-      if (connection === null) continue;
-      streams.set(
-        environmentId,
-        connection.client.server.subscribeStalls((stall) =>
-          receiveServerStall(environmentId, stall),
-        ),
-      );
-    }
-    const { byEnvironmentId } = useComputerStallsStore.getState();
-    const forgotten = (Object.keys(byEnvironmentId) as EnvironmentId[]).filter(
-      (environmentId) => !known.includes(environmentId),
-    );
-    if (forgotten.length > 0) {
-      const next = { ...byEnvironmentId };
-      for (const environmentId of forgotten) delete next[environmentId];
-      useComputerStallsStore.setState({ byEnvironmentId: next });
-    }
-  };
-
-  reconcile();
-  const unsubscribers = [
-    subscribeEnvironmentConnections(reconcile),
-    subscribePrimaryEnvironmentDescriptor(reconcile),
-    useSavedEnvironmentRuntimeStore.subscribe(reconcile),
-    useSavedEnvironmentRegistryStore.subscribe(reconcile),
-  ];
-  return () => {
-    for (const unsubscribe of unsubscribers) unsubscribe();
-    for (const stop of streams.values()) stop();
-    streams.clear();
-  };
+  return startComputerStreams({
+    capability: "stallReports",
+    open: (environmentId, client) =>
+      client.server.subscribeStalls((stall) => receiveServerStall(environmentId, stall)),
+    keepOnly: (known) => {
+      const { byEnvironmentId } = useComputerStallsStore.getState();
+      const kept = withoutForgotten(byEnvironmentId, known);
+      if (kept !== byEnvironmentId) useComputerStallsStore.setState({ byEnvironmentId: kept });
+    },
+  });
 }
