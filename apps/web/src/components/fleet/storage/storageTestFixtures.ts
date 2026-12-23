@@ -123,7 +123,10 @@ export const TEST_CHECK_ITEMS: ReadonlyArray<StorageItem> = [
 export function testReport(overrides: Partial<StorageReport> = {}): StorageReport {
   return {
     scanId: "scan-1",
-    scannedAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+    // An hour ago, but still today: an older scan shows its date too.
+    scannedAt: new Date(
+      Math.max(new Date().setHours(0, 0, 0, 0), Date.now() - 60 * 60_000),
+    ).toISOString(),
     drive: TEST_DRIVE,
     categories: [
       {
