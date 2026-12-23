@@ -131,6 +131,8 @@ function withJobs(run: CiRun, jobs: ReadonlyArray<CiJob>): CiRun {
               running.length === 1
                 ? (running[0]!.steps.find((step) => step.status === "running")?.name ?? null)
                 : null,
+            failed: jobs.filter((job) => isFailure(job.status)).length,
+            running: running.length,
           },
         }),
     ...(failure === null ? {} : { failure }),
@@ -195,6 +197,18 @@ function queriesFor(
       ];
   }
 }
+
+/**
+ * One workflow's own history. A busy one fills a page with the default branch
+ * alone. The rest are asked for without a branch too, because a release by tag
+ * is on none.
+ */
+const historyQuery = (workflowId: string, page: number, branch?: string): CiRunsQuery => ({
+  workflowId,
+  ...(branch === undefined ? {} : { branch }),
+  page,
+  perPage: NARROW_RUNS_PER_PAGE,
+});
 
 const inFilter = (run: CiRun, filter: CiRunsFilter): boolean =>
   filter === "all" ||
@@ -446,16 +460,29 @@ export const make = Effect.fn("makeCiService")(function* () {
   const runs: CiServiceShape["runs"] = Effect.fn("CiService.runs")(function* (input) {
     const target = yield* resolve("runs", input);
     const page = input.page ?? 1;
+    const { workflowId } = input;
     return yield* runsReads.get(
       target,
-      `runs|${input.filter}|${page}`,
+      `runs|${input.filter}|${page}|${workflowId ?? ""}`,
       Effect.gen(function* () {
         const access = yield* accessOf(target);
-        const pages = yield* Effect.forEach(
-          queriesFor(input.filter, access, page),
-          (query) => ask("runs", target.host, provider.listRuns(target, access, query)),
-          { concurrency: 2 },
-        );
+        const list = (query: CiRunsQuery) =>
+          ask("runs", target.host, provider.listRuns(target, access, query));
+        const pages: CiRunsPage[] = [];
+        if (workflowId === undefined) {
+          pages.push(
+            ...(yield* Effect.forEach(queriesFor(input.filter, access, page), list, {
+              concurrency: 2,
+            })),
+          );
+        } else {
+          if (input.filter === "main") {
+            pages.push(yield* list(historyQuery(workflowId, page, access.defaultBranch)));
+          }
+          if (!pages.some((result) => result.hasMore)) {
+            pages.push(yield* list(historyQuery(workflowId, page)));
+          }
+        }
         const byId = new Map(
           pages
             .flatMap((result) => result.runs)
@@ -468,7 +495,7 @@ export const make = Effect.fn("makeCiService")(function* () {
         remember(target, found);
         return {
           access,
-          runs: yield* withDetails(target, found),
+          runs: workflowId === undefined ? yield* withDetails(target, found) : found,
           hasMore: pages.some((result) => result.hasMore),
           readAt: yield* readAt,
         };

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ciDispatchInputs,
   ciFormErrors,
+  ciFormValuesLike,
   ciInputLabel,
   ciStartConfirmation,
   initialCiFormValues,
@@ -57,6 +58,19 @@ describe("a workflow's form", () => {
       tag: "next",
     });
     expect(ciDispatchInputs(form, { ...initialCiFormValues(form), tag: "" }).tag).toBe("");
+  });
+
+  it("picks the option another run's title names, unless it names two", () => {
+    const form = workflow(channel, dryRun);
+    expect(ciFormValuesLike(form, "Desktop Release Stable / auto")).toEqual({
+      channel: "stable",
+      dry_run: "false",
+    });
+    for (const title of [null, "Desktop Release unstable", "Move nightly to stable"]) {
+      expect(ciFormValuesLike(form, title)).toEqual(initialCiFormValues(form));
+    }
+    const region = input("region", { type: "choice", options: ["US", "US East", "US West"] });
+    expect(ciFormValuesLike(workflow(region), "Deploy US West").region).toBe("US West");
   });
 
   it("refuses an empty required field and a number that is none", () => {

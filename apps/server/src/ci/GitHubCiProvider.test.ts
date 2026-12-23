@@ -87,7 +87,7 @@ describe("GitHubCiProvider", () => {
       path.includes("/actions/workflows")
         ? WORKFLOWS
         : JSON.stringify({
-            total: 4,
+            total: 5,
             runs: [
               run({}),
               run({
@@ -106,7 +106,20 @@ describe("GitHubCiProvider", () => {
                 status: "in_progress",
                 conclusion: null,
               }),
-              run({ id: 4, event: "pull_request", head_branch: "fix/x", pull_request: 12 }),
+              run({
+                id: 4,
+                event: "pull_request",
+                head_branch: "fix/x",
+                head_repository: "ada/app",
+                pull_request: 12,
+              }),
+              // GitHub cuts a long commit title, and the number goes with its end.
+              run({
+                id: 5,
+                event: "push",
+                display_title: "feat(onboarding): next steps after the first…",
+                commit: "feat(onboarding): next steps after the first answer (#1678)",
+              }),
             ],
           }),
     );
@@ -114,12 +127,13 @@ describe("GitHubCiProvider", () => {
       const provider = yield* CiProvider;
       const { runs } = yield* provider.listRuns(REPOSITORY, ACCESS, { page: 1, perPage: 100 });
       expect(
-        runs.map(({ kind, status, title, workflowName, pullRequestNumber }) => ({
+        runs.map(({ kind, status, title, workflowName, pullRequestNumber, headRepository }) => ({
           kind,
           status,
           title,
           workflowName,
           pullRequestNumber,
+          headRepository,
         })),
       ).toEqual([
         {
@@ -137,7 +151,14 @@ describe("GitHubCiProvider", () => {
           pullRequestNumber: 1666,
         },
         expect.objectContaining({ kind: "release", status: "running" }),
-        expect.objectContaining({ kind: "pull-request", pullRequestNumber: 12 }),
+        expect.objectContaining({
+          kind: "pull-request",
+          pullRequestNumber: 12,
+          headRepository: "ada/app",
+        }),
+        expect.objectContaining({
+          title: "feat(onboarding): next steps after the first answer (#1678)",
+        }),
       ]);
     }).pipe(Effect.provide(github.provide));
   });

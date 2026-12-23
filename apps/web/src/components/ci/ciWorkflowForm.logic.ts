@@ -43,6 +43,34 @@ export function initialCiFormValues(workflow: Pick<CiWorkflow, "inputs">): CiFor
   );
 }
 
+/**
+ * The form for another run like the one with this title: a title that names one
+ * of a list's options ("Desktop Release nightly") picks it.
+ */
+export function ciFormValuesLike(
+  workflow: Pick<CiWorkflow, "inputs">,
+  title: string | null,
+): CiFormValues {
+  const spaced = (text: string) =>
+    ` ${text
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}._-]+/u)
+      .join(" ")} `;
+  const said = spaced(title ?? "");
+  const named = workflow.inputs.flatMap((input) => {
+    const found = isCiSelectInput(input)
+      ? input.options.filter((option) => option !== "" && said.includes(spaced(option)))
+      : [];
+    // "US West" names "US" too, and means the longer one.
+    const options = found.filter(
+      (option) =>
+        !found.some((other) => other !== option && spaced(other).includes(spaced(option))),
+    );
+    return options.length === 1 ? [[input.name, options[0]!] as const] : [];
+  });
+  return { ...initialCiFormValues(workflow), ...Object.fromEntries(named) };
+}
+
 /** What is missing or cannot be sent, by input name. */
 export function ciFormErrors(
   workflow: Pick<CiWorkflow, "inputs">,

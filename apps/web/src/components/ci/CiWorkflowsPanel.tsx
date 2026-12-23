@@ -26,7 +26,7 @@ import {
   ciFormErrors,
   ciInputLabel,
   ciStartConfirmation,
-  initialCiFormValues,
+  ciFormValuesLike,
   isCiSelectInput,
   splitCiWorkflows,
   type CiFormValues,
@@ -41,17 +41,26 @@ interface CiStart {
   readonly inputs: Record<string, string>;
 }
 
+export interface CiStartWith {
+  readonly repositoryKey: string;
+  readonly workflowId: string;
+  readonly title: string;
+}
+
 /** The workflows a repository lets people start, each opening on a form of its own inputs. */
 export function CiWorkflowsPanel({
   repositories,
   repositoryLabels,
   initialRepositoryKey,
+  startWith,
   lastRunAt,
   onStarted,
 }: {
   readonly repositories: readonly CiRepositoryEntry[];
   readonly repositoryLabels: ReadonlyMap<string, string>;
   readonly initialRepositoryKey: string | null;
+  /** The run to start another one like: its workflow's form is open from the start. */
+  readonly startWith: CiStartWith | null;
   /** When each workflow last ran, by its id, as far as the page has read. */
   readonly lastRunAt: ReadonlyMap<string, string>;
   /** `runId` is null when the host did not say which run it became. */
@@ -96,6 +105,7 @@ export function CiWorkflowsPanel({
         <RepositoryWorkflows
           key={repository.key}
           repository={repository}
+          startWith={startWith?.repositoryKey === repository.key ? startWith : null}
           lastRunAt={lastRunAt}
           onStarted={onStarted}
         />
@@ -106,9 +116,10 @@ export function CiWorkflowsPanel({
 
 function RepositoryWorkflows({
   repository,
+  startWith,
   lastRunAt,
   onStarted,
-}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "lastRunAt" | "onStarted"> & {
+}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "startWith" | "lastRunAt" | "onStarted"> & {
   readonly repository: CiRepositoryEntry;
 }) {
   const queryClient = useQueryClient();
@@ -170,6 +181,7 @@ function RepositoryWorkflows({
       workflows={workflows.data.workflows}
       source={source}
       defaultBranch={access.defaultBranch}
+      startWith={startWith}
       lastRunAt={lastRunAt}
       startingId={dispatch.isPending ? dispatch.variables.dispatch.workflowId : null}
       failure={
@@ -190,6 +202,7 @@ function WorkflowList({
   workflows,
   source,
   defaultBranch,
+  startWith,
   lastRunAt,
   startingId,
   failure,
@@ -199,6 +212,7 @@ function WorkflowList({
   readonly workflows: readonly CiWorkflow[];
   readonly source: CiSource;
   readonly defaultBranch: string;
+  readonly startWith: CiStartWith | null;
   readonly lastRunAt: ReadonlyMap<string, string>;
   readonly startingId: string | null;
   readonly failure: { readonly workflowId: string; readonly error: unknown } | null;
@@ -207,8 +221,11 @@ function WorkflowList({
 }) {
   // Sorted once: a run that starts meanwhile must not move the rows under the pointer.
   const [{ listed, more }] = useState(() => splitCiWorkflows(workflows, lastRunAt));
-  const [openId, setOpenId] = useState<string | null>(listed.length === 1 ? listed[0]!.id : null);
-  const [showsMore, setShowsMore] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(
+    workflows.find((workflow) => workflow.id === startWith?.workflowId)?.id ??
+      (listed.length === 1 ? listed[0]!.id : null),
+  );
+  const [showsMore, setShowsMore] = useState(more.some((workflow) => workflow.id === openId));
   const renderWorkflow = (workflow: CiWorkflow) => {
     const open = openId === workflow.id;
     const ranAt = lastRunAt.get(workflow.id);
@@ -239,6 +256,7 @@ function WorkflowList({
         {open ? (
           <WorkflowForm
             workflow={workflow}
+            title={workflow.id === startWith?.workflowId ? startWith.title : null}
             defaultBranch={defaultBranch}
             isStarting={startingId === workflow.id}
             error={failure?.workflowId === workflow.id ? failure.error : null}
@@ -279,6 +297,7 @@ function WorkflowList({
 
 function WorkflowForm({
   workflow,
+  title,
   defaultBranch,
   isStarting,
   error,
@@ -286,13 +305,15 @@ function WorkflowForm({
   onEdit,
 }: {
   readonly workflow: CiWorkflow;
+  /** An earlier run's, when this starts another one like it. */
+  readonly title: string | null;
   readonly defaultBranch: string;
   readonly isStarting: boolean;
   readonly error: unknown;
   readonly onStart: (start: CiStart) => void;
   readonly onEdit: () => void;
 }) {
-  const [values, setValues] = useState<CiFormValues>(() => initialCiFormValues(workflow));
+  const [values, setValues] = useState<CiFormValues>(() => ciFormValuesLike(workflow, title));
   const [branch, setBranch] = useState(defaultBranch);
   const [showsErrors, setShowsErrors] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);

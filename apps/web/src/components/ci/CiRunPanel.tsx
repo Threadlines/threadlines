@@ -1,5 +1,5 @@
 import { scopeProjectRef } from "@threadlines/client-runtime";
-import type { CiJob, CiRunAction, CiRunDetail } from "@threadlines/contracts";
+import type { CiJob, CiRunAction, CiRunDetail, CiStatus } from "@threadlines/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLinkIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -8,12 +8,14 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import {
   ciErrorText,
   ciJobLogQueryOptions,
+  ciQueryKeys,
   ciRunActionMutationOptions,
   ciRunQueryOptions,
   isCiSignInError,
   type CiRunAnswer,
 } from "../../lib/ciReactQuery";
 import { openExternalUrl } from "../../lib/externalLinks";
+import { cn } from "../../lib/utils";
 import { handoffPastes } from "../pull-requests/pullRequestHandoffs.logic";
 import {
   BackToListButton,
@@ -27,6 +29,7 @@ import { Skeleton } from "../ui/skeleton";
 import { CiJobs } from "./CiJobs";
 import { CiSignIn } from "./CiSignIn";
 import {
+  CI_STATUS_WORDS,
   ciDetailStatusText,
   ciFailedStep,
   ciRunPlace,
@@ -34,8 +37,9 @@ import {
   isCiLive,
   type CiRepositoryEntry,
 } from "./ci.logic";
+import { ciRunLabel, type CiChange } from "./ciChanges.logic";
 import { buildCiFailureHandoff } from "./ciHandoff.logic";
-import { CiElapsed, CiStatusGlyph } from "./ciPresentation";
+import { CiElapsed, CiJobBar, CiStatusGlyph } from "./ciPresentation";
 
 /** The frame around whatever stands beside the list: the way out, then a scrolling column. */
 export function CiPanelFrame({
@@ -82,6 +86,8 @@ export function CiRunPanel({
   runId,
   justStarted,
   autoFocusTitle,
+  change,
+  onSelectRun,
   onClose,
 }: {
   readonly repository: CiRepositoryEntry;
@@ -91,6 +97,9 @@ export function CiRunPanel({
   readonly justStarted: boolean;
   /** Opened by a press, so the cursor follows it here. */
   readonly autoFocusTitle: boolean;
+  /** What the run belongs to, when the list has it: its other runs are a press away. */
+  readonly change: CiChange | null;
+  readonly onSelectRun: (runId: string) => void;
   readonly onClose: () => void;
 }) {
   const [request, setRequest] = useState<CiActionRequest | null>(null);
@@ -112,6 +121,15 @@ export function CiRunPanel({
       actions={<OpenOnGitHubButton url={url} />}
       onClose={onClose}
     >
+      {change && change.runs.length + change.earlier.length > 1 ? (
+        <CiRunSwitcher
+          change={change}
+          runId={runId}
+          // The open run is read more often than the list.
+          status={answer.data?.run.status ?? null}
+          onSelect={onSelectRun}
+        />
+      ) : null}
       {answer.data ? (
         <CiRunBody
           repository={repository}
@@ -141,6 +159,69 @@ export function CiRunPanel({
         <CiRunSkeleton label={justStarted ? "Starting run" : "Loading run"} />
       )}
     </CiPanelFrame>
+  );
+}
+
+/** The runs of one change side by side, and the ones newer runs replaced on request. */
+function CiRunSwitcher({
+  change,
+  runId,
+  status,
+  onSelect,
+}: {
+  readonly change: CiChange;
+  readonly runId: string;
+  readonly status: CiStatus | null;
+  readonly onSelect: (runId: string) => void;
+}) {
+  const { runs, earlier } = change;
+  const [opensEarlier, setOpensEarlier] = useState(false);
+  // The run on screen is never folded away.
+  const showsEarlier = opensEarlier || earlier.some((run) => run.id === runId);
+  return (
+    <nav aria-label="Runs of this change" className="mb-3 flex flex-wrap items-center gap-1 -ms-2">
+      {(showsEarlier ? [...runs, ...earlier] : runs).map((run) => {
+        const isOpen = run.id === runId;
+        return (
+          <button
+            key={run.id}
+            type="button"
+            className={cn(
+              "flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors select-none focus-ring pointer-coarse:py-1.5",
+              isOpen
+                ? "bg-accent text-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+            aria-current={isOpen ? "true" : undefined}
+            aria-label={[
+              ciRunLabel(run),
+              ...(earlier.includes(run) ? [`commit ${run.commitSha.slice(0, 7)}`] : []),
+              CI_STATUS_WORDS[isOpen && status ? status : run.status].toLowerCase(),
+            ].join(", ")}
+            onClick={() => {
+              if (!isOpen) onSelect(run.id);
+            }}
+          >
+            <CiStatusGlyph status={isOpen && status ? status : run.status} size="step" />
+            <span className="truncate">{ciRunLabel(run)}</span>
+            {earlier.includes(run) ? (
+              <span className="shrink-0 font-mono text-muted-foreground">
+                {run.commitSha.slice(0, 7)}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+      {earlier.length > 0 && !showsEarlier ? (
+        <button
+          type="button"
+          className="cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors select-none hover:bg-muted hover:text-foreground focus-ring pointer-coarse:py-1.5"
+          onClick={() => setOpensEarlier(true)}
+        >
+          {earlier.length === 1 ? "1 earlier run" : `${earlier.length} earlier runs`}
+        </button>
+      ) : null}
+    </nav>
   );
 }
 
@@ -198,15 +279,18 @@ function CiRunBody({
   }, [autoFocusTitle]);
 
   const isDone = request !== null && isActionDone(request, answer);
+  const queryClient = useQueryClient();
   useEffect(() => {
     if (request === null) return;
     if (isDone) {
       onRequestChange(null);
+      // The lists read themselves again, but not a workflow's further past.
+      void queryClient.invalidateQueries({ queryKey: ciQueryKeys.histories(repository.key) });
       return;
     }
     const timer = setTimeout(() => onRequestChange(null), ACTION_WAIT_MS);
     return () => clearTimeout(timer);
-  }, [isDone, onRequestChange, request]);
+  }, [isDone, onRequestChange, queryClient, repository.key, request]);
 
   return (
     <>
@@ -230,7 +314,10 @@ function CiRunBody({
         ))}
       </p>
       <p className="mt-3 flex items-start gap-2 text-sm">
-        <CiStatusGlyph status={run.status} />
+        {/* The words beside it say the status already. */}
+        <span aria-hidden className="contents">
+          <CiStatusGlyph status={run.status} />
+        </span>
         <span className="min-w-0">
           <span role="status">{ciDetailStatusText(answer)}</span>
           {run.status === "running" ? (
@@ -243,6 +330,11 @@ function CiRunBody({
           ) : null}
         </span>
       </p>
+      {run.status === "running" && jobs.length > 0 ? (
+        <div className="mt-2.5 max-w-md">
+          <CiJobBar statuses={jobs.map((job) => job.status)} />
+        </div>
+      ) : null}
       <CiRunActions
         repository={repository}
         answer={answer}

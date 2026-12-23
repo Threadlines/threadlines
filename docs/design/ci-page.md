@@ -8,14 +8,22 @@ now; the server side sits behind a provider so GitLab and others can follow.
 
 ## What the user can do
 
-1. See runs from every GitHub project on every connected computer, newest first, with
-   what is running at the top. Tabs: All, Pull requests, Main and releases. A project
-   filter when there is more than one repository.
-2. Open a run: each job, its current step, timers, and the failed step's log.
+1. See what changed in every GitHub project on every connected computer, one row per
+   change: a pull request keeps one row from its first check through the merge queue to
+   main. What runs now is at the top with a bar of its jobs and the time it probably has
+   left. The rest is listed by day. A failed row says which workflow stopped at which step.
+   Tabs: All, Pull requests, Main and releases. A project filter when there is more than
+   one repository.
+   Between the two, one line per workflow says how main and the releases are doing, with
+   its latest runs as bars, as tall as each one took. Pointing at a bar tells about that run.
+2. Open a run: each job, its current step, timers, when each job ran within the run, and
+   the failed step's log. The change's other runs are one press away above the title.
 3. Cancel a run, re-run failed jobs, re-run all jobs, open it on GitHub.
 4. Run a workflow: every workflow with a `workflow_dispatch` trigger, with a form made
    from its own inputs (choice, boolean, string, number, environment) and a branch.
-   Afterwards the new run opens.
+   Afterwards the new run opens. A workflow somebody started by hand before has a Run
+   button on its line. It opens the same form and picks the list option its title names,
+   so the stable line starts at "stable". It never starts anything by itself.
 5. Hand a failed job to an agent: a draft in a new thread with the run, the step and
    the end of the log, quoted as untrusted text. Nothing is sent.
 6. Open a failed check inside a pull request and read the same steps and log there.
@@ -76,6 +84,14 @@ takes one jobs read for each live run and each of the newest failed ones. Jobs a
 once the whole run is finished. Before that a job list can still grow, also when every job
 in it is done.
 
+`ci.runs` with a `workflowId` is one workflow's history, without steps. It reads the default
+branch, and when that has no second page it also reads without a branch, because a release by
+tag is on none. An older server ignores the field and answers with every workflow's runs, so
+the client filters them.
+
+GitHub cuts a run's title at 72 characters. When the commit's own title continues it, that one
+is used, because the pull request's number is at its end.
+
 A log longer than 2 MB is read from its end by an explicit byte range, so a noisy install
 step cannot push the failure out of what we read. When the step asked for is before that
 part, the page says so and links to GitHub.
@@ -95,7 +111,13 @@ is recorded about it is deleted. The user's switch stays.
 - The page reads each repository on its own: every 10 s while one of its runs is live, 60 s
   otherwise, nothing while the window is hidden. Both stretch with the number of
   repositories, and a repository without a recent run is read every 5 minutes.
-- An open live run is read every 6 s.
+- An open live run is read every 6 s. On a phone the list behind it is read too, but only its
+  own repository's, for the change's other runs.
+- The workflow lines need more than the list has. The All tab reads each repository's list of
+  main and releases every 5 minutes, and the page reads the history of the workflows on show
+  (usually 4 or 5, never more than 12 at a time, one or two requests each) every 15 minutes, or every 2
+  while one of its runs goes on. The lists bring in what is new. The Pull
+  requests tab reads neither.
 - The server counts every CI request over the last hour, per host, and keeps answers longer
   as the count grows (8 s, then 30 s above 1,000, then 90 s above 2,000), whatever clients
   ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a
@@ -154,9 +176,28 @@ is recorded about it is deleted. The user's switch stays.
   side, detail over the list on a phone, as Pull Requests does.
 - Files under `apps/web/src/components/ci/`. `CiJobs` (jobs, steps, log) is shared with the
   pull request panel.
-- Quiet passing runs fold into one line: under a minute, not started by hand, and either not
-  about code (an issue, a comment, a schedule) or much shorter than that workflow usually
-  takes, which means it had nothing to do.
+- Runs belong to one change (`ciChanges.logic.ts`) when they share a commit or a pull request
+  number. GitHub drops the number from a pull request's own runs once it is merged, and never
+  gives it for a fork's. Those checks go to what landed next from their branch, found by its
+  title or by the branch a merge commit names, or else stay together by branch and title.
+  A branch counts with its owner, because two forks can both call theirs `patch-1`. When two
+  branches fit what landed, neither is joined: two rows are better than a failure on the wrong
+  one. A release tag is a row of its own, and so is what a person, a clock or an issue
+  started: it only borrows main's newest commit.
+- A row counts the newest run of each workflow at each stage, by when the run was made, so
+  starting an old one again does not make it the newest. What a newer run replaced is behind
+  "N earlier runs" in the detail, and does not count as seen for the failure dot.
+- Workflow lines (`ciOverview.logic.ts`) are split by title, without version numbers and
+  dates, because Desktop Release does both the nightly and the stable release. A workflow with
+  more than three titles is one line. Scheduled runs that only look whether there is something
+  to do get none, nor does a workflow that last ran over 30 days ago. Four are shown, broken
+  ones first; the rest are behind "N more".
+- The time left is the middle one of the last nine passing runs of the same kind. With fewer
+  than three, or once a run takes longer than that, nothing is said.
+- Quick passing runs fold into one line: under a minute and not about code (an issue, a
+  comment, a label, a schedule).
+- Only a running dot moves, with a slow glow. Bars and rows stay still. A run that has not
+  started is the same dot as an empty ring.
 - Timers count from the server's reading, so a wrong clock on the phone does not show.
 - The page and the alert code load lazily: main sits near the 920,000 B startup budget.
 

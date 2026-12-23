@@ -24,11 +24,13 @@ import { Skeleton } from "../ui/skeleton";
 import {
   ciFailedStep,
   ciJobStatusLine,
+  ciJobSpans,
   ciJobTimeText,
   ciJobsOpenAtStart,
   isCiFailed,
   isCiLive,
   splitCiJobs,
+  type CiJobSpan,
   type CiSource,
 } from "./ci.logic";
 import {
@@ -37,6 +39,7 @@ import {
   CI_TIME_CLASS,
   CiElapsed,
   CiStatusGlyph,
+  ciFillClass,
 } from "./ciPresentation";
 
 /**
@@ -75,6 +78,7 @@ export function CiJobs({
   }
 
   const { shown, passed } = splitCiJobs(detail);
+  const spans = ciJobSpans(jobs, detail.readAt);
   const source = { environmentId, repository };
   const renderJob = (job: CiJob) => (
     <CiJobRow
@@ -82,12 +86,14 @@ export function CiJobs({
       source={source}
       runId={run.id}
       job={job}
+      span={spans?.get(job.id) ?? null}
+      hasTimeline={spans !== null}
       open={openById[job.id] === true}
       onOpenChange={(open) => setOpenById({ ...openById, [job.id]: open })}
     />
   );
   return (
-    <div className="flex flex-col divide-y divide-border/50" data-testid="ci-jobs">
+    <div className="@container flex flex-col divide-y divide-border/50" data-testid="ci-jobs">
       {shown.map(renderJob)}
       {passed.length > 0 ? (
         <div>
@@ -116,12 +122,17 @@ function CiJobRow({
   source,
   runId,
   job,
+  span,
+  hasTimeline,
   open,
   onOpenChange,
 }: {
   readonly source: CiSource;
   readonly runId: string;
   readonly job: CiJob;
+  /** Null for a job that has not run. */
+  readonly span: CiJobSpan | null;
+  readonly hasTimeline: boolean;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
@@ -135,7 +146,12 @@ function CiJobRow({
           <span className="text-xs wrap-anywhere text-muted-foreground">{statusLine}</span>
         ) : null}
       </span>
-      <CiItemTime environmentId={source.environmentId} item={job} />
+      {hasTimeline ? <CiJobTimeline span={span} status={job.status} /> : null}
+      <CiItemTime
+        environmentId={source.environmentId}
+        item={job}
+        className={hasTimeline ? "@lg:w-16 @lg:text-right" : undefined}
+      />
     </>
   );
   const rowClass = "-mx-2 flex w-[calc(100%+1rem)] items-start gap-2.5 px-2 py-2.5 text-left";
@@ -169,10 +185,36 @@ function CiJobRow({
   );
 }
 
+/** When a job ran within its run, so the one that held the others up stands out. */
+function CiJobTimeline({
+  span,
+  status,
+}: {
+  readonly span: CiJobSpan | null;
+  readonly status: CiJob["status"];
+}) {
+  return (
+    <span
+      aria-hidden
+      className="relative mt-2 hidden h-1 w-2/5 shrink-0 rounded-full bg-muted-foreground/10 @lg:block"
+      data-testid="ci-job-timeline"
+    >
+      {span ? (
+        <span
+          className={cn("absolute inset-y-0 min-w-1 rounded-full", ciFillClass(status))}
+          style={{ left: `${span.start * 100}%`, width: `${span.length * 100}%` }}
+        />
+      ) : null}
+    </span>
+  );
+}
+
 function CiItemTime({
   environmentId,
   item,
+  className,
 }: {
+  readonly className?: string | undefined;
   readonly environmentId: EnvironmentId;
   readonly item: Pick<CiJob, "status" | "startedAt" | "completedAt">;
 }) {
@@ -182,6 +224,7 @@ function CiItemTime({
         CI_TIME_CLASS,
         // A word such as "Skipped" stands here in place of a time.
         ["queued", "waiting", "cancelled", "skipped"].includes(item.status) && "font-sans",
+        className,
       )}
     >
       {item.status === "running" && item.startedAt ? (
@@ -259,7 +302,7 @@ function CiStepRow({
   const isRunning = step.status === "running";
   const content = (
     <>
-      <CiStatusGlyph status={step.status} className="size-3.5" />
+      <CiStatusGlyph status={step.status} size="step" />
       <span
         className={cn(
           "min-w-0 flex-1 text-xs leading-5 wrap-anywhere",

@@ -4,12 +4,16 @@ import { PlayIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useIsMobile, useMediaQuery } from "../../hooks/useMediaQuery";
+import { useSharedAgeTick } from "../../hooks/useSharedTimeTick";
 import { markCiFailuresSeen, useCiFailures } from "../../lib/ciAlerts";
 import {
   ciErrorText,
+  ciQueryKeys,
   ciRunsQueryOptions,
+  ciWorkflowHistoryQueryOptions,
   isCiSignInError,
   useCiRepositories,
+  type CiRunsAnswer,
 } from "../../lib/ciReactQuery";
 import { usePageAttended } from "../../lib/pageAttention";
 import { cn } from "../../lib/utils";
@@ -24,8 +28,11 @@ import { CiAlertsMenu } from "./CiAlertsMenu";
 import { CiRunList, CiRunListSkeleton } from "./CiRunList";
 import { CiPanelFrame, CiRunPanel, CiRunSkeleton } from "./CiRunPanel";
 import { CiSignIn } from "./CiSignIn";
-import { CiWorkflowsPanel } from "./CiWorkflowsPanel";
-import { ciRepositoryLabels, type CiRunRow } from "./ci.logic";
+import { CiWorkflowOverview, CiWorkflowOverviewSkeleton } from "./CiWorkflowOverview";
+import { CiWorkflowsPanel, type CiStartWith } from "./CiWorkflowsPanel";
+import { ciRepositoryLabels, newestCiRows, type CiRunRow } from "./ci.logic";
+import { ciChangeHasRun, toCiChanges, type CiChange } from "./ciChanges.logic";
+import { ciTracks, pickCiTracks } from "./ciOverview.logic";
 import { ciRepositoryKey, type CiRunSelection } from "./ciRoute.logic";
 
 const TABS = [
@@ -38,6 +45,8 @@ const LIST_PANEL_ID = "ci-list";
 const ALL_PROJECTS = "";
 /** How long the list says a workflow started, when it can't open the run itself. */
 const STARTED_NOTE_MS = 30_000;
+/** Each workflow's past is a read of its own, so a page full of projects stops here. */
+const MAX_HISTORIES = 12;
 
 /** The GitHub Actions runs of every project on every connected computer. */
 export function CiView({
@@ -79,6 +88,7 @@ export function CiView({
   const [older, setOlder] = useState({ pagesFor, pages: 1 });
   const pages = older.pagesFor === pagesFor && shown.length === 1 ? older.pages : 1;
 
+  const selectionKey = selection ? ciRepositoryKey(selection) : null;
   const results = useQueries({
     queries: shown.map((repository) =>
       ciRunsQueryOptions({
@@ -86,19 +96,95 @@ export function CiView({
         filter,
         pages,
         repositoryCount: shown.length,
-        enabled: listShown,
+        // An open run names the others of its change, which come from here too.
+        enabled: listShown || repository.key === selectionKey,
         queryClient,
       }),
     ),
   });
-  const rows: readonly CiRunRow[] = shown.flatMap(({ key }, index) => {
-    const answer = results[index]?.data;
-    return (answer?.runs ?? []).map((run) => ({
-      repositoryKey: key,
-      environmentId: answer!.source.environmentId,
-      run,
-    }));
+  const rowsOf = (
+    entries: readonly { readonly key: string }[],
+    answers: readonly { readonly data?: CiRunsAnswer | undefined }[],
+  ): readonly CiRunRow[] =>
+    entries.flatMap(({ key }, index) => {
+      const answer = answers[index]?.data;
+      return (answer?.runs ?? []).map((run) => ({
+        repositoryKey: key,
+        environmentId: answer!.source.environmentId,
+        run,
+      }));
+    });
+  const rows = rowsOf(shown, results);
+  const changes = toCiChanges(rows);
+
+  // The workflows' lines: main's own list, then each workflow's further past.
+  const hasOverview = filter !== "pull-requests";
+  const mainResults = useQueries({
+    queries: (filter === "all" ? shown : []).map((repository) =>
+      ciRunsQueryOptions({
+        repository,
+        filter: "main",
+        pages: 1,
+        repositoryCount: shown.length,
+        enabled: listShown,
+        isOverview: true,
+        queryClient,
+      }),
+    ),
   });
+  const recentRows = [...rowsOf(shown, mainResults), ...rows];
+  const nowMs = useSharedAgeTick(60_000);
+  const [showsAllTracks, setShowsAllTracks] = useState(false);
+  // Which lines there are is settled once every list has answered, or each
+  // answer would bring other workflows on top and read their past too.
+  const isOverviewPending =
+    hasOverview && pages === 1 && [...mainResults, ...results].some((result) => !result.isFetched);
+  const recentTracks =
+    hasOverview && !isOverviewPending ? ciTracks(newestCiRows(recentRows), nowMs) : [];
+  const tracked = [
+    ...new Map(
+      (showsAllTracks ? recentTracks : pickCiTracks(recentTracks)).map(
+        ({ repositoryKey, workflowId }) => [
+          `${repositoryKey}/${workflowId}`,
+          { key: repositoryKey, workflowId },
+        ],
+      ),
+    ).values(),
+  ].slice(0, MAX_HISTORIES);
+  const histories = useQueries({
+    queries: tracked.map(({ key, workflowId }) => ({
+      ...ciWorkflowHistoryQueryOptions({
+        repository: repositories.find((entry) => entry.key === key)!,
+        workflowId,
+      }),
+      enabled: listShown,
+    })),
+  });
+  // The lists come last: only they say how far a run is.
+  const pastRows = newestCiRows([...rowsOf(tracked, histories), ...recentRows]);
+  const tracks = hasOverview ? ciTracks(pastRows, nowMs) : [];
+  // The open run's change as its row has it. A bar's run can be too old for the
+  // list, and another tab can leave it out: then from all that is known here.
+  const openRepository = shown.filter((entry) => entry.key === selectionKey);
+  const knownRows = (): readonly CiRunRow[] => [
+    ...TABS.flatMap((tab) =>
+      rowsOf(
+        openRepository,
+        openRepository.map(({ key }) => ({
+          data: queryClient.getQueryData<CiRunsAnswer>(ciQueryKeys.runs(key, tab.filter, 1)),
+        })),
+      ),
+    ),
+    ...pastRows.filter((row) => row.repositoryKey === selectionKey),
+  ];
+  const isOpenChange = (change: CiChange) =>
+    selection !== null && ciChangeHasRun(change, selectionKey!, selection.runId);
+  const openChange =
+    selection === null
+      ? null
+      : (changes.find(isOpenChange) ??
+        toCiChanges(newestCiRows(knownRows())).find(isOpenChange) ??
+        null);
   const runFailures = shown.flatMap((repository, index) => {
     const error = results[index]?.error;
     return error ? [{ repository, error }] : [];
@@ -114,6 +200,8 @@ export function CiView({
   const [pressedRunId, setPressedRunId] = useState<string | null>(null);
   const [startedRunId, setStartedRunId] = useState<string | null>(null);
   const [startedName, setStartedName] = useState<string | null>(null);
+  /** The workflow whose own Run button opened the form. */
+  const [startWith, setStartWith] = useState<CiStartWith | null>(null);
   useEffect(() => {
     if (startedName === null) return;
     const timer = setTimeout(() => setStartedName(null), STARTED_NOTE_MS);
@@ -163,14 +251,18 @@ export function CiView({
   }, [hasDetail]);
 
   // Looking at a failure, open or in the list, is what takes its dot away.
-  const selectionKey = selection ? ciRepositoryKey(selection) : null;
   const seenNow = useCiFailures()
     .filter((failure) => {
       if (failure.seen || !attended) return false;
       const key = ciRepositoryKey(failure);
       return (
         (selection !== null && key === selectionKey && failure.runId === selection.runId) ||
-        (listShown && rows.some((row) => row.repositoryKey === key && row.run.id === failure.runId))
+        // One behind a newer run of its workflow is not on screen.
+        (listShown &&
+          changes.some(
+            (change) =>
+              change.repositoryKey === key && change.runs.some((run) => run.id === failure.runId),
+          ))
       );
     })
     .map((failure) => failure.id)
@@ -184,7 +276,7 @@ export function CiView({
     for (const result of results) if (result.isError) void result.refetch();
   };
   const lastRunAt = new Map<string, string>();
-  for (const { run } of rows) {
+  for (const { run } of pastRows) {
     const known = lastRunAt.get(run.workflowId);
     if (known === undefined || run.updatedAt > known) lastRunAt.set(run.workflowId, run.updatedAt);
   }
@@ -199,6 +291,18 @@ export function CiView({
     isUnavailable &&
     runFailures.length > 0 &&
     runFailures.every(({ error }) => isCiSignInError(error));
+
+  const openRun = (repositoryKey: string, runId: string) => {
+    const repository = repositories.find((entry) => entry.key === repositoryKey);
+    if (!repository) return;
+    setPressedRunId(runId);
+    onSelectionChange({ host: repository.host, repository: repository.repository, runId });
+  };
+  const openStart = (like: CiStartWith | null) => {
+    setStartedName(null);
+    setStartWith(like);
+    onStartingChange(true);
+  };
 
   const body = (() => {
     if (environments.length === 0) {
@@ -234,20 +338,12 @@ export function CiView({
     const [only] = results;
     return (
       <CiRunList
-        rows={rows}
+        changes={changes}
+        pastRows={pastRows}
         repositoryLabels={labels}
         showsRepository={shown.length > 1}
-        selectedRow={selection ? { repositoryKey: selectionKey!, runId: selection.runId } : null}
-        onSelect={({ repositoryKey, run }) => {
-          const repository = repositories.find((entry) => entry.key === repositoryKey);
-          if (!repository) return;
-          setPressedRunId(run.id);
-          onSelectionChange({
-            host: repository.host,
-            repository: repository.repository,
-            runId: run.id,
-          });
-        }}
+        selectedRun={selection ? { repositoryKey: selectionKey!, runId: selection.runId } : null}
+        onSelect={openRun}
         older={
           shown.length === 1 &&
           (only?.data?.hasMore === true || (pages > 1 && only?.isPlaceholderData))
@@ -257,7 +353,26 @@ export function CiView({
               }
             : null
         }
-      />
+      >
+        {isOverviewPending ? (
+          <CiWorkflowOverviewSkeleton />
+        ) : tracks.length > 0 ? (
+          <CiWorkflowOverview
+            tracks={tracks}
+            repositoryLabels={labels}
+            showsRepository={shown.length > 1}
+            canStart={(key) =>
+              results[shown.findIndex((entry) => entry.key === key)]?.data?.access.canWrite === true
+            }
+            showsAll={showsAllTracks}
+            onShowsAllChange={setShowsAllTracks}
+            onOpenRun={openRun}
+            onStart={({ repositoryKey, workflowId, runs }) =>
+              openStart({ repositoryKey, workflowId, title: runs[0]!.title })
+            }
+          />
+        ) : null}
+      </CiRunList>
     );
   })();
 
@@ -269,10 +384,7 @@ export function CiView({
           variant="outline"
           size="sm"
           data-testid="ci-start-open"
-          onClick={() => {
-            setStartedName(null);
-            onStartingChange(true);
-          }}
+          onClick={() => openStart(null)}
         >
           <PlayIcon className="size-3.5" />
           Run a workflow
@@ -398,9 +510,11 @@ export function CiView({
                   </p>
                 ) : (
                   <CiWorkflowsPanel
+                    key={startWith ? `${startWith.workflowId} ${startWith.title}` : ""}
                     repositories={startable}
                     repositoryLabels={labels}
-                    initialRepositoryKey={chosen?.key ?? null}
+                    initialRepositoryKey={startWith?.repositoryKey ?? chosen?.key ?? null}
+                    startWith={startWith}
                     lastRunAt={lastRunAt}
                     onStarted={({ repository, workflowName, runId }) => {
                       if (runId === null) {
@@ -428,6 +542,8 @@ export function CiView({
                 isUnsure={environments.length === 0 || failures.length > 0}
                 justStarted={selection.runId === startedRunId}
                 autoFocusTitle={selection.runId === pressedRunId}
+                change={openChange}
+                onSelectRun={(runId) => openRun(selectionKey!, runId)}
                 onClose={closeDetail}
               />
             ) : null}
@@ -451,7 +567,7 @@ function CiSelectedRun({
   readonly isPending: boolean;
   /** A computer that may have the repository can't be asked now. */
   readonly isUnsure: boolean;
-} & Pick<Parameters<typeof CiRunPanel>[0], "justStarted" | "autoFocusTitle" | "onClose">) {
+} & Omit<Parameters<typeof CiRunPanel>[0], "repository" | "repositoryName" | "runId">) {
   if (repository) {
     return (
       <CiRunPanel

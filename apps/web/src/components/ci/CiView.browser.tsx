@@ -1,6 +1,12 @@
 import "../../index.css";
 
-import { CiServiceError, type CiRunsInput, type CiWorkflow } from "@threadlines/contracts";
+import {
+  CiServiceError,
+  type CiRun,
+  type CiRunInput,
+  type CiRunsInput,
+  type CiWorkflow,
+} from "@threadlines/contracts";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -120,6 +126,86 @@ describe("CiView", () => {
     await userEvent.click(page.getByRole("button", { name: "Show more" }));
     await expect.element(log.getByText("line 20", { exact: true })).toBeInTheDocument();
     await expect.element(page.getByText("Open log on GitHub")).toBeInTheDocument();
+  });
+
+  it("shows a pull request's runs as one row, and moves between them once open", async () => {
+    const run = (overrides: Partial<CiRun>) =>
+      makeRun({ kind: "pull-request", event: "pull_request", pullRequestNumber: 7, ...overrides });
+    const runs = [
+      run({ id: "1", status: "running", progress: { done: 1, total: 3, step: null } }),
+      run({ id: "2", workflowId: "11", workflowName: "CodeQL" }),
+    ];
+    const ci = makeCiApi({
+      runs: vi.fn(async () => ({ access: ACCESS, runs, hasMore: false, readAt: ago(0) })),
+      run: vi.fn(async ({ runId }: CiRunInput) => ({
+        access: ACCESS,
+        run: runs.find(({ id }) => id === runId)!,
+        jobs: [makeJob({ name: runId === "1" ? "Unit tests" : "Analyze" })],
+        readAt: ago(0),
+      })),
+    });
+    rendered = await renderCiView(ci);
+    await expect.element(page.getByText("1 of 3 jobs done")).toBeVisible();
+    expect(page.getByTestId("ci-run-row").all()).toHaveLength(1);
+
+    // The row opens the run that is still going; the other one is a press away.
+    await userEvent.click(page.getByTestId("ci-run-row"));
+    await expect.element(page.getByText("Unit tests")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "CodeQL, passed" }));
+    await expect.element(page.getByText("Analyze")).toBeVisible();
+  });
+
+  it("opens an older run from its bar with the keyboard", async () => {
+    const runs = [
+      makeRun({ id: "2", commitSha: "b".repeat(40), createdAt: ago(900) }),
+      makeRun({ id: "1", status: "failure", createdAt: ago(9_000) }),
+    ];
+    const ci = makeCiApi({
+      runs: vi.fn(async () => ({ access: ACCESS, runs, hasMore: false, readAt: ago(0) })),
+    });
+    rendered = await renderCiView(ci);
+    const bars = page.getByRole("group", { name: "Latest runs of CI on main" });
+    const newest = bars.getByRole("button", { name: /^Passed/u });
+    await expect.element(newest).toBeInTheDocument();
+    newest.element().focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect.element(bars.getByRole("button", { name: /^Failed/u })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() =>
+      expect(ci.run).toHaveBeenCalledWith(expect.objectContaining({ runId: "1" })),
+    );
+  });
+
+  it("starts a workflow from its line with that line's own choices", async () => {
+    const release = (id: string, title: string) =>
+      makeRun({
+        id,
+        title,
+        workflowId: RELEASE.id,
+        workflowName: RELEASE.name,
+        event: "workflow_dispatch",
+      });
+    const ci = makeCiApi({
+      runs: vi.fn(async () => ({
+        access: ACCESS,
+        runs: [release("1", "Desktop Release nightly"), release("2", "Desktop Release stable")],
+        hasMore: false,
+        readAt: ago(0),
+      })),
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("button", { name: "Run Desktop Release stable" }));
+    await expect
+      .element(page.getByRole("combobox", { name: "Channel" }))
+      .toMatchTextContent("stable");
+    // It only fills in the form: a stable release still takes both presses.
+    expect(ci.dispatch).not.toHaveBeenCalled();
+    await userEvent.click(page.getByRole("button", { name: "Run on main" }));
+    await expect
+      .element(page.getByRole("button", { name: "Publish stable release" }))
+      .toBeVisible();
+    expect(ci.dispatch).not.toHaveBeenCalled();
   });
 
   it("starts a workflow once with exactly what was chosen, and opens its run", async () => {

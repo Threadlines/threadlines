@@ -154,7 +154,11 @@ describe("CiService", () => {
       const service = yield* CiService;
       const { runs } = yield* service.runs({ ...REF, filter: "all" });
       expect(runs.map(({ id, progress, failure }) => ({ id, progress, failure }))).toEqual([
-        { id: "1", progress: { done: 1, total: 2, step: "Test" }, failure: undefined },
+        {
+          id: "1",
+          progress: { done: 1, total: 2, step: "Test", failed: 0, running: 1 },
+          failure: undefined,
+        },
         { id: "2", progress: undefined, failure: { job: "Lint", step: "Lint" } },
         { id: "3", progress: undefined, failure: undefined },
       ]);
@@ -221,6 +225,45 @@ describe("CiService", () => {
               ),
               hasMore: false,
             }),
+        }),
+      ),
+    );
+  });
+
+  it.effect("reads one workflow's history on main, and by tag when main has little", () => {
+    const asked: CiRunsQuery[] = [];
+    return Effect.gen(function* () {
+      const service = yield* CiService;
+      const history = (workflowId: string) =>
+        service
+          .runs({ ...REF, filter: "main", workflowId })
+          .pipe(Effect.map(({ runs }) => runs.map(({ id }) => id)));
+      expect(yield* history("7")).toEqual(["1"]);
+      expect(yield* history("8")).toEqual(["2"]);
+      expect(asked.map(({ workflowId, branch }) => [workflowId, branch])).toEqual([
+        ["7", "main"],
+        ["8", "main"],
+        ["8", undefined],
+      ]);
+    }).pipe(
+      Effect.provide(
+        setup({
+          listRuns: (_repository, _access, query: CiRunsQuery) => {
+            asked.push(query);
+            if (query.workflowId === "7") {
+              return Effect.succeed({ runs: [run({ status: "failure" })], hasMore: true });
+            }
+            return Effect.succeed({
+              runs:
+                query.branch === undefined
+                  ? [
+                      run({ id: "2", kind: "release", branch: "v2.0.0" }),
+                      run({ id: "3", kind: "pull-request", event: "pull_request" }),
+                    ]
+                  : [],
+              hasMore: false,
+            });
+          },
         }),
       ),
     );

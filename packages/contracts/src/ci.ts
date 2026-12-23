@@ -92,6 +92,11 @@ export const CiRun = Schema.Struct({
   kind: CiRunKind,
   status: CiStatus,
   branch: Schema.NullOr(TrimmedNonEmptyString),
+  /**
+   * The repository the branch is in: a fork's own name for its pull request.
+   * Absent from older servers, and once a fork is deleted.
+   */
+  headRepository: Schema.optionalKey(TrimmedNonEmptyString),
   commitSha: TrimmedNonEmptyString,
   actor: Schema.NullOr(CiActor),
   /** The pull request it ran for, including one in the merge queue. */
@@ -111,6 +116,9 @@ export const CiRun = Schema.Struct({
       total: NonNegativeInt,
       /** The step in progress, while exactly one job is running. */
       step: Schema.NullOr(TrimmedNonEmptyString),
+      /** How many of `done` failed, and how many jobs run now. Absent from older servers. */
+      failed: Schema.optionalKey(NonNegativeInt),
+      running: Schema.optionalKey(NonNegativeInt),
     }),
   ),
   /** The first failed job and its step. Absent when nothing failed or the jobs were not read. */
@@ -129,6 +137,11 @@ export type CiRunsFilter = typeof CiRunsFilter.Type;
 export const CiRunsInput = Schema.Struct({
   ...CiRepositoryRef.fields,
   filter: CiRunsFilter,
+  /**
+   * Only this workflow's runs, without `progress` and `failure`. An older server
+   * doesn't know it and answers with every workflow's.
+   */
+  workflowId: Schema.optionalKey(CiId),
   /** Starts at 1. */
   page: Schema.optionalKey(PositiveInt),
 });
