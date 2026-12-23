@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  type ModelSelection,
   OutsideAgentConnectionId,
   type OrchestrationThreadActivity,
   ProjectId,
