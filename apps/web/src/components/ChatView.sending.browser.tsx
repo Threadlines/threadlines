@@ -1,6 +1,7 @@
 import {
   ORCHESTRATION_WS_METHODS,
   CommandId,
+  EventId,
   SideTurnId,
   OrchestrationDispatchCommandError,
   MessageId,
@@ -933,6 +934,105 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             },
           }),
         );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  // Each row: what the message box had picked before the chat moved to its backup.
+  it.each([
+    { box: "no pick", drafted: null },
+    { box: "the first account picked", drafted: "codex" },
+  ])(
+    "sends to the first account once a move is called off, with $box",
+    async ({ box, drafted }) => {
+      const first = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6-sol");
+      const backup = createModelSelection(ProviderInstanceId.make("backup"), "gpt-6-astra");
+      const base = createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("moved"),
+        targetText: "Earlier message",
+      });
+      const thread = base.threads[0]!;
+      const moved = {
+        ...thread.messages.find(({ role }) => role === "user")!,
+        id: MessageId.make(`moved-with-${box}`),
+        agentModels: {
+          primary: {
+            modelSelection: backup,
+            nameIndex: 1,
+            automaticSwitchFrom: first.instanceId,
+            automaticSwitchFromModel: first,
+          },
+        },
+      };
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, drafted ? first : null);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: (next) => {
+          withCodexModels(next);
+          const [codex] = next.serverConfig.providers;
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [
+              codex!,
+              {
+                ...codex!,
+                instanceId: backup.instanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                displayName: "Backup",
+              },
+            ],
+          };
+        },
+        snapshot: {
+          ...base,
+          threads: [
+            {
+              ...thread,
+              messages: [moved],
+              modelSelection: backup,
+              session: { ...thread.session!, providerInstanceId: backup.instanceId },
+            },
+          ],
+        },
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 2 }
+            : undefined,
+      });
+      try {
+        const picker = await waitForElement(
+          findComposerProviderModelPicker,
+          "Unable to find the composer's model picker.",
+        );
+        await vi.waitFor(() => expect(picker.textContent).toContain(backup.model));
+
+        // What Stop does on the server while the backup is starting.
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: fixture.snapshot.snapshotSequence + 1,
+            eventId: EventId.make("evt-move-called-off"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: NOW_ISO,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.meta-updated",
+            payload: { threadId: THREAD_ID, modelSelection: first, updatedAt: NOW_ISO },
+          },
+        });
+        await page.getByTestId("composer-editor").fill("Go on");
+        await userEvent.keyboard("{Enter}");
+
+        await vi.waitFor(() => {
+          expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+            modelSelection: first,
+          });
+        });
       } finally {
         await mounted.cleanup();
       }

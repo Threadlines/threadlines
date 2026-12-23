@@ -66,6 +66,8 @@ import {
   settleSetupTerminalReveal,
   goalSavesModelPick,
   automaticSwitchForDraft,
+  messagesWithoutCalledOffMove,
+  settledSessionInstanceId,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
@@ -820,6 +822,77 @@ describe("automaticSwitchForDraft", () => {
     );
 
     expect(moved?.instanceId).toBe(follows);
+  });
+});
+
+describe("a move to a backup that Stop called off", () => {
+  const first = { instanceId: ProviderInstanceId.make("first"), model: "m" };
+  const backup = { instanceId: ProviderInstanceId.make("backup"), model: "n" };
+  const asked: ChatMessage = {
+    id: MessageId.make("asked"),
+    role: "user",
+    text: "",
+    turnId: null,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    streaming: false,
+    agentModels: { primary: { modelSelection: first, nameIndex: 1 } },
+  };
+  const moved: ChatMessage = {
+    ...asked,
+    id: MessageId.make("moved"),
+    agentModels: {
+      primary: {
+        modelSelection: backup,
+        nameIndex: 1,
+        automaticSwitchFrom: first.instanceId,
+        automaticSwitchFromModel: first,
+      },
+    },
+  };
+  const request: ChatMessage = { ...asked, id: MessageId.make("request"), agentModels: {} };
+  /** The chat after `messages`, with its session still on the backup. */
+  const chat = (messages: ChatMessage[], modelSelection = first): Thread => ({
+    ...makeThread({
+      messages,
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: backup.instanceId,
+        status: "ready",
+        orchestrationStatus: "stopped",
+        createdAt: "2026-12-22T00:00:00.000Z",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      },
+    }),
+    modelSelection,
+  });
+
+  it.each([
+    { state: "was called off", thread: chat([asked, moved]), runsOn: undefined },
+    {
+      state: "was called off before another request arrived",
+      thread: chat([asked, moved, request]),
+      runsOn: undefined,
+    },
+    { state: "stands", thread: chat([asked, moved], backup), runsOn: backup.instanceId },
+    {
+      state: "came with the chat from another computer",
+      thread: chat([asked, { ...moved, imported: true }]),
+      runsOn: backup.instanceId,
+    },
+  ])(
+    "counts the backup's session as the chat's own only while the move stands: it $state",
+    (row) => {
+      expect(settledSessionInstanceId(row.thread)).toBe(row.runsOn);
+    },
+  );
+
+  it.each([
+    { chat: "a chat with earlier messages", messages: [asked, moved] },
+    { chat: "a new chat", messages: [moved] },
+  ])("gives the draft its pick back in $chat", ({ messages }) => {
+    const settled = messagesWithoutCalledOffMove(chat(messages));
+
+    expect(automaticSwitchForDraft(settled, backup, moved.id)).toEqual(first);
   });
 });
 

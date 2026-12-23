@@ -2029,6 +2029,38 @@ export function deriveProviderSendPreflight(input: {
   };
 }
 
+/** The latest message, once Stop or Cancel called off its move to a backup and the chat got its pick back. */
+function calledOffMove(thread: Pick<Thread, "messages" | "modelSelection">) {
+  // Another agent's message and a request still waiting carry no stamp of the chat's own agent.
+  const latest = thread.messages.findLast(
+    (message) =>
+      message.role === "user" && message.imported !== true && message.agentModels?.primary,
+  );
+  const left = latest?.agentModels?.primary?.automaticSwitchFromModel;
+  return left?.instanceId === thread.modelSelection.instanceId ? latest : undefined;
+}
+
+/** The account the chat's own session is on, unless the move that put it there was called off. */
+export function settledSessionInstanceId(
+  thread: Pick<Thread, "messages" | "modelSelection" | "session"> | null | undefined,
+): ProviderInstanceId | undefined {
+  const bound = ownAgentSession(thread)?.providerInstanceId;
+  const backup = thread && calledOffMove(thread)?.agentModels?.primary?.modelSelection;
+  return bound === backup?.instanceId ? undefined : bound;
+}
+
+/** The chat's messages for its draft to follow, where a called-off move counts as never sent. */
+export function messagesWithoutCalledOffMove(
+  thread: Pick<Thread, "messages" | "modelSelection">,
+): Thread["messages"] {
+  const undone = calledOffMove(thread);
+  return undone
+    ? thread.messages.map((message) =>
+        message === undone ? { ...message, notSent: true } : message,
+      )
+    : thread.messages;
+}
+
 /** The model a draft follows to when automatic switches, one after another, left its account. */
 export function automaticSwitchForDraft(
   messages: Thread["messages"],

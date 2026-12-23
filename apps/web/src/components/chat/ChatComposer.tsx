@@ -78,7 +78,11 @@ import {
   expandCollapsedComposerCursor,
   replaceTextRange,
 } from "../../composer-logic";
-import { deriveComposerSendState, desktopCapturedScreenshotToFile } from "../ChatView.logic";
+import {
+  deriveComposerSendState,
+  desktopCapturedScreenshotToFile,
+  settledSessionInstanceId,
+} from "../ChatView.logic";
 import {
   type ComposerAttachment,
   type DraftId,
@@ -925,6 +929,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // The model controls belong to the thread's own agent; in a room the session
   // slot may hold another agent's runtime.
   const ownSession = ownAgentSession(activeThread);
+  const sessionInstanceId = settledSessionInstanceId(activeThread);
   // The instance the composer targets and its agent, from one rule: the
   // user's unsaved pick, then the session's instance, then the thread's
   // saved one, each only while enabled (resolveComposerProviderSelection).
@@ -934,7 +939,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         entries: providerInstanceEntries,
         candidates: [
           composerDraft.activeProvider,
-          ownSession?.providerInstanceId,
+          sessionInstanceId,
           activeThreadModelSelection?.instanceId,
           // Only with nothing picked: a pick that is off gives way to the same
           // agent's other account first.
@@ -949,7 +954,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       lockedProvider,
       newThreadInstanceId,
       ownSession?.provider,
-      ownSession?.providerInstanceId,
+      sessionInstanceId,
       providerInstanceEntries,
     ],
   );

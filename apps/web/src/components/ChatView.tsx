@@ -527,6 +527,8 @@ import {
   PullRequestDialogState,
   buildModelHandoffConfirmCopy,
   classifyModelSwitch,
+  messagesWithoutCalledOffMove,
+  settledSessionInstanceId,
   threadHasStarted,
   cloneComposerAttachmentForRetry,
   deriveLockedProvider,
@@ -2333,7 +2335,7 @@ export default function ChatView(props: ChatViewProps) {
   // inputs, so the goal command and the composer agree. Like the composer it
   // takes no lock: the lock above only decides when switching agents needs
   // the handoff confirmation (classifyModelSwitch).
-  const ownSessionInstanceId = ownAgentSession(activeThread)?.providerInstanceId;
+  const ownSessionInstanceId = settledSessionInstanceId(activeThread);
   const ownSessionProvider = ownAgentSession(activeThread)?.provider;
   const selectedProviderSelection = useMemo(
     () =>
@@ -8819,22 +8821,26 @@ export default function ChatView(props: ChatViewProps) {
   );
   useEffect(() => {
     if (!activeThread || activeThread.session?.participantId) return;
-    const latestUser = activeThread.messages.findLast(
+    // Messages still loading say nothing about what the draft should follow.
+    if (activeThread.messages.length === 0) return;
+    const messages = messagesWithoutCalledOffMove(activeThread);
+    const latestId = messages.findLast(
       (message) => message.role === "user" && message.notSent !== true,
-    );
-    if (!latestUser) return;
+    )?.id;
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
     const followed = syncedAutoSwitchByThread.get(threadKey);
-    if (followed === latestUser.id) return;
+    if (followed === latestId) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
       const oldestKey = syncedAutoSwitchByThread.keys().next().value;
       if (oldestKey !== undefined) syncedAutoSwitchByThread.delete(oldestKey);
     }
-    syncedAutoSwitchByThread.set(threadKey, latestUser.id);
+    // A new chat whose only message was called off has none left to follow.
+    if (latestId) syncedAutoSwitchByThread.set(threadKey, latestId);
+    else syncedAutoSwitchByThread.delete(threadKey);
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
     const moved = automaticSwitchForDraft(
-      activeThread.messages,
+      messages,
       composerDraftActiveModelSelection(draft),
       followed,
     );
