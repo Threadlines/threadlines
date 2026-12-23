@@ -300,7 +300,7 @@ function WhatsNewLink() {
     <button
       type="button"
       className="font-medium text-foreground underline-offset-2 hover:underline focus-ring"
-      onClick={openWhatsNewDialog}
+      onClick={() => openWhatsNewDialog("settings")}
       data-testid="settings-whats-new"
     >
       See what's new

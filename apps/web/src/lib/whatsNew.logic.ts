@@ -8,6 +8,7 @@ import {
   parseNightlyVersion,
   readReleaseBodyChanges,
   type ReleaseChange,
+  type ReleaseFeature,
   type ReleaseNotesEntry,
 } from "@threadlines/shared/releaseNotes";
 import { compareSemverVersions } from "@threadlines/shared/semver";
@@ -18,6 +19,97 @@ export function releaseNotesUpTo(
   appVersion: string,
 ): ReadonlyArray<ReleaseNotesEntry> {
   return entries.filter((entry) => compareSemverVersions(entry.version, appVersion) <= 0);
+}
+
+/** A feature "What's new" leads with, and the release it came in. */
+export interface ReleasedFeature {
+  readonly version: string;
+  readonly feature: ReleaseFeature;
+}
+
+const MAX_FEATURES = 3;
+
+/**
+ * The features to lead with, at most three, from releases newest first. Every
+ * release gives its first feature before any gives its second, and a feature
+ * release (x.y.0) goes ahead of the patches after it.
+ */
+export function pickReleaseFeatures(
+  releases: ReadonlyArray<ReleaseNotesEntry>,
+): ReadonlyArray<ReleasedFeature> {
+  const isPatch = (version: string) => !version.endsWith(".0");
+  const byRelease = releases
+    .toSorted((left, right) => Number(isPatch(left.version)) - Number(isPatch(right.version)))
+    .map(({ version, highlights }) =>
+      highlights.flatMap(({ feature }) => (feature ? [{ version, feature }] : [])),
+    );
+  const rounds = Math.max(0, ...byRelease.map((features) => features.length));
+  return Array.from({ length: rounds }, (_, round) =>
+    byRelease.flatMap((features) => features[round] ?? []),
+  )
+    .flat()
+    .slice(0, MAX_FEATURES);
+}
+
+/** One line under "More changes". */
+export interface OtherReleaseChange {
+  readonly version: string;
+  readonly text: string;
+}
+
+/**
+ * What the releases bring besides the features shown, a line each. Several
+ * releases together list only their highlights; one alone adds its smaller
+ * improvements.
+ */
+export function listOtherReleaseChanges(
+  releases: ReadonlyArray<ReleaseNotesEntry>,
+  shown: ReadonlyArray<ReleasedFeature>,
+): ReadonlyArray<OtherReleaseChange> {
+  const shownFeatures = new Set(shown.map(({ feature }) => feature));
+  return releases.flatMap(({ version, highlights, alsoImproved }) =>
+    [
+      ...highlights
+        .filter(({ feature }) => feature === undefined || !shownFeatures.has(feature))
+        .map(({ title }) => title),
+      ...(releases.length === 1 ? alsoImproved.map(({ description }) => description) : []),
+    ].map((text) => ({ version, text })),
+  );
+}
+
+/** An update that brought several stable releases at once. */
+export interface ReleaseUpdate {
+  /** The version this device ran before. */
+  readonly since: string;
+  /** Every release after it, newest first. */
+  readonly releases: ReadonlyArray<ReleaseNotesEntry>;
+}
+
+/**
+ * The releases this device skipped to, when there are several and at least one
+ * has a feature to show. Null otherwise: the version's own notes say it all.
+ */
+export function planReleaseUpdate(input: {
+  readonly entries: ReadonlyArray<ReleaseNotesEntry>;
+  readonly appVersion: string;
+  readonly previousVersion: string | null;
+}): ReleaseUpdate | null {
+  const since = input.previousVersion;
+  if (since === null) return null;
+  const releases = releaseNotesUpTo(input.entries, input.appVersion).filter(
+    (entry) => compareSemverVersions(entry.version, since) > 0,
+  );
+  return releases.length > 1 && pickReleaseFeatures(releases).length > 0
+    ? { since, releases }
+    : null;
+}
+
+/** The post-update notice's line for several releases at once. */
+export function describeReleaseUpdate({ since, releases }: ReleaseUpdate): string {
+  const features = pickReleaseFeatures(releases);
+  return features.length === 1
+    ? features[0]!.feature.title
+    : `${features.length} new features since ${describeBuild(since)}`;
 }
 
 /** A published GitHub release, the parts "What's new" reads. */

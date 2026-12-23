@@ -288,6 +288,7 @@ import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
 import { recordSetupEvent } from "./telemetry/SetupTelemetry.ts";
+import { recordWhatsNewEvent } from "./telemetry/WhatsNewTelemetry.ts";
 import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
@@ -3554,6 +3555,12 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverRecordSetupEvent,
             currentSession.role === "owner" ? recordSetupEvent(analytics, input) : Effect.void,
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverRecordWhatsNewEvent]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverRecordWhatsNewEvent,
+            recordWhatsNewEvent(analytics, input),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>

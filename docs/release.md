@@ -189,9 +189,39 @@ publicly available.
 Review the copy in the PR, edit the generated changelog file as needed, and use
 the Vercel Preview check to inspect the rendered page. Add a `headline` of a few
 words (for example `headline: Fleet`); the homepage's "New in" badge shows it, and
-falls back to "See what's new" without one. Merging the PR approves
-the marketing and GitHub release copy. The X draft links to the GitHub release
-so X renders GitHub's release card. It never posts to social media.
+falls back to "See what's new" without one.
+
+The app's "What's new" window leads with up to three features to try. Mark one
+by adding `feature` to its highlight; the generator drafts them for you:
+
+```yaml
+feature:
+  title: Draw on a picture to show what you mean
+  description: Open a picture in a chat, press the pencil, and draw.
+  showMe: "demo:draw-on-picture"
+  clip:
+    src: /changelog/v0.15.2/draw-on-picture.mp4
+    poster: /changelog/v0.15.2/draw-on-picture.webp
+```
+
+- `showMe` is where the "Show me" button goes: `place:<id>` for a page or
+  setting (`packages/shared/src/appPlaces.ts`), `command:<id>` for something the
+  command palette opens (`packages/shared/src/appCommands.ts`), or `demo:<id>`
+  (`packages/shared/src/showMe.ts`). Leave it out for no button. The button also
+  hides itself where the target can't open.
+- `clip` is a silent 16:9 MP4 of 5 to 10 seconds with a WebP poster, in
+  `apps/marketing/public/changelog/v<version>/`. Leave it out to show only text
+  and the button. The app plays it from threadlines.dev, so it needs the content
+  PR merged before the release goes out.
+
+Someone who skipped releases sees the features of all of them together, still
+three at most. A release with no `feature` shows its summary and highlights as
+text. How to record a clip is in
+[`docs/marketing/rooms-launch/source/README.md`](marketing/rooms-launch/source/README.md).
+
+Merging the PR approves the marketing and GitHub release copy. The X draft links
+to the GitHub release so X renders GitHub's release card. It never posts to
+social media.
 
 The generator uses GitHub Copilot through the `COPILOT_GITHUB_TOKEN` repository
 secret. Create a fine-grained personal access token owned by the Copilot Free

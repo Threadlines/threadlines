@@ -25,6 +25,18 @@ export const RELEASE_NOTES_SITE_URL = "https://www.threadlines.dev";
 /** The GitHub repository whose releases carry the notes. */
 export const RELEASE_NOTES_REPOSITORY = "Threadlines/threadlines";
 
+/** A highlight as something to try, for the few that "What's new" leads with. */
+export const ReleaseFeature = Schema.Struct({
+  title: Schema.String,
+  /** One sentence. */
+  description: Schema.String,
+  /** What "Show me" opens, as `showMe.ts` reads it. */
+  showMe: Schema.optionalKey(Schema.String),
+  /** A short silent clip. Paths on the marketing site (`RELEASE_NOTES_SITE_URL`). */
+  clip: Schema.optionalKey(Schema.Struct({ src: Schema.String, poster: Schema.String })),
+});
+export type ReleaseFeature = typeof ReleaseFeature.Type;
+
 /** One reviewed stable release, from its changelog file's frontmatter. */
 export const ReleaseNotesEntry = Schema.Struct({
   version: Schema.String,
@@ -33,7 +45,13 @@ export const ReleaseNotesEntry = Schema.Struct({
   title: Schema.String,
   summary: Schema.String,
   githubRelease: Schema.String,
-  highlights: Schema.Array(Schema.Struct({ title: Schema.String, description: Schema.String })),
+  highlights: Schema.Array(
+    Schema.Struct({
+      title: Schema.String,
+      description: Schema.String,
+      feature: Schema.optionalKey(ReleaseFeature),
+    }),
+  ),
   alsoImproved: Schema.Array(Schema.Struct({ description: Schema.String })),
   /** Paths on the marketing site (`RELEASE_NOTES_SITE_URL`). */
   video: Schema.optionalKey(

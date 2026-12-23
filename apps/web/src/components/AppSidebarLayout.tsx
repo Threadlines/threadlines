@@ -175,7 +175,7 @@ function AppShellCommands({ hasList }: { readonly hasList: boolean }) {
           useCommandPaletteStore.getState().toggleOpen();
           return;
         case "open-whats-new":
-          openWhatsNewDialog();
+          openWhatsNewDialog("menu");
           return;
         case "new-thread":
           void startNewThreadFromContext({

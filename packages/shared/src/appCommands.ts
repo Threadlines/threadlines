@@ -539,6 +539,12 @@ export const APP_COMMANDS = {
     itemsSearchable: true,
     keywords: ["run", "script", "action", "dev server", "build", "test"],
   },
+  "project.checks": {
+    title: "Set up checks",
+    about: "Run tests and other commands after an agent edits files",
+    group: "project",
+    keywords: ["checks", "verify", "after edits", "tests", "lint", "auto-fix"],
+  },
   "files.browse": {
     title: "Browse project files",
     group: "project",

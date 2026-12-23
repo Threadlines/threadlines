@@ -25,6 +25,20 @@ const changelog = defineCollection({
         z.object({
           title: z.string().min(1).max(70),
           description: z.string().min(1).max(420),
+          /**
+           * Leads the app's "What's new" window (`ReleaseFeature` in
+           * packages/shared/src/releaseNotes.ts); the site doesn't show it.
+           */
+          feature: z
+            .object({
+              title: z.string().min(1).max(60),
+              description: z.string().min(1).max(200),
+              showMe: z.string().min(1).optional(),
+              clip: z
+                .object({ src: z.string().startsWith("/"), poster: z.string().startsWith("/") })
+                .optional(),
+            })
+            .optional(),
           evidence,
         }),
       )

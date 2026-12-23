@@ -91,6 +91,46 @@ it("turns a grounded summary into editable changelog and PR review artifacts", (
   assert.match(prBody, /Merging approves the website and GitHub release copy/);
 });
 
+it("drafts features to try, without a Show me target the app doesn't have", () => {
+  const input = { version: "0.2.5", repository: "Threadlines/threadlines", evidence };
+  const withFeatures = (showMe: string, description = "Set an objective and let it run.") => ({
+    ...draft,
+    highlights: [
+      {
+        ...draft.highlights[0],
+        feature: { title: "Give an agent a goal", description, showMe },
+      },
+      draft.highlights[1],
+    ],
+  });
+
+  const validated = validateReleaseSummary(withFeatures("command:project.checks"), input);
+  assert.deepEqual(validated.highlights[0]?.feature, {
+    title: "Give an agent a goal",
+    description: "Set an objective and let it run.",
+    showMe: "command:project.checks",
+  });
+  const prBody = renderDraftPrBody(validated, {
+    repository: "Threadlines/threadlines",
+    previousTag: "v0.2.4",
+    currentRef: "main",
+  });
+  assert.match(prBody, /\*\*Give an agent a goal\*\*.*"Show me" opens `command:project\.checks`/);
+
+  assert.deepEqual(
+    validateReleaseSummary(withFeatures("place:made.up"), input).highlights[0]?.feature,
+    { title: "Give an agent a goal", description: "Set an objective and let it run." },
+  );
+  assert.throws(
+    () =>
+      validateReleaseSummary(withFeatures("demo:draw-on-picture", "Use voice  mode."), {
+        ...input,
+        excludedTopics,
+      }),
+    /mentions excluded topic/,
+  );
+});
+
 it("rejects public claims that cite commits outside the release range", () => {
   assert.throws(
     () =>

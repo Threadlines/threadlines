@@ -515,6 +515,10 @@
       "types": "./src/appPlaces.ts",
       "import": "./src/appPlaces.ts"
     },
+    "./showMe": {
+      "types": "./src/showMe.ts",
+      "import": "./src/showMe.ts"
+    },
     "./placeHref": {
       "types": "./src/placeHref.ts",
       "import": "./src/placeHref.ts"
