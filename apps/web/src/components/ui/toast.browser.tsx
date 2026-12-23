@@ -2,6 +2,7 @@ import "../../index.css";
 
 import type { DesktopBridge } from "@threadlines/contracts";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
@@ -299,14 +300,18 @@ describe("notice reasons and clocks", () => {
         expect(found).not.toBeNull();
         return found!;
       });
-      root.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-      root.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+      // The real pointer, not made-up events: Chrome reports where the pointer
+      // rests whenever the page under it changes, and a pointer an earlier spec
+      // left elsewhere ends a made-up hover.
+      await page.elementLocator(root).hover();
       await vi.waitFor(() => expect(root.hasAttribute("data-expanded")).toBe(true));
 
       await vi.advanceTimersByTimeAsync(8_000);
       expect(root.isConnected).toBe(true);
       expect(root.hasAttribute("data-ending-style")).toBe(false);
     } finally {
+      // Left here, the pointer would hold the notices of the next spec.
+      await userEvent.hover(document.documentElement, { position: { x: 900, y: 10 }, force: true });
       await mounted.unmount();
     }
   });
