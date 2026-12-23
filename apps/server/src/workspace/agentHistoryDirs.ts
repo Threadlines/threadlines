@@ -11,6 +11,7 @@ import {
   CodexSettings,
   defaultInstanceIdForDriver,
   ProviderDriverKind,
+  type ProviderInstanceConfig,
   type ServerSettings,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
@@ -28,37 +29,81 @@ import {
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
 
+/** An agent as set up in Threadlines. An empty one is the agent as the terminal runs it. */
+export type AgentSetup = Pick<ProviderInstanceConfig, "config" | "environment">;
+
+/** The `HOME` a Claude was given in its settings, or "". */
+export function claudeHomePath(agent: AgentSetup): string {
+  return Option.getOrUndefined(decodeClaudeSettings(agent.config ?? {}))?.homePath ?? "";
+}
+
 /**
- * The history folders of the Claude and Codex that are there by default,
- * wherever their home was moved to. Claude's is the main one: extra accounts
- * link their history back to it.
+ * Where a Claude keeps its conversations. That is the main folder: an extra
+ * account links its history back to it.
  */
+export const resolveClaudeProjectsDir = Effect.fn("resolveClaudeProjectsDir")(function* (
+  agent: AgentSetup,
+  serverEnvironment: NodeJS.ProcessEnv = process.env,
+) {
+  const path = yield* Path.Path;
+  const configDir = yield* resolveClaudeMainConfigDir(
+    { homePath: claudeHomePath(agent) },
+    mergeProviderInstanceEnvironment(agent.environment, serverEnvironment),
+  );
+  return path.join(configDir, "projects");
+});
+
+/**
+ * Where a Codex keeps its conversations. That is the shared home: a shadow
+ * home links its history back to it.
+ */
+export const resolveCodexSessionsDir = Effect.fn("resolveCodexSessionsDir")(function* (
+  agent: AgentSetup,
+  serverEnvironment: NodeJS.ProcessEnv = process.env,
+) {
+  const path = yield* Path.Path;
+  const settings = Option.getOrUndefined(decodeCodexSettings(agent.config ?? {}));
+  const environment = mergeProviderInstanceEnvironment(agent.environment, serverEnvironment);
+  const home =
+    settings?.homePath ||
+    // A shadow home without a home of its own shares the usual one.
+    (settings?.shadowHomePath ? "" : readEnvVar(environment, "CODEX_HOME")?.trim()) ||
+    path.join(NodeOS.homedir(), ".codex");
+  return path.join(path.resolve(expandHomePath(home)), "sessions");
+});
+
+/**
+ * The history folder in an extra account's own folder, or null for an agent
+ * without one. Usually a link to the main one, but an account that already had
+ * conversations keeps them there.
+ */
+export const resolveAccountHistoryDir = Effect.fn("resolveAccountHistoryDir")(function* (
+  driver: "claudeAgent" | "codex",
+  agent: AgentSetup,
+) {
+  const path = yield* Path.Path;
+  const [folder, history] =
+    driver === "codex"
+      ? [Option.getOrUndefined(decodeCodexSettings(agent.config ?? {}))?.shadowHomePath, "sessions"]
+      : [
+          Option.getOrUndefined(decodeClaudeSettings(agent.config ?? {}))?.accountFolder,
+          "projects",
+        ];
+  return folder ? path.join(path.resolve(expandHomePath(folder)), history) : null;
+});
+
+/** The history folders of the Claude and Codex that are there by default. */
 export const resolveAgentHistoryDirs = Effect.fn("resolveAgentHistoryDirs")(function* (
   settings: ServerSettings,
   serverEnvironment: NodeJS.ProcessEnv = process.env,
 ) {
-  const path = yield* Path.Path;
   // An agent nobody has changed has no entry of its own yet.
-  const saved = (driver: "claudeAgent" | "codex") => {
-    const instance =
-      settings.providerInstances[defaultInstanceIdForDriver(ProviderDriverKind.make(driver))];
-    return {
-      config: instance ? (instance.config ?? {}) : settings.providers[driver],
-      environment: mergeProviderInstanceEnvironment(instance?.environment, serverEnvironment),
+  const saved = (driver: "claudeAgent" | "codex"): AgentSetup =>
+    settings.providerInstances[defaultInstanceIdForDriver(ProviderDriverKind.make(driver))] ?? {
+      config: settings.providers[driver],
     };
-  };
-  const claude = saved("claudeAgent");
-  const codex = saved("codex");
-  const claudeHome = Option.getOrUndefined(decodeClaudeSettings(claude.config))?.homePath ?? "";
-  const codexHome =
-    Option.getOrUndefined(decodeCodexSettings(codex.config))?.homePath ||
-    readEnvVar(codex.environment, "CODEX_HOME")?.trim() ||
-    path.join(NodeOS.homedir(), ".codex");
   return {
-    claudeProjectsDir: path.join(
-      yield* resolveClaudeMainConfigDir({ homePath: claudeHome }, claude.environment),
-      "projects",
-    ),
-    codexSessionsDir: path.join(path.resolve(expandHomePath(codexHome)), "sessions"),
+    claudeProjectsDir: yield* resolveClaudeProjectsDir(saved("claudeAgent"), serverEnvironment),
+    codexSessionsDir: yield* resolveCodexSessionsDir(saved("codex"), serverEnvironment),
   };
 });
