@@ -21,6 +21,7 @@ import {
   applyMovedDraftDefaults,
   applyNewThreadDefaultsToDraft,
   buildNewThreadParticipants,
+  fallbackNewThreadInstanceId,
   fallbackNewThreadModelSelection,
   moveEmptyDraftsOutOfWorktree,
   placeDraftFromSettings,
@@ -143,6 +144,19 @@ describe("fallbackNewThreadModelSelection", () => {
     expect(start({ ...missing, statusReason: "provider_probe_pending" })).toEqual(astra);
     // Nothing else can take it either: Codex says what it needs.
     expect(start(signedOut, signedOut)).toEqual(astra);
+  });
+
+  it("keeps an open draft's agent when another one's check finishes, unless it can't answer", () => {
+    const OPENCODE = ProviderInstanceId.make("opencode");
+    const codex = { ...providers[1]!, auth: { status: "unauthenticated" } } as const;
+    const claude = providers[0]!;
+    const opencode = provider({ driver: "opencode", instanceId: OPENCODE });
+    const checking = { ...claude, statusReason: "provider_probe_pending" } as const;
+    expect(fallbackNewThreadInstanceId([codex, checking, opencode])).toBe(OPENCODE);
+    expect(fallbackNewThreadInstanceId([codex, claude, opencode], OPENCODE)).toBe(OPENCODE);
+    expect(
+      fallbackNewThreadInstanceId([codex, claude, { ...opencode, enabled: false }], OPENCODE),
+    ).toBe(CLAUDE);
   });
 
   it("takes the stock Codex over a custom Codex account listed before it", () => {

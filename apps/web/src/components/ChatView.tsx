@@ -309,8 +309,8 @@ import {
   buildNewThreadParticipants,
   moveDraftToSetUpProject,
   canRunOnComputer,
-  fallbackNewThreadInstanceId,
   resolveNewThreadDefaults,
+  useDraftFallbackInstanceId,
 } from "../newThreadDefaults";
 import {
   type AppModelOption,
@@ -574,7 +574,7 @@ import {
   useServerConfig,
   useServerKeybindings,
 } from "~/rpc/serverState";
-import { isAppBackendEnvironment, useComputerProviders } from "../environments/providerComputer";
+import { isAppBackendEnvironment } from "../environments/providerComputer";
 import { refreshProviderStatus } from "../environments/providerStatusRefresh";
 import {
   collectUserMessageBlobPreviewSlots,
@@ -1575,10 +1575,9 @@ export default function ChatView(props: ChatViewProps) {
   // work by it until the server has the thread.
   const pendingFirstSend = useFirstSend(routeThreadKey);
   const sentModelSelection = pendingFirstSend?.modelSelection ?? null;
-  const draftProviders = useComputerProviders(draftThread?.environmentId ?? null);
-  const fallbackInstanceId = useMemo(
-    () => fallbackNewThreadInstanceId(draftProviders),
-    [draftProviders],
+  const fallbackInstanceId = useDraftFallbackInstanceId(
+    draftId,
+    draftThread?.environmentId ?? null,
   );
   const localDraftThread = useMemo(
     () =>

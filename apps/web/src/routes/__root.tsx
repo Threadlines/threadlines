@@ -156,7 +156,10 @@ import {
 import { hasHostedPairingRouteIntent, isHostedStaticApp } from "../hostedPairing";
 import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { isLaunchVisitConsumed } from "../launchVisit";
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { composerDraftHasUserContent, DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { selectIsFirstChat } from "../components/chat/firstChat";
+import { useFirstRunSetupDismissalStore } from "../components/setup/firstRunGate";
+import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import {
   isStaleBuildError,
@@ -983,6 +986,7 @@ function WhatsNewNotice() {
 function EventRouter() {
   const setActiveEnvironmentId = useStore((store) => store.setActiveEnvironmentId);
   const navigate = useNavigate();
+  const { handleNewThread } = useNewThreadHandler();
   const pathname = useLocation({ select: (loc) => loc.pathname });
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const readPathname = useEffectEvent(() => pathname);
@@ -1037,14 +1041,30 @@ function EventRouter() {
       if (handledBootstrapThreadIdRef.current === payload.bootstrapThreadId) {
         return;
       }
-      await navigate({
-        to: "/$environmentId/$threadId",
-        params: {
-          environmentId: payload.environment.environmentId,
-          threadId: payload.bootstrapThreadId,
-        },
-        replace: true,
-      });
+      // Before the first message, a new chat in the folder instead: it has the
+      // suggestions and starts on an agent that is ready, which the server's
+      // empty thread doesn't. Setup, when it is still to come, opens its own.
+      const environmentId = payload.environment.environmentId;
+      if (
+        selectIsFirstChat(useStore.getState(), environmentId) &&
+        useFirstRunSetupDismissalStore.getState().dismissedKeys.has(environmentId) &&
+        !composerDraftHasUserContent(
+          useComposerDraftStore
+            .getState()
+            .getComposerDraft(scopeThreadRef(environmentId, payload.bootstrapThreadId)),
+        )
+      ) {
+        await handleNewThread(scopeProjectRef(environmentId, payload.bootstrapProjectId), {
+          replace: true,
+          focusComposer: false,
+        });
+      } else {
+        await navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId, threadId: payload.bootstrapThreadId },
+          replace: true,
+        });
+      }
       handledBootstrapThreadIdRef.current = payload.bootstrapThreadId;
     })().catch(() => undefined);
   });

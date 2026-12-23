@@ -1,7 +1,8 @@
 /**
  * The chat a new install opens after setup, before anyone has sent a message:
  * the suggested first messages, and the anonymous steps that say how far
- * people get (docs/telemetry.md). A step is a name, never the words.
+ * people get (docs/telemetry.md). A step is a name, never the words, and the
+ * steps end for good with the first message.
  *
  * @module firstChat
  */
@@ -11,6 +12,7 @@ import type {
   ServerProvider,
   SetupTelemetryEvent,
 } from "@threadlines/contracts";
+import * as Schema from "effect/Schema";
 import { useEffect } from "react";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "../../composerDraftStore";
@@ -18,6 +20,7 @@ import {
   readPrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentDescriptor,
 } from "../../environments/primary";
+import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
 import { readLocalApi } from "../../localApi";
 import { type AppState, useStore } from "../../store";
 import { isProviderReady } from "../settings/agentStatus";
@@ -50,30 +53,63 @@ export function selectIsFirstChat(state: AppState, environmentId: EnvironmentId 
   return (
     environmentId !== null &&
     state.environmentStateById[environmentId]?.bootstrapComplete === true &&
-    Object.values(state.environmentStateById).every((environment) =>
-      environment.threadIds.every(
-        (threadId) => environment.sidebarThreadSummaryById[threadId]?.latestUserMessageAt == null,
-      ),
-    )
+    !selectHasUserMessage(state)
   );
+}
+
+function selectHasUserMessage(state: AppState): boolean {
+  return Object.values(state.environmentStateById).some((environment) =>
+    environment.threadIds.some(
+      (threadId) => environment.sidebarThreadSummaryById[threadId]?.latestUserMessageAt != null,
+    ),
+  );
+}
+
+const FIRST_MESSAGE_SENT_STORAGE_KEY = "threadlines:first-message-sent:v1";
+
+/**
+ * Remembered, because the threads alone forget: archive the only conversation
+ * and none of them has a message. Null until storage has been read.
+ */
+let firstMessageSent: boolean | null = null;
+
+function isFirstMessageSent(): boolean {
+  if (firstMessageSent === null) {
+    try {
+      firstMessageSent =
+        getLocalStorageItem(FIRST_MESSAGE_SENT_STORAGE_KEY, Schema.Boolean) === true;
+    } catch {
+      firstMessageSent = false;
+    }
+  }
+  return firstMessageSent;
+}
+
+function markFirstMessageSent(): void {
+  firstMessageSent = true;
+  try {
+    setLocalStorageItem(FIRST_MESSAGE_SENT_STORAGE_KEY, true, Schema.Boolean);
+  } catch {
+    // Remembered until the app closes, then.
+  }
 }
 
 type FirstChatStep = Extract<SetupTelemetryEvent, { readonly kind: `first_chat_${string}` }>;
 
 /** Each step counts once while the app is open, however often it happens. */
-const recordedSteps = new Set<string>();
+const recordedSteps = new Set<FirstChatStep["kind"]>();
 
 export function resetFirstChatStepsForTests(): void {
   recordedSteps.clear();
+  firstMessageSent = null;
 }
 
 /** Records a step of the first chat; nothing once a message has been sent. */
 export function recordFirstChatStep(environmentId: EnvironmentId, step: FirstChatStep): void {
+  if (recordedSteps.has(step.kind) || isFirstMessageSent()) return;
   if (readPrimaryEnvironmentDescriptor()?.capabilities.firstChatTelemetry !== true) return;
   if (!selectIsFirstChat(useStore.getState(), environmentId)) return;
-  const key = step.kind === "first_chat_message_held" ? `${step.kind}:${step.reason}` : step.kind;
-  if (recordedSteps.has(key)) return;
-  recordedSteps.add(key);
+  recordedSteps.add(step.kind);
   void readLocalApi()
     ?.server.recordSetupEvent(step)
     .catch(() => {});
@@ -100,20 +136,19 @@ export function useFirstChatSteps(input: {
 }): void {
   const { environmentId, isEmptyChat, isGeneralChat, composerTarget, providers } = input;
   const canRecord =
-    usePrimaryEnvironmentDescriptor()?.capabilities.firstChatTelemetry === true && isEmptyChat;
+    usePrimaryEnvironmentDescriptor()?.capabilities.firstChatTelemetry === true &&
+    !isFirstMessageSent();
   // A chat that is about to give way to setup was never seen.
   const setupDone = useFirstRunSetupGate(useSetupEnvironmentId()) === "done";
   const isFirstChat = useStore(
-    (state) => canRecord && setupDone && selectIsFirstChat(state, environmentId),
+    (state) => canRecord && isEmptyChat && setupDone && selectIsFirstChat(state, environmentId),
   );
-  // A clicked suggestion passes through the box too, and is its own step.
-  const hasTyped = useComposerDraftStore((store) => {
-    if (!isFirstChat) return false;
-    const prompt = store.getComposerDraft(composerTarget)?.prompt.trim() ?? "";
-    return prompt !== "" && !starterPrompts(isGeneralChat).some(({ text }) => text === prompt);
-  });
+  const hasUserMessage = useStore((state) => canRecord && selectHasUserMessage(state));
   const agents = agentsState(providers);
 
+  useEffect(() => {
+    if (hasUserMessage) markFirstMessageSent();
+  }, [hasUserMessage]);
   useEffect(() => {
     if (!isFirstChat) return;
     recordFirstChatStep(environmentId, {
@@ -122,7 +157,22 @@ export function useFirstChatSteps(input: {
       agents,
     });
   }, [agents, environmentId, isFirstChat, isGeneralChat]);
+  // Watched here rather than selected, so writing doesn't redraw the chat.
   useEffect(() => {
-    if (hasTyped) recordFirstChatStep(environmentId, { kind: "first_chat_typing_started" });
-  }, [environmentId, hasTyped]);
+    if (!isFirstChat) return;
+    const readPrompt = () =>
+      useComposerDraftStore.getState().getComposerDraft(composerTarget)?.prompt.trim() ?? "";
+    // Not typed: words the draft opened with (an issue's text), and a clicked
+    // suggestion, which passes through the box and is its own step.
+    const untyped = new Set([
+      "",
+      readPrompt(),
+      ...starterPrompts(isGeneralChat).map(({ text }) => text),
+    ]);
+    return useComposerDraftStore.subscribe(() => {
+      if (!untyped.has(readPrompt())) {
+        recordFirstChatStep(environmentId, { kind: "first_chat_typing_started" });
+      }
+    });
+  }, [composerTarget, environmentId, isFirstChat, isGeneralChat]);
 }

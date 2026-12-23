@@ -28,6 +28,7 @@ import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { roomsEnabled } from "@threadlines/shared/serverSettings";
 import { nextRoomAgentName } from "@threadlines/shared/threadParticipants";
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
+import { useMemo, useState } from "react";
 
 import { getPickerModelName } from "./components/chat/providerIconUtils";
 import { deriveAgentStatus, isProviderReady } from "./components/settings/agentStatus";
@@ -43,6 +44,7 @@ import {
   usePrimaryEnvironmentId,
 } from "./environments/primary/context";
 import { waitForSetUpProject } from "./environments/projectSetups/projectSetups";
+import { useComputerProviders } from "./environments/providerComputer";
 import { useSavedEnvironmentRuntimeStore } from "./environments/runtime";
 import type { NewThreadPlacement } from "./lib/chatThreadActions";
 import { randomUUID } from "./lib/utils";
@@ -235,12 +237,19 @@ function mayTakeTurn(provider: ServerProvider): boolean {
  * one is missing, signed out or broken and another agent is ready, the ready
  * one, so a first message is not held for a sign-in nobody asked for. An agent
  * the user picked is never swapped: the composer says what it needs instead.
+ *
+ * `current` is the agent an open draft already starts on. It stays while it
+ * may take a turn, so checks that finish later don't change who a message
+ * being written goes to.
  */
 export function fallbackNewThreadInstanceId(
   providers: ReadonlyArray<ServerProvider>,
+  current: ProviderInstanceId | null = null,
 ): ProviderInstanceId {
   const entries = deriveDisplayProviderInstanceEntries(providers);
-  if (entries.length === 0) return ProviderInstanceId.make("codex");
+  if (entries.length === 0) return current ?? ProviderInstanceId.make("codex");
+  const kept = entries.find((entry) => entry.instanceId === current);
+  if (kept?.enabled && mayTakeTurn(kept.snapshot)) return kept.instanceId;
   const { instanceId, driverKind } = resolveComposerProviderSelection({
     entries,
     candidates: [],
@@ -255,6 +264,32 @@ export function fallbackNewThreadInstanceId(
     ready[0]?.instanceId ??
     instanceId
   );
+}
+
+/** {@link fallbackNewThreadInstanceId} for the draft on screen, kept while it is open. */
+export function useDraftFallbackInstanceId(
+  draftId: DraftId | null,
+  environmentId: EnvironmentId | null,
+): ProviderInstanceId {
+  const providers = useComputerProviders(environmentId);
+  const [start, setStart] = useState<{
+    readonly draftId: DraftId | null;
+    readonly environmentId: EnvironmentId | null;
+    readonly instanceId: ProviderInstanceId;
+  } | null>(null);
+  const current =
+    start !== null && start.draftId === draftId && start.environmentId === environmentId
+      ? start.instanceId
+      : null;
+  const instanceId = useMemo(
+    () => fallbackNewThreadInstanceId(providers, current),
+    [current, providers],
+  );
+  // Adjusting state while rendering; nothing is kept before the agents are known.
+  if (providers.length > 0 && current !== instanceId) {
+    setStart({ draftId, environmentId, instanceId });
+  }
+  return instanceId;
 }
 
 /**
