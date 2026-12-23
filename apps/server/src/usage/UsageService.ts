@@ -21,7 +21,9 @@
 import * as NodeOS from "node:os";
 
 import {
+  defaultInstanceIdForDriver,
   OpenCodeSettings,
+  ProviderDriverKind,
   USAGE_CONTRACT_VERSION,
   USAGE_LEGACY_PROVIDER_KINDS,
   USAGE_MAX_WINDOW_DAYS,
@@ -52,12 +54,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { ServerConfig } from "../config.ts";
 import { expandHomePath } from "../pathExpansion.ts";
-import {
-  resolveClaudeHomePath,
-  resolveClaudeMainConfigDir,
-} from "../provider/Drivers/ClaudeHome.ts";
+import { resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
 import { cursorSdkSessionsRoot } from "../provider/cursorSdk/CursorSdkPaths.ts";
-import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
 import { museHostEnvironment } from "../provider/muse/MuseLaunch.ts";
 import { museSessionsDir } from "../provider/muse/MuseSettingsFile.ts";
@@ -71,6 +69,13 @@ import {
 } from "../provider/ProviderInstanceEnvironment.ts";
 import { piAgentDir } from "../provider/pi/PiBinary.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import {
+  type AgentSetup,
+  claudeHomePath,
+  resolveAccountHistoryDir,
+  resolveClaudeProjectsDir,
+  resolveCodexSessionsDir,
+} from "../workspace/agentHistoryDirs.ts";
 import { hourStartOf, UsageAggregator } from "./usageAggregation.ts";
 import { USAGE_LEDGER_PROVIDERS, usageLedgerDir } from "./usageLedger.ts";
 import { readOpenCodeUsage } from "./usageOpenCode.ts";
@@ -322,18 +327,43 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * `resolveClaudeHomePath` returns the process home the CLI runs under, which
-   * is the home itself when overridden. A default install nests transcripts
-   * under `~/.claude/projects`, so probe that before falling back.
+   * Where a Claude keeps its transcripts. A `homePath` from an older version
+   * can name Claude's own folder instead of a home, so what is there decides.
    */
-  const resolveClaudeTranscriptDir = (homePath: string) =>
-    Effect.gen(function* () {
-      const nested = path.join(homePath, ".claude", "projects");
-      const nestedExists = yield* fileSystem
-        .exists(nested)
+  const resolveClaudeTranscriptDir = Effect.fnUntraced(function* (agent: AgentSetup) {
+    const main = yield* resolveClaudeProjectsDir(agent);
+    const homePath = claudeHomePath(agent);
+    const home = yield* resolveClaudeHomePath({ homePath });
+    const candidates = [
+      main,
+      path.join(home, ".claude", "projects"),
+      ...(homePath ? [path.join(home, "projects")] : []),
+    ];
+    for (const candidate of candidates) {
+      const exists = yield* fileSystem
+        .exists(candidate)
         .pipe(Effect.catchCause(() => Effect.succeed(false)));
-      return nestedExists ? nested : path.join(homePath, "projects");
-    });
+      if (exists) return candidate;
+    }
+    return main;
+  });
+
+  /**
+   * Each folder once, however many agents use it or link to it: Codex turns
+   * carry nothing to tell a repeat by. Named by its real path, which is also
+   * how a second server on this computer names it. The first one stays even
+   * when it is missing, so the page can say so.
+   */
+  const distinctFolders = Effect.fnUntraced(function* (folders: ReadonlyArray<string>) {
+    const distinct = new Set<string>();
+    for (const [index, folder] of folders.entries()) {
+      const real = yield* fileSystem
+        .realPath(folder)
+        .pipe(Effect.catchCause(() => Effect.succeed(index === 0 ? folder : null)));
+      if (real !== null) distinct.add(real);
+    }
+    return [...distinct];
+  });
 
   /** Resolves where each provider keeps its usage: transcript folders and databases. */
   const resolveSources = Effect.fn("UsageService.resolveSources")(function* () {
@@ -353,22 +383,31 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-    // The main Claude folder: extra accounts link their `projects` back to it,
-    // so their conversations are counted here too.
-    const claudeMainProjects = path.join(
-      yield* resolveClaudeMainConfigDir(settings.providers.claudeAgent, process.env),
-      "projects",
-    );
-    const claudeDir = (yield* fileSystem
-      .exists(claudeMainProjects)
-      .pipe(Effect.catchCause(() => Effect.succeed(false))))
-      ? claudeMainProjects
-      : yield* resolveClaudeTranscriptDir(
-          yield* resolveClaudeHomePath(settings.providers.claudeAgent),
-        );
-    // The shared home, not the shadow overlay: the overlay only isolates
-    // `auth.json`, and `sessions` is a symlink back to the shared directory.
-    const codexLayout = yield* resolveCodexHomeLayout(settings.providers.codex);
+    const instancesById = deriveProviderInstanceConfigMap(settings);
+    const instances = Object.values(instancesById);
+    // Every Claude and Codex set up here, the default one first, then the
+    // terminal's own. After a home is moved in Settings, what was used before
+    // is still in the old one.
+    const setups = (driver: "claudeAgent" | "codex"): ReadonlyArray<AgentSetup> => {
+      const main = instancesById[defaultInstanceIdForDriver(ProviderDriverKind.make(driver))];
+      return [
+        ...(main ? [main] : []),
+        ...instances.filter((instance) => instance !== main && String(instance.driver) === driver),
+        {},
+      ];
+    };
+    const accountFolders = (driver: "claudeAgent" | "codex") =>
+      Effect.forEach(setups(driver), (agent) => resolveAccountHistoryDir(driver, agent)).pipe(
+        Effect.map((folders) => folders.filter((folder) => folder !== null)),
+      );
+    const claudeFolders = yield* distinctFolders([
+      ...(yield* Effect.forEach(setups("claudeAgent"), resolveClaudeTranscriptDir)),
+      ...(yield* accountFolders("claudeAgent")),
+    ]);
+    const codexFolders = yield* distinctFolders([
+      ...(yield* Effect.forEach(setups("codex"), (agent) => resolveCodexSessionsDir(agent))),
+      ...(yield* accountFolders("codex")),
+    ]);
 
     // The main Grok folder: extra accounts link their `sessions` back to it.
     // Grok is opt-in, so it is a source only once it has kept a conversation.
@@ -388,7 +427,6 @@ export const make = Effect.gen(function* () {
       .exists(piSessions)
       .pipe(Effect.catchCause(() => Effect.succeed(false)));
 
-    const instances = Object.values(deriveProviderInstanceConfigMap(settings));
     const existing = (candidates: Iterable<string>) =>
       Effect.filter([...new Set(candidates)], (candidate) =>
         fileSystem.exists(candidate).pipe(Effect.catchCause(() => Effect.succeed(false))),
@@ -464,8 +502,8 @@ export const make = Effect.gen(function* () {
       ...(format !== undefined ? { format } : {}),
     });
     return [
-      files("claude", claudeDir),
-      files("codex", path.join(codexLayout.sharedHomePath, "sessions")),
+      ...claudeFolders.map((dir) => files("claude", dir)),
+      ...codexFolders.map((dir) => files("codex", dir)),
       // Scan the Grok ledger before `@cursor/sdk` runs.json so ledger entries with
       // server-reported cost win per-run deduplication while historical pre-ledger runs remain counted.
       ...(hasGrokLedger
