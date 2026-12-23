@@ -162,6 +162,7 @@ import {
   openCodeRulesWithGrant,
   openCodeSessionRules,
   openCodeThreadToolKey,
+  type OpenCodeGrant,
 } from "../opencode/OpenCodeRules.ts";
 import type {
   OpenCodeServerManagerShape,
@@ -408,6 +409,8 @@ interface SessionContext {
   readonly projectInstructions: string | undefined;
   readonly runtimeMode: RuntimeMode;
   agent: string;
+  /** False while a switch of agent is under way, or failed: the next turn makes it again. */
+  agentSettled: boolean;
   /** Preferred non-plan primary agent for this session (kept when resuming a custom agent). */
   defaultAgent: string;
   model: OpenCodeModelRef | undefined;
@@ -432,10 +435,14 @@ interface SessionContext {
   /** Reports from subagents the user stopped, withdrawn before they wake the agent. */
   readonly withdrawnReports: Set<string>;
   readonly turns: Array<{ readonly id: TurnId; readonly promptId: string | undefined }>;
-  /** Rules currently on each owned OpenCode session (root and children). */
+  /** Rules known to be on each owned OpenCode session (root and children). */
   readonly rules: Map<string, ReadonlyArray<OpenCodeRule>>;
-  /** Resolves once initial base rules for a spawned child have been installed (or failed). */
-  readonly childRulesReady: Map<string, Deferred.Deferred<void>>;
+  /** What the user allowed on each for the session, put back whenever its rules are built again. */
+  readonly grants: Map<string, ReadonlyArray<OpenCodeGrant>>;
+  /** One build of a session's rules at a time, so none writes over a newer one. */
+  readonly rulesLocks: Map<string, Semaphore.Semaphore>;
+  /** Subagents given their rules, or stopped because those could not reach them. */
+  readonly supervisedChildren: Set<string>;
   readonly children: Map<string, ChildAgent>;
   readonly stoppedChildren: Set<string>;
   readonly tools: Map<string, ToolCall>;
@@ -902,6 +909,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const MCP_SERVER_CACHE_TTL_MS = 30_000;
     let mcpCacheVersion = 0;
     let commandCacheVersion = 0;
+    let agentCacheVersion = 0;
     const mcpServerCache = new Map<
       string,
       {
@@ -1008,6 +1016,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (cached && cached.generation === generation && cached.value.length > 0) {
           return cached.value;
         }
+        const version = agentCacheVersion;
         const agents = yield* loadNonEmpty(
           runOpenCode("agent.list", (signal) =>
             client.agent.list({ location: { directory } }, { signal }),
@@ -1021,7 +1030,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ),
           ),
         );
-        if (agents.length > 0 && (agentCache.get(directory)?.generation ?? -1) <= generation) {
+        if (
+          agents.length > 0 &&
+          version === agentCacheVersion &&
+          (agentCache.get(directory)?.generation ?? -1) <= generation
+        ) {
           agentCache.set(directory, { generation, value: agents });
         }
         return agents;
@@ -1178,14 +1191,39 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         });
       });
 
-    const applyRules = (
-      ctx: SessionContext,
-      sessionId: string,
-      rules: ReadonlyArray<OpenCodeRule>,
-    ) =>
-      runOpenCode("session.update", (signal) =>
-        ctx.client.session.update({ sessionID: sessionId, permissions: rules }, { signal }),
-      ).pipe(Effect.tap(() => Effect.sync(() => ctx.rules.set(sessionId, rules))));
+    /**
+     * Puts a session's rules in place, with what the user allowed on it. They
+     * start from its agent's rules as they are now, so a deny the user adds
+     * while it runs holds for what they allowed before as well.
+     */
+    const installRules = (ctx: SessionContext, sessionId: string, grant?: OpenCodeGrant) =>
+      Effect.suspend(() => {
+        const lock = ctx.rulesLocks.get(sessionId) ?? Semaphore.makeUnsafe(1);
+        ctx.rulesLocks.set(sessionId, lock);
+        return lock.withPermit(
+          Effect.gen(function* () {
+            const agent =
+              sessionId === ctx.rootSessionId ? ctx.agent : ctx.children.get(sessionId)?.agent;
+            const base = yield* rulesFor(ctx, agent ?? BUILD_AGENT);
+            // The native session may already belong to a newer runtime.
+            if (ctx.stopped) return;
+            const grants = [...(ctx.grants.get(sessionId) ?? []), ...(grant ? [grant] : [])];
+            const rules = grants.reduce(
+              (current, allowed) => openCodeRulesWithGrant(current, allowed),
+              base,
+            );
+            if (JSON.stringify(rules) !== JSON.stringify(ctx.rules.get(sessionId))) {
+              // Unknown until OpenCode answers: a failed update may have arrived.
+              ctx.rules.delete(sessionId);
+              yield* runOpenCode("session.update", (signal) =>
+                ctx.client.session.update({ sessionID: sessionId, permissions: rules }, { signal }),
+              );
+              ctx.rules.set(sessionId, rules);
+            }
+            if (grant) ctx.grants.set(sessionId, grants);
+          }).pipe(Effect.tapError(() => Effect.sync(() => ctx.rules.delete(sessionId)))),
+        );
+      });
 
     // ── Runtime events ───────────────────────────────────────────────────
 
@@ -2293,18 +2331,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
      * stopped rather than left unsupervised. A child from before a restart
      * gets them when it works again: an older build may have left it others.
      */
-    const superviseChild = (
-      ctx: SessionContext,
-      { sessionId, agent }: { readonly sessionId: string; readonly agent: string | undefined },
-    ) =>
+    const superviseChild = (ctx: SessionContext, { sessionId }: { readonly sessionId: string }) =>
       Effect.gen(function* () {
-        if (ctx.childRulesReady.has(sessionId)) return;
-        const rulesReady = yield* Deferred.make<void>();
-        ctx.childRulesReady.set(sessionId, rulesReady);
-        yield* rulesFor(ctx, agent ?? BUILD_AGENT).pipe(
-          Effect.flatMap((rules) =>
-            ctx.stopped ? Effect.void : applyRules(ctx, sessionId, rules),
-          ),
+        if (ctx.supervisedChildren.has(sessionId)) return;
+        ctx.supervisedChildren.add(sessionId);
+        yield* installRules(ctx, sessionId).pipe(
           Effect.catch((error) =>
             ctx.stopped
               ? Effect.void
@@ -2318,7 +2349,6 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   ),
                 ),
           ),
-          Effect.ensuring(Deferred.succeed(rulesReady, undefined)),
           Effect.forkIn(ctx.scope, { startImmediately: true }),
         );
       });
@@ -3713,6 +3743,30 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 discard: true,
               }).pipe(Effect.forkIn(adapterScope), Effect.asVoid);
             };
+            const refreshActiveSessionRules = (directory: string | undefined) =>
+              Effect.forEach(
+                Array.from(sessions.values()).filter(
+                  (ctx) =>
+                    ctx.generation === signal.generation &&
+                    !ctx.stopped &&
+                    (directory === undefined || ctx.directory === directory),
+                ),
+                (ctx) =>
+                  Effect.forEach(
+                    Array.from(ctx.rulesLocks.keys()),
+                    (sessionId) =>
+                      installRules(ctx, sessionId).pipe(
+                        Effect.retry({ times: 3, schedule: Schedule.exponential("250 millis") }),
+                        Effect.catch((error) =>
+                          Effect.logWarning("Could not refresh an OpenCode session's rules", {
+                            error,
+                          }),
+                        ),
+                      ),
+                    { discard: true },
+                  ).pipe(Effect.forkIn(ctx.scope)),
+                { discard: true },
+              );
             const reloadActiveMcpServers = (directory: string | undefined) => {
               const dirsToReload = new Map<string, SessionContext>();
               for (const ctx of sessions.values()) {
@@ -3734,7 +3788,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             };
             switch (event.type) {
               case "agent.updated":
+                agentCacheVersion += 1;
                 invalidateDirectoryOrAll(agentCache, event.location?.directory);
+                yield* refreshActiveSessionRules(event.location?.directory);
                 return;
               case "model.updated":
               case "models-dev.refreshed":
@@ -3768,6 +3824,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 const directory = event.location?.directory;
                 mcpCacheVersion += 1;
                 commandCacheVersion += 1;
+                agentCacheVersion += 1;
                 invalidateDirectoryOrAll(agentCache, directory);
                 invalidateDirectoryOrAll(modelCache, directory);
                 invalidateDirectoryOrAll(commandCache, directory);
@@ -4385,6 +4442,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             projectInstructions: input.projectInstructions,
             runtimeMode: input.runtimeMode,
             agent: initialAgent,
+            agentSettled: true,
             defaultAgent: BUILD_AGENT,
             model,
             contextLimit: undefined,
@@ -4400,7 +4458,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             withdrawnReports: new Set(),
             turns: [],
             rules: new Map(),
-            childRulesReady: new Map(),
+            grants: new Map(),
+            rulesLocks: new Map(),
+            supervisedChildren: new Set(),
             children: new Map(),
             stoppedChildren: new Set(),
             tools: new Map(),
@@ -4519,8 +4579,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 ctx.client.session.interrupt({ sessionID: ctx.rootSessionId }, { signal }),
               ).pipe(Effect.mapError(toRequestError("session.interrupt")));
             }
-            yield* rulesFor(ctx, ctx.agent).pipe(
-              Effect.flatMap((rules) => applyRules(ctx, rootSessionId!, rules)),
+            yield* installRules(ctx, ctx.rootSessionId).pipe(
               Effect.mapError(toRequestError("session.update")),
             );
             const initialModelMatches =
@@ -4775,7 +4834,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
 
     const switchAgent = (ctx: SessionContext, agent: string) =>
       Effect.gen(function* () {
-        if (ctx.agent === agent) return;
+        if (ctx.agentSettled && ctx.agent === agent && ctx.rules.has(ctx.rootSessionId)) return;
         const agents = yield* loadAgents(ctx.client, ctx.directory, ctx.generation).pipe(
           Effect.orElseSucceed(() => []),
         );
@@ -4787,14 +4846,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             issue: `OpenCode has no '${agent}' agent in this project.`,
           });
         }
+        ctx.agentSettled = false;
         yield* runOpenCode("session.switchAgent", (signal) =>
           ctx.client.session.switchAgent({ sessionID: ctx.rootSessionId, agent }, { signal }),
         ).pipe(Effect.mapError(toRequestError("session.switchAgent")));
         ctx.agent = agent;
-        yield* rulesFor(ctx, agent).pipe(
-          Effect.flatMap((rules) => applyRules(ctx, ctx.rootSessionId, rules)),
+        yield* installRules(ctx, ctx.rootSessionId).pipe(
           Effect.mapError(toRequestError("session.update")),
         );
+        ctx.agentSettled = true;
       });
 
     const finishTurnSerialized = (ctx: SessionContext, turn: ActiveTurn, terminal: Terminal) =>
@@ -5172,24 +5232,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             break;
           case "acceptForSession": {
             // OpenCode's own "always" is saved for the whole project; this
-            // grant lives on this session only. Wait for initial child rule
-            // installation so we never overwrite a subagent's base restrictions.
-            const pendingRules = ctx.childRulesReady.get(permission.sessionID);
-            if (pendingRules !== undefined) {
-              yield* Deferred.await(pendingRules);
-            }
-            const current = ctx.rules.get(permission.sessionID);
-            if (current === undefined) {
-              yield* replyPermission(ctx, permission, "once").pipe(
-                Effect.mapError(toRequestError("permission.reply")),
-              );
-              break;
-            }
-            yield* applyRules(
-              ctx,
-              permission.sessionID,
-              openCodeRulesWithGrant(current, permission),
-            ).pipe(Effect.mapError(toRequestError("session.update")));
+            // grant lives on this session only.
+            yield* installRules(ctx, permission.sessionID, permission).pipe(
+              Effect.mapError(toRequestError("session.update")),
+            );
             yield* replyPermission(ctx, permission, "once").pipe(
               Effect.mapError(toRequestError("permission.reply")),
             );
@@ -6250,6 +6296,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       Effect.gen(function* () {
         mcpCacheVersion += 1;
         commandCacheVersion += 1;
+        agentCacheVersion += 1;
         agentCache.clear();
         modelCache.clear();
         commandCache.clear();

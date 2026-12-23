@@ -85,13 +85,27 @@ export function openCodeComputerServerName(toolKey: string): string {
   return `${COMPUTER_SERVER_PREFIX}${toolKey}`;
 }
 
-/** OpenCode's own wildcard: `*` is any run of characters, `?` any one. */
+/**
+ * OpenCode's own wildcard: `*` is any run of characters, `?` any one, and a
+ * last ` *` is optional (`ls *` matches `ls`). The input may be a pattern
+ * too, so `?` never stands for its `*`, which is more than one character.
+ */
 function wildcardMatch(input: string, pattern: string): boolean {
   const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replaceAll("\\", "/")
+    .replace(/[.+^${}()|[\]]/g, "\\$&")
     .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "s").test(input);
+    .replace(/\?/g, "[^*]")
+    .replace(/ \.\*$/, "( .*)?");
+  return new RegExp(`^${escaped}$`, "s").test(input.replaceAll("\\", "/"));
+}
+
+/** Whether a pattern matches everything a resource does, itself a pattern or not. */
+function covers(pattern: string, resource: string): boolean {
+  return (
+    wildcardMatch(resource, pattern) &&
+    (!resource.endsWith(" *") || wildcardMatch(resource.slice(0, -2), pattern))
+  );
 }
 
 function actionsOverlap(left: string, right: string): boolean {
@@ -158,110 +172,98 @@ export function openCodeSessionRules(input: {
   readonly computerTools?: boolean;
 }): ReadonlyArray<OpenCodeRule> {
   const mode = modeRules(input.runtimeMode);
+  const servers: ReadonlyArray<{ readonly prefix: string; readonly own: string | false }> = [
+    {
+      prefix: BROWSER_SERVER_PREFIX,
+      own: input.browserTools !== false && openCodeBrowserServerName(input.toolKey),
+    },
+    { prefix: ROOM_SERVER_PREFIX, own: input.roomTools && openCodeRoomServerName(input.toolKey) },
+    {
+      prefix: PAGES_SERVER_PREFIX,
+      own: input.agentPages === true && openCodePagesServerName(input.toolKey),
+    },
+    {
+      prefix: COMMANDS_SERVER_PREFIX,
+      own: input.commandRequests === true && openCodeCommandsServerName(input.toolKey),
+    },
+    {
+      prefix: DEVICE_SERVER_PREFIX,
+      own: input.deviceTools === true && openCodeDeviceServerName(input.toolKey),
+    },
+    {
+      prefix: COMPUTER_SERVER_PREFIX,
+      own: input.computerTools === true && openCodeComputerServerName(input.toolKey),
+    },
+  ];
+  /**
+   * What a rule says of Threadlines' tools, kept to this thread's own. A rule
+   * reaches them through a `*` in place of the thread's key: `*`,
+   * `threadlines_*` or `threadlines_b_*_browser_click`.
+   */
+  const ownToolsOnly = (rule: OpenCodeRule): ReadonlyArray<OpenCodeRule> => {
+    const star = rule.action.indexOf("*");
+    if (star === -1) return [];
+    const rest = rule.action.slice(star);
+    return servers
+      .filter(({ prefix }) => prefix.startsWith(rule.action.slice(0, star)))
+      .flatMap(({ prefix, own }): ReadonlyArray<OpenCodeRule> => [
+        { action: `${prefix}${rest}`, resource: rule.resource, effect: "deny" },
+        ...(own ? [{ ...rule, action: `${own}${rest}` }] : []),
+      ]);
+  };
   return [
     ...mode,
-    { action: `${BROWSER_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    { action: `${ROOM_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    { action: `${PAGES_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    { action: `${COMMANDS_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    { action: `${DEVICE_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    { action: `${COMPUTER_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
-    ...(input.browserTools !== false
-      ? [
-          {
-            action: `${openCodeBrowserServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...(input.roomTools
-      ? [
-          {
-            action: `${openCodeRoomServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...(input.agentPages === true
-      ? [
-          {
-            action: `${openCodePagesServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...(input.commandRequests === true
-      ? [
-          {
-            action: `${openCodeCommandsServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...(input.deviceTools === true
-      ? [
-          {
-            action: `${openCodeDeviceServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...(input.computerTools === true
-      ? [
-          {
-            action: `${openCodeComputerServerName(input.toolKey)}_*`,
-            resource: "*",
-            effect: "allow",
-          } satisfies OpenCodeRule,
-        ]
-      : []),
-    ...agentRestrictions(input.agentRules, mode),
+    ...ownToolsOnly({ action: "*", resource: "*", effect: "allow" }),
+    // An exception such as `*` would open the other threads' tools again.
+    ...agentRestrictions(input.agentRules, mode).flatMap((rule) =>
+      rule.effect === "deny" ? [rule] : [rule, ...ownToolsOnly(rule)],
+    ),
     // Last: neither the user's own config nor a mode may allow these again.
     ...OPENCODE_SESSION_TOOL_DENIES,
   ];
 }
 
+/** What the user allowed for a session: the request's own words, and what OpenCode would save. */
+export interface OpenCodeGrant {
+  readonly action: string;
+  readonly save?: ReadonlyArray<string> | undefined;
+  readonly resources: ReadonlyArray<string>;
+}
+
 /**
  * "Allow for this session" without OpenCode's project-wide save: a session's
- * rules once the request's own `save` patterns are allowed on it. A pattern is
- * wider than what the user saw (`npm *` for `npm test`) and the last match
- * wins, so it goes in front of the first deny for that action. What the user
- * did see may be an exception behind a deny that still asks: it is allowed
- * right after the rule that asks. Every other rule keeps its place.
+ * rules once a request is allowed on it. The last match wins, and what OpenCode
+ * would save is wider than what the user saw (`npm *` for `npm test`), so it
+ * goes in front of the first deny for that action. An exception behind a deny
+ * may still ask: what lies wholly inside it is allowed right after it. Every
+ * other rule keeps its place, so this only ever turns an ask into an allow.
  */
 export function openCodeRulesWithGrant(
   current: ReadonlyArray<OpenCodeRule>,
-  request: {
-    readonly action: string;
-    readonly save?: ReadonlyArray<string> | undefined;
-    readonly resources: ReadonlyArray<string>;
-  },
+  { action, save = [], resources }: OpenCodeGrant,
 ): ReadonlyArray<OpenCodeRule> {
-  const { action, resources } = request;
-  const patterns = request.save && request.save.length > 0 ? request.save : resources;
+  const hasWildcard = (text: string) => /[*?]/u.test(text);
+  // Only a plugin could name an action so, and the rule would reach other tools.
+  if (hasWildcard(action)) return current;
+  // A command such as `cat *.env` can't be written as a rule for just itself.
+  // OpenCode saves no pattern for what it can't read (it asks for every folder
+  // then), so that asks again.
+  const exact = resources.filter((resource) => !hasWildcard(resource));
   const allow = (resource: string): OpenCodeRule => ({ action, resource, effect: "allow" });
   const isGranted = (rule: OpenCodeRule) =>
-    rule.action === action && rule.effect === "allow" && patterns.includes(rule.resource);
+    rule.action === action && rule.effect === "allow" && save.includes(rule.resource);
   const firstDeny = current.findIndex(
     (rule) => rule.effect === "deny" && actionsOverlap(action, rule.action),
   );
   const grantAt = firstDeny === -1 ? current.length : firstDeny;
   const rules = [
     ...current.slice(0, grantAt).filter((rule) => !isGranted(rule)),
-    ...patterns.map(allow),
+    ...save.map(allow),
     ...current.slice(grantAt),
   ];
-  for (const resource of resources) {
-    // As a rule, `cat *.env` would also allow a `cat secret.env` the user
-    // denies, and there is no way to write it literally. It asks again.
-    if (/[*?]/u.test(resource)) continue;
+  for (const resource of [...save, ...exact]) {
     const decidedAt = rules.findLastIndex(
-      (rule) => wildcardMatch(action, rule.action) && wildcardMatch(resource, rule.resource),
+      (rule) => wildcardMatch(action, rule.action) && covers(rule.resource, resource),
     );
     const effect = rules[decidedAt]?.effect ?? "ask";
     if (effect === "ask") rules.splice(decidedAt + 1, 0, allow(resource));

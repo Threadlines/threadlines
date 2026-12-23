@@ -1115,7 +1115,14 @@ describe("OpenCodeAdapter", () => {
         ses_child: ["ses_grandchild"],
       };
       let resumedDir = "";
+      const general = [{ action: "*", resource: "*", effect: "allow" }];
       const { adapter, calls, send, next, drain, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => ({
+          data: [
+            { id: "build", mode: "primary" },
+            { id: "general", mode: "subagent", permissions: general },
+          ],
+        }),
         "session.get": () => ({ id: ROOT, location: { directory: resumedDir } }),
         "session.list": ({ parentID }: { parentID: string }) => ({
           data: (families[parentID] ?? []).map((id) => ({ id, agent: "general" })),
@@ -1143,6 +1150,32 @@ describe("OpenCodeAdapter", () => {
       });
       const asked = yield* next((event) => event.type === "request.opened");
       expect(asked.providerRefs).toMatchObject({ providerThreadId: "ses_grandchild" });
+      yield* adapter.respondToRequest(
+        threadId,
+        ApprovalRequestId.make(asked.requestId!),
+        "acceptForSession",
+      );
+      expect(calls).toContainEqual({
+        method: "session.update",
+        input: {
+          sessionID: "ses_grandchild",
+          permissions: expect.arrayContaining([
+            { action: "shell", resource: "npm audit", effect: "allow" },
+            ...OPENCODE_SESSION_TOOL_DENIES,
+          ]),
+        },
+      });
+      general.push({ action: "shell", resource: "npm audit", effect: "deny" });
+      yield* send("agent.updated", {});
+      yield* drain;
+      const audits = calls.findLast(
+        (made) =>
+          made.method === "session.update" &&
+          (made.input as { sessionID: string }).sessionID === "ses_grandchild",
+      )?.input as { readonly permissions: ReadonlyArray<{ resource: string; effect: string }> };
+      expect(audits.permissions.findLast((rule) => rule.resource === "npm audit")?.effect).toBe(
+        "deny",
+      );
 
       // Working again, it is held to this build's rules, not to those it was left with.
       yield* send("session.execution.started", { sessionID: "ses_child" });
@@ -1197,8 +1230,8 @@ describe("OpenCodeAdapter", () => {
         (event) => event.type === "request.resolved" && event.payload.decision === "decline",
       );
 
-      // A session grant never lands behind the denies nothing may override.
-      yield* send("permission.asked", { ...ask, id: "per_3", action: "*", save: ["*"] });
+      // A session grant keeps the denies nothing may override.
+      yield* send("permission.asked", { ...ask, id: "per_3" });
       const third = yield* next((event) => event.type === "request.opened");
       yield* adapter.respondToRequest(
         threadId,
@@ -1208,10 +1241,158 @@ describe("OpenCodeAdapter", () => {
       const granted = calls.findLast((call) => call.method === "session.update")?.input as {
         readonly permissions: ReadonlyArray<unknown>;
       };
-      expect(granted.permissions).toContainEqual({ action: "*", resource: "*", effect: "allow" });
-      expect(granted.permissions.slice(-OPENCODE_SESSION_TOOL_DENIES.length)).toEqual(
-        OPENCODE_SESSION_TOOL_DENIES,
+      expect(granted.permissions).toEqual(
+        expect.arrayContaining([
+          { action: "shell", resource: "echo *", effect: "allow" },
+          ...OPENCODE_SESSION_TOOL_DENIES,
+        ]),
       );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("holds what the user allowed for the session to a deny they add later", () =>
+    Effect.gen(function* () {
+      const permissions = [{ action: "*", resource: "*", effect: "allow" }];
+      const agents = () => ({
+        data: [{ id: "build", mode: "primary", permissions: [...permissions] }],
+      });
+      /** Answers to give before the real one. */
+      const answers: Array<() => unknown> = [];
+      const { adapter, calls, send, next, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => (answers.shift() ?? agents)(),
+      });
+      const settle = Effect.sleep(Duration.millis(30));
+      const deny = (resource: string) => {
+        permissions.push({ action: "shell", resource, effect: "deny" });
+        return send("agent.updated", {});
+      };
+      /** The npm rules on the session, in the order that decides. */
+      const npmRules = () =>
+        (
+          calls.findLast((call) => call.method === "session.update")?.input as {
+            readonly permissions: ReadonlyArray<{ resource: string; effect: string }>;
+          }
+        ).permissions
+          .filter((rule) => rule.resource.startsWith("npm"))
+          .map((rule) => `${rule.effect} ${rule.resource}`);
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+      yield* send("permission.asked", {
+        id: "per_npm",
+        sessionID: ROOT,
+        action: "shell",
+        resources: ["npm test"],
+        save: ["npm *"],
+        source: { type: "tool", messageID: "msg_a", id: "call_1" },
+      });
+      const asked = yield* next((event) => event.type === "request.opened");
+      yield* adapter.respondToRequest(
+        threadId,
+        ApprovalRequestId.make(asked.requestId!),
+        "acceptForSession",
+      );
+      expect(npmRules()).toEqual(["allow npm *"]);
+
+      // An answer from before the deny arrives after it.
+      const before = agents();
+      let release = () => {};
+      answers.push(() => new Promise((resolve) => (release = () => resolve(before))));
+      yield* send("agent.updated", {});
+      yield* settle;
+      yield* deny("npm publish *");
+      yield* settle;
+      release();
+      yield* settle;
+      expect(npmRules()).toEqual(["allow npm *", "deny npm publish *"]);
+
+      // OpenCode fails to answer once.
+      answers.push(() => Promise.reject(new Error("connection reset")));
+      yield* deny("npm unpublish *");
+      yield* Effect.sleep(Duration.millis(400));
+      expect(npmRules()).toEqual(["allow npm *", "deny npm publish *", "deny npm unpublish *"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("leaves a stopped session's rules to the runtime that has it next", () =>
+    Effect.gen(function* () {
+      let release: (() => void) | undefined;
+      let hold = false;
+      const agents = {
+        data: [
+          {
+            id: "build",
+            mode: "primary",
+            permissions: [{ action: "shell", resource: "rm *", effect: "deny" }],
+          },
+        ],
+      };
+      const { adapter, calls, send, drain, threadId, cwd } = yield* harnessWith({
+        "agent.list": () =>
+          hold
+            ? new Promise((resolve) => (release = () => resolve(agents)))
+            : { data: [{ id: "build", mode: "primary" }] },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      hold = true;
+      yield* send("agent.updated", {});
+      yield* drain;
+      expect(release).toBeDefined();
+      yield* adapter.stopSession(threadId);
+      calls.length = 0;
+      release!();
+      yield* drain;
+      expect(calls.some((call) => call.method === "session.update")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("never plans on the build agent's rules after a switch that failed halfway", () =>
+    Effect.gen(function* () {
+      let refuse = false;
+      const { adapter, calls, threadId, cwd } = yield* harnessWith({
+        "session.update": () => {
+          if (refuse) throw new Error("connection reset");
+        },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      const plan = {
+        threadId,
+        messageId: MessageId.make("m1"),
+        input: "plan it",
+        interactionMode: "plan" as const,
+      };
+      refuse = true;
+      yield* adapter.sendTurn(plan).pipe(Effect.flip);
+      expect(calls.some((call) => call.method === "session.prompt")).toBe(false);
+
+      refuse = false;
+      calls.length = 0;
+      yield* adapter.sendTurn(plan);
+      const sent = calls.map((call) => call.method);
+      expect(sent.indexOf("session.update")).toBeGreaterThanOrEqual(0);
+      expect(sent.indexOf("session.update")).toBeLessThan(sent.indexOf("session.prompt"));
+      expect(calls.find((call) => call.method === "session.update")?.input).toMatchObject({
+        permissions: expect.arrayContaining([{ action: "edit", resource: "*", effect: "deny" }]),
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("switches back to the build agent when the answer to a switch was lost", () =>
+    Effect.gen(function* () {
+      let lost = true;
+      const { adapter, calls, send, threadId, cwd } = yield* harnessWith({
+        "session.switchAgent": () => {
+          if (lost) throw new Error("connection reset");
+        },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      const turn = { threadId, messageId: MessageId.make("m1"), input: "go" };
+      yield* adapter.sendTurn({ ...turn, interactionMode: "plan" }).pipe(Effect.flip);
+      lost = false;
+      yield* send("agent.updated", {});
+      yield* Effect.sleep(Duration.millis(30));
+      yield* adapter.sendTurn(turn);
+      expect(calls.findLast((call) => call.method === "session.switchAgent")?.input).toMatchObject({
+        agent: "build",
+      });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
