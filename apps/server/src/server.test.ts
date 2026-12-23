@@ -3218,6 +3218,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               Stream.runHead(client[WS_METHODS.outsideAgentsSubscribe]({})),
             ),
             outsideAgentsDenyAll: Effect.exit(client[WS_METHODS.outsideAgentsDenyAll]({})),
+            // Where the owner works with other agents is not a guest's business.
+            recentAgentFolders: Effect.exit(client[WS_METHODS.serverListRecentAgentFolders]({})),
           }),
         ),
       );
@@ -3231,6 +3233,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assertOwnerRequired(deviceResults.authAccess);
       assertOwnerRequired(deviceResults.outsideAgents);
       assertOwnerRequired(deviceResults.outsideAgentsDenyAll);
+      assertOwnerRequired(deviceResults.recentAgentFolders);
 
       const ownerInvite = yield* Effect.scoped(
         withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>

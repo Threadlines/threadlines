@@ -2,6 +2,7 @@ import { scopedProjectKey, scopeProjectRef } from "@threadlines/client-runtime";
 import {
   DEFAULT_NEW_THREAD_RUNTIME_MODE,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  type ModelSelection,
   type ScopedProjectRef,
   type ScopedThreadRef,
   type ThreadEnvMode,
@@ -23,6 +24,7 @@ import { preserveRightPanelSearchParamsForDraftNavigation } from "../diffRouteSe
 import { resolveNewThreadPlacement, type ThreadContextLike } from "../lib/chatThreadActions";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { requestNewThreadComposerFocus } from "../newThreadComposerFocus";
+import { requestNewThreadSend } from "../newThreadSend";
 import {
   applyNewThreadDefaultsToDraft,
   placeDraftFromSettings,
@@ -81,6 +83,13 @@ function useNewThreadState() {
         /** The parts of `initialPrompt` somebody else wrote: an issue's text,
          *  a review comment. See `ComposerThreadDraftState.pastedTexts`. */
         initialPromptPastes?: ReadonlyArray<string>;
+        /** Sends `initialPrompt` once the thread is on screen, for a surface
+         *  with its own Send button. Always in a fresh draft: a reused one can
+         *  still be getting contents back that nobody meant to send. */
+        sendInitialPrompt?: boolean;
+        /** The agent and model somebody chose for this thread, in place of the
+         *  ones new threads start with. */
+        modelSelection?: ModelSelection;
         /** The thread the draft must become, for a caller that already named it
          *  to the server (the checkout dialog starts the worktree's setup script
          *  under it). Always mints a fresh draft, since a reused one has its own. */
@@ -110,6 +119,13 @@ function useNewThreadState() {
           requestNewThreadComposerFocus(draftId);
         }
       };
+      const setUpDraft = async (draftId: DraftId) => {
+        await applyNewThreadDefaultsToDraft(draftId, projectRef.environmentId);
+        if (options?.modelSelection) {
+          useComposerDraftStore.getState().setModelSelection(draftId, options.modelSelection);
+        }
+        if (sendsPrompt) requestNewThreadSend(draftId, initialPrompt);
+      };
       const currentRouteTarget = getCurrentRouteTarget();
       // Read projects at call time: a project created moments ago reaches the
       // store before this callback is recreated, and a stale list here means
@@ -126,7 +142,8 @@ function useNewThreadState() {
       const hasBranchOption = options?.branch !== undefined;
       const hasWorktreePathOption = options?.worktreePath !== undefined;
       const hasEnvModeOption = options?.envMode !== undefined;
-      const requiredThreadId = options?.threadId ?? null;
+      const sendsPrompt = options?.sendInitialPrompt === true && initialPrompt.trim().length > 0;
+      const requiredThreadId = options?.threadId ?? (sendsPrompt ? newThreadId() : null);
       const storedDraftThread = requiredThreadId
         ? null
         : (getDraftSessionByLogicalProjectKey(logicalProjectKey) ??
@@ -213,10 +230,7 @@ function useNewThreadState() {
           // long ago; "new thread" means today's, so the defaults are applied
           // again, after the draft is on its project (moving it drops a room).
           // The draft opens meanwhile: the defaults never hold it up.
-          const defaultsApplied = applyNewThreadDefaultsToDraft(
-            emptyStoredDraftThread.draftId,
-            projectRef.environmentId,
-          );
+          const defaultsApplied = setUpDraft(emptyStoredDraftThread.draftId);
           if (
             options?.navigate !== false &&
             (currentRouteTarget?.kind !== "draft" ||
@@ -258,7 +272,7 @@ function useNewThreadState() {
         placeFromSettings(currentDraftId);
         writeInitialPrompt(currentDraftId);
         focusComposer(currentDraftId);
-        return applyNewThreadDefaultsToDraft(currentDraftId, projectRef.environmentId);
+        return setUpDraft(currentDraftId);
       }
 
       const draftId = newDraftId();
@@ -278,7 +292,7 @@ function useNewThreadState() {
         placeFromSettings(draftId);
         writeInitialPrompt(draftId);
         focusComposer(draftId);
-        const defaultsApplied = applyNewThreadDefaultsToDraft(draftId, projectRef.environmentId);
+        const defaultsApplied = setUpDraft(draftId);
 
         if (options?.navigate !== false) {
           await router.navigate({

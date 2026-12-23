@@ -15,7 +15,7 @@ import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { failureNotice, toastManager } from "../ui/toast";
 
-const DATA_SHARING_LABEL = "Share chats for training";
+export const DATA_SHARING_LABEL = "Share chats for training";
 const DATA_SHARING_DESCRIPTION =
   "On, Meta may train its models on your Muse chats and your plan lasts longer. Off, your chats stay out of training and use your plan up faster.";
 

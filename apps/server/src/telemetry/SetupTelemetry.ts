@@ -14,12 +14,16 @@ export function recordSetupEvent(analytics: AnalyticsServiceShape, event: SetupT
         ...(event.agentsStillChecking !== undefined
           ? { agentsStillChecking: event.agentsStillChecking }
           : {}),
+        ...(event.anyProjectFound !== undefined ? { anyProjectFound: event.anyProjectFound } : {}),
       });
     case "finished":
       return analytics.record("setup.finished", {
         isFirstRun: event.isFirstRun,
         destination: event.destination,
         connectSkipped: event.connectSkipped,
+        ...(event.firstMessage !== undefined ? { firstMessage: event.firstMessage } : {}),
+        ...(event.suggestion !== undefined ? { suggestion: event.suggestion } : {}),
+        ...(event.projectFrom !== undefined ? { projectFrom: event.projectFrom } : {}),
       });
     case "dismissed":
       return analytics.record("setup.dismissed", { step: event.step });

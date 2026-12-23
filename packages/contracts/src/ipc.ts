@@ -1,3 +1,4 @@
+import type { RecentAgentFoldersResult } from "./recentAgentFolders.ts";
 import type { SetupTelemetryEvent } from "./setupTelemetry.ts";
 import type { WhatsNewTelemetryEvent } from "./whatsNewTelemetry.ts";
 import type { FleetUpdateRequest, FleetUpdateStatus } from "./fleetUpdates.ts";
@@ -2398,6 +2399,8 @@ export interface LocalApi {
     starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
     recordSetupEvent: (input: SetupTelemetryEvent) => Promise<void>;
     recordWhatsNewEvent: (input: WhatsNewTelemetryEvent) => Promise<void>;
+    /** Folders the owner has worked in with Claude and Codex on this computer, newest first. */
+    listRecentAgentFolders: () => Promise<RecentAgentFoldersResult>;
     /** Records an anonymous GitHub star prompt or external support link click. */
     recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (

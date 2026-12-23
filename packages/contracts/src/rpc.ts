@@ -4,6 +4,7 @@ import {
   CheckReceiptError,
   CheckReceiptInput,
 } from "./checkReceipts.ts";
+import { RecentAgentFoldersResult } from "./recentAgentFolders.ts";
 import { SetupTelemetryEvent } from "./setupTelemetry.ts";
 import { WhatsNewTelemetryEvent } from "./whatsNewTelemetry.ts";
 import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
@@ -917,6 +918,7 @@ export const WS_METHODS = {
   serverStarRepository: "server.starRepository",
   serverRecordSetupEvent: "server.recordSetupEvent",
   serverRecordWhatsNewEvent: "server.recordWhatsNewEvent",
+  serverListRecentAgentFolders: "server.listRecentAgentFolders",
   serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
@@ -1421,6 +1423,12 @@ export const WsServerRecordSetupEventRpc = Rpc.make(WS_METHODS.serverRecordSetup
 });
 export const WsServerRecordWhatsNewEventRpc = Rpc.make(WS_METHODS.serverRecordWhatsNewEvent, {
   payload: WhatsNewTelemetryEvent,
+});
+/** Folders the owner has worked in with Claude and Codex on this computer. */
+export const WsServerListRecentAgentFoldersRpc = Rpc.make(WS_METHODS.serverListRecentAgentFolders, {
+  payload: Schema.Struct({}),
+  success: RecentAgentFoldersResult,
+  error: WsOwnerRequiredError,
 });
 /** Records an anonymous GitHub star prompt or external support link click. */
 export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
@@ -3647,6 +3655,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerStarRepositoryRpc,
   WsServerRecordSetupEventRpc,
   WsServerRecordWhatsNewEventRpc,
+  WsServerListRecentAgentFoldersRpc,
   WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,

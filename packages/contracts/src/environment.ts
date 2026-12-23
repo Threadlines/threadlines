@@ -106,6 +106,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   firstChatTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `server.recordWhatsNewEvent` for anonymous "What's new" counts. */
   whatsNewTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** The server lists the folders its agents were used in (`server.listRecentAgentFolders`). */
+  recentAgentFolders: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`). */
