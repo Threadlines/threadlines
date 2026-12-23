@@ -73,11 +73,12 @@ export function reviewSandboxArgs(input: {
   const agent = param("AGENT", input.agent);
   // The CLI has to see the folder it runs from, not only its own file. Without
   // that macOS fails its TLS checks and every model ID comes back unknown.
+  const agentFolder = param("AGENT_FOLDER", dirname(input.agent));
   const policy = `(version 1)
 (allow default)
 (deny file-write* process-exec appleevent-send)
 (deny file-read* ${subpaths("SEALED", sealedFolders(input.root))})
-(allow file-read* ${subpaths("READABLE", input.readable)} (literal ${agent}) (subpath ${param("ROOT", input.root)}))
+(allow file-read* ${subpaths("READABLE", input.readable)} (literal ${agent}) (literal ${agentFolder}) (subpath ${param("ROOT", input.root)}))
 (allow file-write* (subpath ${param("TEMP", join(input.root, "home"))}))
 (allow file-write* (literal "/dev/null"))
 (allow process-exec (literal ${agent}))`;
@@ -209,12 +210,10 @@ export const makeAntigravityReview = (input: {
         !isWithin(folder, root),
     );
     const readable = [checkout, ...readRoots];
-    // Clone the CLI outside the review's writable directory.
-    const agent = join(root, "antigravity");
-    yield* Effect.tryPromise(async () => {
-      await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
-      await fs.copyFile(input.executable, agent, fs.constants.COPYFILE_FICLONE);
-    });
+    yield* Effect.tryPromise(() => fs.mkdir(cwd, { recursive: true, mode: 0o700 }));
+    // Run the installed CLI, never a copy of it: macOS checks a program the
+    // first time it runs, which took about 2 seconds for each review's copy.
+    const agent = yield* Effect.tryPromise(() => fs.realpath(input.executable));
     yield* writeAntigravityProfileSettings(profileDir, input.signIn);
     if (input.signIn.method === "oauth-personal" || input.signIn.method === "oauth-business") {
       const target = antigravityTokenPath(profileDir);

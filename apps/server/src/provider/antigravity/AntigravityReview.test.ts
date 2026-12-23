@@ -31,18 +31,27 @@ it.skipIf(process.platform !== "darwin")(
       const named = join(root, "named");
       const review = join(root, "review");
       const temp = join(review, "home");
-      for (const folder of [checkout, named, temp]) await fs.mkdir(folder, { recursive: true });
+      // Stands in for the folder the CLI is installed in, among the user's files.
+      const installed = join(root, "installed");
+      for (const folder of [checkout, named, temp, installed])
+        await fs.mkdir(folder, { recursive: true });
       const file = join(checkout, "test");
       await fs.writeFile(file, "check\n");
       await fs.writeFile(join(named, "brief"), "check\n");
       // Next to the review's own folder, as another review's sign-in is.
       const secret = join(root, "secret");
       await fs.writeFile(secret, "secret\n");
+      const beside = join(installed, "secret");
+      await fs.writeFile(beside, "secret\n");
+      await fs.writeFile(join(installed, "antigravity"), "cli");
       const agent = await fs.realpath("/bin/bash");
+      const folderOf = (path: string) => `AGENT_FOLDER=${path}`;
       const result = spawnSync(
         "/usr/bin/sandbox-exec",
         [
-          ...reviewSandboxArgs({ agent, root: review, readable: [checkout, named] }),
+          ...reviewSandboxArgs({ agent, root: review, readable: [checkout, named] }).map((arg) =>
+            arg === folderOf(dirname(agent)) ? folderOf(installed) : arg,
+          ),
           "-c",
           `read value < "$1" && test "$value" = check || exit 1
           echo ok > "$2/out" || exit 2
@@ -53,6 +62,9 @@ it.skipIf(process.platform !== "darwin")(
           (echo no > "$3/brief") && exit 7
           (read value < "$4") && exit 8
           (read value < "$5") && exit 9
+          (read value < "$6") && exit 10
+          (echo no > "$6") && exit 11
+          set -- "$7"/*; test $# = 2 || exit 12
           exit 0`,
           "test",
           file,
@@ -60,12 +72,15 @@ it.skipIf(process.platform !== "darwin")(
           named,
           secret,
           fileURLToPath(import.meta.url),
+          beside,
+          installed,
         ],
         { cwd: temp, encoding: "utf8", env: { HOME: temp } },
       );
       expect(result.status, result.stderr).toBe(0);
       expect(await fs.readFile(file, "utf8")).toBe("check\n");
       expect(await fs.readFile(join(temp, "out"), "utf8")).toBe("ok\n");
+      expect(await fs.readFile(beside, "utf8")).toBe("secret\n");
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
@@ -80,7 +95,7 @@ it("isolates the reviewer from profile hooks, settings and the working directory
     await fs.writeFile(token, "dummy-sign-in");
     await fs.writeFile(join(root, "settings.json"), "do not load");
     const executable = join(root, "managed-cli");
-    await fs.writeFile(executable, "original", { mode: 0o700 });
+    await fs.writeFile(executable, "cli", { mode: 0o700 });
     const reviewRoot = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -94,13 +109,13 @@ it("isolates the reviewer from profile hooks, settings and the working directory
           });
           expect(spawn.inheritEnv).toBe(false);
           expect(spawn.env.HOME).not.toBe(root);
-          const staged = join(dirname(spawn.env.HOME!), "antigravity");
           expect(spawn.args).toContain(`TEMP=${spawn.env.HOME}`);
-          expect(spawn.args).toContain(`AGENT=${staged}`);
-          expect(spawn.args[spawn.args.indexOf("acp") - 1]).toBe(staged);
-          yield* Effect.promise(() => fs.access(staged, fs.constants.X_OK));
-          yield* Effect.promise(() => fs.writeFile(executable, "updated"));
-          expect(yield* Effect.promise(() => fs.readFile(staged, "utf8"))).toBe("original");
+          // The installed CLI itself: macOS checks every new copy, which is slow.
+          expect(spawn.args).toContain(`AGENT=${executable}`);
+          expect(spawn.args[spawn.args.indexOf("acp") - 1]).toBe(executable);
+          expect(yield* Effect.promise(() => fs.readdir(dirname(spawn.env.HOME!)))).toEqual([
+            "home",
+          ]);
           expect(spawn.args).toContain("--include-default-customizations=false");
           expect(spawn.cwd).toBe(join(spawn.env.HOME!, "review"));
           expect(yield* Effect.promise(() => fs.readdir(spawn.cwd))).toEqual([]);
@@ -281,7 +296,6 @@ it("refuses only what the sandbox would let a review do", async () => {
           for (const path of [
             antigravityTokenPath(spawn.env.GEMINI_HOME!),
             join(checkout, "home", "review"),
-            join(dirname(spawn.env.HOME!), "antigravity"),
             join(checkout, "dangling"),
             join(checkout, "dangling", "missing"),
             [checkout, "missing", "..", "..", "project-private", "managed-cli"].join(sep),
