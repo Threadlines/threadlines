@@ -64,8 +64,11 @@ const GIVE_BACK_PAUSE = "25 millis";
 const REMEMBERED_REQUESTS = 50;
 /** How long the page says what came free. */
 const SHOW_DONE_MS = 24 * 60 * 60_000;
-/** Checking and compacting 15 GB took about 3 minutes on a fast disk. */
-const COMPACTED_PER_MINUTE = 5_000_000_000;
+/**
+ * Checking and compacting 15 GB took up to 3 minutes on a Mac. On a Windows PC
+ * 3.6 GB took 2 minutes.
+ */
+const COMPACTED_PER_MINUTE = process.platform === "win32" ? 2_000_000_000 : 5_000_000_000;
 
 export interface PictureMoveShape {
   /** What the Storage page shows now, then each change. Null for no row. */
@@ -302,7 +305,7 @@ export const makePictureMove = (options: PictureMoveOptions = {}) =>
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("could not tell what shrinking the database would free", {
-            cause,
+            cause: Cause.pretty(cause),
           }).pipe(Effect.as(null)),
         ),
       );
@@ -486,7 +489,9 @@ export const makePictureMove = (options: PictureMoveOptions = {}) =>
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
         const error = Cause.squash(cause);
-        return Effect.logWarning("moving old pictures out of the database failed", { cause }).pipe(
+        return Effect.logWarning("moving old pictures out of the database failed", {
+          cause: Cause.pretty(cause),
+        }).pipe(
           Effect.andThen(
             save({
               phase: "failed",

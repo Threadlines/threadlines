@@ -1,6 +1,6 @@
 # Store tool pictures as files
 
-Status: built on Dec 22 2026. See "What was checked" for the tests that still need another computer.
+Status: built on Dec 22 2026. See "What was checked".
 
 ## Goal
 
@@ -24,15 +24,15 @@ The finished job, run on a copy of that database:
 
 |                                      | Result                                     |
 | ------------------------------------ | ------------------------------------------ |
-| Moving the pictures                  | 151 seconds, each file flushed and checked |
-| Longest the server was held          | 58 ms, and 2 ms or less 99% of the time    |
-| Picture files written                | 12,931 files, 2.83 GB                      |
-| Compaction, with its checks          | 50 seconds                                 |
-| Database after compaction            | 7.8 GB, down from 15.1 GB                  |
-| Total on disk, database and pictures | 10.6 GB, down from 15.1 GB                 |
+| Moving the pictures                  | 153 seconds, each file flushed and checked |
+| Longest the server was held          | 46 ms, and 2 ms or less 99% of the time    |
+| Picture files written                | 13,072 files, 2.86 GB                      |
+| Compaction, with its checks          | 46 seconds                                 |
+| Database after compaction            | 7.9 GB, down from 15.1 GB                  |
+| Total on disk, database and pictures | 10.7 GB, down from 15.1 GB                 |
 | Pictures whose bytes changed         | None, checked by hash after each part      |
 
-The middle rows matter. Until the database is compacted, moving old pictures out makes disk use go up by 2.8 GB, because SQLite keeps the freed pages. So moving old pictures and compacting belong to one action.
+The middle rows matter. Until the database is compacted, moving old pictures out makes disk use go up by 2.9 GB, because SQLite keeps the freed pages. So moving old pictures and compacting belong to one action.
 
 ## Rules that must hold
 
@@ -149,7 +149,7 @@ Two kinds of database exist. One made or compacted since Dec 8 2026 is in increm
 - "The desktop app started it" means the server got the desktop app's one-time token. The mode alone can be set by hand.
 - The start marks the job as compacting, then runs the existing `compactDatabase` with `--skip-prune` behavior before anything opens the database. If the next start finds that mark, the last try was cut short. It records "interrupted", starts normally, and the row offers to try again. So a crash can't cause a loop. A `VACUUM` that is cut short leaves the old file intact.
 - `compactDatabase` waits up to 5 seconds for the lock, where today it gives up at once.
-- The page says about 1 minute for every 5 GB. The copy of the 15 GB database took 50 seconds with its files already in memory, and a cold start takes longer.
+- The page says about 1 minute for every 5 GB, and for every 2 GB on Windows, where a 3.6 GB database took 2 minutes. The copy of the 15 GB database took 46 seconds with its files already in memory, and a cold start takes longer. A test database that stayed at 14 GB took 76 seconds.
 - The server writes a start line and a finish line, like the migration lines. The desktop app must learn both. Without them it gives up after 5 minutes in all. With them it keeps waiting and the startup window says what is happening. Quitting in the middle is safe.
 - If there is no longer enough space, or a check fails, the server starts normally and the row shows why.
 - Afterwards the database is in incremental mode and gives space back by itself.
@@ -183,11 +183,14 @@ This ships as one build. The steps are an order, not separate releases.
 ## What was checked
 
 - Done: the whole job on a copy of a real database, with the hash of every picture compared before, between and after the two parts.
+- Done: the desktop app on macOS, with a 15 GB test database. The startup window showed for the whole compaction and the app opened by itself. Quit in that window stopped the compaction within a second, and the next start offered to try again.
 - Done: both kinds of database in the running app, from the button to "Freed". The older kind with the command. All 1,882 picture files matched their hash afterwards.
-- Not done: cutting the power of a Windows and a Linux virtual machine during part 1, to check that every reference still has its file.
-- Not done: how long the server is held during part 1 on Windows, and the startup window on screen there.
+- Done: the desktop app on a Windows 11 PC. Part 1 took 49 seconds for 1,464 pictures. The server answered within 108 ms at worst, while the regular storage maintenance also ran. Hard kills at five moments of part 1 and four of the compaction lost nothing, and Try again finished each job.
+- Done: simulated power cuts. The job ran on a virtual disk while images of that disk were taken, 27 on Windows (NTFS) and 22 on Linux (ext4). An image holds only what the system had written to the disk by then. No image missed a picture or had a damaged database. Every image that was given the job again finished it. Unflushed control files were lost from many images, and flushed ones from none.
+- Not done: a packaged build on Windows. The tests ran the development build of the app.
+- Known limit: when `compact-db` runs in a terminal and someone opens the desktop app, nothing shows for about 23 seconds, then "couldn't start, database is locked". The command still finishes.
 - Known limit: the command can't run in the Docker container, which ends with the server. There, `compact-db` needs its own `docker run` with the same volume.
-- Known limit: if the desktop app is force-quit while the database is being compacted, the server process goes on until it finishes. A launch in those minutes can fail, and works again afterwards.
+- Known limit: if the desktop app is force-quit while the database is being compacted, the server process goes on until it finishes. A launch in those minutes shows "couldn't start, database is locked" with a Try Again button. In a test that lasted under a minute, and no picture was lost.
 
 ## Left out
 

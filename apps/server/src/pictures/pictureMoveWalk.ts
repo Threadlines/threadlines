@@ -48,7 +48,11 @@ export interface PictureRowChange {
 export class PictureWalkFailed extends Data.TaggedError("PictureWalkFailed")<{
   readonly kind: "disk-full" | "other";
   readonly detail: string;
-}> {}
+}> {
+  override get message(): string {
+    return this.detail;
+  }
+}
 
 export const payloadHash = (payload: string | Uint8Array) =>
   createHash("sha256").update(payload).digest("hex");
