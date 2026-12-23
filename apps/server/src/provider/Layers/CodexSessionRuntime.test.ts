@@ -16,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
+import { MANAGED_WORKTREE_INSTRUCTION } from "@threadlines/shared/contextSeed";
 import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
@@ -239,10 +240,10 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
-  const panelContext = {
+  const controlsContext = {
     threadlines_controls: {
       kind: "application",
-      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+      value: `${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
     },
   };
 
@@ -311,7 +312,9 @@ describe("buildTurnStartParams", () => {
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
-    assert.deepStrictEqual(params.additionalContext, {});
+    assert.deepStrictEqual(params.additionalContext, {
+      threadlines_controls: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
+    });
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -347,13 +350,13 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
-      additionalContext: panelContext,
+      additionalContext: controlsContext,
       collaborationMode: {
         mode: "plan",
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
         },
       },
     });
@@ -394,7 +397,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       additionalContext: {
-        ...panelContext,
+        ...controlsContext,
         threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
       },
       model: "gpt-5.3-codex",
@@ -402,7 +405,7 @@ describe("buildTurnStartParams", () => {
         mode: "default",
         settings: {
           model: "gpt-5.3-codex",
-          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
         },
       },
     });
@@ -437,8 +440,8 @@ describe("buildTurnStartParams", () => {
     ]);
   });
 
-  it("points the thread's own agent at Threadlines' scheduled tasks, never a side answer", () => {
-    const instructionsOf = (input: { readonly lockdown?: boolean }) =>
+  it("tells the thread's own agent about each tool it has where every model reads it, never a side answer", () => {
+    const controlsOf = (input: { readonly lockdown?: boolean }) =>
       Effect.runSync(
         buildTurnStartParams({
           threadId: "provider-thread-1",
@@ -453,20 +456,30 @@ describe("buildTurnStartParams", () => {
           guide: true,
           ...input,
         }),
-      ).collaborationMode?.settings.developer_instructions ?? "";
+      ).additionalContext?.threadlines_controls?.value ?? "";
+    const toolSections = [
+      "<threadlines_browser>",
+      "<threadlines_pages>",
+      "<threadlines_commands>",
+      "<threadlines_devices>",
+      "<threadlines_schedules>",
+      "<threadlines_guide>",
+      MANAGED_WORKTREE_INSTRUCTION,
+    ];
 
-    const normal = instructionsOf({});
+    const normal = controlsOf({});
+    assert.deepStrictEqual(
+      toolSections.filter((section) => !normal.includes(section)),
+      [],
+    );
     assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(!normal.includes("<threadlines_browser>"));
+    assert.ok(normal.includes("<threadlines_file_links>"));
 
-    const lockedDown = instructionsOf({ lockdown: true });
-    assert.ok(!lockedDown.includes("<threadlines_schedules>"));
-    assert.ok(!lockedDown.includes("<threadlines_browser>"));
-    assert.ok(!lockedDown.includes("<threadlines_pages>"));
-    assert.ok(!lockedDown.includes("<threadlines_commands>"));
-    assert.ok(!lockedDown.includes("<threadlines_devices>"));
-    assert.ok(!lockedDown.includes("<threadlines_guide>"));
-    assert.ok(!lockedDown.includes("git worktree remove"));
+    const lockedDown = controlsOf({ lockdown: true });
+    assert.deepStrictEqual(
+      toolSections.filter((section) => lockedDown.includes(section)),
+      [],
+    );
     assert.ok(lockedDown.includes("<threadlines_file_links>"));
   });
 
@@ -493,7 +506,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: controlsContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -519,7 +532,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: controlsContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
