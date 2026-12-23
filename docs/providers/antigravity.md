@@ -71,8 +71,8 @@ synchronously over ACP session setup, and listing it in `_meta.antigravity.eager
 1.5.26+ so all of its tools stay eager on Turn 1 while counting eagerly against the 20k budget).
 When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
-panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
-project brief) in session setup `_meta` on `session/new`, `session/fork`, `session/resume`, and `session/load`
+panel, pages, command requests, devices, schedules, guide, progress notes, file links, managed
+worktree, and the project brief) in session setup `_meta` on `session/new`, `session/fork`, `session/resume`, and `session/load`
 instead of prepending the project brief to the first turn; older binaries keep the first-turn
 preface. When `agy acp` advertises `sessionCapabilities.additionalDirectories` and Agent Pages are
 enabled, Threadlines passes the thread's page assets folder in `additionalDirectories` so

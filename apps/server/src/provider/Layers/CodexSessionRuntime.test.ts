@@ -27,6 +27,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -242,7 +243,7 @@ describe("buildTurnStartParams", () => {
   const panelContext = {
     threadlines_controls: {
       kind: "application",
-      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+      value: `${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${PROGRESS_NOTE_INSTRUCTIONS}`,
     },
   };
 

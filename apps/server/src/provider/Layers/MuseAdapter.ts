@@ -125,6 +125,7 @@ import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import { supportsMuse15 } from "../muse/MuseBinary.ts";
 import { rewindMuse } from "../muse/MuseRewind.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
   museMethodUnavailable,
   describeMuseExit,
@@ -2385,6 +2386,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ...(ctx.computerTools ? [buildComputerInstructions("")] : []),
         ...(ctx.scheduleTools ? [buildScheduleInstructions({ toolPrefix: "" })] : []),
         ...(ctx.roomEndpoint ? [buildGuideInstructions({ toolPrefix: "" })] : []),
+        PROGRESS_NOTE_INSTRUCTIONS,
         FILE_LINK_INSTRUCTIONS,
         ...(ctx.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
       ].join("\n\n");

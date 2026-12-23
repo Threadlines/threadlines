@@ -98,6 +98,7 @@ import {
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
   CODEX_BROWSER_TOKEN_ENV_VAR,
@@ -949,6 +950,7 @@ export function buildTurnStartParams(input: {
             kind: "application",
             value: [
               CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+              PROGRESS_NOTE_INSTRUCTIONS,
               ...(input.computerTools ? [buildComputerInstructions()] : []),
             ]
               .filter((section) => section.length > 0)

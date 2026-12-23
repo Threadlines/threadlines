@@ -58,9 +58,11 @@ function sameRows(left: ReadonlySet<string>, right: ReadonlySet<string>): boolea
 
 /** From this length on a message may be part of the answer. */
 const LONG_NOTE_LENGTH = 800;
-/** A picture, a code block (fenced or indented) or a table: something the
- *  agent wanted seen. */
-const SHOWN_CONTENT_RE = /!\[[^\]]*\]\(|^\s*(?:`{3}|~{3})|^(?: {4}|\t)\s*\S|^\s*\|?\s*:?-+:?\s*\|/m;
+/** A picture, a code block (fenced or indented), a table or a quote: something
+ *  the agent wanted seen. Most agents are told to quote what they ask of the
+ *  reader while they work (progressNoteInstructions.ts on the server). */
+const SHOWN_CONTENT_RE =
+  /!\[[^\]]*\]\(|^\s*(?:`{3}|~{3})|^(?: {4}|\t)\s*\S|^\s*\|?\s*:?-+:?\s*\||^ {0,3}>[ \t]*\S/m;
 /** A picture's path in a link or in backticks, which the chat draws as the
  *  picture. It draws a path in plain text too: findBareImagePaths. */
 const PICTURE_PATH_RE = new RegExp(
