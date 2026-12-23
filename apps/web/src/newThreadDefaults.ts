@@ -30,6 +30,7 @@ import { nextRoomAgentName } from "@threadlines/shared/threadParticipants";
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import { getPickerModelName } from "./components/chat/providerIconUtils";
+import { deriveAgentStatus, isProviderReady } from "./components/settings/agentStatus";
 import {
   composerDraftActiveModelSelection,
   composerDraftHasUserContent,
@@ -216,24 +217,56 @@ function draftActiveSelection(draftId: DraftId): ModelSelection | null {
   );
 }
 
+/** False once a check has shown the agent can't take a turn as it is. */
+function mayTakeTurn(provider: ServerProvider): boolean {
+  const { kind } = deriveAgentStatus({
+    enabled: provider.enabled,
+    driverKind: provider.driver,
+    snapshot: provider,
+  });
+  // An update of an installed agent finishes by itself; a first install may not.
+  return kind === "ready" || kind === "checking" || (kind === "installing" && provider.installed);
+}
+
 /**
- * The agent a new thread on this computer runs with when no default is chosen
- * and nothing was picked yet: what a fresh draft's composer settles on. That
- * is resolveComposerProviderSelection over the composer's own entry order
- * (Codex when it is on, else the first agent that is) at that agent's default
- * model; with no providers listed yet (still loading, or no config), the
- * draft's offline fallback, Codex at DEFAULT_MODEL.
+ * The agent a new thread starts on when nothing was picked and no default is
+ * chosen: Codex when it is on, else the first agent that is
+ * (resolveComposerProviderSelection over the composer's own order). When that
+ * one is missing, signed out or broken and another agent is ready, the ready
+ * one, so a first message is not held for a sign-in nobody asked for. An agent
+ * the user picked is never swapped: the composer says what it needs instead.
  */
-export function fallbackNewThreadModelSelection(config: ComputerConfig | null): ModelSelection {
-  const offline = { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL };
-  const entries = config === null ? [] : deriveDisplayProviderInstanceEntries(config.providers);
-  if (config === null || entries.length === 0) return offline;
-  const { instanceId } = resolveComposerProviderSelection({
+export function fallbackNewThreadInstanceId(
+  providers: ReadonlyArray<ServerProvider>,
+): ProviderInstanceId {
+  const entries = deriveDisplayProviderInstanceEntries(providers);
+  if (entries.length === 0) return ProviderInstanceId.make("codex");
+  const { instanceId, driverKind } = resolveComposerProviderSelection({
     entries,
     candidates: [],
     lockedProvider: null,
     fallbackDriverKind: ProviderDriverKind.make("codex"),
   });
+  const usual = entries.find((entry) => entry.instanceId === instanceId);
+  if (usual === undefined || mayTakeTurn(usual.snapshot)) return instanceId;
+  const ready = entries.filter((entry) => isProviderReady(entry.snapshot));
+  return (
+    ready.find((entry) => entry.driverKind === driverKind)?.instanceId ??
+    ready[0]?.instanceId ??
+    instanceId
+  );
+}
+
+/**
+ * {@link fallbackNewThreadInstanceId} at that agent's default model: what a
+ * fresh draft's composer settles on. With no providers listed yet (still
+ * loading, or no config), the draft's offline fallback, Codex at DEFAULT_MODEL.
+ */
+export function fallbackNewThreadModelSelection(config: ComputerConfig | null): ModelSelection {
+  const offline = { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL };
+  const entries = config === null ? [] : deriveDisplayProviderInstanceEntries(config.providers);
+  if (config === null || entries.length === 0) return offline;
+  const instanceId = fallbackNewThreadInstanceId(config.providers);
   const model = resolveAppModelSelectionForInstance(
     instanceId,
     { ...config.settings, ...getClientSettings() },

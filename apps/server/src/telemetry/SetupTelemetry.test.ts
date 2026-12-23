@@ -15,6 +15,11 @@ describe("setup telemetry", () => {
       { kind: "step_shown", ...shown },
       { kind: "finished", ...finished },
       { kind: "dismissed", step: "connect" },
+      { kind: "first_chat_shown", destination: "folder", agents: "ready" },
+      { kind: "first_chat_typing_started", prompt: "private words" },
+      { kind: "first_chat_suggestion_clicked", suggestion: "explain_project" },
+      { kind: "first_chat_message_held", reason: "notAuthenticated", otherAgentReady: true },
+      { kind: "first_chat_message_failed", error: "private words" },
     ]) {
       const input = decode({ ...event, path: "/private", repo: "secret" });
       const extra = { ...input, account: "secret" };
@@ -24,6 +29,11 @@ describe("setup telemetry", () => {
       ["setup.step_shown", shown],
       ["setup.finished", finished],
       ["setup.dismissed", { step: "connect" }],
+      ["first_chat.shown", { destination: "folder", agents: "ready" }],
+      ["first_chat.typing_started"],
+      ["first_chat.suggestion_clicked", { suggestion: "explain_project" }],
+      ["first_chat.message_held", { reason: "notAuthenticated", otherAgentReady: true }],
+      ["first_chat.message_failed"],
     ]);
   });
   it("rejects free text and mistyped fields", () => {
@@ -31,6 +41,9 @@ describe("setup telemetry", () => {
       decode({ kind: "finished", destination: "folder", connectSkipped: true }),
     ).toThrow();
     expect(() => decode({ kind: "dismissed", step: "/path" })).toThrow();
+    expect(() =>
+      decode({ kind: "first_chat_suggestion_clicked", suggestion: "my own words" }),
+    ).toThrow();
     expect(() =>
       decode({ kind: "finished", isFirstRun: true, destination: "repo", connectSkipped: false }),
     ).toThrow();

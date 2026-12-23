@@ -61,6 +61,7 @@ import { ProjectThreadMap, THREAD_MAP_GUTTER_X, useOpenThreadKey } from "./Proje
 import { THREAD_MAP_MIN_DRAWN_WIDTH } from "./ProjectThreadMap.logic";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { DraftLiveLine } from "./DraftLiveLine";
+import { recordFirstChatStep, selectIsFirstChat, starterPrompts } from "./firstChat";
 import {
   useDraftScreenNoticeLifetime,
   useDraftScreenNoticeStore,
@@ -494,27 +495,32 @@ function StarterPrompts({
 >) {
   const environmentId = currentProjectRef?.environmentId ?? null;
   const providers = useComputerProviders(environmentId);
-  const firstThread = useStore(
-    (state) =>
-      environmentId !== null &&
-      state.environmentStateById[environmentId]?.bootstrapComplete === true &&
-      Object.values(state.environmentStateById).every((env) => env.threadIds.length === 0),
-  );
+  const isFirstChat = useStore((state) => selectIsFirstChat(state, environmentId));
   const hasContent = useComposerDraftStore((state) =>
     composerDraftHasUserContent(state.getComposerDraft(composerTarget)),
   );
-  if (!firstThread || hasContent || !providers.some(isProviderReady)) return null;
-  const prompts = isGeneralChat
-    ? ["What can you help me with?", "Suggest a coding project"]
-    : ["Explain this project", "Review recent changes"];
+  if (environmentId === null || !isFirstChat || hasContent || !providers.some(isProviderReady)) {
+    return null;
+  }
   return (
     <div
       className={cn("mt-3 flex flex-wrap gap-2", NARROW_INDENT_CLASS)}
       data-testid="starter-prompts"
     >
-      {prompts.map((prompt) => (
-        <Button key={prompt} size="sm" variant="outline" onClick={() => onStarter(prompt)}>
-          {prompt}
+      {starterPrompts(isGeneralChat).map(({ id, text }) => (
+        <Button
+          key={id}
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            recordFirstChatStep(environmentId, {
+              kind: "first_chat_suggestion_clicked",
+              suggestion: id,
+            });
+            onStarter(text);
+          }}
+        >
+          {text}
           <ArrowUpIcon aria-hidden />
         </Button>
       ))}

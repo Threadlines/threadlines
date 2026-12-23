@@ -11,6 +11,9 @@ export function recordSetupEvent(analytics: AnalyticsServiceShape, event: SetupT
         isFirstRun: event.isFirstRun,
         anyAgentFound: event.anyAgentFound,
         anyAgentReady: event.anyAgentReady,
+        ...(event.agentsStillChecking !== undefined
+          ? { agentsStillChecking: event.agentsStillChecking }
+          : {}),
       });
     case "finished":
       return analytics.record("setup.finished", {
@@ -20,5 +23,21 @@ export function recordSetupEvent(analytics: AnalyticsServiceShape, event: SetupT
       });
     case "dismissed":
       return analytics.record("setup.dismissed", { step: event.step });
+    case "first_chat_shown":
+      return analytics.record("first_chat.shown", {
+        destination: event.destination,
+        agents: event.agents,
+      });
+    case "first_chat_typing_started":
+      return analytics.record("first_chat.typing_started");
+    case "first_chat_suggestion_clicked":
+      return analytics.record("first_chat.suggestion_clicked", { suggestion: event.suggestion });
+    case "first_chat_message_held":
+      return analytics.record("first_chat.message_held", {
+        reason: event.reason,
+        otherAgentReady: event.otherAgentReady,
+      });
+    case "first_chat_message_failed":
+      return analytics.record("first_chat.message_failed");
   }
 }

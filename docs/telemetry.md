@@ -30,11 +30,20 @@ Threadlines sends product and reliability events such as:
   finish and again when an answer changes;
 - which setup step you see (`setup.step_shown`). We record the step
   (`agents`, `connect`, or `folder`), whether this is the first run, whether
-  we found any agents and whether any are ready. When you finish
+  we found any agents, whether any are ready and whether some were still being
+  checked. When you finish
   (`setup.finished`), we record whether this is the first run (`isFirstRun`),
   whether you chose `folder` or `general_chat` and whether you skipped Connect.
   When you click "Set up later" (`setup.dismissed`), we record the step.
   These events exclude folder paths, repository names, accounts and free text;
+- how far you get in your first chat, until you have sent one message: that it
+  was shown (`first_chat.shown`, with `folder` or `general_chat` and whether an
+  agent was `ready`, still `checking`, or `none`), that you started typing
+  (`first_chat.typing_started`), which of the four suggested messages you
+  clicked (`first_chat.suggestion_clicked`), that a message was held because its
+  agent isn't installed or signed in, and whether another agent was ready
+  (`first_chat.message_held`), and that a message couldn't be sent
+  (`first_chat.message_failed`). Never what you typed or the error text;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with

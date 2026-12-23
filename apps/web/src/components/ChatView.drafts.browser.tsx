@@ -2,6 +2,7 @@ import {
   GENERAL_CHATS_PROJECT_ID,
   MessageId,
   ORCHESTRATION_WS_METHODS,
+  ProviderDriverKind,
   ProviderInstanceId,
   WS_METHODS,
   type ThreadId,
@@ -13,6 +14,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { useStore } from "../store";
 import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
+import { resetFirstChatStepsForTests } from "./chat/firstChat";
 import {
   readPrimaryEnvironmentDescriptor,
   updatePrimaryEnvironmentDescriptor,
@@ -55,6 +57,7 @@ import {
   waitForCommandPaletteShortcutLabel,
   mountChatView,
   registerChatViewSuiteHooks,
+  withPrimaryCapabilities,
   wsRequests,
 } from "./ChatView.browser-harness";
 
@@ -74,7 +77,10 @@ vi.mock("../lib/gitStatusState", () => ({
 describe("ChatView (full app): new threads and drafts", () => {
   registerChatViewSuiteHooks();
 
-  async function mountFirstDraft(general: boolean) {
+  async function mountFirstDraft(
+    general: boolean,
+    configureFixture?: Parameters<typeof mountChatView>[0]["configureFixture"],
+  ) {
     const projectId = general ? GENERAL_CHATS_PROJECT_ID : PROJECT_ID;
     const draftId = DraftId.make("draft-starter");
     const snapshot = createDraftOnlySnapshot();
@@ -97,6 +103,7 @@ describe("ChatView (full app): new threads and drafts", () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       initialPath: `/draft/${draftId}`,
+      ...(configureFixture ? { configureFixture } : {}),
       snapshot: {
         ...snapshot,
         projects: general
@@ -138,6 +145,71 @@ describe("ChatView (full app): new threads and drafts", () => {
       await expect.element(prompts).not.toBeInTheDocument();
       setServerConfigSnapshot(config);
       await expect.element(prompts).toBeVisible();
+      // Starting Threadlines from a folder opens an empty thread there. It is
+      // still a first chat until someone sends a message.
+      const setOtherThread = (latestUserMessageAt: string | null) =>
+        useStore.setState((state) => {
+          const environment = state.environmentStateById[LOCAL_ENVIRONMENT_ID]!;
+          const id = "thread-opened-at-startup" as ThreadId;
+          return {
+            environmentStateById: {
+              ...state.environmentStateById,
+              [LOCAL_ENVIRONMENT_ID]: {
+                ...environment,
+                threadIds: [id],
+                sidebarThreadSummaryById: { [id]: { id, latestUserMessageAt } as never },
+              },
+            },
+          };
+        });
+      setOtherThread(null);
+      await expect.element(prompts).toBeVisible();
+      setOtherThread(NOW_ISO);
+      await expect.element(prompts).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends a first message with the ready agent when Codex is signed out", async () => {
+    resetFirstChatStepsForTests();
+    const { mounted, draftId } = await mountFirstDraft(true, (fixture) => {
+      withPrimaryCapabilities(fixture, { firstChatTelemetry: true });
+      const codex = fixture.serverConfig.providers[0]!;
+      fixture.serverConfig = {
+        ...fixture.serverConfig,
+        providers: [
+          { ...codex, auth: { status: "unauthenticated" } },
+          {
+            ...codex,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+          },
+        ],
+      };
+    });
+    const steps = () =>
+      wsRequests
+        .filter((request) => request._tag === WS_METHODS.serverRecordSetupEvent)
+        .map(({ _tag, ...step }) => step);
+    try {
+      await waitForComposerEditor();
+      const button = page.getByRole("button", { name: "What can you help me with?" });
+      await expect.element(button).toBeVisible();
+      useComposerDraftStore.getState().setPrompt(draftId, "Private words");
+      await expect.element(button).not.toBeInTheDocument();
+      useComposerDraftStore.getState().setPrompt(draftId, "");
+      await button.click();
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((request) => request.type === "thread.turn.start")).toMatchObject([
+          { modelSelection: { instanceId: "claudeAgent" } },
+        ]),
+      );
+      expect(steps()).toEqual([
+        { kind: "first_chat_shown", destination: "general_chat", agents: "ready" },
+        { kind: "first_chat_typing_started" },
+        { kind: "first_chat_suggestion_clicked", suggestion: "what_can_you_help_with" },
+      ]);
     } finally {
       await mounted.cleanup();
     }

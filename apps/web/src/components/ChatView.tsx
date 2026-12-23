@@ -309,6 +309,7 @@ import {
   buildNewThreadParticipants,
   moveDraftToSetUpProject,
   canRunOnComputer,
+  fallbackNewThreadInstanceId,
   resolveNewThreadDefaults,
 } from "../newThreadDefaults";
 import {
@@ -406,8 +407,9 @@ import {
 import { capitalize } from "./chat/activityWording";
 import { useCheckReceipt } from "./chat/useCheckReceipt";
 import type { VerificationActions } from "./chat/VerificationCheckCard";
-import { thisComputerLabel } from "./settings/agentStatus";
+import { isProviderReady, thisComputerLabel } from "./settings/agentStatus";
 import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
+import { recordFirstChatStep, useFirstChatSteps } from "./chat/firstChat";
 import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
 import { ExistingWorktreeThreadEmptyState } from "./chat/WorktreePickup";
@@ -572,7 +574,7 @@ import {
   useServerConfig,
   useServerKeybindings,
 } from "~/rpc/serverState";
-import { isAppBackendEnvironment } from "../environments/providerComputer";
+import { isAppBackendEnvironment, useComputerProviders } from "../environments/providerComputer";
 import { refreshProviderStatus } from "../environments/providerStatusRefresh";
 import {
   collectUserMessageBlobPreviewSlots,
@@ -1573,6 +1575,11 @@ export default function ChatView(props: ChatViewProps) {
   // work by it until the server has the thread.
   const pendingFirstSend = useFirstSend(routeThreadKey);
   const sentModelSelection = pendingFirstSend?.modelSelection ?? null;
+  const draftProviders = useComputerProviders(draftThread?.environmentId ?? null);
+  const fallbackInstanceId = useMemo(
+    () => fallbackNewThreadInstanceId(draftProviders),
+    [draftProviders],
+  );
   const localDraftThread = useMemo(
     () =>
       draftThread
@@ -1584,16 +1591,23 @@ export default function ChatView(props: ChatViewProps) {
             // `defaultModelSelection`: nothing writes that field anymore, so
             // old projects carry pins from whenever they were created (e.g. a
             // long-retired model). A draft with nothing picked gets this
-            // offline fallback.
+            // placeholder; the composer resolves the agent's own default model.
             sentModelSelection ??
               composerActiveModelSelection ?? {
-                instanceId: ProviderInstanceId.make("codex"),
+                instanceId: fallbackInstanceId,
                 model: DEFAULT_MODEL,
               },
             localDraftError,
           )
         : undefined,
-    [composerActiveModelSelection, draftThread, localDraftError, sentModelSelection, threadId],
+    [
+      composerActiveModelSelection,
+      draftThread,
+      fallbackInstanceId,
+      localDraftError,
+      sentModelSelection,
+      threadId,
+    ],
   );
   const isServerThread = routeKind === "server" && serverThread !== undefined;
   const activeThread = useMemo(
@@ -2224,6 +2238,13 @@ export default function ChatView(props: ChatViewProps) {
   // re-rendered with it.
   const providerStatusesRef = useRef(providerStatuses);
   providerStatusesRef.current = providerStatuses;
+  useFirstChatSteps({
+    environmentId,
+    isEmptyChat: activeThread?.messages.length === 0,
+    isGeneralChat: isGeneralChatThread,
+    composerTarget: composerDraftTarget,
+    providers: providerStatuses,
+  });
   const providerInstanceEntries = useMemo<ReadonlyArray<ProviderInstanceEntry>>(
     () => deriveDisplayProviderInstanceEntries(providerStatuses),
     [providerStatuses],
@@ -6648,6 +6669,11 @@ export default function ChatView(props: ChatViewProps) {
       providers: providerStatusesRef.current,
     });
     if (preflight) {
+      recordFirstChatStep(environmentId, {
+        kind: "first_chat_message_held",
+        reason: preflight.reason,
+        otherAgentReady: providerStatusesRef.current.some(isProviderReady),
+      });
       preflightRecheckEpochRef.current += 1;
       setIsRecheckingProviderSendPreflight(false);
       setProviderSendPreflightRecheckFailed(false);
@@ -7200,6 +7226,7 @@ export default function ChatView(props: ChatViewProps) {
     })().catch(async (err: unknown) => {
       if (!dispatchSucceeded) {
         clearSendStarted();
+        recordFirstChatStep(environmentId, { kind: "first_chat_message_failed" });
       }
       // Retry can only resend a message the composer got back, as it came back.
       let retryContents: string | null = null;
@@ -11240,6 +11267,7 @@ export default function ChatView(props: ChatViewProps) {
                     activeThreadModelSelection={
                       isLocalDraftThread ? null : activeThread?.modelSelection
                     }
+                    newThreadInstanceId={isLocalDraftThread ? fallbackInstanceId : null}
                     activeThreadActivities={activeThread ? threadActivities : undefined}
                     notices={dockedComposerNotices}
                     pullRequests={composerPullRequests}

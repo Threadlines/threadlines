@@ -126,6 +126,25 @@ describe("fallbackNewThreadModelSelection", () => {
     expect(fallbackNewThreadModelSelection({ settings, providers: codexOff })).toEqual(opus);
   });
 
+  it("starts on a ready agent when Codex can't take a turn, and stays on Codex otherwise", () => {
+    const start = (codex: Partial<ServerProvider>, claude: Partial<ServerProvider> = {}) =>
+      fallbackNewThreadModelSelection({
+        settings,
+        providers: [
+          { ...providers[0]!, ...claude },
+          { ...providers[1]!, ...codex },
+        ],
+      });
+    const signedOut = { auth: { status: "unauthenticated" } } as const;
+    const missing = { installed: false, status: "error" } as const;
+    expect(start(signedOut)).toEqual(opus);
+    expect(start(missing)).toEqual(opus);
+    // Not known yet: no jumping to another agent and back while checks run.
+    expect(start({ ...missing, statusReason: "provider_probe_pending" })).toEqual(astra);
+    // Nothing else can take it either: Codex says what it needs.
+    expect(start(signedOut, signedOut)).toEqual(astra);
+  });
+
   it("takes the stock Codex over a custom Codex account listed before it", () => {
     const work = provider({
       driver: "codex",

@@ -24,17 +24,16 @@ const upsertAnonymousId = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const { anonymousIdPath } = yield* ServerConfig;
 
-  const anonymousId = yield* fileSystem.readFileString(anonymousIdPath).pipe(
-    Effect.catch(() =>
-      Effect.gen(function* () {
-        const randomId = yield* randomUUIDv4;
-        yield* fileSystem.writeFileString(anonymousIdPath, randomId);
-        return randomId;
-      }),
-    ),
-  );
+  // A crash while the file was written can leave it empty. Every install with
+  // an empty file would share one id, so a blank one is replaced.
+  const existing = yield* fileSystem
+    .readFileString(anonymousIdPath)
+    .pipe(Effect.orElseSucceed(() => ""));
+  if (existing.trim() !== "") return existing;
 
-  return anonymousId;
+  const randomId = yield* randomUUIDv4;
+  yield* fileSystem.writeFileString(anonymousIdPath, randomId);
+  return randomId;
 });
 
 /**
