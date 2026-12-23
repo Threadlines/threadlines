@@ -34,8 +34,14 @@ import {
 } from "../components/ProjectSetupDialog";
 import { preloadThreadMoveDialog, ThreadMoveDialogHost } from "../components/ThreadMoveDialog";
 import { MoveThreadsDialogHost, preloadMoveThreadsDialog } from "../components/MoveThreadsDialog";
-import { DeviceRenameDialogHost } from "../components/DeviceRenameDialog";
-import { ThreadRenameDialogHost } from "../components/ThreadRenameDialog";
+import {
+  DeviceRenameDialogHost,
+  preloadDeviceRenameDialog,
+} from "../components/DeviceRenameDialog";
+import {
+  preloadThreadRenameDialog,
+  ThreadRenameDialogHost,
+} from "../components/ThreadRenameDialog";
 import {
   announceUpdateOnce,
   preloadWhatsNewDialog,
@@ -929,7 +935,7 @@ function whenIdleAfterFirstPaint(task: () => void): () => void {
  * for on its first switch to a thread, the command palette's body, so the
  * first shortcut press opens it at once, the pages' sidebar lists, so the
  * first switch from the rail shows its list at once, and the bodies of the
- * dialogs the menus open (move, set up, connect, sign in) and the one an
+ * dialogs the menus open (rename, move, set up, connect, sign in) and the one an
  * outside agent's sign-in opens, so they open at once and a web deploy that
  * replaced their files can't fail a later open.
  */
@@ -947,6 +953,8 @@ function AppShellIdlePreloads() {
         ?.catch(() => undefined);
       preloadCommandPaletteDialog();
       preloadDestinationLists();
+      void preloadThreadRenameDialog();
+      void preloadDeviceRenameDialog();
       void preloadThreadMoveDialog();
       void preloadMoveThreadsDialog();
       void preloadProjectSetupDialog();

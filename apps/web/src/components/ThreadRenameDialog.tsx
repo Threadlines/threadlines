@@ -2,17 +2,23 @@
  * Renaming a thread where it has no row to type in (a general chat, the
  * command palette). The sidebar's own rows rename in place. Every other entry
  * point asks through openThreadRenameDialog; the host mounted once at the
- * root shows it.
+ * root shows it. Its body is a chunk of its own (ThreadRenameDialogContent.tsx).
  */
 import type { ScopedThreadRef } from "@threadlines/contracts";
+import { Suspense } from "react";
 import { create } from "zustand";
 
-import { readEnvironmentApi } from "../environmentApi";
-import { newCommandId } from "../lib/utils";
-import { RenameDialogForm } from "./RenameDialogForm";
+import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { Dialog } from "./ui/dialog";
 
-interface ThreadRenameDialogRequest {
+const ThreadRenameDialogContent = lazyWithPreload(() =>
+  import("./ThreadRenameDialogContent").then((module) => module.ThreadRenameDialogContent),
+);
+
+/** Fetches the dialog's body ahead of its first open. */
+export const preloadThreadRenameDialog = ThreadRenameDialogContent.preload;
+
+export interface ThreadRenameDialogRequest {
   /** Each ask starts fresh, even for the same thread twice. */
   readonly id: number;
   readonly threadRef: ScopedThreadRef;
@@ -51,33 +57,11 @@ export function ThreadRenameDialogHost() {
         if (!open) closeThreadRenameDialog();
       }}
     >
-      {request ? <ThreadRenameDialogContent key={request.id} request={request} /> : null}
+      {request ? (
+        <Suspense fallback={null}>
+          <ThreadRenameDialogContent.Component key={request.id} request={request} />
+        </Suspense>
+      ) : null}
     </Dialog>
-  );
-}
-
-function ThreadRenameDialogContent({ request }: { readonly request: ThreadRenameDialogRequest }) {
-  return (
-    <RenameDialogForm
-      title="Rename thread"
-      inputLabel="Thread name"
-      initialValue={request.title}
-      failure="The thread couldn't be renamed."
-      testId="thread-rename"
-      onClose={() => closeThreadRenameDialog()}
-      onSave={async (title) => {
-        const api = readEnvironmentApi(request.threadRef.environmentId);
-        if (!api) throw new Error("This thread's computer isn't connected.");
-        await api.orchestration.dispatchCommand({
-          type: "thread.meta.update",
-          commandId: newCommandId(),
-          threadId: request.threadRef.threadId,
-          title,
-        });
-        // A save that lands after the dialog moved on to another thread
-        // leaves that one open.
-        closeThreadRenameDialog(request.id);
-      }}
-    />
   );
 }
