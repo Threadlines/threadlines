@@ -1,6 +1,7 @@
 /**
- * The start screen's agents, and the three things it does to them: turns on
- * the ones a first run finds, turns one on by hand, and installs one.
+ * The start screen's agents, and what it does to them: turns on the ones a
+ * first run finds, turns one on by hand, installs one, and turns off the ones a
+ * first run leaves missing.
  *
  * @module useSetupAgents
  */
@@ -15,7 +16,6 @@ import {
   deriveMaintainedProviderRows,
   isProviderSwitchUntouched,
 } from "../settings/providerEnablement";
-import type { ProviderSettingsRow } from "../settings/SettingsPanels.logic";
 import { failureNotice, toastManager } from "../ui/toast";
 import { deriveSetupAgents, isFoundButOff, type SetupAgent } from "./agentSetup.logic";
 
@@ -25,42 +25,29 @@ const INSTALL_COMMAND_WAIT_MS = 30_000;
 let lastWrite: Promise<unknown> = Promise.resolve();
 
 /**
- * Turns agents on or off, one write at a time: a write carries every agent's
- * settings, so one built before the last was saved would undo it.
+ * Turns the agents `wants` picks on or off, one write at a time: a write
+ * carries every agent's settings, so one built before the last was saved would
+ * undo it. They are picked when it is the write's turn, as they are by then.
  */
 function setAgentsEnabled(
   enabled: boolean,
-  agents: ReadonlyArray<SetupAgent>,
-  wants: (row: ProviderSettingsRow, settings: ServerSettings) => boolean = () => true,
+  wants: (agent: SetupAgent, settings: ServerSettings) => boolean,
 ): Promise<void> {
-  const instanceIds = new Set(agents.map((agent) => agent.row.instanceId));
   const write = lastWrite.then(async () => {
-    const settings = getServerConfig()?.settings;
-    if (!settings) return;
+    const config = getServerConfig();
+    if (!config) return;
+    const { settings, providers } = config;
     const patch = buildProviderEnablementPatch({
       settings,
-      changes: deriveMaintainedProviderRows(settings)
-        .filter((row) => instanceIds.has(row.instanceId) && wants(row, settings))
-        .map((row) => ({ row, enabled })),
+      changes: deriveSetupAgents({ rows: deriveMaintainedProviderRows(settings), providers })
+        .filter((agent) => wants(agent, settings))
+        .map(({ row }) => ({ row, enabled })),
     });
     if (Object.keys(patch).length === 0) return;
     await updateSettingsAndPersist(patch, { optimistic: false });
   });
   lastWrite = write.catch(() => {});
   return write;
-}
-
-/**
- * Turns off the agents that are on by default but not on this computer, so
- * they don't ask to be installed everywhere else. One somebody turned on is
- * theirs to turn off.
- */
-export function turnOffMissingAgents(agents: ReadonlyArray<SetupAgent>): void {
-  void setAgentsEnabled(
-    false,
-    agents.filter((agent) => agent.status.kind === "notInstalled"),
-    (row, settings) => isProviderSwitchUntouched(settings, row) && row.isDirty !== true,
-  ).catch(() => {});
 }
 
 /** What a click is still waiting for, until the agent's own status shows it. */
@@ -78,6 +65,8 @@ export function useSetupAgents(options: {
   const [steps, setSteps] = useState<ReadonlyMap<ProviderDriverKind, PendingAgentStep>>(new Map());
   /** Agents to install once their check offers a command. */
   const awaitedInstalls = useRef(new Set<ProviderDriverKind>());
+  /** Every agent Install was clicked for, however that went. */
+  const askedToInstall = useRef(new Set<ProviderDriverKind>());
 
   const setStep = useCallback(
     (kinds: ReadonlyArray<ProviderDriverKind>, step: PendingAgentStep | null) => {
@@ -109,7 +98,7 @@ export function useSetupAgents(options: {
     async (agent: SetupAgent, step: PendingAgentStep) => {
       setStep([agent.driverKind], step);
       try {
-        await setAgentsEnabled(true, [agent]);
+        await setAgentsEnabled(true, ({ driverKind }) => driverKind === agent.driverKind);
       } catch (error) {
         awaitedInstalls.current.delete(agent.driverKind);
         setStep([agent.driverKind], null);
@@ -125,6 +114,7 @@ export function useSetupAgents(options: {
 
   const install = useCallback(
     (agent: SetupAgent) => {
+      askedToInstall.current.add(agent.driverKind);
       if (agent.status.kind === "notInstalled" && agent.status.install) {
         startInstall(agent);
         return;
@@ -172,14 +162,37 @@ export function useSetupAgents(options: {
   );
   const askedToTurnOn = useRef(new Set<ProviderDriverKind>());
   useEffect(() => {
-    const next = toTurnOn.filter((agent) => !askedToTurnOn.current.has(agent.driverKind));
-    if (next.length === 0) return;
-    for (const agent of next) askedToTurnOn.current.add(agent.driverKind);
+    const next = new Set(
+      toTurnOn
+        .map((agent) => agent.driverKind)
+        .filter((driverKind) => !askedToTurnOn.current.has(driverKind)),
+    );
+    if (next.size === 0) return;
+    for (const driverKind of next) askedToTurnOn.current.add(driverKind);
     // When it can't be saved, their rows stay, each with a Turn on button.
-    void setAgentsEnabled(true, next, (row, latest) =>
-      isProviderSwitchUntouched(latest, row),
+    void setAgentsEnabled(
+      true,
+      ({ driverKind, row }, latest) =>
+        next.has(driverKind) && isProviderSwitchUntouched(latest, row),
     ).catch(() => setTurnOnFailed(true));
   }, [toTurnOn]);
+
+  /**
+   * Turns off the agents that are on by default but not on this computer, so
+   * they don't ask to be installed everywhere else. One somebody turned on, or
+   * tried to install, is theirs to turn off.
+   */
+  const turnOffMissing = useCallback(() => {
+    void setAgentsEnabled(
+      false,
+      ({ driverKind, row, status }, latest) =>
+        status.kind === "notInstalled" &&
+        (status.install === null || status.install.status === "idle") &&
+        !askedToInstall.current.has(driverKind) &&
+        isProviderSwitchUntouched(latest, row) &&
+        row.isDirty !== true,
+    ).catch(() => {});
+  }, []);
 
   const pending = useMemo(
     () =>
@@ -199,5 +212,6 @@ export function useSetupAgents(options: {
       (agent: SetupAgent) => void turnOnByHand(agent, "turningOn"),
       [turnOnByHand],
     ),
+    turnOffMissing,
   };
 }
