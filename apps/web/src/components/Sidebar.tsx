@@ -180,6 +180,7 @@ import {
   type InboxGroupReorder,
   type InboxReorder,
 } from "./sidebar/InboxLiveList";
+import { GettingStartedList } from "./sidebar/GettingStartedList";
 import { ProjectScopeMenu } from "./sidebar/ProjectScopeMenu";
 import {
   useHeldRequests,
@@ -2925,6 +2926,7 @@ export default function Sidebar() {
                         ) : null}
                       </div>
                     ) : null}
+                    <GettingStartedList onNewThread={handleComposeClick} onNavigate={closeSheet} />
                   </SidebarContent>
                   {wrappedRows.length > 0 || generalChatsInThreads ? (
                     <span

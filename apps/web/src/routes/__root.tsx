@@ -25,6 +25,7 @@ import { CommandPalette, preloadCommandPaletteDialog } from "../components/Comma
 import { preloadDestinationLists } from "../components/sidebar/destinationLists";
 import { PushAlertsRuntime } from "../pushAlerts/PushAlertsRuntime";
 import { AlertSoundRuntime } from "../components/AlertSoundRuntime";
+import { GettingStartedRuntime } from "../components/sidebar/GettingStartedList";
 import { BrowserProfileReconciler } from "../components/desktop/BrowserProfileReconciler";
 import { DesktopRootDialogsHost } from "../components/desktop/DesktopRootDialogsHost";
 import { ThreadDeleteDialogHost } from "../components/ThreadDeleteDialog";
@@ -355,6 +356,7 @@ function RootRouteView() {
               <GitHubStarPromptRuntimeLazy.Component />
             </OptionalChunk>
           ) : null}
+          <GettingStartedRuntime />
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           <ProviderUpdateProgress />
           {primaryEnvironmentAuthenticated ? <SourceControlToolUpdateLaunchNotification /> : null}

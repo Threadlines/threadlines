@@ -11,6 +11,7 @@ import {
   HostedStaticOnboardingState,
   WorkspaceLoadingState,
 } from "../components/ConnectionStatusStates";
+import { usePickUps } from "../components/chat/PickUp";
 import { HomeDraftView } from "../components/HomeDraftView";
 import { NoActiveThreadState } from "../components/NoActiveThreadState";
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
@@ -29,10 +30,15 @@ import {
   selectThreadExistsByRef,
   useStore,
 } from "../store";
+import { isFolderLaunch } from "../rpc/serverState";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
+import { isFirstLaunchOfLaterDay, noteOpenedOn, today } from "../gettingStarted";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { getClientSettings, useClientSettingsHydrated } from "../hooks/useSettings";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "../components/setup/firstRunGateState";
 import { deriveChatIndexState, resolveChatIndexLanding } from "./-chatIndexState";
+
+const SETTINGS_WAIT_MS = 1_000;
 
 function ChatIndexRouteView() {
   const { authGateState } = Route.useRouteContext();
@@ -81,7 +87,8 @@ function ChatIndexRouteView() {
  * environment had open when it still exists, else a fresh draft in the default
  * project (the long-standing cold-start behaviour). Every visit after that is
  * a navigation the user chose, and renders Home instead (the first run when
- * there is no project yet). The
+ * there is no project yet). A new install's first launch on a later day is
+ * Home too: it lists what was left (chat/PickUp.tsx). The
  * restore record is checked against live state rather than trusted, so a
  * thread deleted elsewhere never strands the shell on a dead route.
  */
@@ -98,6 +105,15 @@ function DefaultProjectDraftRedirect() {
   // Set when the launch visit ended without redirecting anywhere: from then on
   // this mount is Home, even though it began as the launch.
   const [launchSettled, setLaunchSettled] = useState(false);
+  const settingsHydrated = useClientSettingsHydrated();
+  // Slow storage must not hold a launch up: it opens the last thread, then.
+  const [stoppedWaiting, setStoppedWaiting] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setStoppedWaiting(true), SETTINGS_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  const canLaunch = settingsHydrated || stoppedWaiting;
+  const pickUps = usePickUps();
 
   const openLastVisitedOrDefaultDraft = useEffectEvent(() => {
     if (!isLaunchVisit || isLaunchVisitConsumed()) {
@@ -108,7 +124,15 @@ function DefaultProjectDraftRedirect() {
       // environment arrives, still counting as the launch visit.
       return;
     }
+    if (!canLaunch) return;
     markLaunchVisitConsumed();
+    const day = today();
+    const isLaterDay = isFirstLaunchOfLaterDay(getClientSettings().gettingStarted, day);
+    noteOpenedOn(day);
+    if (isLaterDay && defaultProjectRef && pickUps.length > 0 && !isFolderLaunch()) {
+      setLaunchSettled(true);
+      return;
+    }
     const entry = readLastVisitedThreadRoute(activeEnvironmentId);
     const restored = resolveRestorableThreadRoute({
       entry,
@@ -152,7 +176,7 @@ function DefaultProjectDraftRedirect() {
 
   useEffect(() => {
     openLastVisitedOrDefaultDraft();
-  }, [activeEnvironmentId, defaultProjectKey]);
+  }, [activeEnvironmentId, canLaunch, defaultProjectKey]);
 
   // The launch visit renders nothing while its redirect resolves; a deliberate
   // visit, or a launch that had nowhere to go, is Home.

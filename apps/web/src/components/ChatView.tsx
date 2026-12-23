@@ -302,6 +302,7 @@ import {
 } from "~/projectScripts";
 import { newCommandId, newMessageId, newThreadId } from "~/lib/utils";
 import { formatProviderDriverKindLabel } from "../providerModels";
+import { CHECK_ANSWER_PROMPT, startGettingStarted } from "../gettingStarted";
 import { getClientSettings, useSettings, useUpdateSettings } from "../hooks/useSettings";
 import { roomsEnabledFor } from "../hooks/useRoomsEnabled";
 import { useNewThreadComposerFocus } from "../newThreadComposerFocus";
@@ -309,6 +310,7 @@ import { useNewThreadSend } from "../newThreadSend";
 import {
   applyMovedDraftDefaults,
   buildNewThreadParticipants,
+  defaultModelSelectionFor,
   moveDraftToSetUpProject,
   canRunOnComputer,
   resolveNewThreadDefaults,
@@ -411,7 +413,10 @@ import { useCheckReceipt } from "./chat/useCheckReceipt";
 import type { VerificationActions } from "./chat/VerificationCheckCard";
 import { isProviderReady, thisComputerLabel } from "./settings/agentStatus";
 import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
-import { recordFirstChatStep, useFirstChatSteps } from "./chat/firstChat";
+import { AddSecondAgentDialog } from "./chat/AddSecondAgentDialog";
+import { isInstallsFirstMessage, recordFirstChatStep, useFirstChatSteps } from "./chat/firstChat";
+import { hasJoined, NextSteps, useNextSteps } from "./chat/NextSteps";
+import { useSecondAgentDialogStore } from "./chat/secondAgentDialogStore";
 import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
 import { ExistingWorktreeThreadEmptyState } from "./chat/WorktreePickup";
@@ -7061,14 +7066,20 @@ export default function ChatView(props: ChatViewProps) {
       readonly command: ClientOrchestrationCommand;
       readonly onAccepted: () => Promise<void> | void;
     } | null = null;
+    // Read before the message is in the thread, which is what makes it false.
+    const startsInstall = isInstallsFirstMessage(environmentId);
     const dispatchForSend = async (
       command: ClientOrchestrationCommand,
       onAccepted: () => Promise<void> | void,
     ) => {
-      dispatchedSend = { command, onAccepted };
+      const accepted = () => {
+        if (startsInstall) void startGettingStarted(threadRefForSend);
+        return onAccepted();
+      };
+      dispatchedSend = { command, onAccepted: accepted };
       await api.orchestration.dispatchCommand(command);
       dispatchSucceeded = true;
-      await onAccepted();
+      await accepted();
     };
     const sendRun = (async () => {
       await showOutgoingMessage(optimisticMessage);
@@ -11011,6 +11022,144 @@ export default function ChatView(props: ChatViewProps) {
     queuedSteeringMessages.length === 0 &&
     queuedFollowUps.length === 0 &&
     optimisticUserMessages.length === 0;
+  // Nothing else takes the thread's next message: not a turn, a question or a
+  // plan, which a message sent now would answer or start building.
+  const isThreadQuiet =
+    showThreadActionReview &&
+    !actionRequest &&
+    !isSendBusy &&
+    !isConnecting &&
+    !hasActionableProposedPlan(activeProposedPlan);
+  const nextSteps = useNextSteps({
+    environmentId,
+    thread: activeThread,
+    isQuiet: isThreadQuiet,
+    changedFiles: turnDiffSummaries.some((summary) => summary.files.length > 0),
+    roomsEnabled,
+    instanceEntries: providerInstanceEntries,
+    composerTarget: composerDraftTarget,
+  });
+  const isAddingSecondAgent = useSecondAgentDialogStore(
+    (state) => activeThreadKey !== null && state.threadKey === activeThreadKey,
+  );
+  const closeSecondAgentDialog = useSecondAgentDialogStore((state) => state.close);
+  // The agent asked to check the answer, from the click until it has joined.
+  // Its message waits for that: sent earlier, it would go to the first agent.
+  const [joiningAgent, setJoiningAgent] = useState<{
+    readonly threadKey: string;
+    readonly id: ThreadParticipantId | null;
+    readonly name: string;
+  } | null>(null);
+  const nextStepHandlers = useStableHandlers({
+    /**
+     * Sends `prompt` as the user would, to `recipientId` when given. Returns
+     * why nothing was sent, or null when it went.
+     */
+    sendNextStep: (prompt: string, recipientId?: ThreadParticipantId): string | null => {
+      if (!activeThread || !isThreadQuiet) return "The thread was busy, so nothing was sent.";
+      // Anything the user put in the box since stays theirs.
+      if (
+        promptRef.current ||
+        composerDraftHasUserContent(
+          useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+        ) ||
+        hasPendingStashRestore(activeComposerDraftTargetKey)
+      ) {
+        return "Your message box wasn't empty, so nothing was sent.";
+      }
+      if (recipientId !== undefined) {
+        const threadRef = scopeThreadRef(environmentId, activeThread.id);
+        useRoomRecipientStore.getState().choose(threadRef, recipientId);
+        const { recipient } = resolveRoomSend({
+          enabled: roomsEnabled,
+          thread: activeThread,
+          threadRef,
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        });
+        // A held message would go to whoever is picked once it is let go.
+        if (
+          recipient?.id !== recipientId ||
+          deriveProviderSendPreflight({
+            instanceId: recipient.modelSelection.instanceId,
+            providers: providerStatusesRef.current,
+          })
+        ) {
+          return "It isn't ready, so nothing was sent.";
+        }
+      }
+      promptRef.current = prompt;
+      setComposerDraftPrompt(composerDraftTarget, prompt);
+      void onSend();
+      return null;
+    },
+    askToCheck: async (instanceId: ProviderInstanceId) => {
+      if (joiningAgent || !activeThreadKey || !serverConfig) return;
+      const name =
+        providerInstanceEntries.find((entry) => entry.instanceId === instanceId)?.displayName ??
+        "the agent";
+      const threadKey = activeThreadKey;
+      closeSecondAgentDialog();
+      if (!isThreadQuiet) {
+        toastManager.add({
+          type: "info",
+          title: "The thread is busy",
+          description: `Ask ${name} again when this thread is ready.`,
+        });
+        return;
+      }
+      // Already in the thread, from the room's own menu: it isn't added twice.
+      const present = activeThread?.participants?.find(
+        (agent) => agent.modelSelection.instanceId === instanceId && agent.leftAt === null,
+      );
+      if (present) {
+        setJoiningAgent({ threadKey, id: present.id, name });
+        return;
+      }
+      setJoiningAgent({ threadKey, id: null, name });
+      try {
+        const { model } = defaultModelSelectionFor(serverConfig, instanceId);
+        const id = (await composerRef.current?.addRoomAgent(instanceId, model)) ?? null;
+        if (id === null) throw new Error("The message box isn't ready yet. Try again.");
+        setJoiningAgent({ threadKey, id, name });
+      } catch (error) {
+        setJoiningAgent(null);
+        toastManager.add(failureNotice({ title: `Couldn't add ${name}`, error }));
+      }
+    },
+    addSecondAgent: () => {
+      if (activeThreadKey) useSecondAgentDialogStore.getState().open(activeThreadKey);
+    },
+  });
+  useEffect(() => {
+    if (joiningAgent === null || joiningAgent.id === null) return;
+    if (joiningAgent.threadKey !== activeThreadKey) {
+      setJoiningAgent(null);
+      return;
+    }
+    if (!hasJoined(activeThread?.participants, joiningAgent.id)) return;
+    setJoiningAgent(null);
+    const notSent = nextStepHandlers.sendNextStep(CHECK_ANSWER_PROMPT, joiningAgent.id);
+    if (notSent !== null) {
+      toastManager.add({
+        type: "info",
+        title: `Added ${joiningAgent.name} to the thread`,
+        description: notSent,
+      });
+    }
+  }, [activeThread?.participants, activeThreadKey, joiningAgent, nextStepHandlers]);
+  const nextStepsRow = useMemo(
+    () =>
+      nextSteps ? (
+        <NextSteps
+          offer={nextSteps}
+          addingAgent={joiningAgent !== null}
+          onFollowUp={nextStepHandlers.sendNextStep}
+          onAsk={(instanceId) => void nextStepHandlers.askToCheck(instanceId)}
+          onAdd={nextStepHandlers.addSecondAgent}
+        />
+      ) : null,
+    [joiningAgent, nextStepHandlers, nextSteps],
+  );
   const composerDraftWarmUp = useMemo(
     () =>
       !serverThread && isLocalDraftThread && activeProject !== undefined
@@ -11264,6 +11413,16 @@ export default function ChatView(props: ChatViewProps) {
               )}
             </div>
 
+            {isServerThread && isAddingSecondAgent ? (
+              <AddSecondAgentDialog
+                open
+                onOpenChange={(open) => {
+                  if (!open) closeSecondAgentDialog();
+                }}
+                ownDriver={selectedProviderEntry?.driverKind}
+                onAsk={(instanceId) => void nextStepHandlers.askToCheck(instanceId)}
+              />
+            ) : null}
             {/* Input bar */}
             <div className="page-gutters pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
               <div className="relative isolate mx-auto w-full">
@@ -11343,9 +11502,10 @@ export default function ChatView(props: ChatViewProps) {
                           request={actionRequest}
                         />
                       ) : (
-                        composerFollowUpQueue
+                        (nextStepsRow ?? composerFollowUpQueue)
                       )
                     }
+                    promptSuggestionHidden={nextSteps?.followUp != null}
                     resolvedTheme={resolvedTheme}
                     settings={settings}
                     roomsEnabled={roomsEnabled}

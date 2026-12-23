@@ -17,6 +17,10 @@ const FirstChatSuggestion = Schema.Literals([
 ]);
 export type FirstChatSuggestion = typeof FirstChatSuggestion.Type;
 
+/** The short list in a new install's sidebar, by name. */
+const GettingStartedStep = Schema.Literals(["answer", "second_agent", "another_thread", "phone"]);
+export type GettingStartedStep = typeof GettingStartedStep.Type;
+
 export const SetupTelemetryEvent = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("step_shown"),
@@ -62,5 +66,36 @@ export const SetupTelemetryEvent = Schema.Union([
     otherAgentReady: Schema.Boolean,
   }),
   Schema.Struct({ kind: Schema.Literal("first_chat_message_failed") }),
+  // After the first answer, on an install that is new. Which button, never the words.
+  Schema.Struct({
+    kind: Schema.Literal("next_steps_shown"),
+    /** A suggested reply was there to click. */
+    followUp: Schema.Boolean,
+    /** What it offered about another agent: one was ready, one could be added, or nothing. */
+    secondAgent: Schema.Literals(["ask", "add", "none"]),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("next_steps_clicked"),
+    action: Schema.Literals(["follow_up", "ask_agent", "add_agent", "close"]),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("next_steps_list_step_done"),
+    step: GettingStartedStep,
+  }),
+  Schema.Struct({ kind: Schema.Literal("next_steps_list_closed") }),
+  // Home on a later day.
+  Schema.Struct({ kind: Schema.Literal("pick_up_shown"), threads: Schema.Int }),
+  Schema.Struct({
+    kind: Schema.Literal("pick_up_clicked"),
+    action: Schema.Literals([
+      "reply",
+      "review",
+      "continue",
+      "open",
+      "what_changed",
+      "set_up_schedule",
+      "close_schedule",
+    ]),
+  }),
 ]);
 export type SetupTelemetryEvent = typeof SetupTelemetryEvent.Type;
