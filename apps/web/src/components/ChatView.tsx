@@ -4177,15 +4177,23 @@ export default function ChatView(props: ChatViewProps) {
       storeSetActiveTerminal,
     ],
   );
-  // A new worktree's setup script, asked for on this device, comes forward
-  // when it starts. Other devices only see its tab appear in the list.
+  // The setup script of a new worktree this device made runs in the
+  // background, and its terminal comes forward if it fails. Nobody asked for
+  // it right then, so the keyboard stays where it is, a panel over the chat
+  // stays open, and a terminal being typed in keeps its place.
   useEffect(() => {
-    if (activeThreadKey === null) return;
+    if (activeThreadKey === null || !activeThreadRef) return;
     const terminalId = settleSetupTerminalReveal(activeThreadKey, threadActivities);
-    if (terminalId !== null) {
-      showTerminalTab(terminalId);
+    if (terminalId === null || isTerminalFocused()) return;
+    const store = useTerminalStateStore.getState();
+    const listed = selectTerminalTabs(store.terminalTabsByThreadKey, activeThreadRef).some(
+      (tab) => tab.terminalId === terminalId,
+    );
+    if (!listed) {
+      noteTerminalMadeOnServer(activeThreadRef, terminalId);
     }
-  }, [activeThreadKey, showTerminalTab, threadActivities]);
+    store.ensureTerminal(activeThreadRef, terminalId, { open: true, active: true, quietly: true });
+  }, [activeThreadKey, activeThreadRef, threadActivities]);
   const commandRunAgentLabel = useCallback(
     (participantId: ThreadParticipantId | null) =>
       roomAgentLabels?.get(roomAgentKey(participantId))?.name ?? activeProviderLabel,

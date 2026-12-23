@@ -38,6 +38,12 @@ interface ThreadTerminalState {
   activeTerminalId: string;
   terminalGroups: ThreadTerminalGroup[];
   activeTerminalGroupId: string;
+  /**
+   * The drawer came forward on its own (a setup script failed), so it leaves
+   * the keyboard where it was. Off again once the user goes to a tab or
+   * closes the drawer.
+   */
+  openedQuietly?: boolean | undefined;
 }
 
 const TERMINAL_STATE_STORAGE_KEY = "threadlines:terminal-state:v1";
@@ -194,6 +200,7 @@ function threadTerminalStateEqual(left: ThreadTerminalState, right: ThreadTermin
     left.terminalHeight === right.terminalHeight &&
     left.activeTerminalId === right.activeTerminalId &&
     left.activeTerminalGroupId === right.activeTerminalGroupId &&
+    (left.openedQuietly === true) === (right.openedQuietly === true) &&
     arraysEqual(left.terminalIds, right.terminalIds) &&
     arraysEqual(left.runningTerminalIds, right.runningTerminalIds) &&
     terminalGroupsEqual(left.terminalGroups, right.terminalGroups)
@@ -259,6 +266,7 @@ function normalizeThreadTerminalState(state: ThreadTerminalState): ThreadTermina
       activeGroupIdFromTerminal ??
       terminalGroups[0]?.id ??
       fallbackGroupId(DEFAULT_THREAD_TERMINAL_ID),
+    ...(state.openedQuietly ? { openedQuietly: true } : {}),
   };
   return threadTerminalStateEqual(state, normalized) ? state : normalized;
 }
@@ -325,6 +333,7 @@ function upsertTerminalIntoGroups(
       activeTerminalId: terminalId,
       terminalGroups,
       activeTerminalGroupId: nextGroupId,
+      openedQuietly: undefined,
     });
   }
 
@@ -373,13 +382,14 @@ function upsertTerminalIntoGroups(
     activeTerminalId: terminalId,
     terminalGroups,
     activeTerminalGroupId: destinationGroup.id,
+    openedQuietly: undefined,
   });
 }
 
 function setThreadTerminalOpen(state: ThreadTerminalState, open: boolean): ThreadTerminalState {
   const normalized = normalizeThreadTerminalState(state);
-  if (normalized.terminalOpen === open) return normalized;
-  return { ...normalized, terminalOpen: open };
+  if (normalized.terminalOpen === open && !normalized.openedQuietly) return normalized;
+  return { ...normalized, terminalOpen: open, openedQuietly: undefined };
 }
 
 function setThreadTerminalHeight(state: ThreadTerminalState, height: number): ThreadTerminalState {
@@ -411,7 +421,8 @@ function setThreadActiveTerminal(
     normalized.activeTerminalGroupId;
   if (
     normalized.activeTerminalId === terminalId &&
-    normalized.activeTerminalGroupId === activeTerminalGroupId
+    normalized.activeTerminalGroupId === activeTerminalGroupId &&
+    !normalized.openedQuietly
   ) {
     return normalized;
   }
@@ -419,6 +430,7 @@ function setThreadActiveTerminal(
     ...normalized,
     activeTerminalId: terminalId,
     activeTerminalGroupId,
+    openedQuietly: undefined,
   };
 }
 
@@ -688,7 +700,8 @@ interface TerminalStateStoreState {
   ensureTerminal: (
     threadRef: ScopedThreadRef,
     terminalId: string,
-    options?: { open?: boolean; active?: boolean },
+    /** `quietly`: opened without taking the keyboard. */
+    options?: { open?: boolean; active?: boolean; quietly?: boolean },
   ) => void;
   setActiveTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
   closeTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
@@ -991,6 +1004,7 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
                   }
                   if (options?.open) {
                     nextState = setThreadTerminalOpen(nextState, true);
+                    if (options.quietly) nextState = { ...nextState, openedQuietly: true };
                   }
                   return normalizeThreadTerminalState(nextState);
                 },
