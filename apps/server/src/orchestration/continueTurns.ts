@@ -1,5 +1,6 @@
 import type {
   MessageId,
+  MessageTrigger,
   OrchestrationMessage,
   OrchestrationSession,
   OrchestrationThread,
@@ -56,17 +57,30 @@ export function latestTurnStartFor(
 }
 
 /**
+ * Why Threadlines sent the message by itself, when it did so on this computer.
+ * One a move brought (`imported`) says it for history only: the reset, account
+ * switch, restart or failed check was the other computer's, and nothing here
+ * goes on from it.
+ */
+export function triggerHere(
+  message: Pick<OrchestrationMessage, "trigger" | "imported">,
+): MessageTrigger | undefined {
+  return message.imported === true ? undefined : message.trigger;
+}
+
+/**
  * The user asked for this turn: they typed it, moved it to another account,
  * or it is a continue Threadlines sent for a turn they asked for. A scheduled
  * run's, another thread's, an outside agent's or a room agent's message is none
  * of these: continuing it would not finish the run or answer the request.
  */
 export function userAskedForTurn(message: OrchestrationMessage): boolean {
+  const trigger = triggerHere(message);
   return (
     message.composer !== undefined ||
-    message.trigger === "usageLimitReset" ||
-    message.trigger === "accountSwitch" ||
-    message.trigger === "serverRestart"
+    trigger === "usageLimitReset" ||
+    trigger === "accountSwitch" ||
+    trigger === "serverRestart"
   );
 }
 
@@ -162,13 +176,13 @@ function roomReplyContinuesUserTurn(
  * to the agent, which is then marked not sent.
  */
 export function isAutomaticContinue(
-  message: Pick<OrchestrationMessage, "trigger" | "agentModels">,
+  message: Pick<OrchestrationMessage, "trigger" | "imported" | "agentModels">,
 ): boolean {
+  const trigger = triggerHere(message);
   return (
-    message.trigger === "usageLimitReset" ||
-    message.trigger === "serverRestart" ||
-    (message.trigger === "accountSwitch" &&
-      message.agentModels?.primary?.automaticSwitchFrom !== undefined)
+    trigger === "usageLimitReset" ||
+    trigger === "serverRestart" ||
+    (trigger === "accountSwitch" && message.agentModels?.primary?.automaticSwitchFrom !== undefined)
   );
 }
 
@@ -264,7 +278,7 @@ function restartContinuesInARow(
     ) {
       continue;
     }
-    if (message.trigger !== "serverRestart" || Date.parse(message.createdAt) < since) {
+    if (triggerHere(message) !== "serverRestart" || Date.parse(message.createdAt) < since) {
       break;
     }
     count += 1;

@@ -5,7 +5,8 @@
  * write one (a request, a routed reply), with child threads another thread's
  * agent can (a parent's request into its child, a child's report into its
  * parent), and so can an agent running outside Threadlines (an outside
- * agent's start or send). An agent that took those for the user would obey
+ * agent's start or send), and Threadlines itself (a continue after a restart,
+ * its word on a move). An agent that took those for the user would obey
  * them as the user's instructions. `room_history` and `thread_read` both
  * label through this one function, and transcripts handed to an agent
  * (context seeds, a fork's context) through `transcriptAuthor`, so none of
@@ -15,9 +16,9 @@ import type { OrchestrationMessage, ThreadId, ThreadParticipantId } from "@threa
 import { isAgentOrigin } from "./roomAgentRequests.ts";
 
 /**
- * `user`: the user wrote it, or an outside agent did (named in the author:
- * linked computers on older versions know no other word). `agent`: an agent
- * in the thread did, itself or on request. `thread_request` /
+ * `user`: the user wrote it, or an outside agent or Threadlines did (named in
+ * the author: linked computers on older versions know no other word). `agent`:
+ * an agent in the thread did, itself or on request. `thread_request` /
  * `thread_report`: another thread's agent did (a parent's request, a
  * child's report).
  */
@@ -39,16 +40,41 @@ const quotedThread = (names: MessageAuthorNames, threadId: ThreadId) => {
 export const outsideAgentAuthor = (agent: { readonly name: string }): string =>
   `${agent.name} (outside agent)`;
 
+/** How a message Threadlines wrote is named in history. */
+const THREADLINES_AUTHOR = "Threadlines";
+
+/**
+ * "Threadlines" for a user-role message it wrote and sent by itself: about the
+ * thread's move, which can quote an agent's own plans, or a continue or a
+ * check's retry (`trigger`). Moving the thread to another account by hand is
+ * the user's choice, so its continue stays theirs.
+ */
+export function threadlinesAuthor(
+  message: Pick<OrchestrationMessage, "role" | "afterMove" | "trigger" | "agentModels">,
+): string | undefined {
+  if (message.role !== "user") return undefined;
+  const byHand =
+    message.trigger === "accountSwitch" &&
+    message.agentModels?.primary?.automaticSwitchFrom === undefined;
+  return message.afterMove === true || (message.trigger !== undefined && !byHand)
+    ? THREADLINES_AUTHOR
+    : undefined;
+}
+
 /**
  * The name a transcript handed to an agent gives a message instead of its
  * role's ("User"), or undefined to keep the role's. A user-role message some
  * agent wrote is never called the user's: an outside agent's carries its
  * name, another thread's agent's says so (a parent's request, a lead chat's
  * pass, a child's report), and so does one from another agent in the thread.
- * A transcript has no names to look up, so the last two are general.
+ * A transcript has no names to look up, so the last two are general. One
+ * Threadlines wrote is named so too (`threadlinesAuthor`).
  */
 export function transcriptAuthor(
-  message: Pick<OrchestrationMessage, "role" | "fromOutside" | "fromThread" | "fromAgent">,
+  message: Pick<
+    OrchestrationMessage,
+    "role" | "fromOutside" | "fromThread" | "fromAgent" | "afterMove" | "trigger" | "agentModels"
+  >,
 ): string | undefined {
   if (message.role !== "user") {
     return undefined;
@@ -61,7 +87,9 @@ export function transcriptAuthor(
       ? "Agent in another thread (request)"
       : "Agent in another thread (report)";
   }
-  return message.fromAgent !== undefined ? "Another agent in this thread" : undefined;
+  return message.fromAgent !== undefined
+    ? "Another agent in this thread"
+    : threadlinesAuthor(message);
 }
 
 /**
@@ -88,7 +116,14 @@ export function reachedAgent(
 export function messageAuthor(
   message: Pick<
     OrchestrationMessage,
-    "role" | "participantId" | "fromAgent" | "fromThread" | "fromOutside"
+    | "role"
+    | "participantId"
+    | "fromAgent"
+    | "fromThread"
+    | "fromOutside"
+    | "afterMove"
+    | "trigger"
+    | "agentModels"
   >,
   names: MessageAuthorNames,
 ): { readonly author: string; readonly origin: MessageOrigin } {
@@ -113,10 +148,10 @@ export function messageAuthor(
   if (isAgentOrigin(message)) {
     return { author: names.agentName(message.fromAgent?.participantId), origin: "agent" };
   }
-  return { author: "User", origin: "user" };
+  return { author: threadlinesAuthor(message) ?? "User", origin: "user" };
 }
 
-/** The agent that wrote the message, as `messageAuthor` names it. Undefined: the user did. */
+/** The agent that wrote the message, as `messageAuthor` names it. Undefined: none did. */
 export function agentAuthor(
   message: Parameters<typeof messageAuthor>[0],
   names: MessageAuthorNames,

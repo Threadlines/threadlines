@@ -1932,6 +1932,7 @@ export function decideThreadImport(
       ...(message.pastedRanges !== undefined ? { pastedRanges: message.pastedRanges } : {}),
       ...(message.sentFrom !== undefined ? { sentFrom: message.sentFrom } : {}),
       ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
+      ...(message.afterMove === true ? { afterMove: true as const } : {}),
       ...(message.notSent === true ? { notSent: true as const } : {}),
       // A room's: who it was to or from, and the request it made or answered.
       ...(message.participantId !== undefined ? { participantId: message.participantId } : {}),

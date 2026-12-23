@@ -9,7 +9,7 @@ import type {
 import { isAttachedChild } from "@threadlines/shared/childThreads";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 
-import { isAutomaticContinue } from "./continueTurns.ts";
+import { isAutomaticContinue, triggerHere } from "./continueTurns.ts";
 import { isOutsideMarked } from "./outsideTurns.ts";
 
 /**
@@ -24,7 +24,14 @@ import { isOutsideMarked } from "./outsideTurns.ts";
 export function turnMessageOrigin(input: {
   readonly message: Pick<
     OrchestrationMessage,
-    "fromAgent" | "fromThread" | "fromOutside" | "composer" | "sentFrom" | "trigger" | "agentModels"
+    | "fromAgent"
+    | "fromThread"
+    | "fromOutside"
+    | "composer"
+    | "sentFrom"
+    | "trigger"
+    | "imported"
+    | "agentModels"
   >;
   /** The turn start's own marks (`thread.turn-start-requested`), when it has them. */
   readonly fromThread?: unknown;
@@ -43,7 +50,7 @@ export function turnMessageOrigin(input: {
   if (
     message.composer !== undefined ||
     message.sentFrom !== undefined ||
-    (message.trigger === "accountSwitch" && !isAutomaticContinue(message))
+    (triggerHere(message) === "accountSwitch" && !isAutomaticContinue(message))
   ) {
     return "person";
   }
@@ -63,6 +70,7 @@ type SuggestionHistoryMessage = Pick<
   | "composer"
   | "sentFrom"
   | "trigger"
+  | "imported"
   | "agentModels"
   | "requestKind"
   | "requestOutcome"
@@ -129,7 +137,7 @@ export function shouldSuggestNextMessage(input: {
   readonly origin: ProviderTurnOrigin;
   readonly message: Pick<
     OrchestrationMessage,
-    "fromThread" | "fromAgent" | "requestKind" | "trigger" | "agentModels"
+    "fromThread" | "fromAgent" | "requestKind" | "trigger" | "imported" | "agentModels"
   > &
     Partial<Pick<OrchestrationMessage, "id">>;
   readonly fromThread?: ThreadMessageOrigin | undefined;

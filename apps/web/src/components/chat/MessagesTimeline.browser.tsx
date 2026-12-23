@@ -20,6 +20,8 @@ import {
   TurnId,
   type OrchestrationAgentRequest,
 } from "@threadlines/contracts";
+import { buildCommandOutputMessage, commandOutputMessageId } from "@threadlines/shared/commandRuns";
+import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRef, type ReactElement, type ReactNode } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
@@ -3588,6 +3590,45 @@ describe("MessagesTimeline", () => {
         requestKind: "reply",
       }),
     ];
+    it("tells a command's output and a saved key from their text when their records stayed on another computer", async () => {
+      const text =
+        "I saved STRIPE_SECRET_KEY to .env.local. Its value is not in this conversation.";
+      const output = buildCommandOutputMessage({
+        run: {
+          command: "npm run db:push",
+          cwd: "/Users/sam/uploads",
+          mode: "run",
+          status: "finished",
+          exitCode: 0,
+          startedAt: at(1),
+          finishedAt: at(10),
+        },
+        output: "Changes applied",
+      });
+      const screen = await renderTimeline(
+        <MessagesTimeline
+          {...buildProps()}
+          timelineEntries={
+            [
+              message(commandOutputMessageId("moved"), 1, output),
+              message(secretAnswerMessageId("moved"), 2, text),
+            ] as never
+          }
+        />,
+      );
+      try {
+        await page.getByRole("button", { name: "You ran npm run db:push", exact: true }).click();
+        await expect.element(page.getByText("Changes applied")).toBeVisible();
+        const row = page.getByRole("button", { name: "Saved a key" });
+        await expect.element(row).toHaveAttribute("aria-expanded", "false");
+        expect(document.body.textContent).not.toContain("STRIPE_SECRET_KEY");
+        await row.click();
+        await expect.element(page.getByText(text)).toBeVisible();
+      } finally {
+        await screen.unmount();
+      }
+    });
+
     const captionScene = (width: number) => (
       <div style={{ width }}>
         <MessagesTimeline

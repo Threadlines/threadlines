@@ -1587,7 +1587,10 @@ export const OrchestrationMessage = Schema.Struct({
   pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom. Written with the message and kept. */
   sentFrom: Schema.optional(MessageSentFrom),
-  /** See MessageTrigger. Written with the message and kept. */
+  /**
+   * See MessageTrigger. Written with the message and kept. On an `imported`
+   * message it is history only: the server acts on `triggerHere`.
+   */
   trigger: Schema.optional(MessageTrigger),
   /**
    * A message that never reached the agent, kept in the chat: a continue
@@ -6749,6 +6752,12 @@ export const ThreadImportMessage = Schema.Struct({
   sentFrom: Schema.optional(MessageSentFrom),
   /** Why Threadlines wrote it there (OrchestrationMessage.trigger). */
   trigger: Schema.optional(MessageTrigger),
+  /**
+   * Threadlines wrote it there about an earlier move
+   * (OrchestrationMessage.afterMove). A computer on an older version shows
+   * the message as the user's.
+   */
+  afterMove: Schema.optional(Schema.Literal(true)),
   /** It never reached the agent there (OrchestrationMessage.notSent). */
   notSent: Schema.optional(Schema.Literal(true)),
   /**

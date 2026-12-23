@@ -33,7 +33,12 @@ import type {
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { isRoomThread } from "@threadlines/shared/threadParticipants";
 
-import { agentAuthor, messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
+import {
+  agentAuthor,
+  messageAuthor,
+  reachedAgent,
+  threadlinesAuthor,
+} from "@threadlines/shared/messageAuthor";
 import { REQUESTER_GUIDANCE, withRequesterQuestions } from "./requesterQuestions.ts";
 import { roomAgentName } from "./messageAgentModels.ts";
 import { handOffReplyText } from "./agentRequestDecisions.ts";
@@ -460,7 +465,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
       return `${author}, to ${owner}:\n${text}`;
     }
     if (message.role === "user") {
-      return `User, to ${owner}${onTheSide ? " (asked on the side)" : ""}:\n${text}`;
+      return `${threadlinesAuthor(message) ?? "User"}, to ${owner}${onTheSide ? " (asked on the side)" : ""}:\n${text}`;
     }
     const author =
       onTheSide && ownerOf(message) === participantId
@@ -495,10 +500,11 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   const keptMessages = missed.slice(dropped);
   const keptMessageIds = new Set(keptMessages.map((message) => message.id));
   const agentTexts = keptMessages.map((message, index) => ({
-    from: agentAuthor(message, {
-      agentName: (id) => roomAgentName(thread, id ?? null, message),
-      threadTitle: () => undefined,
-    }),
+    from:
+      agentAuthor(message, {
+        agentName: (id) => roomAgentName(thread, id ?? null, message),
+        threadTitle: () => undefined,
+      }) ?? threadlinesAuthor(message),
     text: kept[index]!,
   }));
   const omittedOwnSideAnswers = joining
