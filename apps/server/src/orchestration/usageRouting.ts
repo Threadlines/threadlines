@@ -196,12 +196,14 @@ export interface UnsentHandoff {
   /** The pick the chat leaves. */
   readonly leaves: ModelSelection;
   readonly backup: ModelSelection;
+  /** The chat has since run a turn on a third account, as a goal does without a message. */
+  readonly wentElsewhere: boolean;
 }
 
-/** The chat's latest move to a backup, until the backup takes the message that made it. */
-export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+/** The user's sent messages, without waiting or cancelled ones. */
+function sentByUser(thread: OrchestrationThread): readonly OrchestrationMessage[] {
   const queued = new Set((thread.queuedFollowUps ?? []).map(({ messageId }) => messageId));
-  const message = thread.messages.findLast(
+  return thread.messages.filter(
     (message) =>
       message.role === "user" &&
       message.participantId == null &&
@@ -209,6 +211,13 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
       !isTurnAside(message) &&
       !queued.has(message.id),
   );
+}
+
+/** The move to a backup that `message` made, until the backup takes it. */
+function handoffOf(
+  thread: OrchestrationThread,
+  message: OrchestrationMessage | undefined,
+): UnsentHandoff | undefined {
   const stamp = message?.agentModels?.[roomAgentKey(null)];
   // One a move brought names logins of the computer it left.
   if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
@@ -220,12 +229,22 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
   const turnSince =
     thread.latestTurn !== null && thread.latestTurn.turnId !== stamp.automaticSwitchAfterTurn;
   const bound = thread.session?.providerInstanceId ?? leaves.instanceId;
-  return turnSince && bound !== leaves.instanceId ? undefined : { message, leaves, backup };
+  if (turnSince && bound === backup.instanceId) return undefined;
+  return { message, leaves, backup, wentElsewhere: turnSince && bound !== leaves.instanceId };
+}
+
+/** The chat's move to a backup, when its latest message made one the backup hasn't taken. */
+export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  return handoffOf(thread, sentByUser(thread).at(-1));
 }
 
 /** The move whose backup is up and never got its message, so that its session holds nothing. */
 function unusedBackup(thread: OrchestrationThread): UnsentHandoff | undefined {
-  const unsent = unsentHandoff(thread);
+  // A later message for another account may have failed too, and left this session in place.
+  const move = sentByUser(thread).findLast(
+    (message) => message.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel !== undefined,
+  );
+  const unsent = handoffOf(thread, move);
   const bound = thread.session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
   return bound === unsent?.backup.instanceId ? unsent : undefined;
 }
@@ -263,7 +282,8 @@ export function preparingHandoff(thread: OrchestrationThread): UnsentHandoff | u
     session.activeTurnId !== null
   )
     return undefined;
-  return standingHandoff(thread);
+  const move = standingHandoff(thread);
+  return move?.wentElsewhere ? undefined : move;
 }
 
 /** Goes on with an unfinished move to the same backup, once its list, billing and usage pass again. */
@@ -470,9 +490,11 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   const pick = command.modelSelection ?? sentAgentModel(thread, null);
   const move = standingHandoff(thread);
   // The message box shows the backup before it has a message, so one sent to it goes on with the move.
-  // Another model there is the user's own pick.
+  // Another model there is the user's own pick. So is the backup itself once the chat went on
+  // elsewhere, but a message without a pick must not reach it unchecked.
   const continuesMove =
     command.trigger !== "accountSwitch" &&
+    !(move?.wentElsewhere && command.modelSelection) &&
     ownsSlot(thread, thread.session) &&
     pick.instanceId === move?.backup.instanceId &&
     pick.model === move.backup.model;

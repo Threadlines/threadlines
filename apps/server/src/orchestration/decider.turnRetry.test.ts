@@ -1980,27 +1980,56 @@ describe("decider continue at reset", () => {
         expect(startOf(events)).not.toHaveProperty("usageBinding");
       });
 
+      const { modelSelection: _pick, ...nextWithoutPick } = next;
+      it.each([
+        { sends: "Retry", command: retry },
+        { sends: "a message with no pick of its own", command: nextWithoutPick },
+      ])("checks the backup again for $sends after a goal ran elsewhere", async ({ command }) => {
+        const chat = started(
+          await sendMoves(),
+          { status: "error", lastError: "Overloaded", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+
+        const sent = run(chat, command, { ...withBackup(), backups: [] });
+
+        await expect(sent).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      /** An account that shares the backup's history and has room, while the backup is full. */
+      const sister = { ...backup, instanceId: ProviderInstanceId.make("codex-sister") };
+      const full = backupUsing(100);
+      const withSister = {
+        ...full,
+        accounts: [...full.accounts, { instanceId: codex }, { instanceId: sister.instanceId }],
+        providers: [
+          ...full.providers,
+          {
+            ...withBackup().providers.at(-1)!,
+            instanceId: sister.instanceId,
+            auth: { status: "authenticated" as const, email: "sister@example.invalid" },
+          },
+        ],
+      };
+      const nextOnSister = { ...next, modelSelection: sister };
+
       it("starts afresh on an account the user picks that shares the backup's history", async () => {
         const failed = started(await sendMoves(), refusedStart);
-        const sister = { ...backup, instanceId: ProviderInstanceId.make("codex-sister") };
-        const full = backupUsing(100);
-        const snapshot = {
-          ...full,
-          accounts: [...full.accounts, { instanceId: codex }, { instanceId: sister.instanceId }],
-          providers: [
-            ...full.providers,
-            {
-              ...withBackup().providers.at(-1)!,
-              instanceId: sister.instanceId,
-              auth: { status: "authenticated" as const, email: "sister@example.invalid" },
-            },
-          ],
-        };
 
-        const { events } = await run(failed, { ...next, modelSelection: sister }, snapshot);
+        const { events } = await run(failed, nextOnSister, withSister);
 
         expect(startOf(events)).toMatchObject({ modelSelection: sister });
         // The backup's session holds nothing of the chat to share.
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      });
+
+      it("starts afresh there again on Retry when that account couldn't start", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+        const failedAgain = started(await run(failed, nextOnSister, withSister), refusedStart);
+
+        const { events } = await run(failedAgain, retry, withSister);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: sister });
         expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
       });
 
