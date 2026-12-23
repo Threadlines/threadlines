@@ -172,6 +172,19 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         return elsewhere;
       });
 
+    /** Whether all a clear took was on another drive. False when it doesn't say what it took. */
+    const freedElsewhere = (before: SavedReport, { freedBytes, lineIds, sizes }: ClearOutcome) =>
+      Effect.gen(function* () {
+        if (!freedBytes) return false;
+        const took = sizes
+          ? Object.entries(before.sizes).flatMap(([key, { path, folders }]) =>
+              (sizes.get(key)?.folders.length ?? -1) < folders.length ? [path] : [],
+            )
+          : (lineIds ?? []).flatMap((id) => before.sizes[id]?.path ?? []);
+        for (const path of took) if (yield* deps.onMainDrive(path)) return false;
+        return took.length > 0;
+      });
+
     /** Whose each row and line is, and what a clear needs to know about them. */
     const indexOf = (
       described: ReadonlyArray<{ readonly source: StorageSource; readonly result: Described }>,
@@ -470,6 +483,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
           yield* update(itemId, {
             status: outcome.status,
             freedBytes: outcome.freedBytes,
+            ...((yield* freedElsewhere(before, outcome)) ? { onOtherDrive: true } : {}),
             ...(message ? { message } : {}),
           });
         }

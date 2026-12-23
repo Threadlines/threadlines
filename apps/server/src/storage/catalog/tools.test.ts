@@ -103,7 +103,11 @@ describe("Docker", () => {
         [`${program} context inspect`]: "npipe:////./pipe/dockerDesktopLinuxEngine",
       });
       const source = dockerSource({
-        host: hostAt(home, "win32", { LOCALAPPDATA: local }),
+        // This computer may have it for all users.
+        host: hostAt(home, "win32", {
+          LOCALAPPDATA: local,
+          ProgramFiles: NodePath.join(home, "programs"),
+        }),
         run,
         ask: noAnswer,
       });
