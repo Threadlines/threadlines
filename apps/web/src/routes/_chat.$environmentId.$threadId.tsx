@@ -64,7 +64,7 @@ import { useUiStateStore } from "../uiStateStore";
 import {
   gitWorkingTreeDiffQueryOptions,
   invalidateGitWorkingTreeDiffQueries,
-} from "../lib/gitReactQuery";
+} from "../lib/gitQueryBasics";
 import { useGitStatus } from "../lib/gitStatusState";
 import {
   setThreadPullRequestAutoFix,

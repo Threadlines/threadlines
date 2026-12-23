@@ -94,7 +94,7 @@ import {
   formatThreadMoveArrival,
   formatThreadMoveChanges,
   threadMoveStatusWord,
-} from "../../threadMove";
+} from "../../threadMoveStatus";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { TurnRowLines } from "./YourTurnRows";
 import type { InboxTurn } from "./yourTurn.logic";
