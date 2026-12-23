@@ -47,6 +47,7 @@ const clientSettings: ClientSettings = {
   suppressCrossProviderSwitchWarning: false,
   sidebarGrouping: "none",
   generalChatsPlacement: "page",
+  enableYourTurnSidebar: false,
   inboxSort: "recent",
   inboxCustomOrder: [],
   inboxGroupOrder: [],

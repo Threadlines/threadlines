@@ -24,7 +24,8 @@ import { SettingsRow, SettingsSection } from "../settings/settingsLayout";
 import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
 import { ComputerRetry } from "./ComputerRetry";
-import { savedComputerNeedsNewCode, savedComputerProblem } from "./fleet.logic";
+import { savedComputerProblem } from "./fleet.logic";
+import { savedComputerNeedsNewCode } from "./savedComputerConnection";
 
 /** "Connected for 3m", or "Connected just now" in its first seconds. */
 function connectedForLabel(since: string, nowMs: number): string {
