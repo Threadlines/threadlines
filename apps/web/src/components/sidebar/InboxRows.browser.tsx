@@ -62,6 +62,7 @@ import {
   InboxRemoteChildRow,
   InboxRemoteDoneRow,
   InboxThreadRow,
+  type InboxThreadRowProps,
 } from "./InboxRows";
 import { InboxLiveList, InboxReorderGroup, InboxReorderRow } from "./InboxLiveList";
 import { usePendingLinkRequests } from "./linkedComputers";
@@ -123,6 +124,7 @@ function renderRow(
   linkedPullRequests: readonly ThreadPullRequest[] = [],
   thread: SidebarThreadSummary = THREAD,
   isActive = false,
+  rowProps: Partial<InboxThreadRowProps> = {},
 ) {
   const openPrLink = vi.fn();
   render(
@@ -158,6 +160,7 @@ function renderRow(
             listPullRequest={listPullRequest}
             linkedPullRequests={linkedPullRequests}
             openPrLink={openPrLink}
+            {...rowProps}
           />
         </ul>
       </ThreadHoverCardProvider>
@@ -1243,33 +1246,34 @@ describe("InboxThreadRow background wait", () => {
     expect(rowMetaText()).not.toMatch(/·/);
   });
 
+  const waitingThread: SidebarThreadSummary = {
+    ...THREAD,
+    latestTurn: {
+      turnId: TurnId.make("turn-1"),
+      state: "completed",
+      requestedAt: "2026-09-01T09:00:00.000Z",
+      startedAt: "2026-09-01T09:00:01.000Z",
+      completedAt: "2026-09-01T09:05:00.000Z",
+      assistantMessageId: null,
+    },
+    session: {
+      provider: ProviderDriverKind.make("claudeAgent"),
+      status: "ready",
+      orchestrationStatus: "ready",
+      pendingBackgroundTaskCount: 3,
+      awaitedBackgroundTaskCount: 3,
+      awaitedBackgroundTasks: [
+        { kind: "command", description: "Watch CI run until completion" },
+        { kind: "agent", description: "Review the diff" },
+        { kind: "agent", description: "Research the flaky test" },
+      ],
+      createdAt: "2026-09-01T09:00:00.000Z",
+      updatedAt: "2026-09-01T09:05:00.000Z",
+    },
+  };
+
   it("names the agents a settled thread waits on, and lists every task on hover", async () => {
-    const thread: SidebarThreadSummary = {
-      ...THREAD,
-      latestTurn: {
-        turnId: TurnId.make("turn-1"),
-        state: "completed",
-        requestedAt: "2026-09-01T09:00:00.000Z",
-        startedAt: "2026-09-01T09:00:01.000Z",
-        completedAt: "2026-09-01T09:05:00.000Z",
-        assistantMessageId: null,
-      },
-      session: {
-        provider: ProviderDriverKind.make("claudeAgent"),
-        status: "ready",
-        orchestrationStatus: "ready",
-        pendingBackgroundTaskCount: 3,
-        awaitedBackgroundTaskCount: 3,
-        awaitedBackgroundTasks: [
-          { kind: "command", description: "Watch CI run until completion" },
-          { kind: "agent", description: "Review the diff" },
-          { kind: "agent", description: "Research the flaky test" },
-        ],
-        createdAt: "2026-09-01T09:00:00.000Z",
-        updatedAt: "2026-09-01T09:05:00.000Z",
-      },
-    };
-    renderRow(null, [], thread);
+    renderRow(null, [], waitingThread);
 
     await expect
       .element(page.getByTestId(`thread-meta-${THREAD_ID}`))
@@ -1280,6 +1284,47 @@ describe("InboxThreadRow background wait", () => {
     await expect.element(card).toMatchTextContent(/Waiting on 2\sagents and 1\scommand/);
     await expect.element(card).toMatchTextContent(/Watch CI run until completion/);
   });
+
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const wroteLongAgo = { ...THREAD, latestUserMessageAt: minutesAgo(3_000) };
+
+  it.each<{
+    says: string;
+    thread: SidebarThreadSummary;
+    startedWorkSince?: string;
+    clock: RegExp;
+  }>([
+    {
+      says: "Waiting on 2 agents",
+      thread: {
+        ...waitingThread,
+        latestTurn: { ...waitingThread.latestTurn!, completedAt: minutesAgo(5) },
+      },
+      clock: /^5m/,
+    },
+    // No age of its last message: it would read as how long the move takes.
+    { says: "Moving", thread: { ...wroteLongAgo, moveStatus: "moving" }, clock: /^$/ },
+    // Only a thread it started works, so the row speaks for that one.
+    {
+      says: "Working",
+      thread: wroteLongAgo,
+      startedWorkSince: minutesAgo(2),
+      clock: /^2m/,
+    },
+  ])(
+    "says $says under Working in the experimental sidebar",
+    async ({ says, thread, startedWorkSince, clock }) => {
+      renderRow(null, [], thread, false, {
+        turn: "working",
+        projectLabel: "shop",
+        startedWorkSince,
+      });
+      await expect
+        .element(page.getByTestId(`thread-detail-${THREAD_ID}`))
+        .toHaveTextContent(`${says}shop`);
+      expect(rowMetaText()).toMatch(clock);
+    },
+  );
 });
 
 describe("InboxThreadRow starting provider glyph", () => {

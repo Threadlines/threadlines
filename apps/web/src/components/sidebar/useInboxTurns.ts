@@ -147,6 +147,20 @@ export function useInboxTurns<E extends TurnEntry>(input: {
   return { rows: arranged, holdProps, release, hold: places };
 }
 
+/** `value` as it was when the rows were held, for as long as they are. */
+export function useHeldValue<T>(value: T, hold: object | null): T {
+  const [held, setHeld] = useState<{ readonly hold: object; readonly value: T } | null>(null);
+  if (hold === null) {
+    if (held !== null) setHeld(null);
+    return value;
+  }
+  if (held?.hold !== hold) {
+    setHeld({ hold, value });
+    return value;
+  }
+  return held.value;
+}
+
 /**
  * The requests above the rows, held as the rows are: a new one waits for the
  * hold to end, since it would put its own Allow where another's just was.
@@ -156,19 +170,8 @@ export function useHeldRequests<R>(
   keyOf: (request: R) => string,
   hold: object | null,
 ): readonly R[] {
-  const [held, setHeld] = useState<{
-    readonly hold: object;
-    readonly keys: ReadonlySet<string>;
-  } | null>(null);
-  if (hold === null) {
-    if (held !== null) setHeld(null);
-    return requests;
-  }
-  if (held?.hold !== hold) {
-    setHeld({ hold, keys: new Set(requests.map(keyOf)) });
-    return requests;
-  }
-  return requests.filter((request) => held.keys.has(keyOf(request)));
+  const heldKeys = useHeldValue(requests.map(keyOf), hold);
+  return hold === null ? requests : requests.filter((request) => heldKeys.includes(keyOf(request)));
 }
 
 /**
