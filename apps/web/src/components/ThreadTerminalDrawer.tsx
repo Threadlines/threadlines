@@ -1474,6 +1474,8 @@ interface ThreadTerminalDrawerProps {
   /** What runs in each tab, when that is known. */
   commandByTerminalId: ReadonlyMap<string, string>;
   stream: TerminalThreadStreamState;
+  /** False while the drawer came forward on its own: the keyboard stays put. */
+  takesFocus: boolean;
   focusRequestId: number;
   /** Find was asked for (a shortcut, the palette): open it in the active tab. */
   findRequested: boolean;
@@ -1553,6 +1555,7 @@ export default function ThreadTerminalDrawer({
   runningTerminalIds,
   commandByTerminalId,
   stream,
+  takesFocus,
   focusRequestId,
   findRequested,
   onFindRequestHandled,
@@ -1880,7 +1883,7 @@ export default function ThreadTerminalDrawer({
         onClose={() => onCloseTerminal(terminalId)}
         onAddTerminalContext={onAddTerminalContext}
         focusRequestId={focusRequestId}
-        autoFocus={autoFocus}
+        autoFocus={autoFocus && takesFocus}
         findOpen={findTerminalId === terminalId}
         onFindOpen={() => setFindTerminalId(terminalId)}
         onFindClose={() => setFindTerminalId(null)}

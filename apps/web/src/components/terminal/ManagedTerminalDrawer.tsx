@@ -217,6 +217,7 @@ export const ManagedTerminalDrawer = memo(function ManagedTerminalDrawer({
           runningTerminalIds={terminalState.runningTerminalIds}
           commandByTerminalId={commandByTerminalId}
           stream={stream}
+          takesFocus={terminalState.openedQuietly !== true}
           focusRequestId={focusRequestId + localFocusRequestId + (visible ? 1 : 0)}
           findRequested={findRequested}
           onFindRequestHandled={onFindRequestHandled}

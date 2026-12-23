@@ -82,32 +82,50 @@ describe("setup terminal reveal", () => {
     payload,
   });
 
-  it("brings the setup terminal forward once it starts, whichever view asks", () => {
+  const started = [
+    activity("setup-script.requested", 1),
+    activity("setup-script.started", 2, { terminalId: "setup-install", tracked: true }),
+  ];
+
+  it("brings the setup terminal forward once the script fails, whichever view asks", () => {
     requestSetupTerminalReveal("environment-local:thread-1", at(0));
-    // The claim arrives with the thread and its first turn: nothing to show yet.
-    expect(
-      settleSetupTerminalReveal("environment-local:thread-1", [
-        activity("setup-script.requested", 1),
-      ]),
-    ).toBeNull();
-    const started = [
-      activity("setup-script.requested", 1),
-      activity("setup-script.started", 2, { terminalId: "setup-install" }),
-    ];
-    expect(settleSetupTerminalReveal("environment-local:thread-1", started)).toBe("setup-install");
-    // Once only: a later view of the thread leaves the terminals alone.
+    // The claim arrives with the thread and its first turn; then it runs in
+    // the background.
+    expect(settleSetupTerminalReveal("environment-local:thread-1", started.slice(0, 1))).toBeNull();
     expect(settleSetupTerminalReveal("environment-local:thread-1", started)).toBeNull();
+    const failed = [
+      ...started,
+      activity("setup-script.failed", 9, { terminalId: "setup-install", exitCode: 1 }),
+    ];
+    expect(settleSetupTerminalReveal("environment-local:thread-1", failed)).toBe("setup-install");
+    // Once only: a later view of the thread leaves the terminals alone.
+    expect(settleSetupTerminalReveal("environment-local:thread-1", failed)).toBeNull();
   });
 
-  it("stops waiting when the setup script doesn't start", () => {
+  it("brings it forward at the start when the server can't report how the script ends", () => {
     requestSetupTerminalReveal("environment-local:thread-2", at(0));
     expect(
-      settleSetupTerminalReveal("environment-local:thread-2", [activity("setup-script.failed", 1)]),
-    ).toBeNull();
-    expect(
       settleSetupTerminalReveal("environment-local:thread-2", [
-        activity("setup-script.failed", 1),
-        activity("setup-script.started", 5, { terminalId: "later" }),
+        activity("setup-script.started", 2, { terminalId: "setup-install", tracked: false }),
+      ]),
+    ).toBe("setup-install");
+  });
+
+  it.each([
+    ["worked", activity("setup-script.finished", 3, { terminalId: "setup-install", exitCode: 0 })],
+    ["never started", activity("setup-script.failed", 3)],
+    [
+      "was stopped by closing its tab",
+      activity("setup-script.failed", 3, { terminalId: "setup-install", exitCode: null }),
+    ],
+  ])("leaves the terminal closed for good when the script %s", (_end, end) => {
+    requestSetupTerminalReveal("environment-local:thread-3", at(0));
+    expect(settleSetupTerminalReveal("environment-local:thread-3", [...started, end])).toBeNull();
+    expect(
+      settleSetupTerminalReveal("environment-local:thread-3", [
+        ...started,
+        end,
+        activity("setup-script.failed", 5, { terminalId: "later", exitCode: 1 }),
       ]),
     ).toBeNull();
   });
