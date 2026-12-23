@@ -3,9 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { sweepPageFiles } from "./PageFileSweep.ts";
+import { ServerConfig } from "../config.ts";
+import { ProjectionThreadPageRepositoryLive } from "../persistence/Layers/ProjectionThreadPages.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { AgentPages } from "./AgentPages.ts";
+import { runPageFileSweep, sweepPageFiles } from "./PageFileSweep.ts";
 
 const PAGE = "11111111-1111-4111-8111-111111111111";
 const KEPT = "22222222-2222-4222-8222-222222222222";
@@ -44,6 +52,7 @@ describe("sweepPageFiles", () => {
 
     const removed = await sweepPageFiles({
       pagesDir,
+      threads: new Set(["thread-a", "thread-b", "thread-gone"]),
       keep: new Set([`thread-a/${PAGE}/${KEPT}`, `thread-b/${PAGE}/${KEPT}`]),
       pending: new Set([PENDING]),
       now: Date.now(),
@@ -58,5 +67,66 @@ describe("sweepPageFiles", () => {
     // A deleted thread's rows are gone, so its folder goes too.
     expect(fs.existsSync(deletedThread)).toBe(false);
     expect(fs.existsSync(path.join(pagesDir, "thread-gone"))).toBe(false);
+  });
+});
+
+describe("runPageFileSweep", () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "tl-page-sweep-run-"));
+  });
+  afterEach(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("leaves pages alone when the database has never had their thread", async () => {
+    // The desktop app sets a damaged database aside and starts an empty one.
+    // The old database still needs its pages if it is ever repaired.
+    const files = await Effect.runPromise(
+      Effect.gen(function* () {
+        const config = yield* ServerConfig;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+            created_at, updated_at, deleted_at
+          )
+          VALUES (
+            'thread-deleted', 'project-1', 'Deleted', '{"instanceId":"codex","model":"gpt-5"}',
+            'full-access', 'default', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+            '2026-12-01T00:00:00.000Z'
+          )
+        `;
+        const write = (thread: string) => {
+          const file = path.join(config.pagesDir, thread, PAGE, `${KEPT}.html`);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, "<p>page</p>");
+          const old = new Date(Date.now() - 2 * 60 * 60_000);
+          fs.utimesSync(file, old, old);
+          return file;
+        };
+        const unknown = write("thread-from-old-database");
+        const deleted = write("thread-deleted");
+        yield* runPageFileSweep;
+        return { unknown: fs.existsSync(unknown), deleted: fs.existsSync(deleted) };
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ProjectionThreadPageRepositoryLive,
+            Layer.mock(AgentPages)({
+              assetsDirOf: () => null,
+              pendingVersionIds: Effect.succeed(new Set<string>()),
+            }),
+          ).pipe(
+            Layer.provideMerge(SqlitePersistenceMemory),
+            Layer.provideMerge(ServerConfig.layerTest(home, home)),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+
+    expect(files).toEqual({ unknown: true, deleted: false });
   });
 });
