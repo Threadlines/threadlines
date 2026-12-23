@@ -1171,6 +1171,30 @@ function sameItems<T>(left: ReadonlyArray<T>, right: ReadonlyArray<T>): boolean 
   return left.length === right.length && left.every((item, index) => item === right[index]);
 }
 
+/** Everything in the message box, kept to tell later whether it was changed. */
+type DraftContents = Pick<
+  ReturnType<ChatComposerHandle["getSendContext"]>,
+  | "prompt"
+  | "images"
+  | "terminalContexts"
+  | "transcriptHighlightContexts"
+  | "fileSelectionContexts"
+  | "pickedElementContexts"
+  | "drawingContexts"
+>;
+
+function sameDraft(left: DraftContents, right: DraftContents): boolean {
+  return (
+    left.prompt === right.prompt &&
+    sameItems(left.images, right.images) &&
+    sameItems(left.terminalContexts, right.terminalContexts) &&
+    sameItems(left.transcriptHighlightContexts, right.transcriptHighlightContexts) &&
+    sameItems(left.fileSelectionContexts, right.fileSelectionContexts) &&
+    sameItems(left.pickedElementContexts, right.pickedElementContexts) &&
+    sameItems(left.drawingContexts, right.drawingContexts)
+  );
+}
+
 interface PersistentThreadTerminalDrawerProps extends Omit<
   ManagedTerminalDrawerProps,
   | "layout"
@@ -3601,12 +3625,14 @@ export default function ChatView(props: ChatViewProps) {
   }, []);
   // How the held message was sent (Cmd/Ctrl+Enter), for when "I've signed in"
   // sends it, and what the send menu said then. With two ways to send, a menu
-  // changed since then already says the way that message was going.
+  // changed since then already says the way that message was going. `draft` is
+  // what was in the box: only that message sends by itself after a sign-in.
   const heldSendRef = useRef<{
     readonly threadKey: string | null;
     readonly targetKey: string;
     readonly options: ComposerSendOptions | undefined;
     readonly menuChoice: string;
+    readonly draft: DraftContents;
   } | null>(null);
   // The recheck runs the ordinary send path, which is rebuilt every render.
   // Holding it behind a ref keeps the notice itself stable.
@@ -6319,6 +6345,15 @@ export default function ChatView(props: ChatViewProps) {
     }
     const promptForSend =
       needsPreSendHydration && hydratedDraft ? hydratedDraft.prompt : promptRef.current;
+    const draftForSend: DraftContents = {
+      prompt: promptForSend,
+      images: composerAttachments,
+      terminalContexts: composerTerminalContexts,
+      transcriptHighlightContexts: composerTranscriptHighlightContexts,
+      fileSelectionContexts: composerFileSelectionContexts,
+      pickedElementContexts: composerPickedElementContexts,
+      drawingContexts: composerDrawingContexts,
+    };
     const { text: resolvedPrompt, references: composerSkillReferences } =
       sendCtx.resolveReferences(promptForSend);
     // The words in the box that came from elsewhere, also as they go out: a
@@ -6454,13 +6489,7 @@ export default function ChatView(props: ChatViewProps) {
       return (
         roomRecipientNow() === recipientAtSend &&
         draftNow !== undefined &&
-        promptRef.current === promptForSend &&
-        sameItems(draftNow.images, composerAttachments) &&
-        sameItems(draftNow.terminalContexts, composerTerminalContexts) &&
-        sameItems(draftNow.transcriptHighlightContexts, composerTranscriptHighlightContexts) &&
-        sameItems(draftNow.fileSelectionContexts, composerFileSelectionContexts) &&
-        sameItems(draftNow.pickedElementContexts, composerPickedElementContexts) &&
-        sameItems(draftNow.drawingContexts, composerDrawingContexts)
+        sameDraft(draftNow, draftForSend)
       );
     };
     // An empty composer with the plan follow-up banner open accepts and
@@ -6682,6 +6711,7 @@ export default function ChatView(props: ChatViewProps) {
         targetKey: sendTargetKey,
         options,
         menuChoice: readSendMenuChoice(),
+        draft: draftForSend,
       };
       setProviderSendPreflightState({
         threadKey: sendThreadKey,
@@ -7425,6 +7455,10 @@ export default function ChatView(props: ChatViewProps) {
    * the held message down the ordinary path, gate and all. Nothing bypasses
    * the preflight, so a user who guessed wrong gets told rather than dropped
    * into the reconnect noise the gate exists to prevent.
+   *
+   * Only the message the user sent goes out. If they changed it while it was
+   * held, the box keeps their text for them to send, so nothing half-written
+   * leaves.
    */
   const onConfirmProviderSignedIn = async (): Promise<void> => {
     const prompt = providerSendPreflight;
@@ -7465,8 +7499,18 @@ export default function ChatView(props: ChatViewProps) {
       }
       const held = heldSendRef.current;
       clearProviderSendPreflight();
+      const draftNow = composerRef.current?.getSendContext();
+      if (!held || !draftNow || !sameDraft(draftNow, held.draft)) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "info",
+            title: `Signed in to ${prompt.providerLabel}`,
+            description: "You changed your message, so it wasn't sent.",
+          }),
+        );
+        return;
+      }
       const heldMatches =
-        held !== null &&
         held.threadKey === threadKeyAtStart &&
         held.targetKey === targetKeyAtStart &&
         held.menuChoice === readSendMenuChoice();

@@ -164,7 +164,9 @@ Threadlines sends product and reliability events such as:
   otherwise from the error's wording. Only the category is sent;
 - explicit thread fork events with source/target agent kinds (never custom
   account names), sanitized source/target model values, and context counts;
-- provider approval/request responses;
+- when an agent asks for your approval, with the agent kind and the type of
+  request (such as a command or a file change, never what it is), and how you
+  answer;
 - once a day, how many calls agents running outside Threadlines (local or
   always-on assistants over the relay) made to each of their tools, by the
   tool, door (`local` or `assistant`), and how it answered (started, busy,

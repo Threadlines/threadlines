@@ -437,11 +437,12 @@ describe("AgentSetupScreen", () => {
     expect(patch.providerInstances.claudeAgent?.enabled).toBe(false);
     expect(patch.providerInstances.codex).toBeUndefined();
 
-    // Cursor still needs its check and sign-in, so Connect is not skipped,
-    // and it lists only what was picked.
+    // Codex works, so Cursor's check and sign-in don't hold setup up. Connect
+    // is one click back, and lists only what was picked.
     await vi.waitFor(() =>
-      expect(rendered.router.state.location.search).toEqual({ step: "connect" }),
+      expect(rendered.router.state.location.search).toEqual({ step: "folder" }),
     );
+    await page.getByRole("button", { name: /Connect/ }).click();
     const rows = page.getByTestId("setup-agent-row");
     await expect.element(rows.first()).toHaveAttribute("data-driver-kind", "codex");
     expect(rows.all().map((row) => row.element().getAttribute("data-driver-kind"))).toEqual([
@@ -452,12 +453,10 @@ describe("AgentSetupScreen", () => {
 
   it("says it is still looking while a slow check runs, then names what it found", async () => {
     const pending = { statusReason: "provider_probe_pending", installed: false } as const;
-    setServerConfigSnapshot(
-      serverConfig([provider("codex", pending), provider("claudeAgent", pending)]),
-    );
+    setServerConfigSnapshot(serverConfig([provider("codex", pending), provider("claudeAgent")]));
     mounted = await renderSetup().mounted;
     await expect.element(page.getByText(/^Looking for agents/)).toBeVisible();
-    // Past the short wait the agents can be picked, but none has been found.
+    // Past the short wait the agents can be picked, but not all have been found.
     await expect
       .element(page.getByText(/^Still looking for agents on Test Mac/), { timeout: 8_000 })
       .toBeVisible();
@@ -502,6 +501,103 @@ describe("AgentSetupScreen", () => {
     showOnlyProject("/repo/shop");
     await expect.element(row.getByText("/repo/shop")).toBeVisible();
     await expect.element(launchFolder).not.toBeInTheDocument();
+  });
+
+  it("goes on with the agent that works, and says which one still needs sign-in", async () => {
+    setServerConfigSnapshot(
+      serverConfig([
+        provider("codex", { status: "warning", auth: { status: "unauthenticated" } }),
+        provider("claudeAgent"),
+      ]),
+    );
+    const rendered = renderSetup();
+    mounted = await rendered.mounted;
+    await page.getByTestId("setup-continue").click();
+
+    await expect
+      .element(page.getByText("Codex isn't signed in yet. You can sign in later in Settings."))
+      .toBeVisible();
+    expect(rendered.router.state.location.search).toEqual({ step: "folder" });
+    await expect.element(page.getByTestId("setup-start")).toBeEnabled();
+  });
+
+  it("offers an install while an agent is still being checked, and picks it if it turns up", async () => {
+    const missing = provider("claudeAgent", { installed: false, status: "error" });
+    setServerConfigSnapshot(
+      serverConfig([
+        provider("codex", { installed: false, statusReason: "provider_probe_pending" }),
+        missing,
+      ]),
+    );
+    mounted = await renderSetup().mounted;
+    // Setup waits five seconds for the checks before it goes on.
+    await expect
+      .element(page.getByText("Still checking for Codex."), { timeout: 10_000 })
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Try free with OpenCode" }))
+      .toBeVisible();
+
+    setServerConfigSnapshot(serverConfig([provider("codex"), missing]));
+    await expect
+      .element(page.getByRole("checkbox", { name: /^Codex: / }))
+      .toHaveAttribute("aria-checked", "true");
+  });
+
+  it("keeps an agent that turns up after the user changed their picks", async () => {
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    window.nativeApi = { server: { updateSettings } } as unknown as LocalApi;
+    const claude = provider("claudeAgent");
+    setServerConfigSnapshot(
+      serverConfig([
+        provider("codex", { installed: false, statusReason: "provider_probe_pending" }),
+        claude,
+      ]),
+    );
+    const rendered = renderSetup();
+    mounted = await rendered.mounted;
+    // Setup waits five seconds for the checks before it goes on.
+    await expect
+      .element(page.getByRole("checkbox", { name: /^Claude: / }), { timeout: 10_000 })
+      .toHaveAttribute("aria-checked", "true");
+    await page.getByRole("checkbox", { name: /^Grok Build: / }).click();
+    setServerConfigSnapshot(serverConfig([provider("codex"), claude]));
+    await expect
+      .element(page.getByRole("checkbox", { name: /^Codex: / }))
+      .toHaveAttribute("aria-checked", "true");
+    await expect
+      .element(page.getByRole("checkbox", { name: /^Grok Build: / }))
+      .toHaveAttribute("aria-checked", "true");
+
+    await page.getByTestId("setup-continue").click();
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
+    const patch = updateSettings.mock.calls[0]![0] as {
+      providerInstances: Record<string, { enabled?: boolean }>;
+    };
+    expect(patch.providerInstances.cursor?.enabled).toBe(true);
+    expect(patch.providerInstances.codex).toBeUndefined();
+  });
+
+  it("goes to Connect for a signed-out agent the user picked by hand", async () => {
+    setServerConfigSnapshot(
+      serverConfig([
+        provider("codex", { status: "warning", auth: { status: "unauthenticated" } }),
+        provider("claudeAgent"),
+      ]),
+    );
+    const rendered = renderSetup();
+    mounted = await rendered.mounted;
+    const codex = page.getByRole("checkbox", { name: /^Codex: / });
+    await codex.click();
+    await expect.element(codex).toHaveAttribute("aria-checked", "false");
+    await codex.click();
+    await page.getByTestId("setup-continue").click();
+    await vi.waitFor(() =>
+      expect(rendered.router.state.location.search).toEqual({ step: "connect" }),
+    );
   });
 
   it("keeps its top bar clear of the window's own buttons", async () => {

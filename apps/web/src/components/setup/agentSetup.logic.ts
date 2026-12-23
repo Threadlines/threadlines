@@ -69,7 +69,8 @@ export function deriveSetupAgents(input: {
  *
  * Returns null while a turned-on agent is still being checked, because a
  * provisional snapshot cannot say whether it is installed. `force` (after a
- * bounded wait) counts those as picked: they are already on.
+ * bounded wait) answers without those: they join the picks if the check finds
+ * them.
  */
 export function deriveInitialPicks(
   agents: ReadonlyArray<SetupAgent>,
@@ -84,6 +85,7 @@ export function deriveInitialPicks(
         switch (agent.status.kind) {
           case "off":
             return agent.status.detection?.status === "found";
+          case "checking":
           case "notInstalled":
             return false;
           default:
@@ -126,19 +128,43 @@ export function hasOpenSetupChoice(agent: SetupAgent): boolean {
 }
 
 /**
- * Where Continue on the Agents step goes. Connect is skipped when everything
- * picked already works and has nothing left to ask, judged at the moment of
- * the click.
+ * Where Continue on the Agents step goes, judged at the moment of the click.
+ * Connect is skipped when an agent already works and no ready one has a choice
+ * left to ask, unless the user picked an agent that still needs connecting.
+ *
+ * `scanPicks` are the agents setup picked by itself on a first run. One of
+ * those that isn't ready doesn't hold up the others: the Folder step says it
+ * still needs sign-in.
  */
 export function stepAfterAgents(
   agents: ReadonlyArray<SetupAgent>,
   picks: ReadonlySet<ProviderDriverKind>,
+  scanPicks: ReadonlySet<ProviderDriverKind> = new Set(),
 ): "connect" | "folder" {
   const picked = pickedAgents(agents, picks);
-  return picked.length > 0 &&
-    picked.every((agent) => isAgentReady(agent.status) && !hasOpenSetupChoice(agent))
+  const ready = picked.filter((agent) => isAgentReady(agent.status));
+  return ready.length > 0 &&
+    !ready.some(hasOpenSetupChoice) &&
+    picked.every((agent) => isAgentReady(agent.status) || scanPicks.has(agent.driverKind))
     ? "folder"
     : "connect";
+}
+
+/**
+ * What the Folder step says about picked agents that are still signed out,
+ * once another one works; null when there is nothing to say.
+ */
+export function describeUnfinishedPicks(
+  agents: ReadonlyArray<SetupAgent>,
+  picks: ReadonlySet<ProviderDriverKind>,
+): string | null {
+  const names = pickedAgents(agents, picks)
+    .filter((agent) => agent.status.kind === "needsSignIn")
+    .map((agent) => agent.definition.label);
+  if (names.length === 0 || countReadyPicks(agents, picks) === 0) return null;
+  return `${joinNames(names)} ${
+    names.length === 1 ? "isn't" : "aren't"
+  } signed in yet. You can sign in later in Settings.`;
 }
 
 export function countReadyPicks(
@@ -150,13 +176,27 @@ export function countReadyPicks(
 
 /**
  * The on/off writes Continue makes: picked agents on, the rest off. Agents
- * already in the right state produce no write.
+ * already in the right state produce no write. On a first run, an agent still
+ * being checked keeps its setting: nobody has seen yet whether it is here.
  */
 export function setupEnablementChanges(
   agents: ReadonlyArray<SetupAgent>,
   picks: ReadonlySet<ProviderDriverKind>,
+  options: { readonly keepUnchecked?: boolean } = {},
 ): ReadonlyArray<ProviderEnablementChange> {
-  return agents.map((agent) => ({ row: agent.row, enabled: picks.has(agent.driverKind) }));
+  return agents.flatMap((agent) => {
+    const enabled = picks.has(agent.driverKind);
+    return !enabled && options.keepUnchecked && agent.status.kind === "checking"
+      ? []
+      : [{ row: agent.row, enabled }];
+  });
+}
+
+/** "Codex", "Codex and Claude", "Codex, Claude and OpenCode". */
+export function joinNames(names: ReadonlyArray<string>): string {
+  return names.length === 1
+    ? names[0]!
+    : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
 }
 
 /** The first sentence on the Agents step, naming what the scan found. */
@@ -168,11 +208,7 @@ export function describeFoundAgents(input: {
   if (found.length === 0) {
     return `We didn't find any agents on ${computer}. Pick an agent to install or connect.`;
   }
-  const names =
-    found.length === 1
-      ? found[0]!
-      : `${found.slice(0, -1).join(", ")} and ${found[found.length - 1]!}`;
-  return `Pick as many as you like. We found ${names} on ${computer} and picked ${
+  return `Pick as many as you like. We found ${joinNames(found)} on ${computer} and picked ${
     found.length === 1 ? "it" : "them"
   } for you.`;
 }
