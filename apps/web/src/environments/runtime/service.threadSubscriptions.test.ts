@@ -394,7 +394,12 @@ describe("retainThreadDetailSubscription", () => {
       },
     });
 
-    expect(resumeInput).toEqual({ threadId, fromSequenceExclusive: 42, acceptsPayloadRefs: true });
+    expect(resumeInput).toEqual({
+      threadId,
+      fromSequenceExclusive: 42,
+      acceptsPayloadRefs: true,
+      acceptsStoredPictures: true,
+    });
 
     release();
     stop();
@@ -502,7 +507,7 @@ describe("retainThreadDetailSubscription", () => {
     expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(2);
     expect(mockSubscribeThread).toHaveBeenLastCalledWith(
-      { threadId, acceptsPayloadRefs: true },
+      { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
       expect.any(Function),
       expect.objectContaining({ onRetry: expect.any(Function) }),
     );
@@ -547,7 +552,7 @@ describe("retainThreadDetailSubscription", () => {
     expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(2);
     expect(mockSubscribeThread).toHaveBeenLastCalledWith(
-      { threadId, acceptsPayloadRefs: true },
+      { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
       expect.any(Function),
       expect.objectContaining({ onRetry: expect.any(Function) }),
     );
@@ -624,7 +629,7 @@ describe("retainThreadDetailSubscription", () => {
 
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenCalledWith(
-      { threadId, acceptsPayloadRefs: true },
+      { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
       expect.any(Function),
       expect.objectContaining({ onRetry: expect.any(Function) }),
     );
@@ -684,7 +689,7 @@ describe("retainThreadDetailSubscription", () => {
 
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenCalledWith(
-      { threadId, acceptsPayloadRefs: true },
+      { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
       expect.any(Function),
       expect.objectContaining({ onRetry: expect.any(Function) }),
     );
@@ -1161,6 +1166,7 @@ describe("retainThreadDetailSubscription", () => {
       threadId: openThreadId,
       fromSequenceExclusive: 1,
       acceptsPayloadRefs: true,
+      acceptsStoredPictures: true,
     });
 
     // The resume has nothing new to send; prewarming must not wait on it.

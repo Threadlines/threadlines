@@ -1,5 +1,6 @@
 import { CHECKPOINT_FILES_ACTIVITY_ID_PREFIX } from "@threadlines/contracts";
 import { readToolImages } from "@threadlines/shared/chatMedia";
+import { readStoredPictureRef } from "@threadlines/shared/storedPictures";
 import { countUnifiedDiffStats } from "@threadlines/shared/diffStats";
 import {
   MAX_THREAD_ACTIVITY_PAYLOAD_AGENT_RESULT_TEXT_LENGTH,
@@ -136,6 +137,9 @@ export function compactActivityPayloadData(
   if (value === null || typeof value !== "object") {
     return value;
   }
+
+  // A picture's file is found by this; it is small, and only works whole.
+  if (readStoredPictureRef(value) !== null) return value;
 
   if (depth >= MAX_THREAD_ACTIVITY_PAYLOAD_DEPTH) {
     return "[truncated]";
@@ -300,6 +304,7 @@ export function compactStoredToolActivityPayload(
       afterImages.some(
         (image, index) =>
           image.previewUrl !== beforeImages[index]?.previewUrl ||
+          image.stored?.id !== beforeImages[index]?.stored?.id ||
           image.path !== beforeImages[index]?.path,
       )
     ) {

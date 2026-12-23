@@ -14,6 +14,7 @@ import { Button } from "../../ui/button";
 import { Switch } from "../../ui/switch";
 import { useFleetData } from "../FleetLayout";
 import { formatStorageSize } from "./storage.logic";
+import { PictureMoveRow } from "./PictureMoveRow";
 import { StorageBreakdown } from "./StorageBreakdown";
 import { StorageItems } from "./StorageItems";
 import { describeScannedAt, formatScanTime } from "./storageTime";
@@ -196,6 +197,11 @@ function ComputerStorageContent({
     scanLine = away ? `${status === "offline" ? "Offline" : "Connecting"}. ${scanned}.` : scanned;
   }
   const scanButton = ready && (report !== null || scan !== null);
+  const pictureMove = snapshot?.pictureMove;
+  const pictureMoveRow =
+    pictureMove === undefined ? null : (
+      <PictureMoveRow move={pictureMove} label={label} actions={actions} />
+    );
 
   let content: ReactNode;
   if (status === "old") {
@@ -244,6 +250,7 @@ function ComputerStorageContent({
             job={snapshot?.job ?? null}
             actions={away ? null : actions}
             ready={ready}
+            checkRow={pictureMoveRow}
           />
         ) : scan !== null ? (
           <StorageMessage
@@ -267,6 +274,10 @@ function ComputerStorageContent({
             }
           />
         )}
+        {/* It needs no scan, and one that is under way must stay in sight. */}
+        {report === null && pictureMoveRow !== null ? (
+          <SettingsGroup>{pictureMoveRow}</SettingsGroup>
+        ) : null}
         {away ? null : <AutomaticCleanup environmentId={environmentId} label={label} />}
       </>
     );

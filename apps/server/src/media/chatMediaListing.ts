@@ -32,7 +32,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { ServerConfig } from "../config.ts";
 import type { ThreadMediaRef } from "../persistence/threadMedia.ts";
+import { readPictureFile } from "../pictures/pictureFiles.ts";
 import { WorkspaceEntries } from "../workspace/Services/WorkspaceEntries.ts";
 import { fileVersionOf } from "../workspace/fileVersion.ts";
 import { threadMediaBackfillPending } from "./ThreadMediaBackfill.ts";
@@ -83,6 +85,7 @@ export interface ListChatMediaInput {
 }
 
 export const makeChatMediaListing = Effect.gen(function* () {
+  const { attachmentsDir } = yield* ServerConfig;
   const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -231,7 +234,7 @@ export const makeChatMediaListing = Effect.gen(function* () {
             : splitPathAndPosition(resolvePathLinkTarget(ref.path, cwd)).path
           : ref.kind === "citation"
             ? (placed.get(`${cwd}\u0000${ref.reference}`) ?? null)
-            : ref.kind === "inline" && ref.path
+            : (ref.kind === "inline" || ref.kind === "stored") && ref.path
               ? splitPathAndPosition(resolvePathLinkTarget(ref.path, cwd)).path
               : null;
       if (file === null) return null;
@@ -285,8 +288,9 @@ export const makeChatMediaListing = Effect.gen(function* () {
         };
       } else if (ref.kind === "remote") {
         listed = { key: `remote:${ref.url}`, source: ref, size: 0, version: row.version };
-      } else if (ref.kind === "inline") {
-        // Still in the chat when the file the tool read is gone.
+      } else if (ref.kind === "inline" || ref.kind === "stored") {
+        // Still in the chat when the file the tool read is gone. A client
+        // asks for its bytes the same way wherever this server keeps them.
         listed = {
           key: `inline:${row.threadId}:${ref.call}#${ref.index}`,
           source: { kind: "inline", mimeType: ref.mimeType },
@@ -329,21 +333,32 @@ export const makeChatMediaListing = Effect.gen(function* () {
     input: OrchestrationReadChatMediaInput,
   ) {
     const missing: OrchestrationReadChatMediaResult = { kind: "missing" };
-    const rows = yield* sql<{ readonly sourceId: string; readonly refJson: string }>`
-      SELECT source_id AS "sourceId", ref_json AS "refJson"
-      FROM projection_thread_media
-      WHERE media_id = ${input.mediaId} AND thread_id = ${input.threadId}
+    // One query, so a picture can't move to a file between the two reads.
+    const rows = yield* sql<{ readonly refJson: string; readonly payloadJson: string | null }>`
+      SELECT
+        media.ref_json AS "refJson",
+        CASE WHEN json_extract(media.ref_json, '$.kind') = 'inline'
+          THEN activities.payload_json END AS "payloadJson"
+      FROM projection_thread_media AS media
+      LEFT JOIN projection_thread_activities AS activities
+        ON activities.activity_id = media.source_id AND activities.thread_id = media.thread_id
+      WHERE media.media_id = ${input.mediaId} AND media.thread_id = ${input.threadId}
     `;
     const row = rows[0];
     const ref = row ? parseRef(row.refJson) : null;
-    if (row === undefined || ref === null || ref.kind !== "inline") return missing;
-    const activities = yield* sql<{ readonly payloadJson: string }>`
-      SELECT payload_json AS "payloadJson"
-      FROM projection_thread_activities
-      WHERE activity_id = ${row.sourceId} AND thread_id = ${input.threadId}
-    `;
-    const payloadJson = activities[0]?.payloadJson;
-    if (payloadJson === undefined) return missing;
+    if (ref?.kind === "stored") {
+      const bytes = yield* Effect.promise(() => readPictureFile(attachmentsDir, ref.id));
+      return bytes === null
+        ? missing
+        : ({
+            kind: "image",
+            mimeType: ref.mimeType,
+            base64: bytes.toString("base64"),
+            size: ref.size,
+          } satisfies OrchestrationReadChatMediaResult);
+    }
+    const payloadJson = row?.payloadJson ?? null;
+    if (ref?.kind !== "inline" || payloadJson === null) return missing;
     let payload: unknown = null;
     try {
       payload = JSON.parse(payloadJson);

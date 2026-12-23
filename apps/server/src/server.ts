@@ -151,6 +151,8 @@ import * as AgentSettingsChanges from "./settingsChanges/AgentSettingsChanges.ts
 import * as AgentSecretRequests from "./secrets/AgentSecretRequests.ts";
 import * as SecretScrubber from "./secrets/SecretScrubber.ts";
 import { PageFileSweepLive } from "./pages/PageFileSweep.ts";
+import { compactDatabaseAtStart } from "./pictures/compactAtStart.ts";
+import { PictureFileSweepLive } from "./pictures/PictureFileSweep.ts";
 import * as PagePreview from "./pages/preview/PagePreview.ts";
 import { ThemeLibraryLive } from "./themes/ThemeLibrary.ts";
 import { ThemeLibraryRepositoryLive } from "./themes/ThemeLibraryRepository.ts";
@@ -535,7 +537,7 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),
   Layer.provideMerge(SleepInhibitorLive),
   Layer.provideMerge(StorageMaintenanceDaemonLive),
-  Layer.provideMerge(PageFileSweepLive),
+  Layer.provideMerge(Layer.mergeAll(PageFileSweepLive, PictureFileSweepLive)),
   Layer.provideMerge(RuntimeReceiptBusLive),
   Layer.provideMerge(AutomaticGitFetchSupervisorLive),
   Layer.provideMerge(PullRequestAutomationWatcherLive),
@@ -1113,6 +1115,9 @@ export const makeServerLayer = Layer.unwrap(
 
     serverStartupSteps.markLoaded();
     serverStartupSteps.setFirstRunSinceReboot(databaseUntouchedSinceReboot(config.dbPath));
+
+    // Before any layer below opens the database.
+    yield* compactDatabaseAtStart(config);
 
     fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
 

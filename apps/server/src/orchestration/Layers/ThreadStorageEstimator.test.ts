@@ -15,6 +15,7 @@ import { ServerConfig } from "../../config.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
 import { AgentPages, type AgentPagesShape } from "../../pages/AgentPages.ts";
 import { PAGE_FILE_GRACE_MS } from "../../pages/PageFileSweep.ts";
+import { picturesDirOf } from "../../pictures/pictureFiles.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import {
   ProjectionThreadPageRepository,
@@ -282,6 +283,15 @@ it.effect(
             await NodeFs.utimes(pendingPagePath, oldTime, oldTime);
             await NodeFs.writeFile(NodePath.join(nestedPageDir, "ignored.html"), "n".repeat(800));
             await NodeFs.utimes(NodePath.join(nestedPageDir, "ignored.html"), oldTime, oldTime);
+            // A picture one of its tool steps shows goes with the pages.
+            const pictureDir = NodePath.join(picturesDirOf(serverConfig.attachmentsDir), segA);
+            const picturePath = NodePath.join(
+              pictureDir,
+              "11111111-1111-4111-8111-111111111111.png",
+            );
+            await NodeFs.mkdir(pictureDir, { recursive: true });
+            await NodeFs.writeFile(picturePath, "i".repeat(5_000));
+            await NodeFs.utimes(picturePath, oldTime, oldTime);
           });
 
           yield* Effect.promise(() =>
@@ -343,7 +353,7 @@ it.effect(
           });
 
           const expectedImmediateFiles = 1_200 + 400 + 300 + 150 + 250 + 2_000 + 3_000;
-          const expectedPageFiles = 600;
+          const expectedSweptFiles = 600 + 5_000;
           const expectedMaintenanceDb =
             Buffer.byteLength(eventPayload) +
             Buffer.byteLength(eventMeta) +
@@ -355,7 +365,7 @@ it.effect(
           const expectedMcpDb = Buffer.byteLength(mcpCall) + Buffer.byteLength(mcpView);
 
           assert.strictEqual(estimate.threadCount, 2);
-          assert.strictEqual(estimate.fileBytes, expectedImmediateFiles + expectedPageFiles);
+          assert.strictEqual(estimate.fileBytes, expectedImmediateFiles + expectedSweptFiles);
           assert.strictEqual(estimate.databaseBytes, expectedMaintenanceDb + expectedMcpDb);
           assert.strictEqual(estimate.databaseBytesPartial, false);
           assert.strictEqual(estimate.unmeasuredProviderCount, 1);
@@ -383,8 +393,8 @@ it.effect(
           assert.strictEqual(recovery.freedFileBytes, 1_200 + 400 + 150 + 2_000);
           // termTabPath belonged exclusively to threadA and remained on disk -> remainingFileBytes.
           assert.strictEqual(recovery.remainingFileBytes, 300);
-          // oldPagePath belongs to threadA and hasn't been swept yet -> pendingFileBytes.
-          assert.strictEqual(recovery.pendingFileBytes, 600);
+          // threadA's old page and picture haven't been swept yet -> pendingFileBytes.
+          assert.strictEqual(recovery.pendingFileBytes, expectedSweptFiles);
           // mcp_app_calls was deleted immediately; maintenance tables remain queued.
           assert.strictEqual(recovery.clearedDatabaseBytes, expectedMcpDb);
           assert.strictEqual(recovery.queuedDatabaseBytes, expectedMaintenanceDb);

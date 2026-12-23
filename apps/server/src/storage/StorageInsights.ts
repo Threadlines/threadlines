@@ -8,6 +8,7 @@
 import type {
   StorageError,
   StorageJob,
+  StorageMovePicturesInput,
   StorageRunInput,
   StorageSnapshot,
   StorageSpace,
@@ -29,6 +30,7 @@ export interface StorageInsightsShape {
   readonly cancelScan: Effect.Effect<void>;
   readonly run: (input: StorageRunInput) => Effect.Effect<StorageJob, StorageError>;
   readonly useDrive: (input: StorageUseDriveInput) => Effect.Effect<void, StorageError>;
+  readonly movePictures: (input: StorageMovePicturesInput) => Effect.Effect<void, StorageError>;
 }
 
 export class StorageInsights extends Context.Service<StorageInsights, StorageInsightsShape>()(

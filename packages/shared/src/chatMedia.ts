@@ -20,6 +20,7 @@ import {
   splitPathAndPosition,
 } from "./chatLinks.ts";
 import { splitMarkdownBlocks } from "./markdownBlocks.ts";
+import { readStoredPictureRef, type StoredPictureRef } from "./storedPictures.ts";
 
 /** One picture on a tool step's row. */
 export interface ToolImagePreview {
@@ -32,6 +33,9 @@ export interface ToolImagePreview {
    *  it. The renderer loads it over the `projects.readFile` RPC; carrying the
    *  path instead of the bytes keeps screenshots out of the stored event log. */
   path?: string;
+  /** The server's own file of the bytes, loaded by its id. `id` above still
+   *  names the picture's place in the tool call, not this file. */
+  stored?: StoredPictureRef;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -175,26 +179,174 @@ function imagePathFromPayload(payload: Record<string, unknown> | null): unknown 
  * trimmed copy (`...` plus the tail). That is not base64, and a data URL built
  * from it draws as a broken image, so such a block is skipped and the row falls
  * back to loading the named path.
+ *
+ * A block whose bytes the server moved to a file holds a reference to it.
  */
-function readImageBlocks(
-  payload: Record<string, unknown> | null,
-): Array<{ mimeType: string; base64: string }> {
+function readImageBlocks(payload: Record<string, unknown> | null): ImageBlock[] {
+  const content = imageBlockContent(payload);
+  return content === null ? [] : content.flatMap((entry) => readImageBlock(entry) ?? []);
+}
+
+type ImageBlock =
+  | { readonly mimeType: string; readonly base64: string; readonly stored?: undefined }
+  | { readonly mimeType: string; readonly stored: StoredPictureRef };
+
+/** A tool result's content blocks: on the step itself, else on its item. */
+function imageBlockContent(payload: Record<string, unknown> | null): unknown[] | null {
   const data = asRecord(payload?.data);
-  const item = asRecord(data?.item);
-  const content = asRecord(data?.result ?? item?.result)?.content;
-  if (!Array.isArray(content)) {
-    return [];
+  const content = asRecord(data?.result ?? asRecord(data?.item)?.result)?.content;
+  return Array.isArray(content) ? content : null;
+}
+
+function readImageBlock(entry: unknown): ImageBlock | null {
+  const block = asRecord(entry);
+  const source = asRecord(block?.source);
+  if (block?.type !== "image" || source === null) {
+    return null;
   }
-  return content.flatMap((entry) => {
+  const stored = readStoredPictureRef(source);
+  if (stored !== null) {
+    return { mimeType: stored.media_type, stored };
+  }
+  if (source.type !== "base64") {
+    return null;
+  }
+  const mimeType = asTrimmedString(source.media_type);
+  const base64 = asTrimmedString(source.data);
+  return mimeType && base64 && isWholeBase64(base64) ? { mimeType, base64 } : null;
+}
+
+/**
+ * Swaps the bytes of a tool step's pictures for references to files.
+ * `refFor` gets each picture's base64 and gives the reference to its file, or
+ * null to leave the bytes where they are. Only pictures {@link readToolImages}
+ * shows from bytes are offered, so a step never loses bytes nothing lists.
+ * Gives back the same payload when nothing changed.
+ */
+export function storeToolPictures(
+  payload: Record<string, unknown> | null,
+  refFor: (base64: string) => StoredPictureRef | null,
+): Record<string, unknown> | null {
+  return replaceToolPictures(payload, {
+    block: (source) => {
+      const block = readImageBlock({ type: "image", source });
+      const ref = block?.stored === undefined && block ? refFor(block.base64) : null;
+      if (ref === null) return null;
+      const { data: _bytes, ...rest } = source;
+      return { ...rest, ...ref };
+    },
+    generated: (item) => {
+      // Only a step the chat reads as a picture.
+      if (!isImagePreviewPayload(payload, false)) return null;
+      if (typeof item.result !== "string" || !isWholeBase64(item.result)) return null;
+      const ref = refFor(item.result);
+      return ref === null ? null : { from: "result", to: "storedResult", value: ref };
+    },
+  });
+}
+
+/**
+ * The reverse of {@link storeToolPictures}, for a client that can't read
+ * references. `base64For` gives a file's bytes, or null when the file is gone:
+ * that reference then stays, and an older client shows the picture's name.
+ */
+export function inlineToolPictures(
+  payload: Record<string, unknown> | null,
+  base64For: (ref: StoredPictureRef) => string | null,
+): Record<string, unknown> | null {
+  return replaceToolPictures(payload, {
+    block: (source) => {
+      const ref = readStoredPictureRef(source);
+      const base64 = ref === null ? null : base64For(ref);
+      if (ref === null || base64 === null) return null;
+      const { id: _id, size: _size, width: _width, height: _height, ...rest } = source;
+      return { ...rest, type: "base64", media_type: ref.media_type, data: base64 };
+    },
+    generated: (item) => {
+      const ref = readStoredPictureRef(item.storedResult);
+      const base64 = ref === null ? null : base64For(ref);
+      return base64 === null ? null : { from: "storedResult", to: "result", value: base64 };
+    },
+  });
+}
+
+/**
+ * Takes out references to files this thread doesn't have: a step that came
+ * from another computer names files there. The step then shows the picture's
+ * path or name, as one whose bytes never came.
+ */
+export function dropStoredToolPictures(
+  payload: Record<string, unknown> | null,
+  drop: (ref: StoredPictureRef) => boolean,
+): Record<string, unknown> | null {
+  const dropped = (value: unknown) => {
+    const ref = readStoredPictureRef(value);
+    return ref !== null && drop(ref);
+  };
+  return replaceToolPictures(payload, {
+    block: (source) => (dropped(source) ? { type: "stored", media_type: source.media_type } : null),
+    generated: (item) =>
+      dropped(item.storedResult) ? { from: "storedResult", to: "storedResult", value: null } : null,
+  });
+}
+
+/** The files a tool step's pictures are kept in, in the order the step shows them. */
+export function storedToolPictures(payload: Record<string, unknown> | null): StoredPictureRef[] {
+  const blocks = (imageBlockContent(payload) ?? []).flatMap(
+    (entry) => readImageBlock(entry)?.stored ?? [],
+  );
+  const generated = readStoredPictureRef(asRecord(asRecord(payload?.data)?.item)?.storedResult);
+  return generated === null ? blocks : [...blocks, generated];
+}
+
+function replaceToolPictures(
+  payload: Record<string, unknown> | null,
+  replace: {
+    readonly block: (source: Record<string, unknown>) => Record<string, unknown> | null;
+    readonly generated: (
+      item: Record<string, unknown>,
+    ) => { readonly from: string; readonly to: string; readonly value: unknown } | null;
+  },
+): Record<string, unknown> | null {
+  const withBlocks = replaceImageBlocks(payload, replace.block);
+  // Whatever blocks there are: a reference must not go unseen beside them.
+  const data = asRecord(withBlocks?.data);
+  const item = asRecord(data?.item);
+  const swap = item === null ? null : replace.generated(item);
+  if (item === null || swap === null) return withBlocks;
+  // In the same place among the item's keys: a stored step keeps only the
+  // first ones when it is shortened.
+  const nextItem = Object.fromEntries(
+    Object.entries(item).flatMap(([key, value]) =>
+      key === swap.from ? [[swap.to, swap.value]] : key === swap.to ? [] : [[key, value]],
+    ),
+  );
+  return { ...withBlocks, data: { ...data, item: nextItem } };
+}
+
+function replaceImageBlocks(
+  payload: Record<string, unknown> | null,
+  replace: (source: Record<string, unknown>) => Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  const content = imageBlockContent(payload);
+  if (content === null) return payload;
+  let changed = false;
+  const nextContent = content.map((entry) => {
     const block = asRecord(entry);
     const source = asRecord(block?.source);
-    if (block?.type !== "image" || source?.type !== "base64") {
-      return [];
-    }
-    const mimeType = asTrimmedString(source.media_type);
-    const base64 = asTrimmedString(source.data);
-    return mimeType && base64 && isWholeBase64(base64) ? [{ mimeType, base64 }] : [];
+    const next = block?.type === "image" && source !== null ? replace(source) : null;
+    if (next === null) return entry;
+    changed = true;
+    return { ...block, source: next };
   });
+  if (!changed) return payload;
+  const data = asRecord(payload?.data);
+  const item = asRecord(data?.item);
+  const result = { ...(asRecord(data?.result) ?? asRecord(item?.result)), content: nextContent };
+  return {
+    ...payload,
+    data: asRecord(data?.result) ? { ...data, result } : { ...data, item: { ...item, result } },
+  };
 }
 
 /** Any character outside the base64 alphabet and its `=` padding. */
@@ -247,8 +399,21 @@ export function readToolImages(payload: Record<string, unknown> | null): ToolIma
     return imageBlocks.map((block, index) => ({
       id: index === 0 ? imageId : `${imageId}:${index}`,
       name: generatedImageName({ id: imageId, mimeType: block.mimeType, path }),
-      previewUrl: `data:${block.mimeType};base64,${block.base64}`,
+      ...(block.stored
+        ? { stored: block.stored }
+        : { previewUrl: `data:${block.mimeType};base64,${block.base64}` }),
     }));
+  }
+
+  const generated = readStoredPictureRef(item?.storedResult);
+  if (generated !== null) {
+    return [
+      {
+        id: imageId,
+        name: generatedImageName({ id: imageId, mimeType: generated.media_type, path }),
+        stored: generated,
+      },
+    ];
   }
 
   const source = result

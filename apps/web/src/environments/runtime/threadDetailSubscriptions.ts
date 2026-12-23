@@ -97,6 +97,8 @@ type ThreadDetailSubscriptionEntry = {
     fromSequenceExclusive?: number;
     /** Snapshots may share repeated payload values; see attach. */
     readonly acceptsPayloadRefs: true;
+    /** Tool steps may name their pictures' files instead of holding the bytes. */
+    readonly acceptsStoredPictures: true;
   };
   unsubscribe: () => void;
   unsubscribeConnectionListener: (() => void) | null;
@@ -418,7 +420,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       key,
       environmentId,
       threadId,
-      resumeInput: { threadId, acceptsPayloadRefs: true },
+      resumeInput: { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
       unsubscribe: NOOP,
       unsubscribeConnectionListener: null,
       refCount: 0,

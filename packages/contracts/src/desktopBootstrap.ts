@@ -90,6 +90,20 @@ export const MIGRATION_FINISHED_LOG_PREFIX = "Finished migration ";
 export const MIGRATIONS_COMPLETE_LOG_PREFIX = "Migrations ran successfully";
 
 /**
+ * Prefixes of the two lines the server writes around compacting the database,
+ * before it opens it (`pictures/compactAtStart.ts` in the server). The desktop
+ * waits as long as it takes between them. The finish line comes whether or not
+ * the compaction worked, because the start goes on either way.
+ *
+ * Full line shapes:
+ * - `Compacting the database before opening it`
+ * - `Finished compacting the database in 2m 51s (171000ms)`
+ * - `Finished compacting the database in 40ms (40ms), which failed: The disk needs 3.2 GB more free space.`
+ */
+export const DATABASE_COMPACTION_RUNNING_LOG_PREFIX = "Compacting the database ";
+export const DATABASE_COMPACTION_FINISHED_LOG_PREFIX = "Finished compacting the database in ";
+
+/**
  * Exit code of a server that stopped because its database was made by another
  * app (its migration history names other steps), so it left the file alone.
  * The desktop reads the code rather than the error text, which a long trace can

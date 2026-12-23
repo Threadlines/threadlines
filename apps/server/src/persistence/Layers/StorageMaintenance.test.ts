@@ -1377,6 +1377,58 @@ layer("StorageMaintenance", (it) => {
       }),
   );
 
+  it.effect("compacts nothing over a step that changed after it was read", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const storageMaintenance = yield* StorageMaintenance;
+      const recentIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+      const payload = JSON.stringify({
+        itemType: "command_execution",
+        data: { item: { stdout: "x".repeat(COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES * 2) } },
+      });
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, created_at, updated_at, model_selection_json
+        )
+        VALUES ('thread-race', 'proj-1', 'Race', ${recentIso}, ${recentIso}, '{}')
+      `;
+      yield* sql`
+        INSERT INTO projection_turns (
+          thread_id, turn_id, state, requested_at, checkpoint_files_json
+        )
+        VALUES ('thread-race', 'turn-race', 'completed', ${recentIso}, '[]')
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence,
+          created_at, event_sequence
+        )
+        VALUES
+          ('race-1', 'thread-race', 'turn-race', 'tool', 'tool.completed', 'a', ${payload}, 1, ${recentIso}, 101101),
+          ('race-2', 'thread-race', 'turn-race', 'tool', 'tool.completed', 'b', ${payload}, 2, ${recentIso}, 101102)
+      `;
+      // Stands in for the move of old pictures: it changes the second step
+      // after both were read.
+      yield* sql`
+        CREATE TRIGGER race AFTER UPDATE OF payload_json ON projection_thread_activities
+        WHEN NEW.activity_id = 'race-1'
+        BEGIN
+          UPDATE projection_thread_activities SET payload_json = '{"moved":true}'
+          WHERE activity_id = 'race-2';
+        END
+      `;
+      yield* setProjectorCheckpoint(sql, 101_110);
+      yield* storageMaintenance.runOnce.pipe(Effect.ensuring(Effect.orDie(sql`DROP TRIGGER race`)));
+
+      const rows = yield* sql<{ readonly payloadJson: string }>`
+        SELECT payload_json AS "payloadJson" FROM projection_thread_activities
+        WHERE thread_id = 'thread-race' ORDER BY activity_id
+      `;
+      assert.isBelow(rows[0]!.payloadJson.length, payload.length);
+      assert.equal(rows[1]!.payloadJson, '{"moved":true}');
+    }),
+  );
+
   it.effect(
     "supports unbounded offline run() caps while preserving the 25-thread background cap and not inserting cursors for un-pruned threads",
     () =>

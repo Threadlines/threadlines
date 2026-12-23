@@ -101,7 +101,6 @@ import { clamp } from "effect/Number";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { RpcSerialization, RpcServer } from "effect/rpc";
 
-import { resolveAttachmentPathById } from "./attachmentStore.ts";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery.ts";
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
@@ -148,6 +147,8 @@ import { makeChoiceDrafts, type ChoiceDrafts } from "./orchestration/choiceDraft
 import { ComputerLinkClient } from "./links/ComputerLinkClient.ts";
 import { makeLinkedThreadRead } from "./links/linkedThreadRead.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
+import { findAttachmentFile } from "./pictures/pictureFiles.ts";
+import { PictureStore } from "./pictures/PictureStore.ts";
 import { McpApps } from "./mcpApps/McpApps.ts";
 import { CommandRuns } from "./commandRuns/CommandRuns.ts";
 import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts";
@@ -1742,6 +1743,8 @@ const StorageRpcLayer = WsStorageRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.storageRun, storage.run(input), aggregate),
       [WS_METHODS.storageUseDrive]: (input) =>
         observeRpcEffect(WS_METHODS.storageUseDrive, storage.useDrive(input), aggregate),
+      [WS_METHODS.storageMovePictures]: (input) =>
+        observeRpcEffect(WS_METHODS.storageMovePictures, storage.movePictures(input), aggregate),
     });
   }),
 );
@@ -2030,6 +2033,7 @@ const makeCoreRpcLayer = (
       const threadStorageEstimatorOption = yield* Effect.serviceOption(ThreadStorageEstimator);
       const usage = yield* UsageService;
       const orchestrationEngine = yield* OrchestrationEngineService;
+      const pictureStore = yield* PictureStore;
       const threadBootstrap = yield* ThreadBootstrap;
       const checkpointDiffQuery = yield* CheckpointDiffQuery;
       const projectMedia = yield* ProjectMedia;
@@ -2856,6 +2860,11 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getTurnActivities,
             projectionSnapshotQuery.getTurnActivities(input).pipe(
+              Effect.flatMap((activities) =>
+                input.acceptsStoredPictures
+                  ? Effect.succeed(activities)
+                  : pictureStore.withBytes(activities),
+              ),
               Effect.map((activities) => {
                 const sent = input.acceptsPayloadRefs
                   ? shareRepeatedPayloadValues(activities)
@@ -2888,6 +2897,7 @@ const makeCoreRpcLayer = (
               Effect.map((events) =>
                 Array.from(events).filter((event) => !isServerOnlyEvent(event)),
               ),
+              Effect.flatMap(Effect.forEach(pictureStore.eventWithBytes)),
               Effect.flatMap(enrichOrchestrationEvents),
               Effect.mapError(
                 (cause) =>
@@ -2978,6 +2988,12 @@ const makeCoreRpcLayer = (
                     event.aggregateKind === "thread" &&
                     event.aggregateId === input.threadId &&
                     isThreadDetailEvent(event);
+                  // One at a time: an event must not overtake the one before it.
+                  const sentEvents = <E, R>(events: Stream.Stream<OrchestrationEvent, E, R>) =>
+                    (input.acceptsStoredPictures
+                      ? events
+                      : Stream.mapEffect(events, pictureStore.eventWithBytes)
+                    ).pipe(Stream.map((event) => ({ kind: "event" as const, event })));
                   // Drain this subscriber's domain-event feed into a bounded
                   // per-thread queue so unrelated threads' events are dropped
                   // right away and a stalled client disconnects to resync
@@ -3028,10 +3044,7 @@ const makeCoreRpcLayer = (
                     );
                   const liveStream = Stream.fromQueue(liveQueue).pipe(
                     Stream.filter((event) => event.sequence > snapshotSequence),
-                    Stream.map((event) => ({
-                      kind: "event" as const,
-                      event,
-                    })),
+                    sentEvents,
                   );
 
                   // Resume from the client's cursor when this thread missed few
@@ -3064,12 +3077,12 @@ const makeCoreRpcLayer = (
                       // The hot subscription already buffers everything after
                       // snapshotSequence, so the replay stops there.
                       return Stream.concat(
-                        Stream.fromIterable(
-                          eventsAfterCursor
-                            .filter(
+                        sentEvents(
+                          Stream.fromIterable(
+                            eventsAfterCursor.filter(
                               (event) => event.sequence <= snapshotSequence && isThreadEvent(event),
-                            )
-                            .map((event) => ({ kind: "event" as const, event })),
+                            ),
+                          ),
                         ),
                         liveStream,
                       );
@@ -3099,9 +3112,13 @@ const makeCoreRpcLayer = (
                   // and completion rows alike; a client that restores shared
                   // values gets each one once.
                   const activities = threadDetail.value.activities;
+                  const wholeActivities = input.acceptsStoredPictures
+                    ? activities
+                    : yield* pictureStore.withBytes(activities);
                   const sentActivities = input.acceptsPayloadRefs
-                    ? shareRepeatedPayloadValues(activities)
-                    : activities;
+                    ? shareRepeatedPayloadValues(wholeActivities)
+                    : wholeActivities;
+                  const sharesValues = sentActivities !== wholeActivities;
                   return Stream.concat(
                     Stream.make({
                       kind: "snapshot" as const,
@@ -3111,7 +3128,7 @@ const makeCoreRpcLayer = (
                           : {
                               snapshotSequence,
                               thread: { ...threadDetail.value, activities: sentActivities },
-                              sharedPayloadValues: true as const,
+                              ...(sharesValues ? { sharedPayloadValues: true as const } : {}),
                             },
                     }),
                     liveStream,
@@ -3932,10 +3949,9 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.attachmentsRead,
             Effect.gen(function* () {
-              const filePath = resolveAttachmentPathById({
-                attachmentsDir: config.attachmentsDir,
-                attachmentId: input.attachmentId,
-              });
+              const filePath = yield* Effect.promise(() =>
+                findAttachmentFile(config.attachmentsDir, input.attachmentId),
+              );
               if (!filePath) {
                 return yield* new ChatAttachmentReadError({
                   message: `Attachment ${input.attachmentId} was not found.`,

@@ -300,6 +300,15 @@ export function useStorageActions(
         requestDrive(client, driveId),
       );
     },
+    movePictures: (action: "start" | "stop") => {
+      if (client === null) return Promise.resolve(false);
+      return attempt(
+        action === "start"
+          ? `Couldn't shrink the Threadlines database on ${label}`
+          : `Couldn't stop shrinking the Threadlines database on ${label}`,
+        () => client.movePictures({ action, requestId: randomUUIDv4Sync() }),
+      );
+    },
   };
 }
 

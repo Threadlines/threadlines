@@ -71,6 +71,10 @@
       "types": "./src/advertisedEndpoint.ts",
       "import": "./src/advertisedEndpoint.ts"
     },
+    "./storedPictures": {
+      "types": "./src/storedPictures.ts",
+      "import": "./src/storedPictures.ts"
+    },
     "./activityPayloadRefs": {
       "types": "./src/activityPayloadRefs.ts",
       "import": "./src/activityPayloadRefs.ts"
