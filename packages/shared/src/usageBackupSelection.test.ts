@@ -365,9 +365,10 @@ describe("selectUsageBackup", () => {
       expected: CARBON,
     },
     {
-      name: "moves to a Meta account whose usage shows it has a subscription",
+      // The usage can be left over from the login before this one.
+      name: "passes over a Meta account like that even with usage to show",
       change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(undefined, 40)) },
-      expected: pick("muse", "muse"),
+      expected: CARBON,
     },
     {
       name: "never moves to a login billed per use",

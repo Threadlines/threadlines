@@ -5010,6 +5010,12 @@ describe("ProviderCommandReactor", () => {
               harness.updateServerSettings({ usageSwitchBackups: [] }),
           },
           {
+            why: "the backup it was sent with left the list",
+            pick: backup,
+            apply: ({ harness }: Pending) =>
+              harness.updateServerSettings({ usageSwitchBackups: [] }),
+          },
+          {
             why: "the account picked for it is full",
             pick: third,
             apply: async ({ harness, providers }: Pending) => {

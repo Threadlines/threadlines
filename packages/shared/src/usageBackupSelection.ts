@@ -6,7 +6,6 @@ import {
   type ServerProvider,
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
-import { sameProviderOptionSelections } from "./model.ts";
 import {
   availableModel,
   hasConfiguredUsageCaps,
@@ -117,14 +116,8 @@ export function billedPerUse(provider: ServerProvider): boolean {
 }
 
 /** A Meta account that may lack a subscription, and so be billed per use: Muse can't always say. */
-export function planUnknown({ driver, auth, accountUsage }: ServerProvider): boolean {
-  return (
-    driver === "muse" &&
-    auth.type === "metaAccount" &&
-    auth.subscriptionActive === undefined &&
-    // Only a subscription has usage to show.
-    accountUsage === undefined
-  );
+export function planUnknown({ driver, auth }: ServerProvider): boolean {
+  return driver === "muse" && auth.type === "metaAccount" && auth.subscriptionActive === undefined;
 }
 
 /** Whether a move to this login could cost the user more than their plans do. */
@@ -197,8 +190,8 @@ export function listedBackup(
 ): ModelSelection | undefined {
   return backups.find(
     (backup) =>
+      // The message box adds the model's default settings to its pick, so those don't count.
       backup.model === target.model &&
-      sameProviderOptionSelections(backup.options, target.options) &&
       (backup.instanceId === target.instanceId ||
         (included(accounts, backup.instanceId) &&
           included(accounts, target.instanceId) &&

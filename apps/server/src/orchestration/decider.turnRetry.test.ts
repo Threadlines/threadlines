@@ -1849,7 +1849,11 @@ describe("decider continue at reset", () => {
         });
       });
 
-      it.each<{ readonly change: string; readonly snapshot: UsageRoutingState }>([
+      // Each row: what became of the backup before the message reached it.
+      const lostBackups: ReadonlyArray<{
+        readonly change: string;
+        readonly snapshot: UsageRoutingState;
+      }> = [
         { change: "is off the list", snapshot: { ...withBackup(), backups: [] } },
         {
           change: "bills per use",
@@ -1858,7 +1862,8 @@ describe("decider continue at reset", () => {
         { change: "is out of usage", snapshot: backupUsing(100) },
         { change: "went with the whole setting", snapshot: null },
         { change: "can't be checked", snapshot: { blocked: null } },
-      ])("refuses Retry once the backup $change", async ({ snapshot }) => {
+      ];
+      it.each(lostBackups)("refuses Retry once the backup $change", async ({ snapshot }) => {
         const failed = started(await sendMoves(), refusedStart);
 
         await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
@@ -1909,6 +1914,65 @@ describe("decider continue at reset", () => {
         await expect(sent).rejects.toThrow("fresh usage reading");
       });
 
+      /** The next message as the message box sends it once it shows the backup, with its defaults. */
+      const nextOnBackup = {
+        ...next,
+        modelSelection: { ...backup, options: [{ id: "reasoningEffort", value: "medium" }] },
+      };
+      const effort = {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select" as const,
+        options: [{ id: "medium", label: "Medium", isDefault: true }],
+      };
+      const model = withBackup().providers.at(-1)!.models[0]!;
+      const backupWithEffort = changedBackup({
+        models: [{ ...model, capabilities: { optionDescriptors: [effort] } }],
+      });
+
+      it.each(lostBackups)(
+        "refuses a new message still set to the backup once it $change",
+        async ({ snapshot }) => {
+          const failed = started(await sendMoves(), refusedStart);
+
+          await expect(run(failed, nextOnBackup, snapshot)).rejects.toThrow("backup");
+        },
+      );
+
+      it("goes on with a new message still set to the backup", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const { events, readModel } = await run(failed, nextOnBackup, backupWithEffort);
+
+        expect(startOf(events)).toMatchObject({
+          messageId: next.message.messageId,
+          modelSelection: nextOnBackup.modelSelection,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+        expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+          automaticSwitchFrom: primary,
+          automaticSwitchFromModel: original,
+        });
+      });
+
+      it.each([
+        { pick: "another model there", session: refusedStart, thread: {}, model: "gpt-5.4" },
+        {
+          pick: "the backup once it has the chat",
+          session: { status: "ready" } as const,
+          thread: { latestTurn: taken },
+          model: backup.model,
+        },
+      ])("leaves $pick to the user", async (row) => {
+        const chat = started(await sendMoves(), row.session, row.thread);
+        const picked = { ...next, modelSelection: { ...backup, model: row.model } };
+
+        const { events } = await run(chat, picked, { ...withBackup(), backups: [] });
+
+        expect(startOf(events)).toMatchObject({ modelSelection: picked.modelSelection });
+        expect(startOf(events)).not.toHaveProperty("usageBinding");
+      });
+
       const sendOvertaking = {
         type: "thread.follow-up.send-queued",
         commandId: CommandId.make("send-overtaking"),
@@ -1944,6 +2008,66 @@ describe("decider continue at reset", () => {
 
         expect(startOf(events)).toMatchObject({ modelSelection: row.goesTo });
         expect(readModel.threads[0]?.modelSelection).toEqual(row.goesTo);
+      });
+
+      const third = { ...original, instanceId: ProviderInstanceId.make("third") };
+      const fourth = { ...original, instanceId: ProviderInstanceId.make("fourth") };
+      /** Two more included logins, which share their history only with each other. */
+      const withOthers = (
+        thirdUsed: number,
+        fourthUsed: number,
+        change: Partial<UsageRoutingSnapshot> = {},
+      ): UsageRoutingSnapshot => {
+        const snapshot = { ...withBackup(), ...change };
+        const login = ({ instanceId }: ModelSelection, used: number) => ({
+          ...routing(used).providers[1]!,
+          instanceId,
+          continuation: { groupKey: "others" },
+          auth: { status: "authenticated" as const, email: instanceId + "@example.invalid" },
+        });
+        return {
+          ...snapshot,
+          accounts: [
+            ...snapshot.accounts,
+            { instanceId: third.instanceId },
+            { instanceId: fourth.instanceId },
+          ],
+          providers: [...snapshot.providers, login(third, thirdUsed), login(fourth, fourthUsed)],
+        };
+      };
+      const nextOnThird = { ...next, modelSelection: third };
+
+      it("keeps a message for an unrelated account waiting while only its sibling has room", async () => {
+        const behind = await run(started(await limitMoves()), nextOnThird);
+
+        const sent = run(behind.readModel, sendOvertaking, withOthers(100, 10));
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("sends that message on once its account has room, with no backup listed any more", async () => {
+        const behind = await run(started(await limitMoves()), nextOnThird);
+        const pool = [...withBackup().accounts, { instanceId: codex }];
+        const snapshot = withOthers(10, 100, { accounts: pool, backups: [] });
+
+        const { events } = await run(behind.readModel, sendOvertaking, snapshot);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: third });
+      });
+
+      it("gives the chat that message's pick, though calling the move off had undone it", async () => {
+        const behind = await run(started(await limitMoves()), nextOnThird);
+        const calledOff = await run(behind.readModel, {
+          type: "thread.continue-at-reset.skip",
+          commandId: CommandId.make("call-off-move"),
+          threadId,
+          messageId: MessageId.make("message-continue-2026-01-01T00:00:05.000Z"),
+          createdAt: "2026-01-01T00:00:08.500Z",
+        });
+
+        const { readModel } = await run(calledOff.readModel, sendOvertaking, withOthers(10, 100));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(third);
       });
 
       const cancel = {

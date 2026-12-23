@@ -5155,7 +5155,6 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       why: "may lack a subscription",
       login: {
         driver: ProviderDriverKind.make("muse"),
-        accountUsage: undefined,
         auth: { status: "authenticated" as const, type: "metaAccount" },
       },
       note: "Threads skip this account until Muse Code says it has a subscription.",

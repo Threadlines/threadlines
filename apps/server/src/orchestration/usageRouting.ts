@@ -223,19 +223,35 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
     : { message, leaves, backup };
 }
 
+/** The move whose backup is up and never got its message, so that its session holds nothing. */
+function unusedBackup(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const unsent = unsentHandoff(thread);
+  const bound = thread.session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
+  return bound === unsent?.backup.instanceId ? unsent : undefined;
+}
+
 /** Whether a turn on `login` takes the chat back from a backup that is up and never got its message. */
 function leavesUnusedBackup(
   providers: readonly ServerProvider[],
   thread: OrchestrationThread,
   login: ProviderInstanceId,
 ): boolean {
-  const unsent = unsentHandoff(thread);
-  const bound = thread.session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
+  const unused = unusedBackup(thread);
   return (
-    bound === unsent?.backup.instanceId &&
-    (login === unsent.leaves.instanceId ||
-      sharedHistoryBetween(providers, unsent.leaves.instanceId, login))
+    unused !== undefined &&
+    (login === unused.leaves.instanceId ||
+      sharedHistoryBetween(providers, unused.leaves.instanceId, login))
   );
+}
+
+/** The move the chat is still on, whose message the backup has yet to take. */
+function standingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const handoff = unsentHandoff(thread);
+  // A move already called off gave the chat its account back.
+  return handoff?.message.notSent !== true &&
+    sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
+    ? handoff
+    : undefined;
 }
 
 /** A move to a backup that is still being prepared, so Stop can call it off. */
@@ -247,15 +263,10 @@ export function preparingHandoff(thread: OrchestrationThread): UnsentHandoff | u
     session.activeTurnId !== null
   )
     return undefined;
-  const handoff = unsentHandoff(thread);
-  // A move already called off gave the chat its account back.
-  return handoff?.message.notSent !== true &&
-    sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
-    ? handoff
-    : undefined;
+  return standingHandoff(thread);
 }
 
-/** Retry sends an unfinished move to the same backup, once its list, billing and usage pass again. */
+/** Goes on with an unfinished move to the same backup, once its list, billing and usage pass again. */
 export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
   thread: OrchestrationThread,
   { leaves, backup }: UnsentHandoff,
@@ -456,12 +467,22 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
         : {}),
     };
   }
-  const route = yield* routeUsageSelection(
-    thread,
-    command.modelSelection ?? sentAgentModel(thread, null),
-    command.type,
-    command,
-  );
+  const pick = command.modelSelection ?? sentAgentModel(thread, null);
+  const move = standingHandoff(thread);
+  // The message box shows the backup before it has a message, so one sent to it goes on with the move.
+  // Another model there is the user's own pick.
+  const continuesMove =
+    command.trigger !== "accountSwitch" &&
+    ownsSlot(thread, thread.session) &&
+    pick.instanceId === move?.backup.instanceId &&
+    pick.model === move.backup.model;
+  const route = continuesMove
+    ? {
+        ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type)),
+        switched: true,
+        leaves: move.leaves,
+      }
+    : yield* routeUsageSelection(thread, pick, command.type, command);
   // A queued message may have just superseded a starting continuation.
   // Direct starts must never replace an active account under a running turn.
   const state = thread.session?.status;
@@ -600,6 +621,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
   // A backup can be up before the message that moves the chat there. A new message replaces that one.
+  const unused = thread && unusedBackup(thread);
   const stillLeaving =
     !!thread && leavesUnusedBackup(snapshot.providers, thread, selection.instanceId);
   // While that move is under way, the message goes wherever the move would, without asking for a retry.
@@ -706,7 +728,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         : commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
       if (
         !sameHistory &&
-        snapshot.backups.length > 0 &&
+        (snapshot.backups.length > 0 || unused) &&
         asPicked &&
         selectUsageAccount({
           ...snapshot,
@@ -719,7 +741,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       }
       return yield* refuse(
         "Choose an account with the same history or finish the handoff manually outside automatic switching.",
-        false,
+        // An unused backup has no handoff to finish, so a waiting message is tried again later.
+        unused !== undefined,
       );
     }
   }

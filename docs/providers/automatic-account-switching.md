@@ -94,15 +94,16 @@ Stop, **Cancel automatic switch**, a new message, or moving the thread cancels a
 preparing switch. If you press Stop or **Cancel automatic switch** while a backup on another
 provider is starting, the thread goes back to the account it was leaving. Your next message can
 go to a backup again if that account still has no room. **Retry**, shown when a message of yours
-started the move, uses only the account the thread went back to. **Continue at reset** stays
+started the move, stays with the provider the thread went back to. **Continue at reset** stays
 independent.
 
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the
-error with **Retry** instead. Retry checks that the backup is still listed, isn't billed per use
-and has room before it sends. If a retry comes due and usage is stale, or still at a cap with no
-backup that has room, Threadlines checks again in five minutes. At startup it gives selected
-accounts and backups up to 90 seconds to finish their first usage checks.
+error with **Retry** instead. Retry, or a new message to the same backup, checks that the backup
+is still listed, isn't billed per use and has room before it sends. If a retry comes due and
+usage is stale, or still at a cap with no backup that has room, Threadlines checks again in five
+minutes. At startup it gives selected accounts and backups up to 90 seconds to finish their
+first usage checks.
 
 Switching applies to single-agent conversations, including compatible local child requests.
 It leaves rooms, active goals, scheduled runs, outside requests and threads awaiting a

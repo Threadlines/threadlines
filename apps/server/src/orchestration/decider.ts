@@ -1119,15 +1119,13 @@ function continueStillStarting(
     : null;
 }
 
-/** Whether this message left the picked account for a backup on another provider. */
+/** The pick this message left for a backup on another provider, if it moved the chat to one. */
 function leftForBackup(
   thread: OrchestrationThread,
   messageId: MessageId | undefined,
-  pick: ModelSelection | undefined,
-): boolean {
+): ModelSelection | undefined {
   const message = thread.messages.findLast((entry) => entry.id === messageId);
-  const left = message?.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
-  return left !== undefined && left.instanceId === pick?.instanceId;
+  return message?.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
 }
 
 /** Even a solo thread needs Stop to invalidate a switch that is still being prepared. */
@@ -4496,11 +4494,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // A send still waiting behind a switch counts as moved. If it goes out itself instead,
       // its own start saves the pick.
       const waiting = thread.queuedFollowUps?.find((entry) => entry.messageId === command.sentWith);
-      const keepsBackup = leftForBackup(
-        thread,
-        waiting?.overtakes ?? command.sentWith,
-        command.modelSelection,
-      );
+      const left = leftForBackup(thread, waiting?.overtakes ?? command.sentWith);
+      const keepsBackup =
+        left !== undefined && left.instanceId === command.modelSelection?.instanceId;
       const metaUpdatedEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4938,11 +4934,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
           ? command.modelSelection
           : undefined;
-      // While this message waited behind a move to a backup, its pick was not saved.
+      // While this message waited behind a move to a backup, its pick was not saved, or was undone.
       const savedModelSelection =
         routedModelSelection ??
-        (participantId === null &&
-        leftForBackup(targetThread, drained?.overtakes, drained?.modelSelection)
+        (participantId === null && leftForBackup(targetThread, drained?.overtakes)
           ? command.modelSelection
           : undefined);
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =

@@ -137,6 +137,8 @@ describe("Muse Code provider snapshot", () => {
     ).toBeUndefined();
   });
 
+  const planUsage = { tier: "high", window: { usedPercent: 18, windowDurationMins: 300 } };
+
   it.each([true, false])("says whether the Meta account pays for a plan (%s)", (active) => {
     const auth = museAuth(
       { state: "accountLogin", label: "me@example.com" },
@@ -150,6 +152,21 @@ describe("Muse Code provider snapshot", () => {
       email: "me@example.com",
       subscriptionActive: active,
     });
+  });
+
+  it.each([
+    { said: undefined, usage: {}, plan: true },
+    { said: undefined, usage: undefined, plan: undefined },
+    { said: false, usage: {}, plan: false },
+  ])("takes usage as a plan only when Muse says nothing itself ($said)", (row) => {
+    const usage = row.usage && museAccountUsage(planUsage, "2026-10-15T12:00:00.000Z");
+
+    const auth = museAuth(
+      { state: "accountLogin", label: "me@example.com" },
+      { subscriptionActive: row.said, accountUsage: usage },
+    );
+
+    expect(auth.subscriptionActive).toBe(row.plan);
   });
 
   it("prefers usage/refresh on experimental hosts and falls back to usage/read on older or rate-limited hosts", async () => {
