@@ -1,6 +1,6 @@
 /**
  * How to cite a file so the chat can open it. Appended to Claude's system
- * prompt and Codex's developer instructions, the same text for both.
+ * prompt and Codex's application context, the same text for both.
  *
  * The chat turns the paths an agent writes into chips that open the file, with
  * a thumbnail for images. A relative path or a bare name is looked for inside

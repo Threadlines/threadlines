@@ -107,6 +107,8 @@ export const StorageJobItem = Schema.Struct({
   status: Schema.Literals(["waiting", "running", "done", "skipped", "failed"]),
   /** What it freed, once done. Null when that can't be known. */
   freedBytes: Schema.NullOr(NonNegativeInt),
+  /** All of that is on another drive than the one the report describes. */
+  onOtherDrive: Schema.optionalKey(Schema.Boolean),
   /** Why it was skipped or failed, or what is left ("2 worktrees were in use."). */
   message: Schema.optionalKey(Schema.String),
 });

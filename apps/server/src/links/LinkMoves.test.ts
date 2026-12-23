@@ -41,7 +41,15 @@ import {
   writeMoveExport,
   writeScratchExport,
 } from "../moves/moveExport.ts";
+import {
+  commandOutputMessageId,
+  commandRunIdOfOutputMessage,
+} from "@threadlines/shared/commandRuns";
 import { pastedTextsIn } from "@threadlines/shared/pastedText";
+import {
+  secretAnswerMessageId,
+  secretRequestIdOfAnswerMessage,
+} from "@threadlines/shared/secretRequests";
 import { participantSessionKey } from "@threadlines/shared/threadParticipants";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -564,6 +572,60 @@ describe("LinkMoves", () => {
       }).pipe(Effect.provide(testLayer(repos, dispatched)));
     },
   );
+
+  it.live("keeps what Threadlines wrote as its own, not the user's", () => {
+    const repos = makeRepos();
+    const dispatched: OrchestrationCommand[] = [];
+    const thread = movingThread();
+    const wrote = (id: string, mark: Partial<OrchestrationThread["messages"][number]> = {}) => ({
+      ...thread.messages[0]!,
+      id: MessageId.make(id),
+      ...mark,
+    });
+    return Effect.gen(function* () {
+      const { manifest, payload } = yield* pack(repos, null, undefined, {
+        thread: {
+          ...thread,
+          messages: [
+            wrote("mine"),
+            wrote("continue", { trigger: "usageLimitReset" }),
+            wrote("about-the-last-move", { afterMove: true }),
+            wrote(commandOutputMessageId("run-there", "send-1")),
+            wrote(secretAnswerMessageId("request-there")),
+          ],
+        },
+      });
+      const state = yield* deliver(manifest, payload);
+      assert.equal(state.status, "committed", state.reason);
+      const command = dispatched.find((entry) => entry.type === "thread.import");
+      assert(command?.type === "thread.import");
+      assert.deepEqual(
+        command.messages.map(({ trigger, afterMove }) => ({ trigger, afterMove })),
+        [
+          { trigger: undefined, afterMove: undefined },
+          { trigger: "usageLimitReset", afterMove: undefined },
+          { trigger: undefined, afterMove: true },
+          { trigger: undefined, afterMove: undefined },
+          { trigger: undefined, afterMove: undefined },
+        ],
+      );
+      // A command's output and a saved key are told by their id, which keeps
+      // its kind but names no run or request here.
+      const ids = command.messages.map((message) => message.messageId);
+      const runs = ids.map(commandRunIdOfOutputMessage);
+      const requests = ids.map(secretRequestIdOfAnswerMessage);
+      assert.deepEqual(
+        runs.map((run) => run !== null),
+        [false, false, false, true, false],
+      );
+      assert.deepEqual(
+        requests.map((request) => request !== null),
+        [false, false, false, false, true],
+      );
+      assert.notInclude(runs, "run-there");
+      assert.notInclude(requests, "request-there");
+    }).pipe(Effect.provide(testLayer(repos, dispatched)));
+  });
 
   it.live("names the thread that wrote a message when that thread didn't move along", () => {
     const repos = makeRepos();

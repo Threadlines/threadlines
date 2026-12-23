@@ -361,8 +361,11 @@ export function summarizeStorageJob(
         ? "1 item wasn't cleared. Its row says why."
         : `${left} items weren't cleared. Their rows say why.`;
   if (freed > 0) {
+    const isHere = done.some((item) => item.freedBytes && item.onOtherDrive !== true);
     const free =
-      drive === null ? null : `${drive.name} now has ${formatFreeSpace(drive.freeBytes)} free.`;
+      drive !== null && isHere
+        ? `${drive.name} now has ${formatFreeSpace(drive.freeBytes)} free.`
+        : null;
     return {
       title: `Freed ${formatStorageSize(freed)} on ${label}`,
       description: [free, leftWords].filter(Boolean).join(" ") || null,

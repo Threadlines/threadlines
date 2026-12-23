@@ -19,7 +19,11 @@ import {
   type OrchestrationCommandRun,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
-import { commandRunDuration, commandRunIdOfOutputMessage } from "@threadlines/shared/commandRuns";
+import {
+  commandInOutputMessage,
+  commandRunDuration,
+  commandRunIdOfOutputMessage,
+} from "@threadlines/shared/commandRuns";
 import {
   assessShellCommand,
   prepareShellCommand,
@@ -543,11 +547,11 @@ export const CommandOutputMessage = memo(function CommandOutputMessage(props: {
   const runId = commandRunIdOfOutputMessage(props.messageId);
   const run =
     runId === null ? null : (actions?.runs.find((entry) => entry.runId === runId) ?? null);
-  const command = run?.command ?? null;
+  const command = run?.command ?? commandInOutputMessage(props.text);
   const duration = run !== null ? commandRunDuration(run) : null;
   const summary =
     run === null
-      ? "Sent command output"
+      ? null
       : run.status === "finished"
         ? run.exitCode === null || run.exitCode === 0
           ? `Finished${duration ? ` after ${duration}` : ""}`
@@ -579,7 +583,9 @@ export const CommandOutputMessage = memo(function CommandOutputMessage(props: {
             "Command output"
           )}
         </span>
-        <span className="shrink-0 text-[12.5px] text-muted-foreground">· {summary}</span>
+        {summary !== null ? (
+          <span className="shrink-0 text-[12.5px] text-muted-foreground">· {summary}</span>
+        ) : null}
       </button>
       {open ? <div className="min-w-0">{props.renderText(props.text)}</div> : null}
       {props.footer}

@@ -301,6 +301,28 @@ describe("download caches", () => {
     }),
   );
 
+  it.effect("counts both of npm's folders on Windows, and one of them only once", () =>
+    Effect.gen(function* () {
+      const cachesFor = (setting: (home: string) => Record<string, string>) =>
+        Effect.gen(function* () {
+          const { home, source } = yield* setUp({
+            host: (at) =>
+              hostAt(at, "win32", { LOCALAPPDATA: NodePath.join(at, "local"), ...setting(at) }),
+          });
+          put(NodePath.join(home, "local/npm-cache/_cacache/tmp/x"));
+          put(NodePath.join(home, "npm-cache/_cacache/tmp/x"));
+          const { requests } = yield* source.collect;
+          return requests.map(({ key, path }) => [key, NodePath.relative(home, path)]);
+        });
+      assert.deepStrictEqual(yield* cachesFor(() => ({})), [
+        ["cache:npm", NodePath.join("local", "npm-cache")],
+        ["cache:npm-home", "npm-cache"],
+      ]);
+      const own = (home: string) => ({ npm_config_cache: NodePath.join(home, "npm-cache") });
+      assert.deepStrictEqual(yield* cachesFor(own), [["cache:npm", "npm-cache"]]);
+    }),
+  );
+
   it("knows the folders on Windows", () => {
     const host = hostAt("C:\\Users\\me", "win32", {
       LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local",

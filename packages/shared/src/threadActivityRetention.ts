@@ -4,7 +4,9 @@
  * The live thread feed carries only the newest `MAX_THREAD_ACTIVITIES` per
  * thread, plus a few older rows that still drive UI state: open approvals and
  * questions (so their prompts stay answerable), the latest thread action review
- * and its receipt (so a reload cannot revive a closed card), and plan updates from the
+ * and its receipt (so a reload cannot revive a closed card), the latest prompt
+ * suggestion (so the composer still offers it after a side agent or background
+ * work fills the window), and plan updates from the
  * turn that last updated the plan (so the task list in the activity popover
  * survives a long, chatty turn, and can still tell when each of its steps
  * started and finished). The
@@ -24,6 +26,9 @@ import { THREAD_ACTION_ANSWERED, THREAD_ACTION_REQUESTED } from "./threadActionR
 /** Activity kind carrying a thread's task list (TodoWrite / task tracker). */
 export const PLAN_ACTIVITY_KIND = "turn.plan.updated";
 
+/** Activity kind carrying an agent's guess at the user's next message. */
+export const PROMPT_SUGGESTION_ACTIVITY_KIND = "prompt-suggestion.updated";
+
 /** At most this many of the latest plan turn's updates outlive the window, so
  *  a turn that rewrites its plan endlessly cannot grow the feed without
  *  bound. The newest are kept. */
@@ -34,8 +39,9 @@ const MAX_RETAINED_REQUESTER_QUESTIONS = 16;
 
 /**
  * Keeps the newest `recentLimit` of `orderedActivities` (callers pass them in
- * thread order) plus any older activity the UI still needs: open prompts and
- * the latest plan update, with the other plan updates of its turn.
+ * thread order) plus any older activity the UI still needs: open prompts, the
+ * latest prompt suggestion, and the latest plan update, with the other plan
+ * updates of its turn.
  */
 export function retainThreadActivities<
   A extends PendingRequestActivityLike & { readonly turnId?: string | null },
@@ -69,6 +75,10 @@ export function retainThreadActivities<
     );
     if (receipt) retained.add(receipt);
   }
+  const suggestion = orderedActivities.findLast(
+    (activity) => activity.kind === PROMPT_SUGGESTION_ACTIVITY_KIND,
+  );
+  if (suggestion) retained.add(suggestion);
   const latestPlan = orderedActivities.findLast((activity) => activity.kind === PLAN_ACTIVITY_KIND);
   if (latestPlan) {
     retained.add(latestPlan);

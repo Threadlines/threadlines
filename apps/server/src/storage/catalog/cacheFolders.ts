@@ -69,6 +69,12 @@ const inCaches =
   (...names: string[]) =>
   (host: StorageHost) => [NodePath.join(userCaches(host), ...names)];
 
+const NPM_CACHE = {
+  child: /^_cacache$/u,
+  entry: /^(?:content-v\d+|index-v\d+|tmp|_lastverified)$/u,
+  tools: [NPM],
+} satisfies Partial<CacheFolder>;
+
 export const DOWNLOAD_CACHES: ReadonlyArray<CacheFolder> = [
   {
     id: "npm",
@@ -80,9 +86,15 @@ export const DOWNLOAD_CACHES: ReadonlyArray<CacheFolder> = [
         ? NodePath.join(localAppData(host), "npm-cache")
         : NodePath.join(host.home, ".npm"),
     ],
-    child: /^_cacache$/u,
-    entry: /^(?:content-v\d+|index-v\d+|tmp|_lastverified)$/u,
-    tools: [NPM],
+    ...NPM_CACHE,
+  },
+  {
+    id: "npm-home",
+    title: "npm (user folder)",
+    detail: "npm downloads packages again when a project needs them.",
+    // Where npm goes on Windows when it is started without LOCALAPPDATA.
+    roots: (host) => (host.platform === "win32" ? [NodePath.join(host.home, "npm-cache")] : []),
+    ...NPM_CACHE,
   },
   {
     id: "pnpm-metadata",
@@ -297,11 +309,17 @@ export function cacheFolderSource(
 ): StorageSource {
   const find = Effect.promise(async () => {
     const found: FoundFolder[] = [];
+    const taken = new Set<string>();
     for (const folder of folders) {
       for (const root of folder.roots(deps.host)) {
         if (!NodePath.isAbsolute(root) || !(await isFolder(root))) continue;
         if (await holdsHome(root, deps.host)) continue;
         if (folder.proof?.in === "root" && !(await isThere(root, folder.proof.file))) continue;
+        // npm's setting may name the folder that is also npm's second place.
+        const real = await NodeFs.realpath(root).catch(() => root);
+        const files = `${folder.child.source} in ${real}`;
+        if (taken.has(files)) break;
+        taken.add(files);
         found.push({ folder, root });
         break;
       }

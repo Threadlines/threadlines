@@ -205,6 +205,20 @@ export function buildCommandOutputMessage(input: CommandOutputMessageInput): str
   ].join("\n");
 }
 
+/**
+ * The command that message says ran, read back from its text for when the run
+ * itself is gone: pruned, or left on the computer the thread moved from. Null
+ * for any other text.
+ */
+export function commandInOutputMessage(text: string): string | null {
+  const lead = /^I (?:ran|put) this command in my terminal \(in [^\n]*\):\n\n(`{3,})sh\n/u.exec(
+    text,
+  );
+  if (lead === null) return null;
+  const end = text.indexOf(`\n${lead[1]}\n`, lead[0].length);
+  return end === -1 ? null : text.slice(lead[0].length, end);
+}
+
 /** The end of that message: how the run went and what it printed, none of it the user's words. */
 export function commandOutputPaste(input: CommandOutputMessageInput): string {
   const { run } = input;

@@ -109,6 +109,14 @@ describe("shouldSuggestNextMessage", () => {
         thread: USER_THREAD,
       }),
     ).toBe(true);
+    // The output of a command the user ran from the chat.
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: { id: MessageId.make("command-output:run-1") },
+        thread: USER_THREAD,
+      }),
+    ).toBe(true);
   });
 
   it("skips agent-to-agent requests, automatic alerts, and non-user threads", () => {
@@ -373,6 +381,19 @@ describe("shouldSuggestNextMessage", () => {
         },
       }),
     ).toBe(true);
+
+    // Output of a command the user ran carries on the turn before it, even with earlier
+    // output in between. On a parent's request, it does not qualify.
+    const firstOutput = msg("command-output:run-1");
+    const secondOutput = msg("command-output:run-2");
+    const suggestsAfterOutput = (starter: ReturnType<typeof msg>) =>
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: secondOutput,
+        thread: { ...attachedChild, messages: [starter, firstOutput, secondOutput] },
+      });
+    expect(suggestsAfterOutput(msg("msg-person", { composer: "typed" }))).toBe(true);
+    expect(suggestsAfterOutput(msg("msg-parent-req", { fromThread: childRequest }))).toBe(false);
 
     // Continuing a parent request (even after an earlier person turn, a steered aside, or a restart) does not qualify.
     const limitAfterParent = msg("msg-limit-parent", { trigger: "usageLimitReset" });

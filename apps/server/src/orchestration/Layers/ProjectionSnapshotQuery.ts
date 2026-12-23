@@ -120,6 +120,7 @@ import {
 } from "@threadlines/shared/commandRuns";
 import {
   MAX_RETAINED_PLAN_UPDATES,
+  PROMPT_SUGGESTION_ACTIVITY_KIND,
   retainThreadActivities,
 } from "@threadlines/shared/threadActivityRetention";
 
@@ -1479,7 +1480,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             'user-input.requested', 'user-input.resolved', 'provider.user-input.respond.failed', 'agent.requester-question'
           )
           OR (
-            ranked_activities.kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
+            ranked_activities.kind IN (
+              ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
+              ${PROMPT_SUGGESTION_ACTIVITY_KIND}
+            )
             AND ranked_activities.turn_id = thread.latest_turn_id
           )
           -- The newest plan update and the rest of its turn's keep the task
@@ -2759,12 +2763,18 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId} AND kind = 'agent.requester-question'
           UNION ALL
-          -- Only the latest turn can hold an active thread action review; use
-          -- the turn index so the six-kind prompt index stays intact.
+          -- Only the latest turn can hold an active thread action review, and
+          -- its prompt suggestion is the one the composer offers. (In a room
+          -- it can offer an earlier turn's, which lasts only as long as the
+          -- window.) Use the turn index so the six-kind prompt index stays
+          -- intact.
           SELECT rowid FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND turn_id = ${latestTurnId}
-            AND kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
+            AND kind IN (
+              ${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED},
+              ${PROMPT_SUGGESTION_ACTIVITY_KIND}
+            )
           UNION ALL
           -- Keep the newest plan even when it has no turn. Also keep recent
           -- updates for that turn, as in retainThreadActivities.

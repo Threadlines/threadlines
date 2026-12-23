@@ -256,6 +256,15 @@ describe("a job on the rows", () => {
       description: "C: now has 212 GB free. 1 item wasn't cleared. Its row says why.",
       complete: false,
     });
+    // The report's drive gained nothing.
+    const away = { itemId: "build", status: "done", freedBytes: GB, onOtherDrive: true } as const;
+    expect(summary([away])).toMatchObject({
+      title: "Freed 1.0 GB on Studio PC",
+      description: null,
+    });
+    expect(summary([away, { itemId: "npm", status: "done", freedBytes: GB }])).toMatchObject({
+      description: "C: now has 212 GB free.",
+    });
     expect(summary([{ itemId: "npm", status: "skipped" }])).toMatchObject({
       title: "Nothing was cleared on Studio PC",
     });

@@ -28,6 +28,7 @@ import { CheckpointStore } from "../src/checkpointing/Services/CheckpointStore.t
 import { TextGeneration, type TextGenerationShape } from "../src/textGeneration/TextGeneration.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../src/persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../src/persistence/Layers/OrchestrationEventStore.ts";
+import { McpAppCallRepositoryLive } from "../src/persistence/Layers/McpAppCalls.ts";
 import { ProjectionCheckpointRepositoryLive } from "../src/persistence/Layers/ProjectionCheckpoints.ts";
 import { ProjectionPendingApprovalRepositoryLive } from "../src/persistence/Layers/ProjectionPendingApprovals.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "../src/persistence/Layers/ProviderSessionRuntime.ts";
@@ -52,6 +53,7 @@ import {
 import { ProviderService } from "../src/provider/Services/ProviderService.ts";
 import { AnalyticsService } from "../src/telemetry/Services/AnalyticsService.ts";
 import { CheckpointReactorLive } from "../src/orchestration/Layers/CheckpointReactor.ts";
+import { ProjectSetupScriptRunner } from "../src/project/Services/ProjectSetupScriptRunner.ts";
 import { RepositoryIdentityResolverLive } from "../src/project/Layers/RepositoryIdentityResolver.ts";
 import { OrchestrationEngineLive } from "../src/orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../src/orchestration/Layers/ProjectionPipeline.ts";
@@ -67,6 +69,9 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "../src/orchestration/Services/OrchestrationEngine.ts";
+import { ThreadBootstrapLive } from "../src/orchestration/Layers/ThreadBootstrap.ts";
+import { ThreadDeletionReactorLive } from "../src/orchestration/Layers/ThreadDeletionReactor.ts";
+import { ThreadBootstrap } from "../src/orchestration/Services/ThreadBootstrap.ts";
 import { ThreadDeletionReactor } from "../src/orchestration/Services/ThreadDeletionReactor.ts";
 import { ThreadDiffStatBaselineReactor } from "../src/orchestration/Services/ThreadDiffStatBaselineReactor.ts";
 import { VerificationReactor } from "../src/orchestration/Services/VerificationReactor.ts";
@@ -84,9 +89,18 @@ import {
 import { deriveServerPaths, ServerConfig, type ServerConfigShape } from "../src/config.ts";
 import { WorkspaceEntriesLive } from "../src/workspace/Layers/WorkspaceEntries.ts";
 import { WorkspacePathsLive } from "../src/workspace/Layers/WorkspacePaths.ts";
+import { makeTerminalManagerWithOptions } from "../src/terminal/Layers/Manager.ts";
+import { layer as NodePtyLive } from "../src/terminal/Layers/NodePTY.ts";
+import { TerminalManager } from "../src/terminal/Services/Manager.ts";
+import { PtyAdapter } from "../src/terminal/Services/PTY.ts";
+import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import { VcsStatusBroadcaster } from "../src/vcs/VcsStatusBroadcaster.ts";
-import { GitWorkflowService } from "../src/git/GitWorkflowService.ts";
+import { GitManager } from "../src/git/GitManager.ts";
+import {
+  GitWorkflowService,
+  layer as GitWorkflowServiceLive,
+} from "../src/git/GitWorkflowService.ts";
 import * as VcsProcess from "../src/vcs/VcsProcess.ts";
 import { ThreadSessionAdmissionPermissive } from "../src/provider/Services/ThreadSessionAdmission.ts";
 import {
@@ -195,6 +209,10 @@ export interface OrchestrationIntegrationHarness {
   readonly checkpointStore: CheckpointStore["Service"];
   readonly checkpointRepository: ProjectionCheckpointRepository["Service"];
   readonly pendingApprovalRepository: ProjectionPendingApprovalRepository["Service"];
+  /** Starts threads in worktrees of their own; only with `realGit`. */
+  readonly bootstrap: ThreadBootstrap["Service"] | null;
+  /** Real shells; only with `realTerminals`. */
+  readonly terminals: TerminalManager["Service"] | null;
   readonly waitForThread: (
     threadId: string,
     predicate: (thread: OrchestrationThread) => boolean,
@@ -258,7 +276,31 @@ interface MakeOrchestrationIntegrationHarnessOptions {
   readonly serverConfigPatch?: Partial<ServerConfigShape>;
   /** One registry of watched keys shared by the provider hook and ingestion. Absent: an empty one. */
   readonly secretScrubber?: SecretScrubberShape;
+  /**
+   * Opens the app on the data already in this folder, as a relaunch does: an
+   * earlier harness's `rootDir`, or one a test filled. Absent: a new folder.
+   */
+  readonly rootDir?: string;
+  /** Worktrees and branches are made by git itself, and `bootstrap` is there to ask for them. */
+  readonly realGit?: boolean;
+  /** Terminals run real shells, and deleting a thread cleans up after it. */
+  readonly realTerminals?: boolean;
 }
+
+/** Terminals as the app runs them, in a plain shell that reads none of the user's own setup. */
+const terminalManagerLayer = Layer.effect(
+  TerminalManager,
+  Effect.gen(function* () {
+    const { terminalLogsDir, baseDir } = yield* ServerConfig;
+    return yield* makeTerminalManagerWithOptions({
+      logsDir: terminalLogsDir,
+      ptyAdapter: yield* PtyAdapter,
+      shellResolver: () => "/bin/sh",
+      env: { PATH: process.env.PATH, HOME: baseDir },
+      processKillGraceMs: 100,
+    });
+  }),
+).pipe(Layer.provide(NodePtyLive));
 
 const realCodexAdapter: RealProviderAdapter = {
   kind: ProviderDriverKind.make("codex"),
@@ -287,6 +329,8 @@ export const makeOrchestrationIntegrationHarness = (
       ? null
       : yield* makeTestProviderAdapterHarness({
           provider,
+          // A real agent never repeats a turn id the saved threads already have.
+          ...(options?.rootDir !== undefined ? { turnIdPrefix: "reopened-turn" } : {}),
         });
     const fakeRegistry = adapterHarness
       ? Layer.succeed(
@@ -294,16 +338,20 @@ export const makeOrchestrationIntegrationHarness = (
           makeAdapterRegistryMock({ [adapterHarness.provider]: adapterHarness.adapter }),
         )
       : null;
-    const rootDir = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "t3-orchestration-integration-",
-    });
+    const rootDir =
+      options?.rootDir ??
+      (yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-orchestration-integration-",
+      }));
     const workspaceDir = path.join(rootDir, "workspace");
     const { stateDir, dbPath } = yield* deriveServerPaths(rootDir, undefined).pipe(
       Effect.provideService(Path.Path, path),
     );
     yield* fileSystem.makeDirectory(workspaceDir, { recursive: true });
     yield* fileSystem.makeDirectory(stateDir, { recursive: true });
-    yield* initializeGitWorkspace(workspaceDir);
+    if (!(yield* fileSystem.exists(path.join(workspaceDir, ".git")))) {
+      yield* initializeGitWorkspace(workspaceDir);
+    }
 
     const serverConfigLayer = options?.serverConfigPatch
       ? Layer.effect(
@@ -371,13 +419,21 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(runtimeServicesLayer),
       Layer.provideMerge(serverSettingsLayer),
     );
-    const gitWorkflowLayer = Layer.mock(GitWorkflowService)({
-      renameBranch: (input: {
-        readonly cwd: string;
-        readonly oldBranch: string;
-        readonly newBranch: string;
-      }) => Effect.succeed({ branch: input.newBranch }),
-    });
+    const gitWorkflowLayer = options?.realGit
+      ? GitWorkflowServiceLive.pipe(
+          Layer.provide(VcsDriverRegistry.layer),
+          Layer.provide(GitVcsDriver.layer),
+          Layer.provide(VcsProcess.layer),
+          // Commits, pushes and pull requests, which no harness test makes.
+          Layer.provide(Layer.mock(GitManager)({})),
+        )
+      : Layer.mock(GitWorkflowService)({
+          renameBranch: (input: {
+            readonly cwd: string;
+            readonly oldBranch: string;
+            readonly newBranch: string;
+          }) => Effect.succeed({ branch: input.newBranch }),
+        });
     const textGenerationLayer = Layer.succeed(TextGeneration, {
       generateBranchName: () => Effect.succeed({ branch: "update" }),
       generateThreadTitle: () => Effect.succeed({ title: "New thread" }),
@@ -428,10 +484,17 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(providerCommandReactorLayer),
       Layer.provideMerge(checkpointReactorLayer),
       Layer.provideMerge(
-        Layer.succeed(ThreadDeletionReactor, {
-          start: () => Effect.void,
-          drain: Effect.void,
-        }),
+        options?.realTerminals
+          ? ThreadDeletionReactorLive.pipe(
+              Layer.provide(McpAppCallRepositoryLive),
+              Layer.provideMerge(terminalManagerLayer),
+              Layer.provideMerge(runtimeServicesLayer),
+              Layer.provide(VcsProcess.layer),
+            )
+          : Layer.succeed(ThreadDeletionReactor, {
+              start: () => Effect.void,
+              drain: Effect.void,
+            }),
       ),
       Layer.provideMerge(
         Layer.succeed(ChildThreadReactor, {
@@ -459,7 +522,22 @@ export const makeOrchestrationIntegrationHarness = (
         }),
       ),
     );
-    const layer = Layer.empty.pipe(
+    const threadBootstrapLayer = options?.realGit
+      ? ThreadBootstrapLive.pipe(
+          Layer.provide(gitWorkflowLayer),
+          Layer.provide(
+            Layer.mock(VcsStatusBroadcaster)({
+              refreshStatus: () => Effect.succeed({} as never),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProjectSetupScriptRunner)({
+              runForThread: () => Effect.succeed({ status: "no-script" }),
+            }),
+          ),
+        )
+      : Layer.empty;
+    const layer = threadBootstrapLayer.pipe(
       Layer.provideMerge(runtimeServicesLayer),
       Layer.provideMerge(orchestrationReactorLayer),
       Layer.provide(persistenceLayer),
@@ -498,9 +576,23 @@ export const makeOrchestrationIntegrationHarness = (
       runtime.runPromise(Effect.service(RuntimeReceiptBus)),
     ).pipe(Effect.orDie);
 
+    const { bootstrap, terminals } = yield* tryRuntimePromise("load optional services", () =>
+      runtime.runPromise(
+        Effect.all({
+          bootstrap: Effect.serviceOption(ThreadBootstrap),
+          terminals: Effect.serviceOption(TerminalManager),
+        }),
+      ),
+    ).pipe(Effect.orDie);
+
     const scope = yield* Scope.make("sequential");
+    // The order the server starts them in (serverRuntimeStartup.ts).
     yield* tryRuntimePromise("start OrchestrationReactor", () =>
-      runtime.runPromise(reactor.start().pipe(Scope.provide(scope))),
+      runtime.runPromise(
+        reactor
+          .start()
+          .pipe(Effect.andThen(reactor.continueTurnsCutByRestart), Scope.provide(scope)),
+      ),
     ).pipe(Effect.orDie);
     const receiptHistory = yield* Ref.make<ReadonlyArray<OrchestrationRuntimeReceipt>>([]);
     yield* Stream.runForEach(runtimeReceiptBus.streamEventsForTest, (receipt) =>
@@ -637,6 +729,8 @@ export const makeOrchestrationIntegrationHarness = (
       checkpointStore,
       checkpointRepository,
       pendingApprovalRepository,
+      bootstrap: Option.getOrNull(bootstrap),
+      terminals: Option.getOrNull(terminals),
       waitForThread,
       waitForDomainEvent,
       waitForPendingApproval,
