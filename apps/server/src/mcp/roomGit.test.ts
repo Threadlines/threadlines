@@ -180,6 +180,39 @@ describe("room_diff", () => {
       }),
     );
 
+    it.effect("finds text in the files as they are now, but not in ignored ones", () =>
+      Effect.gen(function* () {
+        const checkout = hostileCheckout();
+        const roomGit = makeRoomGit(yield* GitVcsDriver.GitVcsDriver);
+        const grep = (input: { search: string; regex?: boolean; path?: string }) =>
+          roomGit.view({ cwd: checkout.repo, view: "grep", ...input });
+        // Git refuses to search new files while this is on.
+        git(checkout.repo, "config", "submodule.recurse", "true");
+        fs.writeFileSync(path.join(checkout.repo, ".gitignore"), ".env\n");
+        fs.writeFileSync(path.join(checkout.repo, ".env"), "TOKEN=second\n");
+        fs.writeFileSync(path.join(checkout.repo, "notes.txt"), "first\nsecond\nsecond edit\n");
+        fs.mkdirSync(path.join(checkout.repo, "src"));
+        fs.writeFileSync(path.join(checkout.repo, "src", "fresh.ts"), "run(--second);\n");
+
+        expect((yield* grep({ search: "second" })).output).toBe(
+          "notes.txt\n2:second\n3:second edit\n\nsrc/fresh.ts\n1:run(--second);\n",
+        );
+        expect((yield* grep({ search: "second", path: "src" })).output).not.toContain("notes.txt");
+        expect((yield* grep({ search: "^\\w+d\\b$", regex: true })).output).toBe(
+          "notes.txt\n2:second\n",
+        );
+        expect((yield* grep({ search: "--second" })).output).toContain("src/fresh.ts");
+        expect((yield* grep({ search: "^sec.*d$" })).output).toContain("set `regex: true`");
+        expect((yield* grep({ search: "^third", regex: true })).output).toBe("(nothing)");
+        const badRegex = yield* grep({ search: "[unclosed", regex: true }).pipe(
+          Effect.map(() => "ran"),
+          Effect.catch((error) => Effect.succeed(error.outcome)),
+        );
+        expect(badRegex).toBe("failed");
+        expect(fs.existsSync(checkout.markers.textconv)).toBe(false);
+      }),
+    );
+
     it.effect("never lets a revision or path act as an option or leave the checkout", () =>
       Effect.gen(function* () {
         const checkout = hostileCheckout();
@@ -200,6 +233,10 @@ describe("room_diff", () => {
           { view: "log" as const, regex: true },
           { view: "log" as const, search: "" },
           { view: "log" as const, search: "bad\nline" },
+          { view: "grep" as const },
+          { view: "grep" as const, search: "bad\nline" },
+          { view: "grep" as const, search: "first", base: "HEAD~1" },
+          { view: "grep" as const, search: "first", path: "../outside" },
           { view: "log" as const, base: "HEAD --output=x" },
           { view: "show" as const, base: "no-such-branch" },
           { view: "status" as const, path: "../outside" },
@@ -233,6 +270,13 @@ describe("room_diff", () => {
         const shown = yield* roomGit.view({ cwd: checkout.repo, view: "show" });
         expect(shown.truncated).toBe(true);
         expect(shown.output.length).toBeLessThan(ROOM_DIFF_CHAR_LIMIT + 100);
+
+        // One minified line can hold more than git is read for.
+        fs.writeFileSync(path.join(checkout.repo, "app.min.js"), `needle${"x".repeat(600_000)}`);
+        const found = yield* roomGit.view({ cwd: checkout.repo, view: "grep", search: "needle" });
+        expect(found.truncated).toBe(true);
+        expect(found.output).toContain("app.min.js\n1:needle");
+        expect(found.output.length).toBeLessThan(1_000);
 
         const review = yield* roomGit.captureReviewBasis(checkout.repo, { base: "HEAD~1" });
         expect(review.basis).toMatchObject({ kind: "range", files: 1, truncated: true });

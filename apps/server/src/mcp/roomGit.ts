@@ -4,13 +4,14 @@
  *
  * Nothing here takes a command from the model. The views are a fixed set of
  * git invocations, run without a shell. The model supplies at most a
- * revision, a path, a log search string, or blame line bounds, and none
+ * revision, a path, a search string, or blame line bounds, and none
  * reaches git as an option: a revision is resolved to a commit id with
  * `rev-parse --verify --end-of-options` first and only the id is used after;
  * a path must be repo-relative, cannot climb out with `..`, is taken
- * literally (no pathspec magic), and always follows `--`; a log search string
- * is attached directly to `-S` or `-G` with control characters refused; blame
- * line bounds are positive integers. No external diff or text conversion runs
+ * literally (no pathspec magic), and always follows `--`; a search string
+ * is attached directly to `-S` or `-G` in the log, or follows `-e` in the code
+ * search, with control characters refused; blame line bounds are positive
+ * integers. No external diff or text conversion runs
  * (`--no-ext-diff --no-textconv`), the fsmonitor hook is off, and git takes
  * no optional locks, so a reader never writes the index under the agent that
  * is working. Output is bounded.
@@ -25,7 +26,15 @@ import * as Effect from "effect/Effect";
 
 import type { GitVcsDriverShape } from "../vcs/GitVcsDriver.ts";
 
-export const ROOM_DIFF_VIEWS = ["status", "diff", "diff_stat", "log", "show", "blame"] as const;
+export const ROOM_DIFF_VIEWS = [
+  "status",
+  "diff",
+  "diff_stat",
+  "log",
+  "show",
+  "blame",
+  "grep",
+] as const;
 export type RoomDiffView = (typeof ROOM_DIFF_VIEWS)[number];
 
 /** What `room_diff` returns at most, in characters. */
@@ -33,6 +42,8 @@ export const ROOM_DIFF_CHAR_LIMIT = 40_000;
 /** What a review is handed at most, in characters. */
 export const ROOM_REVIEW_DIFF_CHAR_LIMIT = 40_000;
 const LOG_ENTRIES = 20;
+/** What `grep` shows of one line, so a match in a minified file stays short. */
+const GREP_LINE_CHAR_LIMIT = 300;
 const GIT_TIMEOUT_MS = 20_000;
 const GIT_MAX_OUTPUT_BYTES = 512 * 1024;
 const REVISION_MAX_LENGTH = 256;
@@ -107,7 +118,7 @@ function plausibleRevision(input: string): string | RoomGitError {
   return trimmed;
 }
 
-/** Whether a log search query is safe to attach to `git log -S` or `-G`. */
+/** Whether search text is safe to hand to `git log` or `git grep`. */
 function plausibleSearch(input: string): string | RoomGitError {
   if (
     input.length === 0 ||
@@ -159,9 +170,12 @@ export interface RoomDiffInput {
   /** `diff`, `diff_stat`, `log`: from this revision to HEAD. `show`, `blame`: the revision. */
   readonly base?: string | undefined;
   readonly path?: string | undefined;
-  /** `log` only: filter commits whose diff changes occurrences of this string (`-S`), or regex (`-G` when `regex` is true). */
+  /**
+   * `log`: only commits whose diff changes occurrences of this string (`-S`), or regex (`-G` when `regex` is true).
+   * `grep`: the text to find in the files as they are now.
+   */
   readonly search?: string | undefined;
-  /** `log` only, with `search`: use regex search (`-G`) instead of literal pickaxe (`-S`). */
+  /** With `search`: it is a regex (Perl syntax in `grep`) instead of literal text. */
   readonly regex?: boolean | undefined;
   /** `blame` only: 1-based inclusive starting line. */
   readonly startLine?: number | undefined;
@@ -181,7 +195,13 @@ export interface RoomDiffResult {
 export type RoomReviewBasisRequest = "uncommitted" | { readonly base: string };
 
 export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTreeDiff">) {
-  const run = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
+  /** `emptyExitCode`: the exit code that means "nothing found" rather than a failure. */
+  const capture = (
+    cwd: string,
+    operation: string,
+    args: ReadonlyArray<string>,
+    emptyExitCode?: number,
+  ) =>
     git
       .execute({
         operation: `RoomGit.${operation}`,
@@ -196,14 +216,17 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
       .pipe(
         Effect.mapError((error) => new RoomGitError(error.detail)),
         Effect.flatMap((result) =>
-          result.exitCode === 0
-            ? Effect.succeed(result.stdout)
+          result.exitCode === 0 || result.exitCode === emptyExitCode
+            ? Effect.succeed({ text: result.stdout, truncated: result.stdoutTruncated })
             : fail(
                 result.stderr.trim().slice(0, 500) ||
                   `git ${operation} failed with exit code ${result.exitCode}.`,
               ),
         ),
       );
+
+  const run = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
+    capture(cwd, operation, args).pipe(Effect.map(({ text }) => text));
 
   /** A revision's commit id, or a refusal naming what was asked. */
   const resolveCommit = (cwd: string, revision: string) =>
@@ -267,9 +290,13 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
 
   const view = (input: RoomDiffInput) =>
     Effect.gen(function* () {
-      if (input.view !== "log" && (input.search !== undefined || input.regex !== undefined)) {
+      if (
+        input.view !== "log" &&
+        input.view !== "grep" &&
+        (input.search !== undefined || input.regex !== undefined)
+      ) {
         return yield* Effect.fail(
-          refuse('`search` and `regex` are only supported with `view: "log"`.'),
+          refuse('`search` and `regex` are only supported with `view: "grep"` or `"log"`.'),
         );
       }
       if (
@@ -343,6 +370,64 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
             ]),
             { head: commit },
           );
+        }
+        case "grep": {
+          if (input.search === undefined) {
+            return yield* Effect.fail(refuse("`grep` requires `search`, the text to find."));
+          }
+          if (input.base !== undefined) {
+            return yield* Effect.fail(
+              refuse("`grep` searches the files as they are now, so it takes no `base`."),
+            );
+          }
+          const search = plausibleSearch(input.search);
+          if (search instanceof RoomGitError) {
+            return yield* Effect.fail(search);
+          }
+          // New files count too. Ignored ones (a local .env) stay out.
+          const found = yield* capture(
+            input.cwd,
+            "grep",
+            [
+              // Git refuses `--untracked` while this is on.
+              "-c",
+              "submodule.recurse=false",
+              "grep",
+              "--untracked",
+              "--no-color",
+              "--no-column",
+              "--no-textconv",
+              "-I",
+              "--line-number",
+              "--heading",
+              "--break",
+              // The extended syntax finds nothing for `\b` or `\w` on macOS.
+              input.regex === true ? "--perl-regexp" : "--fixed-strings",
+              "-e",
+              search,
+              ...paths,
+            ],
+            1,
+          );
+          const result = clipped(
+            found.text
+              .split("\n")
+              .map((line) =>
+                line.length > GREP_LINE_CHAR_LIMIT
+                  ? `${line.slice(0, GREP_LINE_CHAR_LIMIT)} [line cut]`
+                  : line,
+              )
+              .join("\n"),
+          );
+          return {
+            ...result,
+            // A pattern read as plain text finds nothing, which looks like unused code.
+            ...(found.text.length === 0 && input.regex !== true
+              ? { output: "(nothing has this exact text; for a pattern, set `regex: true`)" }
+              : {}),
+            // Cutting long lines can bring output git had to stop back under the limit.
+            truncated: result.truncated || found.truncated,
+          };
         }
         case "log": {
           const search = input.search !== undefined ? plausibleSearch(input.search) : undefined;
