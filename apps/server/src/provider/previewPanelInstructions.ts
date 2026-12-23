@@ -111,5 +111,5 @@ ${demos}</threadlines_browser>`;
 /** Appended to Claude's system prompt on every session. */
 export const CLAUDE_PREVIEW_PANEL_INSTRUCTIONS = buildPreviewPanelInstructions("claude");
 
-/** Opens Codex's application context on every turn. */
+/** Codex's application context, on every turn but a side answer's or review's. */
 export const CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS = buildPreviewPanelInstructions("codex");

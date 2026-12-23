@@ -837,7 +837,8 @@ function buildCodexCollaborationMode(input: {
 }
 
 /** What the session can use, so what Threadlines tells the agent about. */
-interface CodexControlsInput {
+interface CodexContextInput {
+  readonly interactionMode?: ProviderInteractionMode;
   /** Session runs in a git worktree Threadlines created and must not delete. */
   readonly managedWorktree?: boolean;
   /** The session has the page tools; their images go in this folder. */
@@ -852,38 +853,51 @@ interface CodexControlsInput {
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
   readonly guide?: boolean;
-  /** A side answer: read-only with no approvals, and none of the tools above. */
+  /** A side answer or review: every turn is read-only with no approvals. */
   readonly lockdown?: boolean;
 }
 
-/** Threadlines' own instructions, one section per tool or feature the session has. */
-function buildCodexControls(input: CodexControlsInput): string {
-  if (input.lockdown) return FILE_LINK_INSTRUCTIONS;
+/** Threadlines' own instructions as Codex application context, an entry per tool or feature. */
+function buildCodexApplicationContext(input: CodexContextInput) {
+  // Codex can keep the mode's instructions without showing them to the model:
+  // GPT-6 models bring their own text for Default mode. Application context
+  // reaches every model, on resumed turns too. Codex before 0.174 cuts an entry
+  // at 1,000 tokens, so each section gets its own.
   const roomTools = { toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` };
-  return [
-    CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
-    ...(input.agentPageAssetsDir !== undefined
-      ? [
+  const sections: Record<string, string | false | undefined> = input.lockdown
+    ? { threadlines_file_links_instructions: FILE_LINK_INSTRUCTIONS }
+    : {
+        threadlines_controls: [
+          CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+          ...(input.computerTools ? [buildComputerInstructions()] : []),
+        ]
+          .filter((section) => section.length > 0)
+          .join("\n\n"),
+        threadlines_browser_demos: input.interactionMode === "default" && browserDemoInstructions(),
+        threadlines_pages_instructions:
+          input.agentPageAssetsDir !== undefined &&
           buildAgentPageInstructions({
             assetsDir: input.agentPageAssetsDir,
             rival: CODEX_PAGE_RIVAL,
           }),
-        ]
-      : []),
-    ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
-    ...(input.deviceTools ? [buildDeviceInstructions()] : []),
-    ...(input.computerTools ? [buildComputerInstructions()] : []),
-    ...(input.scheduleTools ? [buildScheduleInstructions(roomTools)] : []),
-    ...(input.guide ? [buildGuideInstructions(roomTools)] : []),
-    FILE_LINK_INSTRUCTIONS,
-    ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
-  ]
-    .filter((section) => section.length > 0)
-    .join("\n\n");
+        threadlines_commands_instructions:
+          input.commandRequests && buildCommandRequestInstructions({}),
+        threadlines_devices_instructions: input.deviceTools && buildDeviceInstructions(),
+        threadlines_schedules_instructions:
+          input.scheduleTools && buildScheduleInstructions(roomTools),
+        threadlines_guide_instructions: input.guide && buildGuideInstructions(roomTools),
+        threadlines_file_links_instructions: FILE_LINK_INSTRUCTIONS,
+        threadlines_worktree_instructions: input.managedWorktree && MANAGED_WORKTREE_INSTRUCTION,
+      };
+  return Object.fromEntries(
+    Object.entries(sections).flatMap(([key, value]) =>
+      value ? [[key, { kind: "application" as const, value }]] : [],
+    ),
+  );
 }
 
 export function buildTurnStartParams(
-  input: CodexControlsInput & {
+  input: CodexContextInput & {
     readonly threadId: string;
     readonly runtimeMode: RuntimeMode;
     readonly prompt?: string;
@@ -893,7 +907,6 @@ export function buildTurnStartParams(
     readonly model?: string;
     readonly serviceTier?: CodexServiceTierOverride;
     readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
-    readonly interactionMode?: ProviderInteractionMode;
   },
 ): Effect.Effect<
   CodexTurnStartParamsWithCollaborationMode,
@@ -925,21 +938,7 @@ export function buildTurnStartParams(
   return decodeCodexTurnStartParams({
     threadId: input.threadId,
     input: turnInput,
-    // Codex can keep the mode's instructions without showing them to the model:
-    // GPT-6 models bring their own text for Default mode. Application context
-    // reaches every model, on resumed turns too. A side answer can resume a copy
-    // of the parent, so its own value replaces the one it inherited.
-    additionalContext: {
-      threadlines_controls: { kind: "application", value: buildCodexControls(input) },
-      ...(input.interactionMode === "default" && !input.lockdown
-        ? {
-            threadlines_browser_demos: {
-              kind: "application",
-              value: browserDemoInstructions(),
-            },
-          }
-        : {}),
-    },
+    additionalContext: buildCodexApplicationContext(input),
     ...(input.clientUserMessageId ? { clientUserMessageId: input.clientUserMessageId } : {}),
     approvalPolicy: config.approvalPolicy,
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),

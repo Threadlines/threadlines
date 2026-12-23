@@ -16,7 +16,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
-import { MANAGED_WORKTREE_INSTRUCTION } from "@threadlines/shared/contextSeed";
 import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
@@ -240,11 +239,12 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
-  const controlsContext = {
+  const ownContext = {
     threadlines_controls: {
       kind: "application",
-      value: `${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
     },
+    threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
   };
 
   it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
@@ -313,7 +313,7 @@ describe("buildTurnStartParams", () => {
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
     assert.deepStrictEqual(params.additionalContext, {
-      threadlines_controls: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
+      threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
     });
   });
 
@@ -350,7 +350,7 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
-      additionalContext: controlsContext,
+      additionalContext: ownContext,
       collaborationMode: {
         mode: "plan",
         settings: {
@@ -397,7 +397,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       additionalContext: {
-        ...controlsContext,
+        ...ownContext,
         threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
       },
       model: "gpt-5.3-codex",
@@ -440,8 +440,8 @@ describe("buildTurnStartParams", () => {
     ]);
   });
 
-  it("tells the thread's own agent about each tool it has where every model reads it, never a side answer", () => {
-    const controlsOf = (input: { readonly lockdown?: boolean }) =>
+  it("sends the instructions for every tool as context each Codex version keeps whole, never to a side answer", () => {
+    const paramsFor = (input: { readonly lockdown?: boolean }) =>
       Effect.runSync(
         buildTurnStartParams({
           threadId: "provider-thread-1",
@@ -453,34 +453,43 @@ describe("buildTurnStartParams", () => {
           agentPageAssetsDir: "/tmp/threadlines-page-assets/thread-1",
           commandRequests: true,
           deviceTools: true,
+          computerTools: true,
           guide: true,
           ...input,
         }),
-      ).additionalContext?.threadlines_controls?.value ?? "";
-    const toolSections = [
-      "<threadlines_browser>",
-      "<threadlines_pages>",
-      "<threadlines_commands>",
-      "<threadlines_devices>",
-      "<threadlines_schedules>",
-      "<threadlines_guide>",
-      MANAGED_WORKTREE_INSTRUCTION,
-    ];
+      );
 
-    const normal = controlsOf({});
+    const normal = paramsFor({});
+    const context = normal.additionalContext ?? {};
+    assert.deepStrictEqual(Object.keys(context).toSorted(), [
+      "threadlines_browser_demos",
+      "threadlines_commands_instructions",
+      "threadlines_controls",
+      "threadlines_devices_instructions",
+      "threadlines_file_links_instructions",
+      "threadlines_guide_instructions",
+      "threadlines_pages_instructions",
+      "threadlines_schedules_instructions",
+      "threadlines_worktree_instructions",
+    ]);
+    assert.ok(
+      context.threadlines_schedules_instructions?.value.includes(
+        "`mcp__threadlines_room__schedule_create`",
+      ),
+    );
+    // Codex before 0.174 keeps 1,000 tokens of an entry, counted as 4 bytes each.
     assert.deepStrictEqual(
-      toolSections.filter((section) => !normal.includes(section)),
+      Object.entries(context).filter(([, entry]) => Buffer.byteLength(entry.value) > 4_000),
       [],
     );
-    assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(normal.includes("<threadlines_file_links>"));
-
-    const lockedDown = controlsOf({ lockdown: true });
-    assert.deepStrictEqual(
-      toolSections.filter((section) => lockedDown.includes(section)),
-      [],
+    // The mode's own text only, so nothing arrives twice where Codex does deliver it.
+    assert.equal(
+      normal.collaborationMode?.settings.developer_instructions,
+      CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
     );
-    assert.ok(lockedDown.includes("<threadlines_file_links>"));
+    assert.deepStrictEqual(Object.keys(paramsFor({ lockdown: true }).additionalContext ?? {}), [
+      "threadlines_file_links_instructions",
+    ]);
   });
 
   it("forwards explicit null serviceTier so Codex clears a sticky fast tier", () => {
@@ -506,7 +515,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: controlsContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -532,7 +541,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: controlsContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
