@@ -43,7 +43,10 @@ import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
 import { isThreadSessionStarting } from "../../lib/threadSort";
 import { isSidebarThreadRunning, selectProjectByRef, useStore } from "../../store";
 import { useWatchPullRequestsWhileShown } from "../../lib/pullRequestWatch";
-import { savedComputerConnection, savedComputerStatusLabels } from "../fleet/fleet.logic";
+import {
+  savedComputerConnection,
+  savedComputerStatusLabels,
+} from "../fleet/savedComputerConnection";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import {
   useSavedEnvironmentRegistryStore,

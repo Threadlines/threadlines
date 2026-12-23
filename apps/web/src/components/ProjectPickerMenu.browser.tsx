@@ -11,7 +11,8 @@ import { render } from "vitest-browser-react";
 import { updateSettings } from "../hooks/useSettings";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 import { useUiStateStore } from "../uiStateStore";
-import { ProjectPickerMenu, PROJECT_SEARCH_MIN_PROJECTS } from "./ProjectPickerMenu";
+import { PROJECT_SEARCH_MIN_PROJECTS } from "./projectMenu.logic";
+import { ProjectPickerMenu } from "./ProjectPickerMenu";
 import { MenuTrigger } from "./ui/menu";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");

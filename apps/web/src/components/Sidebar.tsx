@@ -168,7 +168,10 @@ import {
   type SidebarDraftProjectInfo,
 } from "./sidebar/SidebarDrafts";
 import { connectComputer, disconnectComputer } from "./disconnectComputer";
-import { savedComputerConnection, savedComputerStatusLabels } from "./fleet/fleet.logic";
+import {
+  savedComputerConnection,
+  savedComputerStatusLabels,
+} from "./fleet/savedComputerConnection";
 import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
 import {
   InboxLiveList,

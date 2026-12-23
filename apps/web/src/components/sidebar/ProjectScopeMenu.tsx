@@ -36,7 +36,7 @@ import {
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useNavigate } from "@tanstack/react-router";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
-import { keepActivationKeys, PROJECT_SEARCH_MIN_PROJECTS } from "../ProjectPickerMenu";
+import { keepActivationKeys, PROJECT_SEARCH_MIN_PROJECTS } from "../projectMenu.logic";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import {
   deriveProjectGroupingOverrideKey,
