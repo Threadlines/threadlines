@@ -546,8 +546,10 @@ const SCROLLBAR_POINTER_GUTTER_PX = 18;
 const TOUCH_SCROLL_INTENT_THRESHOLD_PX = 4;
 // After a finger lifts, the browser can keep the list moving: momentum, or the
 // bounce at either end. The gesture owns the scroll until that motion has been
-// quiet this long, and never longer than the cap after the finger lifted.
+// quiet this long and the list says it is over, and never longer than the cap
+// after the finger lifted.
 const TOUCH_SCROLL_SETTLE_MS = 150;
+const TOUCH_SCROLL_SETTLE_RECHECK_MS = 30;
 const TOUCH_SCROLL_SETTLE_MAX_MS = 10_000;
 const MAINTAIN_SCROLL_AT_END = { animated: false } as const;
 // While the reader is above the tail, the working row never anchors: holding it
@@ -2074,13 +2076,25 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
     clearTouchSettleTimer();
-    const untilCap = releasedAt + TOUCH_SCROLL_SETTLE_MAX_MS - performance.now();
-    const hitCap = untilCap <= TOUCH_SCROLL_SETTLE_MS;
-    touchSettleTimerRef.current = window.setTimeout(
-      () => settleListHold("touch", { allowEpochReset: !hitCap }),
-      Math.max(0, Math.min(TOUCH_SCROLL_SETTLE_MS, untilCap)),
-    );
-  }, [clearTouchSettleTimer, settleListHold]);
+    const settleAfter = (waitMs: number) => {
+      const untilCap = releasedAt + TOUCH_SCROLL_SETTLE_MAX_MS - performance.now();
+      const hitCap = untilCap <= waitMs;
+      touchSettleTimerRef.current = window.setTimeout(
+        () => {
+          // A stalled page hears late where a glide has got to, so quiet alone
+          // can mean a flick that has only just left the bottom. Following
+          // again then would pull the reader back down.
+          if (!hitCap && listRef.current?.getState?.().isTouchScrolling) {
+            settleAfter(TOUCH_SCROLL_SETTLE_RECHECK_MS);
+          } else {
+            settleListHold("touch", { allowEpochReset: !hitCap });
+          }
+        },
+        Math.max(0, Math.min(waitMs, untilCap)),
+      );
+    };
+    settleAfter(TOUCH_SCROLL_SETTLE_MS);
+  }, [clearTouchSettleTimer, listRef, settleListHold]);
 
   const stickToBottomRequestPending =
     stickToBottomRequestKey !== lastHandledStickToBottomRequestKeyRef.current;
