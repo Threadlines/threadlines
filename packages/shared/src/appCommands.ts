@@ -255,6 +255,21 @@ export const APP_COMMANDS = {
       "jira",
     ],
   },
+  "navigate.ci": {
+    title: "Open CI",
+    group: "goTo",
+    keywords: [
+      "ci",
+      "github actions",
+      "actions",
+      "workflow runs",
+      "run workflow",
+      "builds",
+      "nightly",
+      "release",
+      "failed run",
+    ],
+  },
   "thread.pullRequest": {
     title: "Open pull request",
     group: "panels",
@@ -538,6 +553,12 @@ export const APP_COMMANDS = {
     kind: "list",
     itemsSearchable: true,
     keywords: ["run", "script", "action", "dev server", "build", "test"],
+  },
+  "project.checks": {
+    title: "Set up checks",
+    about: "Run tests and other commands after an agent edits files",
+    group: "project",
+    keywords: ["checks", "verify", "after edits", "tests", "lint", "auto-fix"],
   },
   "files.browse": {
     title: "Browse project files",

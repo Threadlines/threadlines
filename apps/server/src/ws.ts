@@ -77,6 +77,7 @@ import {
   WsPresenceRpcGroup,
   WsEventTasksRpcGroup,
   WsCheckReceiptsRpcGroup,
+  WsCiRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
   WsPullRequestsRpcGroup,
@@ -180,6 +181,8 @@ import {
   patchTouchesComputerControlSettings,
 } from "./computerUse/trustedApprovalClient.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
+import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
+import { CiService } from "./ci/CiService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import { PullRequestObservations } from "./pullRequest/PullRequestObservations.ts";
@@ -288,6 +291,9 @@ import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
 import { recordSetupEvent } from "./telemetry/SetupTelemetry.ts";
+import { recordWhatsNewEvent } from "./telemetry/WhatsNewTelemetry.ts";
+import { resolveAgentHistoryDirs } from "./workspace/agentHistoryDirs.ts";
+import { listRecentAgentFolders } from "./workspace/RecentAgentFolders.ts";
 import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
@@ -1745,6 +1751,14 @@ const StorageRpcLayer = WsStorageRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.storageUseDrive, storage.useDrive(input), aggregate),
       [WS_METHODS.storageMovePictures]: (input) =>
         observeRpcEffect(WS_METHODS.storageMovePictures, storage.movePictures(input), aggregate),
+      [WS_METHODS.storageSubscribeLowSpace]: () =>
+        observeRpcStream(WS_METHODS.storageSubscribeLowSpace, storage.lowSpace, aggregate),
+      [WS_METHODS.storageMarkLowSpaceSeen]: ({ ids }) =>
+        observeRpcEffect(
+          WS_METHODS.storageMarkLowSpaceSeen,
+          storage.markLowSpaceSeen(ids),
+          aggregate,
+        ),
     });
   }),
 );
@@ -1819,6 +1833,33 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
           issues.jiraClearCredentials(input).pipe(Effect.tap(() => notifyAuthChanged)),
           { "rpc.aggregate": "issues" },
         ),
+    });
+  }),
+);
+
+const CiRpcLayer = WsCiRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const ci = yield* CiService;
+    const alerts = yield* CiFailureAlerts;
+    const aggregate = { "rpc.aggregate": "ci" };
+    return WsCiRpcGroup.of({
+      [WS_METHODS.ciRepositories]: () =>
+        observeRpcEffect(WS_METHODS.ciRepositories, ci.repositories, aggregate),
+      [WS_METHODS.ciRuns]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRuns, ci.runs(input), aggregate),
+      [WS_METHODS.ciRun]: (input) => observeRpcEffect(WS_METHODS.ciRun, ci.run(input), aggregate),
+      [WS_METHODS.ciJobLog]: (input) =>
+        observeRpcEffect(WS_METHODS.ciJobLog, ci.jobLog(input), aggregate),
+      [WS_METHODS.ciWorkflows]: (input) =>
+        observeRpcEffect(WS_METHODS.ciWorkflows, ci.workflows(input), aggregate),
+      [WS_METHODS.ciDispatch]: (input) =>
+        observeRpcEffect(WS_METHODS.ciDispatch, ci.dispatch(input), aggregate),
+      [WS_METHODS.ciRunAction]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRunAction, ci.runAction(input), aggregate),
+      [WS_METHODS.ciSubscribeAlerts]: () =>
+        observeRpcStream(WS_METHODS.ciSubscribeAlerts, alerts.snapshots, aggregate),
+      [WS_METHODS.ciUpdateAlerts]: (input) =>
+        observeRpcEffect(WS_METHODS.ciUpdateAlerts, alerts.updateAlerts(input), aggregate),
     });
   }),
 );
@@ -1944,6 +1985,7 @@ const makeWsRpcLayer = (
     ProjectSetupsRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
+    CiRpcLayer,
     ProjectChecksRpcLayer,
     StorageRpcLayer,
     EventTasksRpcLayer,
@@ -2088,6 +2130,8 @@ const makeCoreRpcLayer = (
       const giteaApi = yield* GiteaApi.GiteaApi;
       const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
       const issueService = yield* Effect.serviceOption(IssueService);
+      const ciService = yield* Effect.serviceOption(CiService);
+      const ciFailureAlerts = yield* Effect.serviceOption(CiFailureAlerts);
       const sourceControlProviderRegistry = yield* Effect.serviceOption(
         SourceControlProviderRegistry.SourceControlProviderRegistry,
       );
@@ -2106,6 +2150,12 @@ const makeCoreRpcLayer = (
           }
           if (Option.isSome(issueService)) {
             yield* issueService.value.invalidateAuthCaches;
+          }
+          if (Option.isSome(ciService)) {
+            yield* ciService.value.invalidateAuthCaches;
+          }
+          if (Option.isSome(ciFailureAlerts)) {
+            yield* ciFailureAlerts.value.invalidateAuthCaches;
           }
           if (repositoryIdentityResolver.invalidateAuthCache) {
             yield* repositoryIdentityResolver.invalidateAuthCache;
@@ -3554,6 +3604,28 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverRecordSetupEvent,
             currentSession.role === "owner" ? recordSetupEvent(analytics, input) : Effect.void,
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverRecordWhatsNewEvent]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverRecordWhatsNewEvent,
+            recordWhatsNewEvent(analytics, input),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverListRecentAgentFolders]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverListRecentAgentFolders,
+            requireOwner(WS_METHODS.serverListRecentAgentFolders).pipe(
+              Effect.andThen(
+                serverSettings.getSettings.pipe(
+                  Effect.flatMap((settings) => resolveAgentHistoryDirs(settings)),
+                  Effect.flatMap(listRecentAgentFolders),
+                  // Settings that can't be read mean no list, never an error on the start screen.
+                  Effect.orElseSucceed(() => []),
+                  Effect.map((folders) => ({ folders })),
+                ),
+              ),
+            ),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>

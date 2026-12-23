@@ -1,579 +1,101 @@
 /**
- * The full-window first-run setup: pick agents, connect them, pick a folder.
+ * The start screen: a new install's first page, and the one "Open setup"
+ * returns to. One page, no steps. Until an agent is ready it helps get one
+ * ready; from then on it asks what to work on, and sending starts the thread.
  *
- * It takes the whole window instead of sitting on an empty thread. The
- * composer is not on screen here on purpose: a message sent before any agent
- * works only fails.
+ * It takes the whole window instead of sitting on an empty thread: a message
+ * written before any agent works could only wait.
  *
  * Everything is live. Install, sign-in and update progress arrive on the
  * provider snapshots the rest of the app already streams, through the same
- * actions the Providers settings page uses, so an agent reads the same in both
- * places. Progress (step, picks, folder) is saved per computer, so a reload or
- * relaunch comes back to the same step.
+ * actions the Providers settings page uses.
  *
  * @module AgentSetupScreen
  */
 import { scopeProjectRef } from "@threadlines/client-runtime";
-import type {
-  EnvironmentId,
+import {
+  defaultInstanceIdForDriver,
+  type EnvironmentId,
   ProviderDriverKind,
-  SetupTelemetryEvent,
+  type ProviderInstanceId,
+  type SetupTelemetryEvent,
 } from "@threadlines/contracts";
-import {
-  BROWSER_SIGN_IN_DRIVERS,
-  browserSignInLabel,
-} from "@threadlines/shared/providerAuthCommands";
+import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { CheckIcon, ExternalLinkIcon, FolderIcon, GitBranchIcon, LoaderIcon } from "lucide-react";
 import {
+  type MouseEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type MouseEvent,
-  type ReactNode,
 } from "react";
-import * as Option from "effect/Option";
-import { useShallow } from "zustand/react/shallow";
 
 import { APP_BASE_NAME } from "../../branding";
-import { openAddProject } from "../addProject/addProjectStore";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
+import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useNavigateBackWithinApp } from "../../hooks/useNavigateBackWithinApp";
-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { updateSettingsAndPersist, useSettings } from "../../hooks/useSettings";
-import {
-  useSourceControlDiscovery,
-  useSourceControlSetup,
-} from "../../lib/sourceControlDiscoveryState";
 import { scopeGeneralChatsProjectRef } from "../../lib/generalChats";
 import { cn } from "../../lib/utils";
+import { ensureProjectAtPath } from "../../lib/projectAtPath";
+import { normalizeProjectPathForComparison } from "../../lib/projectPaths";
+import { waitForProjectInStore } from "../../lib/waitForProject";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
-import { useServerConfig, useServerProviders } from "../../rpc/serverState";
 import {
-  selectGeneralChatsProjectForEnvironment,
-  selectWorkspaceProjectsAcrossEnvironments,
-  useStore,
-} from "../../store";
-import { GitHubIcon, ThreadlinesGlyph } from "../Icons";
+  defaultModelSelectionFor,
+  fallbackNewThreadInstanceId,
+  lastUsedSelection,
+} from "../../newThreadDefaults";
+import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
+import { useServerConfig } from "../../rpc/serverState";
+import { selectGeneralChatsProjectForEnvironment, useStore } from "../../store";
+import { openAddProject } from "../addProject/addProjectStore";
+import { ThreadlinesGlyph } from "../Icons";
+import { isProviderReady, thisComputerLabel } from "../settings/agentStatus";
+import { DATA_SHARING_LABEL } from "../settings/ProviderDataSharing";
+import { useProviderUpdateRunner } from "../settings/useProviderUpdateRunner";
 import { ThreadlinesFigure } from "../ThreadlinesFigure";
-import { ProviderAuthQuestionForm } from "../settings/ProviderAuthQuestionForm";
-import { BrowserRedirectField, ProviderDeviceCode } from "../settings/ProviderConnectFlow";
-import { AgentRow, AgentUpdateTag, type AgentRowTone } from "../settings/AgentRow";
-import {
-  agentStatusLine,
-  isAgentReady,
-  thisComputerLabel,
-  type AgentStatus,
-} from "../settings/agentStatus";
-import {
-  CompactVersionAdvisory,
-  SourceControlToolProgress,
-} from "../settings/CompactVersionAdvisory";
-import { GitHubSignInAction, GitHubSignInStatus } from "../settings/GitHubSignInAction";
-import { ProviderDataSharingSetupChoice } from "../settings/ProviderDataSharing";
-import { ProviderInstallAction, startProviderInstall } from "../settings/ProviderInstallAction";
-import {
-  buildProviderEnablementPatch,
-  deriveMaintainedProviderRows,
-} from "../settings/providerEnablement";
-import { getProviderVersionLabel } from "../settings/providerStatus";
-import { ProviderUpdatePopover } from "../settings/ProviderUpdatePopover";
-import { SignInCheckAgainAction } from "../settings/SignInCheckAgainAction";
-import { useProviderConnectFlow } from "../settings/useProviderConnectFlow";
-import {
-  useProviderUpdateRunner,
-  type ProviderUpdateControls,
-} from "../settings/useProviderUpdateRunner";
 import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
 import {
-  ProviderSignInButton,
-  ProviderSignInInlineStatus,
-  toProviderSignInFlowView,
-} from "../chat/providerSignIn";
-import {
   agentFound,
-  quickInstallAgents,
-  countReadyPicks,
-  deriveInitialPicks,
-  deriveSetupAgents,
-  describeFoundAgents,
+  agentsToStartWith,
+  chooseStartAgent,
   hasOpenSetupChoice,
-  setupEnablementChanges,
-  stepAfterAgents,
-  type SetupAgent,
-  type SetupStep,
+  joinNames,
+  listStartProjects,
 } from "./agentSetup.logic";
 import { dismissFirstRunSetup } from "./firstRunGate";
-import { SETUP_ROUTE_PATH, useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
-import { useSetupProgress, useSetupProgressStore } from "./setupProgress";
+import { useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
+import { AgentQuestionRow, hasSetupAction, SetupAgentRow } from "./SetupAgentRow";
+import { type FirstMessage, StartWork, WITHOUT_PROJECT } from "./StartWork";
+import { turnOffMissingAgents, useSetupAgents } from "./useSetupAgents";
 
-/** How long the scan may take before still-checking agents count as picked. */
-const INITIAL_PICKS_WAIT_MS = 5_000;
+/** How long the page waits for every agent's check before it goes on without the rest. */
+const AGENT_CHECKS_WAIT_MS = 5_000;
 
-const STEP_LABELS: Record<SetupStep, string> = {
-  agents: "Agents",
-  connect: "Connect",
-  folder: "Folder",
-};
-
-function AgentIcon({ agent, className }: { agent: SetupAgent; className?: string }) {
-  const Icon = agent.definition.icon;
-  return <Icon className={cn("shrink-0 text-foreground", className)} aria-hidden />;
-}
-
-/** The status line on an Agents tile: what the scan found, in a few words. */
-function tileStatus(
-  status: AgentStatus,
-  computer: string,
-): { readonly text: string; readonly found: boolean } {
-  switch (status.kind) {
-    case "off":
-      switch (status.detection?.status) {
-        case "found":
-          return { text: `On ${computer}`, found: true };
-        case "notFound":
-          return { text: "Not installed", found: false };
-        case "unknown":
-          return { text: "Turn on to check", found: false };
-        default:
-          return { text: "Turned off", found: false };
-      }
-    case "checking":
-      return { text: "Checking…", found: false };
-    case "notInstalled":
-      return { text: "Not installed", found: false };
-    case "installing":
-      return {
-        text: status.install.kind === "reinstall" ? "Reinstalling…" : "Installing…",
-        found: status.install.kind === "reinstall",
-      };
-    case "needsSignIn":
-      return { text: `On ${computer} · not signed in`, found: true };
-    case "ready":
-      return { text: `On ${computer} · ready`, found: true };
-    case "problem":
-      return { text: status.headline, found: true };
-  }
-}
-
-function AgentTile({
-  agent,
-  picked,
-  computer,
-  onToggle,
-}: {
-  readonly agent: SetupAgent;
-  readonly picked: boolean;
-  readonly computer: string;
-  readonly onToggle: () => void;
-}) {
-  const status = tileStatus(agent.status, computer);
-  return (
-    <button
-      type="button"
-      role="checkbox"
-      aria-checked={picked}
-      aria-label={`${agent.definition.label}: ${status.text}`}
-      data-testid="setup-agent-tile"
-      data-driver-kind={agent.driverKind}
-      onClick={onToggle}
-      className={cn(
-        "relative flex min-h-27 cursor-pointer flex-col items-start gap-0.5 rounded-lg border p-3 text-left transition-colors focus-ring",
-        picked
-          ? "border-primary-readable/70 bg-primary-readable/[0.07]"
-          : "border-border hover:bg-muted/[0.08]",
-      )}
-    >
-      <span
-        aria-hidden
-        className={cn(
-          "absolute top-3 right-3 flex size-4 items-center justify-center rounded-full border",
-          picked ? "border-primary-readable bg-primary-readable text-background" : "border-input",
-        )}
-      >
-        {picked ? <CheckIcon className="size-2.5" strokeWidth={3} /> : null}
-      </span>
-      <AgentIcon agent={agent} className="size-5" />
-      <span className="mt-2.5 flex min-w-0 items-baseline gap-1.5 pr-5">
-        <span className="truncate text-sm font-semibold tracking-[-0.01em] text-foreground">
-          {agent.definition.label}
-        </span>
-      </span>
-      <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        {status.found ? (
-          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
-        ) : null}
-        <span className="truncate">{status.text}</span>
-      </span>
-      <span className="text-xs text-muted-foreground/62">{agent.definition.needs}</span>
-    </button>
-  );
-}
-
-function agentRowTone(status: AgentStatus): AgentRowTone {
-  if (status.kind === "problem") return "error";
-  if (status.kind === "needsSignIn" || status.kind === "notInstalled") return "warning";
-  return "none";
-}
-
-function OpenInSettingsButton({ agent, label }: { agent: SetupAgent; label: string }) {
-  return (
-    <Button
-      size="xs"
-      variant="outline"
-      render={<Link to="/settings/providers" search={{ instance: String(agent.row.instanceId) }} />}
-    >
-      {label}
-    </Button>
-  );
-}
-
-function ReadyLabel() {
-  return (
-    <span className="flex items-center gap-1 text-xs font-medium text-success-foreground">
-      <CheckIcon className="size-3.5" aria-hidden />
-      Ready
-    </span>
-  );
-}
-
-/**
- * One agent on the Connect step with exactly one next step. Sign-in gets its
- * own component because it owns a live sign-in session.
- */
-function SetupAgentRow({
-  agent,
-  updateControls,
-}: {
-  readonly agent: SetupAgent;
-  readonly updateControls: ProviderUpdateControls;
-}) {
-  if (agent.status.kind === "needsSignIn" && agent.status.canSignIn) {
-    return <SetupSignInAgentRow agent={agent} updateControls={updateControls} />;
-  }
-  const status = agent.status;
-  let actions: ReactNode;
-  switch (status.kind) {
-    case "checking":
-    case "off":
-      actions = <span className="text-xs text-muted-foreground">Checking…</span>;
-      break;
-    case "notInstalled":
-    case "installing":
-      actions = status.install ? (
-        <ProviderInstallAction
-          instanceId={agent.row.instanceId}
-          driverKind={agent.driverKind}
-          displayName={agent.definition.label}
-          view={status.install}
-          statusClassName="max-w-56"
-        />
-      ) : (
-        <OpenInSettingsButton agent={agent} label="Install guide" />
-      );
-      break;
-    case "needsSignIn":
-      actions = <OpenInSettingsButton agent={agent} label="Sign in" />;
-      break;
-    case "ready":
-      actions = <ReadyLabel />;
-      // A provider that trades training data for usage asks once, here.
-      if (agent.snapshot && hasOpenSetupChoice(agent)) {
-        return (
-          <SetupAgentRowFrame agent={agent} updateControls={updateControls} actions={actions}>
-            <div className="pb-3 pl-9 pr-1">
-              <ProviderDataSharingSetupChoice provider={agent.snapshot} />
-            </div>
-          </SetupAgentRowFrame>
-        );
-      }
-      break;
-    case "problem":
-      actions = status.repair ? (
-        <ProviderInstallAction
-          instanceId={agent.row.instanceId}
-          driverKind={agent.driverKind}
-          displayName={agent.definition.label}
-          view={status.repair}
-          statusClassName="max-w-56"
-        />
-      ) : updateControls.candidate ? (
-        <ProviderUpdatePopover
-          liveProvider={agent.snapshot}
-          displayName={agent.definition.label}
-          controls={updateControls}
-          trigger={
-            <Button size="xs" variant="outline">
-              Update
-            </Button>
-          }
-        />
-      ) : (
-        <OpenInSettingsButton agent={agent} label="Details" />
-      );
-      break;
-  }
-  return <SetupAgentRowFrame agent={agent} updateControls={updateControls} actions={actions} />;
-}
-
-function SetupSignInAgentRow({
-  agent,
-  updateControls,
-}: {
-  readonly agent: SetupAgent;
-  readonly updateControls: ProviderUpdateControls;
-}) {
-  const controller = useProviderConnectFlow({ instanceId: agent.row.instanceId, flow: "login" });
-  // Pi's questions (which provider, then a key or a code) are answered in the row.
-  const view = toProviderSignInFlowView({
-    instanceId: agent.row.instanceId,
-    controller,
-    answersQuestions: true,
+/** The folders used with Claude Code and Codex. An older server lists none. */
+function useRecentAgentFolders(environmentId: EnvironmentId | null, isSupported: boolean) {
+  const query = useQuery({
+    queryKey: ["recent-agent-folders", environmentId],
+    queryFn: () => ensureLocalApi().server.listRecentAgentFolders(),
+    enabled: isSupported,
+    retry: false,
+    staleTime: 60_000,
   });
-  const isBrowserFlow = BROWSER_SIGN_IN_DRIVERS.has(String(agent.driverKind));
-  const { question, pageRequest } = controller.state;
-  return (
-    <SetupAgentRowFrame
-      agent={agent}
-      updateControls={updateControls}
-      actions={
-        <>
-          <ProviderSignInInlineStatus view={view} className="max-w-56" />
-          {isBrowserFlow && !controller.isActive ? (
-            // API keys and the other sign-in methods are chosen on the Account tab.
-            <Link
-              to="/settings/providers"
-              search={{ instance: String(agent.row.instanceId) }}
-              className="shrink-0 text-xs text-muted-foreground hover:text-foreground"
-            >
-              Other ways
-            </Link>
-          ) : null}
-          <ProviderSignInButton
-            view={view}
-            label={isBrowserFlow ? browserSignInLabel(String(agent.driverKind)) : "Sign in"}
-            ariaLabel={`Sign in to ${agent.definition.label}`}
-          />
-        </>
-      }
-    >
-      {controller.isActive && (question || pageRequest?.code) ? (
-        <div className="grid gap-1.5 pb-3 pl-9 pr-1">
-          {question ? (
-            <>
-              <p className="text-xs text-foreground">{question.message}</p>
-              <ProviderAuthQuestionForm question={question} onAnswer={controller.answerQuestion} />
-            </>
-          ) : pageRequest ? (
-            <ProviderDeviceCode request={pageRequest} />
-          ) : null}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* The page opens by itself; this is the way back to it. */}
-            {controller.state.signInUrl && !pageRequest?.code ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                className="h-6 gap-1 px-2 text-xs"
-                onClick={() => {
-                  void ensureLocalApi()
-                    .shell.openExternal(controller.state.signInUrl!)
-                    .catch(() => {});
-                }}
-              >
-                <ExternalLinkIcon className="size-3" aria-hidden />
-                Open sign-in page
-              </Button>
-            ) : null}
-            {/* Ends the agent's sign-in too, so nothing keeps waiting after the user leaves. */}
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              className="h-6 px-2 text-xs text-muted-foreground"
-              onClick={controller.reset}
-            >
-              Cancel
-            </Button>
-          </div>
-        </div>
-      ) : (isBrowserFlow && controller.isActive && controller.state.signInUrl) ||
-        (controller.state.surface === "terminal" && controller.takesPastedAddress) ? (
-        <div className="pb-3 pl-9 pr-1">
-          <BrowserRedirectField onSubmit={controller.submitRedirect} />
-        </div>
-      ) : null}
-    </SetupAgentRowFrame>
-  );
+  return {
+    folders: query.data?.folders ?? [],
+    isLoading: isSupported && query.isPending,
+  };
 }
 
-function SetupAgentRowFrame({
-  agent,
-  updateControls,
-  actions,
-  children,
-}: {
-  readonly agent: SetupAgent;
-  readonly updateControls: ProviderUpdateControls;
-  readonly actions: ReactNode;
-  readonly children?: ReactNode;
-}) {
-  const installed = agent.snapshot?.enabled === true && agent.snapshot.installed;
-  return (
-    <AgentRow
-      data-testid="setup-agent-row"
-      data-driver-kind={agent.driverKind}
-      data-agent-status={agent.status.kind}
-      icon={<AgentIcon agent={agent} className="size-4" />}
-      name={agent.definition.label}
-      version={installed ? getProviderVersionLabel(agent.snapshot?.version) : null}
-      versionExtra={
-        agent.status.kind === "ready" && updateControls.candidate ? (
-          <ProviderUpdatePopover
-            liveProvider={agent.snapshot}
-            displayName={agent.definition.label}
-            controls={updateControls}
-            trigger={
-              <AgentUpdateTag version={updateControls.candidate.versionAdvisory.latestVersion} />
-            }
-          />
-        ) : null
-      }
-      status={agentStatusLine({
-        status: agent.status,
-        needs: agent.definition.needs,
-        snapshot: agent.snapshot,
-      })}
-      tone={agentRowTone(agent.status)}
-      actions={actions}
-    >
-      {children}
-    </AgentRow>
-  );
-}
-
-/** "git version 2.54.0 (Apple Git-157)" reads as "2.54.0" next to the name. */
-function gitVersionLabel(raw: string | null): string | null {
-  return raw?.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? raw;
-}
-
-function SourceControlRows({ environmentId }: { readonly environmentId: EnvironmentId | null }) {
-  const { data } = useSourceControlDiscovery({ environmentId });
-  const { githubAuth } = useSourceControlSetup({ environmentId });
-  const git = data?.versionControlSystems.find((item) => item.kind === "git");
-  const github = data?.sourceControlProviders.find((item) => item.kind === "github");
-  const githubUnchecked = github?.status === "available" && github.auth.status === "unknown";
-  const githubCodeShown =
-    github?.status === "available" &&
-    github.auth.status !== "authenticated" &&
-    githubAuth.status === "running" &&
-    (githubAuth.host ?? "github.com") === "github.com";
-  return (
-    <>
-      {git ? (
-        <AgentRow
-          data-testid="setup-source-control-row"
-          data-row-id="git"
-          icon={<GitBranchIcon className="size-4 text-muted-foreground" aria-hidden />}
-          name="Git"
-          version={gitVersionLabel(Option.getOrNull(git.version))}
-          status="Tracks what agents change, so you can review and undo it."
-          tone={git.status === "available" ? "none" : "warning"}
-          actions={
-            git.status === "available" ? (
-              <>
-                <SourceControlToolProgress target="git" environmentId={environmentId} />
-                <ReadyLabel />
-              </>
-            ) : git.versionAdvisory ? (
-              <CompactVersionAdvisory
-                advisory={git.versionAdvisory}
-                environmentId={environmentId}
-                label="Git"
-              />
-            ) : (
-              <Button
-                size="xs"
-                variant="outline"
-                render={<a href="https://git-scm.com/downloads" target="_blank" rel="noreferrer" />}
-              >
-                Install guide
-              </Button>
-            )
-          }
-        />
-      ) : null}
-      {github ? (
-        <AgentRow
-          data-testid="setup-source-control-row"
-          data-row-id="github"
-          icon={<GitHubIcon className="size-4 text-muted-foreground" aria-hidden />}
-          name="GitHub"
-          label="Optional"
-          status={
-            githubUnchecked
-              ? (Option.getOrNull(github.auth.detail) ?? "Couldn't reach GitHub.")
-              : "Lets agents open pull requests and read issues."
-          }
-          tone={githubUnchecked ? "warning" : "none"}
-          actionsBelow={githubCodeShown}
-          actions={
-            github.status !== "available" ? (
-              github.versionAdvisory ? (
-                <CompactVersionAdvisory
-                  advisory={github.versionAdvisory}
-                  environmentId={environmentId}
-                  label="GitHub CLI"
-                />
-              ) : (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  render={<a href="https://cli.github.com/" target="_blank" rel="noreferrer" />}
-                >
-                  Install guide
-                </Button>
-              )
-            ) : (
-              <>
-                <SourceControlToolProgress target="github-cli" environmentId={environmentId} />
-                {github.auth.status === "authenticated" ? (
-                  <GitHubSignInStatus environmentId={environmentId} />
-                ) : githubUnchecked && !githubCodeShown ? (
-                  <SignInCheckAgainAction service="GitHub" environmentId={environmentId} />
-                ) : (
-                  <GitHubSignInAction
-                    key={environmentId ?? "primary"}
-                    environmentId={environmentId}
-                  />
-                )}
-              </>
-            )
-          }
-        />
-      ) : null}
-    </>
-  );
-}
-
-function SectionLabel({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
-  return (
-    <div className="mb-2 flex items-baseline justify-between gap-3 px-1">
-      <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-        {children}
-      </span>
-      {aside ? <span className="text-[11.5px] text-muted-foreground">{aside}</span> : null}
-    </div>
-  );
-}
-
-function StepHeading({ title, lede }: { title: string; lede: ReactNode }) {
+function PageHeading({ title, lede }: { title: string; lede: ReactNode }) {
   return (
     <div className="flex flex-col items-center text-center">
-      <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">{title}</h1>
+      <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-balance text-foreground">
+        {title}
+      </h1>
       <p className="mt-1.5 max-w-[34rem] text-[13.5px] text-balance text-muted-foreground">
         {lede}
       </p>
@@ -581,178 +103,137 @@ function StepHeading({ title, lede }: { title: string; lede: ReactNode }) {
   );
 }
 
-function StepIndicator({
-  step,
-  connectSkipped,
-  onGoTo,
-}: {
-  readonly step: SetupStep;
-  readonly connectSkipped: boolean;
-  readonly onGoTo: (step: SetupStep) => void;
-}) {
-  const order: ReadonlyArray<SetupStep> = ["agents", "connect", "folder"];
-  const currentIndex = order.indexOf(step);
-  return (
-    <ol className="flex items-center gap-2.5 text-[13px]" aria-label="Setup steps">
-      {order.map((item, index) => {
-        const done = index < currentIndex;
-        const current = index === currentIndex;
-        return (
-          <li key={item} className="flex items-center gap-2.5">
-            {index > 0 ? <span aria-hidden className="h-px w-7 bg-border" /> : null}
-            <button
-              type="button"
-              disabled={!done}
-              onClick={() => onGoTo(item)}
-              aria-current={current ? "step" : undefined}
-              className={cn(
-                "flex items-center gap-1.5 whitespace-nowrap transition-colors",
-                current && "font-medium text-foreground",
-                done && "cursor-pointer text-muted-foreground hover:text-foreground",
-                !done && !current && "text-muted-foreground/55",
-              )}
-            >
-              <span
-                className={cn(
-                  "flex size-4.5 items-center justify-center rounded-full border font-mono text-[10.5px]",
-                  current && "border-primary-readable text-primary-readable",
-                  done && "border-transparent bg-success/15 text-success-foreground",
-                  !done && !current && "border-border",
-                )}
-              >
-                {done ? <CheckIcon className="size-3" strokeWidth={2.5} /> : index + 1}
-              </span>
-              {STEP_LABELS[item]}
-              {item === "connect" && connectSkipped && done ? (
-                <span className="font-mono text-[9.5px] uppercase tracking-[0.07em] text-muted-foreground/55">
-                  Skipped
-                </span>
-              ) : null}
-            </button>
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
-
-export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep | null }) {
+export function AgentSetupScreen() {
   const navigate = useNavigate();
   const navigateBack = useNavigateBackWithinApp();
   const environmentId = useSetupEnvironmentId();
   const gate = useFirstRunSetupGate(environmentId);
-  const descriptor = usePrimaryEnvironmentDescriptor();
-  const computer = thisComputerLabel(descriptor?.platform.os);
-  const computerName = descriptor?.label ?? computer;
-  const settings = useSettings();
-  const providers = useServerProviders();
-  // Until the computer's settings arrive, `settings` holds the defaults, and
-  // picks frozen from those would turn the wrong agents on or off.
-  const serverConfig = useServerConfig();
-  const serverSettingsLoaded = serverConfig !== null;
-  const rows = useMemo(() => deriveMaintainedProviderRows(settings), [settings]);
-  const agents = useMemo(() => deriveSetupAgents({ rows, providers }), [rows, providers]);
-  const updateRunner = useProviderUpdateRunner(providers);
-  const progress = useSetupProgress(environmentId);
-  const updateProgress = useSetupProgressStore((store) => store.update);
-  const clearProgress = useSetupProgressStore((store) => store.clear);
-  const forgetPicks = useSetupProgressStore((store) => store.forgetPicks);
-  const step = routeStep ?? progress.step;
-  const [saving, setSaving] = useState(false);
-  const { handleNewThread } = useNewThreadHandler();
-
-  // The scan's picks settle once every turned-on agent has been checked (or
-  // after a short wait), then freeze, so a late probe never reshuffles the grid.
-  // The wait starts when the settings arrive, so a slow connection doesn't
-  // use it up before there is anything to check.
-  const [forceInitialPicks, setForceInitialPicks] = useState(false);
-  useEffect(() => {
-    if (!serverSettingsLoaded) return;
-    const timeout = window.setTimeout(() => setForceInitialPicks(true), INITIAL_PICKS_WAIT_MS);
-    return () => window.clearTimeout(timeout);
-  }, [serverSettingsLoaded]);
-  // A first run starts from what is on this computer; reopening setup later
-  // starts from what is turned on now, so Continue changes nothing by itself.
   const isFirstRun = gate === "pending";
-  // Picks belong to one visit. A later visit left any way (Close, Back, a
-  // link) forgets them, so the next one starts from what is turned on then.
-  // A first run keeps them, so relaunching mid-setup resumes the same choice.
-  useEffect(() => {
-    if (!environmentId || isFirstRun) return;
-    return () => forgetPicks(environmentId);
-  }, [environmentId, forgetPicks, isFirstRun]);
-  const scannedPicks = useMemo(() => {
-    if (gate === "unknown" || !serverSettingsLoaded) return null;
-    if (!isFirstRun) {
-      return new Set(
-        agents
-          .filter((agent) => agent.row.instance.enabled ?? true)
-          .map((agent) => agent.driverKind),
-      );
-    }
-    return deriveInitialPicks(agents, { force: forceInitialPicks });
-  }, [agents, forceInitialPicks, gate, isFirstRun, serverSettingsLoaded]);
-  const [frozenScanPicks, setFrozenScanPicks] = useState<ReadonlySet<ProviderDriverKind> | null>(
-    null,
-  );
-  if (frozenScanPicks === null && scannedPicks !== null) {
-    // Adjusting state while rendering: the first settled scan wins, once.
-    setFrozenScanPicks(scannedPicks);
-  }
-  const picks = useMemo<ReadonlySet<ProviderDriverKind> | null>(
+  const descriptor = usePrimaryEnvironmentDescriptor();
+  const computerName = descriptor?.label ?? thisComputerLabel(descriptor?.platform.os);
+  // Until the computer's settings arrive, every agent shows its default, and
+  // nothing can be said about which are here.
+  const config = useServerConfig();
+  const { agents, providers, pending, install, turnOn } = useSetupAgents({
+    turnOnFound: isFirstRun && config !== null,
+  });
+  const updateRunner = useProviderUpdateRunner(providers);
+  const { handleNewThread, orderedProjects } = useHandleNewThread();
+
+  // ── Agents ────────────────────────────────────────────────────────
+  const readyAgents = useMemo(
     () =>
-      progress.picks
-        ? new Set(progress.picks.map((value) => value as ProviderDriverKind))
-        : frozenScanPicks,
-    [frozenScanPicks, progress.picks],
+      deriveDisplayProviderInstanceEntries(providers).filter((entry) =>
+        isProviderReady(entry.snapshot),
+      ),
+    [providers],
   );
-
-  const workspaceProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
-  const generalChatsProject = useStore((state) =>
-    selectGeneralChatsProjectForEnvironment(state, environmentId),
-  );
-  const environmentProjects = workspaceProjects.filter(
-    (project) => project.environmentId === environmentId,
-  );
-  const generalChatsRef = useMemo(
-    () =>
-      generalChatsProject
-        ? scopeProjectRef(generalChatsProject.environmentId, generalChatsProject.id)
-        : scopeGeneralChatsProjectRef(environmentId),
-    [environmentId, generalChatsProject],
-  );
-  const project =
-    (progress.projectId
-      ? environmentProjects.find((candidate) => String(candidate.id) === progress.projectId)
-      : undefined) ??
-    environmentProjects[0] ??
-    null;
-  // Not any only project: one picked here or added earlier is not where
-  // Threadlines was started.
-  const isLaunchFolder = project !== null && project.cwd === serverConfig?.cwd;
-
-  const goTo = (next: SetupStep, patch: Parameters<typeof updateProgress>[1] = {}) => {
-    if (environmentId) updateProgress(environmentId, { step: next, ...patch });
-    void navigate({ to: SETUP_ROUTE_PATH, search: { step: next }, replace: true });
-  };
-
-  const anyAgentReady = agents.some((agent) => isAgentReady(agent.status));
+  const anyAgentReady = readyAgents.length > 0;
   const anyAgentFound = agents.some(agentFound);
-  const agentsStillChecking = agents.some((agent) => agent.status.kind === "checking");
+  const checkingAgents = agents.filter(
+    (agent) => agent.status.kind === "checking" || pending.get(agent.driverKind) === "turningOn",
+  );
+  const agentsStillChecking = checkingAgents.length > 0;
+
+  // The wait starts when the settings arrive, so a slow connection doesn't use
+  // it up before there is anything to check.
+  const [checksTimedOut, setChecksTimedOut] = useState(false);
+  const isLoaded = config !== null && gate !== "unknown";
+  useEffect(() => {
+    if (!isLoaded) return;
+    const timeout = window.setTimeout(() => setChecksTimedOut(true), AGENT_CHECKS_WAIT_MS);
+    return () => window.clearTimeout(timeout);
+  }, [isLoaded]);
+
+  // ── Projects ──────────────────────────────────────────────────────
+  const { folders, isLoading: foldersLoading } = useRecentAgentFolders(
+    environmentId,
+    descriptor?.capabilities.recentAgentFolders === true,
+  );
+  const [pickedPaths, setPickedPaths] = useState<ReadonlyArray<string>>([]);
+  const [chosenProject, setChosenProject] = useState<string | null>(null);
+  const projects = listStartProjects({
+    pickedPaths,
+    launchPath: config?.cwd ?? null,
+    projects: orderedProjects.filter((project) => project.environmentId === environmentId),
+    folders,
+    chosenKey: chosenProject,
+  });
+  const choice =
+    chosenProject === WITHOUT_PROJECT || projects.some(({ key }) => key === chosenProject)
+      ? chosenProject
+      : (projects[0]?.key ?? null);
+  if (choice !== null && choice !== chosenProject && isLoaded && !foldersLoading) {
+    // Kept from here on: a project that turns busy moves up the list, and the
+    // selection must not move with it.
+    setChosenProject(choice);
+  }
+  const project = projects.find(({ key }) => key === choice) ?? null;
+
+  // ── What the page shows ───────────────────────────────────────────
+  // Rows someone has used stay on screen while their agent is checked again.
+  const [hasActed, setHasActed] = useState(false);
+  const isLooking =
+    !isLoaded ||
+    (anyAgentReady ? foldersLoading : agentsStillChecking && !checksTimedOut && !hasActed);
+  const phase = isLooking ? "looking" : anyAgentReady ? "work" : "agents";
+  const [showAllAgents, setShowAllAgents] = useState(false);
+  const [signingIn, setSigningIn] = useState<ReadonlySet<ProviderDriverKind>>(new Set());
+  const reportSigningIn = useCallback((driverKind: ProviderDriverKind, isSigningIn: boolean) => {
+    setSigningIn((current) => {
+      const next = new Set(current);
+      if (isSigningIn) next.add(driverKind);
+      else next.delete(driverKind);
+      return next;
+    });
+    setHasActed(true);
+  }, []);
+  const startingAgents = phase === "agents" ? agentsToStartWith(agents) : [];
+  const listedAgents = showAllAgents
+    ? agents
+    : [
+        ...startingAgents,
+        // Whatever is under way or has a question to answer, beside the work too.
+        ...agents.filter(
+          (agent) =>
+            !startingAgents.includes(agent) &&
+            (signingIn.has(agent.driverKind) ||
+              pending.get(agent.driverKind) === "startingInstall" ||
+              agent.status.kind === "installing" ||
+              (agent.status.kind === "ready" && hasOpenSetupChoice(agent.snapshot))),
+        ),
+      ];
+  // A second account's question has no row above.
+  const otherQuestions = readyAgents.filter(
+    (entry) =>
+      hasOpenSetupChoice(entry.snapshot) &&
+      !listedAgents.some((listed) => listed.row.instanceId === entry.instanceId),
+  );
+  const primaryAgent =
+    phase === "agents" &&
+    signingIn.size + pending.size === 0 &&
+    !agents.some(({ status }) => status.kind === "installing")
+      ? (listedAgents.find((agent) => agent.status.kind === "needsSignIn") ??
+        listedAgents.find(hasSetupAction))
+      : undefined;
+
+  // ── Telemetry ─────────────────────────────────────────────────────
   const canRecord = descriptor?.capabilities.setupTelemetry === true;
   const record = useCallback(
     (event: SetupTelemetryEvent) => {
-      if (canRecord)
-        void readLocalApi()
-          ?.server.recordSetupEvent(event)
-          .catch(() => {});
+      if (!canRecord) return;
+      void readLocalApi()
+        ?.server.recordSetupEvent(event)
+        .catch(() => {});
     },
     [canRecord],
   );
-  const lastShown = useRef<SetupStep | null>(null);
+  const step = phase === "work" ? "folder" : "agents";
+  const stepsShown = useRef(new Set<typeof step>());
+  const anyProjectFound = projects.length > 0;
   useEffect(() => {
-    if (!canRecord || !scannedPicks || lastShown.current === step) return;
-    lastShown.current = step;
+    if (!canRecord || phase === "looking" || stepsShown.current.has(step)) return;
+    stepsShown.current.add(step);
     record({
       kind: "step_shown",
       step,
@@ -760,431 +241,204 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
       anyAgentFound,
       anyAgentReady,
       agentsStillChecking,
+      ...(step === "folder" ? { anyProjectFound } : {}),
     });
   }, [
-    record,
-    canRecord,
-    scannedPicks,
-    step,
-    isFirstRun,
+    agentsStillChecking,
     anyAgentFound,
     anyAgentReady,
-    agentsStillChecking,
+    anyProjectFound,
+    canRecord,
+    isFirstRun,
+    phase,
+    record,
+    step,
   ]);
 
-  const [showAll, setShowAll] = useState(false);
-  // Disabled agents only advertise install support after the first full check.
-  // Keep the click in memory so restoring setup never repeats an install.
-  const pendingInstall = useRef<ProviderDriverKind | null>(null);
-  useEffect(() => {
-    if (step !== "connect") return;
-    const timeout = window.setTimeout(() => {
-      pendingInstall.current = null;
-    }, 30_000);
-    return () => {
-      window.clearTimeout(timeout);
-      pendingInstall.current = null;
-    };
-  }, [step]);
-  useEffect(() => {
-    if (step !== "connect" || !pendingInstall.current) return;
-    const agent = agents.find((item) => item.driverKind === pendingInstall.current);
-    if (!agent) {
-      pendingInstall.current = null;
-      return;
-    }
-    // The first completed check can precede the install command.
-    if (
-      agent.status.kind === "checking" ||
-      agent.status.kind === "off" ||
-      (agent.status.kind === "notInstalled" && !agent.status.install)
-    )
-      return;
-    pendingInstall.current = null;
-    if (agent.status.kind === "notInstalled") {
-      void startProviderInstall({
-        instanceId: agent.row.instanceId,
-        driverKind: agent.driverKind,
-        displayName: agent.definition.label,
-      });
-    }
-  }, [agents, step]);
+  // ── The first message ─────────────────────────────────────────────
+  // Kept up here: the box goes away if the last ready agent signs out, and the
+  // words in it must not.
+  const [prompt, setPrompt] = useState("");
+  const [pickedAgent, setPickedAgent] = useState<ProviderInstanceId | null>(null);
+  const [starting, setStarting] = useState<FirstMessage | null>(null);
+  const savedSelection = config?.settings.newThreadModelSelection ?? null;
+  const lastSelection = lastUsedSelection();
+  const agent = chooseStartAgent({
+    ready: readyAgents,
+    picked: pickedAgent,
+    guesses: [
+      savedSelection?.instanceId,
+      lastSelection?.instanceId,
+      project?.history
+        ? defaultInstanceIdForDriver(ProviderDriverKind.make(project.history.agent))
+        : null,
+      fallbackNewThreadInstanceId(providers),
+    ],
+  });
+  const generalChatsProject = useStore((state) =>
+    selectGeneralChatsProjectForEnvironment(state, environmentId),
+  );
 
-  const leave = () => {
-    // "Set up later" ends the first run too, so its picks go with it.
-    if (environmentId) forgetPicks(environmentId);
-    if (gate === "pending") {
-      record({ kind: "dismissed", step });
-      dismissFirstRunSetup(environmentId);
-      void navigate({ to: "/", replace: true });
-      return;
-    }
-    navigateBack();
-  };
-
-  const togglePick = (driverKind: ProviderDriverKind) => {
-    if (!environmentId || !picks) return;
-    const next = new Set(picks);
-    if (next.has(driverKind)) next.delete(driverKind);
-    else next.add(driverKind);
-    updateProgress(environmentId, { picks: [...next].map(String) });
-  };
-
-  const continueFromAgents = async (install?: SetupAgent) => {
-    const selected = install ? new Set([install.driverKind]) : picks;
-    if (!selected?.size || saving) return;
-    const patch = buildProviderEnablementPatch({
-      settings,
-      changes: setupEnablementChanges(agents, selected),
-    });
-    setSaving(true);
+  const start = async (message: FirstMessage) => {
+    if (starting !== null || environmentId === null || config === null || agent === null) return;
+    setStarting(message);
     try {
-      if (Object.keys(patch).length > 0) {
-        await updateSettingsAndPersist(patch);
-      }
-      const next = stepAfterAgents(agents, selected);
-      pendingInstall.current = install?.driverKind ?? null;
-      goTo(next, { picks: [...selected].map(String), connectSkipped: next === "folder" });
+      const projectRef = project
+        ? await ensureProjectAtPath(environmentId, project.path)
+        : generalChatsProject
+          ? scopeProjectRef(environmentId, generalChatsProject.id)
+          : scopeGeneralChatsProjectRef(environmentId);
+      if (projectRef === null) return;
+      if (isFirstRun) turnOffMissingAgents(agents);
+      record({
+        kind: "finished",
+        isFirstRun,
+        destination: project ? "folder" : "general_chat",
+        connectSkipped: !stepsShown.current.has("agents"),
+        firstMessage: message.kind,
+        ...(message.kind === "suggestion" ? { suggestion: message.id } : {}),
+        ...(project ? { projectFrom: project.from } : {}),
+      });
+      // First, or the empty chat would be sent straight back here.
+      dismissFirstRunSetup(environmentId);
+      await handleNewThread(projectRef, {
+        replace: true,
+        modelSelection:
+          [savedSelection, lastSelection].find(
+            (selection) => selection?.instanceId === agent.instanceId,
+          ) ?? defaultModelSelectionFor(config, agent.instanceId),
+        ...(message.kind === "none"
+          ? {}
+          : { initialPrompt: message.text, sendInitialPrompt: true }),
+        ...(project ? {} : { branch: null, worktreePath: null, envMode: "local" }),
+      });
     } catch (error) {
       toastManager.add(
         failureNotice({
-          title: "Couldn't save your agents",
+          title: project ? "Couldn't start the thread" : "Couldn't start the chat",
           error,
         }),
       );
     } finally {
-      setSaving(false);
+      setStarting(null);
     }
   };
 
-  const finish = () => {
-    const projectRef = project
-      ? scopeProjectRef(project.environmentId, project.id)
-      : generalChatsRef;
-    if (!projectRef || !anyAgentReady || !environmentId) return;
-    record({
-      kind: "finished",
-      isFirstRun,
-      destination: project ? "folder" : "general_chat",
-      connectSkipped: progress.connectSkipped,
-    });
-    dismissFirstRunSetup(environmentId);
-    clearProgress(environmentId);
-    void handleNewThread(
-      projectRef,
-      project
-        ? { replace: true }
-        : {
-            branch: null,
-            worktreePath: null,
-            envMode: "local",
-            replace: true,
-          },
-    );
+  const choosePath = (path: string) => {
+    setPickedPaths((paths) => [path, ...paths.filter((other) => other !== path)]);
+    setChosenProject(normalizeProjectPathForComparison(path));
   };
 
-  const openFolderSelection = (event: MouseEvent<HTMLElement>, initialStep?: "create") => {
+  const openAddProjectDialog = (event: MouseEvent<HTMLElement>, step: "browse" | "create") => {
     openAddProject({
-      ...(initialStep ? { initialStep } : {}),
+      ...(step === "create" ? { initialStep: "create" } : { initialPath: "~/" }),
       selection: {
         ...(environmentId ? { environmentId } : {}),
         onProjectSelected: (selected) => {
-          if (!environmentId || selected.environmentId !== environmentId) return;
-          updateProgress(environmentId, { projectId: String(selected.projectId) });
+          if (selected.environmentId !== environmentId) return;
+          void waitForProjectInStore(selected, { timeoutMs: 10_000 }).then((added) => {
+            if (added) choosePath(added.cwd);
+          });
         },
       },
       returnFocus: event.currentTarget,
     });
   };
 
-  const chooseFolder = (event: MouseEvent<HTMLElement>) => {
-    openFolderSelection(event);
+  const openFolder = (event: MouseEvent<HTMLElement>) => {
+    const localApi = window.desktopBridge ? readLocalApi() : undefined;
+    if (!localApi) {
+      openAddProjectDialog(event, "browse");
+      return;
+    }
+    void localApi.dialogs.pickFolder().then(
+      (path) => {
+        if (path) choosePath(path);
+      },
+      (error: unknown) => {
+        toastManager.add(failureNotice({ title: "Couldn't open the folder picker", error }));
+      },
+    );
   };
 
-  const createNewProject = (event: MouseEvent<HTMLElement>) => {
-    openFolderSelection(event, "create");
+  const leave = () => {
+    if (!isFirstRun) {
+      navigateBack();
+      return;
+    }
+    record({ kind: "dismissed", step });
+    dismissFirstRunSetup(environmentId);
+    void navigate({ to: "/", replace: true });
   };
 
-  const pickedAgents = picks ? agents.filter((agent) => picks.has(agent.driverKind)) : [];
-  const readyPicks = picks ? countReadyPicks(agents, picks) : 0;
-  // After the short wait, agents still being checked start picked too. They
-  // are not "found" until their check says so.
-  const startPicked = agents.filter((agent) => frozenScanPicks?.has(agent.driverKind));
-  const stillLooking = startPicked.some((agent) => agent.status.kind === "checking");
-  const foundNames = startPicked
-    .filter((agent) => agent.status.kind !== "checking" && agent.status.kind !== "notInstalled")
-    .map((agent) => agent.definition.label);
+  const toggleAgents = {
+    "aria-expanded": showAllAgents,
+    onClick: () => setShowAllAgents((open) => !open),
+    children: !showAllAgents
+      ? "See all agents"
+      : startingAgents.length > 0
+        ? "Show fewer agents"
+        : "Hide agents",
+  };
 
-  let body: ReactNode;
-  let footer: ReactNode;
-  switch (step) {
-    case "agents": {
-      const quickAgents = quickInstallAgents(agents);
-      if (isFirstRun && !showAll && picks?.size === 0 && !anyAgentFound && quickAgents.length > 0) {
-        body = (
-          <>
-            <div className="flex flex-col items-center">
-              <ThreadlinesFigure compact />
-            </div>
-            <StepHeading
-              title="Install your first agent"
-              lede={`Choose one to get started on ${computerName}. You can add more later.`}
-            />
-            <div className="mt-6">
-              {quickAgents.map((agent) => {
-                const free = agent.driverKind === "opencode";
-                const name =
-                  agent.driverKind === "claudeAgent" ? "Claude Code" : agent.definition.label;
-                return (
-                  <AgentRow
-                    key={agent.driverKind}
-                    icon={<AgentIcon agent={agent} className="size-4" />}
-                    name={name}
-                    status={
-                      free
-                        ? "Free models need no account."
-                        : agent.driverKind === "codex"
-                          ? "Sign in with ChatGPT."
-                          : "Sign in with Claude."
-                    }
-                    actions={
-                      agent.status.kind === "notInstalled" && !agent.status.install ? (
-                        <OpenInSettingsButton agent={agent} label="Install guide" />
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant={free ? "default" : "outline"}
-                          disabled={saving}
-                          onClick={() => void continueFromAgents(agent)}
-                        >
-                          {free ? "Try free with OpenCode" : `Install ${name}`}
-                        </Button>
-                      )
-                    }
-                  />
-                );
-              })}
-            </div>
-          </>
-        );
-        footer = (
-          <Button variant="outline" disabled={saving} onClick={() => setShowAll(true)}>
-            See all agents
-          </Button>
-        );
-        break;
-      }
-      body = (
-        <>
-          <div className="flex flex-col items-center">
-            <ThreadlinesFigure compact />
-          </div>
-          <StepHeading
-            title="Which agents do you use?"
-            lede={
-              picks === null
-                ? `Looking for agents on ${computerName}…`
-                : isFirstRun
-                  ? stillLooking
-                    ? `Still looking for agents on ${computerName}. You can pick yours now.`
-                    : describeFoundAgents({ found: foundNames, computer: computerName })
-                  : `Picked agents are turned on for ${computerName}. Change the picks to turn agents on or off.`
-            }
-          />
-          <div className="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-            {agents.map((agent) => (
-              <AgentTile
-                key={agent.driverKind}
-                agent={agent}
-                picked={picks?.has(agent.driverKind) ?? false}
-                computer={computer}
-                onToggle={() => togglePick(agent.driverKind)}
-              />
-            ))}
-          </div>
-          <p className="mt-4 text-center text-xs text-muted-foreground/62">
-            {isFirstRun && foundNames.length === 0 && picks !== null && !stillLooking
-              ? "Not sure where to start? OpenCode's free models work without an account."
-              : "Agents you don't pick stay in Settings › Providers, ready to add later."}
-          </p>
-          <p className="mt-1.5 text-center text-xs text-muted-foreground/62">
-            Use a different agent?{" "}
-            <Link
-              to="/settings/providers"
-              search={{ section: "community" }}
-              className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            >
-              Browse community agents
-            </Link>
-          </p>
-        </>
-      );
-      footer = (
-        <>
-          <span className="text-[12.5px] text-muted-foreground/62">
-            {picks === null
-              ? "Looking…"
-              : picks.size === 0
-                ? "Pick at least one agent"
-                : `${picks.size} picked`}
-          </span>
-          <span className="flex-1" />
-          <Button
-            data-testid="setup-continue"
-            disabled={picks === null || picks.size === 0 || saving}
-            onClick={() => void continueFromAgents()}
-          >
-            {saving ? <LoaderIcon className="size-3.5 animate-spin" /> : null}
-            Continue
-          </Button>
-        </>
-      );
-      break;
+  let title: string;
+  let lede: ReactNode;
+  if (phase === "looking") {
+    title = "Checking your setup";
+    lede = `Looking for coding agents and projects on ${computerName}.`;
+  } else if (phase === "agents") {
+    const foundNames = agents.filter(agentFound).map(({ definition }) => definition.label);
+    if (foundNames.length === 0) {
+      title = "Add an agent to start";
+      lede = `Threadlines runs coding agents on ${computerName}. Start free, or install one you already use.`;
+    } else {
+      title = agents.some(({ status }) => status.kind === "needsSignIn")
+        ? "Sign in to start"
+        : "Get an agent ready";
+      lede =
+        foundNames.length === 1
+          ? `${foundNames[0]} is on ${computerName}.`
+          : `${joinNames(foundNames)} are on ${computerName}. One is enough.`;
     }
-    case "connect": {
-      body = (
-        <>
-          <StepHeading
-            title="Connect your agents"
-            lede="Install and sign in. Once one is ready you can keep going."
-          />
-          <div className="mt-6">
-            <SectionLabel
-              aside={`On ${computerName}`}
-            >{`${pickedAgents.length} picked`}</SectionLabel>
-            {pickedAgents.map((agent) => (
-              <SetupAgentRow
-                key={agent.driverKind}
-                agent={agent}
-                updateControls={updateRunner.controlsFor(agent.snapshot)}
-              />
-            ))}
-          </div>
-        </>
-      );
-      footer = (
-        <>
-          <Button variant="ghost" className="-ml-2.5" onClick={() => goTo("agents")}>
-            Back
-          </Button>
-          <span className="min-w-0 truncate text-[12.5px] text-muted-foreground/62">
-            {readyPicks === 0
-              ? "Get one agent ready to continue."
-              : readyPicks < pickedAgents.length
-                ? `${readyPicks} of ${pickedAgents.length} ready. You can finish the rest later in Settings.`
-                : pickedAgents.length === 1
-                  ? "Ready."
-                  : `All ${pickedAgents.length} ready.`}
-          </span>
-          <span className="flex-1" />
-          <Button
-            data-testid="setup-continue"
-            disabled={readyPicks === 0}
-            onClick={() => goTo("folder", { connectSkipped: false })}
-          >
-            Continue
-          </Button>
-        </>
-      );
-      break;
-    }
-    case "folder": {
-      body = (
-        <>
-          <StepHeading
-            title="Where do you want to work?"
-            lede="Choose a folder so your agent can read and edit files, or start in General chat without one."
-          />
-          <div className="mt-6">
-            <SectionLabel>Folder</SectionLabel>
-            {project ? (
-              <AgentRow
-                data-testid="setup-folder-row"
-                icon={<FolderIcon className="size-4 text-muted-foreground" aria-hidden />}
-                name={project.name}
-                status={isLaunchFolder ? "You started Threadlines from this folder." : project.cwd}
-                actions={
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="text-muted-foreground hover:text-foreground"
-                    onClick={chooseFolder}
-                  >
-                    Change
-                  </Button>
-                }
-              />
-            ) : (
-              <AgentRow
-                data-testid="setup-folder-row"
-                icon={<FolderIcon className="size-4 text-muted-foreground/55" aria-hidden />}
-                name="Project folder"
-                status="Open a project or create a folder."
-                wrapStatus
-                actions={
-                  <div className="flex flex-wrap items-center justify-end gap-1.5">
-                    <Button size="xs" variant="outline" onClick={createNewProject}>
-                      New project
-                    </Button>
-                    <Button size="xs" variant="outline" onClick={chooseFolder}>
-                      Choose a folder
-                    </Button>
-                  </div>
-                }
-              />
-            )}
-            <div className="mt-7">
-              <SectionLabel aside="GitHub is optional">Source control</SectionLabel>
-              <SourceControlRows environmentId={environmentId} />
-            </div>
-          </div>
-        </>
-      );
-      footer = (
-        <>
-          <Button
-            variant="ghost"
-            className="-ml-2.5"
-            onClick={() => goTo(progress.connectSkipped ? "agents" : "connect")}
-          >
-            Back
-          </Button>
-          <span className="min-w-0 truncate text-[12.5px] text-muted-foreground/62">
-            {!anyAgentReady ? "Go back to connect an agent." : null}
-          </span>
-          <span className="flex-1" />
-          <Button
-            data-testid="setup-start"
-            disabled={!anyAgentReady || !environmentId}
-            onClick={finish}
-          >
-            {project ? "Start first thread" : "Start in General chat"}
-          </Button>
-        </>
-      );
-      break;
-    }
+  } else {
+    const signedOut = agents
+      .filter(({ status }) => status.kind === "needsSignIn")
+      .map(({ definition }) => definition.label);
+    title =
+      choice === null
+        ? "Open a project to start"
+        : isFirstRun
+          ? "What should we work on first?"
+          : "What should we work on?";
+    lede = (
+      <>
+        {joinNames(readyAgents.map((entry) => entry.displayName))}{" "}
+        {readyAgents.length === 1 ? "is" : "are"} ready.{" "}
+        {choice === null
+          ? "Choose a folder with code you know. "
+          : signedOut.length > 0
+            ? `${joinNames(signedOut)} ${signedOut.length === 1 ? "isn't" : "aren't"} signed in. `
+            : null}
+        <button
+          type="button"
+          className="cursor-pointer rounded-xs text-foreground focus-ring hover:text-primary-readable"
+          {...toggleAgents}
+        />
+      </>
+    );
   }
 
   return (
     <div
       className="flex h-[calc(100dvh-var(--safe-area-top))] min-h-0 flex-col bg-background text-foreground"
       data-testid="agent-setup"
+      data-phase={phase}
     >
       <header className="drag-region relative flex h-[var(--workspace-topbar-height)] shrink-0 items-center gap-3 border-b border-border/60 pr-[var(--workspace-controls-right)] pl-[var(--workspace-controls-left)]">
         <span className="flex items-center gap-1.5 text-sm font-semibold tracking-tight">
           <ThreadlinesGlyph aria-hidden="true" className="h-3 w-auto shrink-0" />
           {APP_BASE_NAME}
         </span>
-        <div className="pointer-events-none absolute inset-x-0 hidden justify-center md:flex">
-          <div className="pointer-events-auto">
-            <StepIndicator
-              step={step}
-              connectSkipped={progress.connectSkipped}
-              onGoTo={(target) => goTo(target)}
-            />
-          </div>
-        </div>
         <span className="flex-1" />
         <Button
           size="xs"
@@ -1193,15 +447,95 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
           data-testid="setup-later"
           onClick={leave}
         >
-          {gate === "pending" ? "Set up later" : "Close"}
+          {isFirstRun ? "Set up later" : "Close"}
         </Button>
       </header>
-      <main className="window-gutters min-h-0 flex-1 overflow-y-auto pt-10 pb-8 [--side-gutter:--spacing(5)] sm:pt-12 sm:[--side-gutter:--spacing(10)]">
-        <div className="mx-auto w-full max-w-[42rem]">{body}</div>
+      <main className="window-gutters min-h-0 flex-1 overflow-y-auto pt-10 pb-10 [--side-gutter:--spacing(5)] sm:pt-12 sm:[--side-gutter:--spacing(10)]">
+        <div className="mx-auto w-full max-w-[42rem]">
+          {/* On a phone the projects and the message box need its room. */}
+          <div className={cn("flex flex-col items-center", phase === "work" && "max-sm:hidden")}>
+            <ThreadlinesFigure compact />
+          </div>
+          <PageHeading title={title} lede={lede} />
+          {phase === "looking" ? null : (
+            <>
+              {/* One place in both phases, so a sign-in under way keeps its row. */}
+              {listedAgents.length + otherQuestions.length > 0 ? (
+                <div className="mt-6" data-testid="setup-agents">
+                  {listedAgents.map((listed) => (
+                    <SetupAgentRow
+                      key={listed.driverKind}
+                      agent={listed}
+                      updateControls={updateRunner.controlsFor(listed.snapshot)}
+                      isPrimary={listed === primaryAgent}
+                      pendingStep={pending.get(listed.driverKind) ?? null}
+                      onInstall={(target) => {
+                        setHasActed(true);
+                        install(target);
+                      }}
+                      onTurnOn={(target) => {
+                        setHasActed(true);
+                        turnOn(target);
+                      }}
+                      onSigningIn={reportSigningIn}
+                    />
+                  ))}
+                  {otherQuestions.map((entry) => (
+                    <AgentQuestionRow key={entry.instanceId} entry={entry} />
+                  ))}
+                </div>
+              ) : null}
+              {phase === "agents" && checkingAgents.length > 0 ? (
+                <p className="mt-3 text-center text-xs text-muted-foreground">
+                  Still checking{" "}
+                  {joinNames(checkingAgents.map(({ definition }) => definition.label))}.
+                </p>
+              ) : null}
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 empty:hidden">
+                {phase === "agents" ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    {...toggleAgents}
+                  />
+                ) : null}
+                {showAllAgents ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    render={<Link to="/settings/providers" search={{ section: "community" }} />}
+                  >
+                    Browse community agents
+                  </Button>
+                ) : null}
+              </div>
+            </>
+          )}
+          {phase === "work" && agent ? (
+            <StartWork
+              projects={projects}
+              choice={choice}
+              onChoose={setChosenProject}
+              onOpenFolder={openFolder}
+              onNewProject={(event) => openAddProjectDialog(event, "create")}
+              agents={readyAgents}
+              agent={agent}
+              onChooseAgent={setPickedAgent}
+              blockedReason={
+                hasOpenSetupChoice(agent.snapshot)
+                  ? `First confirm "${DATA_SHARING_LABEL}" above.`
+                  : null
+              }
+              prompt={prompt}
+              onPromptChange={setPrompt}
+              starting={starting}
+              onStart={(message) => void start(message)}
+            />
+          ) : null}
+        </div>
       </main>
-      <footer className="window-gutters flex h-15 shrink-0 justify-center border-t border-border/60 [--side-gutter:--spacing(5)] sm:[--side-gutter:--spacing(10)]">
-        <div className="flex w-full max-w-[42rem] items-center gap-3">{footer}</div>
-      </footer>
     </div>
   );
 }

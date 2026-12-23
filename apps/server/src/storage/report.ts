@@ -94,6 +94,11 @@ export function fillRest(
   );
 }
 
+const buildFilesOf = (...described: ReadonlyArray<Described>) => {
+  const found = described.find((source) => source.worktreeBuildFiles)?.worktreeBuildFiles;
+  return found ? { worktreeBuildFiles: found } : {};
+};
+
 export function composeReport(input: {
   readonly scanId: string;
   readonly scannedAt: string;
@@ -140,6 +145,7 @@ export function composeReport(input: {
     items: input.described
       .flatMap((source) => source.items.map(({ item }) => item))
       .sort((left, right) => (right.bytes ?? 0) - (left.bytes ?? 0)),
+    ...buildFilesOf(...input.described),
   };
 }
 
@@ -171,6 +177,7 @@ export function replaceSource(
   });
   return {
     ...report,
+    ...buildFilesOf(described),
     categories: report.categories.flatMap((category): StorageCategory[] => {
       const lines = [
         ...category.lines.filter((line) => line.id !== REST && !input.lineIds.has(line.id)),

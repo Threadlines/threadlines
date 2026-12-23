@@ -55,6 +55,8 @@ export interface StorageJobsDeps {
   readonly onBattery: Effect.Effect<boolean>;
   /** Whether a folder is on the drive the report describes. */
   readonly onMainDrive: (path: string) => Effect.Effect<boolean>;
+  /** When automatic cleanup last took something, in epoch ms, which leaves the report behind. */
+  readonly sweptAtMs?: Effect.Effect<number | null>;
   readonly offerDrive: (
     drives: ReadonlyArray<StorageDrive>,
   ) => Effect.Effect<StorageDriveOffer | null>;
@@ -208,6 +210,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
     };
 
     const scanning = Effect.gen(function* () {
+      const scannedFromMs = yield* Clock.currentTimeMillis;
       let progressAt = 0;
       const collected = yield* Effect.forEach(
         deps.sources,
@@ -246,6 +249,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       yield* keepReport({
         version: 1,
         report,
+        scannedFromMs,
         sizes: Object.fromEntries([...sizes].map(([key, size]) => [key, withoutKey(size)])),
         ...indexOf(described),
       });
@@ -307,8 +311,13 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         ? (yield* Clock.currentTimeMillis) - Date.parse(report.scannedAt)
         : Number.POSITIVE_INFINITY;
       // Nobody noted what a clear got done that a restart cut short.
+      const sweptAtMs = deps.sweptAtMs ? yield* deps.sweptAtMs : null;
       const isUnsure =
         saved?.unsure === true ||
+        (report !== null &&
+          sweptAtMs !== null &&
+          // Also during the scan, which may have measured it before.
+          sweptAtMs > (saved?.scannedFromMs ?? Date.parse(report.scannedAt))) ||
         (report !== null &&
           job?.interrupted === true &&
           job.finishedAt !== null &&
@@ -436,6 +445,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
               partIds: picks.get(itemId) ?? null,
               paths: counted[itemId] ?? [],
               sizes: new Map(Object.entries(before.sizes)),
+              scannedFromMs: before.scannedFromMs ?? Date.parse(before.report.scannedAt),
               // Only for people watching, so it is not worth a write to disk.
               progress: (message) =>
                 change((state) =>
@@ -591,7 +601,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       cancelScan,
       run,
       useDrive,
-    } satisfies Omit<StorageInsightsShape, "movePictures">;
+    } satisfies Omit<StorageInsightsShape, "movePictures" | "lowSpace" | "markLowSpaceSeen">;
   });
 
 /** Saved under its key already. */

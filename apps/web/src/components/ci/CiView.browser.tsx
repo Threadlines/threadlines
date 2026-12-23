@@ -1,0 +1,309 @@
+import "../../index.css";
+
+import { CiServiceError, type CiRunsInput, type CiWorkflow } from "@threadlines/contracts";
+import { page, userEvent } from "vite-plus/test/browser";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { useComposerDraftStore } from "../../composerDraftStore";
+import {
+  ACCESS,
+  ago,
+  makeCiApi,
+  makeJob,
+  makeRun,
+  makeSteps,
+  PROJECT_ID,
+  renderCiView,
+  resetCiPage,
+} from "./CiView.browser-harness";
+
+const SELECTION = { host: "github.com", repository: "acme/app", runId: "1" };
+
+const RELEASE: CiWorkflow = {
+  id: "77",
+  name: "Desktop Release",
+  path: ".github/workflows/release.yml",
+  inputs: [
+    {
+      name: "channel",
+      description: "Channel",
+      type: "choice",
+      required: true,
+      defaultValue: "nightly",
+      options: ["nightly", "stable"],
+    },
+    {
+      name: "force",
+      description: "Start even when main has nothing new.",
+      type: "boolean",
+      required: false,
+      defaultValue: "false",
+      options: [],
+    },
+    {
+      name: "version",
+      description: null,
+      type: "string",
+      required: false,
+      defaultValue: "",
+      options: [],
+    },
+  ],
+};
+
+let rendered: Awaited<ReturnType<typeof renderCiView>> | null = null;
+
+describe("CiView", () => {
+  beforeEach(() => {
+    resetCiPage();
+  });
+
+  afterEach(async () => {
+    await rendered?.cleanup();
+    rendered = null;
+    resetCiPage();
+  });
+
+  it("shows a live run's step and the log of one that failed, as plain text", async () => {
+    const failed = makeJob({
+      id: "101",
+      name: "Checks",
+      status: "failure",
+      steps: makeSteps([
+        ["Set up job", 1],
+        ["Typecheck", 20, "failure"],
+        ["Build", 0, "skipped"],
+      ]),
+    });
+    const live = makeJob({
+      id: "102",
+      name: "Unit tests",
+      status: "running",
+      steps: makeSteps([
+        ["Set up job", 1],
+        ["Run the tests", 30, "running"],
+        ["Upload", 0, "queued"],
+      ]),
+    });
+    const lines = Array.from({ length: 40 }, (_, index) => ({ text: `line ${index + 1}` }));
+    const ci = makeCiApi({
+      run: vi.fn(async () => ({
+        access: ACCESS,
+        run: makeRun({ status: "running" }),
+        jobs: [failed, live],
+        readAt: ago(0),
+      })),
+      jobLog: vi.fn(async () => ({
+        lines: [...lines, { text: "<b>error</b> TS2304", level: "error" as const }],
+        omitted: 12,
+      })),
+    });
+    rendered = await renderCiView(ci, { selection: SELECTION });
+
+    await expect.element(page.getByText("Run the tests")).toBeVisible();
+    await expect.element(page.getByText("1 of 2 jobs done")).toBeVisible();
+    const log = page.getByTestId("ci-log");
+    await expect.element(log.getByText("<b>error</b> TS2304")).toBeVisible();
+    expect(ci.jobLog).toHaveBeenCalledTimes(1);
+    expect(ci.jobLog).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      host: "github.com",
+      repository: "acme/app",
+      runId: "1",
+      jobId: "101",
+      stepNumber: 2,
+      lines: 200,
+    });
+    // The end first; the rest, and then GitHub for what was left out, on request.
+    expect(log.getByText("line 20", { exact: true }).query()).toBeNull();
+    expect(page.getByText("Open log on GitHub").query()).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Show more" }));
+    await expect.element(log.getByText("line 20", { exact: true })).toBeInTheDocument();
+    await expect.element(page.getByText("Open log on GitHub")).toBeInTheDocument();
+  });
+
+  it("starts a workflow once with exactly what was chosen, and opens its run", async () => {
+    const started = makeRun({ id: "555", title: "Desktop Release nightly" });
+    const ci = makeCiApi({
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+      dispatch: vi.fn(async () => ({ runId: "555" })),
+      run: vi.fn(async () => ({
+        access: ACCESS,
+        run: started,
+        jobs: [makeJob()],
+        readAt: ago(0),
+      })),
+    });
+    rendered = await renderCiView(ci);
+
+    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
+    await userEvent.click(page.getByRole("checkbox", { name: "Force" }));
+    await userEvent.fill(page.getByRole("textbox", { name: "Branch" }), "release/2.0");
+    await userEvent.dblClick(page.getByRole("button", { name: "Run on release/2.0" }));
+
+    await expect
+      .element(page.getByRole("heading", { name: "Desktop Release nightly" }))
+      .toBeVisible();
+    expect(ci.dispatch).toHaveBeenCalledTimes(1);
+    expect(ci.dispatch).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      host: "github.com",
+      repository: "acme/app",
+      workflowId: "77",
+      ref: "release/2.0",
+      inputs: { channel: "nightly", force: "true" },
+    });
+  });
+
+  it("opens the run even when the form is edited while it starts", async () => {
+    let answer = (_: { runId: string }) => {};
+    const ci = makeCiApi({
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+      dispatch: vi.fn(() => new Promise<{ runId: string }>((resolve) => (answer = resolve))),
+      run: vi.fn(async () => ({
+        access: ACCESS,
+        run: makeRun({ id: "555", title: "Desktop Release nightly" }),
+        jobs: [makeJob()],
+        readAt: ago(0),
+      })),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
+    await userEvent.click(page.getByRole("button", { name: "Run on main" }));
+    await expect.element(page.getByRole("button", { name: "Starting…" })).toBeDisabled();
+    await userEvent.fill(page.getByRole("textbox", { name: "Version" }), "2.0.0");
+    answer({ runId: "555" });
+    await expect
+      .element(page.getByRole("heading", { name: "Desktop Release nightly" }))
+      .toBeVisible();
+  });
+
+  it("publishes a stable release only on a second, separate press", async () => {
+    const ci = makeCiApi({
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
+    await userEvent.click(page.getByRole("combobox", { name: "Channel" }));
+    await userEvent.click(page.getByRole("option", { name: "stable" }));
+
+    // A double tap only gets as far as the question.
+    await userEvent.dblClick(page.getByRole("button", { name: "Run on main" }));
+    const publish = page.getByRole("button", { name: "Publish stable release" });
+    await expect.element(publish).toBeVisible();
+    await expect
+      .element(page.getByText("This publishes a stable release to everyone."))
+      .toBeVisible();
+    expect(ci.dispatch).not.toHaveBeenCalled();
+
+    // Any change takes the question back.
+    await userEvent.fill(page.getByRole("textbox", { name: "Version" }), "2.0.0");
+    await expect.element(publish).not.toBeInTheDocument();
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 700));
+    await wait();
+    await userEvent.click(page.getByRole("button", { name: "Run on main" }));
+    await wait();
+    await userEvent.click(publish);
+    await expect.element(page.getByText("Desktop Release started.")).toBeVisible();
+    expect(ci.dispatch).toHaveBeenCalledTimes(1);
+    expect(ci.dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ref: "main",
+        inputs: { channel: "stable", force: "false", version: "2.0.0" },
+      }),
+    );
+  });
+
+  it("offers nothing that writes without write access", async () => {
+    const access = { ...ACCESS, canWrite: false };
+    const run = makeRun({ status: "failure" });
+    const ci = makeCiApi({
+      runs: vi.fn(async () => ({ access, runs: [run], hasMore: false, readAt: ago(0) })),
+      run: vi.fn(async () => ({
+        access,
+        run,
+        jobs: [makeJob({ status: "failure" })],
+        readAt: ago(0),
+      })),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByTestId("ci-run-row"));
+    await expect.element(page.getByRole("button", { name: "Fix with an agent" })).toBeVisible();
+    for (const name of [/^Re-run/u, /^Cancel/u, "Run a workflow"]) {
+      expect(page.getByRole("button", { name }).query()).toBeNull();
+    }
+  });
+
+  it("keeps saying a run is being cancelled until GitHub shows it", async () => {
+    let status: "running" | "cancelled" = "running";
+    const ci = makeCiApi({
+      run: vi.fn(async () => ({
+        access: ACCESS,
+        run: makeRun({ status }),
+        jobs: [makeJob({ status })],
+        readAt: ago(0),
+      })),
+    });
+    rendered = await renderCiView(ci, { selection: SELECTION });
+    await userEvent.click(page.getByRole("button", { name: "Cancel run" }));
+    await vi.waitFor(() => expect(ci.run).toHaveBeenCalledTimes(2));
+    await expect.element(page.getByRole("button", { name: "Cancelling…" })).toBeDisabled();
+    status = "cancelled";
+    await expect
+      .element(page.getByRole("button", { name: "Re-run all jobs" }), { timeout: 10_000 })
+      .toBeEnabled();
+    expect(ci.runAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the other repositories when one cannot be read", async () => {
+    const repository = (name: string) => ({
+      projectId: PROJECT_ID,
+      projectTitle: name,
+      provider: "github" as const,
+      host: "github.com",
+      repository: `acme/${name}`,
+    });
+    rendered = await renderCiView(
+      makeCiApi({
+        repositories: vi.fn(async () => ({
+          repositories: [repository("app"), repository("docs")],
+        })),
+        runs: vi.fn(async (input: CiRunsInput) => {
+          if (input.repository === "acme/docs") {
+            throw new CiServiceError({
+              operation: "runs",
+              detail: "GitHub Actions is turned off here.",
+              reason: "forbidden",
+            });
+          }
+          return { access: ACCESS, runs: [makeRun()], hasMore: false, readAt: ago(0) };
+        }),
+      }),
+    );
+    await expect.element(page.getByTestId("ci-run-row")).toBeVisible();
+    await expect
+      .element(page.getByTestId("ci-notice"))
+      .toMatchTextContent("Couldn't load docs: GitHub Actions is turned off here.");
+  });
+
+  it("drafts a failed run for an agent and sends nothing", async () => {
+    const run = makeRun({ status: "failure" });
+    const ci = makeCiApi({
+      run: vi.fn(async () => ({
+        access: ACCESS,
+        run,
+        jobs: [makeJob({ status: "failure", steps: makeSteps([["Typecheck", 20, "failure"]]) })],
+        readAt: ago(0),
+      })),
+      jobLog: vi.fn(async () => ({ lines: [{ text: "error TS2304" }], omitted: 0 })),
+    });
+    rendered = await renderCiView(ci, { selection: SELECTION });
+    await userEvent.click(page.getByRole("button", { name: "Fix with an agent" }));
+    await vi.waitFor(() => {
+      const prompts = Object.values(useComposerDraftStore.getState().draftsByThreadKey).map(
+        (draft) => draft.prompt,
+      );
+      expect(prompts.some((prompt) => prompt.includes("> error TS2304"))).toBe(true);
+    });
+  });
+});

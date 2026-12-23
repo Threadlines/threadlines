@@ -104,6 +104,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   setupTelemetry: Schema.optionalKey(Schema.Boolean),
   /** `server.recordSetupEvent` also takes the `first_chat_*` steps. */
   firstChatTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** The server accepts `server.recordWhatsNewEvent` for anonymous "What's new" counts. */
+  whatsNewTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** The server lists the folders its agents were used in (`server.listRecentAgentFolders`). */
+  recentAgentFolders: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`). */
@@ -159,6 +163,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectChecks: Schema.optionalKey(Schema.Boolean),
   /** The server reports what fills its disk and clears it (`storage.*`). */
   storageReport: Schema.optionalKey(Schema.Boolean),
+  /** The server says when a drive runs low (`storage.subscribeLowSpace`). */
+  lowSpaceWarnings: Schema.optionalKey(Schema.Boolean),
   /**
    * Worktrees have their own ports (`worktreeVariables`, `worktreePorts.inspect`),
    * and a project can have a script that runs before one is deleted
@@ -313,6 +319,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
   worktreeStorage: Schema.optionalKey(Schema.Boolean),
+  /** The server keeps to `worktreeBuildFilesLimitGb`. Clients hide the limit for others. */
+  worktreeBuildFilesLimit: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and
@@ -461,6 +469,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * Older servers omit it; clients skip polling Gitea-only workspaces for them.
    */
   issuesGitea: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The CI page, its failure alerts and the `ci.*` RPCs (docs/design/ci-page.md).
+   * Older servers omit it; clients then leave their repositories off the page
+   * and open a pull request's checks on the host as before.
+   */
+  ci: Schema.optionalKey(Schema.Boolean),
   /**
    * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
    * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.

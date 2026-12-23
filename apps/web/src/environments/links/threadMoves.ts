@@ -8,7 +8,11 @@ import type { EnvironmentId, ExecutionEnvironmentDescriptor } from "@threadlines
 import { useCallback } from "react";
 
 import type { WsRpcClient } from "../../rpc/wsRpcClient";
-import { isGeneralChatsThread, isMoveThreadsOffered, isThreadMoveOffered } from "../../threadMove";
+import {
+  isGeneralChatsThread,
+  isMoveThreadsOffered,
+  isThreadMoveOffered,
+} from "../../threadMoveStatus";
 import type { ThreadMoveStatus } from "../../types";
 import { usePrimaryEnvironmentDescriptor } from "../primary";
 import {

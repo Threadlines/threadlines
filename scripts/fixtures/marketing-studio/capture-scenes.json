@@ -222,8 +222,8 @@
       "project": "Orbit",
       "threadTitle": "Setup",
       "sourceControlOpen": false,
-      "expectedLabels": ["Which agents do you use?"],
-      "story": "The download page and README: first-run setup asking which agents you use, all nine ready."
+      "expectedLabels": ["What should we work on?"],
+      "story": "The download page and README: the start screen with every agent listed, all nine ready."
     },
     {
       "id": "still-setup",
@@ -237,8 +237,8 @@
       "project": "Orbit",
       "threadTitle": "Setup",
       "sourceControlOpen": false,
-      "expectedLabels": ["Which agents do you use?"],
-      "story": "The Antigravity and Pi pages: the same setup screen, with the cube in the open space beside the agents."
+      "expectedLabels": ["What should we work on?"],
+      "story": "The Antigravity and Pi pages: the same start screen, with the cube in the open space beside the agents."
     },
     {
       "id": "still-picker-claude",

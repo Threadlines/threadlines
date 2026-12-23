@@ -5,6 +5,8 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  type CiJobLog,
+  type CiRunDetail,
   type EnvironmentApi,
   type PullRequestActivity,
   type PullRequestComment,
@@ -38,6 +40,7 @@ import {
   receivePullRequestRecord,
   usePullRequestRecordsStore,
 } from "../../environments/pullRequests/pullRequestRecordsStore";
+import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime/catalog";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
 import { ComposerPullRequestRow, type ComposerPullRequest } from "../chat/ComposerPullRequestRow";
 import { pullRequestQueryKeys } from "../../lib/pullRequestsReactQuery";
@@ -798,6 +801,7 @@ async function renderPanel(
       input: PullRequestSetFileViewedInput,
     ) => Promise<PullRequestSetFileViewedResult>;
     readonly composerTarget?: ScopedThreadRef;
+    readonly ci?: Partial<EnvironmentApi["ci"]>;
   } = {},
 ) {
   const comment = vi.fn(async () => ({ url: null }));
@@ -819,6 +823,7 @@ async function renderPanel(
       })),
   );
   __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+    ci: options.ci ?? {},
     pullRequests: {
       detail: vi.fn(async () => ({ ...DETAIL, ...options.detail })),
       activity: vi.fn(async () => {
@@ -924,6 +929,130 @@ describe("PullRequestDetailPanel", () => {
     await expect.element(page.getByText("Looks good to me.")).toBeVisible();
 
     await rendered.cleanup();
+  });
+
+  function connectWithCi() {
+    useSavedEnvironmentRuntimeStore.getState().patch(ENVIRONMENT_ID, {
+      connectionState: "connected",
+      descriptor: {
+        environmentId: ENVIRONMENT_ID,
+        label: "This Mac",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "0.0.0-test",
+        capabilities: { repositoryIdentity: true, pullRequests: true, ci: true },
+      },
+    });
+  }
+
+  it("opens a failed Actions check on its step and log, in place", async () => {
+    connectWithCi();
+    const finished = {
+      status: "failure" as const,
+      startedAt: "2026-09-01T11:00:00Z",
+      completedAt: "2026-09-01T11:02:00Z",
+    };
+    const readRun = vi.fn(async (): Promise<CiRunDetail> => ({
+      access: { canWrite: true, canAdminister: true, defaultBranch: "main" },
+      run: {
+        id: "123",
+        attempt: 1,
+        number: 9,
+        title: "Read a pull request in the app",
+        workflowId: "7",
+        workflowName: "CI",
+        workflowPath: ".github/workflows/ci.yml",
+        event: "pull_request",
+        kind: "pull-request",
+        branch: "feature/pull-requests",
+        commitSha: "abc",
+        actor: null,
+        pullRequestNumber: 42,
+        createdAt: finished.startedAt,
+        updatedAt: finished.completedAt,
+        url: "https://github.com/threadlines/threadlines/actions/runs/123",
+        status: finished.status,
+        startedAt: finished.startedAt,
+      },
+      jobs: [
+        {
+          id: "456",
+          name: "lint",
+          url: null,
+          ...finished,
+          steps: [{ number: 4, name: "Run the linter", ...finished }],
+        },
+      ],
+      readAt: "2026-09-01T12:00:00Z",
+    }));
+    const readLog = vi.fn(async (): Promise<CiJobLog> => ({
+      lines: [{ text: "app.ts:3 <b>unused</b> variable", level: "error" }],
+      omitted: 0,
+    }));
+    const rendered = await renderPanel({
+      ci: { run: readRun, jobLog: readLog },
+      detail: {
+        host: "github.com",
+        checks: [
+          {
+            name: "lint",
+            status: "failure",
+            description: null,
+            url: "https://github.com/threadlines/threadlines/actions/runs/123/job/456?pr=42",
+          },
+          { name: "preview", status: "failure", description: null, url: "https://ci.example/9" },
+        ],
+      },
+    });
+    try {
+      const check = page.getByTestId("pull-request-check-steps");
+      await expect.element(check).toMatchTextContent(/lint/u);
+      // The other host's check has no steps to open, only its link.
+      expect(check.elements()).toHaveLength(1);
+      expect(readRun).not.toHaveBeenCalled();
+
+      await userEvent.click(check);
+      await expect.element(page.getByText("Run the linter")).toBeVisible();
+      await expect.element(page.getByText("app.ts:3 <b>unused</b> variable")).toBeVisible();
+      expect(readLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          repository: "threadlines/threadlines",
+          runId: "123",
+          jobId: "456",
+          stepNumber: 4,
+        }),
+      );
+
+      await userEvent.click(check);
+      expect(page.getByText("Run the linter").elements()).toHaveLength(0);
+    } finally {
+      await rendered.cleanup();
+      useSavedEnvironmentRuntimeStore.getState().clear(ENVIRONMENT_ID);
+    }
+  });
+
+  it("opens a Gitea check on its host: its steps can't be read here", async () => {
+    connectWithCi();
+    const rendered = await renderPanel({
+      detail: {
+        provider: "gitea",
+        host: "git.example",
+        checks: [
+          {
+            name: "lint",
+            status: "failure",
+            description: null,
+            url: "https://git.example/acme/app/actions/runs/123/jobs/4",
+          },
+        ],
+      },
+    });
+    try {
+      await expect.element(page.getByRole("button", { name: "Open lint" })).toBeVisible();
+      expect(page.getByTestId("pull-request-check-steps").elements()).toHaveLength(0);
+    } finally {
+      await rendered.cleanup();
+      useSavedEnvironmentRuntimeStore.getState().clear(ENVIRONMENT_ID);
+    }
   });
 
   it("renders the patch's files under the Code tab", async () => {

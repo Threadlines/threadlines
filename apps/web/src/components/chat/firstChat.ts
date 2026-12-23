@@ -38,6 +38,7 @@ const GENERAL_CHAT_PROMPTS: ReadonlyArray<StarterPrompt> = [
 const PROJECT_PROMPTS: ReadonlyArray<StarterPrompt> = [
   { id: "explain_project", text: "Explain this project" },
   { id: "review_recent_changes", text: "Review recent changes" },
+  { id: "find_small_bug", text: "Find a small bug and show me the fix" },
 ];
 
 export function starterPrompts(isGeneralChat: boolean): ReadonlyArray<StarterPrompt> {

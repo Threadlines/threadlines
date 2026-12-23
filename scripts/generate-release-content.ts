@@ -8,6 +8,9 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { CopilotClient, type CopilotClientOptions, type SessionConfig } from "@github/copilot-sdk";
+import { APP_COMMANDS } from "@threadlines/shared/appCommands";
+import { APP_PLACES } from "@threadlines/shared/appPlaces";
+import { formatShowMeTarget, parseShowMeTarget, SHOW_ME_DEMOS } from "@threadlines/shared/showMe";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import { resolvePreviousStableTag } from "./lib/release-tags.ts";
@@ -18,6 +21,8 @@ const DEFAULT_PR_BODY = "release-content-pr.md";
 const DEFAULT_POLICY_PATH = ".github/release-content-policy.yml";
 const MAX_SOCIAL_CHARACTERS = 280;
 const SOCIAL_BRAND_MARKER = "🧵";
+/** "What's new" leads with at most this many features. */
+const MAX_FEATURES = 3;
 
 export interface ReleaseEvidenceCommit {
   readonly hash: string;
@@ -27,9 +32,16 @@ export interface ReleaseEvidenceCommit {
   readonly paths: ReadonlyArray<string>;
 }
 
+export interface ReleaseSummaryFeature {
+  readonly title: string;
+  readonly description: string;
+  readonly showMe?: string;
+}
+
 export interface ReleaseSummaryItem {
   readonly title: string;
   readonly description: string;
+  readonly feature?: ReleaseSummaryFeature;
   readonly evidence: ReadonlyArray<string>;
 }
 
@@ -99,6 +111,16 @@ const releaseSummarySchema = {
         properties: {
           title: { type: "string", minLength: 1, maxLength: 70 },
           description: { type: "string", minLength: 1, maxLength: 420 },
+          feature: {
+            type: "object",
+            additionalProperties: false,
+            required: ["title", "description"],
+            properties: {
+              title: { type: "string", minLength: 1, maxLength: 60 },
+              description: { type: "string", minLength: 1, maxLength: 200 },
+              showMe: { type: "string" },
+            },
+          },
           evidence: {
             type: "array",
             minItems: 1,
@@ -281,6 +303,9 @@ function buildPrompt(input: GenerateReleaseContentInput): string {
     "- Write for a user reading their feed, not a developer reading a diff: say what the person can now do or what they will see on screen, in plain words. 'Warnings collapse into one slim row above the message box' beats 'Docked composer notices'.",
     "- Never use internal feature or component names in user-facing copy. If a name is unavoidable, describe how the thing looks or behaves instead.",
     "- Never use em dashes in any copy. Use a period, comma, colon, or parentheses.",
+    `- Give a 'feature' to the 1-${MAX_FEATURES} highlights that bring something new a person can go and try. Skip fixes, speedups, and changed defaults, and give none when the release has nothing to try. The app's What's new window leads with them.`,
+    "- A feature's title says what the person can do, starting with a verb, under 45 characters: 'Draw on a picture to show what you mean'. Its description is one or two short sentences on how to use it, under 160 characters.",
+    "- A feature's 'showMe' is where its button goes. Use exactly one entry from the Show me targets below, and only when that screen is where the feature is used or turned on. Leave it out otherwise.",
     "- The title must be a short release theme and must not repeat the product name or version.",
     "- The summary must be one complete sentence under 220 characters; never cut off a word or sentence to reach the limit.",
     `- The social post must begin exactly with 'Threadlines v${input.version} is out ${SOCIAL_BRAND_MARKER}', end exactly with 'Release notes: ${releaseUrl(input.repository, input.version)}' so X renders GitHub's release card, and remain at or below ${MAX_SOCIAL_CHARACTERS} Unicode characters.`,
@@ -292,6 +317,13 @@ function buildPrompt(input: GenerateReleaseContentInput): string {
     `Current ref: ${input.currentRef}`,
     `GitHub release: ${releaseUrl(input.repository, input.version)}`,
     `Marketing changelog: ${changelogUrl(input.version)}`,
+    "",
+    "Show me targets (JSON):",
+    JSON.stringify([
+      ...APP_PLACES.map(({ id }) => `place:${id}`),
+      ...Object.keys(APP_COMMANDS).map((id) => `command:${id}`),
+      ...SHOW_ME_DEMOS.map((id) => `demo:${id}`),
+    ]),
     "",
     "Release content policy (JSON):",
     JSON.stringify({ excludedTopics: input.excludedTopics ?? [] }),
@@ -331,6 +363,17 @@ function expectEvidence(value: unknown, name: string): ReadonlyArray<string> {
     throw new Error(`Expected ${name} to contain evidence hashes.`);
   }
   return value.map((entry, index) => expectString(entry, `${name}[${index}]`));
+}
+
+/** A drafted feature. A `showMe` the app doesn't have is dropped: the reviewer picks one, or the feature goes without its button. */
+function readFeature(value: unknown, name: string): ReleaseSummaryFeature {
+  const feature = expectRecord(value, name);
+  const target = typeof feature.showMe === "string" ? parseShowMeTarget(feature.showMe) : null;
+  return {
+    title: expectString(feature.title, `${name}.title`),
+    description: expectString(feature.description, `${name}.description`),
+    ...(target ? { showMe: formatShowMeTarget(target) } : {}),
+  };
 }
 
 function unicodeLength(value: string): number {
@@ -450,11 +493,16 @@ export function validateReleaseSummary(
     throw new Error("Release summary must contain no more than 6 smaller improvements.");
   }
 
+  let featureCount = 0;
   const highlights = record.highlights.map((entry, index) => {
     const item = expectRecord(entry, `highlights[${index}]`);
+    const hasFeature =
+      item.feature !== undefined && item.feature !== null && featureCount < MAX_FEATURES;
+    if (hasFeature) featureCount += 1;
     return {
       title: expectString(item.title, `highlights[${index}].title`),
       description: expectString(item.description, `highlights[${index}].description`),
+      ...(hasFeature ? { feature: readFeature(item.feature, `highlights[${index}].feature`) } : {}),
       evidence: expectEvidence(item.evidence, `highlights[${index}].evidence`),
     };
   });
@@ -478,9 +526,15 @@ export function validateReleaseSummary(
     title,
     expectString(record.summary, "summary"),
     social,
-    ...highlights.flatMap((item) => [item.title, item.description]),
+    ...highlights.flatMap((item) => [
+      item.title,
+      item.description,
+      ...(item.feature ? [item.feature.title, item.feature.description] : []),
+    ]),
     ...alsoImproved.map((item) => item.description),
   ]
+    // Extra spaces and line breaks don't show in the app or on the site.
+    .map((text) => text.replace(/\s+/g, " "))
     .join("\n")
     .toLocaleLowerCase();
   for (const topic of input.excludedTopics ?? []) {
@@ -644,6 +698,7 @@ export function renderDraftPrBody(
   draft: ReleaseSummaryDraft,
   input: Pick<GenerateReleaseContentInput, "repository" | "previousTag" | "currentRef">,
 ): string {
+  const features = draft.highlights.flatMap(({ feature }) => (feature ? [feature] : []));
   const lines = [
     `## Stable release content for v${draft.version}`,
     "",
@@ -663,6 +718,25 @@ export function renderDraftPrBody(
     "```text",
     draft.social,
     "```",
+    "",
+    "### What's new in the app",
+    "",
+    ...(features.length > 0
+      ? [
+          "The window people see after updating leads with these. Each is a `feature` on its highlight.",
+          "",
+          ...features.map(
+            (feature) =>
+              `- **${feature.title}** ${feature.description} ${
+                feature.showMe ? `"Show me" opens \`${feature.showMe}\`.` : 'No "Show me" button.'
+              }`,
+          ),
+          "",
+          `To add a clip, put a silent 16:9 MP4 of 5 to 10 seconds and a WebP poster in \`apps/marketing/public/changelog/v${draft.version}/\`, then set \`clip: { src, poster }\` on the feature. Without one it shows its text and button.`,
+        ]
+      : [
+          "No highlight is marked as a feature to try, so the window shows this release's notes as text. See `docs/release.md` to add one.",
+        ]),
     "",
     "### Evidence",
     "",
@@ -693,6 +767,7 @@ export function renderDraftPrBody(
     "",
     "- [ ] Claims match the linked commits",
     "- [ ] Changelog preview reads well on desktop and mobile",
+    '- [ ] Features to try are the right ones, and each "Show me" goes to the right place',
     "- [ ] X copy has the right emphasis and tone",
     "- [ ] Release date and links are correct",
     "",

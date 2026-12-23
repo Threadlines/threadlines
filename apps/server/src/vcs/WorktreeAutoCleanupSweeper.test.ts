@@ -50,11 +50,13 @@ import { TerminalManager, type TerminalManagerShape } from "../terminal/Services
 import { VerificationRunnerLive } from "../verification/VerificationRunner.ts";
 import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { BuildFilesLimit } from "../storage/BuildFilesLimit.ts";
 import { StandbyWorktreePool, type StandbyWorktreePoolShape } from "./StandbyWorktreePool.ts";
 import {
   WorktreeAutoCleanupSweeper,
   makeWorktreeAutoCleanupSweeperLive,
 } from "./WorktreeAutoCleanupSweeper.ts";
+import { WorktreeBuildFiles } from "./WorktreeBuildFiles.ts";
 import { WorktreeCleanupScriptsLive } from "./WorktreeCleanupScripts.ts";
 import {
   readWorktreeFolderIdentity,
@@ -252,6 +254,8 @@ function makeHarness(input: {
   readonly storage?: ServerSettings["worktreeStorageMode"];
   readonly rebuild?: boolean;
   readonly storageChecksPerSweep?: number;
+  /** Stand-ins for clearing in place, with one idle worktree. They note what they were asked. */
+  readonly inPlace?: { readonly limitGb: number; readonly asked: Array<string | number> };
   /** Runs while a removal waits for the thread's standby agents to close. */
   readonly onDiscardStandbys?: (settings: { worktreeRebuildDependencies: boolean }) => void;
   readonly deleteBranch?: boolean;
@@ -281,7 +285,41 @@ function makeHarness(input: {
     worktreeRebuildDependencies: input.rebuild ?? false,
     autoCleanupUnusedWorktreesDays: input.days ?? 7,
     autoCleanupUnusedWorktreesDeleteBranch: input.deleteBranch ?? false,
+    worktreeBuildFilesLimitGb: input.inPlace?.limitGb ?? 0,
   };
+  const { inPlace } = input;
+  const inPlaceLayer = inPlace
+    ? Layer.mergeAll(
+        Layer.mock(WorktreeBuildFiles)({
+          survey: () =>
+            Effect.succeed([
+              {
+                path: "/idle",
+                projectTitle: "Demo",
+                branch: null,
+                lastUsedMs: 0,
+                folders: [{ path: "/idle/target", kind: "build" }],
+                blocked: null,
+                keptFor: null,
+              },
+            ]),
+          clear: ({ path }) =>
+            Effect.sync(() => {
+              inPlace.asked.push(path);
+              return { status: "cleared", path, folders: [`${path}/target`] };
+            }),
+        }),
+        Layer.mock(BuildFilesLimit)({
+          apply: ({ limitBytes }) =>
+            limitBytes.pipe(
+              Effect.map((bytes) => {
+                inPlace.asked.push(bytes ?? "no limit");
+                return 1;
+              }),
+            ),
+        }),
+      )
+    : Layer.empty;
 
   const serverConfigLayer = ServerConfig.layerTest(
     input.baseDir,
@@ -373,6 +411,7 @@ function makeHarness(input: {
       ? { storageChecksPerSweep: input.storageChecksPerSweep }
       : {}),
   }).pipe(
+    Layer.provideMerge(inPlaceLayer),
     Layer.provideMerge(serverSettingsLayer),
     Layer.provideMerge(projectionLayer),
     Layer.provideMerge(gitWorkflowLayer),
@@ -846,6 +885,37 @@ describe("WorktreeAutoCleanupSweeper", () => {
     } finally {
       await runtime.dispose();
     }
+  });
+
+  it("keeps to the size limit with the cleanups off, and clears nothing in place without consent", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const sweep = async (
+      limitGb: number,
+      rebuild: boolean,
+      days: AutoCleanupUnusedWorktreesDays,
+    ) => {
+      const asked: Array<string | number> = [];
+      const runtime = makeHarness({
+        baseDir,
+        projects: [makeProject(repoRoot)],
+        days,
+        rebuild,
+        inPlace: { limitGb, asked },
+      });
+      try {
+        const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+        await runtime.runPromise(sweeper.sweepNow());
+        expect((await runtime.runPromise(sweeper.sweptAtMs)) !== null).toBe(asked.length > 0);
+        return asked;
+      } finally {
+        await runtime.dispose();
+      }
+    };
+    expect(await sweep(50, true, 0)).toEqual([50e9]);
+    expect(await sweep(50, true, 7)).toEqual(["/idle", 50e9]);
+    expect(await sweep(0, true, 7)).toEqual(["/idle"]);
+    expect(await sweep(0, true, 0)).toEqual([]);
+    expect(await sweep(50, false, 7)).toEqual([]);
   });
 
   it("removes old safe unused worktrees and optionally deletes shipped local branches", async () => {

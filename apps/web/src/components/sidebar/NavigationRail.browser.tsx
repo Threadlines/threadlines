@@ -3,6 +3,7 @@ import "../../index.css";
 import {
   EnvironmentId,
   ProjectId,
+  type CiFailure,
   type EnvironmentApi,
   type ExecutionEnvironmentDescriptor,
   type IssueListResult,
@@ -32,6 +33,7 @@ import {
   useIssuesUnreadStore,
   workspaceIssueContainerKey,
 } from "../../lib/issuesUnreadStore";
+import { useCiAlertsStore } from "../../lib/ciAlertsStore";
 import { useScheduledTasksStore } from "../../lib/scheduledTasksState";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { useStore } from "../../store";
@@ -49,6 +51,7 @@ const DESCRIPTOR: ExecutionEnvironmentDescriptor = {
     repositoryIdentity: true,
     pullRequests: true,
     issues: true,
+    ci: true,
     scheduledTasks: true,
   },
 };
@@ -146,6 +149,7 @@ function seedEnvironment(
 beforeEach(() => {
   resetAppAtomRegistryForTests();
   __resetIssuesUnreadStoreForTests();
+  useCiAlertsStore.setState({ failures: [], repositories: [] });
 });
 
 afterEach(async () => {
@@ -196,7 +200,7 @@ describe("NavigationRail and SidebarDestinationRow", () => {
     expect(issuesBtn.querySelector('[data-testid="rail-needs-you-badge"]')).toBeNull();
   });
 
-  it("wraps all 9 phone destinations cleanly within 288px without horizontal overflow or overlapping targets", async () => {
+  it("wraps all 10 phone destinations cleanly within 288px without horizontal overflow or overlapping targets", async () => {
     const issuesListMock = vi.fn();
     seedEnvironment(issuesListMock);
     await waitForProductionStyles();
@@ -233,7 +237,7 @@ describe("NavigationRail and SidebarDestinationRow", () => {
     const frame = document.querySelector('[data-testid="phone-sheet-frame"]')!;
     const frameRect = frame.getBoundingClientRect();
     const buttons = [...frame.querySelectorAll<HTMLElement>('[data-testid^="rail-"]')];
-    expect(buttons.length).toBe(9);
+    expect(buttons.length).toBe(10);
 
     const rowTops = new Set<number>();
     const rects = buttons.map((button) => {
@@ -424,5 +428,67 @@ describe("NavigationRail and SidebarDestinationRow", () => {
       }
     });
     await queryClient.cancelQueries();
+  });
+
+  it("puts CI after Issues, with a dot and a count in its name while failures are unseen", async () => {
+    seedEnvironment(vi.fn());
+    await waitForProductionStyles();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rootRoute = createRootRoute({
+      component: () => (
+        <SidebarProvider defaultOpen>
+          <NavigationRail />
+          <div style={{ width: "300px" }} className="bg-sidebar pt-2">
+            <SidebarDestinationRow />
+          </div>
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([
+        createRoute({ getParentRoute: () => rootRoute, path: "/" }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+    const buttons = () => [...document.querySelectorAll('[data-testid="rail-ci"]')];
+    const dots = () =>
+      document.querySelectorAll('[data-testid="rail-ci"] [data-testid="rail-unread-dot"]').length;
+    await vi.waitFor(() => expect(buttons()).toHaveLength(2));
+    const order = [
+      ...page.getByTestId("navigation-rail").element().querySelectorAll('[data-testid^="rail-"]'),
+    ].map((element) => element.getAttribute("data-testid"));
+    expect(order.indexOf("rail-ci")).toBe(order.indexOf("rail-issues") + 1);
+    expect(dots()).toBe(0);
+
+    const failure = { seen: false } as CiFailure;
+    useCiAlertsStore.setState({ failures: [failure, failure, { ...failure, seen: true }] });
+    await vi.waitFor(() => {
+      expect(dots()).toBe(2);
+      for (const button of buttons()) {
+        expect(button.getAttribute("aria-label")).toBe("CI, 2 unseen failures");
+      }
+    });
+
+    useCiAlertsStore.setState({ failures: [{ ...failure, seen: true }] });
+    await vi.waitFor(() => expect(dots()).toBe(0));
+
+    // An older server has no CI page.
+    useSavedEnvironmentRuntimeStore.setState((state) => ({
+      byId: {
+        [ENVIRONMENT_ID]: {
+          ...state.byId[ENVIRONMENT_ID]!,
+          descriptor: { ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, ci: false } },
+        },
+      },
+    }));
+    await vi.waitFor(() => expect(buttons()).toHaveLength(0));
   });
 });

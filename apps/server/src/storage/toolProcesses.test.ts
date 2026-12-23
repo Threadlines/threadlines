@@ -83,6 +83,23 @@ describe("runsFromFolder", () => {
         "win32",
       ),
     );
+    assert.isTrue(runsFromFolder([row("vite --root '/w/app' --x")], "/w/app", "darwin"));
+    for (const command of [
+      "NODE_PATH=/w/app:/other node x.js",
+      'sh -c "(cd /w/app)"',
+      'sh -c "cd /w/app; npm start"',
+      "watch /w/app,/other",
+    ]) {
+      assert.isTrue(runsFromFolder([row(command)], "/w/app", "darwin"), command);
+    }
+    for (const command of [
+      `node x.js ${JSON.stringify({ root: "C:\\Work\\José 1\\src" })}`,
+      "node --import file:///C:/Work/Jos%C3%A9%201/hook.mjs 100%",
+      "bash -c 'node /c/Work/José 1/server.js'",
+    ]) {
+      assert.isTrue(runsFromFolder([row(command)], "C:\\Work\\José 1", "win32"), command);
+    }
     assert.isFalse(runsFromFolder([row("ls /Users/me/.npmrc")], "/Users/me/.npm", "darwin"));
+    assert.isFalse(runsFromFolder([row("vite /w/app-2 /w/app.old")], "/w/app", "darwin"));
   });
 });

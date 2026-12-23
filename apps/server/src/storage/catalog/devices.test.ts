@@ -114,6 +114,7 @@ describe("Android", () => {
         partIds: null,
         paths: [],
         sizes,
+        scannedFromMs: 0,
         progress: () => Effect.void,
       })!;
       assert.strictEqual(cleared.status, "skipped");

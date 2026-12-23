@@ -50,9 +50,9 @@ const PROCESS_QUERY_TIMEOUT_MS = 15_000;
 const POSIX_PROCESS_QUERY_COMMAND = "pid=,ppid=,pgid=,stat=,pcpu=,rss=,etime=,time=,command=";
 /** Our own `ps` as it shows up in the process list it prints. */
 const POSIX_PROCESS_QUERY_PATTERN = new RegExp(
-  `(?:^|[/\\\\])ps\\s+-axo\\s+${POSIX_PROCESS_QUERY_COMMAND}`,
+  `(?:^|[/\\\\])ps\\s+-ax(?:ww)?o\\s+${POSIX_PROCESS_QUERY_COMMAND}`,
 );
-const PROCESS_QUERY_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const PROCESS_QUERY_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const PROCESS_SNAPSHOT_TTL_MS = 2_000;
 const PROCESS_SNAPSHOT_INITIAL_FAILURE_BACKOFF_MS = 2_000;
 const PROCESS_SNAPSHOT_MAX_FAILURE_BACKOFF_MS = 30_000;
@@ -509,6 +509,8 @@ interface ProcessOutput {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  /** `stdout` is only the start of what the command printed. */
+  readonly truncated: boolean;
 }
 
 const runProcess = Effect.fn("runProcess")(
@@ -516,6 +518,7 @@ const runProcess = Effect.fn("runProcess")(
     readonly command: string;
     readonly args: ReadonlyArray<string>;
     readonly errorMessage: string;
+    readonly env?: Record<string, string>;
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(
@@ -525,6 +528,7 @@ const runProcess = Effect.fn("runProcess")(
         hideWindowsConsole({
           cwd: process.cwd(),
           shell: false,
+          ...(input.env ? { env: input.env, extendEnv: true } : {}),
         }),
       ),
     );
@@ -549,6 +553,7 @@ const runProcess = Effect.fn("runProcess")(
       exitCode,
       stdout: stdout.text,
       stderr: stderr.text,
+      truncated: stdout.truncated,
     } satisfies ProcessOutput;
   },
   (effect, input) =>
@@ -576,12 +581,19 @@ function readPosixProcessRows(): Effect.Effect<
 > {
   return runProcess({
     command: "ps",
-    args: ["-axo", POSIX_PROCESS_QUERY_COMMAND],
+    // `ww`: with COLUMNS set, Linux cuts every line to that width.
+    args: ["-axwwo", POSIX_PROCESS_QUERY_COMMAND],
+    // Without a UTF-8 locale, ps replaces every letter that is not ASCII.
+    env: { LC_ALL: process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8" },
     errorMessage: "Failed to query process diagnostics.",
   }).pipe(
     Effect.flatMap((result) =>
-      result.exitCode !== 0
-        ? Effect.fail(toProcessDiagnosticsError(result.stderr.trim() || "ps failed."))
+      result.exitCode !== 0 || result.truncated
+        ? Effect.fail(
+            toProcessDiagnosticsError(
+              result.stderr.trim() || (result.truncated ? "ps printed too much." : "ps failed."),
+            ),
+          )
         : Effect.succeed(parsePosixProcessRows(result.stdout)),
     ),
   );
@@ -678,7 +690,9 @@ function buildWindowsAllProcessQueryCommand(): string {
   return [
     "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine,Status,WorkingSetSize -ErrorAction Stop | ForEach-Object {",
     "[pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; Status = $_.Status; WorkingSetSize = $_.WorkingSetSize }",
-    "} | ConvertTo-Json -Compress -Depth 3",
+    "} | ConvertTo-Json -Compress -Depth 3 |",
+    // The console's code page would garble every letter that is not ASCII.
+    "ForEach-Object { [regex]::Replace($_, '[^\\x00-\\x7F]', { '\\u{0:x4}' -f [int][char]$args[0].Value }) }",
   ].join(" ");
 }
 
@@ -720,7 +734,13 @@ export function readAllProcessRows(
   ProcessDiagnosticsError,
   ChildProcessSpawner.ChildProcessSpawner
 > {
-  return platform === "win32" ? readWindowsAllProcessRows() : readPosixProcessRows();
+  return (platform === "win32" ? readWindowsAllProcessRows() : readPosixProcessRows()).pipe(
+    // An answer that could not be parsed is empty too, and must not read as "nothing runs".
+    Effect.filterOrFail(
+      (rows) => rows.length > 0,
+      () => toProcessDiagnosticsError("The process query returned nothing."),
+    ),
+  );
 }
 
 function uniquePositivePorts(ports: ReadonlyArray<number>): number[] {

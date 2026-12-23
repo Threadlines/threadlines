@@ -39,6 +39,7 @@ import { makeRunTool } from "./catalog/tools.ts";
 import { worktreeSource } from "./catalog/worktrees.ts";
 import { isFitForWorktrees, offerFor, prepareFolder, roomierDrives } from "./driveOffer.ts";
 import { makeFolderClearing } from "./folderClearing.ts";
+import { LowSpaceWatch } from "./LowSpaceWatch.ts";
 import { onBattery } from "./onBattery.ts";
 import { makeRemoveWorker } from "./removeWorker.ts";
 import { makeSavedState } from "./savedState.ts";
@@ -51,6 +52,7 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const measure = yield* StorageMeasure;
+  const lowSpace = yield* LowSpaceWatch;
   const buildFiles = yield* WorktreeBuildFiles;
   const sweeper = yield* WorktreeAutoCleanupSweeper;
   const devices = yield* DeviceService;
@@ -152,11 +154,13 @@ const make = Effect.gen(function* () {
   const cacheDeps = { host, clearing, processes };
   const jobs = yield* makeStorageJobs({
     platform: host.platform,
-    measure,
+    // Every reading of the free space also says whether a drive runs low.
+    measure: { ...measure, drives: measure.drives.pipe(Effect.flatMap(lowSpace.take)) },
     saved: makeSavedState(folder),
     recover: clearing.recover,
     onBattery: onBattery({ platform: host.platform, run, ask }),
     onMainDrive,
+    sweptAtMs: sweeper.sweptAtMs,
     offerDrive: (drives) =>
       Effect.gen(function* () {
         if (host.platform !== "win32") return null;
@@ -267,6 +271,8 @@ const make = Effect.gen(function* () {
         ),
       ),
     movePictures: pictures.request,
+    lowSpace: lowSpace.changes,
+    markLowSpaceSeen: lowSpace.markSeen,
   });
 });
 

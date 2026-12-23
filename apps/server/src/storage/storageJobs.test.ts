@@ -11,6 +11,7 @@ import {
   type StorageSnapshot,
 } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -666,6 +667,26 @@ describe("opening the page", () => {
       assert.strictEqual(later.disk.scans, 1);
       yield* open;
       assert.strictEqual(later.disk.scans, 1);
+    }),
+  );
+
+  it.effect("scans again after automatic cleanup took something", () =>
+    Effect.gen(function* () {
+      let sweptAtMs: number | null = null;
+      const { jobs, disk, scanned, until } = yield* setUp([{ id: "npm", mb: 100 }], {
+        sweptAtMs: Effect.sync(() => sweptAtMs),
+      });
+      const { scanId } = yield* scanned;
+      const open = jobs.subscribe({ scanIfStale: true }).pipe(Stream.runHead);
+      yield* open;
+      assert.strictEqual(disk.scans, 1);
+      yield* TestClock.adjust("1 minute");
+      sweptAtMs = yield* Clock.currentTimeMillis;
+      yield* TestClock.adjust("1 minute");
+      yield* open;
+      yield* until(({ report, scan }) => scan === null && report?.scanId !== scanId);
+      yield* open;
+      assert.strictEqual(disk.scans, 2);
     }),
   );
 });

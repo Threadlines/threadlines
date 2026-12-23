@@ -6,6 +6,7 @@ import {
   openCodeBrowserServerName,
   openCodeDeviceServerName,
   openCodePagesServerName,
+  openCodeRuleEffect,
   openCodeRulesWithGrant,
   openCodeSessionRules,
   openCodeThreadToolKey,
@@ -82,6 +83,90 @@ describe("openCodeSessionRules", () => {
     ];
     expect(effect(fullAccess, "edit", ".opencode/plans/plan.md")).toBe("allow");
     expect(effect(fullAccess, "edit", "src/a.ts")).toBe("deny");
+  });
+
+  it("accepts edits but still asks about git's own folder, whose config can run programs", () => {
+    const rulesFor = (
+      agentRules: ReadonlyArray<OpenCodeRule>,
+      options: { readonly runsLookOnlyCommands?: boolean } = {},
+    ) => [
+      ...agentRules,
+      ...openCodeSessionRules({
+        runtimeMode: "auto-accept-edits",
+        agentRules,
+        toolKey: ownKey,
+        roomTools: false,
+        ...options,
+      }),
+    ];
+    // Where every command asks anyway (Windows, a server elsewhere), edits don't.
+    const everyCommandAsks = rulesFor(BUILD_AGENT, { runsLookOnlyCommands: false });
+    expect(effect(everyCommandAsks, "edit", ".git/config")).toBe("allow");
+    const build = rulesFor(BUILD_AGENT);
+    expect(effect(build, "edit", "src/a.ts")).toBe("allow");
+    for (const path of [".git", ".git/config", ".git/hooks/pre-commit", "sub/.git/config"]) {
+      expect(effect(build, "edit", path)).toBe("ask");
+    }
+    expect(effect(build, "edit", ".gitignore")).toBe("allow");
+    // The plan agent's exception for its plan files stays without a question.
+    expect(effect(rulesFor(PLAN_AGENT), "edit", ".opencode/plans/plan.md")).toBe("allow");
+
+    // An agent that denies first and then allows edits doesn't allow these.
+    const denyFirst = rulesFor([
+      { action: "*", resource: "*", effect: "deny" },
+      { action: "edit", resource: "*", effect: "allow" },
+      { action: "edit", resource: ".git/hooks/*", effect: "deny" },
+    ]);
+    expect(effect(denyFirst, "edit", "src/a.ts")).toBe("allow");
+    expect(effect(denyFirst, "edit", ".git/config")).toBe("ask");
+    expect(effect(denyFirst, "edit", ".git/hooks/pre-commit")).toBe("deny");
+    const oneFolder = rulesFor([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "edit", resource: "sub/*", effect: "allow" },
+    ]);
+    expect(effect(oneFolder, "edit", "sub/a.ts")).toBe("allow");
+    expect(effect(oneFolder, "edit", "sub/.git/config")).toBe("ask");
+    expect(effect(oneFolder, "edit", ".git/config")).toBe("deny");
+    const noConfigs = rulesFor([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "edit", resource: "*/config", effect: "deny" },
+    ]);
+    expect(effect(noConfigs, "edit", ".git/config")).toBe("deny");
+    expect(effect(noConfigs, "edit", ".git/hooks/pre-commit")).toBe("ask");
+    // A deny that reaches past git's folder keeps its exceptions there.
+    const withExceptions = rulesFor([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "edit", resource: ".git*", effect: "deny" },
+      { action: "edit", resource: ".gitignore", effect: "allow" },
+      { action: "edit", resource: "*.md", effect: "allow" },
+    ]);
+    expect(effect(withExceptions, "edit", ".gitignore")).toBe("allow");
+    expect(effect(withExceptions, "edit", ".github/README.md")).toBe("allow");
+    expect(effect(withExceptions, "edit", ".github/ci.yml")).toBe("deny");
+    expect(effect(withExceptions, "edit", ".git/config")).toBe("deny");
+    expect(effect(withExceptions, "edit", ".git/notes.md")).toBe("ask");
+  });
+
+  it("reads rules the way OpenCode does", () => {
+    const rules: ReadonlyArray<OpenCodeRule> = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "shell", resource: "git log *", effect: "ask" },
+      { action: "read", resource: "*.env", effect: "ask" },
+    ];
+    expect(openCodeRuleEffect(rules, "shell", "git log")).toBe("ask");
+    expect(openCodeRuleEffect(rules, "shell", "git log -5")).toBe("ask");
+    expect(openCodeRuleEffect(rules, "shell", "git status")).toBe("allow");
+    // macOS opens .ENV as .env, so the rule for one covers the other.
+    expect(openCodeRuleEffect(rules, "read", ".ENV", "darwin")).toBe("ask");
+    expect(openCodeRuleEffect(rules, "read", ".ENV", "linux")).toBe("allow");
+    expect(openCodeRuleEffect([], "shell", "ls")).toBe("ask");
+    // A `?` covers a real `*` too: this is a command, not a rule.
+    const oneLetter: ReadonlyArray<OpenCodeRule> = [
+      { action: "shell", resource: "*", effect: "allow" },
+      { action: "shell", resource: "ls ?", effect: "ask" },
+    ];
+    expect(openCodeRuleEffect(oneLetter, "shell", "ls *")).toBe("ask");
   });
 
   it("lets a session reach only its own thread's tools", () => {

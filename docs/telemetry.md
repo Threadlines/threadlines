@@ -28,22 +28,34 @@ Threadlines sends product and reliability events such as:
   startup check timed out. Community agents are answered together, as whether
   any of them is, without saying which. This is sent once the startup checks
   finish and again when an answer changes;
-- which setup step you see (`setup.step_shown`). We record the step
-  (`agents`, `connect`, or `folder`), whether this is the first run, whether
-  we found any agents, whether any are ready and whether some were still being
-  checked. When you finish
-  (`setup.finished`), we record whether this is the first run (`isFirstRun`),
-  whether you chose `folder` or `general_chat` and whether you skipped Connect.
-  When you click "Set up later" (`setup.dismissed`), we record the step.
-  These events exclude folder paths, repository names, accounts and free text;
+- what the start screen shows you (`setup.step_shown`): `agents` until an agent
+  is ready, then `folder` (projects and the first message). With it: whether this
+  is the first run, whether we found any agents, whether any are ready, whether
+  some were still being checked, and, on `folder`, whether there was a project to
+  pick. When you start a thread or chat from it (`setup.finished`), we record
+  whether this is the first run (`isFirstRun`), whether you chose `folder` or
+  `general_chat`, whether an agent was ready from the start (`connectSkipped`),
+  how you started (`suggestion`, `typed` or `none`), which suggestion you picked,
+  if any, and where a chosen project came from (`launch_folder`, `threadlines`,
+  `agent_history` or `picked`). When you click "Set up later"
+  (`setup.dismissed`), we record whether you were on `agents` or `folder`. These
+  events exclude folder paths, project names, accounts and anything you typed.
+  Recent projects from Claude Code and Codex history are read on your computer
+  and are not sent;
 - how far you get in your first chat, until you have sent one message: that it
   was shown (`first_chat.shown`, with `folder` or `general_chat` and whether an
   agent was `ready`, still `checking`, or `none`), that you started typing
-  (`first_chat.typing_started`), which of the four suggested messages you
+  (`first_chat.typing_started`), which suggested message you
   clicked (`first_chat.suggestion_clicked`), that a message was held because its
   agent isn't installed or signed in, and whether another agent was ready
   (`first_chat.message_held`), and that a message couldn't be sent
   (`first_chat.message_failed`). Never what you typed or the error text;
+- What's new: when the notice after an update is shown
+  (`whats_new.notice_shown`), when the What's new window opens
+  (`whats_new.opened`) and from where (`notice`, `settings`,
+  `command_palette` or `menu`), and when "Show me" is clicked on a feature
+  (`whats_new.show_me_clicked`), with the release and the name of the page,
+  command or demo it opens, from the app's own list;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with
@@ -164,7 +176,9 @@ Threadlines sends product and reliability events such as:
   otherwise from the error's wording. Only the category is sent;
 - explicit thread fork events with source/target agent kinds (never custom
   account names), sanitized source/target model values, and context counts;
-- provider approval/request responses;
+- when an agent asks for your approval, with the agent kind and the type of
+  request (such as a command or a file change, never what it is), and how you
+  answer;
 - once a day, how many calls agents running outside Threadlines (local or
   always-on assistants over the relay) made to each of their tools, by the
   tool, door (`local` or `assistant`), and how it answered (started, busy,

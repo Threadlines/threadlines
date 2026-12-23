@@ -102,7 +102,7 @@ import {
   sumTurnDiffStats,
 } from "./sessionShellLogic";
 import { getThreadFromEnvironmentState, invalidateThreadDerivationCache } from "./threadDerivation";
-import { threadMoveStatus } from "./threadMove";
+import { threadMoveStatus } from "./threadMoveStatus";
 import {
   movedFromAfter,
   nextThreadMoveState,

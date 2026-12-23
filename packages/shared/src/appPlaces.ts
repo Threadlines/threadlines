@@ -704,6 +704,25 @@ const PAGES = [
       "codeberg",
     ],
   },
+  {
+    id: "ci",
+    kind: "page",
+    title: "CI",
+    about:
+      "GitHub Actions runs across projects, with live steps and the logs of finished ones. Starts workflows, cancels and re-runs runs, and has each repository's switch for failure alerts.",
+    route: { to: "/ci" },
+    keywords: [
+      "github actions",
+      "actions",
+      "workflow",
+      "build",
+      "run",
+      "nightly",
+      "release",
+      "failed",
+      "failure alerts",
+    ],
+  },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 
 // ----- sections --------------------------------------------------------------------
@@ -1380,7 +1399,8 @@ const ROWS = [
     kind: "row",
     parent: "general.alerts",
     title: "Needs you",
-    about: "An approval, a question, a plan to review or a settings change.",
+    about:
+      "An approval, a question, a plan to review, a settings change or a computer low on disk space.",
     keywords: ["approval", "question", "notifications"],
     scope: "device",
     edit: editableAlert("needs_you"),
@@ -1402,7 +1422,7 @@ const ROWS = [
     kind: "row",
     parent: "general.alerts",
     title: "Failed",
-    about: "A turn stopped with an error, or couldn't start.",
+    about: "A turn stopped with an error or couldn't start, or a watched CI run failed.",
     keywords: ["error", "notifications"],
     scope: "device",
     edit: editableAlert("failed"),
@@ -2520,6 +2540,23 @@ const ROWS = [
       "Also clean up worktrees that still hold packages, build files or tool caches. Worktrees with any other ignored file, such as .env, are kept. While an automatic cleanup is on, worktrees that stay lose only those folders after 7 idle days, unless they have uncommitted work.",
     keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
     value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.buildFilesLimit",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Size limit for packages and build files",
+    about:
+      "When packages and build files in all worktrees together pass this size, the worktrees used longest ago lose theirs first. Any in use, used in the last 24 hours or with uncommitted work keep theirs. Runs even when the automatic cleanups are off.",
+    keywords: ["limit", "size", "node_modules", "worktree", "storage", "disk space", "GB"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        settings.worktreeBuildFilesLimitGb === 0
+          ? "No limit"
+          : `${settings.worktreeBuildFilesLimitGb} GB`,
+    },
     widensAgents: true,
   },
   {

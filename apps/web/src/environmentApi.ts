@@ -237,6 +237,16 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       jiraSaveCredentials: rpcClient.issues.jiraSaveCredentials,
       jiraClearCredentials: rpcClient.issues.jiraClearCredentials,
     },
+    ci: {
+      repositories: rpcClient.ci.repositories,
+      runs: rpcClient.ci.runs,
+      run: rpcClient.ci.run,
+      jobLog: rpcClient.ci.jobLog,
+      workflows: rpcClient.ci.workflows,
+      dispatch: rpcClient.ci.dispatch,
+      runAction: rpcClient.ci.runAction,
+      updateAlerts: rpcClient.ci.updateAlerts,
+    },
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       warmUpTurn: rpcClient.orchestration.warmUpTurn,

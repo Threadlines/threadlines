@@ -1396,6 +1396,102 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("runs commands that only look around in Auto-accept edits, and asks about the rest", () =>
+    Effect.gen(function* () {
+      const permissions = [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "read", resource: "*.env", effect: "ask" },
+        { action: "shell", resource: "du *", effect: "ask" },
+      ];
+      let updateArrives = Promise.resolve();
+      const { adapter, calls, send, next, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => ({ data: [{ id: "build", mode: "primary", permissions }] }),
+        "session.update": () => updateArrives,
+      });
+      mkdirSync(join(cwd, ".git"));
+      writeFileSync(join(cwd, ".git", "config"), "");
+      let asks = 0;
+      const ask = (
+        input: Record<string, unknown> | undefined,
+        resources = [String(input?.command)],
+      ) =>
+        Effect.gen(function* () {
+          asks += 1;
+          const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: `call_${asks}` };
+          if (input) {
+            yield* send("session.tool.input.started", { ...call, name: "shell" });
+            yield* send("session.tool.called", { ...call, input, executed: false });
+          }
+          yield* send("permission.asked", {
+            id: `per_${asks}`,
+            sessionID: ROOT,
+            action: "shell",
+            resources,
+            save: [],
+            source: { type: "tool", messageID: "msg_a", id: call.id },
+          });
+          yield* Effect.sleep(Duration.millis(40));
+          return calls.some(
+            ({ method, input: reply }) =>
+              method === "permission.reply" &&
+              (reply as { requestID: string }).requestID === `per_${asks}` &&
+              (reply as { decision: string }).decision === "once",
+          )
+            ? "ran"
+            : "asked";
+        });
+
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+      // OpenCode sends this as a session starts, and the rules are then read again.
+      yield* send("agent.updated", {});
+      expect(yield* ask({ command: "ls -la", description: "List files" })).toBe("ran");
+      expect(yield* ask({ command: "git status --short" })).toBe("ran");
+
+      expect(yield* ask({ command: "npm install" })).toBe("asked");
+      yield* next((event) => event.type === "request.opened");
+      // OpenCode's ask leaves the export out; the call has it.
+      expect(yield* ask({ command: "export PATH=.; ls" }, ["ls"])).toBe("asked");
+      // The user's own rules still ask, for a command and for a file.
+      expect(yield* ask({ command: "du -sh ." })).toBe("asked");
+      expect(yield* ask({ command: "cat .env" })).toBe("asked");
+      expect(yield* ask({ command: "ls", workdir: "/" })).toBe("asked");
+      expect(yield* ask({ command: "ls", background: true })).toBe("asked");
+      // A call the adapter never saw can't be judged.
+      expect(yield* ask(undefined, ["ls"])).toBe("asked");
+
+      // While OpenCode takes new rules, what the agent may edit isn't known.
+      let updateArrived = () => {};
+      updateArrives = new Promise((resolve) => (updateArrived = resolve));
+      permissions.push({ action: "shell", resource: "rm *", effect: "deny" });
+      yield* send("agent.updated", {});
+      expect(yield* ask({ command: "git status" })).toBe("asked");
+      expect(yield* ask({ command: "ls" })).toBe("ran");
+      updateArrived();
+      yield* Effect.sleep(Duration.millis(20));
+      expect(yield* ask({ command: "git status" })).toBe("ran");
+
+      // Once the agent may edit .git, it could have git run a program of its own.
+      yield* send("permission.asked", {
+        id: "per_git",
+        sessionID: ROOT,
+        action: "edit",
+        resources: [".git"],
+        save: [],
+      });
+      const gitEdit = yield* next(
+        (event) =>
+          event.type === "request.opened" && event.payload.requestType === "file_change_approval",
+      );
+      yield* adapter.respondToRequest(threadId, gitEdit.requestId as never, "acceptForSession");
+      expect(yield* ask({ command: "git status" })).toBe("asked");
+      expect(yield* ask({ command: "ls" })).toBe("ran");
+
+      yield* adapter.stopSession(threadId);
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+      expect(yield* ask({ command: "ls -la" })).toBe("asked");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("ignores a stop meant for a turn that already ended", () =>
     Effect.gen(function* () {
       const { adapter, calls, threadId, cwd } = yield* harness;

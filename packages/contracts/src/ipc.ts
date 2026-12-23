@@ -1,4 +1,6 @@
+import type { RecentAgentFoldersResult } from "./recentAgentFolders.ts";
 import type { SetupTelemetryEvent } from "./setupTelemetry.ts";
+import type { WhatsNewTelemetryEvent } from "./whatsNewTelemetry.ts";
 import type { FleetUpdateRequest, FleetUpdateStatus } from "./fleetUpdates.ts";
 import type {
   VcsSwitchRefInput,
@@ -99,6 +101,22 @@ import type {
   JiraCredentialsClearInput,
   JiraCredentialsSaveInput,
 } from "./issue.ts";
+import type {
+  CiAlertsSnapshot,
+  CiAlertsUpdateInput,
+  CiDispatchInput,
+  CiDispatchResult,
+  CiJobLog,
+  CiJobLogInput,
+  CiRepositoriesResult,
+  CiRunActionInput,
+  CiRunDetail,
+  CiRunInput,
+  CiRunsInput,
+  CiRunsResult,
+  CiWorkflowsInput,
+  CiWorkflowsResult,
+} from "./ci.ts";
 import type {
   PullRequestActionInput,
   PullRequestActionResult,
@@ -2380,6 +2398,9 @@ export interface LocalApi {
     /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
     starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
     recordSetupEvent: (input: SetupTelemetryEvent) => Promise<void>;
+    recordWhatsNewEvent: (input: WhatsNewTelemetryEvent) => Promise<void>;
+    /** Folders the owner has worked in with Claude and Codex on this computer, newest first. */
+    listRecentAgentFolders: () => Promise<RecentAgentFoldersResult>;
     /** Records an anonymous GitHub star prompt or external support link click. */
     recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (
@@ -2895,6 +2916,16 @@ export interface EnvironmentApi {
     jiraStatus: () => Promise<JiraAuthStatusResult>;
     jiraSaveCredentials: (input: JiraCredentialsSaveInput) => Promise<JiraAuthStatusResult>;
     jiraClearCredentials: (input: JiraCredentialsClearInput) => Promise<JiraAuthStatusResult>;
+  };
+  ci: {
+    repositories: () => Promise<CiRepositoriesResult>;
+    runs: (input: CiRunsInput) => Promise<CiRunsResult>;
+    run: (input: CiRunInput) => Promise<CiRunDetail>;
+    jobLog: (input: CiJobLogInput) => Promise<CiJobLog>;
+    workflows: (input: CiWorkflowsInput) => Promise<CiWorkflowsResult>;
+    dispatch: (input: CiDispatchInput) => Promise<CiDispatchResult>;
+    runAction: (input: CiRunActionInput) => Promise<void>;
+    updateAlerts: (input: CiAlertsUpdateInput) => Promise<CiAlertsSnapshot>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;

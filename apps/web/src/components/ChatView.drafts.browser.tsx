@@ -277,6 +277,47 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
+  it("sends the start screen's first message once, to the agent picked there", async () => {
+    await using mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      initialPath: "/setup",
+      snapshot: createDraftOnlySnapshot(),
+      configureFixture: (fixture) => {
+        const codex = fixture.serverConfig.providers[0]!;
+        fixture.serverConfig = {
+          ...fixture.serverConfig,
+          providers: [
+            codex,
+            {
+              ...codex,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+            },
+          ],
+        };
+      },
+    });
+    await page.getByRole("combobox", { name: "Agent" }).click();
+    await page.getByRole("option", { name: "Claude" }).click();
+    await page.getByRole("textbox", { name: "Your first message" }).fill("Fix the login page");
+    await userEvent.keyboard("{Enter}");
+
+    await waitForComposerEditor();
+    const turns = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+    await vi.waitFor(() =>
+      expect(turns()).toMatchObject([
+        {
+          message: { text: "Fix the login page" },
+          modelSelection: { instanceId: "claudeAgent" },
+          bootstrap: { createThread: { projectId: PROJECT_ID } },
+        },
+      ]),
+    );
+    expect(mounted.router.state.location.pathname).not.toBe("/setup");
+    await waitForLayout();
+    expect(turns()).toHaveLength(1);
+  });
+
   it("canonicalizes promoted draft threads to the server thread route", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

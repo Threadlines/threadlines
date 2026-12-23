@@ -883,6 +883,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           });
           return;
         }
+        // With "provider.request.responded": a chat left waiting for an answer.
+        case "request.opened": {
+          yield* analytics.record("provider.request.opened", {
+            ...analyticsAgentProperties({
+              provider: event.provider,
+              communityAgentId: yield* communityAgentIdOf(event.providerInstanceId),
+            }),
+            requestType: event.payload.requestType,
+          });
+          return;
+        }
         case "session.exited": {
           if (event.payload.resendTurn === undefined) return;
           yield* analytics.record("provider.turn.resent", {

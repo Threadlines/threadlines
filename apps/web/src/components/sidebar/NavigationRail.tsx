@@ -11,6 +11,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useGeneralChatsInThreads } from "../chats/generalChatsPlacement";
 import { startNewThreadFromContext } from "../../lib/chatThreadActions";
+import { useCiAvailable, useUnseenCiFailureCount } from "../../lib/ciAlertsStore";
 import { useIssueEnvironments, useWorkspaceIssuesUnread } from "../../lib/issuesReactQuery";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
@@ -79,8 +80,8 @@ export interface NavigationDestination {
   readonly needsYou: number;
   /**
    * A result nobody has looked at yet: finished general chats (on Threads
-   * while they are a section of it) or new local workspace issue activity.
-   * Shown as a blue dot beside the count.
+   * while they are a section of it), new local workspace issue activity or a
+   * failed CI run. Shown as a blue dot beside the count.
    */
   readonly unread: boolean;
   /** Threads at work: a blue dot and count under the icon. */
@@ -265,6 +266,10 @@ function describeNeedsYou(count: number): string | null {
   return count === 0 ? null : count === 1 ? "1 needs you" : `${count} need you`;
 }
 
+function describeUnseenFailures(count: number): string | null {
+  return count === 0 ? null : count === 1 ? "1 unseen failure" : `${count} unseen failures`;
+}
+
 function joinDetails(...parts: Array<string | null>): string | null {
   const present = parts.filter((part): part is string => part !== null);
   return present.length > 0 ? present.join(" · ") : null;
@@ -302,6 +307,8 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
   const hasPullRequests = openPullRequests.environments.length > 0;
   const hasIssues = useIssueEnvironments().length > 0;
   const issuesUnread = useWorkspaceIssuesUnread({ viewingIssues: selected === "issues" });
+  const hasCi = useCiAvailable();
+  const unseenCiFailures = useUnseenCiFailureCount();
   const scheduledEnvironments = useScheduledTaskEnvironments();
   const hasScheduledTasks = scheduledEnvironments.length > 0;
   const scheduledSummary = useScheduledTasksStore((state) =>
@@ -337,6 +344,7 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
       // A destination that would only ever say "unsupported" is not offered.
       if (id === "pull-requests" && !hasPullRequests) return [];
       if (id === "issues" && !hasIssues) return [];
+      if (id === "ci" && !hasCi) return [];
       // Hidden until a connected computer's server runs scheduled tasks.
       if (id === "scheduled" && !hasScheduledTasks) return [];
       // The chats are a section of Threads on this device.
@@ -353,7 +361,12 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
           listOpen:
             selected === id && !isMobile && destinationHasList(id) ? options.listOpen : undefined,
           needsYou: id === "pull-requests" ? pullRequestsNeedingYou : (counts?.needsYou ?? 0),
-          unread: id === unreadOn ? attention.chatsUnread : id === "issues" ? issuesUnread : false,
+          unread:
+            id === unreadOn
+              ? attention.chatsUnread
+              : id === "issues"
+                ? issuesUnread
+                : id === "ci" && unseenCiFailures > 0,
           working: counts?.working ?? 0,
           shortcutLabel: command
             ? shortcutLabelForCommand(keybindings, command, shortcutOptions)
@@ -384,15 +397,18 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
                         ? issuesUnread
                           ? "new activity"
                           : null
-                        : id === "usage" && usageTokens !== null
-                          ? `${formatTokensCompact(usageTokens)} today`
-                          : null,
+                        : id === "ci"
+                          ? describeUnseenFailures(unseenCiFailures)
+                          : id === "usage" && usageTokens !== null
+                            ? `${formatTokensCompact(usageTokens)} today`
+                            : null,
         },
       ];
     });
   }, [
     attention,
     generalChatsInThreads,
+    hasCi,
     hasIssues,
     hasPullRequests,
     hasScheduledTasks,
@@ -405,6 +421,7 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
     selected,
     shortcutContext,
     terminalsRunning,
+    unseenCiFailures,
     usageTokens,
   ]);
 
@@ -438,6 +455,9 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
           return;
         case "issues":
           void navigate({ to: "/issues", search: { scope: "maintained", state: "open" } });
+          return;
+        case "ci":
+          void navigate({ to: "/ci" });
           return;
         case "fleet":
           void navigate({ to: "/fleet" });
@@ -549,7 +569,7 @@ function DestinationButton({
     destination.label,
     destination.needsYou > 0 ? describeNeedsYou(destination.needsYou) : null,
     describeWorking(working),
-    unread ? "unread" : null,
+    unread ? (destination.id === "ci" ? destination.detail : "unread") : null,
   ]
     .filter((part): part is string => part !== null)
     .join(", ");

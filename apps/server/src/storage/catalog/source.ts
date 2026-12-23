@@ -8,7 +8,7 @@
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { StorageItem, StorageLine } from "@threadlines/contracts";
+import type { StorageItem, StorageLine, StorageReport } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 
 import type { MeasureRequest } from "../StorageMeasure.ts";
@@ -56,6 +56,7 @@ export interface Described {
   readonly lines: ReadonlyArray<SourceLine>;
   readonly items: ReadonlyArray<SourceItem>;
   readonly notes?: Partial<Record<CategoryId, string>>;
+  readonly worktreeBuildFiles?: NonNullable<StorageReport["worktreeBuildFiles"]>;
   /** Something with a size was not found this time, so a row that is missing may still exist. */
   readonly incomplete?: boolean;
 }
@@ -87,6 +88,8 @@ export interface ClearInput {
   /** The row's `paths` at the scan. */
   readonly paths: ReadonlyArray<string>;
   readonly sizes: Sizes;
+  /** When the scan began, in epoch ms. What changed later is not what the user was shown. */
+  readonly scannedFromMs: number;
   readonly progress: (message: string) => Effect.Effect<void>;
 }
 

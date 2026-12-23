@@ -16,6 +16,7 @@ import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as ChatIndexRouteImport } from './routes/_chat.index'
 import { Route as ChatChatsRouteImport } from './routes/_chat.chats'
+import { Route as ChatCiRouteImport } from './routes/_chat.ci'
 import { Route as ChatFleetRouteImport } from './routes/_chat.fleet'
 import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
 import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
@@ -42,6 +43,7 @@ import { Route as SettingsSourceControlRouteImport } from './routes/settings.sou
 import { Route as SettingsThreadsRouteImport } from './routes/settings.threads'
 import { Route as SettingsWorktreesRouteImport } from './routes/settings.worktrees'
 import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
+import { Route as ChatCiSplatRouteImport } from './routes/_chat.ci.$'
 import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
 import { Route as ChatFleetIndexRouteImport } from './routes/_chat.fleet.index'
 import { Route as ChatFleetEnvironmentIdRouteImport } from './routes/_chat.fleet.$environmentId'
@@ -81,6 +83,11 @@ const ChatIndexRoute = ChatIndexRouteImport.update({
 const ChatChatsRoute = ChatChatsRouteImport.update({
   id: '/chats',
   path: '/chats',
+  getParentRoute: () => ChatRoute,
+} as any)
+const ChatCiRoute = ChatCiRouteImport.update({
+  id: '/ci',
+  path: '/ci',
   getParentRoute: () => ChatRoute,
 } as any)
 const ChatFleetRoute = ChatFleetRouteImport.update({
@@ -214,6 +221,11 @@ const ChatEnvironmentIdThreadIdRoute =
     path: '/$environmentId/$threadId',
     getParentRoute: () => ChatRoute,
   } as any)
+const ChatCiSplatRoute = ChatCiSplatRouteImport.update({
+  id: '/$',
+  path: '/$',
+  getParentRoute: () => ChatCiRoute,
+} as any)
 const ChatDraftDraftIdRoute = ChatDraftDraftIdRouteImport.update({
   id: '/draft/$draftId',
   path: '/draft/$draftId',
@@ -254,6 +266,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/chats': typeof ChatChatsRoute
+  '/ci': typeof ChatCiRouteWithChildren
   '/fleet': typeof ChatFleetRouteWithChildren
   '/issues': typeof ChatIssuesRoute
   '/pull-requests': typeof ChatPullRequestsRoute
@@ -280,6 +293,7 @@ export interface FileRoutesByFullPath {
   '/settings/worktrees': typeof SettingsWorktreesRoute
   '/settings/': typeof SettingsIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+  '/ci/$': typeof ChatCiSplatRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/fleet/': typeof ChatFleetIndexRoute
@@ -292,6 +306,7 @@ export interface FileRoutesByTo {
   '/pair': typeof PairRoute
   '/setup': typeof SetupRoute
   '/chats': typeof ChatChatsRoute
+  '/ci': typeof ChatCiRouteWithChildren
   '/issues': typeof ChatIssuesRoute
   '/pull-requests': typeof ChatPullRequestsRoute
   '/scheduled': typeof ChatScheduledRoute
@@ -318,6 +333,7 @@ export interface FileRoutesByTo {
   '/': typeof ChatIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+  '/ci/$': typeof ChatCiSplatRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/fleet': typeof ChatFleetIndexRoute
@@ -333,6 +349,7 @@ export interface FileRoutesById {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/_chat/chats': typeof ChatChatsRoute
+  '/_chat/ci': typeof ChatCiRouteWithChildren
   '/_chat/fleet': typeof ChatFleetRouteWithChildren
   '/_chat/issues': typeof ChatIssuesRoute
   '/_chat/pull-requests': typeof ChatPullRequestsRoute
@@ -360,6 +377,7 @@ export interface FileRoutesById {
   '/_chat/': typeof ChatIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
+  '/_chat/ci/$': typeof ChatCiSplatRoute
   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/_chat/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/_chat/fleet/': typeof ChatFleetIndexRoute
@@ -376,6 +394,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/chats'
+    | '/ci'
     | '/fleet'
     | '/issues'
     | '/pull-requests'
@@ -402,6 +421,7 @@ export interface FileRouteTypes {
     | '/settings/worktrees'
     | '/settings/'
     | '/$environmentId/$threadId'
+    | '/ci/$'
     | '/draft/$draftId'
     | '/fleet/$environmentId'
     | '/fleet/'
@@ -414,6 +434,7 @@ export interface FileRouteTypes {
     | '/pair'
     | '/setup'
     | '/chats'
+    | '/ci'
     | '/issues'
     | '/pull-requests'
     | '/scheduled'
@@ -440,6 +461,7 @@ export interface FileRouteTypes {
     | '/'
     | '/settings'
     | '/$environmentId/$threadId'
+    | '/ci/$'
     | '/draft/$draftId'
     | '/fleet/$environmentId'
     | '/fleet'
@@ -454,6 +476,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/_chat/chats'
+    | '/_chat/ci'
     | '/_chat/fleet'
     | '/_chat/issues'
     | '/_chat/pull-requests'
@@ -481,6 +504,7 @@ export interface FileRouteTypes {
     | '/_chat/'
     | '/settings/'
     | '/_chat/$environmentId/$threadId'
+    | '/_chat/ci/$'
     | '/_chat/draft/$draftId'
     | '/_chat/fleet/$environmentId'
     | '/_chat/fleet/'
@@ -546,6 +570,13 @@ declare module '@tanstack/react-router' {
       path: '/chats'
       fullPath: '/chats'
       preLoaderRoute: typeof ChatChatsRouteImport
+      parentRoute: typeof ChatRoute
+    }
+    '/_chat/ci': {
+      id: '/_chat/ci'
+      path: '/ci'
+      fullPath: '/ci'
+      preLoaderRoute: typeof ChatCiRouteImport
       parentRoute: typeof ChatRoute
     }
     '/_chat/fleet': {
@@ -730,6 +761,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatEnvironmentIdThreadIdRouteImport
       parentRoute: typeof ChatRoute
     }
+    '/_chat/ci/$': {
+      id: '/_chat/ci/$'
+      path: '/$'
+      fullPath: '/ci/$'
+      preLoaderRoute: typeof ChatCiSplatRouteImport
+      parentRoute: typeof ChatCiRoute
+    }
     '/_chat/draft/$draftId': {
       id: '/_chat/draft/$draftId'
       path: '/draft/$draftId'
@@ -775,6 +813,17 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface ChatCiRouteChildren {
+  ChatCiSplatRoute: typeof ChatCiSplatRoute
+}
+
+const ChatCiRouteChildren: ChatCiRouteChildren = {
+  ChatCiSplatRoute: ChatCiSplatRoute,
+}
+
+const ChatCiRouteWithChildren =
+  ChatCiRoute._addFileChildren(ChatCiRouteChildren)
+
 interface ChatFleetRouteChildren {
   ChatFleetEnvironmentIdRoute: typeof ChatFleetEnvironmentIdRoute
   ChatFleetIndexRoute: typeof ChatFleetIndexRoute
@@ -795,6 +844,7 @@ const ChatFleetRouteWithChildren = ChatFleetRoute._addFileChildren(
 
 interface ChatRouteChildren {
   ChatChatsRoute: typeof ChatChatsRoute
+  ChatCiRoute: typeof ChatCiRouteWithChildren
   ChatFleetRoute: typeof ChatFleetRouteWithChildren
   ChatIssuesRoute: typeof ChatIssuesRoute
   ChatPullRequestsRoute: typeof ChatPullRequestsRoute
@@ -809,6 +859,7 @@ interface ChatRouteChildren {
 
 const ChatRouteChildren: ChatRouteChildren = {
   ChatChatsRoute: ChatChatsRoute,
+  ChatCiRoute: ChatCiRouteWithChildren,
   ChatFleetRoute: ChatFleetRouteWithChildren,
   ChatIssuesRoute: ChatIssuesRoute,
   ChatPullRequestsRoute: ChatPullRequestsRoute,

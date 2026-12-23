@@ -9,32 +9,35 @@
  * gives it, or what the device called itself.
  *
  * Every entry point asks through openComputerRenameDialog or
- * openDeviceRenameDialog; the host mounted once at the root shows it.
+ * openDeviceRenameDialog; the host mounted once at the root shows it. Its body
+ * is a chunk of its own (DeviceRenameDialogContent.tsx).
  */
-import {
-  type AuthSessionId,
-  DEVICE_NAME_MAX_LENGTH,
-  type EnvironmentId,
-  type ExecutionEnvironmentPlatformOs,
-  type ServerConfig,
+import type {
+  AuthSessionId,
+  EnvironmentId,
+  ExecutionEnvironmentPlatformOs,
+  ServerConfig,
 } from "@threadlines/contracts";
+import { Suspense } from "react";
 import { create } from "zustand";
 
-import {
-  isEnvironmentApiAvailable,
-  readEnvironmentApi,
-  useEnvironmentApiAvailable,
-} from "../environmentApi";
-import { renameServerClientSession } from "../environments/primary";
+import { isEnvironmentApiAvailable, useEnvironmentApiAvailable } from "../environmentApi";
 import { useSavedEnvironmentRuntimeStore } from "../environments/runtime";
+import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { getServerConfig, useServerConfig } from "../rpc/serverState";
 import {
   getWsConnectionStatus,
   getWsConnectionUiState,
   useWsConnectionStatus,
 } from "../rpc/wsConnectionState";
-import { RenameDialogForm } from "./RenameDialogForm";
 import { Dialog } from "./ui/dialog";
+
+const DeviceRenameDialogContent = lazyWithPreload(() =>
+  import("./DeviceRenameDialogContent").then((module) => module.DeviceRenameDialogContent),
+);
+
+/** Fetches the dialog's body ahead of its first open. */
+export const preloadDeviceRenameDialog = DeviceRenameDialogContent.preload;
 
 /** A computer that can be renamed from here right now, as the dialog needs it. */
 export interface ComputerNaming {
@@ -45,7 +48,7 @@ export interface ComputerNaming {
   readonly os: ExecutionEnvironmentPlatformOs;
 }
 
-type DeviceRenameRequest =
+export type DeviceRenameRequest =
   | ({ readonly id: number; readonly kind: "computer" } & ComputerNaming)
   | {
       readonly id: number;
@@ -93,7 +96,7 @@ export function openDeviceRenameDialog(device: {
 }
 
 /** Closes the dialog; with `requestId`, only if it still shows that ask. */
-function closeDeviceRenameDialog(requestId?: number): void {
+export function closeDeviceRenameDialog(requestId?: number): void {
   const { request } = useDeviceRenameDialogStore.getState();
   if (requestId !== undefined && request?.id !== requestId) return;
   useDeviceRenameDialogStore.setState({ request: null });
@@ -154,13 +157,6 @@ function computerNamingOf(config: ServerConfig | null, connected: boolean): Comp
   };
 }
 
-const SYSTEM_NAMES: Record<ExecutionEnvironmentPlatformOs, string> = {
-  darwin: "macOS",
-  windows: "Windows",
-  linux: "Linux",
-  unknown: "its system",
-};
-
 /** Mounted once at the root; shows whatever the open functions ask. */
 export function DeviceRenameDialogHost() {
   const request = useDeviceRenameDialogStore((state) => state.request);
@@ -171,70 +167,11 @@ export function DeviceRenameDialogHost() {
         if (!next) closeDeviceRenameDialog();
       }}
     >
-      {request === null ? null : request.kind === "computer" ? (
-        <ComputerRenameContent key={request.id} request={request} />
-      ) : (
-        <DeviceRenameContent key={request.id} request={request} />
-      )}
+      {request ? (
+        <Suspense fallback={null}>
+          <DeviceRenameDialogContent.Component key={request.id} request={request} />
+        </Suspense>
+      ) : null}
     </Dialog>
-  );
-}
-
-function ComputerRenameContent({
-  request,
-}: {
-  readonly request: Extract<DeviceRenameRequest, { kind: "computer" }>;
-}) {
-  return (
-    <RenameDialogForm
-      title={`Rename ${request.label}`}
-      description="Your phones and other computers see it by this name."
-      inputLabel="Computer name"
-      initialValue={request.label}
-      placeholder={request.systemLabel}
-      hint={`Leave it empty to use ${request.systemLabel}, the name ${SYSTEM_NAMES[request.os]} gives it.`}
-      allowEmpty
-      maxLength={DEVICE_NAME_MAX_LENGTH}
-      failure="The computer couldn't be renamed."
-      testId="computer-rename"
-      onClose={() => closeDeviceRenameDialog()}
-      onSave={async (name) => {
-        const api = readEnvironmentApi(request.environmentId);
-        if (!api) throw new Error(`${request.label} isn't connected.`);
-        await api.settings.update({
-          computerName: name.length === 0 || name === request.systemLabel ? null : name,
-        });
-        closeDeviceRenameDialog(request.id);
-      }}
-    />
-  );
-}
-
-function DeviceRenameContent({
-  request,
-}: {
-  readonly request: Extract<DeviceRenameRequest, { kind: "device" }>;
-}) {
-  return (
-    <RenameDialogForm
-      title={`Rename ${request.shownAs}`}
-      description="This computer shows it by this name, and its agents see it on messages it sends."
-      inputLabel="Device name"
-      initialValue={request.label}
-      placeholder={request.deviceLabel}
-      hint={`Leave it empty to use ${request.deviceLabel}.`}
-      allowEmpty
-      maxLength={DEVICE_NAME_MAX_LENGTH}
-      failure="The device couldn't be renamed."
-      testId="device-rename"
-      onClose={() => closeDeviceRenameDialog()}
-      onSave={async (name) => {
-        await renameServerClientSession(
-          request.sessionId,
-          name.length === 0 || name === request.deviceLabel ? null : name,
-        );
-        closeDeviceRenameDialog(request.id);
-      }}
-    />
   );
 }

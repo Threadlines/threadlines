@@ -159,7 +159,7 @@ On Windows, list fixed drives. When the worktree drive has under 15% free and an
 
 "Clear packages and build files" today lets the sweeper remove merged worktrees that hold them. Extend it: with the switch on, the hourly sweep also clears build files in place, under the stricter test above, from idle worktrees it cannot remove. Without this, the Windows PC fills up again. Update the setting's text to say both.
 
-The switch does not start anything by itself. In-place clearing runs hourly only when the switch is on and at least one automatic cleanup is on, and it always waits 7 days. With both cleanups off, nothing is cleared without a click. Existing installs have the switch off unless the user turned it on, so the page's Automatic cleanup row shows its state and links to it.
+The switch does not start anything by itself. In-place clearing runs hourly only when the switch is on and at least one automatic cleanup is on, and it waits 7 days. With both cleanups off, nothing is cleared without a click, unless the user set a size limit (below). Existing installs have the switch off unless the user turned it on, so the page's Automatic cleanup row shows its state and links to it.
 
 ### Contracts and permissions
 
@@ -176,6 +176,126 @@ The switch does not start anything by itself. In-place clearing runs hourly only
 Add `fleet.storage` to the app places and the guide, a Storage section to `FleetComputerView`, and `/fleet/$environmentId/storage`. Follow the design language: one primary button, quiet groups, filled destructive buttons only inside dialogs. Offline computers show the last scan with its time and no actions. The client keeps that report itself, per computer, because the saved copy on the other computer cannot be reached, and drops it when the computer is removed.
 
 Today's computer route renders its view directly, so the Storage route must sit beside it or under a new parent. `FleetComputersList` matches only `/fleet/<id>`, so extend that pattern or the computer loses its highlight in the sidebar. Neon reviews all text before release.
+
+## Kept worktrees and a size limit
+
+Added after the first release. On the Mac, the page's line "390 in use, recent or kept" stood for 123.5 GB and offered nothing. The reasons, read on Dec 23 2026:
+
+| Why it stays                 | Worktrees | Packages and build files |
+| ---------------------------- | --------- | ------------------------ |
+| Only the 7-day wait          | 306       | 39.9 GB                  |
+| Uncommitted work             | 28        | 4.7 GB                   |
+| Running, pinned or lead chat | 11        | 2.6 GB                   |
+
+On the home PC, clean worktrees used in the last 7 days held 134 GB.
+
+### What the page says
+
+The one line becomes one per reason: used in the last 7 days, still in use, uncommitted work, and another reason. Each opens to its 10 biggest worktrees with their full size and when they were last used. "Still in use" and "another reason" also say why for each.
+
+The scan therefore looks for every reason in a recent worktree too. Being recent is now the last answer, given only when nothing else is in the way. It also lists the clearable folders of a worktree that stays, so the page and the limit can count them. This runs Git in every worktree, about 12 seconds for 250 of them on the Mac. The hourly sweep keeps the cheap look, which stops at the first sign that a worktree stays.
+
+### Clearing without the wait
+
+"Check first" gets a row, "Packages and build files in N recent worktrees", with one part for each worktree that has at least 10 MB to give back. One used in the last 24 hours starts unticked.
+
+It clears only the worktrees the user ticked, and in them only the folders the scan measured. The rules of an idle worktree still hold: managed by Threadlines, not locked, no thread, terminal, agent or schedule that needs it, no program standing in it, a clean Git state, marker and personal-file checks, the gate, the record and the rename. The wait is the only rule dropped, and three take its place:
+
+- Nothing there may have changed since the scan began: the worktree folder, `HEAD`, `index`, the build files, or the work of a thread there. Another build is not what the user was shown.
+- The build files must have been quiet for 10 minutes, so a build that still runs is caught.
+- No program's command line may name the worktree. A server started from another folder does not stand in it. Command lines are read whole and in any language, because a cut or garbled path matches nothing. A path in a file URL, in JSON or as Git Bash writes it counts too. A relative path does not: it needs the program's own folder, which Windows doesn't tell. When command lines can't be read, nothing is cleared.
+
+Right before the move, those times must be the same as at the check, for every clear. A program that starts in the few seconds between is not looked for again. It would find its packages gone, and nothing that can't be installed again is lost.
+
+Changes someone made by hand inside installed packages are not looked for. A check found none in 70 worktrees and three false alarms, and took 2.5 seconds for each worktree. Any reinstall drops such changes too, and the question says they are lost.
+
+### Limit
+
+A new setting, `worktreeBuildFilesLimitGb`: 0 for no limit (the default), or 10, 25, 50, 100 or 200 GB. It shows under the "Clear packages and build files" switch, on the Storage page and in Worktrees settings, and needs that switch on. It works on its own, also when both automatic cleanups are off, because choosing a size is asking for it.
+
+The hourly sweep applies it after its 7-day clearing (`storage/BuildFilesLimit.ts`):
+
+1. Count the clearable folders of all worktrees, kept ones included, the way the page does. A size is reused for up to a day while nobody used the worktree since, so most hours look at only a few.
+2. Over the limit, read every size older than 6 hours again.
+3. Leave out what the user or a tool deleted since, and clear one worktree at a time, longest unused first, until the total is under the limit. The checks are those of any clear, with a wait of one day in place of seven, and the 10 quiet minutes and command lines from above.
+4. Read the setting and the battery again before each one.
+
+It never touches a worktree used in the last 24 hours. It clears the same worktree at most once a week, or a thread used every other day would install its packages each time. It notes this before the clear, so a restart partway doesn't lose it. One that could not be cleared rests for a day, so it doesn't hold up the others. It waits while the computer is on battery or asleep. Where sizes are not exact (a Mac without the native helper, with files shared between worktrees), it does nothing, because it would clear more than it has to. The page says so.
+
+If what is left is too new, in use or uncommitted, the total stays over the limit. The page shows the total beside it.
+
+When a sweep cleared something after the last scan, the next visit to the page scans again, so its numbers match.
+
+### Older versions
+
+New fields are optional: a line's worktrees, a part's time of last use, a part that starts unticked, and the report's total for the limit. An older app shows the new lines and the row without them, so there everything in the row starts ticked. Its question still names every worktree, and the server's checks are the same. An app hides the limit for a server without the `worktreeBuildFilesLimit` capability.
+
+### Tests
+
+- Clearing without the wait still refuses uncommitted work, a thread that needs the worktree, a program that names it, and a worktree nobody ticked.
+- A build in the last 10 minutes, use since the scan, or a write between the check and the move stops the clear.
+- A folder that appeared after the scan stays.
+- The limit clears the longest unused first and stops once under it. It leaves one used today, clears none twice in a week, and does nothing with sizes that are not exact, on battery, or while the switch or the limit is off.
+- Turning the limit off during a sweep stops it before the next worktree.
+
+## Low disk warning
+
+A computer that runs out of space fails builds, and Threadlines can no longer save. Nothing said so before it happened, because a drive's free space only shows to someone who opens Fleet.
+
+### When
+
+| A drive is             | Below, whichever is less  | On 256 GB | On 512 GB and up |
+| ---------------------- | ------------------------- | --------- | ---------------- |
+| `low` on space         | 5% of the drive, or 25 GB | 12.8 GB   | 25 GB            |
+| `full`, almost no room | 1% of the drive, or 5 GB  | 2.6 GB    | 5 GB             |
+
+Only drives Threadlines and its agents write to count: the system drive, and those with the home folder, Threadlines' data, a project, or the worktrees, including those of threads that are still on an older worktree drive. A full drive of films is nobody's problem.
+
+Which drive a folder is on comes from its path, with links followed. Each folder is asked about once, for at most a second, because a network drive that is gone never answers. After two such folders no more are asked about, since each keeps one of Node's few file threads busy, and the rest count for the drive their path names. Bind mounts on Linux are not seen through.
+
+macOS counts space it can free by itself, such as old snapshots, as used. When the start-up drive looks low, or has warned, the server also asks macOS how much it would make available, and goes by the larger number. It takes a tenth of a second.
+
+### How often
+
+Each drive warns once for each level. It can warn again once the free space was above one and a half times the limit, so a drive that hovers around the limit stays quiet. What the user saw about `full` covers `low` too. The server keeps this in `state/storage/low-space.json`, so a restart repeats nothing. A full drive may refuse to save that file, so every later reading tries again.
+
+The server looks every 5 minutes, and whenever something else reads the free space: a list on screen, a scan, the end of a clear. A look reads one number for each drive. On Windows it reuses the list of drives for an hour, so it doesn't start PowerShell each time. A drive added in between is seen within the hour, or when someone looks at Fleet.
+
+### What the user sees
+
+- **In every open window** connected to that computer, one notice that stays: "Home PC is low on space", "18 GB free on C:.", with **Review**, which opens its Storage page. It names every drive of that computer that is low. A window nobody is looking at also gives a system notification, once for each warning, where the system already allows those.
+- **On the phone**, one alert with the same words that opens the same page. It follows the phone's "Needs you" switch and "Quiet while I'm at a computer", so it needs no new switch and no change to the relay.
+- **On Fleet and the Storage page**, the free space is amber while the drive is low. That stays after the notice is closed.
+
+Closing the notice, or opening the Storage page, on any device closes it on all of them, and a phone that was not told yet is not told anymore. A swipe and Escape close it too. The notice also goes away when there is room again, and while its computer is not connected.
+
+A Storage page that was already open can show an older reading. It counts as seen only when it shows the drive as low itself. Until then the notice appears there too.
+
+There is no setting to turn it off. A drive warns at most twice until there is room again.
+
+### Server
+
+- `storage/lowSpace.ts`: the limits and what each reading changes. Pure.
+- `storage/LowSpaceWatch.ts`: `take(drives)` for every reading of the free space, `changes`, `markSeen(ids)` and `start(tellPhones)` for the loop. Startup passes it `PushAlerts.sendLowSpace`, because phone alerts are built on top of the storage layer.
+- `PushAlerts.sendLowSpace` seals the alert for each phone not told yet, and returns the phones that need not be asked again. One that is quiet or could not be reached is tried again on the next look.
+- `storage.subscribeLowSpace` streams the open warnings, and `storage.markLowSpaceSeen` takes their ids. `StorageDrive` gets an optional `low`. Apps go by the `lowSpaceWarnings` capability.
+- `shared/storageText.ts`: the words, for the notice and the phone alert.
+
+### Limits
+
+- Phone alerts have the limits of those about chats. The push service keeps one for an hour, so a phone that is off for longer misses it. The notice still shows there when Threadlines is opened. If the relay's answer is lost, the next try can show the alert again. It makes no second sound within three hours.
+- An older app shows no notice. A phone with an older app still gets the alert.
+- A computer that is off or asleep doesn't warn.
+
+### Tests
+
+- A drive warns once at each level, stays quiet while it hovers, and warns again after there was room.
+- A restart repeats nothing.
+- A drive that holds nothing of Threadlines never warns, and folders on drives that never answer hold up nothing.
+- A warning someone closed while the drive was too full to save it stays closed after a restart.
+- On a Mac, space that macOS can free itself prevents the warning, and counts as room again.
+- A phone alert waits while someone is at a computer, is tried again after a failure, reaches each phone once, and is not sent after someone saw the warning.
+- The notice stays while the free space changes. Closing it, or opening a Storage page that shows the drive as low, marks it as seen.
 
 ## Order of work
 

@@ -73,8 +73,10 @@ export interface InboxViewMenuProps {
   /** Whether the list shows only rooms. Null while Rooms is off: no Show section. */
   roomsOnly: boolean | null;
   onRoomsOnlyChange: (roomsOnly: boolean) => void;
-  /** Null while the list has sections of its own (sorted by whose turn it is): no Group section. */
+  /** Null while there is nothing to group by: no Group section. */
   grouping: SidebarGrouping | null;
+  /** Off where each row already names its project under other sections. Default on. */
+  offersProjectGrouping?: boolean | undefined;
   onGroupingChange: (grouping: SidebarGrouping) => void;
   sort: InboxSort;
   onSortChange: (sort: InboxSort) => void;
@@ -115,6 +117,7 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
     roomsOnly,
     onRoomsOnlyChange,
     grouping,
+    offersProjectGrouping = true,
     onGroupingChange,
     sort,
     onSortChange,
@@ -225,10 +228,12 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
               <ListIcon className={OPTION_ICON_CLASS_NAME} />
               <span className="min-w-0 flex-1 truncate">Don&apos;t group</span>
             </MenuRadioItem>
-            <MenuRadioItem value="project" data-testid="inbox-grouping-project">
-              <FolderIcon className={OPTION_ICON_CLASS_NAME} />
-              <span className="min-w-0 flex-1 truncate">By project</span>
-            </MenuRadioItem>
+            {offersProjectGrouping ? (
+              <MenuRadioItem value="project" data-testid="inbox-grouping-project">
+                <FolderIcon className={OPTION_ICON_CLASS_NAME} />
+                <span className="min-w-0 flex-1 truncate">By project</span>
+              </MenuRadioItem>
+            ) : null}
             {showComputers ? (
               <MenuRadioItem value="computer" data-testid="inbox-grouping-computer">
                 <MonitorSmartphoneIcon className={OPTION_ICON_CLASS_NAME} />

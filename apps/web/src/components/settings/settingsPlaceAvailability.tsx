@@ -94,6 +94,8 @@ export interface PlaceSignals {
   /** This computer's server supports opt-in automatic cleanup of safe unused worktrees. */
   readonly worktreeStorage?: boolean;
   readonly automaticWorktreeCleanup: boolean;
+  /** This computer's server keeps packages and build files under a size. */
+  readonly worktreeBuildFilesLimit?: boolean;
   /** This computer's server supports scoped Agent Git rules. */
   readonly sourceControlAgentGitRules: boolean;
   /** This computer's server supports Jujutsu (jj) VCS repositories and settings. */
@@ -130,6 +132,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
   "sourceControl.worktreeStorage": (s) => s.worktreeStorage === true,
   "sourceControl.rebuildDependencies": (s) => s.worktreeStorage === true,
+  "sourceControl.buildFilesLimit": (s) => s.worktreeBuildFilesLimit === true,
   "sourceControl.autoCleanupWorktrees": (s) => s.automaticWorktreeCleanup,
   "sourceControl.autoCleanupWorktreesDeleteBranch": (s) => s.automaticWorktreeCleanup,
   "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
@@ -243,6 +246,7 @@ export const STATIC_SIGNALS: PlaceSignals = {
   customWorktreesDirectory: true,
   worktreeStorage: true,
   automaticWorktreeCleanup: true,
+  worktreeBuildFilesLimit: true,
   sourceControlAgentGitRules: true,
   vcsJujutsu: true,
   devices: true,
@@ -357,6 +361,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
   const worktreeStorage = capabilities?.worktreeStorage === true;
   const automaticWorktreeCleanup = capabilities?.automaticWorktreeCleanup === true;
+  const worktreeBuildFilesLimit = capabilities?.worktreeBuildFilesLimit === true;
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
@@ -397,6 +402,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       customWorktreesDirectory,
       worktreeStorage,
       automaticWorktreeCleanup,
+      worktreeBuildFilesLimit,
       sourceControlAgentGitRules,
       vcsJujutsu,
       devices,
@@ -417,6 +423,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       authPolicy,
       worktreeStorage,
       automaticWorktreeCleanup,
+      worktreeBuildFilesLimit,
       background,
       canSetBackground,
       suggestionProviders,

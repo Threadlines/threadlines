@@ -16,7 +16,7 @@ import {
   gitRemoveWorktreeMutationOptions,
   invalidateGitQueries,
   runGitMutation,
-} from "../lib/gitReactQuery";
+} from "../lib/gitQueryBasics";
 import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsState";
 import { stopThreadSession } from "../lib/threadSessionCommands";
 import { newCommandId } from "../lib/utils";

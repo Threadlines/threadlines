@@ -1,4 +1,4 @@
-import type { EnvironmentId, StorageDriveOffer } from "@threadlines/contracts";
+import type { EnvironmentId, StorageDriveOffer, StorageReport } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronLeftIcon } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
@@ -9,6 +9,7 @@ import { useSettings } from "../../../hooks/useSettings";
 import { cn } from "../../../lib/utils";
 import { glassPage } from "../../../theme/glassPage";
 import { PageTitlebar } from "../../PageTitlebar";
+import { BuildFilesLimitSelect } from "../../settings/BuildFilesLimitSelect";
 import { SETTINGS_GROUP_ROW_CLASS, SettingsGroup } from "../../settings/settingsLayout";
 import { Button } from "../../ui/button";
 import { Switch } from "../../ui/switch";
@@ -110,26 +111,41 @@ function DriveOfferRow({
 function AutomaticCleanup({
   environmentId,
   label,
+  held,
 }: {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  /** What the limit counts, as of the last scan. */
+  readonly held: StorageReport["worktreeBuildFiles"];
 }) {
   const navigate = useNavigate();
   const descriptionId = useId();
-  const { settings, isConfigReady, updateSettings } = useComputerServerSettings(environmentId);
+  const limitId = useId();
+  const { settings, descriptor, isConfigReady, updateSettings } =
+    useComputerServerSettings(environmentId);
   if (!isConfigReady) return null;
   const nothingRuns =
     settings.worktreeStorageMode === "manual" && settings.autoCleanupUnusedWorktreesDays === 0;
+  const limitGb = settings.worktreeBuildFilesLimitGb;
+  const hasLimit =
+    descriptor?.capabilities.worktreeBuildFilesLimit === true &&
+    settings.worktreeRebuildDependencies;
+  const limitRuns = hasLimit && limitGb > 0 && held?.upTo !== true;
   return (
     <SettingsGroup data-testid="storage-automatic">
-      <div className="flex items-center justify-between gap-4 px-3.5 py-2.5">
+      <div
+        className={cn(
+          SETTINGS_GROUP_ROW_CLASS,
+          "flex items-center justify-between gap-4 px-3.5 py-2.5",
+        )}
+      >
         <div className="min-w-0 space-y-0.5">
           <p className="text-[13.5px] leading-[19px] font-medium text-foreground">
             Clear packages and build files automatically
           </p>
           <p id={descriptionId} className="text-[12.5px] leading-[18px] text-muted-foreground">
             {nothingRuns
-              ? `Nothing runs automatically on ${label} while Thread worktrees is Manual and Clean up unused worktrees is Off. `
+              ? `${limitRuns ? "Only the size limit" : "Nothing"} runs automatically on ${label} while Thread worktrees is Manual and Clean up unused worktrees is Off. `
               : "In worktrees idle for 7 days with no uncommitted work. Automatic cleanup can also remove merged ones, unless they hold files like .env. "}
             <button
               type="button"
@@ -152,6 +168,32 @@ function AutomaticCleanup({
           aria-describedby={descriptionId}
         />
       </div>
+      {hasLimit ? (
+        <div
+          className={cn(
+            SETTINGS_GROUP_ROW_CLASS,
+            "flex items-center justify-between gap-4 px-3.5 py-2.5",
+          )}
+          data-testid="storage-limit"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-[13.5px] leading-[19px] font-medium text-foreground">Size limit</p>
+            <p id={limitId} className="text-[12.5px] leading-[18px] text-muted-foreground">
+              {held?.upTo === true
+                ? `Threadlines can't measure shared files on ${label}, so a limit does nothing there.`
+                : `${held ? `Packages and build files take ${formatStorageSize(held.bytes)} now. ` : ""}Over the limit, the worktrees used longest ago lose ${held ? "theirs" : "their packages and build files"} first, except any used in the last 24 hours.`}
+            </p>
+          </div>
+          <BuildFilesLimitSelect
+            limitGb={limitGb}
+            onChange={(worktreeBuildFilesLimitGb) => updateSettings({ worktreeBuildFilesLimitGb })}
+            // One that is set can still be taken off.
+            disabled={held?.upTo === true && limitGb === 0}
+            describedBy={limitId}
+            className="w-28 min-w-0 shrink-0"
+          />
+        </div>
+      ) : null}
     </SettingsGroup>
   );
 }
@@ -278,7 +320,13 @@ function ComputerStorageContent({
         {report === null && pictureMoveRow !== null ? (
           <SettingsGroup>{pictureMoveRow}</SettingsGroup>
         ) : null}
-        {away ? null : <AutomaticCleanup environmentId={environmentId} label={label} />}
+        {away ? null : (
+          <AutomaticCleanup
+            environmentId={environmentId}
+            label={label}
+            held={report?.worktreeBuildFiles}
+          />
+        )}
       </>
     );
   }

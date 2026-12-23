@@ -1,6 +1,6 @@
 /**
  * One agent as a flat row: logo, name, a quiet label, version, one status
- * line, and its actions on the right. Setup's Connect step and both groups on
+ * line, and its actions on the right. The start screen and both groups on
  * the Providers settings page draw agents with this, so an agent looks the
  * same wherever it appears.
  *

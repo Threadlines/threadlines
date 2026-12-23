@@ -504,6 +504,8 @@ describe("MessagesTimeline with the real virtual list", () => {
       list.scrollTop = bottomBeforeLines;
       await nextFrames(2);
       dispatchTouch(list, "touchend", 260);
+      // A browser ends every drag with a scrollend after the lift, glide or not.
+      list.dispatchEvent(new Event("scrollend"));
 
       // Once the list rests, it catches up and follows again. Wait for that
       // instead of timing the rest, which a slow machine reaches later.
@@ -2292,6 +2294,144 @@ describe("mobile upward scroll stability", () => {
       expect(saved!.rowKey).toMatch(/^mem-msg-/);
     } finally {
       forgetThreadScroll(threadKey);
+    }
+  });
+
+  // iOS ignores a position written under a glide and carries on from its own,
+  // so a correction written early leaves the reader a whole section away.
+  it.each([
+    "the page is busy",
+    "the page freezes for over three seconds",
+    "flicks go on for over ten seconds",
+  ])("leaves a glide alone until the browser ends it while %s", async (reason) => {
+    const resizeRow = new Map<string, (height: number) => void>();
+    const listRef = createRef<LegendListRef>();
+    const items = Array.from({ length: 30 }, (_, index) => `glide-row-${index}`);
+
+    function Row({ id }: { id: string }) {
+      const [height, setHeight] = useState(120);
+      useLayoutEffect(() => {
+        resizeRow.set(id, setHeight);
+      }, [id]);
+      return (
+        <div data-glide-row={id} style={{ height }}>
+          {id}
+        </div>
+      );
+    }
+
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={items}
+          keyExtractor={(item) => item}
+          renderItem={({ item }) => <Row id={item} />}
+          estimatedItemSize={120}
+          drawDistance={600}
+          initialScrollIndex={18}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>,
+    );
+    // Moving the list from a test ends each move with a scrollend of its own.
+    // A glide has one, when it stops.
+    let glideEnded = false;
+    const holdBackScrollEnd = (event: Event) => {
+      if (!glideEnded) event.stopImmediatePropagation();
+    };
+    window.addEventListener("scrollend", holdBackScrollEnd, true);
+    let clockAhead = 0;
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockAhead);
+
+    try {
+      const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(scroller);
+      const glideTo = (top: number) => {
+        scroller.scrollTop = top;
+        scroller.dispatchEvent(new Event("scroll"));
+      };
+
+      dispatchTouch(scroller, "touchstart", 300);
+      flushSync(() => resizeRow.get("glide-row-15")!(620));
+      await nextFrames(2);
+      dispatchTouch(scroller, "touchend", 340);
+      let position = scroller.scrollTop - 40;
+      glideTo(position);
+      await nextFrames(1);
+
+      if (reason === "the page is busy") {
+        const busyUntil = performance.now() + 300;
+        while (performance.now() < busyUntil);
+      } else if (reason === "the page freezes for over three seconds") {
+        clockAhead = 3_100;
+      } else {
+        clockAhead = 11_000;
+        position -= 40;
+        glideTo(position);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(scroller.scrollTop, "nothing may move the list mid-glide").toBe(position);
+
+      const row = scroller.querySelector<HTMLElement>('[data-glide-row="glide-row-18"]')!;
+      const before = row.getBoundingClientRect().top;
+      glideEnded = true;
+      scroller.dispatchEvent(new Event("scrollend"));
+      await nextFrames(2);
+      expect(scroller.scrollTop).toBe(position + 500);
+      expect(Math.abs(row.getBoundingClientRect().top - before)).toBeLessThanOrEqual(1);
+    } finally {
+      clock.mockRestore();
+      window.removeEventListener("scrollend", holdBackScrollEnd, true);
+      await screen.unmount();
+    }
+  });
+
+  it("does not pull a flick back to the bottom when the page stalls just after it leaves", async () => {
+    const props = buildProps();
+    const message: ChatMessage = {
+      id: "flicked-stream" as ChatMessage["id"],
+      role: "assistant",
+      turnId: ACTIVE_TURN_ID,
+      text: "Flicked sentence long enough to wrap onto multiple phone lines. ".repeat(40),
+      streaming: true,
+      createdAt: props.activeTurnStartedAt,
+    };
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <MessagesTimeline
+          {...props}
+          timelineEntries={[
+            { id: message.id, kind: "message", createdAt: message.createdAt, message },
+          ]}
+        />
+      </div>,
+    );
+    // Moving the list from a test sends a scrollend that a glide would not.
+    const holdBackScrollEnd = (event: Event) => event.stopImmediatePropagation();
+    window.addEventListener("scrollend", holdBackScrollEnd, true);
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+
+      // The last the page hears before it stalls is 12px, still close enough
+      // to the bottom to count as being there.
+      dispatchTouch(list, "touchstart", 300);
+      dispatchTouch(list, "touchmove", 312);
+      list.scrollTop -= 12;
+      const position = list.scrollTop;
+      await nextFrames(2);
+      dispatchTouch(list, "touchend", 312);
+      const busyUntil = performance.now() + 300;
+      while (performance.now() < busyUntil);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(list.scrollTop, "nothing may move the list mid-glide").toBe(position);
+    } finally {
+      window.removeEventListener("scrollend", holdBackScrollEnd, true);
+      await screen.unmount();
     }
   });
 

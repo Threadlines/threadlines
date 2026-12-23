@@ -51,7 +51,7 @@ export const GUIDE_TOPICS: ReadonlyArray<GuideTopic> = [
 
 The project picker at the top of the sidebar lists projects A to Z. The sliders button beside it groups threads by project or computer and sorts them by recent activity, newest, oldest, title, or a custom order. In the custom order you drag rows to arrange them, or use Move up and Move down in a thread's menu, and only you move a row; new threads go to the bottom, a group keeps its place when its top thread goes, a new group goes last, and the same button can reset the order. Pinned threads stay above a thin line in every sort, under a project's lead chat, which comes first. When the list is grouped, drag a group's header to move the whole group, in any sort; its menu has Move up, Move down and Use automatic order. These orders are kept per device, so a phone has its own.
 
-{place:threads.yourTurnSidebar} turns on an experimental sidebar, off by default. It sorts threads into three sections instead of groups: Your turn (a question, an approval, a failure, a plan or a finished turn you haven't read), Working and Idle. Your turn puts approvals, questions and failures first, then plans, then finished turns, with the longest wait first. Working and Idle keep your sort. Lead chats and pinned threads stay at the top of whichever section they're in. Idle shows those and the three other threads with the latest activity, counting when you opened them; Show more under it brings the rest. Click a section's header to fold it. This setting is per device.
+{place:threads.yourTurnSidebar} turns on an experimental sidebar, off by default. It sorts threads into three sections: Your turn (a question, an approval, a failure, a plan or a finished turn you haven't read), Working and Idle. Your turn puts approvals, questions and failures first, then plans, then finished turns, with the longest wait first. Working and Idle keep your sort. Lead chats and pinned threads stay at the top of whichever section they're in. Idle shows those and the three other threads with the latest activity, counting when you opened them; Show more under it brings the rest. Click a section's header to fold it. With more than one computer, the sliders button can group the threads in each section by computer. This setting is per device.
 
 A new thread starts either in the project folder as it is, or in a worktree of its own: a separate git checkout on a new branch, so its changes stay apart until you merge them. You pick per thread in the composer; the default is {place:threads.startIn}, and new worktrees branch from {place:threads.worktreesFrom}. A project's setup script runs once in each new worktree. The agent can check setup_status while it works. For shells that report completion, the result includes the exit code and recent output on failure.
 
@@ -233,6 +233,8 @@ To carry on a thread on a linked computer, for example before shutting this one 
       "disk space",
       "disk full",
       "free space",
+      "low disk space",
+      "low on space",
       "clean up",
       "cache",
       "build files",
@@ -244,13 +246,15 @@ To carry on a thread on a linked computer, for example before shutting this one 
     ],
     body: `Fleet's Computers list shows each computer's free space, when this app connects to it and its Threadlines is recent enough. {place:fleet.storage} on a computer's page shows how full its disk is and how much is safe to clear. Review opens the Storage page.
 
-The Storage page shows what fills the disk: worktrees, Docker, emulators and virtual machines, package caches, the Recycle Bin on Windows, agents and Threadlines, and apps and your files. Opening it scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
+When a drive that Threadlines or its agents use drops under 25 GB free (or 5% on a smaller drive), open apps connected to that computer show a notice. They warn again under 5 GB (or 1%). Review opens that computer's Storage page. Closing the notice or opening the Storage page clears it on every device. Phones with {place:general.alertNeedsYou} on get an alert. Each drive warns once per level until there is room again. While a drive is low, its free space stays amber in Fleet and on the Storage page.
 
-"Safe to clear" lists what tools download or build again, such as package caches and the packages and build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. "Check first" rows are cleared one at a time. Each says what is lost, and opens to its button and, when there is one, a list to pick from. A stopped Docker shows Start on the row itself. Depending on the computer, that covers idle worktrees, Docker images and build cache, the Recycle Bin on Windows, emulators, simulators, test browsers and Rust build files in projects. Anything in use is skipped, and its row says why.
+The Storage page shows what fills the disk: worktrees, Docker, emulators and virtual machines, package caches, the Recycle Bin on Windows, agents and Threadlines, and apps and your files. The lines for worktrees that stay open to the biggest ones, and show when each was last used and why it stays. Opening the page scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
+
+"Safe to clear" lists what tools download or build again, such as package caches and the packages and build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. "Check first" rows are cleared one at a time. Each says what is lost, and opens to its button and, when there is one, a list to pick from. A stopped Docker shows Start on the row itself. Depending on the computer, that covers packages and build files in worktrees used in the last 7 days, idle worktrees, Docker images and build cache, the Recycle Bin on Windows, emulators, simulators, test browsers and Rust build files in projects. Anything in use is skipped, and its row says why.
 
 It never offers to delete games, apps, documents, photos, messages, other accounts' files, agent chat history or Docker volumes. Uncommitted work and branches stay.
 
-On Windows, when the worktree drive is nearly full and another one has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears the packages and build files of idle worktrees by itself, while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}).
+On Windows, when the worktree drive is nearly full and another one has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears the packages and build files of idle worktrees by itself, while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}). With it on, {place:sourceControl.buildFilesLimit} keeps packages and build files in all worktrees together under a set size, even with those cleanups off. Over it, the worktrees used longest ago lose theirs first. Any used in the last 24 hours, in use or with uncommitted work keep theirs, and a computer on battery waits.
 
 While a computer is offline, the page shows its last scan, with nothing to press. Clearing is for the user: agents have no tool for it.`,
   },
@@ -660,6 +664,30 @@ The ↓ count is only as fresh as the last fetch, and {place:sourceControl.fetch
 Switch between Maintained (every repository or project you can write to, including ones not cloned locally), Opened by me, and Assigned to me, or toggle Open and Closed. Search runs on the host, and you can filter by host, repository or project, labels, assignee, author, or local workspace repositories only. Clicking a row opens it in the split detail view with tabs across the top, comments, reactions where supported, title and body editing, close or reopen, label and assignee pickers, and New issue. Start thread opens a thread with the issue context, cloning the repository first or letting you pick a local workspace project when the issue has no Git repository (such as Jira Cloud).
 
 A blue dot on the Issues icon marks new open issues or comments on local workspace repositories. Opening Issues clears the dot across your connected devices until newer activity arrives. Connect or remove Jira Cloud sites in {place:sourceControl.issueTrackers} using your *.atlassian.net site, email, and an Atlassian API token (classic or scoped).`,
+  },
+  {
+    id: "ci",
+    title: "CI",
+    keywords: [
+      "ci",
+      "github actions",
+      "actions",
+      "workflow run",
+      "run workflow",
+      "build",
+      "nightly",
+      "release",
+      "failed run",
+      "failure alert",
+      "re-run",
+      "cancel run",
+      "log",
+    ],
+    body: `{place:ci}, beside Issues in the left bar, shows GitHub Actions runs from your projects on every connected computer, newest first, with what is running at the top. It covers GitHub and GitHub Enterprise Server only.
+
+Open a run to see its jobs, the step each one is on, and the logs of finished steps. GitHub gives out a job's log only once that job finishes, so a running job shows its step and timer, not live output. With write access to the repository you can cancel a run, re-run its failed jobs or all of them, and start any workflow that can run manually, with its own inputs and a branch or tag. A failed run can go to an agent as a draft in a new thread; nothing is sent until you send it.
+
+Threadlines can tell you when a run fails on the default branch or in a release. Each repository has its own switch for this on {place:ci}, on by default only for repositories you administer, and it applies on all your connected computers. You get an alert when a workflow goes from passing to failing, and at most one every 12 hours while it keeps failing: a notice in the app, a system notification when you aren't looking at the window, and an alert on phones that have {place:general.alertFailed} on. A blue dot on the CI icon stays until you've looked at the failure or a later run passes. Pull request and merge queue runs don't alert here.`,
   },
   {
     id: "pages-and-command-requests",

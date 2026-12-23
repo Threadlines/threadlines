@@ -68,7 +68,7 @@ async function mountDialog() {
       <WhatsNewDialogHost />
     </QueryClientProvider>,
   );
-  openWhatsNewDialog();
+  openWhatsNewDialog("settings");
 }
 
 describe("What's new", () => {

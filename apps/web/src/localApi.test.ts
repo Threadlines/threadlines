@@ -173,6 +173,17 @@ const rpcClientMock = {
     jiraSaveCredentials: vi.fn(),
     jiraClearCredentials: vi.fn(),
   },
+  ci: {
+    repositories: vi.fn(),
+    runs: vi.fn(),
+    run: vi.fn(),
+    jobLog: vi.fn(),
+    workflows: vi.fn(),
+    dispatch: vi.fn(),
+    runAction: vi.fn(),
+    subscribeAlerts: vi.fn(() => () => {}),
+    updateAlerts: vi.fn(),
+  },
   server: {
     getConfig: vi.fn(),
     refreshProviders: vi.fn(),

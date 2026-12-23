@@ -14,7 +14,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useInboxThreads } from "../hooks/useInboxThreads";
 import { useThreadMenu } from "../hooks/useThreadMenu";
 import { selectThreadByRef, useStore } from "../store";
-import { threadMoveStatus } from "../threadMove";
+import { threadMoveStatus } from "../threadMoveStatus";
 import {
   useCommandHandlers,
   type CommandActionHandler,

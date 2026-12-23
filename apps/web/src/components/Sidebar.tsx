@@ -181,14 +181,27 @@ import {
   type InboxReorder,
 } from "./sidebar/InboxLiveList";
 import { ProjectScopeMenu } from "./sidebar/ProjectScopeMenu";
-import { useHeldRequests, useInboxTurns, useOpenTurn, useTurnSlide } from "./sidebar/useInboxTurns";
+import {
+  useHeldRequests,
+  useHeldValue,
+  useInboxTurns,
+  useOpenTurn,
+  useTurnSlide,
+} from "./sidebar/useInboxTurns";
 import {
   foldIdleRows,
   INBOX_TURNS,
   type InboxTurn,
   keepOpenTurnListed,
+  partTurnsByGroup,
+  startedWorkSince,
 } from "./sidebar/yourTurn.logic";
-import { IdleFoldLine, NothingWaitingLine, TurnSectionHeader } from "./sidebar/YourTurnRows";
+import {
+  IdleFoldLine,
+  NothingWaitingLine,
+  TurnComputerLabel,
+  TurnSectionHeader,
+} from "./sidebar/YourTurnRows";
 import { provideInboxCustomOrderMenu } from "./sidebar/inboxCustomOrderMenu";
 import { SwipeUndoBar } from "./sidebar/SwipeUndoBar";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
@@ -366,6 +379,8 @@ function buildThreadJumpLabelMap(input: {
   return mapping.size > 0 ? mapping : EMPTY_THREAD_JUMP_LABELS;
 }
 
+const inboxComputerGroupKey = (environmentId: string) => `computer:${environmentId}`;
+
 /** The group a live row sits in while the inbox is grouped by project or computer. */
 function inboxLiveGroupKey(
   grouping: Exclude<SidebarGrouping, "none">,
@@ -373,7 +388,7 @@ function inboxLiveGroupKey(
 ): string {
   return grouping === "project"
     ? `project:${row.entry.projectKey}`
-    : `computer:${row.entry.thread.environmentId}`;
+    : inboxComputerGroupKey(row.entry.thread.environmentId);
 }
 
 /** A request row's key: a computer's moves share one row. */
@@ -1129,13 +1144,17 @@ export default function Sidebar() {
 
   // Grouping by computer needs a second computer to mean anything. One the user
   // disconnected counts, so disconnecting it doesn't also regroup the list.
-  // Sorted by turn, the list has sections of its own.
+  const hasSeveralComputers = environmentScopeOptions.length + disconnectedComputers.length > 1;
+  const groupsByComputer = sidebarGroupingSetting === "computer" && hasSeveralComputers;
+  // Sorted by turn, the list has sections of its own, and computers part the
+  // rows inside them.
   const sidebarGrouping: SidebarGrouping =
-    sortsByTurn ||
-    (sidebarGroupingSetting === "computer" &&
-      environmentScopeOptions.length + disconnectedComputers.length <= 1)
+    sortsByTurn || (sidebarGroupingSetting === "computer" && !groupsByComputer)
       ? "none"
       : sidebarGroupingSetting;
+  const turnsByComputer = sortsByTurn && groupsByComputer;
+  // Narrowed to one computer, the list needs no name over its rows.
+  const labelsTurnComputers = turnsByComputer && scopedEnvironmentIdValue === null;
   // The custom sort remembers where it first showed each group, so a group
   // keeps its place when its top row goes; a group new to it goes last.
   const customSeenGroups = useMemo(
@@ -1184,7 +1203,7 @@ export default function Sidebar() {
     [customSeenGroups, inboxGroupOrder, inboxSort],
   );
   const {
-    rows: turnRows,
+    rows: arrangedTurnRows,
     holdProps: turnHoldProps,
     release: releaseTurnHold,
     hold: turnHold,
@@ -1198,8 +1217,33 @@ export default function Sidebar() {
       scopedEnvironmentIdValue,
       roomsFilterActive,
       inboxSort,
+      turnsByComputer,
     ]),
   });
+  // Computers the user dragged in the inbox keep that order here, then this
+  // device and the rest by name. One renamed while the rows are held waits.
+  const computerOrderNow = useMemo(
+    () =>
+      turnsByComputer
+        ? appendInboxGroupKeys(
+            inboxGroupOrder,
+            environmentScopeOptions.map((option) => inboxComputerGroupKey(option.environmentId)),
+          )
+        : null,
+    [environmentScopeOptions, inboxGroupOrder, turnsByComputer],
+  );
+  const computerOrder = useHeldValue(computerOrderNow, turnHold);
+  const turnRows = useMemo(
+    () =>
+      arrangedTurnRows === null || computerOrder === null
+        ? arrangedTurnRows
+        : partTurnsByGroup(
+            arrangedTurnRows,
+            (row) => inboxLiveGroupKey("computer", row),
+            computerOrder,
+          ),
+    [arrangedTurnRows, computerOrder],
+  );
   const turnRowByKey = useMemo(
     () =>
       turnRows === null
@@ -1491,6 +1535,28 @@ export default function Sidebar() {
     setRevealedDoneCount(0);
   }, [scopedEnvironmentIdValue, scopedProjectKeyList]);
 
+  // A computer as the headers name it, with its connection when that isn't fine.
+  const describeComputer = useCallback(
+    (environmentId: EnvironmentId) => {
+      const machine = environmentScopeOptions.find(
+        (option) => option.environmentId === environmentId,
+      );
+      const record = savedEnvironmentRegistry[environmentId];
+      const MachineIcon = machine?.isPrimary ? MonitorIcon : CloudIcon;
+      return {
+        label: machine?.label ?? "Computer",
+        icon: <MachineIcon className="size-3.5 text-muted-foreground" />,
+        status:
+          record && !machine?.isPrimary
+            ? savedComputerStatusLabels[
+                savedComputerConnection(record, savedEnvironmentRuntimeById[environmentId])
+              ]
+            : null,
+      };
+    },
+    [environmentScopeOptions, savedEnvironmentRegistry, savedEnvironmentRuntimeById],
+  );
+
   // The live list as drawn: one section, or a section per project or
   // computer. Groups take the families as built (a family goes where its
   // parent goes) and the rows the fold left showing, in list order, so pins
@@ -1537,7 +1603,7 @@ export default function Sidebar() {
       const counts = countsByKey.get(group.key) ?? countInboxRowAttention(group.rows);
       let label: string;
       let icon: React.ReactNode;
-      let status = null;
+      let status: string | null = null;
       if (sidebarGrouping === "project") {
         const project = sidebarProjectByKey.get(first.projectKey);
         label = project?.displayName ?? first.projectLabel ?? "Project";
@@ -1550,20 +1616,7 @@ export default function Sidebar() {
           />
         ) : null;
       } else {
-        const machine = environmentScopeOptions.find(
-          (option) => option.environmentId === first.thread.environmentId,
-        );
-        label = machine?.label ?? "Computer";
-        const record = savedEnvironmentRegistry[first.thread.environmentId];
-        if (record && !machine?.isPrimary) {
-          const connection = savedComputerConnection(
-            record,
-            savedEnvironmentRuntimeById[record.environmentId],
-          );
-          status = savedComputerStatusLabels[connection];
-        }
-        const MachineIcon = machine?.isPrimary ? MonitorIcon : CloudIcon;
-        icon = <MachineIcon className="size-3.5 text-muted-foreground" />;
+        ({ label, icon, status } = describeComputer(first.thread.environmentId));
       }
       return {
         group: {
@@ -1581,12 +1634,10 @@ export default function Sidebar() {
     });
   }, [
     collapsedInboxGroups,
-    environmentScopeOptions,
+    describeComputer,
     liveEntries,
     openInboxKey,
     routeThreadKey,
-    savedEnvironmentRegistry,
-    savedEnvironmentRuntimeById,
     sidebarGrouping,
     sidebarProjectByKey,
     turnOf,
@@ -1663,6 +1714,7 @@ export default function Sidebar() {
     sidebarThreads,
     sidebarGrouping,
     turnOf,
+    turnsByComputer,
     shownGroups: liveSections.flatMap((section) => (section.group ? [section.group.key] : [])),
   };
   const inboxMoveSourceRef = useRef(inboxMoveSource);
@@ -1672,12 +1724,15 @@ export default function Sidebar() {
       liveEntries: rows,
       sidebarGrouping: grouping,
       turnOf: sectionOf,
+      turnsByComputer: partsTurns,
     } = inboxMoveSourceRef.current;
-    const peers = inboxCustomOrderPeers(
-      rows,
-      threadKey,
-      (row) => sectionOf(row) ?? (grouping === "none" ? null : inboxLiveGroupKey(grouping, row)),
-    );
+    const peers = inboxCustomOrderPeers(rows, threadKey, (row) => {
+      const turn = sectionOf(row);
+      if (turn !== undefined) {
+        return partsTurns ? `${turn}:${inboxLiveGroupKey("computer", row)}` : turn;
+      }
+      return grouping === "none" ? null : inboxLiveGroupKey(grouping, row);
+    });
     // "Your turn" goes by the wait, so no row there can be moved.
     const own = rows.find((row) => row.entry.threadKey === threadKey);
     return own !== undefined && sectionOf(own) === "yours" ? [threadKey] : peers;
@@ -1779,7 +1834,7 @@ export default function Sidebar() {
   const inboxListLayoutKey = useMemo(
     () =>
       inboxSort === "custom" || sidebarGrouping !== "none" || sortsByTurn
-        ? liveSections
+        ? `${labelsTurnComputers}|${liveSections
             .map(
               (section) =>
                 `${section.turn?.key ?? section.group?.key ?? ""}:${(section.turn ?? section.group)?.collapsed === true}:${section.rows
@@ -1790,9 +1845,9 @@ export default function Sidebar() {
                   )
                   .join(",")}`,
             )
-            .join(";")
+            .join(";")}`
         : "",
-    [inboxSort, liveSections, sidebarGrouping, sortsByTurn],
+    [inboxSort, labelsTurnComputers, liveSections, sidebarGrouping, sortsByTurn],
   );
   const turnListRef = useTurnSlide(turnRows, inboxListLayoutKey);
   const inboxReorder = useMemo<InboxReorder | null>(
@@ -2410,32 +2465,6 @@ export default function Sidebar() {
     };
   }, [clearSelection]);
 
-  // Sorted by turn, the search joins these controls and the row stays put over
-  // the list. In the inbox they scroll with it, under a search field.
-  const scopeMenu = (
-    <ProjectScopeMenu
-      options={scopeOptions}
-      projectByKey={sidebarProjectByKey}
-      scopedProjectKeys={scopedProjectKeys}
-      onScopeChange={handleScopeChange}
-      onToggleScopeProject={handleToggleScopeProject}
-      environmentOptions={environmentScopeOptions}
-      disconnectedComputers={disconnectedComputers}
-      onConnectComputer={connectComputer}
-      scopedEnvironmentId={scopedEnvironmentIdValue}
-      onEnvironmentScopeChange={handleEnvironmentScopeChange}
-      roomsOnly={roomsEnabled ? roomsOnly : null}
-      onRoomsOnlyChange={setRoomsOnly}
-      grouping={sortsByTurn ? null : sidebarGrouping}
-      onGroupingChange={handleGroupingChange}
-      sort={inboxSort}
-      onSortChange={scopeMenuHandlers.onSortChange}
-      onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
-      onAddProject={scopeMenuHandlers.onAddProject}
-      onSearch={sortsByTurn ? openCommandPalette : undefined}
-      searchShortcutLabel={commandPaletteShortcutLabel}
-    />
-  );
   const linkRequestRows = shownLinkRequests.map((item) =>
     item.kind === "single" ? (
       <InboxLinkRequestRow
@@ -2466,7 +2495,7 @@ export default function Sidebar() {
   const yourTurnFolded = collapsedInboxGroups[inboxTurnGroupKey("yours")] === true;
 
   // One live row and the children shown under it. The two lists place it.
-  const renderLiveRow = (row: InboxLiveRow<InboxEntry>) => {
+  const renderLiveRow = (row: InboxLiveRow<InboxEntry>, underComputerLabel = false) => {
     const { entry, shownChildren, shownRemoteChildren, childShortTitles, wrappedParent } = row;
     const turnRow = turnRowByKey?.get(entry.threadKey);
     const indentsChildren = turnRow !== undefined;
@@ -2519,6 +2548,8 @@ export default function Sidebar() {
           turn={turnRow?.turn}
           turnReason={turnRow?.reason?.status}
           turnSince={turnRow?.reason?.since}
+          startedWorkSince={turnRow?.turn === "working" ? startedWorkSince(row) : undefined}
+          showComputerMark={!underComputerLabel}
         />
         {shownChildren.map((child) => (
           <InboxChildRow
@@ -2607,28 +2638,24 @@ export default function Sidebar() {
             <ThreadHoverCardProvider>
               {/* Outside the scroll container: search and compose are chrome, and
                 chrome does not scroll away. The list clips beneath the rule. */}
-              {sortsByTurn ? (
-                scopeMenu
-              ) : (
-                <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
-                  <button
-                    type="button"
-                    aria-haspopup="dialog"
-                    data-testid="command-palette-trigger"
-                    className={SIDEBAR_LIST_FIELD_CLASS}
-                    onClick={openCommandPalette}
-                  >
-                    <SearchIcon className="size-3.5" />
-                    <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
-                    {commandPaletteShortcutLabel ? (
-                      // Keyboard chrome means nothing to a touch pointer.
-                      <Kbd className="h-4 min-w-0 rounded-sm px-1.5 text-[10px] pointer-coarse:hidden">
-                        {commandPaletteShortcutLabel}
-                      </Kbd>
-                    ) : null}
-                  </button>
-                </SidebarGroup>
-              )}
+              <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  data-testid="command-palette-trigger"
+                  className={SIDEBAR_LIST_FIELD_CLASS}
+                  onClick={openCommandPalette}
+                >
+                  <SearchIcon className="size-3.5" />
+                  <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
+                  {commandPaletteShortcutLabel ? (
+                    // Keyboard chrome means nothing to a touch pointer.
+                    <Kbd className="h-4 min-w-0 rounded-sm px-1.5 text-[10px] pointer-coarse:hidden">
+                      {commandPaletteShortcutLabel}
+                    </Kbd>
+                  ) : null}
+                </button>
+              </SidebarGroup>
               {/* No rule under the search: the boundary is the opaque chrome
                 above and a short fade the rows pass into. The Wrapped shelf
                 parks at the column's foot behind the same kind of fade; its
@@ -2642,7 +2669,35 @@ export default function Sidebar() {
                   floats over its foot, so it never covers the shelf. */}
                 <div className="relative flex min-h-0 flex-1 flex-col">
                   <SidebarContent ref={inboxLiveContentRef} className="gap-0 pb-3">
-                    {sortsByTurn ? null : scopeMenu}
+                    <ProjectScopeMenu
+                      options={scopeOptions}
+                      projectByKey={sidebarProjectByKey}
+                      scopedProjectKeys={scopedProjectKeys}
+                      onScopeChange={handleScopeChange}
+                      onToggleScopeProject={handleToggleScopeProject}
+                      environmentOptions={environmentScopeOptions}
+                      disconnectedComputers={disconnectedComputers}
+                      onConnectComputer={connectComputer}
+                      scopedEnvironmentId={scopedEnvironmentIdValue}
+                      onEnvironmentScopeChange={handleEnvironmentScopeChange}
+                      roomsOnly={roomsEnabled ? roomsOnly : null}
+                      onRoomsOnlyChange={setRoomsOnly}
+                      grouping={
+                        !sortsByTurn
+                          ? sidebarGrouping
+                          : hasSeveralComputers
+                            ? turnsByComputer
+                              ? "computer"
+                              : "none"
+                            : null
+                      }
+                      offersProjectGrouping={!sortsByTurn}
+                      onGroupingChange={handleGroupingChange}
+                      sort={inboxSort}
+                      onSortChange={scopeMenuHandlers.onSortChange}
+                      onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
+                      onAddProject={scopeMenuHandlers.onAddProject}
+                    />
 
                     {/* Threads another computer asked to start lead the list:
                       each waits for the user's Allow, and expires unanswered.
@@ -2727,16 +2782,30 @@ export default function Sidebar() {
                                 onToggleCollapsed={toggleTurnSection}
                               />
                             ) : null,
-                            ...rows.map((row) => (
-                              <InboxReorderRow
-                                key={row.entry.threadKey}
-                                threadKey={row.entry.threadKey}
-                                // "Your turn" goes by the wait, not by hand.
-                                movable={turn?.key !== "yours"}
-                              >
-                                {renderLiveRow(row)}
-                              </InboxReorderRow>
-                            )),
+                            ...rows.flatMap((row, rowIndex) => {
+                              const { environmentId } = row.entry.thread;
+                              // A folded section shows a row or two, unlabelled.
+                              const isLabelled = labelsTurnComputers && turn?.collapsed === false;
+                              const startsComputer =
+                                isLabelled &&
+                                rows[rowIndex - 1]?.entry.thread.environmentId !== environmentId;
+                              return [
+                                startsComputer ? (
+                                  <TurnComputerLabel
+                                    key={`${inboxTurnGroupKey(turn.key)}:${environmentId}`}
+                                    {...describeComputer(environmentId)}
+                                  />
+                                ) : null,
+                                <InboxReorderRow
+                                  key={row.entry.threadKey}
+                                  threadKey={row.entry.threadKey}
+                                  // "Your turn" goes by the wait, not by hand.
+                                  movable={turn?.key !== "yours"}
+                                >
+                                  {renderLiveRow(row, isLabelled)}
+                                </InboxReorderRow>,
+                              ];
+                            }),
                           ])}
                         </InboxLiveList>
                         {idleFold !== null &&

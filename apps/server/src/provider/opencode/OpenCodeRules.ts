@@ -4,7 +4,9 @@
  * OpenCode merges an agent's rules with the session's, and the last matching
  * rule wins. So the session ruleset is built in layers:
  *
- *   1. what the runtime mode asks about (Supervised asks for shell and edits);
+ *   1. what the runtime mode asks about (Supervised asks for shell and edits;
+ *      Auto-accept edits for shell, and the adapter then answers for commands
+ *      that only look around, OpenCodeReadOnlyShell);
  *   2. the Threadlines tool servers: every one denied, then this thread's own
  *      allowed. A deny whose resource is `*` also hides the tool, so each
  *      session sees only its own browser and room tools even though OpenCode
@@ -14,7 +16,9 @@
  *      deny of Threadlines' own tools). A deny's later exceptions come along
  *      (the plan agent denies edits but allows its plan files), never looser
  *      than the mode: an exception the mode would ask about still asks;
- *   4. a deny of OpenCode's tools for changing other sessions, which nothing
+ *   4. in the modes that accept edits, a question before git's own folder, where
+ *      commands that only look around run without one;
+ *   5. a deny of OpenCode's tools for changing other sessions, which nothing
  *      may override.
  *
  * Full access adds no mode rules: the adapter approves whatever OpenCode would
@@ -88,16 +92,23 @@ export function openCodeComputerServerName(toolKey: string): string {
 /**
  * OpenCode's own wildcard: `*` is any run of characters, `?` any one, and a
  * last ` *` is optional (`ls *` matches `ls`). The input may be a pattern
- * too, so `?` never stands for its `*`, which is more than one character.
+ * too, so `?` never stands for its `*`, which is more than one character. In
+ * a `literal` input, a real command or path, a `*` is a character like any.
  */
-function wildcardMatch(input: string, pattern: string): boolean {
+function wildcardMatch(
+  input: string,
+  pattern: string,
+  options: { readonly literal?: boolean; readonly ignoreCase?: boolean } = {},
+): boolean {
   const escaped = pattern
     .replaceAll("\\", "/")
     .replace(/[.+^${}()|[\]]/g, "\\$&")
     .replace(/\*/g, ".*")
-    .replace(/\?/g, "[^*]")
+    .replace(/\?/g, options.literal ? "." : "[^*]")
     .replace(/ \.\*$/, "( .*)?");
-  return new RegExp(`^${escaped}$`, "s").test(input.replaceAll("\\", "/"));
+  return new RegExp(`^${escaped}$`, options.ignoreCase ? "si" : "s").test(
+    input.replaceAll("\\", "/"),
+  );
 }
 
 /** Whether a pattern matches everything a resource does, itself a pattern or not. */
@@ -106,6 +117,73 @@ function covers(pattern: string, resource: string): boolean {
     wildcardMatch(resource, pattern) &&
     (!resource.endsWith(" *") || wildcardMatch(resource.slice(0, -2), pattern))
   );
+}
+
+/** Actions whose resources are file paths, which macOS and Windows match in any case. */
+const PATH_ACTIONS: ReadonlySet<string> = new Set(["external_directory", "read", "edit"]);
+
+/** What a set of rules says about one request: the last match wins, and no match asks. */
+export function openCodeRuleEffect(
+  rules: ReadonlyArray<OpenCodeRule>,
+  action: string,
+  resource: string,
+  platform: NodeJS.Platform = process.platform,
+): OpenCodeRule["effect"] {
+  const ignoreCase = PATH_ACTIONS.has(action) && (platform === "darwin" || platform === "win32");
+  return (
+    rules.findLast(
+      (rule) =>
+        wildcardMatch(action, rule.action) &&
+        wildcardMatch(resource, rule.resource, { literal: true, ignoreCase }),
+    )?.effect ?? "ask"
+  );
+}
+
+/** The patterns that match, between them, exactly what both of these do. */
+function patternsInBoth(left: string, right: string): ReadonlyArray<string> {
+  if (left === "" || right === "") return /^\**$/.test(left + right) ? [""] : [];
+  const [a, b] = [left[0]!, right[0]!];
+  const [afterA, afterB] = [left.slice(1), right.slice(1)];
+  const then = (first: string, nextLeft: string, nextRight: string) =>
+    patternsInBoth(nextLeft, nextRight).map((rest) =>
+      first === "*" && rest.startsWith("*") ? rest : first + rest,
+    );
+  // A `*` either ends here or takes in what the other pattern has next.
+  if (a === "*") return [...then(b === "*" ? "*" : "", afterA, right), ...then(b, left, afterB)];
+  if (b === "*") return [...then("", left, afterB), ...then(a, afterA, right)];
+  if (a === "?" || a === b) return then(b, afterA, afterB);
+  return b === "?" ? then(a, afterA, afterB) : [];
+}
+
+/** Git's own folder; in a worktree, the file that points at it. */
+const GIT_FOLDER = [".git", ".git/*", "*/.git", "*/.git/*"];
+
+/**
+ * Git's config and hooks name programs git runs, so an edit there is not just
+ * an edit: a mode that accepts edits still asks about those, also when the
+ * agent's own rules allow every edit. What the agent denies there stays denied.
+ * Each of its rules is cut down to git's folder, so no other file is touched.
+ */
+function gitFolderRules(agentRules: ReadonlyArray<OpenCodeRule>): ReadonlyArray<OpenCodeRule> {
+  const everything: OpenCodeRule = { action: "edit", resource: "*", effect: "ask" };
+  const rules = [
+    everything,
+    ...agentRules.filter((rule) => wildcardMatch("edit", rule.action)),
+  ].flatMap(({ resource, effect }) => {
+    const pattern = resource.replaceAll("\\", "/").replace(/\*+/g, "*");
+    // OpenCode's closing ` *` may match nothing.
+    const patterns = pattern.endsWith(" *") ? [pattern, pattern.slice(0, -2)] : [pattern];
+    return patterns.flatMap((one) =>
+      GIT_FOLDER.flatMap((folder) => patternsInBoth(one, folder)).map((inside): OpenCodeRule => ({
+        action: "edit",
+        resource: inside,
+        effect: effect === "deny" ? "deny" : "ask",
+      })),
+    );
+  });
+  // The last match wins, so of two rules for one pattern only the last counts.
+  const last = new Map(rules.map((rule, index) => [rule.resource, index]));
+  return rules.filter((rule, index) => last.get(rule.resource) === index);
 }
 
 function actionsOverlap(left: string, right: string): boolean {
@@ -170,8 +248,14 @@ export function openCodeSessionRules(input: {
   readonly deviceTools?: boolean;
   /** Computer-use and Chrome tools: ComputerControlService handles per-app/tab approvals itself. */
   readonly computerTools?: boolean;
+  /**
+   * Commands that only look around run without a question here (default true),
+   * so in the modes that accept edits, an edit to git's own folder asks.
+   */
+  readonly runsLookOnlyCommands?: boolean;
 }): ReadonlyArray<OpenCodeRule> {
   const mode = modeRules(input.runtimeMode);
+  const acceptsEdits = input.runtimeMode === "auto-accept-edits" || input.runtimeMode === "auto";
   const servers: ReadonlyArray<{ readonly prefix: string; readonly own: string | false }> = [
     {
       prefix: BROWSER_SERVER_PREFIX,
@@ -218,6 +302,9 @@ export function openCodeSessionRules(input: {
     ...agentRestrictions(input.agentRules, mode).flatMap((rule) =>
       rule.effect === "deny" ? [rule] : [rule, ...ownToolsOnly(rule)],
     ),
+    ...(acceptsEdits && input.runsLookOnlyCommands !== false
+      ? gitFolderRules(input.agentRules)
+      : []),
     // Last: neither the user's own config nor a mode may allow these again.
     ...OPENCODE_SESSION_TOOL_DENIES,
   ];

@@ -34,9 +34,10 @@ import { SystemWake } from "../power/Services/SystemWake.ts";
 import { readUserProcessCwdsStrict, type StrictProcessCwdsResult } from "../preview/processCwd.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { BuildFilesLimit } from "../storage/BuildFilesLimit.ts";
 import { SETUP_CHANGED, type StoredWorktreeOwner } from "./storedWorktrees.ts";
 import { VcsStatusBroadcaster } from "./VcsStatusBroadcaster.ts";
-import { WorktreeBuildFiles } from "./WorktreeBuildFiles.ts";
+import { WorktreeBuildFiles, type WorktreeBuildFilesSurvey } from "./WorktreeBuildFiles.ts";
 import { closeWorktree, worktreeCleanupLock } from "./worktreeGate.ts";
 import {
   makeReadWorktreeOwnership,
@@ -84,6 +85,8 @@ export interface WorktreeAutoCleanupSweeperShape {
   readonly storeIdle: (input: {
     paths: ReadonlyArray<string>;
   }) => Effect.Effect<VcsRunWorktreeCleanupResult, GitCommandError>;
+  /** When a sweep last took something, in epoch ms. Null when none did since the start. */
+  readonly sweptAtMs: Effect.Effect<number | null>;
 }
 
 /** Stores worktrees their thread let go of, instead of removing those no thread has. */
@@ -164,6 +167,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
     const gitWorkflow = yield* GitWorkflowService;
     const readBlockingOwnership = yield* makeReadWorktreeOwnership(options);
     const buildFiles = yield* Effect.serviceOption(WorktreeBuildFiles);
+    const buildFilesLimit = yield* Effect.serviceOption(BuildFilesLimit);
     const providerService = yield* Effect.serviceOption(ProviderService);
     const vcsStatusBroadcaster = yield* Effect.serviceOption(VcsStatusBroadcaster);
     const cleanupScripts = yield* Effect.serviceOption(WorktreeCleanupScripts);
@@ -194,7 +198,8 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
       mode: policy.mode,
     });
     const idleStorage: StoreWorktrees = {
-      release: (input) => selectIdleOwners({ ...input, needsBranch: true }),
+      release: (input) =>
+        selectIdleOwners({ ...input, needsBranch: true, idleDays: IDLE_WORKTREE_DAYS }),
       mode: null,
     };
 
@@ -1009,34 +1014,76 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
       Effect.orElseSucceed(() => false),
     );
 
-    /** Packages and build files in the idle worktrees the sweep could not remove. */
-    const clearInPlace = Effect.gen(function* () {
-      if (Option.isNone(buildFiles) || !(yield* mayClearInPlace) || !(yield* isAwake)) return;
-      const clearable = (yield* buildFiles.value.survey)
-        .filter((entry) => entry.blocked === null && entry.folders.length > 0)
-        .toSorted((left, right) => left.lastUsedMs - right.lastUsedMs);
-      const batch = nextBatch(
-        checkedClearPaths,
-        clearable.map((entry) => entry.path),
-      );
-      for (const target of batch) {
-        // Read again each time, because one clear can take a while.
-        if (!(yield* mayClearInPlace) || !(yield* isAwake)) return;
-        const result = yield* buildFiles.value.clear({
-          path: target,
-          kinds: ["packages", "build"],
-        });
-        if (result.status !== "skipped") {
-          yield* Effect.logInfo("vcs.worktree-build-files.swept", result);
+    /** Choosing a size asks for it, so this runs with both automatic cleanups off too. */
+    const limitBytes = Effect.gen(function* () {
+      if (Option.isNone(buildFilesLimit)) return null;
+      const settings = yield* serverSettings.getSettings;
+      return settings.worktreeRebuildDependencies &&
+        settings.worktreeBuildFilesLimitGb > 0 &&
+        (yield* isAwake)
+        ? settings.worktreeBuildFilesLimitGb * 1e9
+        : null;
+    }).pipe(Effect.orElseSucceed(() => null));
+
+    let sweptAtMs: number | null = null;
+    const noteSwept = Clock.currentTimeMillis.pipe(
+      Effect.map((at) => {
+        sweptAtMs = at;
+      }),
+    );
+
+    /** Those idle for 7 days. Returns the paths that lost something. */
+    const clearIdle = (listed: ReadonlyArray<WorktreeBuildFilesSurvey>) =>
+      Effect.gen(function* () {
+        const cleared = new Set<string>();
+        if (Option.isNone(buildFiles)) return cleared;
+        const clearable = listed
+          .filter((entry) => entry.blocked === null && entry.folders.length > 0)
+          .toSorted((left, right) => left.lastUsedMs - right.lastUsedMs);
+        const batch = nextBatch(
+          checkedClearPaths,
+          clearable.map((entry) => entry.path),
+        );
+        for (const target of batch) {
+          // Read again each time, because one clear can take a while.
+          if (!(yield* mayClearInPlace) || !(yield* isAwake)) break;
+          const result = yield* buildFiles.value.clear({
+            path: target,
+            kinds: ["packages", "build"],
+          });
+          if (result.status !== "skipped") {
+            cleared.add(target);
+            yield* Effect.logInfo("vcs.worktree-build-files.swept", result);
+          }
         }
-      }
+        return cleared;
+      });
+
+    /**
+     * Packages and build files in the worktrees the sweep could not remove: in the
+     * idle ones, and then in more of them while all together are over the limit.
+     */
+    const clearInPlace = Effect.gen(function* () {
+      if (Option.isNone(buildFiles) || !(yield* isAwake)) return;
+      const clearsIdle = yield* mayClearInPlace;
+      const isLimited = (yield* limitBytes) !== null;
+      if (!clearsIdle && !isLimited) return;
+      const listed = yield* buildFiles.value.survey({ kept: false });
+      const cleared = clearsIdle ? yield* clearIdle(listed) : new Set<string>();
+      if (cleared.size > 0) yield* noteSwept;
+      if (!isLimited || Option.isNone(buildFilesLimit)) return;
+      const count = yield* buildFilesLimit.value.apply({ listed, cleared, limitBytes });
+      if (count > 0) yield* noteSwept;
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("vcs.worktree-build-files.sweep-failed", { cause }),
       ),
     );
 
-    const sweep = runScheduledSweep.pipe(Effect.tap(() => clearInPlace));
+    const sweep = runScheduledSweep.pipe(
+      Effect.tap(({ removedCount }) => (removedCount > 0 ? noteSwept : Effect.void)),
+      Effect.tap(() => clearInPlace),
+    );
     const sweepNow: WorktreeAutoCleanupSweeperShape["sweepNow"] = () => sweep;
 
     const idleSweep = {
@@ -1092,6 +1139,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
       sweepNow,
       previewIdle,
       storeIdle,
+      sweptAtMs: Effect.sync(() => sweptAtMs),
     } satisfies WorktreeAutoCleanupSweeperShape;
   });
 

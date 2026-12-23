@@ -2106,6 +2106,28 @@ label:has(> select#reasoning-effort) select {
   }
 }
 
+/* The control a "Show me" button brought you to (the pencil on a picture). */
+.show-me-ring {
+  outline: 2px solid var(--primary-graph);
+  outline-offset: 2px;
+  animation: show-me-ring 1.1s ease-out 3;
+}
+
+@keyframes show-me-ring {
+  from {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-graph) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 16px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .show-me-ring {
+    animation: none;
+  }
+}
+
 /* A loading state holds back a beat, so content that lands fast (a diff, a
    chat's messages) never flashes it. */
 @keyframes loading-reveal {

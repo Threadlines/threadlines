@@ -465,6 +465,32 @@ export function alertPayload(input: {
   return build(20, 0);
 }
 
+/** A name that came from a host, safe to show: no control or direction characters, and no longer than `max`. */
+export const cleanName = (text: string, max: number): string =>
+  clip(text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, " "), max);
+
+/** An alert that is about no thread, in the shape push-sw.js reads. */
+export function noticePayload(input: {
+  readonly title: string;
+  readonly body: string;
+  readonly navigate: string;
+  readonly alertId: string;
+}): string {
+  const build = (titleMax: number, bodyMax: number) =>
+    JSON.stringify({
+      notification: {
+        title: cleanName(input.title, titleMax) || "Threadlines",
+        body: cleanName(input.body, bodyMax),
+        navigate: input.navigate,
+        alertId: input.alertId,
+        // Another computer, or a later try, may send the same one hours later.
+        once: true,
+      },
+    });
+  const text = build(100, 300);
+  return new TextEncoder().encode(text).length <= MAX_ALERT_PLAINTEXT_BYTES ? text : build(40, 80);
+}
+
 /** The test alert from Settings: proof that this computer can reach the phone. */
 export function testAlertPayload(input: {
   readonly computerLabel: string | null;

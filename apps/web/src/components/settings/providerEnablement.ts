@@ -16,7 +16,11 @@
  *
  * @module providerEnablement
  */
-import type { ServerSettings, UnifiedSettings } from "@threadlines/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettings,
+  type UnifiedSettings,
+} from "@threadlines/contracts";
 
 import { MAINTAINED_PROVIDER_DRIVER_KINDS } from "../../providerInstances";
 import {
@@ -44,6 +48,22 @@ export function deriveMaintainedProviderRows(
 
 export function isProviderRowEnabled(row: ProviderSettingsRow): boolean {
   return row.instance.enabled ?? true;
+}
+
+/**
+ * Whether nobody has switched this row yet, on or off. A switch is saved as an
+ * instance of its own, even when it goes back to what the default is.
+ * (`isDirty` leaves the switch out: it is about the other settings.)
+ */
+export function isProviderSwitchUntouched(
+  settings: ProviderSettingsState,
+  row: ProviderSettingsRow,
+): boolean {
+  if (settings.providerInstances[row.instanceId] !== undefined) return false;
+  const byDefault = deriveMaintainedProviderRows(DEFAULT_SERVER_SETTINGS).find(
+    (candidate) => candidate.instanceId === row.instanceId,
+  );
+  return byDefault !== undefined && isProviderRowEnabled(byDefault) === isProviderRowEnabled(row);
 }
 
 /**

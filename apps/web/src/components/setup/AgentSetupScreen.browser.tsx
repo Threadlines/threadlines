@@ -4,12 +4,14 @@ import {
   GENERAL_CHATS_PROJECT_ID,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
-  type GitHubAuthState,
+  type EnvironmentApi,
   type LocalApi,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerConfig,
   type ServerProvider,
+  type ServerSettings,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -19,31 +21,38 @@ import {
   createRoute,
   createRouter,
   Outlet,
-  useSearch,
 } from "@tanstack/react-router";
-import * as Option from "effect/Option";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 
 import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "../../environmentApi";
+import {
   resetPrimaryEnvironmentDescriptorForTests,
   writePrimaryEnvironmentDescriptor,
 } from "../../environments/primary";
-import { resetSourceControlDiscoveryStateForTests } from "../../lib/sourceControlDiscoveryState";
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
-import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
+import {
+  getServerConfig,
+  resetServerStateForTests,
+  setServerConfigSnapshot,
+} from "../../rpc/serverState";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { ToastProvider } from "../ui/toast";
-import { parseSetupStep } from "./agentSetup.logic";
 import { AddProjectDialog } from "../addProject/AddProjectDialog";
 import { useAddProjectStore } from "../addProject/addProjectStore";
+import {
+  buildProviderEnablementPatch,
+  deriveMaintainedProviderRows,
+} from "../settings/providerEnablement";
 import { useFirstRunSetupDismissalStore } from "./firstRunGate";
 import { AgentSetupScreen } from "./AgentSetupScreen";
-import { SETUP_PROGRESS_STORAGE_KEY, useSetupProgressStore } from "./setupProgress";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -123,11 +132,6 @@ function seedFreshComputer() {
   } as never);
 }
 
-function SetupRoute() {
-  const search = useSearch({ strict: false }) as { step?: unknown };
-  return <AgentSetupScreen routeStep={parseSetupStep(search.step)} />;
-}
-
 function renderSetup(initialEntry = "/setup") {
   const rootRoute = createRootRoute({
     component: () => (
@@ -140,7 +144,7 @@ function renderSetup(initialEntry = "/setup") {
   const setupRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/setup",
-    component: SetupRoute,
+    component: AgentSetupScreen,
   });
   const indexRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -174,8 +178,6 @@ describe("AgentSetupScreen", () => {
   let mounted: Awaited<ReturnType<typeof renderSetup>["mounted"]> | null = null;
 
   beforeEach(async () => {
-    localStorage.removeItem(SETUP_PROGRESS_STORAGE_KEY);
-    useSetupProgressStore.setState({ byEnvironmentId: {} });
     await __resetLocalApiForTests();
     resetAppAtomRegistryForTests();
     resetServerStateForTests();
@@ -190,112 +192,122 @@ describe("AgentSetupScreen", () => {
     resetPrimaryEnvironmentDescriptorForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
     resetServerStateForTests();
-    resetSourceControlDiscoveryStateForTests();
+    __resetEnvironmentApiOverridesForTests();
     resetAppAtomRegistryForTests();
     await __resetLocalApiForTests();
     Reflect.deleteProperty(window, "nativeApi");
     await resetTestPage();
   });
 
-  it("opens GitHub's page once when its sign-in code arrives", async () => {
-    const verificationUrl = "https://github.com/login/device";
-    let githubAuth: GitHubAuthState = {
-      status: "idle",
-      verificationUrl: null,
-      userCode: null,
-      message: null,
-    };
-    const openExternal = vi.fn(async () => {});
-    window.nativeApi = {
-      server: {
-        discoverSourceControl: async () => ({
-          versionControlSystems: [],
-          sourceControlProviders: [
-            {
-              kind: "github",
-              label: "GitHub",
-              executable: "gh",
-              status: "available",
-              version: Option.some("2.108.0"),
-              installHint: "Install GitHub CLI.",
-              detail: Option.none(),
-              auth: {
-                status: "unauthenticated",
-                account: Option.none(),
-                host: Option.none(),
-                detail: Option.none(),
-              },
-            },
-          ],
-        }),
-        getSourceControlSetup: async () => ({ tools: [], githubAuth }),
-        // The code comes from a later poll, after the row has made room for it.
-        startGitHubAuth: async () => {
-          const started = { ...githubAuth, status: "running" as const };
-          githubAuth = { ...started, verificationUrl, userCode: "ABCD-1234" };
-          return started;
-        },
-      },
-      shell: { openExternal },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(serverConfig([]));
-    mounted = await renderSetup("/setup?step=folder").mounted;
-
-    await page.getByRole("button", { name: "Sign in to GitHub" }).click();
-    await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
-    await expect.poll(() => openExternal.mock.calls).toEqual([[verificationUrl]]);
-  });
-
-  it("enables OpenCode and starts one install when the server offers it", async () => {
-    const missing = (driver: string, canInstall = true) =>
-      provider(driver, {
-        installed: false,
-        status: "error",
-        auth: { status: "unknown" },
-        versionAdvisory: {
-          status: "unknown",
-          currentVersion: null,
-          latestVersion: null,
-          updateCommand: null,
-          canUpdate: false,
-          installCommand: canInstall ? "npm install" : null,
-          canInstall,
-          checkedAt: null,
-          message: null,
-        },
-      });
-    const updateProvider = vi.fn().mockResolvedValue({ providers: [] });
+  /** The websocket calls the page makes, answered the way a server would. */
+  function stubServer(overrides: Record<string, unknown> = {}) {
     const updateSettings = vi.fn(async (patch: object) => ({
-      ...DEFAULT_SERVER_SETTINGS,
+      ...getServerConfig()!.settings,
       ...patch,
     }));
-    const recordSetupEvent = vi.fn(async () => {});
+    const recordSetupEvent = vi.fn(async (_event: object) => {});
     window.nativeApi = {
-      server: { updateProvider, updateSettings, recordSetupEvent },
+      server: { updateSettings, recordSetupEvent, ...overrides },
     } as unknown as LocalApi;
-    const config = serverConfig([missing("codex"), missing("claudeAgent")]);
+    return { updateSettings, recordSetupEvent };
+  }
+
+  /** What the server says about itself, beside its agents. */
+  function setCapabilities(capabilities: Partial<ServerConfig["environment"]["capabilities"]>) {
+    const { environment } = serverConfig([]);
     writePrimaryEnvironmentDescriptor({
-      ...config.environment,
-      capabilities: { ...config.environment.capabilities, setupTelemetry: true },
+      ...environment,
+      capabilities: { ...environment.capabilities, ...capabilities },
     });
-    setServerConfigSnapshot(config);
+  }
+
+  function showProjects(...projects: ReadonlyArray<{ id: string; name: string; cwd: string }>) {
+    useStore.setState(
+      (state) =>
+        ({
+          environmentStateById: {
+            [ENVIRONMENT_ID]: {
+              ...state.environmentStateById[ENVIRONMENT_ID]!,
+              projectIds: projects.map(({ id }) => id),
+              projectById: Object.fromEntries(
+                projects.map((project) => [
+                  project.id,
+                  { ...project, environmentId: ENVIRONMENT_ID, scripts: [] },
+                ]),
+              ),
+            },
+          },
+        }) as never,
+    );
+  }
+
+  const missing = (driver: string, canInstall = true) =>
+    provider(driver, {
+      installed: false,
+      status: "error",
+      auth: { status: "unknown" },
+      versionAdvisory: {
+        status: "unknown",
+        currentVersion: null,
+        latestVersion: null,
+        updateCommand: null,
+        canUpdate: false,
+        installCommand: canInstall ? "npm install" : null,
+        canInstall,
+        checkedAt: null,
+        message: null,
+      },
+    });
+  /** The settings after a click on an agent's switch, as the Providers page saves it. */
+  const switched = (settings: ServerSettings, driver: string, enabled: boolean) => ({
+    ...settings,
+    ...buildProviderEnablementPatch({
+      settings,
+      changes: deriveMaintainedProviderRows(settings)
+        .filter((row) => row.isDefault && row.driver === driver)
+        .map((row) => ({ row, enabled })),
+    }),
+  });
+  const signedOut = (driver: string) =>
+    provider(driver, { status: "warning", auth: { status: "unauthenticated" } });
+  const offButFound = (driver: string) =>
+    provider(driver, {
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      auth: { status: "unknown" },
+      detection: { status: "found", path: `/usr/local/bin/${driver}` },
+    });
+  const heading = (name: string) => page.getByRole("heading", { name, level: 1 });
+  const agentRows = () =>
+    page
+      .getByTestId("setup-agent-row")
+      .all()
+      .map((row) => row.element().getAttribute("data-driver-kind"));
+
+  it("installs OpenCode once from one click, then asks what to work on", async () => {
+    setCapabilities({ setupTelemetry: true });
+    const updateProvider = vi.fn().mockResolvedValue({ providers: [] });
+    const { updateSettings, recordSetupEvent } = stubServer({ updateProvider });
+    setServerConfigSnapshot(serverConfig([missing("codex"), missing("claudeAgent")]));
     mounted = await renderSetup().mounted;
-    await expect.element(page.getByRole("button", { name: "Install Codex" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Install Claude Code" })).toBeVisible();
-    await page.getByRole("button", { name: "Try free with OpenCode" }).click();
-    await expect.element(page.getByText("Connect your agents")).toBeVisible();
-    expect(updateProvider).not.toHaveBeenCalled();
+    await expect.element(heading("Add an agent to start")).toBeVisible();
+    expect(agentRows()).toEqual(["opencode", "claudeAgent", "codex"]);
+
+    await page.getByRole("button", { name: "Start free with OpenCode" }).click();
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
     const patch = updateSettings.mock.calls[0]![0];
     expect(patch).toMatchObject({ providerInstances: { opencode: { enabled: true } } });
-    const enabled = {
-      ...serverConfig([missing("opencode")]),
-      settings: { ...DEFAULT_SERVER_SETTINGS, ...patch },
-    };
+    const settings = { ...DEFAULT_SERVER_SETTINGS, ...patch };
     // The check reports a missing CLI before enrichment supplies the install command.
-    setServerConfigSnapshot({ ...enabled, providers: [missing("opencode", false)] });
-    await expect.element(page.getByText("Install guide")).toBeVisible();
+    const withOpenCode = (openCode: ServerProvider) => ({
+      ...serverConfig([missing("codex"), missing("claudeAgent"), openCode]),
+      settings,
+    });
+    setServerConfigSnapshot(withOpenCode(missing("opencode", false)));
+    await expect.element(page.getByText("Starting install…")).toBeVisible();
     expect(updateProvider).not.toHaveBeenCalled();
-    setServerConfigSnapshot(enabled);
+    setServerConfigSnapshot(withOpenCode(missing("opencode")));
     await vi.waitFor(() =>
       expect(updateProvider).toHaveBeenCalledWith({
         provider: "opencode",
@@ -303,37 +315,28 @@ describe("AgentSetupScreen", () => {
         action: "install",
       }),
     );
-    setServerConfigSnapshot({ ...enabled, providers: [provider("opencode")] });
-    await expect.element(page.getByTestId("setup-continue")).toBeEnabled();
+    setServerConfigSnapshot(withOpenCode(provider("opencode")));
+    await expect.element(heading("Open a project to start")).toBeVisible();
     expect(updateProvider).toHaveBeenCalledTimes(1);
+
     await page.getByTestId("setup-later").click();
-    expect(recordSetupEvent.mock.calls).toEqual([
-      [
-        {
-          kind: "step_shown",
-          step: "agents",
-          isFirstRun: true,
-          anyAgentFound: false,
-          anyAgentReady: false,
-          agentsStillChecking: false,
-        },
-      ],
-      [
-        {
-          kind: "step_shown",
-          step: "connect",
-          isFirstRun: true,
-          anyAgentFound: false,
-          anyAgentReady: false,
-          agentsStillChecking: false,
-        },
-      ],
-      [{ kind: "dismissed", step: "connect" }],
+    const shown = { kind: "step_shown", isFirstRun: true, anyAgentFound: false };
+    expect(recordSetupEvent.mock.calls.map(([event]) => event)).toEqual([
+      { ...shown, step: "agents", anyAgentReady: false, agentsStillChecking: false },
+      {
+        ...shown,
+        step: "folder",
+        anyAgentFound: true,
+        anyAgentReady: true,
+        agentsStillChecking: false,
+        anyProjectFound: false,
+      },
+      { kind: "dismissed", step: "folder" },
     ]);
   });
 
   it.each([true, false])(
-    "starts General chat locally without a folder (first run %s)",
+    "starts General chat locally without a project (first run %s)",
     async (isFirstRun) => {
       if (!isFirstRun)
         useFirstRunSetupDismissalStore.setState({ dismissedKeys: new Set([ENVIRONMENT_ID]) });
@@ -341,167 +344,184 @@ describe("AgentSetupScreen", () => {
         draftThreadsByThreadKey: {},
         logicalProjectDraftThreadKeyByLogicalProjectKey: {},
       });
-      const recordSetupEvent = vi.fn(async () => {});
-      window.nativeApi = { server: { recordSetupEvent } } as unknown as LocalApi;
+      setCapabilities({ setupTelemetry: true });
+      const { recordSetupEvent } = stubServer();
       const config = serverConfig([provider("codex"), provider("claudeAgent")]);
-      writePrimaryEnvironmentDescriptor({
-        ...config.environment,
-        capabilities: { ...config.environment.capabilities, setupTelemetry: true },
-      });
       setServerConfigSnapshot({
         ...config,
         settings: { ...config.settings, defaultThreadEnvMode: "worktree" },
       });
       mounted = await renderSetup().mounted;
-      await page.getByTestId("setup-continue").click();
-      await expect
-        .element(page.getByTestId("setup-start"))
-        .toHaveTextContent("Start in General chat");
-      await page.getByTestId("setup-start").click();
-      expect(
-        useComposerDraftStore.getState().getDraftSessionByProjectRef({
-          environmentId: ENVIRONMENT_ID,
-          projectId: GENERAL_CHATS_PROJECT_ID,
-        }),
-      ).toMatchObject({ branch: null, worktreePath: null, envMode: "local" });
+      await page.getByRole("button", { name: "Start without a project" }).click();
+      await page.getByRole("button", { name: "What can you help me with?" }).click();
+      await vi.waitFor(() =>
+        expect(
+          useComposerDraftStore.getState().getDraftSessionByProjectRef({
+            environmentId: ENVIRONMENT_ID,
+            projectId: GENERAL_CHATS_PROJECT_ID,
+          }),
+        ).toMatchObject({ branch: null, worktreePath: null, envMode: "local" }),
+      );
       expect(recordSetupEvent).toHaveBeenCalledWith({
         kind: "finished",
         isFirstRun,
         destination: "general_chat",
         connectSkipped: true,
+        firstMessage: "suggestion",
+        suggestion: "what_can_you_help_with",
       });
     },
   );
 
-  it("picks what is on this computer and turns on exactly the picked agents", async () => {
-    const updateSettings = vi.fn().mockResolvedValue(DEFAULT_SERVER_SETTINGS);
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: { updateSettings },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(
-      serverConfig([
-        // Signed in and on: picked.
-        provider("codex"),
-        // On by default but not installed: left unpicked, and turned off.
-        provider("claudeAgent", {
-          installed: false,
-          status: "error",
-          auth: { status: "unknown" },
-        }),
-        // Off, but the file-only look found it: picked, and turned on.
-        provider("cursor", {
-          enabled: false,
-          installed: false,
-          status: "disabled",
-          auth: { status: "unknown" },
-          detection: { status: "found", path: "/usr/local/bin/cursor-agent" },
-        }),
-        provider("opencode", {
-          enabled: false,
-          installed: false,
-          status: "disabled",
-          auth: { status: "unknown" },
-          detection: { status: "notFound" },
-        }),
-      ]),
-    );
-
-    const rendered = renderSetup();
-    mounted = await rendered.mounted;
-
-    await expect
-      .element(page.getByRole("checkbox", { name: /^Codex: / }))
-      .toHaveAttribute("aria-checked", "true");
-    await expect
-      .element(page.getByRole("checkbox", { name: /^Grok Build: On this Mac/ }))
-      .toHaveAttribute("aria-checked", "true");
-    await expect
-      .element(page.getByRole("checkbox", { name: /^Claude: Not installed/ }))
-      .toHaveAttribute("aria-checked", "false");
-    await expect
-      .element(page.getByRole("checkbox", { name: /^OpenCode: Not installed/ }))
-      .toHaveAttribute("aria-checked", "false");
-
-    await page.getByTestId("setup-continue").click();
-
+  it("turns on what a first run finds, and never what someone turned off", async () => {
+    const { updateSettings } = stubServer();
+    const codexOff = switched(DEFAULT_SERVER_SETTINGS, "codex", false);
+    const found = [offButFound("codex"), missing("claudeAgent"), offButFound("cursor")];
+    // Codex is on by default. Someone turned it off before setup was done.
+    setServerConfigSnapshot({ ...serverConfig(found), settings: codexOff });
+    mounted = await renderSetup().mounted;
     await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
-    const patch = updateSettings.mock.calls[0]![0] as {
-      providerInstances: Record<string, { enabled?: boolean }>;
-    };
-    expect(patch.providerInstances.cursor?.enabled).toBe(true);
-    expect(patch.providerInstances.claudeAgent?.enabled).toBe(false);
-    expect(patch.providerInstances.codex).toBeUndefined();
+    expect(updateSettings.mock.calls[0]![0]).toMatchObject({
+      providerInstances: { codex: { enabled: false }, cursor: { enabled: true } },
+    });
 
-    // Cursor still needs its check and sign-in, so Connect is not skipped,
-    // and it lists only what was picked.
-    await vi.waitFor(() =>
-      expect(rendered.router.state.location.search).toEqual({ step: "connect" }),
-    );
-    const rows = page.getByTestId("setup-agent-row");
-    await expect.element(rows.first()).toHaveAttribute("data-driver-kind", "codex");
-    expect(rows.all().map((row) => row.element().getAttribute("data-driver-kind"))).toEqual([
-      "codex",
-      "cursor",
-    ]);
+    // The agent setup turned on is turned off by hand. Coming back leaves it off.
+    await mounted.unmount();
+    setServerConfigSnapshot({
+      ...serverConfig(found),
+      settings: switched(switched(codexOff, "cursor", true), "cursor", false),
+    });
+    mounted = await renderSetup().mounted;
+    await expect.element(page.getByRole("button", { name: "Turn on Grok Build" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Turn on Codex" })).toBeVisible();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("says it is still looking while a slow check runs, then names what it found", async () => {
-    const pending = { statusReason: "provider_probe_pending", installed: false } as const;
-    setServerConfigSnapshot(
-      serverConfig([provider("codex", pending), provider("claudeAgent", pending)]),
-    );
+  it("says it is looking while checks run, and goes on without a slow one", async () => {
+    const pending = provider("codex", {
+      installed: false,
+      statusReason: "provider_probe_pending",
+    });
+    setServerConfigSnapshot(serverConfig([pending, missing("claudeAgent")]));
     mounted = await renderSetup().mounted;
-    await expect.element(page.getByText(/^Looking for agents/)).toBeVisible();
-    // Past the short wait the agents can be picked, but none has been found.
+    await expect.element(heading("Checking your setup")).toBeVisible();
     await expect
-      .element(page.getByText(/^Still looking for agents on Test Mac/), { timeout: 8_000 })
+      .element(page.getByText("Still checking Codex."), { timeout: 10_000 })
       .toBeVisible();
-    await expect.element(page.getByTestId("setup-continue")).toBeEnabled();
-    setServerConfigSnapshot(
-      serverConfig([
-        provider("codex", { installed: false, status: "error", auth: { status: "unknown" } }),
-        provider("claudeAgent"),
-      ]),
-    );
-    await expect.element(page.getByText(/We found Claude on Test Mac/)).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Start free with OpenCode" }))
+      .toBeVisible();
+
+    // It turns up after all.
+    setServerConfigSnapshot(serverConfig([signedOut("codex"), missing("claudeAgent")]));
+    await expect.element(heading("Sign in to start")).toBeVisible();
+    expect(agentRows()).toEqual(["codex", "opencode"]);
   });
 
   it("calls only the folder Threadlines was started from its launch folder", async () => {
-    const showOnlyProject = (cwd: string) =>
-      useStore.setState(
-        (state) =>
-          ({
-            environmentStateById: {
-              [ENVIRONMENT_ID]: {
-                ...state.environmentStateById[ENVIRONMENT_ID]!,
-                projectIds: ["shop"],
-                projectById: {
-                  shop: {
-                    id: "shop",
-                    environmentId: ENVIRONMENT_ID,
-                    name: "Shop",
-                    cwd,
-                    scripts: [],
-                  },
-                },
-              },
-            },
-          }) as never,
-      );
     setServerConfigSnapshot(serverConfig([provider("codex")]));
-    showOnlyProject("/repo/project");
-    mounted = await renderSetup("/setup?step=folder").mounted;
-    const row = page.getByTestId("setup-folder-row");
-    const launchFolder = row.getByText("You started Threadlines from this folder.");
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/project" });
+    mounted = await renderSetup().mounted;
+    const row = page.getByTestId("start-project-row").first();
+    const launchFolder = row.getByText("Where you started Threadlines");
     await expect.element(launchFolder).toBeVisible();
-    showOnlyProject("/repo/shop");
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
     await expect.element(row.getByText("/repo/shop")).toBeVisible();
     await expect.element(launchFolder).not.toBeInTheDocument();
+  });
+
+  it("starts with the agent that works, and keeps the words if it stops working", async () => {
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const working = serverConfig([signedOut("codex"), provider("claudeAgent")]);
+    setServerConfigSnapshot(working);
+    mounted = await renderSetup().mounted;
+    await expect.element(page.getByText(/Claude is ready\. Codex isn't signed in\./)).toBeVisible();
+    const box = page.getByRole("textbox", { name: "Your first message" });
+    await box.fill("Fix the login page");
+
+    setServerConfigSnapshot(serverConfig([signedOut("codex"), signedOut("claudeAgent")]));
+    await expect.element(heading("Sign in to start")).toBeVisible();
+    setServerConfigSnapshot(working);
+    await expect.element(box).toHaveValue("Fix the login page");
+  });
+
+  it("makes a project of a folder only when the thread starts, and one however often it is tried", async () => {
+    setCapabilities({ recentAgentFolders: true });
+    stubServer({
+      listRecentAgentFolders: async () => ({
+        folders: [
+          { path: "/code/api", agent: "codex", lastUsedAt: new Date().toISOString() },
+          { path: "/code/site", agent: "claudeAgent", lastUsedAt: new Date().toISOString() },
+        ],
+      }),
+    });
+    const dispatchCommand = vi.fn(async (_command: { projectId?: string }) => ({ sequence: 1 }));
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      orchestration: { dispatchCommand },
+    } as unknown as EnvironmentApi);
+    setServerConfigSnapshot(serverConfig([provider("codex"), provider("claudeAgent")]));
+    mounted = await renderSetup().mounted;
+    await page.getByRole("radio", { name: /site/ }).click();
+    // The agent this folder was used with.
+    await expect.element(page.getByRole("combobox", { name: "Agent" })).toHaveTextContent("Claude");
+    const box = page.getByRole("textbox", { name: "Your first message" });
+    await box.fill("Fix the login page");
+    expect(dispatchCommand).not.toHaveBeenCalled();
+
+    dispatchCommand.mockRejectedValueOnce(new Error("That folder is gone."));
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText("Couldn't start the thread")).toBeVisible();
+    await expect.element(box).toHaveValue("Fix the login page");
+
+    // Made this time, but the connection drops before the answer.
+    dispatchCommand.mockRejectedValueOnce(new Error("The connection closed."));
+    await page.getByTestId("start-send").click();
+    await vi.waitFor(() => expect(dispatchCommand).toHaveBeenCalledTimes(2));
+    const created = dispatchCommand.mock.calls[1]![0];
+    expect(created).toMatchObject({ type: "project.create", workspaceRoot: "/code/site" });
+    expect(created).not.toHaveProperty("createWorkspaceRootIfMissing", true);
+    // The same project, which a server that has it would not make again.
+    expect(created.projectId).toBe(dispatchCommand.mock.calls[0]![0].projectId);
+    showProjects({ id: created.projectId!, name: "site", cwd: "/code/site" });
+    await vi.waitFor(() =>
+      expect(
+        useComposerDraftStore.getState().getDraftSessionByProjectRef({
+          environmentId: ENVIRONMENT_ID,
+          projectId: ProjectId.make(created.projectId!),
+        }),
+      ).not.toBeNull(),
+    );
+    expect(dispatchCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks an agent's data question before anything is sent to it", async () => {
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const muse = (acknowledged: boolean) =>
+      serverConfig([
+        provider("codex"),
+        provider("muse", { dataSharing: { enabled: true, acknowledged } }),
+      ]);
+    setServerConfigSnapshot(muse(false));
+    mounted = await renderSetup().mounted;
+    const suggestion = page.getByRole("button", { name: "Explain this project" });
+    const answeredBy = async (from: string, to: string) => {
+      await page.getByRole("combobox", { name: "Agent" }).click();
+      await page.getByRole("option", { name: to }).click();
+      await expect
+        .element(page.getByRole("combobox", { name: "Agent" }))
+        .not.toHaveTextContent(from);
+    };
+    await expect.element(suggestion).toBeEnabled();
+    await answeredBy("Codex", "Muse");
+    await expect.element(suggestion).toBeDisabled();
+    await expect.element(page.getByTestId("setup-agent-row")).toBeVisible();
+    // Not answering is fine too: another agent can take the message.
+    await answeredBy("Muse", "Codex");
+    await expect.element(suggestion).toBeEnabled();
+    await answeredBy("Codex", "Muse");
+    setServerConfigSnapshot(muse(true));
+    await expect.element(suggestion).toBeEnabled();
+    await expect.element(page.getByTestId("setup-agent-row")).not.toBeInTheDocument();
   });
 
   it("keeps its top bar clear of the window's own buttons", async () => {
@@ -529,12 +549,11 @@ describe("AgentSetupScreen", () => {
     }
   });
 
-  it("returns focus to Choose a folder when Add project closes", async () => {
-    setServerConfigSnapshot(serverConfig([]));
-    const rendered = renderSetup("/setup?step=folder");
-    mounted = await rendered.mounted;
+  it("returns focus to Open a folder when Add project closes", async () => {
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    mounted = await renderSetup().mounted;
 
-    const chooseFolder = page.getByRole("button", { name: "Choose a folder" });
+    const chooseFolder = page.getByRole("button", { name: "Open a folder" });
     await chooseFolder.click();
     const dialog = page.getByTestId("add-project-dialog");
     await expect.element(dialog).toBeInTheDocument();

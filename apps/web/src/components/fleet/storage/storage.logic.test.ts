@@ -2,6 +2,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   clearButtonLabel,
+  countChosenParts,
+  describeItemSize,
   describeSafeToClear,
   describeStorageSum,
   drivePercentFull,
@@ -20,10 +22,12 @@ import {
   sumStorageItems,
   toggleItem,
   togglePart,
+  toggleParts,
 } from "./storage.logic";
 import {
   TEST_CHECK_ITEMS,
   TEST_DRIVE,
+  TEST_RECENT_ITEM,
   TEST_SAFE_ITEMS,
   testItem,
   testJob,
@@ -162,6 +166,29 @@ describe("selection", () => {
     const last = { ...emulators, parts: emulators.parts.filter((part) => part.id === "tablet") };
     expect(nothingChosen(last, some)).toBe(false);
     expect(runItemFor(last, some)).toEqual({ itemId: "emulators", partIds: ["tablet"] });
+  });
+
+  it("leaves out what the server wants asked for, also when a new scan adds one", () => {
+    const row = TEST_RECENT_ITEM;
+    expect(describeItemSize(row, EMPTY_STORAGE_SELECTION)).toBe("67.0 GB");
+    expect(runItemFor(row, EMPTY_STORAGE_SELECTION).partIds).not.toContain("tree-2");
+    const all = toggleParts(EMPTY_STORAGE_SELECTION, row);
+    expect(countChosenParts(row, all)).toBe(12);
+    const none = toggleParts(all, row);
+    expect(nothingChosen(row, none)).toBe(true);
+    expect(describeItemSize(row, none)).toBe("78.0 GB");
+
+    // Also when it is the only one left.
+    const last = { ...row, parts: row.parts.slice(1, 2) };
+    expect(nothingChosen(last, EMPTY_STORAGE_SELECTION)).toBe(true);
+
+    // Used again since: nobody ticked it knowing that.
+    const parts = row.parts.map((part) =>
+      part.id === "tree-3" ? { ...part, startsOff: true } : part,
+    );
+    const today = togglePart(EMPTY_STORAGE_SELECTION, row, "tree-2");
+    expect(runItemFor({ ...row, parts }, today).partIds).toContain("tree-2");
+    expect(runItemFor({ ...row, parts }, today).partIds).not.toContain("tree-3");
   });
 
   it("takes one part alone from a row that was off", () => {

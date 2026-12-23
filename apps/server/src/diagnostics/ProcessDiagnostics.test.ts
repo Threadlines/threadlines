@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vite-plus/test";
+import { spawn } from "node:child_process";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it, vi } from "vite-plus/test";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -259,12 +262,32 @@ describe("ProcessDiagnostics", () => {
         expect(commands).toEqual([
           {
             command: "ps",
-            args: ["-axo", "pid=,ppid=,pgid=,stat=,pcpu=,rss=,etime=,time=,command="],
+            args: ["-axwwo", "pid=,ppid=,pgid=,stat=,pcpu=,rss=,etime=,time=,command="],
           },
         ]);
       }
     }),
   );
+
+  // Clearing a worktree's packages depends on finding its path in here.
+  it("reads whole command lines in any language, whatever the environment", async () => {
+    const folder = `/w/${"long-".repeat(40)}José/日本/app`;
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)", folder], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    vi.stubEnv("COLUMNS", "80");
+    vi.stubEnv("LC_ALL", "C");
+    try {
+      const rows = await Effect.runPromise(
+        ProcessDiagnostics.readAllProcessRows().pipe(Effect.provide(NodeServices.layer)),
+      );
+      expect(rows.find((row) => row.pid === child.pid)?.command).toContain(folder);
+    } finally {
+      vi.unstubAllEnvs();
+      child.kill();
+    }
+  }, 30_000);
 
   itEffect("coalesces concurrent process snapshot reads and reuses the cached result", () =>
     Effect.gen(function* () {

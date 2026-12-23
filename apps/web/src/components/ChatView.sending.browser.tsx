@@ -1312,6 +1312,61 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
+  it.each(["Sign in", "I've signed in"])(
+    "keeps a held message the user went on writing instead of sending it after %j",
+    async (button) => {
+      const { mounted, providerAuthStartRequests, turnStartRequests } =
+        await mountSignedOutProviderSend({
+          refreshedProviders: (signedOut) => [
+            { ...signedOut, status: "ready", auth: { status: "authenticated" } },
+          ],
+        });
+
+      try {
+        const goOnWriting = async () => {
+          useComposerDraftStore.getState().setPrompt(THREAD_REF, "Explain this repo, but don't");
+          await waitForLayout();
+        };
+        if (button === "Sign in") {
+          (await waitForButtonByText(button)).click();
+          await vi.waitFor(() => expect(providerAuthStartRequests()).toHaveLength(1), {
+            timeout: 8_000,
+            interval: 16,
+          });
+          emitProviderAuthEvent({ type: "command", flow: "login", command: "codex login" });
+          emitProviderAuthEvent({
+            type: "status",
+            status: "running",
+            exitCode: null,
+            detail: null,
+          });
+          await expect.element(page.getByText("Signing in…").first()).toBeVisible();
+          await goOnWriting();
+          emitProviderAuthEvent({ type: "status", status: "succeeded", exitCode: 0, detail: null });
+        } else {
+          await goOnWriting();
+          (await waitForButtonByText(button)).click();
+        }
+
+        await expect
+          .element(page.getByText("You changed your message, so it wasn't sent."))
+          .toBeVisible();
+        expect(turnStartRequests()).toHaveLength(0);
+        expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
+          "Explain this repo, but don't",
+        );
+        // Signed in now, so sending it is one ordinary click.
+        (await waitForSendButton()).click();
+        await vi.waitFor(() => expect(turnStartRequests()).toHaveLength(1), {
+          timeout: 8_000,
+          interval: 16,
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("keeps the held message and shows the last line when the sign-in fails", async () => {
     const { mounted, providerAuthStartRequests, turnStartRequests } =
       await mountSignedOutProviderSend({

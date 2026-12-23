@@ -20,6 +20,7 @@ describe("resolveSelectedDestination", () => {
     expect(selected("/pull-requests")).toBe("pull-requests");
     expect(selected("/issues")).toBe("issues");
     expect(selected("/issues/42")).toBe("issues");
+    expect(selected("/ci/github.com/Threadlines/threadlines/42")).toBe("ci");
     expect(selected("/fleet")).toBe("fleet");
     expect(selected("/scheduled")).toBe("scheduled");
     expect(selected("/usage")).toBe("usage");

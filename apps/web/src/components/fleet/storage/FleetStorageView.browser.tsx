@@ -24,6 +24,10 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "../../../environmentApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../../rpc/atomRegistry";
 import { TransportRequestTimeoutError } from "../../../rpc/transportError";
 import { SidebarProvider } from "../../ui/sidebar";
@@ -34,6 +38,7 @@ import { forgetComputerStorage } from "./storageStore";
 import {
   TEST_DRIVE,
   TEST_PICTURE_MOVE,
+  TEST_RECENT_ITEM,
   TEST_SAFE_ITEMS,
   TEST_SECOND_DRIVE,
   testItem,
@@ -112,13 +117,18 @@ function makeConfig(
   id: EnvironmentId,
   capable: boolean,
   settings: Partial<typeof DEFAULT_SERVER_SETTINGS>,
+  capabilities: Partial<ExecutionEnvironmentDescriptor["capabilities"]>,
 ): ServerConfig {
   const environment: ExecutionEnvironmentDescriptor = {
     environmentId: id,
     label: LABELS[id]!,
     platform: { os: "windows", arch: "x64" },
     serverVersion: "0.0.0-test",
-    capabilities: { repositoryIdentity: true, ...(capable ? { storageReport: true } : {}) },
+    capabilities: {
+      repositoryIdentity: true,
+      ...(capable ? { storageReport: true } : {}),
+      ...capabilities,
+    },
   };
   return {
     environment,
@@ -134,6 +144,7 @@ function connect(
     readonly snapshot?: StorageSnapshot;
     readonly capable?: boolean;
     readonly settings?: Partial<typeof DEFAULT_SERVER_SETTINGS>;
+    readonly capabilities?: Partial<ExecutionEnvironmentDescriptor["capabilities"]>;
   } = {},
 ) {
   let current = options.snapshot ?? null;
@@ -153,7 +164,12 @@ function connect(
     useDrive: vi.fn(async () => undefined),
     movePictures: vi.fn(async () => undefined),
   };
-  const config = makeConfig(id, options.capable !== false, options.settings ?? {});
+  const config = makeConfig(
+    id,
+    options.capable !== false,
+    options.settings ?? {},
+    options.capabilities ?? {},
+  );
   harness.registryById = {
     ...harness.registryById,
     [id]: { environmentId: id, label: LABELS[id] },
@@ -270,7 +286,10 @@ describe("Storage in Fleet", () => {
     resetAppAtomRegistryForTests();
     for (const id of [STUDIO, LAPTOP]) forgetComputerStorage(id);
   });
-  afterEach(closePage);
+  afterEach(async () => {
+    await closePage();
+    __resetEnvironmentApiOverridesForTests();
+  });
 
   it("shows free space and the way in before the first scan, and starts none", async () => {
     const studio = connect(STUDIO, { snapshot: testSnapshot({ report: null }) });
@@ -320,6 +339,14 @@ describe("Storage in Fleet", () => {
     await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
     await expect.element(row.getByText("Could not read")).toBeVisible();
     await expect.element(row).toMatchTextContent("count only what deleting a worktree frees");
+
+    // A line that counts several opens to the biggest, with why each stays.
+    await expect.element(row.getByText("Shop, feat/checkout")).not.toBeVisible();
+    await row.getByRole("button", { name: "31 still in use 96.4 GB" }).click();
+    await expect
+      .element(row.getByText("Used 2d ago. In use by a running program.", { exact: true }))
+      .toBeVisible();
+    await expect.element(row.getByText("And 29 smaller")).toBeVisible();
 
     const other = page.getByTestId("storage-category-other");
     await other.getByRole("button").click();
@@ -462,6 +489,38 @@ describe("Storage in Fleet", () => {
     // A row with no action has only its size.
     await expect.element(item("legacy")).toMatchTextContent("2.7 GB");
     await expect.element(item("legacy").getByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("clears the picked ones of a long list, and leaves out one used today until it is ticked", async () => {
+    const studio = connect(STUDIO, {
+      snapshot: testSnapshot({ report: testReport({ items: [TEST_RECENT_ITEM] }) }),
+    });
+    await open(storagePath(STUDIO));
+    const row = item("recent");
+    await expect.element(row).toMatchTextContent("67.0 GB");
+    await openRow("recent");
+    const box = (name: string) => row.getByRole("checkbox", { name, exact: true });
+    await expect.element(row).toMatchTextContent("11 of 12");
+    await expect.element(row).toMatchTextContent("Used 5h ago");
+    await expect.element(box("Shop, feat/part-2")).not.toBeChecked();
+    await expect.element(box("Shop, feat/part-11")).not.toBeInTheDocument();
+    await row.getByRole("button", { name: "Show all 12" }).click();
+    await expect.element(box("Shop, feat/part-11")).toBeChecked();
+
+    const all = row.getByRole("checkbox", { name: /^All in/ });
+    await all.click();
+    await expect.element(row).toMatchTextContent("12 of 12");
+    await all.click();
+    await expect.element(row).toMatchTextContent("0 of 12");
+    const clear = row.getByRole("button", { name: /^Clear Packages/ });
+    await expect.element(clear).toBeDisabled();
+    await box("Shop, feat/part-2").click();
+    await box("Shop, feat/part-12").click();
+    await clear.click();
+    const dialog = page.getByRole("alertdialog");
+    await expect.element(dialog.getByRole("listitem").nth(1)).toMatchTextContent("part-12");
+    await dialog.getByRole("button", { name: "Clear" }).click();
+    expect(studio.lastRun().items).toEqual([{ itemId: "recent", partIds: ["tree-2", "tree-12"] }]);
   });
 
   it("runs a row without a question at once", async () => {
@@ -713,5 +772,47 @@ describe("Storage in Fleet", () => {
     await open(storagePath(STUDIO));
     await expect.element(cleanup.getByRole("switch")).toBeVisible();
     await expect.element(cleanup).not.toMatchTextContent("Nothing runs");
+    // This one's Threadlines doesn't know the limit.
+    await expect.element(page.getByTestId("storage-limit")).not.toBeInTheDocument();
+  });
+
+  it("sets a size limit, which runs by itself", async () => {
+    const settings = {
+      worktreeStorageMode: "manual",
+      autoCleanupUnusedWorktreesDays: 0,
+      worktreeRebuildDependencies: true,
+    } as const;
+    let saved = { ...DEFAULT_SERVER_SETTINGS, ...settings };
+    const update = vi.fn(async (patch: object) => (saved = { ...saved, ...patch }));
+    __setEnvironmentApiOverrideForTests(STUDIO, { settings: { update } } as never);
+    const capabilities = { worktreeBuildFilesLimit: true };
+    const report = testReport({ worktreeBuildFiles: { bytes: 62.4e9 } });
+    connect(STUDIO, { snapshot: testSnapshot({ report }), settings, capabilities });
+    await open(storagePath(STUDIO));
+    const cleanup = page.getByTestId("storage-automatic");
+    await expect.element(cleanup).toMatchTextContent("Nothing runs automatically");
+    const limit = page.getByTestId("storage-limit");
+    await expect.element(limit).toMatchTextContent("62.4 GB");
+    await limit.getByRole("combobox").click();
+    await page.getByRole("option", { name: "50 GB" }).click();
+    expect(update).toHaveBeenCalledWith({ worktreeBuildFilesLimitGb: 50 });
+    await expect.element(cleanup).toMatchTextContent("Only the size limit runs automatically");
+    await cleanup.getByRole("switch").click();
+    await expect.element(limit).not.toBeInTheDocument();
+    await closePage();
+
+    // Sizes there would be too high, and it would clear more than it has to.
+    const shared = testReport({ worktreeBuildFiles: { bytes: 62.4e9, upTo: true } });
+    const inert = { snapshot: testSnapshot({ report: shared }), capabilities };
+    connect(STUDIO, { ...inert, settings });
+    await open(storagePath(STUDIO));
+    await expect.element(limit).toMatchTextContent("a limit does nothing there");
+    await expect.element(limit.getByRole("combobox")).toBeDisabled();
+    await closePage();
+
+    connect(STUDIO, { ...inert, settings: { ...settings, worktreeBuildFilesLimitGb: 50 } });
+    await open(storagePath(STUDIO));
+    await expect.element(limit.getByRole("combobox")).toBeEnabled();
+    await expect.element(cleanup).toMatchTextContent("Nothing runs automatically");
   });
 });

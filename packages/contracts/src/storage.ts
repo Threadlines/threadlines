@@ -9,6 +9,10 @@ import * as Schema from "effect/Schema";
 
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+/** How short of space a drive is. `full`: there is almost none left. */
+export const StorageLowLevel = Schema.Literals(["low", "full"]);
+export type StorageLowLevel = typeof StorageLowLevel.Type;
+
 export const StorageDrive = Schema.Struct({
   /** Its mount point, such as `/` or `C:\\`. */
   id: TrimmedNonEmptyString,
@@ -18,6 +22,8 @@ export const StorageDrive = Schema.Struct({
   freeBytes: NonNegativeInt,
   /** The drive the report describes: the one the user's home folder is on. */
   main: Schema.Boolean,
+  /** Set while it is short of space and Threadlines or its agents write to it. */
+  low: Schema.optionalKey(StorageLowLevel),
 });
 export type StorageDrive = typeof StorageDrive.Type;
 
@@ -28,12 +34,45 @@ export const StorageSpace = Schema.Struct({
 });
 export type StorageSpace = typeof StorageSpace.Type;
 
+/** A drive that ran low, which nobody has looked at yet. */
+export const StorageLowSpace = Schema.Struct({
+  /** The same for as long as the drive stays at this level. */
+  id: TrimmedNonEmptyString,
+  level: StorageLowLevel,
+  drive: StorageDrive,
+});
+export type StorageLowSpace = typeof StorageLowSpace.Type;
+
+/** `storage.subscribeLowSpace`: every open warning, now and after each change. */
+export const StorageLowSpaceState = Schema.Struct({ warnings: Schema.Array(StorageLowSpace) });
+export type StorageLowSpaceState = typeof StorageLowSpaceState.Type;
+
+/** `storage.markLowSpaceSeen`: closes these warnings on every device. */
+export const StorageMarkLowSpaceSeenInput = Schema.Struct({
+  ids: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(100)),
+});
+export type StorageMarkLowSpaceSeenInput = typeof StorageMarkLowSpaceSeenInput.Type;
+
+/** One of the things a line counts, such as a worktree. */
+export const StorageEntry = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  bytes: Schema.NullOr(NonNegativeInt),
+  /** Why it stays, when the line doesn't say. */
+  note: Schema.optionalKey(Schema.String),
+  usedAt: Schema.optionalKey(IsoDateTime),
+});
+export type StorageEntry = typeof StorageEntry.Type;
+
 export const StorageLine = Schema.Struct({
   id: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   /** Null when it could not be read, or was left alone on purpose (`note` says which). */
   bytes: Schema.NullOr(NonNegativeInt),
   note: Schema.optionalKey(Schema.String),
+  /** The biggest of what it counts, and how many more there are. */
+  entries: Schema.optionalKey(Schema.Array(StorageEntry)),
+  moreEntries: Schema.optionalKey(NonNegativeInt),
 });
 export type StorageLine = typeof StorageLine.Type;
 
@@ -54,6 +93,9 @@ export const StoragePart = Schema.Struct({
   bytes: Schema.NullOr(NonNegativeInt),
   /** The user can leave this one out (`StorageRunItem.partIds`). */
   selectable: Schema.optionalKey(Schema.Boolean),
+  /** Left out until the user ticks it: a worktree used today. */
+  startsOff: Schema.optionalKey(Schema.Boolean),
+  usedAt: Schema.optionalKey(IsoDateTime),
 });
 export type StoragePart = typeof StoragePart.Type;
 
@@ -92,6 +134,14 @@ export const StorageReport = Schema.Struct({
   drive: StorageDrive,
   categories: Schema.Array(StorageCategory),
   items: Schema.Array(StorageItem),
+  /** Packages and build files in all worktrees: what `worktreeBuildFilesLimitGb` limits. */
+  worktreeBuildFiles: Schema.optionalKey(
+    Schema.Struct({
+      bytes: NonNegativeInt,
+      /** Files here share space in a way the server can't measure, so the limit does nothing. */
+      upTo: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
 });
 export type StorageReport = typeof StorageReport.Type;
 

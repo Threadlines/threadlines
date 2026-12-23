@@ -207,6 +207,10 @@
       "types": "./src/fileAttachments.ts",
       "import": "./src/fileAttachments.ts"
     },
+    "./storageText": {
+      "types": "./src/storageText.ts",
+      "import": "./src/storageText.ts"
+    },
     "./phoneAlerts": {
       "types": "./src/phoneAlerts.ts",
       "import": "./src/phoneAlerts.ts"
@@ -518,6 +522,10 @@
     "./appPlaces": {
       "types": "./src/appPlaces.ts",
       "import": "./src/appPlaces.ts"
+    },
+    "./showMe": {
+      "types": "./src/showMe.ts",
+      "import": "./src/showMe.ts"
     },
     "./placeHref": {
       "types": "./src/placeHref.ts",
