@@ -186,10 +186,6 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
     path,
   };
 
-  const list = (directory: string) =>
-    fileSystem
-      .readDirectory(directory)
-      .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])));
   const stat = (target: string) =>
     fileSystem.stat(target).pipe(
       Effect.map((info) => ({
@@ -249,6 +245,14 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
       ahead.unshift(...target.slice(reached.length).split(path.sep));
     }
     return false;
+  });
+
+  /** What is in a history folder. One kept where macOS asks is left alone too. */
+  const list = Effect.fnUntraced(function* (directory: string) {
+    if (yield* linksToGuarded(path.resolve(directory))) return [];
+    return yield* fileSystem
+      .readDirectory(directory)
+      .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])));
   });
 
   /** {@link placeRecordedFolder}, with the links on the way to it taken into account. */
@@ -322,7 +326,10 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
       yield* list(input.claudeProjectsDir),
       (name) => {
         const directory = path.join(input.claudeProjectsDir, name);
-        return stat(directory).pipe(Effect.map((info) => ({ directory, info })));
+        return linksToGuarded(path.resolve(directory)).pipe(
+          Effect.flatMap((isGuarded) => (isGuarded ? Effect.succeed(null) : stat(directory))),
+          Effect.map((info) => ({ directory, info })),
+        );
       },
       { concurrency: READ_CONCURRENCY },
     );
@@ -387,12 +394,7 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
     );
   });
 
-  // History kept where macOS asks is left alone too.
-  const readable = [
-    ...(asksForAccess(computer, path.resolve(input.claudeProjectsDir)) ? [] : [readClaude]),
-    ...(asksForAccess(computer, path.resolve(input.codexSessionsDir)) ? [] : [readCodex]),
-  ];
-  yield* Effect.all(readable, { concurrency: 2, discard: true }).pipe(
+  yield* Effect.all([readClaude, readCodex], { concurrency: 2, discard: true }).pipe(
     Effect.timeoutOption(SCAN_TIMEOUT),
   );
 

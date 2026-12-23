@@ -145,6 +145,30 @@ it.layer(NodeServices.layer)("RecentAgentFolders", (it) => {
       );
     }).pipe(Effect.scoped),
   );
+
+  it.effect("leaves history alone that a link keeps where macOS asks", () =>
+    Effect.gen(function* () {
+      const { claude, codex, folder, home, input } = yield* makeHome;
+      const shop = folder("code", "shop");
+      const notes = folder("code", "notes");
+      claude(shop, "2026-12-20T10:00:00.000Z");
+      codex(notes, "2026-12-20T11:00:00.000Z");
+      const found = listRecentAgentFolders(input).pipe(
+        Effect.map((folders) => folders.map(({ path }) => path)),
+      );
+      const moveToDocuments = (directory: string) => {
+        const moved = NodePath.join(folder("Documents"), NodePath.basename(directory));
+        NodeFs.renameSync(directory, moved);
+        NodeFs.symlinkSync(moved, directory);
+      };
+      assert.deepEqual(yield* found, [notes, shop]);
+      // A whole home kept in a synced folder, then a single year of sessions.
+      moveToDocuments(NodePath.join(home, ".claude"));
+      assert.deepEqual(yield* found, [notes]);
+      moveToDocuments(NodePath.join(input.codexSessionsDir, "2026"));
+      assert.deepEqual(yield* found, []);
+    }).pipe(Effect.scoped),
+  );
 });
 
 describe("readRecordedFolder", () => {
