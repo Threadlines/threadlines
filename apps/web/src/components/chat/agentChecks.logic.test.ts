@@ -100,6 +100,10 @@ describe("checkToSave", () => {
       ["time npm test 2>&1 | tail -3", "npm test"],
       ["/usr/bin/time -p npm test", "npm test"],
       ["npx eslint . --ext .ts", "npx eslint . --ext .ts"],
+      [
+        'npx vitest run -t "adds one|removes one" | tail',
+        'npx vitest run -t "adds one|removes one"',
+      ],
     ] as const) {
       expect(saved(command), command).toBe(check);
     }
