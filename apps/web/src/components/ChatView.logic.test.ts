@@ -66,8 +66,8 @@ import {
   settleSetupTerminalReveal,
   goalSavesModelPick,
   automaticSwitchForDraft,
-  messagesWithoutCalledOffMove,
-  settledSessionInstanceId,
+  followAutomaticSwitches,
+  settledSession,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
@@ -850,10 +850,24 @@ describe("a move to a backup that Stop called off", () => {
     },
   };
   const request: ChatMessage = { ...asked, id: MessageId.make("request"), agentModels: {} };
+  /** A child's report that waits for its turn. It carries the pick the chat had when it came. */
+  const report: ChatMessage = {
+    ...asked,
+    id: MessageId.make("report"),
+    agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+  };
+  const queuedFollowUps = [
+    { messageId: report.id, text: "", attachments: [], queuedAt: report.createdAt },
+  ] as unknown as NonNullable<Thread["queuedFollowUps"]>;
   /** The chat after `messages`, with its session still on the backup. */
-  const chat = (messages: ChatMessage[], modelSelection = first): Thread => ({
+  const chat = (
+    messages: ChatMessage[],
+    modelSelection = first,
+    latestTurn?: NonNullable<Parameters<typeof makeThread>[0]>["latestTurn"],
+  ): Thread => ({
     ...makeThread({
       messages,
+      latestTurn: latestTurn ?? null,
       session: {
         provider: ProviderDriverKind.make("codex"),
         providerInstanceId: backup.instanceId,
@@ -865,9 +879,27 @@ describe("a move to a backup that Stop called off", () => {
     }),
     modelSelection,
   });
+  const firstsOther = { ...first, instanceId: ProviderInstanceId.make("first-other") };
+  const backupsOther = { ...backup, instanceId: ProviderInstanceId.make("backup-other") };
 
   it.each([
     { state: "was called off", thread: chat([asked, moved]), runsOn: undefined },
+    {
+      state: "was called off, and Retry went to the first provider's other account",
+      thread: chat([asked, moved], firstsOther),
+      runsOn: undefined,
+    },
+    {
+      state: "went through before a goal saved another pick",
+      thread: chat([asked, moved], firstsOther, {
+        turnId: TurnId.make("on-backup"),
+        state: "completed",
+        requestedAt: "2026-12-22T00:00:01.000Z",
+        startedAt: null,
+        completedAt: null,
+      }),
+      runsOn: backup.instanceId,
+    },
     {
       state: "was called off before another request arrived",
       thread: chat([asked, moved, request]),
@@ -882,17 +914,92 @@ describe("a move to a backup that Stop called off", () => {
   ])(
     "counts the backup's session as the chat's own only while the move stands: it $state",
     (row) => {
-      expect(settledSessionInstanceId(row.thread)).toBe(row.runsOn);
+      expect(settledSession(row.thread)?.providerInstanceId).toBe(row.runsOn);
     },
   );
 
-  it.each([
-    { chat: "a chat with earlier messages", messages: [asked, moved] },
-    { chat: "a new chat", messages: [moved] },
-  ])("gives the draft its pick back in $chat", ({ messages }) => {
-    const settled = messagesWithoutCalledOffMove(chat(messages));
+  it("leaves the model picker with the first account's agent", () => {
+    const claude = ProviderDriverKind.make("claudeAgent");
 
-    expect(automaticSwitchForDraft(settled, backup, moved.id)).toEqual(first);
+    const locked = deriveLockedProvider({
+      thread: chat([asked, moved]),
+      selectedProvider: claude,
+      threadProvider: claude,
+    });
+
+    expect(locked).toBe(claude);
+  });
+
+  // Each row: the chat as it is now, and what its draft on `draft` had followed until then.
+  it.each<{
+    readonly name: string;
+    readonly thread: Thread;
+    readonly draft: ModelSelection;
+    readonly latestId: MessageId;
+    readonly calledOffId?: MessageId;
+    readonly goesTo: ModelSelection | undefined;
+  }>([
+    {
+      name: "back from a move in a chat with earlier messages",
+      thread: chat([asked, moved]),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move that opened the chat",
+      thread: chat([moved]),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move that another chat's request followed before Stop",
+      thread: chat([asked, moved, request]),
+      draft: backup,
+      latestId: request.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move with a child's report waiting behind it",
+      thread: { ...chat([asked, moved, report]), queuedFollowUps },
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "nowhere when Retry goes to the first provider's other account",
+      thread: chat([asked, moved], firstsOther),
+      draft: first,
+      latestId: asked.id,
+      calledOffId: moved.id,
+      goesTo: undefined,
+    },
+    {
+      name: "to the backup provider's other account when Retry goes there",
+      thread: chat([asked, moved], backupsOther),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: backupsOther,
+    },
+    {
+      name: "nowhere when the user has picked another account since",
+      thread: chat([asked, moved]),
+      draft: firstsOther,
+      latestId: moved.id,
+      goesTo: undefined,
+    },
+    {
+      name: "to the backup when the move stands",
+      thread: chat([asked, moved], backup),
+      draft: first,
+      latestId: asked.id,
+      goesTo: backup,
+    },
+  ])("sends the draft $name", ({ thread, draft, latestId, calledOffId, goesTo }) => {
+    const followed = followAutomaticSwitches(thread, draft, { latestId, calledOffId });
+
+    expect(followed?.moved).toEqual(goesTo);
   });
 });
 

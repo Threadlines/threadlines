@@ -2029,36 +2029,85 @@ export function deriveProviderSendPreflight(input: {
   };
 }
 
-/** The latest message, once Stop or Cancel called off its move to a backup and the chat got its pick back. */
-function calledOffMove(thread: Pick<Thread, "messages" | "modelSelection">) {
-  // Another agent's message and a request still waiting carry no stamp of the chat's own agent.
+type SwitchedThread = Pick<Thread, "messages" | "modelSelection" | "queuedFollowUps">;
+
+/** Whether a message is a user message that had its turn, not one still waiting or cancelled before it. */
+function hadItsTurn(thread: SwitchedThread) {
+  const queued = new Set((thread.queuedFollowUps ?? []).map(({ messageId }) => messageId));
+  return (message: ChatMessage) =>
+    message.role === "user" &&
+    message.requestOutcome !== "cancelled" &&
+    !isTurnAside(message) &&
+    !queued.has(message.id);
+}
+
+/** The latest message, once the chat has left the backup which that message moved it to. */
+function calledOffMove(thread: SwitchedThread): ChatMessage | undefined {
+  // Another agent's message and a request still without an account carry no stamp of the chat's own agent.
+  const counts = hadItsTurn(thread);
   const latest = thread.messages.findLast(
-    (message) =>
-      message.role === "user" && message.imported !== true && message.agentModels?.primary,
+    (message) => message.imported !== true && message.agentModels?.primary && counts(message),
   );
-  const left = latest?.agentModels?.primary?.automaticSwitchFromModel;
-  return left?.instanceId === thread.modelSelection.instanceId ? latest : undefined;
+  const stamp = latest?.agentModels?.primary;
+  // Stop and Cancel give back the pick it left. A Retry can then go to that provider's other account.
+  return stamp?.automaticSwitchFromModel &&
+    stamp.modelSelection.instanceId !== thread.modelSelection.instanceId
+    ? latest
+    : undefined;
 }
 
-/** The account the chat's own session is on, unless the move that put it there was called off. */
-export function settledSessionInstanceId(
-  thread: Pick<Thread, "messages" | "modelSelection" | "session"> | null | undefined,
-): ProviderInstanceId | undefined {
-  const bound = ownAgentSession(thread)?.providerInstanceId;
-  const backup = thread && calledOffMove(thread)?.agentModels?.primary?.modelSelection;
-  return bound === backup?.instanceId ? undefined : bound;
+/** The chat's own session, unless a move to a backup that was called off left it there unused. */
+export function settledSession(
+  thread: (SwitchedThread & Pick<Thread, "session" | "latestTurn">) | null | undefined,
+): ThreadSession | null {
+  const session = ownAgentSession(thread);
+  const stamp = thread && calledOffMove(thread)?.agentModels?.primary;
+  // A turn since the move means the backup took the message, so its session holds the chat.
+  const unused =
+    stamp &&
+    session?.providerInstanceId === stamp.modelSelection.instanceId &&
+    thread.latestTurn?.turnId === stamp.automaticSwitchAfterTurn;
+  return unused ? null : session;
 }
 
-/** The chat's messages for its draft to follow, where a called-off move counts as never sent. */
-export function messagesWithoutCalledOffMove(
-  thread: Pick<Thread, "messages" | "modelSelection">,
-): Thread["messages"] {
-  const undone = calledOffMove(thread);
-  return undone
-    ? thread.messages.map((message) =>
-        message === undone ? { ...message, notSent: true } : message,
-      )
-    : thread.messages;
+/** What a chat's draft last followed. */
+export interface FollowedSwitches {
+  readonly latestId: MessageId | undefined;
+  /** The move to a backup that had been called off by then. */
+  readonly calledOffId: MessageId | undefined;
+}
+
+/** Where the draft goes for what the chat did since `before`, or undefined when that is nothing. */
+export function followAutomaticSwitches(
+  thread: SwitchedThread,
+  draft: ModelSelection | null,
+  before: FollowedSwitches | undefined,
+): { readonly follows: FollowedSwitches; readonly moved: ModelSelection | undefined } | undefined {
+  const calledOff = calledOffMove(thread);
+  const counts = hadItsTurn(thread);
+  const latestId = thread.messages.findLast(
+    (message) => message.notSent !== true && message !== calledOff && counts(message),
+  )?.id;
+  const calledOffId = calledOff?.id;
+  if (before && before.latestId === latestId && before.calledOffId === calledOffId) {
+    return undefined;
+  }
+  // To the draft, a called-off move was never sent, and it gives back the pick the chat has now.
+  const stamp = calledOff?.agentModels?.primary;
+  const settle = (message: ChatMessage): ChatMessage =>
+    message === calledOff && stamp
+      ? {
+          ...message,
+          notSent: true,
+          agentModels: { primary: { ...stamp, automaticSwitchFromModel: thread.modelSelection } },
+        }
+      : message;
+  const messages = thread.messages.filter(counts).map(settle);
+  const newlyCalledOff = before && calledOffId !== before.calledOffId ? calledOffId : undefined;
+  return {
+    follows: { latestId, calledOffId },
+    moved: automaticSwitchForDraft(messages, draft, newlyCalledOff ?? before?.latestId),
+  };
 }
 
 /** The model a draft follows to when automatic switches, one after another, left its account. */
@@ -2462,7 +2511,7 @@ export function deriveLockedProvider(input: {
     return null;
   }
   // Locks follow the thread's own agent, not another room agent in the slot.
-  const sessionProvider = ownAgentSession(input.thread)?.provider ?? null;
+  const sessionProvider = settledSession(input.thread)?.provider ?? null;
   if (sessionProvider) {
     return sessionProvider;
   }
