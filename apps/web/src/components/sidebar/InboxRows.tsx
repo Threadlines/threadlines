@@ -93,6 +93,8 @@ import {
   threadMoveStatusWord,
 } from "../../threadMove";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { TurnRowLines } from "./YourTurnRows";
+import type { InboxTurn } from "./yourTurn.logic";
 import {
   ThreadHoverCard,
   useThreadHoverCardHandle,
@@ -102,6 +104,9 @@ import { describedAwaitedTasks, formatBackgroundWaitWord } from "../../sessionSh
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 const ROW_ITEM_CLASS_NAME = "group/thread-row relative w-full";
+
+/** The left edge of a title after its project's mark (see TurnRowLines). */
+const ROW_INDENT_CLASS_NAME = "pl-[34px]";
 
 /** A row on a computer this app has lost: still there to read, plainly not live. */
 const ROW_OUT_OF_REACH_CLASS_NAME = "opacity-60";
@@ -169,6 +174,7 @@ export function ThreadPullRequestBadge({
   provider,
   threadRef,
   openPrLink,
+  iconOnly = false,
 }: {
   readonly pullRequests: readonly ThreadPullRequest[];
   readonly provider: VcsStatusResult["sourceControlProvider"] | null | undefined;
@@ -178,6 +184,8 @@ export function ThreadPullRequestBadge({
     pullRequest: Pick<ThreadPullRequest, "number" | "url">,
     threadRef: ScopedThreadRef,
   ) => void;
+  /** Leaves the number and the count to the tooltip. */
+  readonly iconOnly?: boolean;
 }) {
   const lead = leadThreadPullRequest(pullRequests);
   const prStatus = prStatusIndicator(lead, provider);
@@ -226,8 +234,8 @@ export function ThreadPullRequestBadge({
           >
             <prStatus.Icon className="size-3" />
             {/* The mono digits sit a hair high beside the glyph at this size. */}
-            <span className="translate-y-px">#{prStatus.number}</span>
-            {others.length > 0 ? (
+            {iconOnly ? null : <span className="translate-y-px">#{prStatus.number}</span>}
+            {others.length > 0 && !iconOnly ? (
               <span className="translate-y-px text-muted-foreground">+{others.length}</span>
             ) : null}
           </button>
@@ -649,12 +657,15 @@ export function ThreadStatusText({
   status,
   resting,
   restingClassName = "text-muted-foreground/50",
+  timeOnly = false,
   testId,
 }: {
   thread: SidebarThreadSummary;
   status: ThreadStatusPill | null;
   resting?: React.ReactNode;
   restingClassName?: string;
+  /** A turn at work shows its minutes alone: the row's dot says it works. */
+  timeOnly?: boolean;
   testId?: string | undefined;
 }) {
   const {
@@ -678,6 +689,8 @@ export function ThreadStatusText({
         statusWord
       ) : checkBackAt !== null ? (
         <RowCheckBackStatus at={checkBackAt} />
+      ) : isLive && timeOnly && liveClockStartedAt !== null && !status?.hasPendingInput ? (
+        <RelativeTimeLabel at={liveClockStartedAt} compact />
       ) : isLive ? (
         <RowLiveStatus
           word={liveWord}
@@ -779,6 +792,58 @@ function ChildFamilySummaryLine({
   );
 }
 
+/**
+ * A family on a one-line row, in the time's place: how many threads it holds,
+ * or how many failed. Opens the children in place, as
+ * {@link ChildFamilySummaryLine} does. A child that needs the user moves the
+ * row to "Your turn", so this never has to say so.
+ */
+function FamilyCountButton({
+  threadId,
+  family,
+  waiting,
+  onToggle,
+}: {
+  threadId: string;
+  family: InboxThreadFamily;
+  /** The parent itself waits on them. */
+  waiting: boolean;
+  onToggle: () => void;
+}) {
+  const { summary, open } = family;
+  const kind = summary.highlight?.kind;
+  return (
+    <button
+      type="button"
+      data-thread-selection-safe
+      data-testid={`thread-family-${threadId}`}
+      aria-expanded={open}
+      className={cn(
+        "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm font-mono text-[11px] leading-none tabular-nums underline-offset-2 hover:underline focus-ring pointer-coarse:py-2",
+        kind === "failed"
+          ? CHILD_SUMMARY_HIGHLIGHT_TONES.failed
+          : kind === "working" || waiting
+            ? WAITING_STATUS_TONE
+            : "text-muted-foreground",
+      )}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle();
+      }}
+      // Enter and Space are the button's, not the row's.
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      {summary.highlight?.kind === "failed"
+        ? formatChildThreadsHighlight(summary.highlight)
+        : formatChildThreadCount(summary.count)}
+      <ChevronRightIcon
+        aria-hidden="true"
+        className={cn("size-3 opacity-60", open && "rotate-90")}
+      />
+    </button>
+  );
+}
+
 export interface InboxThreadRowProps {
   thread: SidebarThreadSummary;
   status: ThreadStatusPill | null;
@@ -859,6 +924,14 @@ export interface InboxThreadRowProps {
    * row doesn't swipe.
    */
   onSwipeAction?: ThreadRowSwipeHandler | undefined;
+  /**
+   * Its section while the list is sorted by whose turn it is (the experimental
+   * sidebar), which decides the lines it draws. Absent in the inbox.
+   */
+  turn?: InboxTurn | undefined;
+  /** Why it is in "Your turn", and since when (`TurnReason`). */
+  turnReason?: ThreadStatusPill | null | undefined;
+  turnSince?: string | null | undefined;
 }
 
 /** See InboxThreadRowProps.remoteParent. */
@@ -910,6 +983,9 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     remoteParent = null,
     lineage,
     onSwipeAction,
+    turn,
+    turnReason = null,
+    turnSince = null,
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
@@ -1161,13 +1237,396 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     [markThreadDone, threadKey],
   );
 
+  // The parts both sidebars draw, each in its own lines.
+  const renameField = (
+    <input
+      ref={handleRenameInputRef}
+      className="min-w-0 flex-1 truncate rounded border border-ring bg-transparent px-0.5 text-base outline-none sm:text-xs"
+      value={renamingTitle}
+      onChange={handleRenameInputChange}
+      onKeyDown={handleRenameInputKeyDown}
+      onBlur={handleRenameInputBlur}
+      onClick={handleRenameInputClick}
+    />
+  );
+  const outsideOriginMark = thread.outsideOrigin ? (
+    <span
+      role="img"
+      aria-label={outsideOriginDescription(thread.outsideOrigin)}
+      data-testid={`thread-outside-origin-${thread.id}`}
+      className="inline-flex shrink-0 items-center"
+    >
+      <OutsideOriginMark
+        origin={thread.outsideOrigin}
+        className="size-3 text-muted-foreground/70"
+      />
+    </span>
+  ) : null;
+  const terminalMark = terminalStatus ? (
+    <span
+      role="img"
+      aria-label={terminalStatus.label}
+      className={cn("inline-flex items-center justify-center", terminalStatus.colorClass)}
+    >
+      <TerminalIcon className={cn("size-3", terminalStatus.pulse && "animate-status-pulse")} />
+    </span>
+  ) : null;
+  const pullRequestBadge = (
+    <ThreadPullRequestBadge
+      pullRequests={pullRequests}
+      provider={
+        gitStatus.data?.sourceControlProvider ??
+        (lookupProvider ? { kind: lookupProvider, name: "", baseUrl: "" } : undefined)
+      }
+      threadRef={threadRef}
+      openPrLink={openPrLink}
+      iconOnly={turn === "idle"}
+    />
+  );
+  const diffLabel =
+    showDiffStat && diffStat ? (
+      <span className="font-mono text-[10px] leading-none">
+        <span className="text-success">+{formatDiffCount(diffStat.additions)}</span>
+        <span className="ps-1 text-destructive">−{formatDiffCount(diffStat.deletions)}</span>
+      </span>
+    ) : null;
+  // Wrap up is the only hover action; pin lives in the row's context menu so
+  // a cursor sweeping the row can't hit it. The wrapper only mounts alongside
+  // the button -- empty, it would still paint its backdrop smear over the
+  // timestamp.
+  const wrapUpAction = canMarkDone ? (
+    <RowFloatingActions isActive={isActive} isSelected={isSelected}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              data-thread-selection-safe
+              data-testid={`thread-done-${thread.id}`}
+              aria-label={`Wrap up ${thread.title}`}
+              className={ROW_ACTION_BUTTON_CLASS_NAME}
+              onPointerDown={stopPropagationOnPointerDown}
+              onClick={handleMarkDoneClick}
+            >
+              <CheckIcon className="size-3.5" />
+            </button>
+          }
+        />
+        <TooltipPopup side="top">Wrap up</TooltipPopup>
+      </Tooltip>
+    </RowFloatingActions>
+  ) : null;
+  const inboxLines = (
+    <>
+      {/* Line one: where the work lives, and what it is doing. */}
+      <div
+        data-testid={`thread-detail-${thread.id}`}
+        className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground/45"
+      >
+        {status ? (
+          <span
+            aria-label={status.label}
+            className={cn("size-[7px] shrink-0 rounded-full", status.dotClass)}
+          />
+        ) : null}
+        {/* Pinned is persistent state, not activity: it stays visible even
+                while the status dot occupies the leading slot. */}
+        {isPinned ? (
+          <span
+            aria-label="Pinned thread"
+            className="inline-flex shrink-0 items-center justify-center text-muted-foreground/50"
+          >
+            <PinIcon className="size-2.5" />
+          </span>
+        ) : null}
+        {isLead ? (
+          <span
+            aria-label="Lead chat"
+            data-testid={`thread-lead-mark-${thread.id}`}
+            className="inline-flex shrink-0 items-center justify-center text-muted-foreground/50"
+          >
+            <CrownIcon className="size-2.5" />
+          </span>
+        ) : null}
+        {threadProject && showProjectMark ? (
+          <ProjectFavicon
+            cwd={threadProject.cwd}
+            environmentId={thread.environmentId}
+            name={threadProject.name}
+            className="size-3 shrink-0"
+          />
+        ) : null}
+        {scheduledRunGlyph !== null ? (
+          projectPlace
+        ) : remoteParent !== null ? (
+          // Started from another computer and standing on its own: the
+          // thread that started it, and where that thread runs.
+          <span
+            className={cn(
+              "flex min-w-0 items-center gap-1 text-muted-foreground/60",
+              namesRoomAgent && ROW_PLACE_YIELDS_CLASS_NAME,
+            )}
+            data-testid={`thread-remote-parent-${thread.id}`}
+          >
+            <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
+            <span className="min-w-0 truncate">
+              from {remoteParent.title} on {remoteParent.computerLabel}
+            </span>
+          </span>
+        ) : wrappedParentTitle !== null ? (
+          // A child whose parent is wrapped says where it came from, in
+          // the project name's place.
+          <span
+            className={cn(
+              "flex min-w-0 items-center gap-1 text-muted-foreground/60",
+              namesRoomAgent && ROW_PLACE_YIELDS_CLASS_NAME,
+            )}
+            data-testid={`thread-wrapped-parent-${thread.id}`}
+          >
+            <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
+            <span className="min-w-0 truncate">{wrappedParentTitle}</span>
+          </span>
+        ) : (
+          projectPlace
+        )}
+        {showBranch ? (
+          // Only what the project name and the time leave (no basis of
+          // its own); its own type size sets the line, as the branch
+          // text did.
+          <ReadableNameLabel
+            className="flex-1 font-mono text-[10px]"
+            leading={<GitBranchIcon aria-hidden className="size-2.5 shrink-0 opacity-60" />}
+          >
+            {thread.branch}
+          </ReadableNameLabel>
+        ) : null}
+        <span className={cn(ROW_META_SLOT_CLASS_NAME, namesRoomAgent && "min-w-0 flex-initial")}>
+          <span
+            data-testid={`thread-meta-${thread.id}`}
+            className={cn(
+              "shrink-0 font-mono text-[11px] leading-none tabular-nums",
+              namesRoomAgent && "flex min-w-0 shrink items-baseline",
+              hasStatusLabel
+                ? (statusTone ?? "text-muted-foreground/50")
+                : "text-muted-foreground/50",
+            )}
+          >
+            {jumpLabel ? (
+              <ThreadJumpLabel label={jumpLabel} />
+            ) : statusWord !== null ? (
+              statusWord
+            ) : checkBackAt !== null ? (
+              <RowCheckBackStatus at={checkBackAt} />
+            ) : isLive ? (
+              <>
+                {namesRoomAgent && roomAgentSelection ? (
+                  <>
+                    <RoomSlotAgentName selection={roomAgentSelection} role={roomAgentRole} />
+                    <MetaSeparator />
+                  </>
+                ) : null}
+                <RowLiveStatus
+                  word={liveWord}
+                  clockStartedAt={liveClockStartedAt}
+                  namesAgent={namesRoomAgent}
+                  hasPendingInput={status?.hasPendingInput}
+                />
+              </>
+            ) : (
+              <RelativeTimeLabel
+                at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
+                compact
+              />
+            )}
+          </span>
+          {wrapUpAction}
+        </span>
+      </div>
+      {/* Line two: which thread, and what it has produced. */}
+      <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+        {isRenaming ? (
+          renameField
+        ) : (
+          // No tooltip on the title: the hover card already carries the
+          // full one, and two popups racing the same hover is the bug.
+          <>
+            {/* Started from outside Threadlines: its mark leads the
+                    title, like the room icon, and the hover card names it. */}
+            {outsideOriginMark}
+            {isRoom(thread) ? (
+              <UsersRoundIcon
+                aria-label="Room"
+                className="size-3 shrink-0 text-muted-foreground/70"
+              />
+            ) : null}
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-xs font-medium",
+                isUnseen ? "text-foreground" : "text-foreground/90",
+              )}
+              data-testid={`thread-title-${thread.id}`}
+            >
+              {thread.title}
+            </span>
+          </>
+        )}
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {terminalMark}
+          <ThreadEnvironmentBadge thread={thread} />
+          {pullRequestBadge}
+          {diffLabel}
+          <ThreadProviderGlyph thread={thread} />
+        </span>
+      </div>
+    </>
+  );
+  const startedByTitle =
+    remoteParent !== null
+      ? `${remoteParent.title} on ${remoteParent.computerLabel}`
+      : wrappedParentTitle;
+  const oneLine = turn === "working" || turn === "idle";
+  const countsFamily = family !== null && oneLine && !jumpLabel;
+  const turnLines = turn !== undefined && (
+    <TurnRowLines
+      turn={turn}
+      threadId={thread.id}
+      reason={turnReason}
+      favicon={
+        threadProject ? (
+          <ProjectFavicon
+            cwd={threadProject.cwd}
+            environmentId={thread.environmentId}
+            name={threadProject.name}
+            className="size-3.5 shrink-0"
+          />
+        ) : null
+      }
+      title={
+        isRenaming ? (
+          renameField
+        ) : (
+          <>
+            {outsideOriginMark}
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-xs",
+                turn === "yours"
+                  ? "font-medium text-foreground"
+                  : turn === "working" || isActive
+                    ? "text-foreground/85"
+                    : "text-muted-foreground",
+              )}
+              data-testid={`thread-title-${thread.id}`}
+            >
+              {thread.title}
+            </span>
+          </>
+        )
+      }
+      meta={
+        // The marks are part of the slot, so the action floats in before them
+        // and never over the pull request's button.
+        <span className={ROW_META_SLOT_CLASS_NAME}>
+          <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground/60 empty:hidden">
+            {terminalMark}
+            <ThreadEnvironmentBadge thread={thread} />
+            {scheduledRunLabel === null ? null : (
+              <span role="img" aria-label={scheduledRunLabel} className="inline-flex">
+                <ScheduledRunIcon event={thread.scheduledRun?.event === true} className="size-3" />
+              </span>
+            )}
+            {/* On two lines, the second names it in the project's place. */}
+            {startedByTitle !== null && turn !== "yours" ? (
+              <span role="img" aria-label={`Started by ${startedByTitle}`} className="inline-flex">
+                <CornerDownRightIcon className="size-3" />
+              </span>
+            ) : null}
+            {isPinned ? (
+              <span role="img" aria-label="Pinned thread" className="inline-flex">
+                <PinIcon className="size-2.5" />
+              </span>
+            ) : null}
+            {isLead ? (
+              <span role="img" aria-label="Lead chat" className="inline-flex">
+                <CrownIcon className="size-3" />
+              </span>
+            ) : null}
+            {turn === "idle" ? pullRequestBadge : null}
+          </span>
+          {/* A family's count takes the time's place, never a status word's. */}
+          {countsFamily && statusWord === null ? null : (
+            <span
+              data-testid={`thread-meta-${thread.id}`}
+              className={cn(
+                "shrink-0 font-mono text-[11px] leading-none text-muted-foreground tabular-nums",
+                turn !== "yours" && (statusWord !== null || checkBackAt !== null) && statusTone,
+                turn !== "yours" && status?.label === "Waiting" && WAITING_STATUS_TONE,
+              )}
+            >
+              {jumpLabel ? (
+                <ThreadJumpLabel label={jumpLabel} />
+              ) : turn === "yours" ? (
+                turnSince !== null ? (
+                  <RelativeTimeLabel at={turnSince} compact />
+                ) : isLive ? (
+                  liveWord
+                ) : null
+              ) : statusWord !== null ? (
+                statusWord
+              ) : checkBackAt !== null ? (
+                <RowCheckBackStatus at={checkBackAt} />
+              ) : isLive ? (
+                // Whole minutes: nothing in a working row needs watching.
+                liveClockStartedAt !== null && status?.label !== "Waiting" ? (
+                  <RelativeTimeLabel at={liveClockStartedAt} compact />
+                ) : (
+                  liveWord
+                )
+              ) : (
+                <RelativeTimeLabel
+                  at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
+                  compact
+                />
+              )}
+            </span>
+          )}
+          {countsFamily ? (
+            <FamilyCountButton
+              threadId={thread.id}
+              family={family}
+              waiting={status?.label === "Waiting"}
+              onToggle={handleToggleFamily}
+            />
+          ) : null}
+          {wrapUpAction}
+        </span>
+      }
+      place={
+        startedByTitle !== null ? (
+          <span className="flex min-w-0 items-center gap-1">
+            <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
+            <span className="min-w-0 truncate">{startedByTitle}</span>
+          </span>
+        ) : (
+          <span className="min-w-0 truncate">{projectLabel}</span>
+        )
+      }
+      result={
+        <>
+          {pullRequests.length > 0 ? pullRequestBadge : diffLabel}
+          <ThreadProviderGlyph thread={thread} />
+        </>
+      }
+    />
+  );
+
   return (
-    // The column measures each kind of row to fill its height.
+    // The column measures the inbox's kinds of row to fill its height.
     <li
       className={cn(ROW_ITEM_CLASS_NAME, outOfReach && ROW_OUT_OF_REACH_CLASS_NAME)}
       data-thread-item
       data-out-of-reach={outOfReach ? "true" : undefined}
-      data-inbox-live-row={family ? "family" : "plain"}
+      data-inbox-live-row={oneLine ? "compact" : family ? "family" : "plain"}
     >
       {/* Swiped right it pins (or unpins); swiped left it wraps up, when the
           Wrap up button would. */}
@@ -1194,252 +1653,21 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
               data-testid={`thread-row-${thread.id}`}
               data-thread-key={threadKey}
               data-active={isActive ? "true" : undefined}
-              className={cn(ROW_SURFACE_CLASS_NAME, "px-3 pt-1.5", family ? "pb-0" : "pb-2")}
+              className={cn(
+                ROW_SURFACE_CLASS_NAME,
+                "px-3",
+                turn === undefined
+                  ? ["pt-1.5", family ? "pb-0" : "pb-2"]
+                  : turn === "yours" && ["pt-[5px]", family ? "pb-0" : "pb-1.5"],
+              )}
               onClick={handleRowClick}
               onKeyDown={handleRowKeyDown}
               {...touchHold}
             >
-              {/* Line one: where the work lives, and what it is doing. */}
-              <div
-                data-testid={`thread-detail-${thread.id}`}
-                className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground/45"
-              >
-                {status ? (
-                  <span
-                    aria-label={status.label}
-                    className={cn("size-[7px] shrink-0 rounded-full", status.dotClass)}
-                  />
-                ) : null}
-                {/* Pinned is persistent state, not activity: it stays visible even
-                while the status dot occupies the leading slot. */}
-                {isPinned ? (
-                  <span
-                    aria-label="Pinned thread"
-                    className="inline-flex shrink-0 items-center justify-center text-muted-foreground/50"
-                  >
-                    <PinIcon className="size-2.5" />
-                  </span>
-                ) : null}
-                {isLead ? (
-                  <span
-                    aria-label="Lead chat"
-                    data-testid={`thread-lead-mark-${thread.id}`}
-                    className="inline-flex shrink-0 items-center justify-center text-muted-foreground/50"
-                  >
-                    <CrownIcon className="size-2.5" />
-                  </span>
-                ) : null}
-                {threadProject && showProjectMark ? (
-                  <ProjectFavicon
-                    cwd={threadProject.cwd}
-                    environmentId={thread.environmentId}
-                    name={threadProject.name}
-                    className="size-3 shrink-0"
-                  />
-                ) : null}
-                {scheduledRunGlyph !== null ? (
-                  projectPlace
-                ) : remoteParent !== null ? (
-                  // Started from another computer and standing on its own: the
-                  // thread that started it, and where that thread runs.
-                  <span
-                    className={cn(
-                      "flex min-w-0 items-center gap-1 text-muted-foreground/60",
-                      namesRoomAgent && ROW_PLACE_YIELDS_CLASS_NAME,
-                    )}
-                    data-testid={`thread-remote-parent-${thread.id}`}
-                  >
-                    <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
-                    <span className="min-w-0 truncate">
-                      from {remoteParent.title} on {remoteParent.computerLabel}
-                    </span>
-                  </span>
-                ) : wrappedParentTitle !== null ? (
-                  // A child whose parent is wrapped says where it came from, in
-                  // the project name's place.
-                  <span
-                    className={cn(
-                      "flex min-w-0 items-center gap-1 text-muted-foreground/60",
-                      namesRoomAgent && ROW_PLACE_YIELDS_CLASS_NAME,
-                    )}
-                    data-testid={`thread-wrapped-parent-${thread.id}`}
-                  >
-                    <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
-                    <span className="min-w-0 truncate">{wrappedParentTitle}</span>
-                  </span>
-                ) : (
-                  projectPlace
-                )}
-                {showBranch ? (
-                  // Only what the project name and the time leave (no basis of
-                  // its own); its own type size sets the line, as the branch
-                  // text did.
-                  <ReadableNameLabel
-                    className="flex-1 font-mono text-[10px]"
-                    leading={<GitBranchIcon aria-hidden className="size-2.5 shrink-0 opacity-60" />}
-                  >
-                    {thread.branch}
-                  </ReadableNameLabel>
-                ) : null}
-                <span
-                  className={cn(ROW_META_SLOT_CLASS_NAME, namesRoomAgent && "min-w-0 flex-initial")}
-                >
-                  <span
-                    data-testid={`thread-meta-${thread.id}`}
-                    className={cn(
-                      "shrink-0 font-mono text-[11px] leading-none tabular-nums",
-                      namesRoomAgent && "flex min-w-0 shrink items-baseline",
-                      hasStatusLabel
-                        ? (statusTone ?? "text-muted-foreground/50")
-                        : "text-muted-foreground/50",
-                    )}
-                  >
-                    {jumpLabel ? (
-                      <ThreadJumpLabel label={jumpLabel} />
-                    ) : statusWord !== null ? (
-                      statusWord
-                    ) : checkBackAt !== null ? (
-                      <RowCheckBackStatus at={checkBackAt} />
-                    ) : isLive ? (
-                      <>
-                        {namesRoomAgent && roomAgentSelection ? (
-                          <>
-                            <RoomSlotAgentName
-                              selection={roomAgentSelection}
-                              role={roomAgentRole}
-                            />
-                            <MetaSeparator />
-                          </>
-                        ) : null}
-                        <RowLiveStatus
-                          word={liveWord}
-                          clockStartedAt={liveClockStartedAt}
-                          namesAgent={namesRoomAgent}
-                          hasPendingInput={status?.hasPendingInput}
-                        />
-                      </>
-                    ) : (
-                      <RelativeTimeLabel
-                        at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-                        compact
-                      />
-                    )}
-                  </span>
-                  {/* Wrap up is the only hover action; pin lives in the row's
-                  context menu so a cursor sweeping the row can't hit it. The
-                  wrapper only mounts alongside the button -- empty, it would
-                  still paint its backdrop smear over the timestamp. */}
-                  {canMarkDone ? (
-                    <RowFloatingActions isActive={isActive} isSelected={isSelected}>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <button
-                              type="button"
-                              data-thread-selection-safe
-                              data-testid={`thread-done-${thread.id}`}
-                              aria-label={`Wrap up ${thread.title}`}
-                              className={ROW_ACTION_BUTTON_CLASS_NAME}
-                              onPointerDown={stopPropagationOnPointerDown}
-                              onClick={handleMarkDoneClick}
-                            >
-                              <CheckIcon className="size-3.5" />
-                            </button>
-                          }
-                        />
-                        <TooltipPopup side="top">Wrap up</TooltipPopup>
-                      </Tooltip>
-                    </RowFloatingActions>
-                  ) : null}
-                </span>
-              </div>
-              {/* Line two: which thread, and what it has produced. */}
-              <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
-                {isRenaming ? (
-                  <input
-                    ref={handleRenameInputRef}
-                    className="min-w-0 flex-1 truncate rounded border border-ring bg-transparent px-0.5 text-base outline-none sm:text-xs"
-                    value={renamingTitle}
-                    onChange={handleRenameInputChange}
-                    onKeyDown={handleRenameInputKeyDown}
-                    onBlur={handleRenameInputBlur}
-                    onClick={handleRenameInputClick}
-                  />
-                ) : (
-                  // No tooltip on the title: the hover card already carries the
-                  // full one, and two popups racing the same hover is the bug.
-                  <>
-                    {/* Started from outside Threadlines: its mark leads the
-                    title, like the room icon, and the hover card names it. */}
-                    {thread.outsideOrigin ? (
-                      <span
-                        role="img"
-                        aria-label={outsideOriginDescription(thread.outsideOrigin)}
-                        data-testid={`thread-outside-origin-${thread.id}`}
-                        className="inline-flex shrink-0 items-center"
-                      >
-                        <OutsideOriginMark
-                          origin={thread.outsideOrigin}
-                          className="size-3 text-muted-foreground/70"
-                        />
-                      </span>
-                    ) : null}
-                    {isRoom(thread) ? (
-                      <UsersRoundIcon
-                        aria-label="Room"
-                        className="size-3 shrink-0 text-muted-foreground/70"
-                      />
-                    ) : null}
-                    <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate text-xs font-medium",
-                        isUnseen ? "text-foreground" : "text-foreground/90",
-                      )}
-                      data-testid={`thread-title-${thread.id}`}
-                    >
-                      {thread.title}
-                    </span>
-                  </>
-                )}
-                <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                  {terminalStatus ? (
-                    <span
-                      role="img"
-                      aria-label={terminalStatus.label}
-                      className={cn(
-                        "inline-flex items-center justify-center",
-                        terminalStatus.colorClass,
-                      )}
-                    >
-                      <TerminalIcon
-                        className={cn("size-3", terminalStatus.pulse && "animate-status-pulse")}
-                      />
-                    </span>
-                  ) : null}
-                  <ThreadEnvironmentBadge thread={thread} />
-                  <ThreadPullRequestBadge
-                    pullRequests={pullRequests}
-                    provider={
-                      gitStatus.data?.sourceControlProvider ??
-                      (lookupProvider ? { kind: lookupProvider, name: "", baseUrl: "" } : undefined)
-                    }
-                    threadRef={threadRef}
-                    openPrLink={openPrLink}
-                  />
-                  {showDiffStat && diffStat ? (
-                    <span className="font-mono text-[10px] leading-none">
-                      <span className="text-success">+{formatDiffCount(diffStat.additions)}</span>
-                      <span className="ps-1 text-destructive">
-                        −{formatDiffCount(diffStat.deletions)}
-                      </span>
-                    </span>
-                  ) : null}
-                  <ThreadProviderGlyph thread={thread} />
-                </span>
-              </div>
+              {turn === undefined ? inboxLines : turnLines}
             </div>
           </ThreadHoverCard>
-          {family ? (
+          {family && !oneLine ? (
             <ChildFamilySummaryLine
               threadId={thread.id}
               family={family}
@@ -1491,6 +1719,8 @@ export interface InboxChildRowProps {
   computerLabel?: string | null | undefined;
   /** See InboxThreadRowProps.onSwipeAction. */
   onSwipeAction?: ThreadRowSwipeHandler | undefined;
+  /** Lines it up under its parent's title, where the parent is one line too. */
+  indented?: boolean | undefined;
 }
 
 /**
@@ -1552,6 +1782,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
     lineage,
     computerLabel = null,
     onSwipeAction,
+    indented = false,
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
@@ -1689,6 +1920,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
             className={cn(
               ROW_SURFACE_CLASS_NAME,
               "flex min-w-0 items-center gap-1.5 px-3 py-[5px] pointer-coarse:py-2",
+              indented && ROW_INDENT_CLASS_NAME,
               resolveRowSurfaceTone({ isActive, isSelected }),
             )}
             onClick={handleRowClick}
@@ -1747,6 +1979,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
                   thread={thread}
                   status={shownStatus}
                   testId={`child-meta-${thread.id}`}
+                  timeOnly={indented}
                   {...(wrappedCheckBackAt !== null
                     ? {
                         resting: <RowCheckBackStatus at={wrappedCheckBackAt} />,
@@ -1826,8 +2059,11 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
   onSetDone,
   onOpen,
   isActive = false,
+  indented = false,
 }: {
   child: InboxRemoteChild;
+  /** See InboxChildRowProps.indented. */
+  indented?: boolean | undefined;
   /** See InboxChildRowProps.shortTitle. */
   shortTitle?: string | undefined;
   /** Wraps it up or reopens it; absent: the row has no button. */
@@ -1851,6 +2087,7 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
         {...open}
         className={cn(
           "px-3 py-[5px] select-none pointer-coarse:py-2",
+          indented && ROW_INDENT_CLASS_NAME,
           open.role === undefined
             ? "cursor-default"
             : cn(ROW_SURFACE_CLASS_NAME, resolveRowSurfaceTone({ isActive, isSelected: false })),

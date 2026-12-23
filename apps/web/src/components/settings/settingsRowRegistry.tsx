@@ -113,6 +113,7 @@ import {
   WrapUpIdleThreadsRow,
   WrapUpMergedThreadsRow,
   WritingModelRow,
+  YourTurnSidebarRow,
 } from "./ThreadsSettings";
 
 /**
@@ -205,6 +206,7 @@ export const SETTINGS_ROWS = {
   "threads.wrapUpChildren": live(WrapUpChildThreadsRow),
   "threads.confirmArchive": live(ConfirmArchiveRow),
   "threads.confirmDelete": live(ConfirmDeleteRow),
+  "threads.yourTurnSidebar": live(YourTurnSidebarRow),
   "threads.generalChats": live(GeneralChatsPlacementRow),
   // Agent abilities: one setting for every project on this computer.
   "instructions.notesMode": live(() => <ProjectNotesModeRow />),

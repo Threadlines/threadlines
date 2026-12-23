@@ -332,6 +332,9 @@ export const ClientSettingsSchema = Schema.Struct({
   generalChatsPlacement: GeneralChatsPlacement.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GENERAL_CHATS_PLACEMENT)),
   ),
+  // Experimental: the thread list sorted by whose turn it is (Your turn,
+  // Working, Idle) in place of the inbox. While on, `sidebarGrouping` waits.
+  enableYourTurnSidebar: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   inboxSort: InboxSort.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_INBOX_SORT))),
   // The inbox's custom order, as scoped thread keys. Kept on this device: the
   // inbox spans computers, and no one of them owns the order across all of them.
@@ -1878,6 +1881,7 @@ export const ClientSettingsPatch = Schema.Struct({
   suppressCrossProviderSwitchWarning: Schema.optionalKey(Schema.Boolean),
   sidebarGrouping: Schema.optionalKey(SidebarGrouping),
   generalChatsPlacement: Schema.optionalKey(GeneralChatsPlacement),
+  enableYourTurnSidebar: Schema.optionalKey(Schema.Boolean),
   inboxSort: Schema.optionalKey(InboxSort),
   inboxCustomOrder: Schema.optionalKey(Schema.Array(Schema.String)),
   inboxGroupOrder: Schema.optionalKey(Schema.Array(Schema.String)),

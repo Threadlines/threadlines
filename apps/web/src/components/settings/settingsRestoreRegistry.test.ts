@@ -21,7 +21,7 @@ describe("settings restore registry", () => {
     expect(settingsRestoreEntriesForPage("settings.general")).toHaveLength(15);
     expect(settingsRestoreEntriesForPage("settings.appearance")).toHaveLength(4);
     expect(settingsRestoreEntriesForPage("settings.browser")).toHaveLength(4);
-    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(19);
+    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(20);
     expect(settingsRestoreEntriesForPage("settings.abilities")).toHaveLength(8);
   });
 

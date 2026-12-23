@@ -2278,6 +2278,17 @@ const ROWS = [
   },
   // Threads › Sidebar
   {
+    id: "threads.yourTurnSidebar",
+    kind: "row",
+    parent: "threads.sidebar",
+    title: "New sidebar",
+    about:
+      "Experimental. Sorts threads into Your turn, Working and Idle, so the ones waiting on you come first. Turn it off any time to switch back.",
+    keywords: ["experimental", "your turn", "inbox", "thread list", "redesign", "idle"],
+    scope: "device",
+    edit: editableDeviceSwitch("enableYourTurnSidebar"),
+  },
+  {
     id: "threads.generalChats",
     kind: "row",
     parent: "threads.sidebar",

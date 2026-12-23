@@ -2068,6 +2068,50 @@ describe("ChatView (full app): Fleet and computer links", () => {
     }
   });
 
+  it("counts a request to start a thread under Your turn in the experimental sidebar", async () => {
+    const windowsLinks = fakeComputerLinksClient();
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-turn-request" as MessageId,
+        targetText: "turn request",
+      }),
+      configureFixture: withComputerLinksFixture,
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      updateSettings({ enableYourTurnSidebar: true });
+      await expect.element(page.getByTestId("inbox-turn-none")).toBeVisible();
+      await saveFleetComputers([
+        {
+          environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+          label: "Windows PC",
+          os: "windows",
+          state: "connected",
+        },
+      ]);
+      __setComputerLinksClientForTests(FLEET_REMOTE_ENVIRONMENT_ID, windowsLinks.client);
+      useComputerLinksStore.getState().put(
+        FLEET_REMOTE_ENVIRONMENT_ID,
+        fleetLinksSnapshot({
+          pending: [fleetPendingRequest(LOCAL_ENVIRONMENT_ID, "request-turn", "Fix the build")],
+        }),
+      );
+      const header = page.getByTestId("inbox-turn-yours");
+      await expect.element(header).toHaveTextContent("Your turn1");
+      await expect.element(page.getByTestId("link-request-title-request-turn")).toBeVisible();
+
+      await header.click();
+      await expect
+        .element(page.getByTestId("link-request-title-request-turn"))
+        .not.toBeInTheDocument();
+      await expect.element(header).toHaveTextContent("Your turn1");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps an offline computer's settings, disabled, and answers requests from a computer's page", async () => {
     setPrimaryLinksSnapshot(
       fleetLinksSnapshot({

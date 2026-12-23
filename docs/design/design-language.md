@@ -39,7 +39,8 @@ Applies to the app (web, desktop, phone view). Check both light and dark modes b
 
 ## Deliberate exceptions
 
-- Thread inbox rows keep their exact layout; the navigation rail keeps New thread first with status color only on counts/dots.
+- Thread inbox rows keep their exact layout. The experimental sidebar (`enableYourTurnSidebar`) has its own: two lines under Your turn, one under Working and Idle. Its three section headers carry an icon in the status color; the rows get no more icons.
+- The navigation rail keeps New thread first with status color only on counts/dots.
 - Title-row and rail buttons always keep a tooltip naming the action and shortcut (disabled ones explain why).
 - Sign-in, error, and connection screens keep a centered floating card.
 - Vendor plugin/app artwork may carry its own tile; our fallback glyphs stay plain.

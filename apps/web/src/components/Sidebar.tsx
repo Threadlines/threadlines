@@ -154,6 +154,7 @@ import {
 } from "../environments/links/linkedThreads";
 import {
   groupPendingLinkRequests,
+  type PendingLinkRequestItem,
   useComputerLabel,
   usePendingLinkRequests,
 } from "./sidebar/linkedComputers";
@@ -177,6 +178,14 @@ import {
   type InboxReorder,
 } from "./sidebar/InboxLiveList";
 import { ProjectScopeMenu } from "./sidebar/ProjectScopeMenu";
+import { useHeldRequests, useInboxTurns, useOpenTurn, useTurnSlide } from "./sidebar/useInboxTurns";
+import {
+  foldIdleRows,
+  INBOX_TURNS,
+  type InboxTurn,
+  keepOpenTurnListed,
+} from "./sidebar/yourTurn.logic";
+import { IdleFoldLine, NothingWaitingLine, TurnSectionHeader } from "./sidebar/YourTurnRows";
 import { provideInboxCustomOrderMenu } from "./sidebar/inboxCustomOrderMenu";
 import { SwipeUndoBar } from "./sidebar/SwipeUndoBar";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
@@ -297,6 +306,13 @@ interface InboxLiveSection {
     readonly working: number;
     readonly collapsed: boolean;
   } | null;
+  /** Its header while the list is sorted by whose turn it is, instead of `group`. */
+  readonly turn: {
+    readonly key: InboxTurn;
+    /** Every row in it, folded ones too. */
+    readonly count: number;
+    readonly collapsed: boolean;
+  } | null;
   readonly rows: readonly InboxLiveRow<InboxEntry>[];
 }
 
@@ -356,6 +372,15 @@ function inboxLiveGroupKey(
     ? `project:${row.entry.projectKey}`
     : `computer:${row.entry.thread.environmentId}`;
 }
+
+/** A request row's key: a computer's moves share one row. */
+const linkRequestRowKey = (item: PendingLinkRequestItem) =>
+  item.kind === "single"
+    ? `${item.environmentId}:${item.request.deviceId}:${item.request.requestId}`
+    : `${item.environmentId}:${item.deviceId}:moves`;
+
+/** A turn section's key among the folded groups. */
+const inboxTurnGroupKey = (turn: InboxTurn) => `turn:${turn}`;
 
 /**
  * The Wrapped shelf, parked at the foot of the inbox column: finished work
@@ -729,7 +754,7 @@ export default function Sidebar() {
     generalChatProjectKeys,
     pullRequestByThreadKey,
     linkedPullRequestsByThreadKey,
-    entries,
+    entries: filedEntries,
     nowIso,
     heldOpenKey,
   } = useInboxThreads();
@@ -747,6 +772,8 @@ export default function Sidebar() {
   const setInboxWrappedOpen = useUiStateStore((store) => store.setInboxWrappedOpen);
   const navigate = useNavigate();
   const selectedDestination = useSelectedDestination();
+  // Experimental: the list sorted by whose turn it is, in place of the inbox.
+  const sortsByTurn = useSettings((s) => s.enableYourTurnSidebar);
   const sidebarGroupingSetting = useSettings((s) => s.sidebarGrouping);
   const inboxSort = useSettings((s) => s.inboxSort);
   const inboxCustomOrder = useSettings((s) => s.inboxCustomOrder);
@@ -812,6 +839,7 @@ export default function Sidebar() {
   const [renamingTitle, setRenamingTitle] = useState("");
   const [confirmingArchiveThreadKey, setConfirmingArchiveThreadKey] = useState<string | null>(null);
   const [revealedLiveCount, setRevealedLiveCount] = useState(0);
+  const [idleExpanded, setIdleExpanded] = useState(false);
   const [revealedDoneCount, setRevealedDoneCount] = useState(0);
   const {
     liveContentHeight,
@@ -835,6 +863,19 @@ export default function Sidebar() {
   const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
   const sidebarThreadByKey = useThreadIndex(sidebarThreads, inboxThreadKey);
+  const openTurn = useOpenTurn({
+    enabled: sortsByTurn,
+    openThreadKey: routeThreadKey,
+    entry: useMemo(
+      () =>
+        sortsByTurn ? filedEntries.find((entry) => entry.threadKey === routeThreadKey) : undefined,
+      [filedEntries, routeThreadKey, sortsByTurn],
+    ),
+  });
+  const entries = useMemo(
+    () => keepOpenTurnListed(filedEntries, openTurn),
+    [filedEntries, openTurn],
+  );
   const inboxEntryByKey = useThreadIndex(entries, entryKey);
   const rowCache = useMemo(() => createInboxRowCache<InboxEntry>(), []);
   // Callbacks read the latest map through a ref so they stay stable across
@@ -1085,9 +1126,11 @@ export default function Sidebar() {
 
   // Grouping by computer needs a second computer to mean anything. One the user
   // disconnected counts, so disconnecting it doesn't also regroup the list.
+  // Sorted by turn, the list has sections of its own.
   const sidebarGrouping: SidebarGrouping =
-    sidebarGroupingSetting === "computer" &&
-    environmentScopeOptions.length + disconnectedComputers.length <= 1
+    sortsByTurn ||
+    (sidebarGroupingSetting === "computer" &&
+      environmentScopeOptions.length + disconnectedComputers.length <= 1)
       ? "none"
       : sidebarGroupingSetting;
   // The custom sort remembers where it first showed each group, so a group
@@ -1137,16 +1180,46 @@ export default function Sidebar() {
       }),
     [customSeenGroups, inboxGroupOrder, inboxSort],
   );
+  const {
+    rows: turnRows,
+    holdProps: turnHoldProps,
+    release: releaseTurnHold,
+    hold: turnHold,
+  } = useInboxTurns({
+    enabled: sortsByTurn,
+    rows: liveEntriesBySort,
+    open: openTurn,
+    openKey: openInboxKey,
+    scopeKey: JSON.stringify([
+      scopedProjectKeyList,
+      scopedEnvironmentIdValue,
+      roomsFilterActive,
+      inboxSort,
+    ]),
+  });
+  const turnRowByKey = useMemo(
+    () =>
+      turnRows === null
+        ? null
+        : new Map(turnRows.map((item) => [item.row.entry.threadKey, item] as const)),
+    [turnRows],
+  );
+  const turnOf = useCallback(
+    (row: InboxLiveRow<InboxEntry>) => turnRowByKey?.get(row.entry.threadKey)?.turn,
+    [turnRowByKey],
+  );
   const liveEntries = useMemo(
     () =>
-      sidebarGrouping === "none"
-        ? liveEntriesBySort
-        : orderInboxLiveRowsByGroup(
-            liveEntriesBySort,
-            (row) => inboxLiveGroupKey(sidebarGrouping, row),
-            drawnGroupOrder,
-          ),
-    [drawnGroupOrder, liveEntriesBySort, sidebarGrouping],
+      turnRows !== null
+        ? turnRows.map((item) => item.row)
+        : sidebarGrouping === "none"
+          ? liveEntriesBySort
+          : orderInboxLiveRowsByGroup(
+              liveEntriesBySort,
+              (row) => inboxLiveGroupKey(sidebarGrouping, row),
+              drawnGroupOrder,
+            ),
+    [drawnGroupOrder, liveEntriesBySort, sidebarGrouping, turnRows],
   );
   // What a closed Wrapped shelf keeps under its header: the thread open in
   // the chat, and the wrapped thread it sits under. The live list's fill
@@ -1229,7 +1302,7 @@ export default function Sidebar() {
     renamingThreadKey,
     sidebarGrouping,
   ]);
-  const { visible: visibleLiveEntries, hiddenCount: hiddenLiveCount } = useMemo(
+  const { visible: windowedLiveEntries, hiddenCount: hiddenLiveCount } = useMemo(
     () =>
       windowInboxThreads({
         rows: liveEntries,
@@ -1246,6 +1319,18 @@ export default function Sidebar() {
     [inboxSort, liveEntries, liveFoldLimit, openInboxKey, renamingThreadKey, revealedLiveCount],
   );
   const nextLiveRevealCount = Math.min(LIVE_REVEAL_STEP, hiddenLiveCount);
+  // Sorted by turn, only quiet idle rows fold away, however tall the column is.
+  const idleFold = useMemo(
+    () =>
+      turnRows === null
+        ? null
+        : foldIdleRows(turnRows, {
+            expanded: idleExpanded,
+            staysShown: (row) => inboxLiveRowHolds(row, renamingThreadKey),
+          }),
+    [idleExpanded, renamingThreadKey, turnRows],
+  );
+  const visibleLiveEntries = idleFold?.visible ?? windowedLiveEntries;
   const visibleDoneEntries = useMemo(
     () => windowInboxDoneRows(wrappedRows, DONE_PREVIEW_COUNT + revealedDoneCount, openInboxKey),
     [wrappedRows, revealedDoneCount, openInboxKey],
@@ -1370,7 +1455,7 @@ export default function Sidebar() {
   // filter shows: a request belongs to the computer it would run on.
   // Moves one computer asked of another show as one row (Part 3c).
   const moveGroupable = useThreadMoveStagedApprovalCheck();
-  const shownLinkRequests = useMemo(
+  const scopedLinkRequests = useMemo(
     () =>
       groupPendingLinkRequests(
         scopedEnvironmentIdValue === null
@@ -1382,6 +1467,7 @@ export default function Sidebar() {
       ),
     [moveGroupable, pendingLinkRequests, scopedEnvironmentIdValue],
   );
+  const shownLinkRequests = useHeldRequests(scopedLinkRequests, linkRequestRowKey, turnHold);
   const toggleChildThreadFamily = useCallback(
     (parentThreadKey: string) => {
       setChildThreadFamilyOpen(
@@ -1398,6 +1484,7 @@ export default function Sidebar() {
   // A new scope is a new list; the reveals from the old one mean nothing here.
   useEffect(() => {
     setRevealedLiveCount(0);
+    setIdleExpanded(false);
     setRevealedDoneCount(0);
   }, [scopedEnvironmentIdValue, scopedProjectKeyList]);
 
@@ -1407,8 +1494,32 @@ export default function Sidebar() {
   // still lead inside each group. A folded group keeps only the row holding
   // the thread open in the chat; its header still counts everything in it.
   const liveSections = useMemo((): readonly InboxLiveSection[] => {
+    // A folded section still shows a project's lead chat, which never folds,
+    // and the row holding the thread open in the chat.
+    const shownWhileFolded = (rows: readonly InboxLiveRow<InboxEntry>[]) =>
+      rows.filter(
+        (row) =>
+          row.entry.isLead ||
+          row.entry.threadKey === routeThreadKey ||
+          inboxLiveRowHoldsOpenChild(row, openInboxKey),
+      );
+    if (turnRows !== null) {
+      return INBOX_TURNS.map((turn) => {
+        const collapsed = collapsedInboxGroups[inboxTurnGroupKey(turn)] === true;
+        const rows = visibleLiveEntries.filter((row) => turnOf(row) === turn);
+        return {
+          group: null,
+          turn: {
+            key: turn,
+            count: turnRows.filter((item) => item.turn === turn).length,
+            collapsed,
+          },
+          rows: collapsed ? shownWhileFolded(rows) : rows,
+        };
+      });
+    }
     if (sidebarGrouping === "none") {
-      return [{ group: null, rows: visibleLiveEntries }];
+      return [{ group: null, turn: null, rows: visibleLiveEntries }];
     }
     const groupKeyOf = (row: (typeof liveEntries)[number]) =>
       inboxLiveGroupKey(sidebarGrouping, row);
@@ -1461,15 +1572,8 @@ export default function Sidebar() {
           working: counts.working,
           collapsed,
         },
-        // A folded group still shows its project's lead chat: it never folds.
-        rows: collapsed
-          ? group.rows.filter(
-              (row) =>
-                row.entry.isLead ||
-                row.entry.threadKey === routeThreadKey ||
-                inboxLiveRowHoldsOpenChild(row, openInboxKey),
-            )
-          : group.rows,
+        turn: null,
+        rows: collapsed ? shownWhileFolded(group.rows) : group.rows,
       };
     });
   }, [
@@ -1482,6 +1586,8 @@ export default function Sidebar() {
     savedEnvironmentRuntimeById,
     sidebarGrouping,
     sidebarProjectByKey,
+    turnOf,
+    turnRows,
     visibleLiveEntries,
   ]);
   const toggleInboxGroup = useCallback(
@@ -1492,6 +1598,10 @@ export default function Sidebar() {
       );
     },
     [setInboxGroupCollapsed],
+  );
+  const toggleTurnSection = useCallback(
+    (turn: InboxTurn) => toggleInboxGroup(inboxTurnGroupKey(turn)),
+    [toggleInboxGroup],
   );
   const handleGroupingChange = useCallback(
     (grouping: SidebarGrouping) => {
@@ -1541,22 +1651,33 @@ export default function Sidebar() {
   const inboxSortRef = useRef(inboxSort);
   inboxSortRef.current = inboxSort;
   const inboxMoveSource = {
-    liveEntries,
+    // Sorted by turn, a row trades places only with rows the user can see.
+    liveEntries: turnRows === null ? liveEntries : liveSections.flatMap((section) => section.rows),
     inboxCustomOrder,
     inboxGroupOrder,
     customSeenGroups,
     inboxThreads,
     sidebarThreads,
     sidebarGrouping,
+    turnOf,
     shownGroups: liveSections.flatMap((section) => (section.group ? [section.group.key] : [])),
   };
   const inboxMoveSourceRef = useRef(inboxMoveSource);
   inboxMoveSourceRef.current = inboxMoveSource;
   const inboxPeersOf = useCallback((threadKey: string) => {
-    const { liveEntries: rows, sidebarGrouping: grouping } = inboxMoveSourceRef.current;
-    return inboxCustomOrderPeers(rows, threadKey, (row) =>
-      grouping === "none" ? null : inboxLiveGroupKey(grouping, row),
+    const {
+      liveEntries: rows,
+      sidebarGrouping: grouping,
+      turnOf: sectionOf,
+    } = inboxMoveSourceRef.current;
+    const peers = inboxCustomOrderPeers(
+      rows,
+      threadKey,
+      (row) => sectionOf(row) ?? (grouping === "none" ? null : inboxLiveGroupKey(grouping, row)),
     );
+    // "Your turn" goes by the wait, so no row there can be moved.
+    const own = rows.find((row) => row.entry.threadKey === threadKey);
+    return own !== undefined && sectionOf(own) === "yours" ? [threadKey] : peers;
   }, []);
   const moveInboxRow = useCallback(
     (threadKey: string, toIndex: number) => {
@@ -1573,8 +1694,9 @@ export default function Sidebar() {
           source.sidebarThreads,
         ),
       });
+      releaseTurnHold();
     },
-    [inboxPeersOf, updateSettings],
+    [inboxPeersOf, releaseTurnHold, updateSettings],
   );
   const moveInboxGroup = useCallback(
     (groupKey: string, toIndex: number) => {
@@ -1653,11 +1775,11 @@ export default function Sidebar() {
   );
   const inboxListLayoutKey = useMemo(
     () =>
-      inboxSort === "custom" || sidebarGrouping !== "none"
+      inboxSort === "custom" || sidebarGrouping !== "none" || sortsByTurn
         ? liveSections
             .map(
               (section) =>
-                `${section.group?.key ?? ""}:${section.group?.collapsed === true}:${section.rows
+                `${section.turn?.key ?? section.group?.key ?? ""}:${(section.turn ?? section.group)?.collapsed === true}:${section.rows
                   .map(
                     (row) =>
                       // A family's summary line and its open children both add height.
@@ -1667,8 +1789,9 @@ export default function Sidebar() {
             )
             .join(";")
         : "",
-    [inboxSort, liveSections, sidebarGrouping],
+    [inboxSort, liveSections, sidebarGrouping, sortsByTurn],
   );
+  const turnListRef = useTurnSlide(turnRows, inboxListLayoutKey);
   const inboxReorder = useMemo<InboxReorder | null>(
     () => (inboxSort === "custom" ? { peersOf: inboxPeersOf, onMove: moveInboxRow } : null),
     [inboxPeersOf, inboxSort, moveInboxRow],
@@ -2284,6 +2407,168 @@ export default function Sidebar() {
     };
   }, [clearSelection]);
 
+  // Sorted by turn, the search joins these controls and the row stays put over
+  // the list. In the inbox they scroll with it, under a search field.
+  const scopeMenu = (
+    <ProjectScopeMenu
+      options={scopeOptions}
+      projectByKey={sidebarProjectByKey}
+      scopedProjectKeys={scopedProjectKeys}
+      onScopeChange={handleScopeChange}
+      onToggleScopeProject={handleToggleScopeProject}
+      environmentOptions={environmentScopeOptions}
+      disconnectedComputers={disconnectedComputers}
+      onConnectComputer={connectComputer}
+      scopedEnvironmentId={scopedEnvironmentIdValue}
+      onEnvironmentScopeChange={handleEnvironmentScopeChange}
+      roomsOnly={roomsEnabled ? roomsOnly : null}
+      onRoomsOnlyChange={setRoomsOnly}
+      grouping={sortsByTurn ? null : sidebarGrouping}
+      onGroupingChange={handleGroupingChange}
+      sort={inboxSort}
+      onSortChange={scopeMenuHandlers.onSortChange}
+      onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
+      onAddProject={scopeMenuHandlers.onAddProject}
+      onSearch={sortsByTurn ? openCommandPalette : undefined}
+      searchShortcutLabel={commandPaletteShortcutLabel}
+    />
+  );
+  const linkRequestRows = shownLinkRequests.map((item) =>
+    item.kind === "single" ? (
+      <InboxLinkRequestRow
+        key={linkRequestRowKey(item)}
+        environmentId={item.environmentId}
+        computerLabel={computerLabel(item.environmentId, item.environmentId)}
+        askerLabel={computerLabel(item.request.parentEnvironmentId, item.request.fromLabel)}
+        request={item.request}
+        onOpen={() => openLinkRequest(item.environmentId, item.request)}
+      />
+    ) : (
+      <InboxMoveGroupRow
+        key={linkRequestRowKey(item)}
+        computerLabel={computerLabel(item.environmentId, item.environmentId)}
+        askerLabel={computerLabel(
+          item.requests[0]!.parentEnvironmentId,
+          item.requests[0]!.fromLabel,
+        )}
+        group={item}
+        onOpen={() => openFleetComputer(item.environmentId)}
+      />
+    ),
+  );
+
+  const waitingCount =
+    shownLinkRequests.length +
+    (liveSections.find((section) => section.turn?.key === "yours")?.turn?.count ?? 0);
+  const yourTurnFolded = collapsedInboxGroups[inboxTurnGroupKey("yours")] === true;
+
+  // One live row and the children shown under it. The two lists place it.
+  const renderLiveRow = (row: InboxLiveRow<InboxEntry>) => {
+    const { entry, shownChildren, shownRemoteChildren, childShortTitles, wrappedParent } = row;
+    const turnRow = turnRowByKey?.get(entry.threadKey);
+    const indentsChildren = turnRow !== undefined;
+    return (
+      <>
+        <InboxThreadRow
+          thread={entry.thread}
+          status={entry.status}
+          outOfReach={entry.outOfReach}
+          // A row names its project unless a project group's
+          // header right above it already does. Scoped
+          // to projects, it still names it: the menu that
+          // says so is out of sight.
+          projectLabel={leadRowPlace(
+            entry.isLead,
+            sidebarGrouping !== "project" ? entry.projectLabel : null,
+          )}
+          isLead={entry.isLead}
+          // Under a project group's header the project's
+          // mark is said once, there.
+          showProjectMark={sidebarGrouping !== "project"}
+          isActive={routeThreadKey === entry.threadKey}
+          jumpLabel={visibleThreadJumpLabelByKey.get(entry.threadKey) ?? null}
+          canMarkDone={entry.canMarkDone}
+          orderedThreadKeys={orderedThreadKeys}
+          renamingThreadKey={renamingThreadKey}
+          renamingTitle={renamingTitle}
+          setRenamingTitle={setRenamingTitle}
+          renamingInputRef={renamingInputRef}
+          renamingCommittedRef={renamingCommittedRef}
+          handleThreadClick={handleThreadClick}
+          navigateToThread={navigateToThread}
+          handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+          handleThreadContextMenu={handleThreadContextMenu}
+          clearSelection={clearSelection}
+          commitRename={commitRename}
+          cancelRename={cancelRename}
+          markThreadDone={markThreadDone}
+          listPullRequest={pullRequestByThreadKey.get(entry.threadKey) ?? null}
+          linkedPullRequests={
+            linkedPullRequestsByThreadKey.get(entry.threadKey) ?? NO_PULL_REQUESTS
+          }
+          openPrLink={openPrLink}
+          family={familyByThreadKey.get(entry.threadKey) ?? null}
+          onToggleFamily={toggleChildThreadFamily}
+          wrappedParentTitle={wrappedParent?.thread.title ?? null}
+          remoteParent={remoteParentByThreadKey.get(entry.threadKey) ?? null}
+          lineage={lineageByThreadKey.get(entry.threadKey)}
+          onSwipeAction={handleRowSwipe}
+          turn={turnRow?.turn}
+          turnReason={turnRow?.reason?.status}
+          turnSince={turnRow?.reason?.since}
+        />
+        {shownChildren.map((child) => (
+          <InboxChildRow
+            key={child.threadKey}
+            thread={child.thread}
+            shortTitle={childShortTitles.get(child.threadKey)}
+            status={child.status}
+            outOfReach={child.outOfReach}
+            isDone={child.isDone}
+            doneAt={child.doneAt}
+            isActive={routeThreadKey === child.threadKey}
+            jumpLabel={visibleThreadJumpLabelByKey.get(child.threadKey) ?? null}
+            canMarkDone={child.canMarkDone}
+            orderedThreadKeys={orderedThreadKeys}
+            renamingThreadKey={renamingThreadKey}
+            renamingTitle={renamingTitle}
+            setRenamingTitle={setRenamingTitle}
+            renamingInputRef={renamingInputRef}
+            renamingCommittedRef={renamingCommittedRef}
+            handleThreadClick={handleThreadClick}
+            navigateToThread={navigateToThread}
+            handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+            handleThreadContextMenu={handleThreadContextMenu}
+            clearSelection={clearSelection}
+            commitRename={commitRename}
+            cancelRename={cancelRename}
+            markThreadDone={markThreadDone}
+            reopenThread={reopenThread}
+            lineage={lineageByThreadKey.get(child.threadKey)}
+            onSwipeAction={handleRowSwipe}
+            indented={indentsChildren}
+            computerLabel={
+              child.thread.environmentId === entry.thread.environmentId
+                ? null
+                : computerLabel(child.thread.environmentId, "another computer")
+            }
+          />
+        ))}
+        {shownRemoteChildren.map((child) => (
+          <InboxRemoteChildRow
+            key={child.threadKey}
+            child={child}
+            shortTitle={childShortTitles.get(child.threadKey)}
+            onSetDone={setRemoteChildDone}
+            onOpen={linkedChildOpener(child)}
+            isActive={child.threadKey === linkedRouteKey}
+            indented={indentsChildren}
+          />
+        ))}
+      </>
+    );
+  };
+
   return (
     <>
       {/* A phone has no title row and no rail: the sheet carries the name,
@@ -2319,24 +2604,28 @@ export default function Sidebar() {
             <ThreadHoverCardProvider>
               {/* Outside the scroll container: search and compose are chrome, and
                 chrome does not scroll away. The list clips beneath the rule. */}
-              <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
-                <button
-                  type="button"
-                  aria-haspopup="dialog"
-                  data-testid="command-palette-trigger"
-                  className={SIDEBAR_LIST_FIELD_CLASS}
-                  onClick={openCommandPalette}
-                >
-                  <SearchIcon className="size-3.5" />
-                  <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
-                  {commandPaletteShortcutLabel ? (
-                    // Keyboard chrome means nothing to a touch pointer.
-                    <Kbd className="h-4 min-w-0 rounded-sm px-1.5 text-[10px] pointer-coarse:hidden">
-                      {commandPaletteShortcutLabel}
-                    </Kbd>
-                  ) : null}
-                </button>
-              </SidebarGroup>
+              {sortsByTurn ? (
+                scopeMenu
+              ) : (
+                <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    data-testid="command-palette-trigger"
+                    className={SIDEBAR_LIST_FIELD_CLASS}
+                    onClick={openCommandPalette}
+                  >
+                    <SearchIcon className="size-3.5" />
+                    <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
+                    {commandPaletteShortcutLabel ? (
+                      // Keyboard chrome means nothing to a touch pointer.
+                      <Kbd className="h-4 min-w-0 rounded-sm px-1.5 text-[10px] pointer-coarse:hidden">
+                        {commandPaletteShortcutLabel}
+                      </Kbd>
+                    ) : null}
+                  </button>
+                </SidebarGroup>
+              )}
               {/* No rule under the search: the boundary is the opaque chrome
                 above and a short fade the rows pass into. The Wrapped shelf
                 parks at the column's foot behind the same kind of fade; its
@@ -2350,58 +2639,13 @@ export default function Sidebar() {
                   floats over its foot, so it never covers the shelf. */}
                 <div className="relative flex min-h-0 flex-1 flex-col">
                   <SidebarContent ref={inboxLiveContentRef} className="gap-0 pb-3">
-                    <ProjectScopeMenu
-                      options={scopeOptions}
-                      projectByKey={sidebarProjectByKey}
-                      scopedProjectKeys={scopedProjectKeys}
-                      onScopeChange={handleScopeChange}
-                      onToggleScopeProject={handleToggleScopeProject}
-                      environmentOptions={environmentScopeOptions}
-                      disconnectedComputers={disconnectedComputers}
-                      onConnectComputer={connectComputer}
-                      scopedEnvironmentId={scopedEnvironmentIdValue}
-                      onEnvironmentScopeChange={handleEnvironmentScopeChange}
-                      roomsOnly={roomsEnabled ? roomsOnly : null}
-                      onRoomsOnlyChange={setRoomsOnly}
-                      grouping={sidebarGrouping}
-                      onGroupingChange={handleGroupingChange}
-                      sort={inboxSort}
-                      onSortChange={scopeMenuHandlers.onSortChange}
-                      onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
-                      onAddProject={scopeMenuHandlers.onAddProject}
-                    />
+                    {sortsByTurn ? null : scopeMenu}
 
                     {/* Threads another computer asked to start lead the list:
-                      each waits for the user's Allow, and expires unanswered. */}
-                    {shownLinkRequests.length > 0 ? (
-                      <ul data-testid="inbox-link-requests">
-                        {shownLinkRequests.map((item) =>
-                          item.kind === "single" ? (
-                            <InboxLinkRequestRow
-                              key={`${item.environmentId}:${item.request.deviceId}:${item.request.requestId}`}
-                              environmentId={item.environmentId}
-                              computerLabel={computerLabel(item.environmentId, item.environmentId)}
-                              askerLabel={computerLabel(
-                                item.request.parentEnvironmentId,
-                                item.request.fromLabel,
-                              )}
-                              request={item.request}
-                              onOpen={() => openLinkRequest(item.environmentId, item.request)}
-                            />
-                          ) : (
-                            <InboxMoveGroupRow
-                              key={`${item.environmentId}:${item.deviceId}:moves`}
-                              computerLabel={computerLabel(item.environmentId, item.environmentId)}
-                              askerLabel={computerLabel(
-                                item.requests[0]!.parentEnvironmentId,
-                                item.requests[0]!.fromLabel,
-                              )}
-                              group={item}
-                              onOpen={() => openFleetComputer(item.environmentId)}
-                            />
-                          ),
-                        )}
-                      </ul>
+                      each waits for the user's Allow, and expires unanswered.
+                      Sorted by turn, they lead "Your turn" instead. */}
+                    {shownLinkRequests.length > 0 && !sortsByTurn ? (
+                      <ul data-testid="inbox-link-requests">{linkRequestRows}</ul>
                     ) : null}
 
                     {/* Unsent drafts sit above the inbox: an interrupted "new
@@ -2416,7 +2660,9 @@ export default function Sidebar() {
                       onNavigateToDraft={navigateToDraft}
                     />
 
-                    {liveEntries.length === 0 && visibleDraftSessionCount === 0 ? (
+                    {liveEntries.length === 0 &&
+                    visibleDraftSessionCount === 0 &&
+                    !(sortsByTurn && shownLinkRequests.length > 0) ? (
                       !bootstrapComplete ? (
                         <SidebarInboxLoadingSkeleton />
                       ) : (
@@ -2444,6 +2690,62 @@ export default function Sidebar() {
                           )}
                         </div>
                       )
+                    ) : sortsByTurn ? (
+                      <div ref={turnListRef} data-testid="inbox-turn-list" {...turnHoldProps}>
+                        {/* Above the list the column measures, so requests, whose
+                          rows are taller, come off its room by themselves. */}
+                        <ul data-testid="inbox-link-requests">
+                          {waitingCount > 0 ? (
+                            <TurnSectionHeader
+                              turn="yours"
+                              count={waitingCount}
+                              collapsed={yourTurnFolded}
+                              onToggleCollapsed={toggleTurnSection}
+                            />
+                          ) : liveEntries.length > 0 ? (
+                            <NothingWaitingLine />
+                          ) : null}
+                          {yourTurnFolded ? null : linkRequestRows}
+                        </ul>
+                        <InboxLiveList
+                          reorder={inboxReorder}
+                          groupReorder={null}
+                          layoutKey={inboxListLayoutKey}
+                        >
+                          {/* One flat run of rows, so a row keeps its place in the
+                            page's tree as it changes section. */}
+                          {liveSections.flatMap(({ turn, rows }) => [
+                            turn !== null && turn.key !== "yours" && turn.count > 0 ? (
+                              <TurnSectionHeader
+                                key={inboxTurnGroupKey(turn.key)}
+                                turn={turn.key}
+                                count={turn.count}
+                                collapsed={turn.collapsed}
+                                onToggleCollapsed={toggleTurnSection}
+                              />
+                            ) : null,
+                            ...rows.map((row) => (
+                              <InboxReorderRow
+                                key={row.entry.threadKey}
+                                threadKey={row.entry.threadKey}
+                                // "Your turn" goes by the wait, not by hand.
+                                movable={turn?.key !== "yours"}
+                              >
+                                {renderLiveRow(row)}
+                              </InboxReorderRow>
+                            )),
+                          ])}
+                        </InboxLiveList>
+                        {idleFold !== null &&
+                        idleFold.foldedCount > 0 &&
+                        collapsedInboxGroups[inboxTurnGroupKey("idle")] !== true ? (
+                          <IdleFoldLine
+                            foldedCount={idleFold.foldedCount}
+                            expanded={idleExpanded}
+                            onToggle={() => setIdleExpanded((expanded) => !expanded)}
+                          />
+                        ) : null}
+                      </div>
                     ) : (
                       <InboxLiveList
                         reorder={inboxReorder}
@@ -2475,137 +2777,24 @@ export default function Sidebar() {
                                 onOpenMenu={openInboxGroupMenu}
                               />
                             ) : null}
-                            {section.rows.map(
-                              (
-                                {
-                                  entry,
-                                  shownChildren,
-                                  shownRemoteChildren,
-                                  childShortTitles,
-                                  wrappedParent,
-                                },
-                                rowIndex,
-                              ) => (
-                                <React.Fragment key={entry.threadKey}>
-                                  {!staysOnTop(entry) &&
-                                  section.rows[rowIndex - 1] !== undefined &&
-                                  staysOnTop(section.rows[rowIndex - 1]!.entry) ? (
-                                    <InboxPinDivider />
-                                  ) : null}
-                                  <InboxReorderRow threadKey={entry.threadKey}>
-                                    <InboxThreadRow
-                                      thread={entry.thread}
-                                      status={entry.status}
-                                      outOfReach={entry.outOfReach}
-                                      // A row names its project unless a project group's
-                                      // header right above it already does. Scoped
-                                      // to projects, it still names it: the menu that
-                                      // says so is out of sight.
-                                      projectLabel={leadRowPlace(
-                                        entry.isLead,
-                                        sidebarGrouping !== "project" ? entry.projectLabel : null,
-                                      )}
-                                      isLead={entry.isLead}
-                                      // Under a project group's header the project's
-                                      // mark is said once, there.
-                                      showProjectMark={sidebarGrouping !== "project"}
-                                      isActive={routeThreadKey === entry.threadKey}
-                                      jumpLabel={
-                                        visibleThreadJumpLabelByKey.get(entry.threadKey) ?? null
-                                      }
-                                      canMarkDone={entry.canMarkDone}
-                                      orderedThreadKeys={orderedThreadKeys}
-                                      renamingThreadKey={renamingThreadKey}
-                                      renamingTitle={renamingTitle}
-                                      setRenamingTitle={setRenamingTitle}
-                                      renamingInputRef={renamingInputRef}
-                                      renamingCommittedRef={renamingCommittedRef}
-                                      handleThreadClick={handleThreadClick}
-                                      navigateToThread={navigateToThread}
-                                      handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-                                      handleThreadContextMenu={handleThreadContextMenu}
-                                      clearSelection={clearSelection}
-                                      commitRename={commitRename}
-                                      cancelRename={cancelRename}
-                                      markThreadDone={markThreadDone}
-                                      listPullRequest={
-                                        pullRequestByThreadKey.get(entry.threadKey) ?? null
-                                      }
-                                      linkedPullRequests={
-                                        linkedPullRequestsByThreadKey.get(entry.threadKey) ??
-                                        NO_PULL_REQUESTS
-                                      }
-                                      openPrLink={openPrLink}
-                                      family={familyByThreadKey.get(entry.threadKey) ?? null}
-                                      onToggleFamily={toggleChildThreadFamily}
-                                      wrappedParentTitle={wrappedParent?.thread.title ?? null}
-                                      remoteParent={
-                                        remoteParentByThreadKey.get(entry.threadKey) ?? null
-                                      }
-                                      lineage={lineageByThreadKey.get(entry.threadKey)}
-                                      onSwipeAction={handleRowSwipe}
-                                    />
-                                    {shownChildren.map((child) => (
-                                      <InboxChildRow
-                                        key={child.threadKey}
-                                        thread={child.thread}
-                                        shortTitle={childShortTitles.get(child.threadKey)}
-                                        status={child.status}
-                                        outOfReach={child.outOfReach}
-                                        isDone={child.isDone}
-                                        doneAt={child.doneAt}
-                                        isActive={routeThreadKey === child.threadKey}
-                                        jumpLabel={
-                                          visibleThreadJumpLabelByKey.get(child.threadKey) ?? null
-                                        }
-                                        canMarkDone={child.canMarkDone}
-                                        orderedThreadKeys={orderedThreadKeys}
-                                        renamingThreadKey={renamingThreadKey}
-                                        renamingTitle={renamingTitle}
-                                        setRenamingTitle={setRenamingTitle}
-                                        renamingInputRef={renamingInputRef}
-                                        renamingCommittedRef={renamingCommittedRef}
-                                        handleThreadClick={handleThreadClick}
-                                        navigateToThread={navigateToThread}
-                                        handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-                                        handleThreadContextMenu={handleThreadContextMenu}
-                                        clearSelection={clearSelection}
-                                        commitRename={commitRename}
-                                        cancelRename={cancelRename}
-                                        markThreadDone={markThreadDone}
-                                        reopenThread={reopenThread}
-                                        lineage={lineageByThreadKey.get(child.threadKey)}
-                                        onSwipeAction={handleRowSwipe}
-                                        computerLabel={
-                                          child.thread.environmentId === entry.thread.environmentId
-                                            ? null
-                                            : computerLabel(
-                                                child.thread.environmentId,
-                                                "another computer",
-                                              )
-                                        }
-                                      />
-                                    ))}
-                                    {shownRemoteChildren.map((child) => (
-                                      <InboxRemoteChildRow
-                                        key={child.threadKey}
-                                        child={child}
-                                        shortTitle={childShortTitles.get(child.threadKey)}
-                                        onSetDone={setRemoteChildDone}
-                                        onOpen={linkedChildOpener(child)}
-                                        isActive={child.threadKey === linkedRouteKey}
-                                      />
-                                    ))}
-                                  </InboxReorderRow>
-                                </React.Fragment>
-                              ),
-                            )}
+                            {section.rows.map((row, rowIndex) => (
+                              <React.Fragment key={row.entry.threadKey}>
+                                {!staysOnTop(row.entry) &&
+                                section.rows[rowIndex - 1] !== undefined &&
+                                staysOnTop(section.rows[rowIndex - 1]!.entry) ? (
+                                  <InboxPinDivider />
+                                ) : null}
+                                <InboxReorderRow threadKey={row.entry.threadKey}>
+                                  {renderLiveRow(row)}
+                                </InboxReorderRow>
+                              </React.Fragment>
+                            ))}
                           </InboxReorderGroup>
                         ))}
                       </InboxLiveList>
                     )}
 
-                    {hiddenLiveCount > 0 || revealedLiveCount > 0 ? (
+                    {!sortsByTurn && (hiddenLiveCount > 0 || revealedLiveCount > 0) ? (
                       <div className="flex items-center gap-1 px-3 pt-1 pb-1.5">
                         {nextLiveRevealCount > 0 ? (
                           <button
