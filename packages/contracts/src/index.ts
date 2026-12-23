@@ -31,6 +31,7 @@ export * from "./vcs.ts";
 export * from "./sourceControl.ts";
 export * from "./reportProblem.ts";
 export * from "./setupTelemetry.ts";
+export * from "./whatsNewTelemetry.ts";
 export * from "./repositoryStar.ts";
 export * from "./pullRequest.ts";
 export * from "./issue.ts";

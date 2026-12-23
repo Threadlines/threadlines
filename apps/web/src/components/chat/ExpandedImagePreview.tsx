@@ -25,6 +25,8 @@ export interface ExpandedImageItem {
   before?: { readonly load: () => Promise<string | null> } | undefined;
   /** Which side the viewer opens on, when the item has a `before`. */
   startOn?: "before" | "after" | undefined;
+  /** Rings the pencil as the picture opens, when the picture is there to try drawing on. */
+  pointOutDrawing?: boolean | undefined;
 }
 
 export interface ExpandedImagePreview {

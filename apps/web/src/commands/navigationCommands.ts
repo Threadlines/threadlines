@@ -85,7 +85,7 @@ export function useNavigationCommands(): void {
     },
     "app.whatsNew": {
       description: `The notes for v${APP_VERSION}`,
-      run: () => openWhatsNewDialog(),
+      run: () => openWhatsNewDialog("command_palette"),
     },
     "app.reportProblem": { run: () => openReportProblemDialog() },
     "app.starOnGitHub": starSurface.starred

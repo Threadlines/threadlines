@@ -411,6 +411,7 @@ export interface WsRpcClient {
     >;
     readonly starRepository: RpcUnaryMethod<typeof WS_METHODS.serverStarRepository>;
     readonly recordSetupEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordSetupEvent>;
+    readonly recordWhatsNewEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordWhatsNewEvent>;
     readonly recordGitHubStarEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordGitHubStarEvent>;
     readonly getTraceDiagnostics: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetTraceDiagnostics>;
     readonly getProcessDiagnostics: RpcUnaryNoArgMethod<
@@ -1380,6 +1381,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverStarRepository](input)),
       recordSetupEvent: (input) =>
         transport.request((client) => client[WS_METHODS.serverRecordSetupEvent](input)),
+      recordWhatsNewEvent: (input) =>
+        transport.request((client) => client[WS_METHODS.serverRecordWhatsNewEvent](input)),
       recordGitHubStarEvent: (input) =>
         transport.request((client) => client[WS_METHODS.serverRecordGitHubStarEvent](input)),
       getTraceDiagnostics: () =>

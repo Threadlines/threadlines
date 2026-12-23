@@ -9,6 +9,8 @@ Records the app footage for `../video`, one story per video, in the Marketing Ca
 
 - **Themes** (`story-themes.ts`, 0.10.0): the new-thread screen with each starter theme's art behind it in turn; then, in a thread, you type /theme and keep Lantern Lake, ask Opus 5.5 for a theme from a page you link (it offers Honu Lagoon; you click Try it, Keep), ask for bolder text and click Update, drag the Glass slider toward Clear, and share your own theme to the Showcase. The picker, the trial, the library and the Share dialog are the app's own; the offered theme's files and the publish step of the share are stood in (no pull request is opened).
 
+- **What's new clips** (`story-clips.ts`): the short clips the app plays in "What's new", one feature each (`drawing`, `checks`, `apps`). Each starts on a finished exchange with Opus 5.6 and shows the one thing the feature adds. The apps clip lists made-up Chrome tabs, never the Mac's real ones.
+
 No agent runs. The promo thread is created on the studio server; after that, every command for it (the user's clicks included) is caught in the renderer and decided by `engine.ts`, which runs the server's own decider and projector and applies the events to the renderer's store. So the screen shows exactly what the app shows for those events, and no quota is spent.
 
 The child-threads story is `isolated` (see `STORIES` in `take.ts`): its three child threads exist only in the engine and the renderer, because only the server's own services may create a child thread. For such a story the recorder also answers every thread-detail subscription for the take's threads itself (the studio server's copy would replace the story when a thread is opened), makes a real worktree in the studio's Orbit repo for each child and removes it afterwards, and fails a take during which the app reloaded its thread list from the server (that drops threads only the engine knows).
@@ -24,6 +26,8 @@ The child-threads story is `isolated` (see `STORIES` in `take.ts`): its three ch
 | `dry-run-fleet.ts`         | The same for the Fleet story, with one engine per computer.                                  |
 | `story-themes.ts`          | Themes: the starters on the new-thread screen, /theme, an agent's theme, Glass, sharing.     |
 | `dry-run-themes.ts`        | The same for the themes story; what happens in the app's page answers at once.               |
+| `story-clips.ts`           | What's new clips: one short scene per feature, picked with `--clip`.                         |
+| `encode-clip.ts`           | A clip take to the MP4 and poster the changelog links to, plus a sheet of frames to check.   |
 | `take.ts`                  | Drives the studio over CDP: clicks, typing, a drawn pointer, 2x screencast frames.           |
 | `encode-take.py`           | Frames to constant 30 fps video (`--fps 60` for themes); `--export` writes it into the edit. |
 
@@ -45,6 +49,15 @@ For the 0.8.0 story, start a second server as the PC (its own `THREADLINES_HOME`
 For the 0.6.0 story, add `--story=child-threads` to every `take.ts` line and run `node dry-run-child-threads.ts`; a rehearsal with screenshots is `PROMO_SHOTS=/tmp/promo-shots node take.ts <name> --story=child-threads --rehearse`. `encode-take.py` reads the story from the take, so its exports land beside the Rooms ones (`public/threads-wide.mp4`, `src/takes/threads-wide.json`) instead of over them.
 
 For the 0.10.0 story, put three theme files in a folder (`honu-v1.json`, `honu-v2.json` with bolder text, `speedcube.json`; they aren't in the repo, Honu Lagoon is after @handsher_NGU's original) and run `node dry-run-themes.ts`, then `PROMO_THEMES_DIR=<folder> node take.ts <name> --story=themes` and `python3 encode-take.py /tmp/rooms-promo/takes/<name> --export wide --fps 60`. The story sets `IN_FRONT`, so the take is recorded as the app behaves in front of other apps, wherever the studio's window is (behind them, live art drops to 10 frames a second). The encoder prints each starter's measured art rate ("20/s, 100 frames in 5.0s") and says when the count is off (dropped frames, or something else repainting): record that span again. There is no phone-width take yet, so only the wide video and the square clips cut from it exist.
+
+For a What's new clip, add a scene to `story-clips.ts`, then record and encode it. The clip and its poster land in `apps/marketing/public/changelog/<version>/`:
+
+```sh
+node take.ts drawing --story=clips --clip=drawing --viewport=880x495 --hide-sidebar
+node encode-clip.ts drawing v0.15.2/draw-on-picture --speed=1.5 --poster=attached-0.4
+```
+
+`--poster` names a mark from the scene, with seconds added or taken away if needed (`--poster=attached-0.4`). The drawing clip also needs `CLIP_PICTURE=<png of the Orbit page>`. Look at the sheet of frames before you commit: no personal data, no leftover hover.
 
 Then render in `../video` (`npm run render`, or `npm run render:threads`). The exported takes stay out of git (`../video/.gitignore`), so a fresh checkout records its own. Every take starts and ends by deleting the promo thread and reloading the renderer, so takes can be repeated and the studio is left clean. The story's pauses are reading time: the edit mostly plays the take at real speed. Frames go to `/tmp/rooms-promo/takes/<name>` (about 1 GB a take).
 

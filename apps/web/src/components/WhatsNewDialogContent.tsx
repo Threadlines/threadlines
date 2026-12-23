@@ -1,8 +1,9 @@
 /**
  * The body of "What's new" (WhatsNewDialog.tsx): the notes for one release,
- * picked from a menu that starts on the version you have. A stable release
- * shows its reviewed notes (title, summary, video, highlights); a nightly
- * build shows the changes merged since the build you had before, build by
+ * picked from a menu that starts on the version you have, or on every release
+ * since the one you had when the update skipped some. A stable release leads
+ * with its features to try (WhatsNewFeatures.tsx), or shows its reviewed notes
+ * (title, summary, video, highlights) when none are marked; a nightly build shows the changes merged since the build you had before, build by
  * build, then the earlier nightlies back to the last stable release, read
  * from GitHub.
  */
@@ -26,7 +27,9 @@ import {
   groupNightlyChanges,
   type NightlyBuildChanges,
   type NightlyChangeGroup,
+  pickReleaseFeatures,
   planNightlyList,
+  planReleaseUpdate,
   releaseChangeTag,
   releaseNotesUpTo,
   splitNightlyBuilds,
@@ -36,8 +39,11 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./ui/collapsi
 import { DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { closeWhatsNewDialog } from "./WhatsNewDialog";
+import { WhatsNewFeatures } from "./WhatsNewFeatures";
 
 const NIGHTLY_CHOICE = "nightly";
+/** Every release since the version this device had before. */
+const UPDATE_CHOICE = "update";
 
 /** "Oct 28" for a day this year, "Oct 28, 2025" for an older one. */
 function formatReleaseDay(day: string, withYear = false): string {
@@ -59,18 +65,36 @@ function releasePageUrl(version: string): string {
 export function WhatsNewDialogContent() {
   const nightly = parseNightlyVersion(APP_VERSION);
   const entries = releaseNotesUpTo(releaseNotes, APP_VERSION);
+  const update = nightly
+    ? null
+    : planReleaseUpdate({
+        entries,
+        appVersion: APP_VERSION,
+        previousVersion: readPreviousAppVersion(),
+      });
   const [choice, setChoice] = useState<string | null>(
-    nightly ? NIGHTLY_CHOICE : (entries[0]?.version ?? null),
+    nightly ? NIGHTLY_CHOICE : update ? UPDATE_CHOICE : (entries[0]?.version ?? null),
   );
   const entry = entries.find((candidate) => candidate.version === choice) ?? null;
   const choiceLabel = (value: string) =>
     value === NIGHTLY_CHOICE && nightly
       ? `Nightly ${nightly.build}`
-      : `v${value}${(() => {
-          const day = entries.find((candidate) => candidate.version === value)?.date;
-          return day ? ` · ${formatReleaseDay(day)}` : "";
-        })()}`;
-  const githubUrl = entry?.githubRelease ?? releasePageUrl(APP_VERSION);
+      : value === UPDATE_CHOICE && update
+        ? `Since ${describeBuild(update.since)}`
+        : `v${value}${(() => {
+            const day = entries.find((candidate) => candidate.version === value)?.date;
+            return day ? ` · ${formatReleaseDay(day)}` : "";
+          })()}`;
+  const releases =
+    choice === UPDATE_CHOICE && update
+      ? update.releases
+      : entry && pickReleaseFeatures([entry]).length > 0
+        ? [entry]
+        : null;
+  const githubUrl =
+    choice === UPDATE_CHOICE
+      ? `https://github.com/${RELEASE_NOTES_REPOSITORY}/releases`
+      : (entry?.githubRelease ?? releasePageUrl(APP_VERSION));
 
   return (
     <DialogPopup className="max-w-xl" data-testid="whats-new-dialog">
@@ -86,7 +110,7 @@ export function WhatsNewDialogContent() {
             <SelectTrigger
               size="sm"
               className="w-auto min-w-0"
-              aria-label="Release"
+              aria-label="Show changes for"
               data-testid="whats-new-release-picker"
             >
               <SelectValue>{choiceLabel(choice)}</SelectValue>
@@ -94,6 +118,9 @@ export function WhatsNewDialogContent() {
             <SelectPopup align="end" alignItemWithTrigger={false}>
               {nightly ? (
                 <SelectItem value={NIGHTLY_CHOICE}>{choiceLabel(NIGHTLY_CHOICE)}</SelectItem>
+              ) : null}
+              {update ? (
+                <SelectItem value={UPDATE_CHOICE}>{choiceLabel(UPDATE_CHOICE)}</SelectItem>
               ) : null}
               {entries.map((candidate) => (
                 <SelectItem key={candidate.version} value={candidate.version}>
@@ -105,7 +132,10 @@ export function WhatsNewDialogContent() {
         ) : null}
       </DialogHeader>
       <DialogPanel>
-        {entry ? (
+        {releases ? (
+          // A new pick from the menu starts on its first feature.
+          <WhatsNewFeatures key={choice} releases={releases} />
+        ) : entry ? (
           <ReleaseNotesView entry={entry} />
         ) : choice === NIGHTLY_CHOICE ? (
           <NightlyChangesView lastStableVersion={entries[0]?.version ?? null} />

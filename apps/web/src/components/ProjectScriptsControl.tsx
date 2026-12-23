@@ -41,6 +41,7 @@ import {
   primaryProjectScript,
 } from "~/projectScripts";
 import { shortcutLabelForCommand } from "~/keybindings";
+import { useCommandHandlers } from "~/commands/commandHandlers";
 import { useWindowDragMenu, useWindowDragPress } from "~/hooks/useWindowDragPress";
 import { ProjectChecksDialog, type ProjectChecksDialogProps } from "./ProjectChecksDialog";
 import { WorktreePortsDialog, type WorktreePortsDialogProps } from "./WorktreePortsDialog";
@@ -177,6 +178,20 @@ export default function ProjectScriptsControl({
   const [checksOpen, setChecksOpen] = useState(false);
   const [portsOpen, setPortsOpen] = useState(false);
   const checkCount = useMemo(() => verifyProjectScripts(scripts).length, [scripts]);
+  const openChecksSetup =
+    checksSetup && checkCount === 0 ? () => setChecksSetupOpen(true) : undefined;
+  const openCheckSwitches =
+    !openChecksSetup && onSetChecks && scripts.length > 0 ? () => setChecksOpen(true) : undefined;
+  // As the menu's row, for whichever of the two it has.
+  useCommandHandlers({
+    "project.checks": openChecksSetup
+      ? { run: openChecksSetup, opensDialog: true }
+      : openCheckSwitches && {
+          title: "Checks after edits",
+          run: openCheckSwitches,
+          opensDialog: true,
+        },
+  });
 
   const primaryScript = useMemo(
     () => primaryProjectScript(scripts, preferredScriptId),
@@ -345,13 +360,13 @@ export default function ProjectScriptsControl({
 
   const addMenuItems = (
     <>
-      {checksSetup && checkCount === 0 ? (
-        <MenuItem className={dropdownItemClassName} onClick={() => setChecksSetupOpen(true)}>
+      {openChecksSetup ? (
+        <MenuItem className={dropdownItemClassName} onClick={openChecksSetup}>
           <CheckCircle2Icon className="size-4" />
           Set up checks
         </MenuItem>
-      ) : onSetChecks && scripts.length > 0 ? (
-        <MenuItem className={dropdownItemClassName} onClick={() => setChecksOpen(true)}>
+      ) : openCheckSwitches ? (
+        <MenuItem className={dropdownItemClassName} onClick={openCheckSwitches}>
           <ReceiptTextIcon className="size-4" />
           Checks after edits
         </MenuItem>

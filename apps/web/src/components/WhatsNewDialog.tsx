@@ -5,10 +5,12 @@
  * Help menu. The host mounted once at the root shows it; its body is a chunk
  * of its own, and so are the notes it reads.
  */
+import type { WhatsNewOpenedFrom } from "@threadlines/contracts";
 import { Suspense } from "react";
 import { create } from "zustand";
 
 import { lazyWithPreload } from "../lib/lazyWithPreload";
+import { recordWhatsNewEvent } from "../lib/whatsNewTelemetry";
 import { Dialog } from "./ui/dialog";
 
 const WhatsNewDialogContent = lazyWithPreload(() =>
@@ -24,7 +26,8 @@ const useWhatsNewDialogStore = create<{ openCount: number; open: boolean }>(() =
 }));
 
 /** Opens "What's new"; each open starts on the version you have. */
-export function openWhatsNewDialog(): void {
+export function openWhatsNewDialog(from: WhatsNewOpenedFrom): void {
+  recordWhatsNewEvent({ kind: "opened", from });
   const { openCount } = useWhatsNewDialogStore.getState();
   useWhatsNewDialogStore.setState({ openCount: openCount + 1, open: true });
 }

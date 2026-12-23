@@ -1,14 +1,19 @@
+import type { ReleaseNotesEntry } from "@threadlines/shared/releaseNotes";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   describeEarlierBuildsSummary,
   describeNightlyLead,
   describeNightlyUpdate,
+  describeReleaseUpdate,
   describeWaitingUpdate,
   groupNightlyChanges,
+  listOtherReleaseChanges,
   type NightlyBuildChanges,
   nightlyReleasesPageSize,
+  pickReleaseFeatures,
   planNightlyList,
+  planReleaseUpdate,
   type PublishedRelease,
   selectNightlyBuilds,
   splitNightlyBuilds,
@@ -85,6 +90,61 @@ describe("describeWaitingUpdate", () => {
     expect(nightly(1, true)).toBe("1 change since yours");
     expect(nightly(12, false)).toBe("12 changes in the newest builds");
     expect(nightly(0, true)).toBeNull();
+  });
+});
+
+/** A stable release whose highlights are the given titles; "*" marks a feature to try. */
+const stable = (version: string, titles: ReadonlyArray<string>): ReleaseNotesEntry => ({
+  version,
+  date: "2026-12-01",
+  title: `Notes for ${version}`,
+  summary: "",
+  githubRelease: "",
+  highlights: titles.map((marked) => {
+    const title = marked.replace("*", "");
+    return marked === title
+      ? { title, description: "" }
+      : { title, description: "", feature: { title: `Try ${title}`, description: "" } };
+  }),
+  alsoImproved: [{ description: `Smaller in ${version}` }],
+});
+
+describe("an update over several stable releases", () => {
+  const entries = [
+    stable("0.15.2", ["*Drawing", "Startup"]),
+    stable("0.15.1", ["*Checks", "*Rings"]),
+    stable("0.15.0", ["*Apps", "*Fleet"]),
+    stable("0.14.1", ["*Old"]),
+  ];
+
+  it("leads with a feature from each release, and lists the rest a line each", () => {
+    const update = planReleaseUpdate({
+      entries,
+      appVersion: "0.15.2",
+      previousVersion: "0.14.1",
+    })!;
+    expect(update.releases.map(({ version }) => version)).toEqual(["0.15.2", "0.15.1", "0.15.0"]);
+    const features = pickReleaseFeatures(update.releases);
+    // The feature release goes first, and no release gives two while another has given none.
+    expect(features.map(({ feature }) => feature.title)).toEqual([
+      "Try Apps",
+      "Try Drawing",
+      "Try Checks",
+    ]);
+    expect(listOtherReleaseChanges(update.releases, features).map(({ text }) => text)).toEqual([
+      "Startup",
+      "Rings",
+      "Fleet",
+    ]);
+    expect(describeReleaseUpdate(update)).toBe("3 new features since v0.14.1");
+  });
+
+  it("is no different from the version's own notes for one release, or with nothing to try", () => {
+    const plan = (previousVersion: string | null, notes = entries) =>
+      planReleaseUpdate({ entries: notes, appVersion: "0.15.2", previousVersion });
+    expect(plan("0.15.1")).toBeNull();
+    expect(plan(null)).toBeNull();
+    expect(plan("0.14.1", [stable("0.15.2", ["A"]), stable("0.15.1", ["B"])])).toBeNull();
   });
 });
 

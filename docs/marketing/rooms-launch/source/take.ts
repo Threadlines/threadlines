@@ -12,6 +12,8 @@
 //                                   the default is the 0.5.0 Rooms story (story.ts)
 //   --story=themes                  record the 0.10.0 story (story-themes.ts);
 //                                   PROMO_THEMES_DIR holds its theme files
+//   --story=clips --clip=<name>     record a short clip for the app's "What's new"
+//                                   (story-clips.ts)
 //   --story=fleet                   record the 0.8.0 story (story-fleet.ts) on two
 //                                   computers: the studio and a second server
 //                                   added to it as "Windows PC" (--pc-label)
@@ -50,6 +52,7 @@ const STORIES = {
   "child-threads": { module: "./story-child-threads.ts", isolated: true, remote: false },
   fleet: { module: "./story-fleet.ts", isolated: true, remote: true },
   themes: { module: "./story-themes.ts", isolated: true, remote: false },
+  clips: { module: "./story-clips.ts", isolated: true, remote: false },
 } as const;
 const storyName = (args.find((arg) => arg.startsWith("--story="))?.slice("--story=".length) ??
   "rooms") as keyof typeof STORIES;
@@ -201,7 +204,7 @@ if (cleanupOnly) {
 
 // Layout changes come before the thread exists, so a failure here leaves
 // nothing to clean up; the finally below undoes them.
-const toggleSidebar = page.getByRole("button", { name: "Toggle main sidebar" });
+const toggleSidebar = page.getByRole("button", { name: /^(Hide|Show) sidebar$/ }).first();
 if (viewportArg) {
   await cdp.send("Emulation.setDeviceMetricsOverride", {
     width: viewport.width,
@@ -1078,6 +1081,29 @@ const story = createStory({
         clickCount: 1,
       });
       position = target;
+    },
+    async drawOn(selector: string, points: ReadonlyArray<readonly [number, number]>) {
+      await showPointer();
+      const box = await rect(page.locator(selector).last());
+      const path = points.map(([x, y]) => ({
+        x: box.x + box.width * x,
+        y: box.y + box.height * y,
+      }));
+      await move(path[0]!, 600);
+      const press = { button: "left", clickCount: 1 } as const;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...path[0]!, ...press });
+      for (const point of path) {
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          ...point,
+          button: "left",
+          buttons: 1,
+        });
+        await pause(24);
+      }
+      position = path.at(-1)!;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...position, ...press });
+      await pause(250);
     },
     type: (text: string, delay = 55) => page.keyboard.type(text, { delay }),
     press: (key: string) => page.keyboard.press(key),

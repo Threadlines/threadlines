@@ -44,6 +44,12 @@ Threadlines sends product and reliability events such as:
   agent isn't installed or signed in, and whether another agent was ready
   (`first_chat.message_held`), and that a message couldn't be sent
   (`first_chat.message_failed`). Never what you typed or the error text;
+- What's new: when the notice after an update is shown
+  (`whats_new.notice_shown`), when the What's new window opens
+  (`whats_new.opened`) and from where (`notice`, `settings`,
+  `command_palette` or `menu`), and when "Show me" is clicked on a feature
+  (`whats_new.show_me_clicked`), with the release and the name of the page,
+  command or demo it opens, from the app's own list;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with

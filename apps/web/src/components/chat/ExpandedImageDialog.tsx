@@ -252,7 +252,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
               type="button"
               size="icon-xs"
               variant="ghost"
-              className={ON_PICTURE_BUTTON}
+              className={cn(ON_PICTURE_BUTTON, item.pointOutDrawing && "show-me-ring")}
               disabled={openingMarkup}
               onClick={() => void startMarkup(picture.src)}
               aria-label="Draw on this picture"
