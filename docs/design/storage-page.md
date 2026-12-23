@@ -203,7 +203,7 @@ It clears only the worktrees the user ticked, and in them only the folders the s
 
 - Nothing there may have changed since the scan began: the worktree folder, `HEAD`, `index`, the build files, or the work of a thread there. Another build is not what the user was shown.
 - The build files must have been quiet for 10 minutes, so a build that still runs is caught.
-- No program's command line may name the worktree. A server started from another folder does not stand in it. Command lines are read whole and in any language, because a cut or garbled path matches nothing. When they can't be read, nothing is cleared.
+- No program's command line may name the worktree. A server started from another folder does not stand in it. Command lines are read whole and in any language, because a cut or garbled path matches nothing. A path in a file URL, in JSON or as Git Bash writes it counts too. A relative path does not: it needs the program's own folder, which Windows doesn't tell. When command lines can't be read, nothing is cleared.
 
 Right before the move, those times must be the same as at the check, for every clear. A program that starts in the few seconds between is not looked for again. It would find its packages gone, and nothing that can't be installed again is lost.
 

@@ -87,6 +87,32 @@ export function busyTool(
   return null;
 }
 
+/** A file URL has `%20` for a space and `%C3%A9` for é. */
+const decodeUrlLetters = (text: string) =>
+  text.replace(/(?:%[0-9a-f]{2})+/giu, (letters) => {
+    try {
+      return decodeURIComponent(letters);
+    } catch {
+      return letters;
+    }
+  });
+
+/** One spelling for a path. JSON doubles every backslash. */
+const tidyPath = (text: string, windows: boolean) =>
+  windows ? text.replace(/[\\/]+/gu, "\\").toLowerCase() : text;
+
+/** One list is searched for every worktree there is. */
+const tidied = new WeakMap<object, ReadonlyArray<string>>();
+const tidyCommands = (rows: ReadonlyArray<Pick<Row, "command">>, windows: boolean) => {
+  const known = tidied.get(rows);
+  if (known) return known;
+  const commands = rows.flatMap(({ command }) =>
+    [...new Set([command, decodeUrlLetters(command)])].map((text) => tidyPath(text, windows)),
+  );
+  tidied.set(rows, commands);
+  return commands;
+};
+
 /**
  * Whether any command line names the folder or something inside: a tool run out
  * of its own cache. When in doubt it does, since a yes only skips a clear.
@@ -97,18 +123,20 @@ export function runsFromFolder(
   platform: NodeJS.Platform,
 ): boolean {
   const windows = platform === "win32";
-  const tidy = (text: string) => (windows ? text.replaceAll("/", "\\").toLowerCase() : text);
-  const needle = tidy(folder);
-  return rows.some((row) => {
-    const command = tidy(row.command);
-    for (let at = command.indexOf(needle); at !== -1; at = command.indexOf(needle, at + 1)) {
-      // Not `.npmrc` for `.npm`, or `app-2` for `app`.
-      if (
-        /^(?:$|[^\p{L}\p{N}._-])/u.test(command.slice(at + needle.length, at + needle.length + 1))
-      ) {
-        return true;
+  const needle = tidyPath(folder, windows);
+  // Git Bash writes `C:\Users` as `/c/Users`.
+  const needles = windows ? [needle, needle.replace(/^([a-z]):/u, "\\$1")] : [needle];
+  return tidyCommands(rows, windows).some((command) =>
+    needles.some((name) => {
+      for (let at = command.indexOf(name); at !== -1; at = command.indexOf(name, at + 1)) {
+        // Not `.npmrc` for `.npm`, or `app-2` for `app`.
+        if (
+          /^(?:$|[^\p{L}\p{N}._-])/u.test(command.slice(at + name.length, at + name.length + 1))
+        ) {
+          return true;
+        }
       }
-    }
-    return false;
-  });
+      return false;
+    }),
+  );
 }
