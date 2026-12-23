@@ -649,6 +649,47 @@ describe("Grok Build tool approvals and URL prompts", () => {
     );
   });
 
+  it("writes each note between steps as its own message", async () => {
+    const cwd = await makeTempDir("cursor-notes-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, run, next, reply } = yield* start(cwd);
+        yield* reply((yield* next("request.opened")).requestId!, "accept");
+        yield* next("request.resolved");
+        const update = (type: string, fields: object = {}) =>
+          worker.emit({ ...run, type: "run.delta", update: { type, ...fields } });
+        const step = (thought: string, note: string, callId: string) => {
+          update("thinking-delta", { text: thought });
+          update("thinking-completed");
+          update("text-delta", { text: "\n" });
+          update("text-delta", { text: note });
+          const toolCall = { type: "shell", args: { command: "pwd" } };
+          update("tool-call-started", { callId, toolCall });
+          update("tool-call-completed", { callId, toolCall });
+        };
+        step("First.", "> Keep the lid open.", "one");
+        step("Second.", "Part 1 is done.", "two");
+        update("text-delta", { text: "All done." });
+        worker.emit({ ...run, type: "run.completed", status: "finished", result: "All done." });
+
+        const written: Array<unknown> = [];
+        while (written.length < 5) {
+          const { payload } = yield* next("item.completed");
+          if (payload.itemType === "assistant_message" || payload.itemType === "reasoning") {
+            written.push(payload.data);
+          }
+        }
+        expect(written).toEqual([
+          { summary: "First." },
+          { text: "> Keep the lid open." },
+          { summary: "Second." },
+          { text: "Part 1 is done." },
+          { text: "All done." },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
   it("keeps an approval retryable after overlapping responses and a failed delivery", async () => {
     const cwd = await makeTempDir("cursor-approval-retry-");
     await Effect.runPromise(

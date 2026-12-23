@@ -191,8 +191,11 @@ interface ActiveRunState {
   assistantItemId: RuntimeItemId | undefined;
   reasoningItemId: RuntimeItemId | undefined;
   autoCompactionItemId: RuntimeItemId | undefined;
+  /** The open message's text, and the open thinking step's. */
   assistantText: string;
   reasoningText: string;
+  /** Whether this run has written any text: its result then repeats it. */
+  wroteText: boolean;
   stopRequested: boolean;
   endedTurnsUsage: CursorSdkTokenUsage | undefined;
   readonly openTurnModelCalls: Array<CursorSdkTokenUsage>;
@@ -880,40 +883,44 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     ).pipe(Effect.ignore);
   };
 
-  const closeAssistantItems = (ctx: SessionState, run: ActiveRunState, failed: boolean) =>
+  const closeReasoning = (ctx: SessionState, run: ActiveRunState) =>
     Effect.gen(function* () {
-      const base = yield* eventBase(ctx, run.turnId);
-      if (run.reasoningItemId) {
-        const reasoningItemId = run.reasoningItemId;
-        run.reasoningItemId = undefined;
-        yield* emit({
-          type: "item.completed",
-          ...base,
-          itemId: reasoningItemId,
-          payload: {
-            itemType: "reasoning",
-            status: "completed",
-            title: "Thinking",
-            ...(run.reasoningText.trim() ? { data: { summary: run.reasoningText.trim() } } : {}),
-          },
-        });
-      }
-      if (run.assistantItemId) {
-        const assistantItemId = run.assistantItemId;
-        run.assistantItemId = undefined;
-        const trimmed = run.assistantText.trim();
-        yield* emit({
-          type: "item.completed",
-          ...base,
-          itemId: assistantItemId,
-          payload: {
-            itemType: "assistant_message",
-            status: failed && !trimmed ? "failed" : "completed",
-            ...(trimmed ? { data: { text: run.assistantText } } : {}),
-          },
-        });
-      }
+      if (!run.reasoningItemId) return;
+      const itemId = run.reasoningItemId;
+      const summary = run.reasoningText.trim();
+      run.reasoningItemId = undefined;
+      run.reasoningText = "";
+      yield* emit({
+        type: "item.completed",
+        ...(yield* eventBase(ctx, run.turnId)),
+        itemId,
+        payload: {
+          itemType: "reasoning",
+          status: "completed",
+          title: "Thinking",
+          ...(summary ? { data: { summary } } : {}),
+        },
+      });
     });
+
+  /** Ends the open message, so the text after the next step starts its own. */
+  const closeMessage = (ctx: SessionState, run: ActiveRunState) =>
+    Effect.gen(function* () {
+      if (!run.assistantItemId) return;
+      const itemId = run.assistantItemId;
+      const text = run.assistantText;
+      run.assistantItemId = undefined;
+      run.assistantText = "";
+      yield* emit({
+        type: "item.completed",
+        ...(yield* eventBase(ctx, run.turnId)),
+        itemId,
+        payload: { itemType: "assistant_message", status: "completed", data: { text } },
+      });
+    });
+
+  const closeAssistantItems = (ctx: SessionState, run: ActiveRunState) =>
+    closeReasoning(ctx, run).pipe(Effect.andThen(closeMessage(ctx, run)));
 
   const resolveObservedRunUsage = (
     run: ActiveRunState,
@@ -1099,8 +1106,11 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           const delta = typeof update.text === "string" ? update.text : "";
           if (!delta) return;
           if (!run.assistantItemId) {
+            // Blank lines between steps are not a message.
+            if (!delta.trim()) return;
             const itemId = RuntimeItemId.make(yield* randomUUIDv4);
             run.assistantItemId = itemId;
+            run.wroteText = true;
             yield* emit({
               type: "item.started",
               ...(yield* eventBase(ctx, run.turnId)),
@@ -1142,20 +1152,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         }
 
         case "thinking-completed": {
-          if (!run.reasoningItemId) return;
-          const reasoningItemId = run.reasoningItemId;
-          run.reasoningItemId = undefined;
-          yield* emit({
-            type: "item.completed",
-            ...(yield* eventBase(ctx, run.turnId)),
-            itemId: reasoningItemId,
-            payload: {
-              itemType: "reasoning",
-              status: "completed",
-              title: "Thinking",
-              ...(run.reasoningText.trim() ? { data: { summary: run.reasoningText.trim() } } : {}),
-            },
-          });
+          yield* closeReasoning(ctx, run);
           return;
         }
 
@@ -1181,6 +1178,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               completed: false,
             };
             run.tools.set(callId, tracker);
+            yield* closeMessage(ctx, run);
             yield* emit({
               type: "item.started",
               ...(yield* eventBase(ctx, run.turnId)),
@@ -1469,7 +1467,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           event.status === "finished" &&
           event.result &&
           event.result.trim().length > 0 &&
-          run.assistantText.trim().length === 0
+          !run.wroteText
         ) {
           const itemId = RuntimeItemId.make(yield* randomUUIDv4);
           run.assistantItemId = itemId;
@@ -1487,7 +1485,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             payload: { streamKind: "assistant_text", delta: event.result },
           });
         }
-        yield* closeAssistantItems(ctx, run, failed);
+        yield* closeAssistantItems(ctx, run);
       }
 
       if (event.usage) {
@@ -1618,7 +1616,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               ctx.activeRun = undefined;
               const wasInterrupted = run.stopRequested;
               yield* finalizeRunUsage(ctx, run, { fetchServerCost: false });
-              yield* closeAssistantItems(ctx, run, !wasInterrupted);
+              yield* closeAssistantItems(ctx, run);
               yield* emit({
                 type: "turn.completed",
                 ...(yield* eventBase(ctx, run.turnId)),
@@ -1740,7 +1738,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             if (activeRun && ctx.activeRun === activeRun) {
               ctx.activeRun = undefined;
               yield* finalizeRunUsage(ctx, activeRun, { fetchServerCost: false });
-              yield* closeAssistantItems(ctx, activeRun, false);
+              yield* closeAssistantItems(ctx, activeRun);
               yield* emit({
                 type: "turn.completed",
                 ...(yield* eventBase(ctx, activeRun.turnId)),
@@ -2285,6 +2283,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             autoCompactionItemId: undefined,
             assistantText: "",
             reasoningText: "",
+            wroteText: false,
             stopRequested: false,
             endedTurnsUsage: undefined,
             openTurnModelCalls: [],
@@ -2406,6 +2405,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             autoCompactionItemId: undefined,
             assistantText: "",
             reasoningText: "",
+            wroteText: false,
             stopRequested: false,
             endedTurnsUsage: undefined,
             openTurnModelCalls: [],
