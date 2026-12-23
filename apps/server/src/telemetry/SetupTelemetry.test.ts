@@ -11,9 +11,19 @@ describe("setup telemetry", () => {
     const analytics = { record, flush: Effect.void };
     const shown = { step: "agents", isFirstRun: true, anyAgentFound: false, anyAgentReady: false };
     const finished = { isFirstRun: false, destination: "general_chat", connectSkipped: true };
+    const suggested = {
+      isFirstRun: true,
+      destination: "folder",
+      connectSkipped: false,
+      firstMessage: "suggestion",
+      suggestion: "find_small_bug",
+      projectFrom: "agent_history",
+    };
     for (const event of [
       { kind: "step_shown", ...shown },
+      { kind: "step_shown", ...shown, step: "folder", anyProjectFound: true },
       { kind: "finished", ...finished },
+      { kind: "finished", ...suggested, project: "secret", prompt: "private words" },
       { kind: "dismissed", step: "connect" },
       { kind: "first_chat_shown", destination: "folder", agents: "ready" },
       { kind: "first_chat_typing_started", prompt: "private words" },
@@ -27,7 +37,9 @@ describe("setup telemetry", () => {
     }
     expect(record.mock.calls).toEqual([
       ["setup.step_shown", shown],
+      ["setup.step_shown", { ...shown, step: "folder", anyProjectFound: true }],
       ["setup.finished", finished],
+      ["setup.finished", suggested],
       ["setup.dismissed", { step: "connect" }],
       ["first_chat.shown", { destination: "folder", agents: "ready" }],
       ["first_chat.typing_started"],
@@ -46,6 +58,15 @@ describe("setup telemetry", () => {
     ).toThrow();
     expect(() =>
       decode({ kind: "finished", isFirstRun: true, destination: "repo", connectSkipped: false }),
+    ).toThrow();
+    expect(() =>
+      decode({
+        kind: "finished",
+        isFirstRun: true,
+        destination: "folder",
+        connectSkipped: false,
+        projectFrom: "/Users/me/code",
+      }),
     ).toThrow();
     expect(() =>
       decode({

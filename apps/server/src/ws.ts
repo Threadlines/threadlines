@@ -292,6 +292,8 @@ import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
 import { recordSetupEvent } from "./telemetry/SetupTelemetry.ts";
 import { recordWhatsNewEvent } from "./telemetry/WhatsNewTelemetry.ts";
+import { resolveAgentHistoryDirs } from "./workspace/agentHistoryDirs.ts";
+import { listRecentAgentFolders } from "./workspace/RecentAgentFolders.ts";
 import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
@@ -3600,6 +3602,22 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverRecordWhatsNewEvent,
             recordWhatsNewEvent(analytics, input),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverListRecentAgentFolders]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverListRecentAgentFolders,
+            requireOwner(WS_METHODS.serverListRecentAgentFolders).pipe(
+              Effect.andThen(
+                serverSettings.getSettings.pipe(
+                  Effect.flatMap((settings) => resolveAgentHistoryDirs(settings)),
+                  Effect.flatMap(listRecentAgentFolders),
+                  // Settings that can't be read mean no list, never an error on the start screen.
+                  Effect.orElseSucceed(() => []),
+                  Effect.map((folders) => ({ folders })),
+                ),
+              ),
+            ),
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>

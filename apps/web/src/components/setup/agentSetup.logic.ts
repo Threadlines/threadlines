@@ -1,31 +1,31 @@
 /**
- * The setup screen's rules: which agents start picked, when Connect is
- * skipped, when each step may continue, and what Continue writes.
+ * The start screen's rules: which agents it lists, which projects it offers,
+ * and which agent takes the first message.
  *
- * Setup manages the built-in agents' default instances only; custom
- * instances are Settings' business. Everything here is derived from the same
- * `deriveAgentStatus` the Providers page uses, so the two never disagree about
- * whether an agent is ready.
+ * The rows cover the built-in agents' default instances only; custom instances
+ * are Settings' business, though a ready one can take the message. Everything
+ * here is derived from the same `deriveAgentStatus` the Providers page uses, so
+ * the two never disagree about whether an agent is ready.
  *
  * @module agentSetup.logic
  */
-import type { ProviderDriverKind, ServerProvider } from "@threadlines/contracts";
+import type {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RecentAgentFolder,
+  ServerProvider,
+} from "@threadlines/contracts";
 import { defaultInstanceIdForDriver } from "@threadlines/contracts";
 
-import { deriveAgentStatus, isAgentReady, type AgentStatus } from "../settings/agentStatus";
-import type { ProviderEnablementChange } from "../settings/providerEnablement";
+import {
+  findProjectByPath,
+  inferProjectTitleFromPath,
+  normalizeProjectPathForComparison,
+} from "../../lib/projectPaths";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { deriveAgentStatus, type AgentStatus } from "../settings/agentStatus";
 import { DRIVER_OPTIONS, type ProviderClientDefinition } from "../settings/providerDriverMeta";
 import type { ProviderSettingsRow } from "../settings/SettingsPanels.logic";
-
-export type SetupStep = "agents" | "connect" | "folder";
-
-const SETUP_STEPS: ReadonlyArray<SetupStep> = ["agents", "connect", "folder"];
-
-export function parseSetupStep(value: unknown): SetupStep | null {
-  return typeof value === "string" && (SETUP_STEPS as ReadonlyArray<string>).includes(value)
-    ? (value as SetupStep)
-    : null;
-}
 
 export interface SetupAgent {
   readonly driverKind: ProviderDriverKind;
@@ -62,153 +62,140 @@ export function deriveSetupAgents(input: {
   });
 }
 
-/**
- * The agents that start picked: everything on this computer. Turned-on agents
- * count when the full check found them installed (signed in or not);
- * turned-off ones when the file-only look found them.
- *
- * Returns null while a turned-on agent is still being checked, because a
- * provisional snapshot cannot say whether it is installed. `force` (after a
- * bounded wait) answers without those: they join the picks if the check finds
- * them.
- */
-export function deriveInitialPicks(
-  agents: ReadonlyArray<SetupAgent>,
-  options: { readonly force?: boolean } = {},
-): ReadonlySet<ProviderDriverKind> | null {
-  if (!options.force && agents.some((agent) => agent.status.kind === "checking")) {
-    return null;
-  }
-  return new Set(
-    agents
-      .filter((agent) => {
-        switch (agent.status.kind) {
-          case "off":
-            return agent.status.detection?.status === "found";
-          case "checking":
-          case "notInstalled":
-            return false;
-          default:
-            return true;
-        }
-      })
-      .map((agent) => agent.driverKind),
-  );
-}
-
+/** Installed on this computer, signed in or not. */
 export function agentFound(agent: SetupAgent): boolean {
   if (agent.status.kind === "off") return agent.status.detection?.status === "found";
   return agent.status.kind !== "checking" && agent.snapshot?.installed === true;
 }
 
-export function quickInstallAgents(agents: ReadonlyArray<SetupAgent>) {
-  return ["opencode", "codex", "claudeAgent"].flatMap((kind) => {
-    const agent = agents.find((candidate) => candidate.driverKind === kind);
-    return agent && (agent.status.kind === "off" || agent.status.kind === "notInstalled")
-      ? [agent]
-      : [];
-  });
+/** Turned off, but on this computer: a first run turns these on. */
+export function isFoundButOff(agent: SetupAgent): boolean {
+  return agent.status.kind === "off" && agentFound(agent);
 }
 
-function pickedAgents(
-  agents: ReadonlyArray<SetupAgent>,
-  picks: ReadonlySet<ProviderDriverKind>,
-): ReadonlyArray<SetupAgent> {
-  return agents.filter((agent) => picks.has(agent.driverKind));
+/** What a computer with no agent is offered, the free one first. */
+const FIRST_AGENTS = ["opencode", "claudeAgent", "codex"];
+
+/**
+ * The agents to list while none is ready. With some on this computer: those,
+ * then OpenCode, whose free models need no account. With none: the three to
+ * install first.
+ */
+export function agentsToStartWith(agents: ReadonlyArray<SetupAgent>): ReadonlyArray<SetupAgent> {
+  const found = agents.filter(agentFound);
+  if (found.length === 0) {
+    return FIRST_AGENTS.flatMap((kind) => agents.find((agent) => agent.driverKind === kind) ?? []);
+  }
+  return [
+    ...found,
+    ...agents.filter((agent) => agent.driverKind === "opencode" && !found.includes(agent)),
+  ];
 }
 
 /**
- * A ready agent whose provider still wants a one-time answer on Connect: the
- * data-sharing choice (Muse Code's Contributor mode) the user has not made
- * here or in the provider's own app.
+ * A ready agent whose provider still wants a one-time answer: the data-sharing
+ * choice (Muse Code's Contributor mode) the user has not made here or in the
+ * provider's own app.
  */
-export function hasOpenSetupChoice(agent: SetupAgent): boolean {
-  const sharing = agent.snapshot?.dataSharing;
+export function hasOpenSetupChoice(provider: ServerProvider | undefined): boolean {
+  const sharing = provider?.dataSharing;
   return sharing !== undefined && !sharing.acknowledged && sharing.error === undefined;
-}
-
-/**
- * Where Continue on the Agents step goes, judged at the moment of the click.
- * Connect is skipped when an agent already works and no ready one has a choice
- * left to ask, unless the user picked an agent that still needs connecting.
- *
- * `scanPicks` are the agents setup picked by itself on a first run. One of
- * those that isn't ready doesn't hold up the others: the Folder step says it
- * still needs sign-in.
- */
-export function stepAfterAgents(
-  agents: ReadonlyArray<SetupAgent>,
-  picks: ReadonlySet<ProviderDriverKind>,
-  scanPicks: ReadonlySet<ProviderDriverKind> = new Set(),
-): "connect" | "folder" {
-  const picked = pickedAgents(agents, picks);
-  const ready = picked.filter((agent) => isAgentReady(agent.status));
-  return ready.length > 0 &&
-    !ready.some(hasOpenSetupChoice) &&
-    picked.every((agent) => isAgentReady(agent.status) || scanPicks.has(agent.driverKind))
-    ? "folder"
-    : "connect";
-}
-
-/**
- * What the Folder step says about picked agents that are still signed out,
- * once another one works; null when there is nothing to say.
- */
-export function describeUnfinishedPicks(
-  agents: ReadonlyArray<SetupAgent>,
-  picks: ReadonlySet<ProviderDriverKind>,
-): string | null {
-  const names = pickedAgents(agents, picks)
-    .filter((agent) => agent.status.kind === "needsSignIn")
-    .map((agent) => agent.definition.label);
-  if (names.length === 0 || countReadyPicks(agents, picks) === 0) return null;
-  return `${joinNames(names)} ${
-    names.length === 1 ? "isn't" : "aren't"
-  } signed in yet. You can sign in later in Settings.`;
-}
-
-export function countReadyPicks(
-  agents: ReadonlyArray<SetupAgent>,
-  picks: ReadonlySet<ProviderDriverKind>,
-): number {
-  return pickedAgents(agents, picks).filter((agent) => isAgentReady(agent.status)).length;
-}
-
-/**
- * The on/off writes Continue makes: picked agents on, the rest off. Agents
- * already in the right state produce no write. On a first run, an agent still
- * being checked keeps its setting: nobody has seen yet whether it is here.
- */
-export function setupEnablementChanges(
-  agents: ReadonlyArray<SetupAgent>,
-  picks: ReadonlySet<ProviderDriverKind>,
-  options: { readonly keepUnchecked?: boolean } = {},
-): ReadonlyArray<ProviderEnablementChange> {
-  return agents.flatMap((agent) => {
-    const enabled = picks.has(agent.driverKind);
-    return !enabled && options.keepUnchecked && agent.status.kind === "checking"
-      ? []
-      : [{ row: agent.row, enabled }];
-  });
 }
 
 /** "Codex", "Codex and Claude", "Codex, Claude and OpenCode". */
 export function joinNames(names: ReadonlyArray<string>): string {
-  return names.length === 1
-    ? names[0]!
+  return names.length <= 1
+    ? (names[0] ?? "")
     : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
 }
 
-/** The first sentence on the Agents step, naming what the scan found. */
-export function describeFoundAgents(input: {
-  readonly found: ReadonlyArray<string>;
-  readonly computer: string;
-}): string {
-  const { found, computer } = input;
-  if (found.length === 0) {
-    return `We didn't find any agents on ${computer}. Pick an agent to install or connect.`;
+export type StartProjectSource = "launch_folder" | "threadlines" | "agent_history" | "picked";
+
+/** A folder the start screen can start a thread in. */
+export interface StartProject<TProject> {
+  /** The folder, however it was written: what tells two rows apart. */
+  readonly key: string;
+  readonly path: string;
+  readonly name: string;
+  /** Null for a folder that becomes a project when the thread starts. */
+  readonly project: TProject | null;
+  readonly from: StartProjectSource;
+  /** The agent last used in it outside Threadlines, when we know. */
+  readonly history: Pick<RecentAgentFolder, "agent" | "lastUsedAt"> | null;
+}
+
+export const MAX_START_PROJECTS = 4;
+
+/**
+ * The projects to pick from, best guess first: folders picked on this screen,
+ * the one Threadlines was started in, projects it already has, then folders
+ * used with Claude Code or Codex. One row per folder, whichever way it came up.
+ * The chosen one always has a row: work elsewhere can move it down the list.
+ */
+export function listStartProjects<
+  TProject extends { readonly cwd: string; readonly name: string },
+>(input: {
+  /** Newest first. */
+  readonly pickedPaths: ReadonlyArray<string>;
+  /** Where the server was started. Only a project it made of it counts. */
+  readonly launchPath: string | null;
+  /** By recent activity. */
+  readonly projects: ReadonlyArray<TProject>;
+  readonly folders: ReadonlyArray<RecentAgentFolder>;
+  /** The key of the chosen project. */
+  readonly chosenKey: string | null;
+}): ReadonlyArray<StartProject<TProject>> {
+  const launchProject =
+    input.launchPath === null ? undefined : findProjectByPath(input.projects, input.launchPath);
+  const candidates: ReadonlyArray<readonly [path: string, from: StartProjectSource]> = [
+    ...input.pickedPaths.map((path) => [path, "picked"] as const),
+    ...(launchProject ? [[launchProject.cwd, "launch_folder"] as const] : []),
+    ...input.projects.map((project) => [project.cwd, "threadlines"] as const),
+    ...input.folders.map((folder) => [folder.path, "agent_history"] as const),
+  ];
+  const byKey = new Map<string, (typeof candidates)[number]>();
+  for (const candidate of candidates) {
+    const key = normalizeProjectPathForComparison(candidate[0]);
+    if (!byKey.has(key)) byKey.set(key, candidate);
   }
-  return `Pick as many as you like. We found ${joinNames(found)} on ${computer} and picked ${
-    found.length === 1 ? "it" : "them"
-  } for you.`;
+  const all = [...byKey];
+  const listed = all.slice(0, MAX_START_PROJECTS);
+  const chosen = all.findIndex(([key]) => key === input.chosenKey);
+  if (chosen >= MAX_START_PROJECTS) listed[MAX_START_PROJECTS - 1] = all[chosen]!;
+  return listed.map(([key, [path, from]]) => {
+    const project = findProjectByPath(input.projects, path) ?? null;
+    return {
+      key,
+      path,
+      name: project?.name ?? inferProjectTitleFromPath(path),
+      project,
+      from,
+      history:
+        input.folders.find((folder) => normalizeProjectPathForComparison(folder.path) === key) ??
+        null,
+    };
+  });
+}
+
+/**
+ * The agent the first message goes to. The one picked here always wins; the
+ * rest are guesses, best first, and a guess is never an agent that isn't ready
+ * or, while another is, one that still has a question to answer.
+ */
+export function chooseStartAgent<
+  TEntry extends Pick<ProviderInstanceEntry, "instanceId" | "snapshot">,
+>(input: {
+  readonly ready: ReadonlyArray<TEntry>;
+  readonly picked: ProviderInstanceId | null;
+  /** The user's default, the last one used, the one this folder was used with. */
+  readonly guesses: ReadonlyArray<ProviderInstanceId | null | undefined>;
+}): TEntry | null {
+  const { ready } = input;
+  const picked = ready.find((entry) => entry.instanceId === input.picked);
+  if (picked) return picked;
+  const settled = ready.filter((entry) => !hasOpenSetupChoice(entry.snapshot));
+  const guesses = input.guesses.flatMap(
+    (instanceId) => settled.find((entry) => entry.instanceId === instanceId) ?? [],
+  );
+  return guesses[0] ?? settled[0] ?? ready[0] ?? null;
 }

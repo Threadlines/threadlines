@@ -16,13 +16,10 @@ import {
   pruneHeldProviderRows,
 } from "../settings/providerEnablement";
 import {
-  agentFound,
-  quickInstallAgents,
-  deriveInitialPicks,
+  agentsToStartWith,
+  chooseStartAgent,
   deriveSetupAgents,
-  describeUnfinishedPicks,
-  setupEnablementChanges,
-  stepAfterAgents,
+  listStartProjects,
 } from "./agentSetup.logic";
 
 const CODEX = ProviderDriverKind.make("codex");
@@ -69,78 +66,49 @@ function agentsFor(states: Partial<Record<ProviderDriverKind, SnapshotState>>) {
 }
 
 describe("agent setup", () => {
-  it("offers a free agent first and distinguishes pending checks from detected agents", () => {
-    const agents = agentsFor({ [CODEX]: "missing", [CLAUDE]: "missing", [OPENCODE]: "offMissing" });
-    expect(agents.some(agentFound)).toBe(false);
-    expect(quickInstallAgents(agents).map((agent) => agent.driverKind)).toEqual([
-      OPENCODE,
-      CODEX,
-      CLAUDE,
-    ]);
-    expect(agentsFor({ [CODEX]: "pending" }).some(agentFound)).toBe(false);
-    expect(agentsFor({ [CURSOR]: "offFound" }).some(agentFound)).toBe(true);
-    expect(agentsFor({ [CLAUDE]: "signedOut" }).some(agentFound)).toBe(true);
+  const kinds = (agents: ReturnType<typeof agentsFor>) => agents.map((agent) => agent.driverKind);
+
+  it("lists what is on this computer and the free agent, or the three to install first", () => {
+    const some = agentsFor({ [CODEX]: "pending", [CLAUDE]: "signedOut", [CURSOR]: "offFound" });
+    // Codex may turn up yet. Until it does, nobody knows whether it is here.
+    expect(kinds(agentsToStartWith(some))).toEqual([CLAUDE, CURSOR, OPENCODE]);
+
+    const none = agentsFor({ [CODEX]: "missing", [CLAUDE]: "missing", [OPENCODE]: "offMissing" });
+    expect(kinds(agentsToStartWith(none))).toEqual([OPENCODE, CLAUDE, CODEX]);
   });
 
-  it("waits for turned-on agents to be checked, then picks everything on this computer", () => {
-    const stillChecking = agentsFor({
-      [CODEX]: "pending",
-      [CLAUDE]: "ready",
-      [CURSOR]: "offFound",
+  it("sends the first message to a ready agent with nothing left to ask", () => {
+    const entry = (driver: ProviderDriverKind, unanswered = false) => ({
+      instanceId: ProviderInstanceId.make(driver),
+      snapshot: {
+        ...snapshot(driver, "ready"),
+        ...(unanswered ? { dataSharing: { enabled: true, acknowledged: false } } : {}),
+      },
     });
-    expect(deriveInitialPicks(stillChecking)).toBeNull();
-    // After the bounded wait, an agent nobody has seen yet doesn't count as found.
-    expect(deriveInitialPicks(stillChecking, { force: true })).toEqual(new Set([CLAUDE, CURSOR]));
+    const muse = entry(ProviderDriverKind.make("muse"), true);
+    const claude = entry(CLAUDE);
+    const codex = entry(CODEX);
+    const choose = (
+      ready: ReadonlyArray<typeof codex>,
+      guesses: ReadonlyArray<string>,
+      picked: string | null = null,
+    ) =>
+      chooseStartAgent({
+        ready,
+        guesses: guesses.map((id) => ProviderInstanceId.make(id)),
+        picked: picked === null ? null : ProviderInstanceId.make(picked),
+      })?.instanceId;
 
-    const checked = agentsFor({
-      [CODEX]: "missing",
-      [CLAUDE]: "signedOut",
-      [CURSOR]: "offFound",
-      [OPENCODE]: "offMissing",
-    });
-    expect(deriveInitialPicks(checked)).toEqual(new Set([CLAUDE, CURSOR]));
+    // The default is signed out, so the next guess that is ready takes it.
+    expect(choose([claude, codex], ["opencode", "codex", "claudeAgent"])).toBe("codex");
+    expect(choose([muse, claude], ["muse"])).toBe("claudeAgent");
+    // Picked by hand, or the only one there is: the page asks its question.
+    expect(choose([muse, claude], [], "muse")).toBe("muse");
+    expect(choose([muse], [])).toBe("muse");
+    expect(choose([], ["codex"])).toBeUndefined();
   });
 
-  it("skips Connect when an agent works and nothing the user added is left to connect", () => {
-    const agents = agentsFor({ [CODEX]: "signedOut", [CLAUDE]: "ready" });
-
-    expect(stepAfterAgents(agents, new Set([CLAUDE]))).toBe("folder");
-    expect(stepAfterAgents(agents, new Set([CLAUDE, CODEX]))).toBe("connect");
-    expect(stepAfterAgents(agents, new Set())).toBe("connect");
-
-    // Setup picked the signed-out one itself: it doesn't hold up the one that
-    // works. One the user added is there to be connected.
-    const both = new Set([CLAUDE, CODEX]);
-    expect(stepAfterAgents(agents, both, both)).toBe("folder");
-    expect(stepAfterAgents(agents, both, new Set([CLAUDE]))).toBe("connect");
-    expect(stepAfterAgents(agents, new Set([CODEX]), both)).toBe("connect");
-    expect(describeUnfinishedPicks(agents, both)).toBe(
-      "Codex isn't signed in yet. You can sign in later in Settings.",
-    );
-    expect(describeUnfinishedPicks(agents, new Set([CLAUDE]))).toBeNull();
-
-    // A ready agent with an open data-sharing choice still stops on Connect,
-    // where the choice is asked once.
-    const unanswered = agentsFor({ [CLAUDE]: "ready" }).map((agent) =>
-      agent.snapshot
-        ? {
-            ...agent,
-            snapshot: { ...agent.snapshot, dataSharing: { enabled: true, acknowledged: false } },
-          }
-        : agent,
-    );
-    expect(stepAfterAgents(unanswered, new Set([CLAUDE]))).toBe("connect");
-  });
-
-  it("leaves an agent it is still checking for as it is on a first run", () => {
-    const agents = agentsFor({ [CODEX]: "pending", [CLAUDE]: "missing", [OPENCODE]: "offFound" });
-    const changes = setupEnablementChanges(agents, new Set([OPENCODE]), { keepUnchecked: true });
-    expect(changes.some((change) => change.row.driver === CODEX)).toBe(false);
-    expect(changes.find((change) => change.row.driver === CLAUDE)?.enabled).toBe(false);
-    expect(changes.find((change) => change.row.driver === OPENCODE)?.enabled).toBe(true);
-  });
-
-  it("turns picked agents on and the rest off in one write that keeps custom instances", () => {
+  it("turns agents on and off in one write that keeps custom instances", () => {
     const settings = {
       ...SETTINGS,
       providerInstances: {
@@ -148,12 +116,16 @@ describe("agent setup", () => {
         [ProviderInstanceId.make("codex_work")]: { driver: CODEX, enabled: true },
       },
     } as ServerSettings;
-    const rows = deriveMaintainedProviderRows(settings);
-    const agents = deriveSetupAgents({ rows, providers: [] });
+    const row = (driver: ProviderDriverKind) =>
+      deriveMaintainedProviderRows(settings).find((candidate) => candidate.driver === driver)!;
 
     const patch = buildProviderEnablementPatch({
       settings,
-      changes: setupEnablementChanges(agents, new Set([CLAUDE, CURSOR])),
+      changes: [
+        { row: row(CODEX), enabled: false },
+        { row: row(CLAUDE), enabled: true },
+        { row: row(CURSOR), enabled: true },
+      ],
     });
 
     const instances = patch.providerInstances ?? {};
@@ -164,6 +136,64 @@ describe("agent setup", () => {
       driver: CODEX,
       enabled: true,
     });
+  });
+});
+
+describe("listStartProjects", () => {
+  const project = (cwd: string, name = cwd.split("/").at(-1)!) => ({ cwd, name });
+  const folder = (path: string, agent: "claudeAgent" | "codex" = "codex") => ({
+    path,
+    agent,
+    lastUsedAt: "2026-10-04T00:00:00.000Z",
+  });
+
+  it("puts each folder once, with a picked one and the launch folder first", () => {
+    const shop = project("/code/shop", "Shop");
+    const site = project("/code/site");
+    const listed = listStartProjects({
+      pickedPaths: ["/code/notes/"],
+      launchPath: "/code/site",
+      projects: [shop, site],
+      folders: [folder("/code/shop", "claudeAgent"), folder("/code/notes"), folder("/code/api")],
+      chosenKey: null,
+    });
+    expect(listed.map(({ name, from, project }) => [name, from, project])).toEqual([
+      ["notes", "picked", null],
+      ["site", "launch_folder", site],
+      ["Shop", "threadlines", shop],
+      ["api", "agent_history", null],
+    ]);
+    expect(listed.map(({ history }) => history?.agent)).toEqual([
+      "codex",
+      undefined,
+      "claudeAgent",
+      "codex",
+    ]);
+  });
+
+  it("leaves out the launch folder when it is no project", () => {
+    // The desktop app starts its server in the home folder.
+    const listed = listStartProjects({
+      pickedPaths: [],
+      launchPath: "/Users/me",
+      projects: [],
+      folders: [folder("/code/api")],
+      chosenKey: null,
+    });
+    expect(listed.map(({ path }) => path)).toEqual(["/code/api"]);
+  });
+
+  it("keeps the chosen project when busier ones push it down", () => {
+    const listed = listStartProjects({
+      pickedPaths: [],
+      launchPath: null,
+      projects: ["/code/a", "/code/b", "/code/c", "/code/d", "/code/chosen"].map((cwd) =>
+        project(cwd),
+      ),
+      folders: [],
+      chosenKey: "/code/chosen",
+    });
+    expect(listed.map(({ name }) => name)).toEqual(["a", "b", "c", "chosen"]);
   });
 });
 

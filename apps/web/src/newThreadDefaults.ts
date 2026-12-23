@@ -273,7 +273,14 @@ export function fallbackNewThreadModelSelection(config: ComputerConfig | null): 
   const offline = { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL };
   const entries = config === null ? [] : deriveDisplayProviderInstanceEntries(config.providers);
   if (config === null || entries.length === 0) return offline;
-  const instanceId = fallbackNewThreadInstanceId(config.providers);
+  return defaultModelSelectionFor(config, fallbackNewThreadInstanceId(config.providers));
+}
+
+/** An agent at its default model. */
+export function defaultModelSelectionFor(
+  config: ComputerConfig,
+  instanceId: ProviderInstanceId,
+): ModelSelection {
   const model = resolveAppModelSelectionForInstance(
     instanceId,
     { ...config.settings, ...getClientSettings() },

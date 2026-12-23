@@ -251,10 +251,11 @@ async function openSetup(page: Page): Promise<void> {
   await page.locator('button[aria-label="Settings"]').first().click();
   await page.locator('a:has-text("Providers"), button:has-text("Providers")').first().click();
   await page.locator('button:has-text("Open setup"), a:has-text("Open setup")').first().click();
-  await page.locator('text="Which agents do you use?"').first().waitFor({ timeout: 10_000 });
-  // The site says every agent works: a card that isn't ready (an agent needing an update) can't ship.
+  await page.locator('text="What should we work on?"').first().waitFor({ timeout: 10_000 });
+  await page.locator('button:has-text("See all agents")').first().click();
+  // The site says every agent works: a row that isn't ready (an agent needing an update) can't ship.
   const unready = await page.evaluate<number>(
-    `(document.body.innerText.match(/Unavailable|Not installed|Sign in/g) ?? []).length`,
+    `(document.body.innerText.match(/Unavailable|Not installed|Sign in|Turn on/g) ?? []).length`,
   );
   if (unready > 0)
     throw new Error("An agent on the setup screen isn't ready; fix it in the studio first.");

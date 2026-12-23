@@ -261,10 +261,7 @@ describe("ChatView (full app): app shell", () => {
 
       await mounted.router.navigate({ to: "/setup" });
       await waitForElement(
-        () =>
-          Array.from(document.querySelectorAll("h1")).find(
-            (heading) => heading.textContent === "Which agents do you use?",
-          ) ?? null,
+        () => document.querySelector('[data-testid="agent-setup"]:not([data-phase="looking"]) h1'),
         "Unable to find the setup screen.",
       );
       noteErrorScreen(observer.takeRecords());

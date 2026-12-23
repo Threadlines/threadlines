@@ -305,6 +305,7 @@ import { formatProviderDriverKindLabel } from "../providerModels";
 import { getClientSettings, useSettings, useUpdateSettings } from "../hooks/useSettings";
 import { roomsEnabledFor } from "../hooks/useRoomsEnabled";
 import { useNewThreadComposerFocus } from "../newThreadComposerFocus";
+import { useNewThreadSend } from "../newThreadSend";
 import {
   applyMovedDraftDefaults,
   buildNewThreadParticipants,
@@ -5762,6 +5763,20 @@ export default function ChatView(props: ChatViewProps) {
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: envMode,
     isGitRepo,
+  });
+  useNewThreadSend({
+    draftId,
+    // Before the first git status every folder counts as a repository, and a
+    // new worktree of one that isn't fails.
+    ready:
+      isLocalDraftThread &&
+      activeProject !== undefined &&
+      !activeEnvironmentUnavailable &&
+      (envMode !== "worktree" || gitStatusQuery.data !== null || gitStatusQuery.error !== null),
+    send: (prompt) => {
+      promptRef.current = prompt;
+      void onSend();
+    },
   });
 
   useEffect(() => {
