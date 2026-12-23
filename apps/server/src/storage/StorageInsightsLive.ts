@@ -157,6 +157,7 @@ const make = Effect.gen(function* () {
     recover: clearing.recover,
     onBattery: onBattery({ platform: host.platform, run, ask }),
     onMainDrive,
+    sweptAtMs: sweeper.sweptAtMs,
     offerDrive: (drives) =>
       Effect.gen(function* () {
         if (host.platform !== "win32") return null;

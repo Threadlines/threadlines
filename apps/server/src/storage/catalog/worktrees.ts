@@ -1,22 +1,28 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Worktrees: how much they hold, packages and build files to clear inside the
- * idle ones, idle ones to put away whole, and empty folders Git for Windows
- * left behind.
+ * Worktrees: how much they hold and why each stays, packages and build files to
+ * clear inside the idle ones, and in others the user picks, idle ones to put
+ * away whole, and empty folders Git for Windows left behind.
  */
 import { createHash } from "node:crypto";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { StoragePart, VcsRunWorktreeCleanupResult } from "@threadlines/contracts";
+import type {
+  StorageEntry,
+  StoragePart,
+  VcsRunWorktreeCleanupResult,
+} from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 import type {
   BuildFilesKind,
   WorktreeBuildFilesShape,
   WorktreeBuildFilesSurvey,
+  WorktreeKeptFor,
 } from "../../vcs/WorktreeBuildFiles.ts";
 import type { FolderClearing } from "../folderClearing.ts";
 import { HOLDING_PREFIX } from "../removeFolder.ts";
@@ -37,15 +43,34 @@ import {
 } from "./source.ts";
 
 const BUILD = "worktree-build-files";
+const RECENT_BUILD = "worktree-recent-build-files";
 const IDLE = "worktree-idle";
 const EMPTY = "worktree-empty-folders";
 const PROJECTS = "project-build-files";
 
-const LINE_USED = "worktrees:used";
+const LINE_RECENT = "worktrees:recent";
 const LINE_IDLE_BUILD = "worktrees:idle-build";
 const LINE_IDLE_REST = "worktrees:idle-rest";
 const LINE_UNKNOWN = "worktrees:unknown";
 const LINE_PROJECTS = "projects:build";
+
+/** Why the others stay. What a line can't say for all of them, its entries do. */
+const KEPT_LINES: ReadonlyArray<{
+  readonly id: string;
+  readonly keptFor: WorktreeKeptFor | null;
+  readonly title: string;
+  readonly notes: boolean;
+}> = [
+  { id: LINE_RECENT, keptFor: "recent", title: "used in the last 7 days", notes: false },
+  { id: "worktrees:use", keptFor: "use", title: "still in use", notes: true },
+  { id: "worktrees:changes", keptFor: "changes", title: "with uncommitted work", notes: false },
+  { id: "worktrees:other", keptFor: "other", title: "kept for another reason", notes: true },
+  { id: "worktrees:bare", keptFor: null, title: "idle, with nothing to clear", notes: false },
+];
+const SHOWN_ENTRIES = 10;
+/** Less is not worth a line of its own. */
+const WORTH_CLEARING_BYTES = 10_000_000;
+const DAY_MS = 86_400_000;
 
 const treeKey = (path: string) => `worktree:${path}`;
 const strayKey = (path: string) => `stray:${path}`;
@@ -57,6 +82,13 @@ const same = normalizeFilesystemPathForComparison;
 /** What a client sends back to name one worktree or project. Paths never come from it. */
 export const partIdOf = (path: string) =>
   createHash("sha256").update(path).digest("hex").slice(0, 24);
+
+const titleOf = (tree: { readonly projectTitle: string; readonly branch: string | null }) =>
+  tree.branch ? `${tree.projectTitle}, ${tree.branch}` : tree.projectTitle;
+
+/** Nothing for one whose last use can't be told. */
+const usedAt = ({ lastUsedMs }: WorktreeBuildFilesSurvey) =>
+  lastUsedMs > 0 ? { usedAt: new Date(lastUsedMs).toISOString() } : {};
 
 export interface IdleWorktree {
   readonly path: string;
@@ -117,7 +149,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
   const collect = Effect.gen(function* () {
     const [survey, projectSurvey, idleList, roots, archivedOnly] = yield* Effect.all(
       [
-        deps.buildFiles.survey.pipe(Effect.orElseSucceed(() => null)),
+        deps.buildFiles.survey({ kept: true }).pipe(Effect.orElseSucceed(() => null)),
         deps.buildFiles.surveyProjects.pipe(Effect.orElseSucceed(() => null)),
         deps.previewIdle.pipe(Effect.orElseSucceed(() => null)),
         deps.roots,
@@ -125,6 +157,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       ],
       { concurrency: 3 },
     );
+    const nowMs = yield* Clock.currentTimeMillis;
     const allTrees = survey ?? [];
     const allProjects = projectSurvey ?? [];
     const allIdle = idleList ?? [];
@@ -171,6 +204,14 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       return {
         trees,
         clearable: trees.filter((tree) => tree.blocked === null && tree.folders.length > 0),
+        // What the user may clear all the same: only the wait keeps them.
+        recent: trees.filter(
+          (tree) =>
+            tree.keptFor === "recent" &&
+            // Only its build files are recent. The row for idle ones has all of it.
+            !idlePaths.has(same(tree.path)) &&
+            (clearableBytes(sizes, [tree], ["packages", "build"]) ?? 0) >= WORTH_CLEARING_BYTES,
+        ),
         idle: allIdle.filter((tree) => sizes.has(treeKey(tree.path))),
         strays: allStrays.filter((stray) => sizes.has(strayKey(stray.path))),
         projects: allProjects.map((project) => ({
@@ -246,29 +287,44 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         })
         .map(({ path }) => path);
 
+    /** The row for idle ones, or the one for those the user picked although used lately. */
     const clearBuildFiles = (
       kinds: ReadonlyArray<BuildFilesKind>,
-      { paths, sizes, progress }: ClearInput,
+      { paths, sizes, progress, partIds, scannedFromMs }: ClearInput,
+      byUser: boolean,
     ) =>
       Effect.gen(function* () {
-        const { trees, clearable } = measuredIn(sizes);
-        const counted = new Set(paths.map(same));
-        const targets = clearable.filter(
+        const { trees } = measuredIn(sizes);
+        const asked = byUser ? paths.filter((path) => partIds?.has(partIdOf(path))) : paths;
+        const counted = new Set(asked.map(same));
+        const mayGo = (tree: WorktreeBuildFilesSurvey) =>
+          tree.blocked === null || (byUser && tree.keptFor === "recent");
+        const targets = trees.filter(
           (tree) =>
+            mayGo(tree) &&
             counted.has(same(tree.path)) &&
             tree.folders.some((folder) => kinds.includes(folder.kind)),
         );
         let freed = 0;
-        let cleared = 0;
-        const left = blockedSince(trees, paths);
+        const gonePaths: string[] = [];
+        const left = blockedSince(
+          trees.filter((tree) => !mayGo(tree)),
+          asked,
+        );
         for (const [index, tree] of targets.entries()) {
           yield* progress(`Worktree ${index + 1} of ${targets.length}`);
-          const result = yield* deps.buildFiles.clear({ path: tree.path, kinds });
+          const result = yield* deps.buildFiles.clear({
+            path: tree.path,
+            kinds,
+            ...(byUser
+              ? { folders: tree.folders.map(({ path }) => path), seenAtMs: scannedFromMs }
+              : {}),
+          });
           if (result.status !== "cleared") {
             left.push(result);
             continue;
           }
-          cleared += 1;
+          gonePaths.push(tree.path);
           const gone = new Set(result.folders.map(same));
           const picked = folderBytes(sizes, tree).filter((folder) => kinds.includes(folder.kind));
           const deleted = picked.filter((folder) => gone.has(same(folder.path)));
@@ -278,11 +334,13 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           }
         }
         const message = countReasons(left);
-        if (cleared === 0) return skipped(message ?? "Nothing left to clear. Scan again.");
+        if (gonePaths.length === 0) {
+          return skipped(message ?? "Nothing left to clear. Scan again.");
+        }
         return {
           status: "done",
           freedBytes: freed,
-          clearedPartIds: left.length === 0 ? kinds : [],
+          clearedPartIds: byUser ? gonePaths.map(partIdOf) : left.length === 0 ? kinds : [],
           sizes: yield* stillThere(sizes, isOwn),
           ...(message ? { message } : {}),
         } satisfies ClearOutcome;
@@ -409,7 +467,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         ),
       ],
       describe: (sizes: Sizes) => {
-        const { trees, clearable, idle, strays, projects } = measuredIn(sizes);
+        const { trees, clearable, recent, idle, strays, projects } = measuredIn(sizes);
         const lines: SourceLine[] = [];
         const items: SourceItem[] = [];
         const bytesOf = (tree: { readonly path: string }) =>
@@ -421,7 +479,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         const idleTrees = trees.filter(
           (tree) => clearable.includes(tree) || idlePaths.has(same(tree.path)),
         );
-        const inUse = trees.filter((tree) => !idleTrees.includes(tree) && here(tree));
+        const keptHere = trees.filter((tree) => !idleTrees.includes(tree) && here(tree));
         const packages = clearableBytes(sizes, clearable, ["packages"]);
         const build = clearableBytes(sizes, clearable, ["build"]);
         const buildFiles = sumBytes([packages, build]);
@@ -434,16 +492,37 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         const treesElsewhere = trees.filter((tree) => !here(tree));
         const bytesElsewhere = sumBytes(treesElsewhere.map(bytesOf));
 
-        const line = (id: string, title: string, bytes: number | null) => {
+        const line = (
+          id: string,
+          title: string,
+          bytes: number | null,
+          more: Pick<SourceLine, "entries" | "moreEntries"> = {},
+        ) => {
           if (bytes === null || bytes < 1_000_000) return;
           lines.push({
             id,
             category: id === LINE_PROJECTS ? "other" : "worktrees",
             title,
             bytes,
+            ...more,
           });
         };
-        line(LINE_USED, `${inUse.length} in use, recent or kept`, sumBytes(inUse.map(bytesOf)));
+        for (const { id, keptFor, title, notes } of KEPT_LINES) {
+          const all = keptHere
+            .filter((tree) => tree.keptFor === keptFor)
+            .toSorted((left, right) => (bytesOf(right) ?? 0) - (bytesOf(left) ?? 0));
+          const entries = all.slice(0, SHOWN_ENTRIES).map((tree): StorageEntry => ({
+            id: partIdOf(tree.path),
+            title: titleOf(tree),
+            bytes: bytesOf(tree),
+            ...usedAt(tree),
+            ...(notes && tree.blocked ? { note: tree.blocked } : {}),
+          }));
+          line(id, `${all.length} ${title}`, sumBytes(all.map(bytesOf)), {
+            entries,
+            ...(all.length > entries.length ? { moreEntries: all.length - entries.length } : {}),
+          });
+        }
         line(
           LINE_IDLE_BUILD,
           `${clearableHere.length} idle, packages and build files`,
@@ -485,6 +564,41 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           });
         }
 
+        const recentBytes = clearableBytes(sizes, recent, ["packages", "build"]);
+        if (recent.length > 0 && recentBytes !== null) {
+          items.push({
+            item: {
+              id: RECENT_BUILD,
+              group: "check",
+              title: `Packages and build files in ${plural(recent.length, "recent worktree")}`,
+              detail:
+                "From worktrees used in the last 7 days, with nothing running. The next setup or build makes them again.",
+              bytes: recentBytes,
+              parts: recent
+                .map((tree) => ({
+                  id: partIdOf(tree.path),
+                  title: titleOf(tree),
+                  bytes: clearableBytes(sizes, [tree], ["packages", "build"]),
+                  selectable: true,
+                  ...usedAt(tree),
+                  ...(nowMs - tree.lastUsedMs < DAY_MS ? { startsOff: true } : {}),
+                }))
+                .toSorted((left, right) => (right.bytes ?? 0) - (left.bytes ?? 0)),
+              action: {
+                label: "Clear",
+                destructive: false,
+                confirm: {
+                  title: "Clear packages and build files?",
+                  text: "Code, branches and chats stay. The next setup or build makes these files again. Changes you made by hand inside installed packages are lost.",
+                },
+              },
+              ...estimate,
+            },
+            lineIds: [LINE_RECENT],
+            paths: recent.map((tree) => tree.path),
+          });
+        }
+
         const empty = emptyStrays(sizes);
         if (empty.length > 0) {
           items.push({
@@ -513,7 +627,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               parts: idle
                 .map((tree) => ({
                   id: partIdOf(tree.path),
-                  title: tree.branch ? `${tree.projectTitle}, ${tree.branch}` : tree.projectTitle,
+                  title: titleOf(tree),
                   bytes: bytesOf(tree),
                   selectable: true,
                 }))
@@ -584,6 +698,14 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           lines,
           items,
           ...(note ? { notes: { worktrees: note } } : {}),
+          ...(survey === null
+            ? {}
+            : {
+                worktreeBuildFiles: {
+                  bytes: clearableBytes(sizes, trees, ["packages", "build"]) ?? 0,
+                  ...estimate,
+                },
+              }),
           incomplete: isIncomplete(sizes),
         };
       },
@@ -594,8 +716,10 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             const kinds = (["packages", "build"] as const).filter(
               (kind) => partIds?.has(kind) === true,
             );
-            return clearBuildFiles(kinds, input);
+            return clearBuildFiles(kinds, input, false);
           }
+          case RECENT_BUILD:
+            return clearBuildFiles(["packages", "build"], input, true);
           case IDLE:
             return storeIdle(input);
           case EMPTY:

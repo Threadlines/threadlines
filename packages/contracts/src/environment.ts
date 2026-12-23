@@ -311,6 +311,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
   worktreeStorage: Schema.optionalKey(Schema.Boolean),
+  /** The server keeps to `worktreeBuildFilesLimitGb`. Clients hide the limit for others. */
+  worktreeBuildFilesLimit: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and

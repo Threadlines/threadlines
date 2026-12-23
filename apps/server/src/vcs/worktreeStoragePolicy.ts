@@ -136,7 +136,7 @@ function releasedOwner(
 }
 
 /**
- * Every thread idle for `IDLE_WORKTREE_DAYS`, however few there are. Without
+ * Every thread idle for `idleDays`, however few there are. Without
  * `needsBranch`, also one on no branch: its `branch` is then empty.
  */
 export const selectIdleOwners = (input: {
@@ -145,6 +145,7 @@ export const selectIdleOwners = (input: {
   readonly scheduled: ReadonlySet<ThreadId>;
   readonly now: number;
   readonly needsBranch: boolean;
+  readonly idleDays: number;
 }) =>
   Effect.gen(function* () {
     const projects = new Map(input.projects.map((project) => [project.id, project]));
@@ -155,7 +156,7 @@ export const selectIdleOwners = (input: {
       if (!worktrees.devices.has(thread.worktreePath)) continue;
       if (input.needsBranch && !thread.branch) continue;
       const activity = storageActivity(thread);
-      if (!Number.isFinite(activity) || input.now - activity < IDLE_WORKTREE_DAYS * 86_400_000)
+      if (!Number.isFinite(activity) || input.now - activity < input.idleDays * 86_400_000)
         continue;
       const owner = releasedOwner(thread, worktrees, projects, input.scheduled, input.now);
       if (owner !== null) owners.set(thread.worktreePath, owner);

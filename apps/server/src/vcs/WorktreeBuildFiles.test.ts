@@ -195,6 +195,10 @@ async function makeFixture(options: FixtureOptions = {}) {
     ranCommand?: string;
     /** Runs at the check for programs, with the worktree already closed. */
     whileClosed?: () => void;
+    /** Runs after the checks, with the move still to come. Needs a setup script. */
+    beforeMove?: () => Promise<unknown>;
+    /** What programs were started with. */
+    commands?: ReadonlyArray<string> | null;
   } = {};
   const discarded: string[] = [];
   const sessions: Array<{ status: string; cwd: string }> = [];
@@ -214,11 +218,13 @@ async function makeFixture(options: FixtureOptions = {}) {
       _script: string,
       commandHash?: string,
     ) =>
-      Effect.sync(
-        () =>
+      Effect.promise(async () => {
+        await hooks.beforeMove?.();
+        return (
           ranSetup.has(threadId) &&
-          (!commandHash || !hooks.ranCommand || setupHash(hooks.ranCommand) === commandHash),
-      ),
+          (!commandHash || !hooks.ranCommand || setupHash(hooks.ranCommand) === commandHash)
+        );
+      }),
   } as unknown as ProjectionSnapshotQueryShape);
   const driver = GitVcsDriver.layer.pipe(
     Layer.provideMerge(config),
@@ -230,6 +236,8 @@ async function makeFixture(options: FixtureOptions = {}) {
       hooks.whileClosed?.();
       return { complete: true, cwds: new Map<number, string>() };
     },
+    readCommands: async () =>
+      hooks.commands === null ? null : (hooks.commands ?? []).map((command) => ({ command })),
     remove: removeTree,
   };
   const makeRuntime = (service: WorktreeBuildFilesLiveOptions = {}) => {
@@ -306,10 +314,22 @@ async function makeFixture(options: FixtureOptions = {}) {
       if (thread) threads.push(makeThread(name, { branch: name, worktreePath: worktree.path }));
       return worktree.path;
     },
-    survey: async (target: string) =>
-      (await runtime.runPromise(service.survey)).find((entry) => entry.path === target)!,
+    survey: async (target: string, kept = false) =>
+      (await runtime.runPromise(service.survey({ kept }))).find((entry) => entry.path === target)!,
     clear: (path: string, kinds: ReadonlyArray<"packages" | "build"> = ["packages", "build"]) =>
       runtime.runPromise(service.clear({ path, kinds })),
+    /** As the Storage page does for one the user ticked, seen a moment ago unless told when. */
+    clearPicked: (path: string, seenAtMs = Date.now(), folders?: ReadonlyArray<string>) =>
+      runtime.runPromise(
+        service.clear({
+          path,
+          kinds: ["packages", "build"],
+          seenAtMs,
+          ...(folders ? { folders } : {}),
+        }),
+      ),
+    clearAfter: (path: string, idleDays: number) =>
+      runtime.runPromise(service.clear({ path, kinds: ["packages", "build"], idleDays })),
     surveyProjects: () => runtime.runPromise(service.surveyProjects),
     /** Names every `target` there is, unless told which. */
     clearProject: async (path: string, folders?: ReadonlyArray<string>) => {
@@ -772,6 +792,123 @@ describe("starting work while a worktree is cleared", () => {
   });
 });
 
+describe("clearing a worktree the user picked", () => {
+  const MINUTE = 60_000;
+  const touch = (target: string, name: string, ageMs: number) => {
+    const at = new Date(Date.now() - ageMs);
+    return NodeFs.utimes(NodePath.join(target, name), at, at);
+  };
+
+  it("needs no wait, and takes only the folders they were shown", async () => {
+    const f = await makeFixture();
+    const target = await f.add("topic", [...PACKAGES, ...CARGO]);
+    Object.assign(f.threads.at(-1)!, { lastSeenAt: new Date().toISOString() });
+    expect(await f.survey(target)).toMatchObject({ keptFor: "recent", folders: [] });
+    const seen = await f.survey(target, true);
+    expect(seen).toMatchObject({ keptFor: "recent", blocked: "Used in the last 7 days." });
+    const [packages, build] = seen.folders.map(({ path }) => path) as [string, string];
+    expect([packages, build]).toEqual(
+      ["node_modules", "target"].map((name) => NodePath.join(target, name)),
+    );
+    expect(await f.clear(target)).toMatchObject({ status: "skipped" });
+    expect(await f.clearPicked(target, Date.now(), [build])).toEqual({
+      status: "cleared",
+      path: target,
+      folders: [build],
+    });
+    expect(await exists(NodePath.join(packages, "a/index.js"))).toBe(true);
+    expect(git(target, "--no-optional-locks", "status", "--porcelain")).toBe("");
+  });
+
+  it("still leaves alone what is in use, changed, or not what they saw", async () => {
+    const f = await makeFixture();
+    const cases: Array<readonly [string, string, string | null]> = [];
+    const add = async (
+      name: string,
+      reason: string,
+      keptFor: string | null,
+      change: (target: string) => unknown,
+    ) => {
+      const target = await f.add(name, [...PACKAGES, ...CARGO]);
+      Object.assign(f.threads.at(-1)!, { lastSeenAt: new Date().toISOString() });
+      await change(target);
+      cases.push([target, reason, keptFor]);
+    };
+    const thread = (overrides: object) => () => void Object.assign(f.threads.at(-1)!, overrides);
+    await add("untracked", "Uncommitted or untracked", "changes", (target) =>
+      put(target, ["notes.md"]),
+    );
+    await add("pinned", "Still needed by", "use", thread({ pinnedAt: OLD.toISOString() }));
+    await add(
+      "running",
+      "Still needed by",
+      "use",
+      thread({ session: { status: "ready", updatedAt: OLD.toISOString() } }),
+    );
+    // Its folder is elsewhere, and only its command says what it serves.
+    await add("served", "In use by a running program.", "use", (target) => {
+      f.hooks.commands = [`node ${NodePath.join(target, "node_modules/a/index.js")}`];
+    });
+    await add("building", "changed in the last 10 minutes", "recent", (target) =>
+      touch(target, "target/debug/app", 2 * MINUTE),
+    );
+    await add("rebuilt", "Used since the scan.", "recent", (target) =>
+      touch(target, "target/debug/app", 20 * MINUTE),
+    );
+    // Another thread took it over, and has not written anything yet.
+    await add(
+      "taken-over",
+      "Used since the scan.",
+      "recent",
+      thread({ latestUserMessageAt: new Date(Date.now() - 20 * MINUTE).toISOString() }),
+    );
+    for (const [target, reason, keptFor] of cases) {
+      expect((await f.survey(target, true)).keptFor, target).toBe(keptFor);
+      expect(await f.clearPicked(target, Date.now() - 30 * MINUTE), target).toMatchObject({
+        status: "skipped",
+        reason: expect.stringContaining(reason),
+      });
+      expect(await exists(NodePath.join(target, "target/debug/app")), target).toBe(true);
+      expect(await exists(NodePath.join(target, "node_modules/a/index.js")), target).toBe(true);
+    }
+    // What a kept one holds still counts toward the limit.
+    expect((await f.survey(cases[0]![0], true)).folders).toHaveLength(2);
+    f.hooks.commands = null;
+    expect(await f.clearPicked(cases.at(-1)![0])).toMatchObject({
+      status: "skipped",
+      reason: "Could not check for running programs.",
+    });
+  }, 60_000);
+
+  it("stops when a build writes between the check and the move", async () => {
+    const f = await makeFixture();
+    f.project.scripts = [SETUP];
+    const target = await f.add("topic", CARGO);
+    f.hooks.beforeMove = () => touch(target, "target/debug/app", 0);
+    expect(await f.clearPicked(target)).toMatchObject({
+      status: "skipped",
+      reason: "Files changed during the check.",
+    });
+    expect(await exists(NodePath.join(target, "target/debug/app"))).toBe(true);
+  });
+
+  it("can wait for one day in place of seven", async () => {
+    const f = await makeFixture();
+    const target = await f.add("topic", CARGO);
+    const use = (hours: number) =>
+      Object.assign(f.threads.at(-1)!, {
+        lastSeenAt: new Date(Date.now() - hours * 60 * MINUTE).toISOString(),
+      });
+    use(23);
+    expect(await f.clearAfter(target, 1)).toMatchObject({
+      status: "skipped",
+      reason: "Used in the last 24 hours.",
+    });
+    use(25);
+    expect(await f.clearAfter(target, 1)).toMatchObject({ status: "cleared" });
+  });
+});
+
 describe("automatic clearing", () => {
   it.each([
     ["the switch on and both cleanups off", { worktreeRebuildDependencies: true }, false],
@@ -978,6 +1115,7 @@ describe("a project's own checkout", () => {
         lastUsedMs: expect.any(Number),
         folders: targets.map((path) => ({ path, kind: "build" })),
         blocked: null,
+        keptFor: null,
       },
     ]);
     const status = git(f.repo, "status", "--porcelain");

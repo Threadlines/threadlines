@@ -87,14 +87,28 @@ export function busyTool(
   return null;
 }
 
-/** Whether any command line names something inside the folder: a tool run out of its own cache. */
+/**
+ * Whether any command line names the folder or something inside: a tool run out
+ * of its own cache. When in doubt it does, since a yes only skips a clear.
+ */
 export function runsFromFolder(
-  rows: ReadonlyArray<Row>,
+  rows: ReadonlyArray<Pick<Row, "command">>,
   folder: string,
   platform: NodeJS.Platform,
 ): boolean {
   const windows = platform === "win32";
   const tidy = (text: string) => (windows ? text.replaceAll("/", "\\").toLowerCase() : text);
-  const needle = tidy(folder) + (windows ? "\\" : "/");
-  return rows.some((row) => tidy(row.command).includes(needle));
+  const needle = tidy(folder);
+  return rows.some((row) => {
+    const command = tidy(row.command);
+    for (let at = command.indexOf(needle); at !== -1; at = command.indexOf(needle, at + 1)) {
+      // Not `.npmrc` for `.npm`, or `app-2` for `app`.
+      if (
+        /^(?:$|[^\p{L}\p{N}._-])/u.test(command.slice(at + needle.length, at + needle.length + 1))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
 }

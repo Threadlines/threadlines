@@ -108,19 +108,28 @@ export function mainDrive(
 // ----- what is ticked ------------------------------------------------------
 
 /**
- * What the user took out: everything starts in. By item id, kept over a new
- * scan so a row left out on purpose stays out where its id is the same.
+ * What the user took out, or in. Everything starts in, except the parts the
+ * server wants asked for (`startsOff`). By item id, kept over a new scan so a
+ * row left out on purpose stays out where its id is the same.
  */
 export interface StorageSelection {
   readonly unticked: ReadonlySet<string>;
-  /** Selectable parts left out, by item id. */
-  readonly leftOut: Readonly<Record<string, ReadonlySet<string>>>;
+  /** Selectable parts by item id: whether each is in, where that is not how it starts. */
+  readonly picks: Readonly<Record<string, ReadonlyMap<string, boolean>>>;
 }
 
-export const EMPTY_STORAGE_SELECTION: StorageSelection = { unticked: new Set(), leftOut: {} };
+export const EMPTY_STORAGE_SELECTION: StorageSelection = { unticked: new Set(), picks: {} };
 
 export function selectableParts(item: StorageItem): ReadonlyArray<StoragePart> {
   return item.parts.filter((part) => part.selectable === true);
+}
+
+/**
+ * There is nothing to choose: the row has the size of its only part, and its
+ * button and its question name it. One the server wants asked for keeps its checkbox.
+ */
+export function hasOnlyPart(item: StorageItem): boolean {
+  return item.parts.length === 1 && item.parts[0]!.startsOff !== true;
 }
 
 export function isPartChosen(
@@ -128,16 +137,18 @@ export function isPartChosen(
   part: StoragePart,
   selection: StorageSelection,
 ): boolean {
-  // A "Check first" row with one part left has nothing to choose: its button
-  // and its dialog name that part.
-  if (item.group === "check" && item.parts.length === 1) return true;
-  return selection.leftOut[item.id]?.has(part.id) !== true;
+  if (item.group === "check" && hasOnlyPart(item)) return true;
+  return selection.picks[item.id]?.get(part.id) ?? part.startsOff !== true;
 }
 
 function chosenParts(item: StorageItem, selection: StorageSelection): ReadonlyArray<StoragePart> {
   return item.parts.filter(
     (part) => part.selectable !== true || isPartChosen(item, part, selection),
   );
+}
+
+export function countChosenParts(item: StorageItem, selection: StorageSelection): number {
+  return chosenParts(item, selection).length;
 }
 
 /** Every part can be left out, and every one was. */
@@ -152,24 +163,34 @@ export function itemTick(item: StorageItem, selection: StorageSelection): Storag
   return chosenParts(item, selection).length < item.parts.length ? "some" : "on";
 }
 
-function withLeftOut(
+/** The row is on, with these of its parts. */
+function withParts(
   selection: StorageSelection,
-  itemId: string,
-  leftOut: ReadonlySet<string>,
-): StorageSelection["leftOut"] {
-  const { [itemId]: _previous, ...rest } = selection.leftOut;
-  return leftOut.size === 0 ? rest : { ...rest, [itemId]: leftOut };
+  item: StorageItem,
+  isIn: (part: StoragePart) => boolean,
+): StorageSelection {
+  const unticked = new Set(selection.unticked);
+  unticked.delete(item.id);
+  const { [item.id]: _previous, ...rest } = selection.picks;
+  const picks = new Map(
+    selectableParts(item)
+      .filter((part) => isIn(part) !== (part.startsOff !== true))
+      .map((part) => [part.id, isIn(part)]),
+  );
+  return { unticked, picks: picks.size === 0 ? rest : { ...rest, [item.id]: picks } };
 }
 
 /** A row that is fully on goes off; any other comes fully on. */
 export function toggleItem(selection: StorageSelection, item: StorageItem): StorageSelection {
-  const unticked = new Set(selection.unticked);
-  if (itemTick(item, selection) === "on") {
-    unticked.add(item.id);
-    return { ...selection, unticked };
-  }
-  unticked.delete(item.id);
-  return { unticked, leftOut: withLeftOut(selection, item.id, new Set()) };
+  return itemTick(item, selection) === "on"
+    ? { ...selection, unticked: new Set([...selection.unticked, item.id]) }
+    : withParts(selection, item, () => true);
+}
+
+/** For a long list: all of its parts, or none when they are all in. */
+export function toggleParts(selection: StorageSelection, item: StorageItem): StorageSelection {
+  const isOn = itemTick(item, selection) === "on";
+  return withParts(selection, item, () => !isOn);
 }
 
 /** Ticking a part of a row that is off takes that part alone. */
@@ -178,18 +199,10 @@ export function togglePart(
   item: StorageItem,
   partId: string,
 ): StorageSelection {
-  const ids = selectableParts(item).map((part) => part.id);
-  if (selection.unticked.has(item.id)) {
-    const unticked = new Set(selection.unticked);
-    unticked.delete(item.id);
-    return {
-      unticked,
-      leftOut: withLeftOut(selection, item.id, new Set(ids.filter((id) => id !== partId))),
-    };
-  }
-  const leftOut = new Set(ids.filter((id) => selection.leftOut[item.id]?.has(id) === true));
-  if (!leftOut.delete(partId)) leftOut.add(partId);
-  return { ...selection, leftOut: withLeftOut(selection, item.id, leftOut) };
+  const wasOff = selection.unticked.has(item.id);
+  return withParts(selection, item, (part) =>
+    wasOff ? part.id === partId : isPartChosen(item, part, selection) !== (part.id === partId),
+  );
 }
 
 /** What clearing these rows frees, without the parts left out. */
@@ -224,6 +237,12 @@ export function sumStorageItems(
     }
   }
   return { bytes, count: items.length, atLeast, upTo, unknown: known === 0 };
+}
+
+/** What the row shows: what is ticked in it, or all of it when nothing is. */
+export function describeItemSize(item: StorageItem, selection: StorageSelection): string | null {
+  const whole = itemTick(item, selection) === "off";
+  return describeStorageSum(sumStorageItems([whole ? { ...item, parts: [] } : item], selection));
 }
 
 export function runItemFor(

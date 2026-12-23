@@ -83,6 +83,16 @@ describe("runsFromFolder", () => {
         "win32",
       ),
     );
+    assert.isTrue(runsFromFolder([row("vite --root '/w/app' --x")], "/w/app", "darwin"));
+    for (const command of [
+      "NODE_PATH=/w/app:/other node x.js",
+      'sh -c "(cd /w/app)"',
+      'sh -c "cd /w/app; npm start"',
+      "watch /w/app,/other",
+    ]) {
+      assert.isTrue(runsFromFolder([row(command)], "/w/app", "darwin"), command);
+    }
     assert.isFalse(runsFromFolder([row("ls /Users/me/.npmrc")], "/Users/me/.npm", "darwin"));
+    assert.isFalse(runsFromFolder([row("vite /w/app-2 /w/app.old")], "/w/app", "darwin"));
   });
 });

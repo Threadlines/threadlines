@@ -63,6 +63,7 @@ describe("folders that are only shown", () => {
           partIds: null,
           paths: [],
           sizes: new Map(),
+          scannedFromMs: 0,
           progress: () => Effect.void,
         }),
       );
