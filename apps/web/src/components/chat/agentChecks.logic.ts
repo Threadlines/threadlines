@@ -124,6 +124,9 @@ const CHANGES_FOLDER =
 const TIMED = /^(?:\/usr\/bin\/)?time\s+(?:-\w+\s+)*/u;
 /** The reading of a command puts these in for words it cannot know. */
 const MISSING_WORDS = new RegExp(`${UNKNOWN}|…|""|''`, "u");
+/** Joins names inside quotes, as in `-t "adds one|removes one"`. It is no pipe. */
+const QUOTED = /"(?:[^"\\]|\\.)*"|'[^']*'/gu;
+const JOINING_BAR = /(?<=[^\s|])\|(?=[^\s|])/gu;
 /** Variables, other commands (also in "bash -c"), input from elsewhere, and
  *  paths only this computer has. */
 const ONLY_HERE =
@@ -143,7 +146,11 @@ export function checkToSave(
   if (
     statements === null ||
     SHELL_SETUP.test(script) ||
-    statements.some((text) => MISSING_WORDS.test(text) || ONLY_HERE.test(text))
+    statements.some(
+      (text) =>
+        MISSING_WORDS.test(text) ||
+        ONLY_HERE.test(text.replace(QUOTED, (quoted) => quoted.replace(JOINING_BAR, "_"))),
+    )
   ) {
     return null;
   }

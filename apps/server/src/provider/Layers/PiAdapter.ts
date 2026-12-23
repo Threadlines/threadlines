@@ -115,6 +115,7 @@ import {
 } from "../Errors.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
   makePiResumeCursor,
   parsePiResumeCursor,
@@ -572,6 +573,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
         ...(input.roomEndpoint
           ? [buildGuideInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
           : []),
+        PROGRESS_NOTE_INSTRUCTIONS,
         FILE_LINK_INSTRUCTIONS,
         ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
       ].join("\n\n");

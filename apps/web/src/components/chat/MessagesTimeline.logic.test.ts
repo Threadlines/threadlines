@@ -1679,6 +1679,7 @@ describe("finished turns and the live step", () => {
         saying("picture-link", 5, "Here it is: [the page](/tmp/page.png)"),
         saying("picture-path", 5, "Here it is: /tmp/page.png"),
         saying("indented", 5, "Run this:\n\n    make"),
+        saying("quote", 5, "Part 1 is running.\n\n> Keep the lid open until 7:15 PM."),
       ];
       expect(
         shown(
@@ -1693,6 +1694,7 @@ describe("finished turns and the live step", () => {
         "picture-link",
         "picture-path",
         "indented",
+        "quote",
         "answer",
       ]);
 

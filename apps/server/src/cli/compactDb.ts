@@ -175,7 +175,10 @@ const assertServerNotRunning = (
       });
     }
 
-    if (isPidAlive(pid)) {
+    // Every container numbers its processes from 1, so a server that was killed in
+    // one can have had the number this process has now. The lock below still finds
+    // a server that runs in another container.
+    if (pid !== process.pid && isPidAlive(pid)) {
       return yield* new CompactDbError({
         message: `A Threadlines server is currently running (pid ${pid}). Quit Threadlines before running compact-db.`,
       });

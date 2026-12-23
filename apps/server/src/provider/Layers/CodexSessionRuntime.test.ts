@@ -27,6 +27,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -239,11 +240,13 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
-  const panelContext = {
+  const ownContext = {
     threadlines_controls: {
       kind: "application",
       value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
     },
+    threadlines_progress_instructions: { kind: "application", value: PROGRESS_NOTE_INSTRUCTIONS },
+    threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
   };
 
   it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
@@ -311,7 +314,9 @@ describe("buildTurnStartParams", () => {
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
-    assert.deepStrictEqual(params.additionalContext, {});
+    assert.deepStrictEqual(params.additionalContext, {
+      threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
+    });
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -347,13 +352,13 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       collaborationMode: {
         mode: "plan",
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
         },
       },
     });
@@ -394,7 +399,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       additionalContext: {
-        ...panelContext,
+        ...ownContext,
         threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
       },
       model: "gpt-5.3-codex",
@@ -402,7 +407,7 @@ describe("buildTurnStartParams", () => {
         mode: "default",
         settings: {
           model: "gpt-5.3-codex",
-          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
         },
       },
     });
@@ -437,8 +442,8 @@ describe("buildTurnStartParams", () => {
     ]);
   });
 
-  it("points the thread's own agent at Threadlines' scheduled tasks, never a side answer", () => {
-    const instructionsOf = (input: { readonly lockdown?: boolean }) =>
+  it("sends the instructions for every tool as context each Codex version keeps whole, never to a side answer", () => {
+    const paramsFor = (input: { readonly lockdown?: boolean }) =>
       Effect.runSync(
         buildTurnStartParams({
           threadId: "provider-thread-1",
@@ -450,24 +455,44 @@ describe("buildTurnStartParams", () => {
           agentPageAssetsDir: "/tmp/threadlines-page-assets/thread-1",
           commandRequests: true,
           deviceTools: true,
+          computerTools: true,
           guide: true,
           ...input,
         }),
-      ).collaborationMode?.settings.developer_instructions ?? "";
+      );
 
-    const normal = instructionsOf({});
-    assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(!normal.includes("<threadlines_browser>"));
-
-    const lockedDown = instructionsOf({ lockdown: true });
-    assert.ok(!lockedDown.includes("<threadlines_schedules>"));
-    assert.ok(!lockedDown.includes("<threadlines_browser>"));
-    assert.ok(!lockedDown.includes("<threadlines_pages>"));
-    assert.ok(!lockedDown.includes("<threadlines_commands>"));
-    assert.ok(!lockedDown.includes("<threadlines_devices>"));
-    assert.ok(!lockedDown.includes("<threadlines_guide>"));
-    assert.ok(!lockedDown.includes("git worktree remove"));
-    assert.ok(lockedDown.includes("<threadlines_file_links>"));
+    const normal = paramsFor({});
+    const context = normal.additionalContext ?? {};
+    assert.deepStrictEqual(Object.keys(context).toSorted(), [
+      "threadlines_browser_demos",
+      "threadlines_commands_instructions",
+      "threadlines_controls",
+      "threadlines_devices_instructions",
+      "threadlines_file_links_instructions",
+      "threadlines_guide_instructions",
+      "threadlines_pages_instructions",
+      "threadlines_progress_instructions",
+      "threadlines_schedules_instructions",
+      "threadlines_worktree_instructions",
+    ]);
+    assert.ok(
+      context.threadlines_schedules_instructions?.value.includes(
+        "`mcp__threadlines_room__schedule_create`",
+      ),
+    );
+    // Codex before 0.174 keeps 1,000 tokens of an entry, counted as 4 bytes each.
+    assert.deepStrictEqual(
+      Object.entries(context).filter(([, entry]) => Buffer.byteLength(entry.value) > 4_000),
+      [],
+    );
+    // The mode's own text only, so nothing arrives twice where Codex does deliver it.
+    assert.equal(
+      normal.collaborationMode?.settings.developer_instructions,
+      CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
+    );
+    assert.deepStrictEqual(Object.keys(paramsFor({ lockdown: true }).additionalContext ?? {}), [
+      "threadlines_file_links_instructions",
+    ]);
   });
 
   it("forwards explicit null serviceTier so Codex clears a sticky fast tier", () => {
@@ -493,7 +518,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -519,7 +544,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",

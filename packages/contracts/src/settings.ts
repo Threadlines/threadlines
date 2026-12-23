@@ -185,15 +185,13 @@ export type GitHubStarPromptStatus = typeof GitHubStarPromptStatus.Type;
 export const DEFAULT_GITHUB_STAR_PROMPT_STATUS: GitHubStarPromptStatus = "pending";
 
 export const GitHubStarProgress = Schema.Struct({
-  /** Distinct local calendar days (YYYY-MM-DD) with at least one completed turn. */
-  days: Schema.Array(TrimmedNonEmptyString).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** Unique scoped turn keys counted toward star-prompt eligibility. */
   turnKeys: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
 });
 export type GitHubStarProgress = typeof GitHubStarProgress.Type;
-export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { days: [], turnKeys: [] };
+export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { turnKeys: [] };
 
 export const ClientSettingsSchema = Schema.Struct({
   // Sites the browser panel may be driven to, per project, while that project
@@ -386,13 +384,19 @@ export const ClientSettingsSchema = Schema.Struct({
   // any device with it on, and its own picks become that theme.
   // On by default.
   themeSameEverywhere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  // One-time GitHub star prompt state on this client. Monotonic:
-  // pending < shown < dismissed < starred.
+  // GitHub star prompt state on this client. Monotonic:
+  // pending < shown < dismissed < starred. "shown" is a first ask nobody has
+  // answered; the second and last ask goes straight to "dismissed".
   githubStarPromptStatus: GitHubStarPromptStatus.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROMPT_STATUS)),
   ),
-  // Completed turns and distinct local days observed on this client toward
-  // showing the one-time GitHub star prompt.
+  // Local calendar day (YYYY-MM-DD) the GitHub star prompt was last shown. One
+  // left unanswered comes back once, on another day.
+  githubStarPromptLastDay: Schema.NullOr(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  // Completed turns observed on this client toward showing the GitHub star
+  // prompt.
   githubStarProgress: GitHubStarProgress.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROGRESS)),
   ),
@@ -1892,6 +1896,7 @@ export const ClientSettingsPatch = Schema.Struct({
   themeMotion: Schema.optionalKey(ThemeMotion),
   themeSameEverywhere: Schema.optionalKey(Schema.Boolean),
   githubStarPromptStatus: Schema.optionalKey(GitHubStarPromptStatus),
+  githubStarPromptLastDay: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   githubStarProgress: Schema.optionalKey(GitHubStarProgress),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

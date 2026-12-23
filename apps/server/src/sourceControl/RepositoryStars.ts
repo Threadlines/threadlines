@@ -181,6 +181,7 @@ export const make = Effect.fn("makeRepositoryStars")(function* () {
         return analytics.value.record("github_star.prompt.shown", {
           mode: event.mode,
           ghStatus: event.mode === "one_click" ? "signed_in" : event.ghStatus,
+          repeat: event.repeat === true,
         });
       case "prompt_dismissed":
         return analytics.value.record("github_star.prompt.dismissed", {});

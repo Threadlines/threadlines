@@ -50,11 +50,14 @@ export const GitHubStarTelemetryEvent = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("prompt_shown"),
     mode: Schema.Literal("one_click"),
+    /** The second and last ask, after a first one nobody answered. */
+    repeat: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("prompt_shown"),
     mode: Schema.Literal("external_link"),
     ghStatus: GitHubStarPromptExternalReason,
+    repeat: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("prompt_dismissed"),

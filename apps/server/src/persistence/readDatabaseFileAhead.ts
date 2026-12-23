@@ -18,12 +18,18 @@
  * of this computer's memory: the cache could not hold all of it, and the end
  * of the read would push out the start before the migration got there. It
  * never fails: a read that goes wrong only costs the speedup.
+ *
+ * On macOS and Linux the file stays open until the server ends. Closing it
+ * there drops every lock this process has on the file, SQLite's own included
+ * (https://www.sqlite.org/howtocorrupt.html, section 2.2). Another process
+ * could then compact the database next to a running server.
  */
 import os from "node:os";
 
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Scope from "effect/Scope";
 
 /** Each read's size. Large reads go at the disk's sequential speed. */
 const READ_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -61,19 +67,20 @@ export const readDatabaseFileAhead = (
         totalMemoryBytes: memory,
       };
     }
+    const readThrough = Effect.gen(function* () {
+      const file = yield* fs.open(filename, { flag: "r" });
+      const buffer = new Uint8Array(READ_CHUNK_BYTES);
+      let total = 0;
+      while (true) {
+        const read = yield* file.read(buffer);
+        if (read === 0) return total;
+        total += read;
+      }
+    });
     const [duration, bytesRead] = yield* Effect.timed(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const file = yield* fs.open(filename, { flag: "r" });
-          const buffer = new Uint8Array(READ_CHUNK_BYTES);
-          let total = 0;
-          while (true) {
-            const read = yield* file.read(buffer);
-            if (read === 0) return total;
-            total += read;
-          }
-        }),
-      ),
+      process.platform === "win32"
+        ? Effect.scoped(readThrough)
+        : readThrough.pipe(Scope.provide(yield* Scope.make())),
     );
     yield* Effect.log(
       `Read the database file ahead (${formatBytes(bytesRead)} in ${Duration.format(Duration.millis(Math.round(Duration.toMillis(duration))))})`,

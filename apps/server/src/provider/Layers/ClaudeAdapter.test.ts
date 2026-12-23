@@ -13189,6 +13189,7 @@ describe("ClaudeAdapterLive", () => {
         const sideAppend = appendOf(harness.getLastCreateQueryInput()!.options);
         assert.include(sideAppend, "<threadlines_file_links>");
         assert.notInclude(sideAppend, "<threadlines_browser>");
+        assert.notInclude(sideAppend, "<threadlines_progress>");
         assert.ok(sideAppend.endsWith(`\n\n${brief}`));
         assert.equal(
           harness.getLastCreateQueryInput()!.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER,
