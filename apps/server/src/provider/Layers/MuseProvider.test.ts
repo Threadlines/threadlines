@@ -6,7 +6,7 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { reconcileMuseSnapshotAccountUsage } from "../Drivers/MuseDriver.ts";
+import { reconcileMuseSnapshotAccountUsage, withLivePlanUsage } from "../Drivers/MuseDriver.ts";
 import { MuseHostError, type MuseHost } from "../muse/MuseHost.ts";
 import {
   museAccountUsage,
@@ -167,6 +167,17 @@ describe("Muse Code provider snapshot", () => {
     );
 
     expect(auth.subscriptionActive).toBe(row.plan);
+  });
+
+  it.each([
+    { login: "the account the check named", label: "me@example.com", plan: true },
+    { login: "an account Muse gives no email for", label: undefined, plan: false },
+  ])("live usage of one account shows a plan on $login: $plan", ({ label, plan }) => {
+    const checked = museAuth({ state: "accountLogin", label }, { subscriptionActive: false });
+
+    const auth = withLivePlanUsage(checked, "metaAccount:me@example.com");
+
+    expect(auth.subscriptionActive).toBe(plan);
   });
 
   it("prefers usage/refresh on experimental hosts and falls back to usage/read on older or rate-limited hosts", async () => {

@@ -1963,6 +1963,13 @@ describe("decider continue at reset", () => {
           thread: { latestTurn: taken },
           model: backup.model,
         },
+        {
+          // A goal binds the chat to its account without a message of its own.
+          pick: "the backup after a goal ran on a third account",
+          session: { status: "ready", providerInstanceId: alternate } as const,
+          thread: { latestTurn: taken },
+          model: backup.model,
+        },
       ])("leaves $pick to the user", async (row) => {
         const chat = started(await sendMoves(), row.session, row.thread);
         const picked = { ...next, modelSelection: { ...backup, model: row.model } };
@@ -1971,6 +1978,30 @@ describe("decider continue at reset", () => {
 
         expect(startOf(events)).toMatchObject({ modelSelection: picked.modelSelection });
         expect(startOf(events)).not.toHaveProperty("usageBinding");
+      });
+
+      it("starts afresh on an account the user picks that shares the backup's history", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+        const sister = { ...backup, instanceId: ProviderInstanceId.make("codex-sister") };
+        const full = backupUsing(100);
+        const snapshot = {
+          ...full,
+          accounts: [...full.accounts, { instanceId: codex }, { instanceId: sister.instanceId }],
+          providers: [
+            ...full.providers,
+            {
+              ...withBackup().providers.at(-1)!,
+              instanceId: sister.instanceId,
+              auth: { status: "authenticated" as const, email: "sister@example.invalid" },
+            },
+          ],
+        };
+
+        const { events } = await run(failed, { ...next, modelSelection: sister }, snapshot);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: sister });
+        // The backup's session holds nothing of the chat to share.
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
       });
 
       const sendOvertaking = {
@@ -2037,13 +2068,22 @@ describe("decider continue at reset", () => {
       };
       const nextOnThird = { ...next, modelSelection: third };
 
-      it("keeps a message for an unrelated account waiting while only its sibling has room", async () => {
-        const behind = await run(started(await limitMoves()), nextOnThird);
+      it.each([
+        { backupIs: "is up", session: {} },
+        {
+          backupIs: "couldn't start",
+          session: { providerName: "claudeAgent", providerInstanceId: primary },
+        },
+      ])(
+        "keeps a message for an unrelated account waiting for room when the backup $backupIs",
+        async ({ session }) => {
+          const behind = await run(started(await limitMoves(), session), nextOnThird);
 
-        const sent = run(behind.readModel, sendOvertaking, withOthers(100, 10));
+          const sent = run(behind.readModel, sendOvertaking, withOthers(100, 10));
 
-        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
-      });
+          await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+        },
+      );
 
       it("sends that message on once its account has room, with no backup listed any more", async () => {
         const behind = await run(started(await limitMoves()), nextOnThird);

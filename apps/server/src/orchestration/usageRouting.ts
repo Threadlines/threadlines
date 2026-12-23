@@ -214,13 +214,13 @@ export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | unde
   if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
   const backup = stamp.modelSelection;
   const leaves = stamp.automaticSwitchFromModel;
-  // A turn since the move means the backup has the message. Times can't tell: the message
-  // carries its device's clock, and the turn this computer's.
+  // A turn since the move means the backup has the message, or the chat went on elsewhere.
+  // Only the account being left can still be finishing work of its own. Times can't tell: the
+  // message carries its device's clock, and the turn this computer's.
   const turnSince =
     thread.latestTurn !== null && thread.latestTurn.turnId !== stamp.automaticSwitchAfterTurn;
-  return turnSince && thread.session?.providerInstanceId === backup.instanceId
-    ? undefined
-    : { message, leaves, backup };
+  const bound = thread.session?.providerInstanceId ?? leaves.instanceId;
+  return turnSince && bound !== leaves.instanceId ? undefined : { message, leaves, backup };
 }
 
 /** The move whose backup is up and never got its message, so that its session holds nothing. */
@@ -708,7 +708,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
   // The backup's session holds nothing yet, so any account here starts from a recap.
-  if (stillLeaving) return unchangedFor(selected.instanceId);
+  // So does one that shares the backup's own history.
+  if (
+    stillLeaving ||
+    (unused && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))
+  ) {
+    return unchangedFor(selected.instanceId);
+  }
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
     return unchangedFor(bound);
   }
@@ -726,10 +732,10 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       const asPicked = start
         ? start.trigger === undefined
         : commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
+      const goesAsPicked =
+        !sameHistory && (snapshot.backups.length > 0 || unused !== undefined) && asPicked;
       if (
-        !sameHistory &&
-        (snapshot.backups.length > 0 || unused) &&
-        asPicked &&
+        goesAsPicked &&
         selectUsageAccount({
           ...snapshot,
           selection,
@@ -741,8 +747,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       }
       return yield* refuse(
         "Choose an account with the same history or finish the handoff manually outside automatic switching.",
-        // An unused backup has no handoff to finish, so a waiting message is tried again later.
-        unused !== undefined,
+        // That pick only lacks room, so a waiting message is tried again later.
+        goesAsPicked,
       );
     }
   }

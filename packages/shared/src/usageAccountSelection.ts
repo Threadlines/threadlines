@@ -444,11 +444,7 @@ function evaluateEligibility(
 }
 
 /** A reading that says this model is out of room. An old one counts until its reset passes. */
-export function usageSpent(
-  provider: ServerProvider,
-  model: ServerProviderModel,
-  nowMs: number,
-): boolean {
+function usageSpent(provider: ServerProvider, model: ServerProviderModel, nowMs: number): boolean {
   const usage = provider.accountUsage;
   return (
     usage !== undefined &&

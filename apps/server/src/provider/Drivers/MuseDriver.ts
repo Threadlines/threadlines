@@ -135,9 +135,15 @@ function clearNoUsageYetNotice(auth: ServerProvider["auth"]): ServerProvider["au
   return hasOtherCaps ? { ...restAuth, capabilities: otherCaps } : restAuth;
 }
 
-/** Usage of a plan arriving live proves there is one, and that it has been used. */
-function withLivePlanUsage(auth: ServerProvider["auth"]): ServerProvider["auth"] {
-  return { ...clearNoUsageYetNotice(auth), subscriptionActive: true };
+/** Live usage proves a plan, but only for the account it names: a running host can lag a new sign-in. */
+export function withLivePlanUsage(
+  auth: ServerProvider["auth"],
+  reportedAccountKey: string | undefined,
+): ServerProvider["auth"] {
+  const cleared = clearNoUsageYetNotice(auth);
+  return reportedAccountKey !== undefined && reportedAccountKey === museAccountIdentityKey(auth)
+    ? { ...cleared, subscriptionActive: true }
+    : cleared;
 }
 
 /**
@@ -367,7 +373,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
             applied = true;
             return {
               ...current,
-              auth: withLivePlanUsage(current.auth),
+              auth: withLivePlanUsage(current.auth, eventAccountKey),
               accountUsage,
             };
           });
@@ -386,7 +392,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 ...cachedProbe,
                 snapshot: {
                   ...cachedProbe.snapshot,
-                  auth: withLivePlanUsage(cachedProbe.snapshot.auth),
+                  auth: withLivePlanUsage(cachedProbe.snapshot.auth, eventAccountKey),
                   accountUsage,
                 },
                 checkedAtMs: yield* Clock.currentTimeMillis,
