@@ -3593,7 +3593,7 @@ describe("side arrivals on the real list", () => {
       expect(height).toBeLessThan(40);
       await test.finish(1);
       // Its result takes the line before it leaves for the chat.
-      expect(line()?.textContent).toContain("Astra: A delayed timer fires twice.");
+      expect(line()?.textContent).toContain("Astra: Reviewed · A delayed timer fires twice.");
       await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
       await waitForRiseToFinish();
       expect(line()).toBeNull();
@@ -3709,7 +3709,9 @@ describe("side arrivals on the real list", () => {
       const [, answer] = reviewViews(2, "ask");
       const screen = await renderTimeline(renderBox(2, [review!, answer!]));
       try {
-        expect(line()?.textContent).toMatch(/^1 review, 1 questionNeon: The cleanup looks good/u);
+        expect(line()?.textContent).toMatch(
+          /^1 review, 1 questionNeon: Answered · The cleanup looks good/u,
+        );
       } finally {
         await screen.unmount();
       }

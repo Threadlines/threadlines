@@ -242,6 +242,15 @@ it("refuses only what the sandbox would let a review do", async () => {
               rawInput: { Path: file, StartLine: 2, EndLine: 4, ByteOffset: 46080 },
             }),
           ).toBe(true);
+          const media = (options: Record<string, unknown>) =>
+            approvals({ ...read, rawInput: { Path: file, ...options } });
+          expect(yield* media({ ImageOptions: { MediaResolution: "high" } })).toBe(true);
+          expect(
+            yield* media({
+              VideoOptions: { ContentLayers: ["frames"], FPS: 1, StartTime: 0, EndTime: 9000 },
+            }),
+          ).toBe(true);
+          expect(yield* media({ ImageOptions: { Overlay: join(outside, "secret") } })).toBe(false);
           expect(yield* approvals(diff)).toBe(true);
           const wrapped = {
             toolCallId: "call_3",

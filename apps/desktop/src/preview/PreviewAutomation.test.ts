@@ -5,8 +5,9 @@ import * as Layer from "effect/Layer";
 import type * as Electron from "electron";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
-const { fakeWebContentsById, powerMonitorEmitter } = vi.hoisted(() => ({
+const { fakeWebContentsById, powerMonitorEmitter, macScreenLock } = vi.hoisted(() => ({
   fakeWebContentsById: new Map<number, Electron.WebContents>(),
+  macScreenLock: { locked: false },
   powerMonitorEmitter: {
     listeners: new Map<string, Array<() => void>>(),
     on(event: string, listener: () => void) {
@@ -17,6 +18,8 @@ const { fakeWebContentsById, powerMonitorEmitter } = vi.hoisted(() => ({
     getSystemIdleState: () => "active" as const,
   },
 }));
+
+vi.mock("./macScreenLock.ts", () => ({ readMacScreenLock: async () => macScreenLock.locked }));
 
 vi.mock("electron", () => {
   const appListeners = new Map<string, Array<(...args: unknown[]) => void>>();
@@ -237,6 +240,49 @@ describe("PreviewAutomation", () => {
       assert.isTrue(yield* Effect.isFailure(automation.clip({ ...session, action: "frame" })));
     }).pipe(Effect.provide(testLayer)),
   );
+
+  it.effect("returns a script's NaN as text, and its null as null", () =>
+    Effect.gen(function* () {
+      const { contents } = makeFakeGuest(105);
+      fakeWebContentsById.set(105, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const answers = [{ unserializableValue: "NaN" }, { value: null }];
+      const send = vi.mocked(contents.debugger.sendCommand).getMockImplementation()!;
+      vi.mocked(contents.debugger.sendCommand).mockImplementation(async (method, params) =>
+        method === "Runtime.evaluate" && params?.expression === "go()"
+          ? { result: answers.shift() }
+          : send(method, params),
+      );
+      const evaluate = automation.evaluate({ webContentsId: 105, expression: "go()" });
+      assert.equal(yield* evaluate, "NaN");
+      assert.isTrue((yield* evaluate) == null);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("knows the screen was locked before the app started, until it is unlocked", () =>
+    Effect.gen(function* () {
+      const { contents } = makeFakeGuest(104);
+      fakeWebContentsById.set(104, contents);
+      macScreenLock.locked = true;
+      powerMonitorEmitter.listeners.clear();
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const start = automation.clip({
+        webContentsId: 104,
+        token: "clip",
+        controlEpoch: 0,
+        action: "start",
+      });
+      assert.include(String((yield* Effect.flip(start)).cause), "the screen is locked");
+
+      // macOS is asked once: after that its notices say.
+      for (const listener of powerMonitorEmitter.listeners.get("unlock-screen") ?? []) listener();
+      yield* start;
+    }).pipe(
+      Effect.provide(testLayer),
+      Effect.ensuring(Effect.sync(() => (macScreenLock.locked = false))),
+    ),
+  );
+
   it.effect("sets an opaque white default background on attach and restores it after detach", () =>
     Effect.gen(function* () {
       const guest = makeFakeGuest(101);

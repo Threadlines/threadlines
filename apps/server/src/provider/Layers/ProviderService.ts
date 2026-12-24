@@ -5811,6 +5811,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   );
 
   const runStopAll = Effect.fn("runStopAll")(function* () {
+    // When stopping began, not when each write lands: what ends from here on
+    // was ended by the shutdown (`workStoppedByShutdown`).
+    const stoppingSince = yield* nowIso;
     const currentAdapters = yield* getAdapterEntries;
     let hadFailure = false;
     const recordFailure = (label: string, cause: Cause.Cause<unknown>) =>
@@ -5842,12 +5845,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     yield* Effect.forEach(
       activeSessions,
       (session) =>
-        Effect.flatMap(nowIso, (lastRuntimeEventAt) =>
-          upsertSessionBinding(session, session.threadId, {
-            lastRuntimeEvent: "provider.stopAll",
-            lastRuntimeEventAt,
-          }),
-        ).pipe(
+        upsertSessionBinding(session, session.threadId, {
+          lastRuntimeEvent: "provider.stopAll",
+          lastRuntimeEventAt: stoppingSince,
+        }).pipe(
           Effect.catchCause((cause) =>
             recordFailure("provider service stopAll failed to persist session binding", cause),
           ),
@@ -5872,7 +5873,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (failedInstances.size === 0 && directory.markAllStopped) {
         yield* directory.markAllStopped({
           lastRuntimeEvent: "provider.stopAll",
-          lastRuntimeEventAt: yield* nowIso,
+          lastRuntimeEventAt: stoppingSince,
         });
       } else {
         const bindings = yield* directory.listActiveBindings
@@ -5899,7 +5900,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 runtimePayload: {
                   activeTurnId: null,
                   lastRuntimeEvent: "provider.stopAll",
-                  lastRuntimeEventAt: yield* nowIso,
+                  lastRuntimeEventAt: stoppingSince,
                 },
               });
             }),

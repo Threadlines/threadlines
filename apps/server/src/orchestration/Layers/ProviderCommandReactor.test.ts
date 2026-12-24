@@ -256,7 +256,12 @@ describe("ProviderCommandReactor", () => {
     readonly projectStartingDuringRestart?: boolean;
     /** State left behind by a previous server process, seeded before the
      *  reactor starts. */
-    readonly beforeStart?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
+    readonly beforeStart?: (
+      engine: OrchestrationEngineShape,
+      sql: SqlClient.SqlClient,
+    ) => Effect.Effect<void, Error>;
+    /** What other reactors do at startup, before cut turns are continued. */
+    readonly beforeContinue?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
     /** Only the delayed restart continuation uses this clock. */
     readonly restartClock?: Clock.Clock;
     readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
@@ -956,16 +961,21 @@ describe("ProviderCommandReactor", () => {
     const reactor = await runtime.runPromise(Effect.service(ProviderCommandReactor));
     scope = await Effect.runPromise(Scope.make("sequential"));
     if (input?.beforeStart) {
-      await Effect.runPromise(input.beforeStart(engine).pipe(Effect.orDie));
+      const sql = await managedRuntime.runPromise(Effect.service(SqlClient.SqlClient));
+      await Effect.runPromise(input.beforeStart(engine, sql).pipe(Effect.orDie));
     }
     await Effect.runPromise(reactor.start().pipe(Scope.provide(scope)));
+    if (input?.beforeContinue) {
+      await Effect.runPromise(input.beforeContinue(engine).pipe(Effect.orDie));
+      await Effect.runPromise(reactor.drain);
+    }
     // As startup does, once everything listens.
     await Effect.runPromise(
       input?.restartClock
-        ? reactor.continueTurnsCutByRestart.pipe(
-            Effect.provideService(Clock.Clock, input.restartClock),
-          )
-        : reactor.continueTurnsCutByRestart,
+        ? reactor
+            .continueTurnsCutByRestart()
+            .pipe(Effect.provideService(Clock.Clock, input.restartClock))
+        : reactor.continueTurnsCutByRestart(),
     );
     const drain = () => Effect.runPromise(reactor.drain);
 
@@ -2785,6 +2795,172 @@ describe("ProviderCommandReactor", () => {
     expect(harness.interruptTurn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { ended: "Stop" },
+    { ended: "a failed start" },
+    { ended: "the user's message" },
+  ] as const)(
+    "tells the parent when $ended ends a restart continue still on its way",
+    async ({ ended }) => {
+      const harness = await createHarness();
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      const parent = ThreadId.make("thread-1");
+      const child = ThreadId.make("child-cut");
+      const createdAt = "2026-01-01T00:00:01.000Z";
+      const codex = ProviderInstanceId.make("codex");
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-child-cut-create"),
+        threadId: child,
+        projectId: asProjectId("project-1"),
+        title: "Watch CI",
+        modelSelection: { instanceId: codex, model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        parentThreadId: parent,
+        attachedToParent: true,
+        createdAt,
+      });
+      const setSession = (
+        threadId: ThreadId,
+        status: "running" | "interrupted",
+        activeTurnId: TurnId | null,
+      ) =>
+        dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-session-${threadId}-${status}`),
+          threadId,
+          session: {
+            threadId,
+            status,
+            providerName: "codex",
+            providerInstanceId: codex,
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        });
+      await setSession(parent, "running", asTurnId("asks"));
+      await dispatch({
+        type: "thread.child.send",
+        commandId: CommandId.make("cmd-child-cut-send"),
+        threadId: parent,
+        requestId: ChildRequestId.make("request-cut"),
+        from: { participantId: null },
+        callerTurnId: asTurnId("asks"),
+        childThreadId: child,
+        childMessageId: asMessageId("child-asked"),
+        text: "Check CI.",
+        createdAt,
+      });
+      const openRequests = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === parent)?.childRequests
+          .open;
+      await waitFor(async () => (await openRequests())?.[0]?.answeringTurnId !== undefined);
+      await harness.drain();
+      const answering = (await openRequests())![0]!.answeringTurnId!;
+      if (ended === "a failed start") {
+        // Asked again while the first was being answered: it waits in line.
+        await dispatch({
+          type: "thread.child.send",
+          commandId: CommandId.make("cmd-child-cut-send-again"),
+          threadId: parent,
+          requestId: ChildRequestId.make("request-in-line"),
+          from: { participantId: null },
+          callerTurnId: asTurnId("asks"),
+          childThreadId: child,
+          childMessageId: asMessageId("child-asked-again"),
+          text: "Then check the docs.",
+          createdAt,
+        });
+      }
+      await setSession(child, "interrupted", null);
+
+      harness.runtimeSessions.splice(0);
+      harness.sendTurn.mockClear();
+      const started = Effect.runSync(Deferred.make<void>());
+      if (ended !== "a failed start") {
+        // The continue waits on an agent that is still starting.
+        harness.earlyStartsInFlight.set(child, { instanceId: codex, finished: started });
+      } else {
+        harness.startSession.mockImplementationOnce(
+          () =>
+            Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: "codex",
+                method: "thread.start",
+                detail: "codex is not installed.",
+              }),
+            ) as never,
+        );
+      }
+      await dispatch({
+        type: "thread.restart.continue",
+        commandId: CommandId.make("cmd-child-cut-continue"),
+        threadId: child,
+        turnId: answering,
+        turnMessageId: asMessageId("child-asked"),
+        participantId: null,
+        waitingOnUser: false,
+        continueAfterRestart: true,
+        messageId: asMessageId("child-continue"),
+        activityId: EventId.make("child-note"),
+        createdAt,
+      });
+      if (ended === "a failed start") {
+        await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+        await harness.drain();
+        // The one in line goes, and only the one the restart cut off has failed.
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+          input: expect.stringContaining("Then check the docs."),
+        });
+        await waitFor(async () => (await openRequests())?.length === 1);
+        expect(await openRequests()).toMatchObject([{ childMessageId: "child-asked-again" }]);
+        return;
+      }
+      expect((await openRequests())?.[0]).toMatchObject({ childMessageId: "child-continue" });
+      await waitFor(() => harness.earlyAdoptsWaiting.has(child));
+      if (ended === "Stop") {
+        await dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("cmd-child-cut-stop"),
+          threadId: child,
+          createdAt: "2026-01-01T00:00:02.000Z",
+        });
+      } else {
+        await dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-child-cut-wrote"),
+          threadId: child,
+          message: {
+            messageId: asMessageId("child-wrote"),
+            role: "user",
+            text: "Forget CI.",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: "2026-01-01T00:00:02.000Z",
+        });
+        harness.earlyStartsInFlight.delete(child);
+        Effect.runSync(Deferred.succeed(started, undefined));
+      }
+      await waitFor(async () => (await openRequests())?.length === 0);
+      const told = (await harness.readModel()).threads.find((entry) => entry.id === parent);
+      expect(JSON.stringify(told?.messages.at(-1)?.text ?? told?.childRequests)).toContain(
+        ended === "Stop"
+          ? "The user stopped 'Watch CI' before it finished."
+          : "'Watch CI' won't answer this. The user sent it a message instead.",
+      );
+    },
+  );
+
   it("names the agent the message switches to, not the one still starting early", async () => {
     const harness = await createHarness();
     const threadId = ThreadId.make("thread-1");
@@ -3787,6 +3963,7 @@ describe("ProviderCommandReactor", () => {
     const restartDuringProbe = async (
       pending: "source" | "peer",
       beforeThreadRead?: () => Effect.Effect<void>,
+      whileCut?: Parameters<typeof restartHarness>[0]["whileCut"],
     ) => {
       const clockScope = await Effect.runPromise(Scope.make());
       onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
@@ -3798,6 +3975,7 @@ describe("ProviderCommandReactor", () => {
       const recovery = Effect.runSync(Deferred.make<Fiber.Fiber<unknown, unknown>>());
       const { harness, threadId } = await restartHarness({
         settingOn: true,
+        ...(whileCut ? { whileCut } : {}),
         restartClock: clock,
         usageSwitchAccounts: pending === "source" ? accounts.slice(0, 1) : accounts,
         getProviders: () => providers,
@@ -3923,6 +4101,30 @@ describe("ProviderCommandReactor", () => {
         "user-message-cut",
         "restart-newer",
       ]);
+    });
+
+    it("still continues the cut turn when a helper answers while it waits for a probe", async () => {
+      const { harness, threadId, finishProbe, awaitRecovery, advance } = await restartDuringProbe(
+        "peer",
+        undefined,
+        helper.asked,
+      );
+      await Effect.runPromise(helper.answers(harness.engine));
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      nextStart(harness, { resumed: true });
+      finishProbe();
+      await advance("1 second");
+      await awaitRecovery();
+      await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        threadId,
+        input: expect.stringContaining(RESTART_CONTINUE_MESSAGE),
+      });
+      // The answer waits its turn.
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual(["helper-answer"]);
     });
 
     it("decides a restart with available readings when an enrolled peer still has no probe after 90 seconds", async () => {
@@ -7670,6 +7872,245 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
+  describe("a review cut off by a restart", () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const projectId = asProjectId("project-restart-review");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const neonId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+    const codex = (model: string) => ({ instanceId: ProviderInstanceId.make("codex"), model });
+    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f74");
+    const replyTo = (threadId: ThreadId) => `review-reply:${threadId}-request`;
+    /**
+     * The thread's own agent asked neon for a review that comes back as a
+     * message. When the server stopped, neon was at it, and so was
+     * `working`, if anyone, at a turn of its own. `already told`: a startup
+     * since queued the notice, then stopped before sending it. `astra kept`:
+     * that startup had also settled astra's turn and kept it to continue.
+     */
+    const seedRoom = (
+      engine: OrchestrationEngineShape,
+      sql: SqlClient.SqlClient,
+      threadId: ThreadId,
+      working: "caller" | "astra" | "nobody" | "already told" | "astra kept",
+    ) =>
+      Effect.gen(function* () {
+        const id = (name: string) => `${threadId}-${name}`;
+        const commandId = (name: string) => CommandId.make(id(name));
+        const turn = (participantId: ThreadParticipantId | null) =>
+          Effect.gen(function* () {
+            const name = participantId === null ? "caller" : "astra";
+            const agent = participantId === null ? {} : { participantId };
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: commandId(`turn-${name}`),
+              threadId,
+              message: {
+                messageId: asMessageId(id(name)),
+                role: "user",
+                text: "Fix the retry.",
+                attachments: [],
+              },
+              ...agent,
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "full-access",
+              composer: "typed",
+              createdAt: now,
+            });
+            yield* session(name, { ...agent, status: "running", activeTurnId: asTurnId(id(name)) });
+          });
+        const session = (name: string, state: Partial<OrchestrationSession>) =>
+          engine.dispatch({
+            type: "thread.session.set",
+            commandId: commandId(`session-${name}`),
+            threadId,
+            ...(state.status === "running"
+              ? { turnStartedBy: { messageId: asMessageId(id(name)) } }
+              : {}),
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+              ...state,
+            },
+            createdAt: now,
+          });
+
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: commandId("create"),
+          threadId,
+          projectId,
+          title: "Review room",
+          modelSelection: codex("gpt-5-codex"),
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt: now,
+        });
+        for (const [participantId, handle] of [
+          [astraId, "astra"],
+          [neonId, "neon"],
+        ] as const) {
+          yield* engine.dispatch({
+            type: "thread.participant.add",
+            commandId: commandId(`add-${handle}`),
+            threadId,
+            participant: { id: participantId, handle, modelSelection: codex(`gpt-6-${handle}`) },
+            createdAt: now,
+          });
+        }
+        yield* turn(null);
+        yield* engine.dispatch({
+          type: "thread.agent-request.submit",
+          commandId: commandId("submit"),
+          threadId,
+          requestId: RoomAgentRequestId.make(id("request")),
+          kind: "review",
+          from: { participantId: null },
+          to: { participantId: neonId },
+          callerTurnId: asTurnId(id("caller")),
+          chainEpoch: 0,
+          message: { messageId: asMessageId(id("review")), text: "Check the retry backoff." },
+          sideTurnId,
+          reviewInput: {
+            basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
+            diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+          },
+          replyAsMessage: true,
+          createdAt: now,
+        });
+        if (working === "caller") return;
+        yield* session("caller-ready", {});
+        if (working === "astra" || working === "astra kept") yield* turn(astraId);
+        if (working === "already told" || working === "astra kept") {
+          yield* engine.dispatch({
+            type: "thread.side-turn.settle",
+            commandId: commandId("settle"),
+            threadId,
+            sideTurnId,
+            outcome: "failed",
+            error: "The server restarted before this finished.",
+            fromPreviousProcess: true,
+            continueAfterRestart: true,
+            createdAt: now,
+          });
+        }
+        if (working === "astra kept") {
+          yield* session("astra-settled", { participantId: astraId, status: "interrupted" });
+          const record = {
+            threadId,
+            turnId: id("astra"),
+            turnMessageId: id("astra"),
+            participantId: astraId,
+            waitingOnUser: false,
+            queuedMessageIds: [replyTo(threadId)],
+            commandId: id("restart-continue"),
+            messageId: id("restart-message"),
+            activityId: id("restart-activity"),
+            cutAt: now,
+          };
+          yield* sql`
+            INSERT INTO restart_continues (thread_id, record_json, created_at)
+            VALUES (${threadId}, ${JSON.stringify(record)}, ${now})
+          `;
+        }
+      });
+    const start = async (
+      rooms: ReadonlyArray<readonly [ThreadId, Parameters<typeof seedRoom>[3]]>,
+      continueAfterRestart: boolean,
+    ) => {
+      const harness = await createHarness({
+        serverSettings: { continueAfterRestart },
+        beforeStart: (engine, sql) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "project.create",
+              commandId: CommandId.make("cmd-project-restart-review"),
+              projectId,
+              title: "Restart Review",
+              workspaceRoot: PROJECT_ROOT,
+              defaultModelSelection: null,
+              createdAt: now,
+            });
+            for (const [threadId, working] of rooms) {
+              yield* seedRoom(engine, sql, threadId, working);
+            }
+          }),
+      });
+      const readThread = async (threadId: ThreadId) =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      const sent = () =>
+        harness.sendTurn.mock.calls.map(
+          ([request]) => request as { threadId: string; messageId?: string; input?: string },
+        );
+      return { harness, readThread, sent };
+    };
+
+    it("wakes the agent that asked only if its turn was over, and never ahead of a turn to continue", async () => {
+      const idle = ThreadId.make("thread-restart-review-idle");
+      const told = ThreadId.make("thread-restart-review-told");
+      const busy = ThreadId.make("thread-restart-review-busy");
+      const other = ThreadId.make("thread-restart-review-other");
+      // More than one: the later ones still wait when notices start going out.
+      const kept = [1, 2, 3, 4].map((n) => ThreadId.make(`thread-restart-review-kept-${n}`));
+      const { harness, readThread, sent } = await start(
+        [
+          [idle, "nobody"],
+          [told, "already told"],
+          [busy, "caller"],
+          [other, "astra"],
+          ...kept.map((threadId) => [threadId, "astra kept"] as const),
+        ],
+        true,
+      );
+      await waitFor(() => sent().length >= 8);
+      await harness.drain();
+      expect(sent()).toHaveLength(8);
+
+      const notice = sent().find((request) => request.messageId === replyTo(idle));
+      expect(notice?.threadId).toBe(idle);
+      expect(notice?.input).toContain(
+        "(No answer came: The server restarted before this finished.)",
+      );
+      // So does a notice an earlier startup queued but stopped before sending.
+      expect(sent().filter((request) => request.messageId === replyTo(told))).toHaveLength(1);
+      // The caller's own turn was cut off too: it continues, with no notice.
+      expect(sent().find((request) => request.threadId === busy)?.input).toContain(
+        RESTART_CONTINUE_MESSAGE,
+      );
+      expect(
+        (await readThread(busy))?.messages.some((message) => message.id === replyTo(busy)),
+      ).toBe(false);
+      // Another agent's turn continues first, also one an earlier startup
+      // kept; the notice waits for its end.
+      for (const room of [other, ...kept]) {
+        expect(
+          sent().find((request) => request.threadId === participantSessionKey(room, astraId))
+            ?.input,
+        ).toContain(RESTART_CONTINUE_MESSAGE);
+        expect((await readThread(room))?.queuedFollowUps).toMatchObject([
+          { messageId: replyTo(room) },
+        ]);
+      }
+    });
+
+    it("starts nothing with Continue after a restart off", async () => {
+      const idle = ThreadId.make("thread-restart-review-off");
+      const { harness, readThread, sent } = await start([[idle, "nobody"]], false);
+      await harness.drain();
+      expect(sent()).toEqual([]);
+      expect(await readThread(idle)).toMatchObject({
+        agentRequests: { open: [] },
+        queuedFollowUps: [],
+      });
+    });
+  });
+
   it("does not start an agent whose session was stopped while its turn waited to take over", async () => {
     const { harness, threadId, astraId, dispatch, settle, now } =
       await startRoomWithMessageQueuedForAstra();
@@ -11412,6 +11853,66 @@ describe("ProviderCommandReactor", () => {
     };
   }
 
+  /** The cut turn had asked a thread of its own for something, and that answers. */
+  const helper = {
+    asked: ({
+      engine,
+      threadId,
+      turnId,
+      now,
+    }: {
+      readonly engine: OrchestrationEngineShape;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly now: string;
+    }) =>
+      Effect.gen(function* () {
+        const childId = ThreadId.make("helper-done");
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-helper-done-create"),
+          threadId: childId,
+          projectId: asProjectId("project-cut"),
+          title: "Watch CI",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          parentThreadId: threadId,
+          attachedToParent: true,
+          createdAt: now,
+        });
+        yield* engine.dispatch({
+          type: "thread.child.send",
+          commandId: CommandId.make("cmd-helper-done-send"),
+          threadId,
+          requestId: ChildRequestId.make("request-done"),
+          from: { participantId: null },
+          callerTurnId: turnId,
+          childThreadId: childId,
+          childMessageId: asMessageId("helper-asked"),
+          text: "Check CI.",
+          createdAt: now,
+        });
+      }),
+    answers: (engine: OrchestrationEngineShape) =>
+      engine
+        .dispatch({
+          type: "thread.child-request.settle",
+          commandId: CommandId.make("cmd-helper-done-settle"),
+          threadId: ThreadId.make("thread-cut-by-restart"),
+          requestId: ChildRequestId.make("request-done"),
+          outcome: "answered",
+          reply: { messageId: asMessageId("helper-answer"), text: "CI is green.", turnId: null },
+          createdAt: new Date().toISOString(),
+        })
+        .pipe(Effect.asVoid),
+  };
+
   async function restartHarness({
     settingOn,
     waitingOnApproval,
@@ -11419,6 +11920,8 @@ describe("ProviderCommandReactor", () => {
     usageSwitchAccounts,
     getProviders,
     beforeRestart,
+    whileCut,
+    beforeContinue,
     restartClock,
     beforeThreadRead,
   }: {
@@ -11428,6 +11931,15 @@ describe("ProviderCommandReactor", () => {
     usageSwitchAccounts?: ServerSettingsPatch["usageSwitchAccounts"];
     getProviders?: () => readonly ServerProvider[];
     beforeRestart?: () => void;
+    /** What else the previous process left behind, once the turn was running. */
+    whileCut?: (left: {
+      readonly engine: OrchestrationEngineShape;
+      readonly sql: SqlClient.SqlClient;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly now: string;
+    }) => Effect.Effect<void, Error>;
+    beforeContinue?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
     restartClock?: Clock.Clock;
     beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
   }) {
@@ -11440,9 +11952,10 @@ describe("ProviderCommandReactor", () => {
         ...(usageSwitchAccounts ? { usageSwitchAccounts } : {}),
       },
       ...(getProviders ? { getProviders } : {}),
+      ...(beforeContinue ? { beforeContinue } : {}),
       ...(restartClock ? { restartClock } : {}),
       ...(beforeThreadRead ? { beforeThreadRead } : {}),
-      beforeStart: (engine) =>
+      beforeStart: (engine, sql) =>
         Effect.gen(function* () {
           yield* engine.dispatch({
             type: "project.create",
@@ -11543,6 +12056,7 @@ describe("ProviderCommandReactor", () => {
               createdAt: now,
             });
           }
+          if (whileCut) yield* whileCut({ engine, sql, threadId, turnId, now });
           beforeRestart?.();
         }),
     });
@@ -11604,6 +12118,246 @@ describe("ProviderCommandReactor", () => {
       expect((await readThread())?.subagents).toMatchObject([
         { agentThreadId: "cut-helper", turnId, status: "interrupted" },
       ]);
+    },
+  );
+
+  it.each([{ word: "a Stop" }, { word: "a message of theirs" }] as const)(
+    "keeps $word when a second crash catches the restart's own message on its way",
+    async ({ word }) => {
+      const { harness, threadId } = await restartHarness({
+        settingOn: true,
+        whileCut: ({ engine, threadId, turnId, now }) =>
+          Effect.gen(function* () {
+            const session = (status: "interrupted" | "starting") =>
+              engine.dispatch({
+                type: "thread.session.set",
+                commandId: CommandId.make(`cmd-session-${status}`),
+                threadId,
+                session: {
+                  threadId,
+                  status,
+                  providerName: "codex",
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  runtimeMode: "approval-required",
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: now,
+                },
+                createdAt: now,
+              });
+            yield* session("interrupted");
+            yield* engine.dispatch({
+              type: "thread.restart.continue",
+              commandId: CommandId.make("cmd-first-continue"),
+              threadId,
+              turnId,
+              turnMessageId: asMessageId("user-message-cut"),
+              participantId: null,
+              waitingOnUser: false,
+              continueAfterRestart: true,
+              messageId: asMessageId("first-continue"),
+              activityId: EventId.make("first-note"),
+              createdAt: now,
+            });
+            yield* session("starting");
+            if (word === "a Stop") {
+              yield* engine.dispatch({
+                type: "thread.turn.interrupt",
+                commandId: CommandId.make("cmd-stop-first-continue"),
+                threadId,
+                createdAt: now,
+              });
+              return;
+            }
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("cmd-wrote-meanwhile"),
+              threadId,
+              message: {
+                messageId: asMessageId("wrote-meanwhile"),
+                role: "user",
+                text: "Leave the parser, fix the tests.",
+                attachments: [],
+              },
+              composer: "typed",
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: now,
+            });
+          }),
+      });
+      if (word !== "a Stop") await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls.map(([sent]) => sent)).toMatchObject(
+        word === "a Stop" ? [] : [{ input: "Leave the parser, fix the tests." }],
+      );
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(
+        thread?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
+      ).toBe(word === "a Stop");
+    },
+  );
+
+  it("picks a parent's own work back up before a helper's answer that comes in at startup", async () => {
+    const parentId = ThreadId.make("thread-cut-by-restart");
+    const { harness } = await restartHarness({
+      settingOn: true,
+      whileCut: helper.asked,
+      beforeContinue: helper.answers,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+    await harness.drain();
+    const toParent = harness.sendTurn.mock.calls
+      .map(([sent]) => sent as { threadId: string; input: string })
+      .filter((sent) => sent.threadId === parentId);
+    expect(toParent[0]?.input).toBe(RESTART_CONTINUE_MESSAGE);
+    // The answer waits its turn.
+    const parent = (await harness.readModel()).threads.find((entry) => entry.id === parentId);
+    expect(parent?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual(["helper-answer"]);
+  });
+
+  it("keeps a cut turn for the next startup when what became of it can't be written", async () => {
+    const { harness, threadId } = await restartHarness({
+      settingOn: true,
+      whileCut: ({ sql }) =>
+        sql`
+          CREATE TRIGGER refuse_restart_continue BEFORE INSERT ON orchestration_events
+          WHEN NEW.command_id LIKE 'server:restart-continue:%'
+          BEGIN SELECT RAISE(ABORT, 'disk full'); END
+        `.pipe(Effect.asVoid),
+    });
+    await harness.drain();
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+    expect(
+      await Effect.runPromise(harness.sql`SELECT thread_id FROM restart_continues`),
+    ).toMatchObject([{ thread_id: threadId }]);
+  });
+
+  it("tells the agent what a clean quit stopped", async () => {
+    const { harness, threadId } = await restartHarness({
+      settingOn: true,
+      whileCut: ({ engine, sql, threadId, turnId, now }) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-task-stopped"),
+            threadId,
+            activity: {
+              id: EventId.make("task-stopped"),
+              tone: "info",
+              kind: "task.completed",
+              summary: "Task stopped",
+              payload: { taskId: "t1", status: "stopped", detail: "vp test --watch" },
+              turnId,
+              createdAt: now,
+            },
+            createdAt: now,
+          });
+          yield* sql`
+            INSERT INTO provider_session_runtime (
+              thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status,
+              last_seen_at, resume_cursor_json, runtime_payload_json
+            ) VALUES (
+              ${threadId}, 'codex', 'codex', 'codex', 'approval-required', 'stopped', ${now}, NULL,
+              ${JSON.stringify({ lastRuntimeEvent: "provider.stopAll", lastRuntimeEventAt: now })}
+            )
+          `;
+        }),
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.messages.at(-1)?.text).toContain("- `vp test --watch`");
+    // Dealt with: a later restart has nothing left over to go on with.
+    expect(await Effect.runPromise(harness.sql`SELECT * FROM restart_continues`)).toEqual([]);
+  });
+
+  it.each([
+    { left: "untouched", continues: true },
+    { left: "after the user wrote again", continues: false },
+  ])(
+    "picks up a cut turn an earlier startup stopped before getting to, left $left",
+    async ({ continues }) => {
+      const { harness, threadId } = await restartHarness({
+        settingOn: true,
+        whileCut: ({ engine, sql, threadId, turnId, now }) =>
+          Effect.gen(function* () {
+            // That startup had settled the session and kept the turn, no more.
+            yield* engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-session-settled"),
+              threadId,
+              session: {
+                threadId,
+                status: "interrupted",
+                providerName: "codex",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: now,
+              },
+              createdAt: now,
+            });
+            const record = {
+              threadId,
+              turnId,
+              turnMessageId: "user-message-cut",
+              participantId: null,
+              waitingOnUser: false,
+              queuedMessageIds: [],
+              commandId: "server:restart-continue:kept",
+              messageId: "kept-continue",
+              activityId: "kept-note",
+              cutAt: now,
+            };
+            yield* sql`
+              INSERT INTO restart_continues (thread_id, record_json, created_at)
+              VALUES (${threadId}, ${JSON.stringify(record)}, ${now})
+            `;
+            if (continues) return;
+            const later = new Date(Date.parse(now) + 1_000).toISOString();
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("cmd-turn-since"),
+              threadId,
+              message: {
+                messageId: asMessageId("user-message-since"),
+                role: "user",
+                text: "Never mind the parser.",
+                attachments: [],
+              },
+              composer: "typed",
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: later,
+            });
+            yield* engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-session-reaped"),
+              threadId,
+              session: {
+                threadId,
+                status: "stopped",
+                providerName: "codex",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: later,
+              },
+              createdAt: later,
+            });
+          }),
+      });
+      if (continues) await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.messages.map((message) => message.id)).toEqual([
+        "user-message-cut",
+        continues ? "kept-continue" : "user-message-since",
+      ]);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(continues ? 1 : 0);
+      expect(await Effect.runPromise(harness.sql`SELECT * FROM restart_continues`)).toEqual([]);
     },
   );
 

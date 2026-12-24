@@ -3,6 +3,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
+  EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -12,10 +13,16 @@ import {
   TurnId,
   type OrchestrationMessage,
   type OrchestrationThread,
+  type OrchestrationThreadActivity,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { RESTART_CONTINUE_MESSAGE, restartContinueVerdict } from "./continueTurns.ts";
+import {
+  RESTART_CONTINUE_MESSAGE,
+  restartContinueMessage,
+  restartContinueVerdict,
+  workStoppedByShutdown,
+} from "./continueTurns.ts";
 
 const now = "2026-01-01T01:00:00.000Z";
 const threadId = ThreadId.make("thread-restart");
@@ -177,6 +184,77 @@ describe("restartContinueVerdict", () => {
     expect(verdict(cutThread([typed]), { settingOn: false }).kind).toBe("note");
     // The agent never got the message: "continue" would lose it.
     expect(verdict(cutThread([typed]), { turnStarted: false }).kind).toBe("note");
+    // Unless that message was itself a continue a second restart caught.
+    const unsent = userMessage("unsent", minutesAgo(1), continued);
+    expect(
+      verdict(cutThread([typed, unsent]), { turnStarted: false, turnMessageId: unsent.id }).kind,
+    ).toBe("continue");
+  });
+
+  it("continues for another thread only while that thread still waits on the turn", () => {
+    const from = (kind: "request" | "report", extra: object = {}) => ({
+      fromThread: {
+        kind,
+        threadId: ThreadId.make("other"),
+        requestId: ChildRequestId.make("child-request-1"),
+        ...extra,
+      },
+    });
+    const request = userMessage("request", minutesAgo(9), from("request"));
+    const restarted = userMessage("restarted", minutesAgo(8), { trigger: "serverRestart" });
+    const atReset = userMessage("at-reset", minutesAgo(8), { trigger: "usageLimitReset" });
+    const kindOf = (messages: ReadonlyArray<OrchestrationMessage>, answersOpenRequest: boolean) =>
+      verdict(cutThread(messages), { answersOpenRequest }).kind;
+
+    expect(kindOf([request], true)).toBe("continue");
+    expect(kindOf([request], false)).toBe("note");
+    // Cut off again: judged by the request the first continue picked up.
+    expect(kindOf([request, restarted], true)).toBe("continue");
+    expect(kindOf([request, restarted], false)).toBe("note");
+    // One that never ran in between is not what the continue picked up.
+    const unsent = userMessage("unsent", minutesAgo(8), { notSent: true, composer: "typed" });
+    expect(kindOf([request, unsent, restarted], false)).toBe("note");
+    // The user armed this one: it goes on whoever waits.
+    expect(kindOf([request, atReset], false)).toBe("continue");
+    // A report from one of its own threads woke it.
+    expect(kindOf([userMessage("report", minutesAgo(1), from("report"))], false)).toBe("continue");
+    // The same for one that woke another agent of the room.
+    const reviewer = ThreadParticipantId.make("agent-reviewer");
+    const woken = userMessage("report", minutesAgo(1), {
+      ...from("report"),
+      participantId: reviewer,
+    });
+    const room = cutThread([woken], {
+      participants: [
+        {
+          id: reviewer,
+          handle: "Reviewer",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          joinedAt: minutesAgo(60),
+          leftAt: null,
+        },
+      ],
+    });
+    expect(verdict(room, { participantId: reviewer }).kind).toBe("continue");
+    // A lead chat's pass is owed nothing.
+    const pass = from("request", {
+      ceiling: { runtimeMode: "full-access", interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE },
+    });
+    expect(kindOf([userMessage("pass", minutesAgo(1), pass)], true)).toBe("note");
+  });
+
+  it("never continues a turn the user stopped", () => {
+    const typed = userMessage("typed", minutesAgo(1), { composer: "typed" });
+    const cut = cutThread([typed]);
+    const turnId = TurnId.make("cut");
+    const stoppedBefore = { ...cut, session: { ...cut.session!, stopRequestedTurnId: turnId } };
+    expect(verdict(stoppedBefore, { turnId }).kind).toBe("note");
+    const stoppedSince = {
+      ...cut,
+      agentRequests: { ...EMPTY_AGENT_REQUEST_STATE, chainEpoch: 1 },
+    };
+    expect(verdict(stoppedSince, { turnId, chainEpoch: 0 }).kind).toBe("note");
+    expect(verdict(stoppedSince, { turnId, chainEpoch: 1 }).kind).toBe("continue");
   });
 
   it("judges a continue by the turn the restart cut, not the newest message (finding 7)", () => {
@@ -493,5 +571,104 @@ describe("restartContinueVerdict", () => {
         turnMessageId: cancelledReply.id,
       }).kind,
     ).toBe("note");
+  });
+});
+
+describe("workStoppedByShutdown", () => {
+  const cut = { stoppingSince: now, turnId: TurnId.make("cut"), participantId: null };
+  const ended = (
+    id: string,
+    kind: "task.completed" | "tool.completed" | "tool.started" | "tool.updated",
+    createdAt: string,
+    payload: Record<string, unknown>,
+  ): OrchestrationThreadActivity => ({
+    id: EventId.make(id),
+    tone: "tool",
+    kind,
+    summary: kind,
+    payload,
+    turnId: TurnId.make("cut"),
+    createdAt,
+  });
+  const before = minutesAgo(1);
+
+  it("names what ended once the shutdown began, each once", () => {
+    const stopped = workStoppedByShutdown(
+      [
+        // It failed by itself earlier, and a finished one says nothing.
+        ended("early", "tool.completed", before, { status: "failed", detail: "grep x" }),
+        ended("done", "tool.completed", now, { status: "completed", detail: "ls" }),
+        ended("task", "task.completed", now, {
+          status: "stopped",
+          toolUseId: "call-1",
+          detail: "vp test\n  --watch",
+        }),
+        ended("call", "tool.completed", now, {
+          status: "failed",
+          toolCallId: "call-1",
+          detail: "vp test --watch",
+        }),
+        ended("ticks", "tool.completed", now, {
+          status: "failed",
+          toolCallId: "call-2",
+          detail: "echo `date`",
+        }),
+        // Another agent of the room left this one running.
+        {
+          ...ended("other", "task.completed", now, { status: "stopped", detail: "npm run dev" }),
+          participantId: ThreadParticipantId.make("agent-other"),
+        },
+      ],
+      cut,
+    );
+    expect(stopped).toEqual(["`vp test --watch`", "`` echo `date` ``"]);
+
+    const text = restartContinueMessage(stopped);
+    expect(text).toContain("These hadn't finished before the restart:\n- `vp test --watch`");
+    expect(text).toContain("Check before you repeat anything");
+    // Nothing known, as after a crash: the general text.
+    expect(restartContinueMessage([])).toBe(RESTART_CONTINUE_MESSAGE);
+  });
+
+  it("names a call of the cut turn that never recorded an end", () => {
+    const open = (toolCallId: string, detail: string, payload: Record<string, unknown> = {}) =>
+      ended(toolCallId, "tool.started", before, {
+        status: "inProgress",
+        toolCallId,
+        detail,
+        ...payload,
+      });
+    expect(
+      workStoppedByShutdown(
+        [
+          open("exec-1", "gh run watch 42"),
+          // Ended by itself, from an earlier turn, a script's (it may have
+          // finished without a word) and one Claude was still writing.
+          open("exec-2", "ls"),
+          ended("exec-2-end", "tool.completed", before, {
+            status: "completed",
+            toolCallId: "exec-2",
+          }),
+          { ...open("exec-3", "sleep 5"), turnId: TurnId.make("earlier") },
+          open("toolu_cc_1", "rg -n x"),
+          open("toolu_01", "Bash", { data: { toolName: "Bash", input: {} } }),
+        ],
+        cut,
+      ),
+    ).toEqual(["`gh run watch 42`"]);
+  });
+
+  it("keeps a long list short", () => {
+    const many = Array.from({ length: 11 }, (_, index) =>
+      ended(`task-${index}`, "task.completed", now, {
+        status: "stopped",
+        toolUseId: `call-${index}`,
+        detail: `${index} ${"x".repeat(300)}`,
+      }),
+    );
+    const stopped = workStoppedByShutdown(many, cut);
+    expect(stopped).toHaveLength(9);
+    expect(stopped.at(-1)).toBe("and 3 more");
+    expect(stopped[0]!.length).toBeLessThan(210);
   });
 });

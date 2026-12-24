@@ -33,6 +33,8 @@ export const FleetIdleUpdate = Schema.Struct({
   expiresAt: Schema.Number,
   canCancel: Schema.Boolean,
   waitingFor: Schema.optionalKey(Schema.String),
+  /** Asked to wait for agents only: busy terminals don't hold it up. */
+  stopTerminals: Schema.optionalKey(Schema.Boolean),
   phase: Schema.Literals([
     "waiting",
     "downloading",
@@ -66,6 +68,11 @@ export const FleetUpdateRequest = Schema.Struct({
       action: Schema.Literal("schedule"),
       target: FleetIdleTarget,
       hours: Schema.Literals([1, 4, 8]),
+      /**
+       * Wait for agents, not for commands in terminals. The requester was told
+       * the restart stops them. A dev server would hold it up for good.
+       */
+      stopTerminals: Schema.optionalKey(Schema.Boolean),
     }),
     Schema.Struct({ action: Schema.Literal("cancelIdle"), requestId: Id }),
     Schema.Struct({ action: Schema.Literal("inspect") }),

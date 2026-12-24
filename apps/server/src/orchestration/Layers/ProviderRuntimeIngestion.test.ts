@@ -595,7 +595,10 @@ describe("ProviderRuntimeIngestion", () => {
       expect(JSON.stringify(thread)).toContain("Result: abc");
     });
 
-    it("hides a key a side answer only makes whole by joining two items", async () => {
+    it.each([
+      ["while it is watched", 0],
+      ["once newer keys have pushed it off the list", 200],
+    ])("hides a key a side answer only makes whole by joining two items, %s", async (_, newer) => {
       const secretScrubber = makeSecretScrubber();
       const pem = "ab12\n\ncd34";
       secretScrubber.watch("PEM_KEY", pem);
@@ -664,6 +667,13 @@ describe("ProviderRuntimeIngestion", () => {
         itemId: "msg-2",
         payload: { streamKind: "assistant_text", delta: "cd34 is it." },
       });
+      await harness.drain();
+      await waitForThread(harness.readModel, (thread) =>
+        thread.messages.some((message) => message.text === "Key: [PEM_KEY hidden] is it."),
+      );
+      for (let index = 0; index < newer; index += 1) {
+        secretScrubber.watch(`NEWER_KEY_${index}`, `newer-key-value-${index}-${"x".repeat(12)}`);
+      }
       sideEvent("evt-secret-side-done", {
         type: "turn.completed",
         payload: { state: "completed" },
@@ -675,6 +685,9 @@ describe("ProviderRuntimeIngestion", () => {
       );
       const answer = settled.messages.find((message) => message.id === `side-answer:${sideTurnId}`);
       expect(answer?.text).toBe("Key: [PEM_KEY hidden] is it.");
+      // Its last part alone ("cd34 is it.") would show half the key.
+      expect(answer?.headline).toBe("");
+      expect(JSON.stringify(settled)).not.toContain("cd34");
       expect(JSON.stringify(settled)).not.toContain("ab12\\n\\ncd34");
     });
 
@@ -812,6 +825,7 @@ describe("ProviderRuntimeIngestion", () => {
       expect(answer?.sideTurnId).toBe(sideTurnId);
       expect(answer?.participantId ?? null).toBeNull();
       expect(answer?.text).toBe("[TOKEN hidden] done.");
+      expect(answer?.headline).toBe("[TOKEN hidden] done.");
       expect(JSON.stringify(settled)).not.toContain("abcd1234");
       expect(settled.checkBacks?.find((cb) => cb.id === "cb-main-1")?.dormant).toBeUndefined();
     });
@@ -1041,6 +1055,8 @@ describe("ProviderRuntimeIngestion", () => {
     expect(answer).toMatchObject({
       role: "assistant",
       text: "Because the retry cap is off by one.\n\nIt came in with the April change.",
+      // What it came to is what it wrote last, after the file it read.
+      headline: "It came in with the April change.",
       sideTurnId,
       turnId: null,
       streaming: false,

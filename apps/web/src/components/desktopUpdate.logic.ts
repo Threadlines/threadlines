@@ -374,6 +374,7 @@ export interface RailUpdateCard {
     | "found"
     | "downloading"
     | "downloaded"
+    | "waiting"
     | "error";
   readonly lineTone: "muted" | "error";
   /** A check is running: the digits spin until its answer lands them. */
@@ -406,6 +407,8 @@ export function describeRailUpdateCard(input: {
   readonly nowMs: number;
   /** A click runs the updater's pending action. */
   readonly runs: boolean;
+  /** A restart was asked for and waits: "when agents finish". */
+  readonly restartsWhen?: string | undefined;
 }): RailUpdateCard {
   const { state, runs } = input;
   const running = parseRailUpdateCardVersion(input.appVersion);
@@ -462,6 +465,9 @@ export function describeRailUpdateCard(input: {
     return aboutTarget ? toTarget("error", line, "error") : current("error", line, "error");
   }
   if (state && (state.downloadedVersion || state.status === "downloaded")) {
+    if (input.restartsWhen) {
+      return toTarget("waiting", `Restarts ${input.restartsWhen} · click to change`);
+    }
     return toTarget(
       "downloaded",
       runs ? "Click to restart · running work is listed first" : "Downloaded",
