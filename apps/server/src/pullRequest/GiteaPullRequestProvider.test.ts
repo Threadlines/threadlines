@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { TestClock } from "effect/testing";
 import { assert, describe, it } from "@effect/vitest";
 
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -241,13 +242,14 @@ describe("GiteaPullRequestProvider", () => {
     "reads detail with checks, branch protection, compare behindBy, and degrades optional 403s",
     () =>
       Effect.gen(function* () {
+        let isListed = true;
         const stub = makeStubGiteaApi((req) => {
           if (req.path === "/repos/team/app/pulls/12") {
             return okJson(makePrJson());
           }
           if (req.path.startsWith("/repos/team/app/commits/headsha123/status")) {
             return okJson({
-              total_count: 1,
+              total_count: 3,
               statuses: [
                 {
                   id: 1,
@@ -255,7 +257,28 @@ describe("GiteaPullRequestProvider", () => {
                   status: "success",
                   target_url: "https://ci.example/1",
                 },
+                // Both hosts link their own Actions by path alone.
+                {
+                  id: 2,
+                  context: "CI / test (pull_request)",
+                  status: "success",
+                  target_url: "/team/app/actions/runs/41/jobs/0",
+                },
+                {
+                  id: 3,
+                  context: "odd",
+                  status: "success",
+                  target_url: "//elsewhere.example/team/app/actions/runs/41",
+                },
               ],
+            });
+          }
+          if (req.path.startsWith("/repos/team/app/actions/runs?head_sha=headsha123")) {
+            return okJson({
+              total_count: 1,
+              workflow_runs: isListed
+                ? [{ id: 901, html_url: "https://git.corp.internal:8443/team/app/actions/runs/41" }]
+                : [],
             });
           }
           if (req.path.startsWith("/repos/team/app/pulls/12/reviews")) {
@@ -289,6 +312,35 @@ describe("GiteaPullRequestProvider", () => {
         assert.equal(detail.behindBy, 2);
         assert.equal(detail.baseComparison, "behind");
         assert.equal(detail.requiresUpToDateBranch, undefined);
+        assert.deepStrictEqual(
+          detail.checks.map(({ name, url, ci }) => ({ name, url, ci })),
+          [
+            { name: "ci/test", url: "https://ci.example/1", ci: undefined },
+            {
+              name: "CI / test (pull_request)",
+              url: "https://git.corp.internal:8443/team/app/actions/runs/41/jobs/0",
+              ci: { runId: "901", jobId: null },
+            },
+            { name: "odd", url: null, ci: undefined },
+          ],
+        );
+
+        // The run is known by now, so only the checks are read again.
+        const runReads = () => stub.calls.filter((call) => call.path.includes("/actions/runs"));
+        yield* provider.getChangeRequest({ ...REPO_REF, number: 12, fresh: true });
+        assert.lengthOf(runReads(), 1);
+
+        // One the list didn't have yet is looked for again, a minute later.
+        const other = yield* make().pipe(Effect.provide(stub.layer));
+        const runIdOf = other
+          .getChangeRequest({ ...REPO_REF, number: 12, fresh: true })
+          .pipe(Effect.map(({ checks }) => checks[1]?.ci?.runId));
+        isListed = false;
+        assert.isUndefined(yield* runIdOf);
+        isListed = true;
+        assert.isUndefined(yield* runIdOf);
+        yield* TestClock.adjust("1 minute");
+        assert.equal(yield* runIdOf, "901");
       }),
   );
 

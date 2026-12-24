@@ -1,9 +1,10 @@
 /**
- * What the failure alerts remember across restarts (migration 144): the
+ * What the failure alerts remember across restarts (migrations 144 and 146): the
  * streams of runs being followed, the last complete look at each repository,
  * and the user's switches. Read once, then kept in memory; every change is in
  * SQLite before anyone sees it.
  */
+import { IsoDateTime } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -121,6 +122,7 @@ const StreamRow = Schema.Struct({
   key: Schema.String,
   repositoryKey: Schema.String,
   ...RunPosition.fields,
+  endedAt: Schema.NullOr(IsoDateTime),
   failure: Schema.NullOr(FailureJson),
 });
 const decodeStreamRow = Schema.decodeUnknownOption(StreamRow);
@@ -151,13 +153,15 @@ const make = Effect.gen(function* () {
     const streams = new Map<string, FailureStream>();
     const streamRows = yield* sql`
       SELECT stream_key AS "key", repository_key AS "repositoryKey", run_id AS "runId",
-        run_attempt AS "attempt", run_created_at AS "createdAt", failure_json AS "failure"
+        run_attempt AS "attempt", run_created_at AS "createdAt", run_ended_at AS "endedAt",
+        failure_json AS "failure"
       FROM ci_failure_streams
     `;
     for (const row of streamRows) {
       const decoded = decodeStreamRow(row);
       if (Option.isNone(decoded)) continue;
-      const { key, repositoryKey, failure, ...latest } = decoded.value;
+      const { key, repositoryKey, failure, endedAt, ...position } = decoded.value;
+      const latest = endedAt === null ? position : { ...position, endedAt };
       streams.set(key, { key, repositoryKey, latest, failure });
     }
     const repositories = new Map<string, RepositoryRecord>();
@@ -204,15 +208,16 @@ const make = Effect.gen(function* () {
       const failure = stream.failure === null ? null : yield* encodeFailure(stream.failure);
       yield* sql`
         INSERT INTO ci_failure_streams (
-          stream_key, repository_key, run_id, run_attempt, run_created_at, failure_json
+          stream_key, repository_key, run_id, run_attempt, run_created_at, run_ended_at, failure_json
         ) VALUES (
           ${key}, ${stream.repositoryKey}, ${latest.runId}, ${latest.attempt}, ${latest.createdAt},
-          ${failure}
+          ${latest.endedAt ?? null}, ${failure}
         )
         ON CONFLICT(stream_key) DO UPDATE SET
           run_id = excluded.run_id,
           run_attempt = excluded.run_attempt,
           run_created_at = excluded.run_created_at,
+          run_ended_at = excluded.run_ended_at,
           failure_json = excluded.failure_json
       `;
     });

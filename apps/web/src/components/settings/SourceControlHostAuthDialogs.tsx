@@ -711,6 +711,7 @@ function BitbucketCredentialsForm({
               />
               <p className="text-xs text-muted-foreground">
                 Create an API token with Bitbucket scopes in Atlassian account security settings.
+                The CI page also needs read:pipeline:bitbucket and write:pipeline:bitbucket.
               </p>
             </div>
           </>

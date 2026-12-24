@@ -4,15 +4,12 @@ import type {
   CiJob,
   CiRefsResult,
   CiRun,
-  CiRunKind,
   CiStatus,
   CiStep,
-  CiWorkflowInput,
-  CiWorkflowInputType,
 } from "@threadlines/contracts";
-import { fromYaml } from "@threadlines/shared/schemaYaml";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import { firstText, runKind } from "./ciShared.ts";
 
 const NullableString = Schema.NullOr(Schema.String);
 
@@ -258,29 +255,7 @@ export function toStatus(status: string | null, conclusion: string | null): CiSt
   }
 }
 
-/** `v1.2.3`, `1.2`, `desktop-v2.0.0-beta.1`: how release tags and branches are named. */
-const VERSION_NAME = /(?:^|[/@_-])v?\d+\.\d+(?:\.\d+)?(?:[-+.][0-9A-Za-z.-]+)?$/u;
-const RELEASE_BRANCH = /^(?:releases?|hotfix(?:es)?)[/-]/iu;
-const PULL_REQUEST_EVENTS = new Set([
-  "pull_request",
-  "pull_request_target",
-  "pull_request_review",
-  "pull_request_review_comment",
-]);
 const QUEUE_BRANCH = /^gh-readonly-queue\/.*\/pr-(\d+)-[0-9a-f]+$/u;
-
-export function runKind(event: string, branch: string | null, defaultBranch: string): CiRunKind {
-  if (event === "merge_group" || branch?.startsWith("gh-readonly-queue/")) return "merge-queue";
-  if (PULL_REQUEST_EVENTS.has(event)) return "pull-request";
-  if (event === "release") return "release";
-  if (branch === null) return "other";
-  if (branch === defaultBranch) return "main";
-  return RELEASE_BRANCH.test(branch) || VERSION_NAME.test(branch) ? "release" : "other";
-}
-
-const firstText = (...values: ReadonlyArray<string | null | undefined>): string =>
-  values.find((value) => value !== null && value !== undefined && value.trim() !== "")?.trim() ??
-  "Untitled";
 
 /** GitHub cuts a push's long title, and the pull request's number goes with the end of it. */
 function isCutShort({ event, display_title: title, commit }: RawRun): boolean {
@@ -358,71 +333,4 @@ export function toJob(raw: RawJob): CiJob {
           ],
     ),
   };
-}
-
-const decodeYaml = Schema.decodeUnknownOption(fromYaml(Schema.Unknown));
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const scalarText = (value: unknown): string =>
-  typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-    ? String(value)
-    : "";
-
-const INPUT_TYPES: ReadonlySet<string> = new Set<CiWorkflowInputType>([
-  "string",
-  "number",
-  "boolean",
-  "choice",
-  "environment",
-]);
-
-/**
- * The inputs of a workflow's `workflow_dispatch` trigger, in file order; null
- * when it can't be started by hand or the file doesn't parse.
- */
-export function parseDispatchInputs(
-  file: string,
-  environments: ReadonlyArray<string>,
-): ReadonlyArray<CiWorkflowInput> | null {
-  const workflow = Option.getOrNull(decodeYaml(file));
-  if (!isRecord(workflow)) return null;
-  const triggers = workflow["on"];
-  if (triggers === "workflow_dispatch") return [];
-  if (Array.isArray(triggers)) return triggers.includes("workflow_dispatch") ? [] : null;
-  if (!isRecord(triggers) || !("workflow_dispatch" in triggers)) return null;
-  const dispatch = triggers["workflow_dispatch"];
-  const inputs = isRecord(dispatch) ? dispatch["inputs"] : null;
-  if (!isRecord(inputs)) return [];
-  return Object.entries(inputs).flatMap(([name, value]): ReadonlyArray<CiWorkflowInput> => {
-    if (name.trim() === "") return [];
-    const input = isRecord(value) ? value : {};
-    const declared = scalarText(input["type"]);
-    const type = (INPUT_TYPES.has(declared) ? declared : "string") as CiWorkflowInputType;
-    const options =
-      type === "environment"
-        ? environments
-        : type === "choice" && Array.isArray(input["options"])
-          ? input["options"].map(scalarText)
-          : [];
-    const description = scalarText(input["description"]).trim();
-    const declaredDefault = scalarText(input["default"]);
-    return [
-      {
-        name: name.trim(),
-        description: description === "" ? null : description,
-        type,
-        required: input["required"] === true || input["required"] === "true",
-        defaultValue:
-          type === "boolean"
-            ? String(declaredDefault === "true")
-            : // GitHub preselects the first option of a choice that names no default.
-              type === "choice" && declaredDefault === ""
-              ? (options[0] ?? "")
-              : declaredDefault,
-        options,
-      },
-    ];
-  });
 }

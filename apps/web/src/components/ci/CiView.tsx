@@ -48,7 +48,7 @@ const STARTED_NOTE_MS = 30_000;
 /** Each workflow's past is a read of its own, so a page full of projects stops here. */
 const MAX_HISTORIES = 12;
 
-/** The GitHub Actions runs of every project on every connected computer. */
+/** The CI runs of every project on every connected computer. */
 export function CiView({
   filter,
   project,
@@ -275,10 +275,14 @@ export function CiView({
     retry();
     for (const result of results) if (result.isError) void result.refetch();
   };
-  const lastRunAt = new Map<string, string>();
-  for (const { run } of pastRows) {
-    const known = lastRunAt.get(run.workflowId);
-    if (known === undefined || run.updatedAt > known) lastRunAt.set(run.workflowId, run.updatedAt);
+  const lastRunAt = new Map<string, Map<string, string>>();
+  for (const { repositoryKey, run } of pastRows) {
+    const ofRepository = lastRunAt.get(repositoryKey) ?? new Map<string, string>();
+    lastRunAt.set(repositoryKey, ofRepository);
+    const known = ofRepository.get(run.workflowId);
+    if (known === undefined || run.updatedAt > known) {
+      ofRepository.set(run.workflowId, run.updatedAt);
+    }
   }
 
   const activeTab = TABS.find((tab) => tab.filter === filter) ?? TABS[0];
@@ -308,7 +312,15 @@ export function CiView({
     if (environments.length === 0) {
       return <CiEmpty text="CI needs a newer Threadlines server." />;
     }
-    if (needsSignIn) return <CiSignIn error={runFailures[0]!.error} />;
+    if (needsSignIn) {
+      const hosts = new Set(runFailures.map(({ repository }) => repository.provider));
+      return (
+        <CiSignIn
+          error={runFailures[0]!.error}
+          provider={hosts.size === 1 ? [...hosts][0]! : null}
+        />
+      );
+    }
     if (isUnavailable) {
       const reasons = [
         ...runFailures.map(({ error }) => ciErrorText(error)),
@@ -332,7 +344,7 @@ export function CiView({
       return <CiRunListSkeleton />;
     }
     if (repositories.length === 0) {
-      return <CiEmpty text="Add a GitHub project to see its runs." />;
+      return <CiEmpty text="Add a project with a hosted repository to see its runs." />;
     }
     if (rows.length === 0) return <CiEmpty text={activeTab.empty} />;
     const [only] = results;
@@ -510,7 +522,11 @@ export function CiView({
                   </p>
                 ) : (
                   <CiWorkflowsPanel
-                    key={startWith ? `${startWith.workflowId} ${startWith.title}` : ""}
+                    key={
+                      startWith
+                        ? `${startWith.repositoryKey} ${startWith.workflowId} ${startWith.title}`
+                        : ""
+                    }
                     repositories={startable}
                     repositoryLabels={labels}
                     initialRepositoryKey={startWith?.repositoryKey ?? chosen?.key ?? null}

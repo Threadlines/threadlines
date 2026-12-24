@@ -170,6 +170,7 @@ import Migration0142 from "./Migrations/142_WorktreePorts.ts";
 import Migration0143 from "./Migrations/143_ProjectionThreadMessagesPastedRanges.ts";
 import Migration0144 from "./Migrations/144_CiFailures.ts";
 import Migration0145 from "./Migrations/145_StorageMaintenanceNewestReading.ts";
+import Migration0146 from "./Migrations/146_CiFailureRunEnd.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -327,6 +328,7 @@ export const migrationEntries = [
   [143, "ProjectionThreadMessagesPastedRanges", Migration0143],
   [144, "CiFailures", Migration0144],
   [145, "StorageMaintenanceNewestReading", Migration0145],
+  [146, "CiFailureRunEnd", Migration0146],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

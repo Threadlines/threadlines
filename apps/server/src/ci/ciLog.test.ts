@@ -73,6 +73,26 @@ describe("readStepLog", () => {
     expect(read(10).lines).toEqual([{ text: "typecheck done" }]);
   });
 
+  it("tells setting up apart from a first step in the same second, on Gitea", () => {
+    const text = [
+      "2026-12-23T09:00:00.1000000Z runner1(version:v2.0.0) received task 7",
+      "2026-12-23T09:00:00.2000000Z ⭐ Run Main actions/checkout@v4",
+      "2026-12-23T09:00:00.3000000Z cloned",
+      "2026-12-23T09:00:00.4000000Z ⭐ Run Main make test",
+      "2026-12-23T09:00:02.0000000Z ok",
+    ].join("\n");
+    const steps = [
+      step(1, "Set up job", "09:00:00", "09:00:00"),
+      step(2, "Checkout", "09:00:00", "09:00:00"),
+      step(3, "Test", "09:00:00", "09:00:02"),
+    ];
+    const textOf = (stepNumber: number) =>
+      readStepLog({ text, steps, stepNumber, limit: 9 }).lines.map((line) => line.text);
+    expect(textOf(1)).toEqual(["runner1(version:v2.0.0) received task 7"]);
+    expect(textOf(2)).toEqual(["⭐ Run Main actions/checkout@v4", "cloned"]);
+    expect(textOf(3)).toEqual(["⭐ Run Main make test", "ok"]);
+  });
+
   it("keeps one blank line where a step printed several", () => {
     const text = [
       "2026-12-23T09:00:00Z a",

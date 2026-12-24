@@ -651,8 +651,47 @@ function normalizeCheckStatus(raw: string | null | undefined): PullRequestCheckS
   }
 }
 
+/** Both hosts link a check of their own Actions by path alone: "/acme/app/actions/runs/12/jobs/0". */
+const checkUrl = (target: string | null | undefined, host: string | undefined) =>
+  safeHttpUrl(
+    host !== undefined && /^\/(?!\/)/u.test(target?.trim() ?? "")
+      ? `https://${host}${target!.trim()}`
+      : target,
+  );
+
+const RUN_PAGE = /^https?:\/\/[^/]+(\/[^/]+\/[^/]+\/actions\/runs\/\d+)(?:[/?#]|$)/u;
+
+/** The path of a run's page in a link to it or to one of its jobs. The number in it is not the run's id. */
+export const giteaRunPage = (url: string | null | undefined): string | null =>
+  RUN_PAGE.exec(url ?? "")?.[1]?.toLowerCase() ?? null;
+
+const decodeRunsJson = decodeJsonResult(
+  Schema.Struct({
+    workflow_runs: Schema.NullOr(
+      Schema.Array(Schema.Struct({ id: Schema.Int, html_url: Schema.String })),
+    ),
+  }),
+);
+
+/** A commit's Actions runs by the path of their page. */
+export const decodeGiteaRunPagesJson = (
+  raw: string,
+): Result.Result<ReadonlyMap<string, string>, DecodeFailure> =>
+  Result.map(
+    decodeRunsJson(raw),
+    ({ workflow_runs: runs }) =>
+      new Map(
+        (runs ?? []).flatMap((run) => {
+          const page = giteaRunPage(run.html_url);
+          return page === null ? [] : [[page, String(run.id)] as const];
+        }),
+      ),
+  );
+
+/** `host` completes the links that come without one. */
 export function decodeGiteaCombinedStatusJson(
   raw: string,
+  host?: string,
 ): Result.Result<GiteaStatusPage, DecodeFailure> {
   return Result.map(decodeJsonResult(GiteaCombinedStatusSchema)(raw), (combined) => {
     const checks: GiteaRawCheck[] = [];
@@ -665,7 +704,7 @@ export function decodeGiteaCombinedStatusJson(
         name,
         status: normalizeCheckStatus(entry.status),
         description: trimOptional(entry.description),
-        url: safeHttpUrl(entry.target_url),
+        url: checkUrl(entry.target_url, host),
         timestampMs: Number.isFinite(updatedMs) ? updatedMs : 0,
       });
     }

@@ -206,7 +206,7 @@ import * as JiraApi from "./issue/JiraApi.ts";
 import * as CiFailureAlerts from "./ci/CiFailureAlerts.ts";
 import * as CiRequestBudget from "./ci/ciRequestBudget.ts";
 import * as CiService from "./ci/CiService.ts";
-import * as GitHubCiProvider from "./ci/GitHubCiProvider.ts";
+import * as CiProviderRegistry from "./ci/CiProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -703,7 +703,19 @@ const IssueServiceLayerLive = IssueService.layer.pipe(
 );
 
 const CiServiceLayerLive = CiService.layer.pipe(
-  Layer.provide(GitHubCiProvider.layer.pipe(Layer.provide(GitHubCli.layer))),
+  Layer.provide(
+    CiProviderRegistry.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          AzureDevOpsCli.layer,
+          BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+          GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+          GitHubCli.layer,
+          GitLabCli.layer,
+        ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
+      ),
+    ),
+  ),
   Layer.provide(CiRequestBudget.layer),
 );
 

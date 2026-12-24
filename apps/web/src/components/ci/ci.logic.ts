@@ -9,6 +9,7 @@ import type {
   CiStep,
   EnvironmentId,
 } from "@threadlines/contracts";
+import { sourceControlHostLabel } from "@threadlines/shared/sourceControl";
 
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { ciRepositoryKey } from "./ciRoute.logic";
@@ -16,12 +17,25 @@ import { ciRepositoryKey } from "./ciRoute.logic";
 /** One computer's way to a repository. */
 export interface CiSource {
   readonly environmentId: EnvironmentId;
+  readonly provider: CiRepository["provider"];
   readonly repository: CiRepositoryRef;
 }
+
+/** What the text calls the host: "GitHub", "GitLab", "Codeberg". */
+export const ciHostName = ({
+  provider,
+  repository,
+}: Pick<CiSource, "provider" | "repository">): string =>
+  sourceControlHostLabel(provider, repository.host);
+
+/** Where to look when a run stopped before its first job. */
+export const ciRunSetup = (provider: CiRepository["provider"]): string =>
+  provider === "github" || provider === "gitea" ? "the workflow file" : "the pipeline's setup";
 
 /** A repository on the page, once however many computers have it. */
 export interface CiRepositoryEntry {
   readonly key: string;
+  readonly provider: CiRepository["provider"];
   readonly host: string;
   readonly repository: string;
   /** The computers that have it, in the order they are asked. */
@@ -36,10 +50,10 @@ export function mergeCiRepositories(
 ): CiRepositoryEntry[] {
   const byKey = new Map<string, CiRepositoryEntry & { readonly sources: CiSource[] }>();
   for (const { environmentId, repositories } of computers) {
-    for (const { projectId, host, repository } of repositories) {
+    for (const { projectId, provider, host, repository } of repositories) {
       const key = ciRepositoryKey({ host, repository });
-      const entry = byKey.get(key) ?? { key, host, repository, sources: [] };
-      entry.sources.push({ environmentId, repository: { projectId, host, repository } });
+      const entry = byKey.get(key) ?? { key, provider, host, repository, sources: [] };
+      entry.sources.push({ environmentId, provider, repository: { projectId, host, repository } });
       byKey.set(key, entry);
     }
   }
@@ -211,6 +225,18 @@ export function splitCiJobs({ run, jobs }: Pick<CiRunDetail, "run" | "jobs">): {
     passed: jobs.filter((job) => job.status === "success"),
   };
 }
+
+/** The job a check is of on Gitea and Forgejo, which name it "workflow / job (event)" and give no id. */
+export function ciJobOfCheck(jobs: readonly CiJob[], checkName: string): CiJob | undefined {
+  const name = checkName.replace(/ \([a-z_]+\)$/u, "");
+  const named = jobs.filter((job) => name.endsWith(` / ${job.name}`));
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/** Whether a job without steps has something to read: all it printed. Hosts keep that until it is over. */
+export const hasCiJobLog = (job: Pick<CiJob, "status" | "message" | "hasLog">): boolean =>
+  !isCiLive(job.status) &&
+  (job.hasLog === true || (isCiFailed(job.status) && job.message === undefined));
 
 export function ciFailedStep(job: Pick<CiJob, "steps">): CiStep | null {
   return job.steps.find((step) => isCiFailed(step.status)) ?? null;

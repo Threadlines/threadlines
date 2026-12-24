@@ -35,6 +35,16 @@ import {
 
 /** A second press this soon after the first is the same press: a double tap, or a held key. */
 const SAME_PRESS_MS = 600;
+const NEVER_RAN: ReadonlyMap<string, string> = new Map();
+
+/** How to make something here startable. */
+const HOW_TO_ADD: Partial<Record<CiRepositoryEntry["provider"], string>> = {
+  github: " Add a workflow_dispatch trigger to a workflow file.",
+  gitea: " Add a workflow_dispatch trigger to a workflow file.",
+  gitlab: " Add a .gitlab-ci.yml file.",
+  bitbucket: " Add a custom pipeline to bitbucket-pipelines.yml.",
+  "azure-devops": " Create or enable a pipeline in Azure DevOps.",
+};
 
 interface CiStart {
   readonly workflow: CiWorkflow;
@@ -62,8 +72,8 @@ export function CiWorkflowsPanel({
   readonly initialRepositoryKey: string | null;
   /** The run to start another one like: its workflow's form is open from the start. */
   readonly startWith: CiStartWith | null;
-  /** When each workflow last ran, by its id, as far as the page has read. */
-  readonly lastRunAt: ReadonlyMap<string, string>;
+  /** When each workflow last ran as far as the page has read, by repository and then by its id. */
+  readonly lastRunAt: ReadonlyMap<string, ReadonlyMap<string, string>>;
   /** `runId` is null when the host did not say which run it became. */
   readonly onStarted: (input: {
     readonly repository: CiRepositoryEntry;
@@ -107,7 +117,7 @@ export function CiWorkflowsPanel({
           key={repository.key}
           repository={repository}
           startWith={startWith?.repositoryKey === repository.key ? startWith : null}
-          lastRunAt={lastRunAt}
+          lastRunAt={lastRunAt.get(repository.key) ?? NEVER_RAN}
           onStarted={onStarted}
         />
       ) : null}
@@ -120,8 +130,9 @@ function RepositoryWorkflows({
   startWith,
   lastRunAt,
   onStarted,
-}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "startWith" | "lastRunAt" | "onStarted"> & {
+}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "startWith" | "onStarted"> & {
   readonly repository: CiRepositoryEntry;
+  readonly lastRunAt: ReadonlyMap<string, string>;
 }) {
   const queryClient = useQueryClient();
   const workflows = useQuery(ciWorkflowsQueryOptions(repository));
@@ -139,7 +150,9 @@ function RepositoryWorkflows({
     );
   }
   if (workflows.data === undefined) {
-    if (isCiSignInError(workflows.error)) return <CiSignIn error={workflows.error} />;
+    if (isCiSignInError(workflows.error)) {
+      return <CiSignIn error={workflows.error} provider={repository.provider} />;
+    }
     return (
       <Empty>
         <EmptyHeader>
@@ -158,7 +171,7 @@ function RepositoryWorkflows({
     return (
       <p className="py-3 text-sm text-muted-foreground">
         {access.canWrite
-          ? "No workflow here can run manually. Add a workflow_dispatch trigger to a workflow file."
+          ? `No workflow here can run manually.${HOW_TO_ADD[repository.provider] ?? ""}`
           : "You need write access to this repository to start its workflows."}
       </p>
     );

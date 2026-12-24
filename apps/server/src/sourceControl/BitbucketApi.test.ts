@@ -1347,6 +1347,54 @@ it.effect(
   },
 );
 
+it.effect("reads the end of a log from storage without taking the credentials there", () => {
+  const { execute, layer } = makeLayer({
+    response: (request) => {
+      if (request.url.endsWith("/log")) {
+        return new Response("", {
+          status: 307,
+          headers: { location: "https://storage.example/logs/1?signature=abc" },
+        });
+      }
+      if (request.url.endsWith("/plain")) {
+        return new Response("", { status: 302, headers: { location: "http://storage.example/" } });
+      }
+      if (request.url.endsWith("/expired")) {
+        return new Response("", {
+          status: 302,
+          headers: { location: "https://storage.example/x" },
+        });
+      }
+      if (request.url === "https://storage.example/x") {
+        return new Response("<Error>AKIA-key</Error>", { status: 403 });
+      }
+      if (request.url.endsWith("/whole")) return new Response("0123456789");
+      return new Response("the end", {
+        status: 206,
+        headers: { "content-range": "bytes 93-99/100" },
+      });
+    },
+  });
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    const read = (path: string) => bitbucket.readText({ path, maxBytes: 7 });
+
+    assert.deepStrictEqual(yield* read("/log"), { text: "the end", truncated: true });
+    const [first, second] = execute.mock.calls.map(([request]) => request.headers);
+    assert.isDefined(first?.["authorization"]);
+    assert.isUndefined(second?.["authorization"]);
+    assert.strictEqual(second?.["range"], "bytes=-7");
+
+    // A server that ignores the range sends everything, and only the end is kept.
+    assert.deepStrictEqual(yield* read("/whole"), { text: "3456789", truncated: true });
+
+    assert.include((yield* read("/plain").pipe(Effect.flip)).detail, "redirect");
+    const expired = yield* read("/expired").pipe(Effect.flip);
+    assert.isUndefined(expired.status);
+    assert.notInclude(expired.detail, "AKIA");
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect(
   "filters listPullRequests by source.repository.full_name only when both owner and repository are given",
   () => {
