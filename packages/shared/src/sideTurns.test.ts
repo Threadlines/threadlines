@@ -24,6 +24,18 @@ describe("answerHeadline", () => {
     expect(answerHeadline(text)).toBe(headline);
   });
 
+  it("reads a link to a path with brackets in it as its words", () => {
+    expect(answerHeadline("Fix [the page](routes/(app)/page.tsx) first.")).toBe(
+      "Fix the page first.",
+    );
+  });
+
+  // It runs on the server, over whatever an agent wrote. A pattern that starts
+  // over at every bracket needs many seconds for these and runs out of time.
+  it.each(["[", "[(](", "_"])("gets through a very long line of %s", (piece) => {
+    expect(answerHeadline(`a${piece.repeat(200_000)}b`).length).toBeLessThanOrEqual(301);
+  });
+
   it("cuts a long paragraph short", () => {
     const headline = answerHeadline("word ".repeat(200));
     expect(headline.length).toBeLessThanOrEqual(301);

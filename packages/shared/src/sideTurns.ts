@@ -22,8 +22,10 @@ import {
 /** One line of Markdown as plain words. */
 export const plainMarkdownLine = (line: string) =>
   line
-    .replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
-    .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
+    // Each class leaves out its own opening bracket, so a long line full of
+    // them is read once, not again from every bracket.
+    .replace(/!?\[([^[\]]+)\]\((?:[^()]|\([^()]*\))+\)/g, "$1")
+    .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|(?<!_)_+(?!\w)/g, "")
     .trim();
 
 /** Longer than any row shows, so a one-paragraph answer isn't kept twice. */
