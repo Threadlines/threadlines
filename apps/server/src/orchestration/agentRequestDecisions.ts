@@ -10,6 +10,7 @@ import {
   type OrchestrationAgentRequest,
   type OrchestrationCommand,
   type OrchestrationEvent,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationSideTurn,
   type OrchestrationSideTurnOutcome,
   type OrchestrationThread,
@@ -32,6 +33,7 @@ import {
   isRoomThread,
   isValidParticipantId,
   roomAgentKey,
+  sessionSlotParticipantId,
 } from "@threadlines/shared/threadParticipants";
 import {
   liveSideTurnForRequest,
@@ -270,6 +272,19 @@ export const sideAnswerReplyMessageId = (
 function missingAnswerReplyText(error: string | undefined): string {
   return error === undefined ? "(No answer came.)" : `(No answer came: ${error})`;
 }
+
+/** Why a request the previous server process had running ended. */
+export const RESTART_CUT_ERROR = "The server restarted before this finished.";
+/** The same for an accepted review that still waited for its turn. */
+const RESTART_CUT_WAITING_ERROR = "The server restarted before this review started.";
+
+/** A queued message telling an agent that a restart cut off the review it waits for. */
+export const isRestartNotice = (
+  queued: Pick<OrchestrationQueuedFollowUp, "requestId" | "text">,
+): boolean =>
+  queued.requestId !== undefined &&
+  (queued.text === missingAnswerReplyText(RESTART_CUT_ERROR) ||
+    queued.text === missingAnswerReplyText(RESTART_CUT_WAITING_ERROR));
 
 /**
  * An agent asks the user to bring in an agent the thread does not have, for
@@ -870,6 +885,52 @@ function replyEvents(
   ];
 }
 
+/** A side answer settled at startup, left running by the previous server process. */
+export interface RestartCut {
+  /** Continue after a restart is on, so a waiting caller may be told. */
+  readonly tellCaller: boolean;
+}
+
+/** Whether the end of a request's side answer goes to its caller as a message. */
+function repliesAsMessage(
+  thread: OrchestrationThread,
+  request: OrchestrationAgentRequest,
+): boolean {
+  const replyId = sideAnswerReplyMessageId(request);
+  return (
+    (request.kind === "invite" || request.replyAsMessage === true) &&
+    request.chainEpoch === thread.agentRequests.chainEpoch &&
+    isPresent(thread, request.from) &&
+    !thread.messages.some((message) => message.id === replyId)
+  );
+}
+
+/**
+ * Whether a caller is told that a restart cut its request off. Only one whose
+ * turn was over: nothing else would wake it. A turn the restart cut off too is
+ * continued or noted as stopped on its own (`thread.restart.continue`). An
+ * archived thread stays quiet, and one set to move goes without waiting for
+ * another turn. Startup settles the session after the side answers, so
+ * `thread` still shows who was working.
+ */
+function hearsOfRestart(
+  thread: OrchestrationThread,
+  caller: RoomAgentRef,
+  restart: RestartCut,
+): boolean {
+  const session = thread.session;
+  const working =
+    (session?.status === "running" || session?.status === "starting") &&
+    sessionSlotParticipantId(session) === caller.participantId;
+  return (
+    restart.tellCaller &&
+    !working &&
+    thread.archivedAt === null &&
+    (thread.pendingMove ?? null) === null &&
+    (thread.move ?? null) === null
+  );
+}
+
 /** An ask, review or invite settles with its side answer, in the same step. */
 export function settleAgentRequestForSideTurn(
   thread: OrchestrationThread,
@@ -880,8 +941,7 @@ export function settleAgentRequestForSideTurn(
   base: EventBase,
   settledAt: string,
   error?: string,
-  /** Left running by the previous server process: nobody is followed up. */
-  fromPreviousProcess = false,
+  restart?: RestartCut,
 ): ReadonlyArray<PlannedEvent> {
   const request =
     sideTurn.requestId === undefined ? undefined : findOpenRequest(thread, sideTurn.requestId);
@@ -902,22 +962,19 @@ export function settleAgentRequestForSideTurn(
   // hand-off's reply, unless Stop came since or it left. A failure (a crash
   // included) comes back too, so a caller told to expect an answer is not
   // left waiting for one. One asked to stop does not, even if its answer
-  // landed first, and neither does one a restart cut off.
-  const replyId = sideAnswerReplyMessageId(request);
+  // landed first.
   if (
-    (request.kind !== "invite" && request.replyAsMessage !== true) ||
+    !repliesAsMessage(thread, request) ||
     sideTurn.status === "cancelling" ||
-    fromPreviousProcess ||
-    request.chainEpoch !== thread.agentRequests.chainEpoch ||
-    !isPresent(thread, request.from) ||
-    thread.messages.some((message) => message.id === replyId)
+    (restart !== undefined && !hearsOfRestart(thread, request.from, restart))
   ) {
     return [settled];
   }
   const text =
     mapped === "answered" ? sideAnswerReplyText(answer?.text) : missingAnswerReplyText(error);
+  // A restart cut off the rest of the batch too, so none is pending.
   const pending =
-    request.batchId === undefined
+    request.batchId === undefined || restart !== undefined
       ? 0
       : thread.agentRequests.open.filter(
           (other) => other.requestId !== request.requestId && other.batchId === request.batchId,
@@ -929,7 +986,10 @@ export function settleAgentRequestForSideTurn(
         ? "One other review is still pending."
         : pending + " other reviews are still pending.")
     : text;
-  return [settled, ...replyEvents(base, thread, request, replyId, reply, settledAt)];
+  return [
+    settled,
+    ...replyEvents(base, thread, request, sideAnswerReplyMessageId(request), reply, settledAt),
+  ];
 }
 
 /**
@@ -938,14 +998,14 @@ export function settleAgentRequestForSideTurn(
  * stopped, voice came on, its caller left) is cancelled with the reason, and
  * the next one gets the turn. After a restart none starts, since the previous
  * process's runtimes are gone and nothing is listening yet; they fail with
- * the reason, like the review that was running.
+ * the reason, and their callers hear it, like the review that was running.
  */
 export function startQueuedInvite(
   thread: OrchestrationThread,
   settledSideTurnId: SideTurnId,
   base: EventBase,
   createdAt: string,
-  fromPreviousProcess: boolean,
+  restart?: RestartCut,
 ): ReadonlyArray<PlannedEvent> {
   const queued = thread.agentRequests.open.filter(
     (request) => request.kind === "invite" && request.status === "queued",
@@ -958,17 +1018,21 @@ export function startQueuedInvite(
     .filter((sideTurn) => sideTurn.sideTurnId !== settledSideTurnId)
     .map((sideTurn) => sideTurn.participantId);
   for (const request of queued) {
-    if (fromPreviousProcess) {
-      events.push(
-        settledEvent(
-          base,
-          thread,
-          request,
-          "failed",
-          createdAt,
-          "The server restarted before this review started.",
-        ),
-      );
+    if (restart !== undefined) {
+      const error = RESTART_CUT_WAITING_ERROR;
+      events.push(settledEvent(base, thread, request, "failed", createdAt, error));
+      if (repliesAsMessage(thread, request) && hearsOfRestart(thread, request.from, restart)) {
+        events.push(
+          ...replyEvents(
+            base,
+            thread,
+            request,
+            sideAnswerReplyMessageId(request),
+            missingAnswerReplyText(error),
+            createdAt,
+          ),
+        );
+      }
       continue;
     }
     const guest = thread.participants.find(

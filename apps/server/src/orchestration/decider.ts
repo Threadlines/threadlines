@@ -3408,6 +3408,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               },
             ]
           : [];
+      const restart =
+        command.fromPreviousProcess === true
+          ? { tellCaller: command.continueAfterRestart === true }
+          : undefined;
       // An agent's ask or review settles with its answer, in the same step.
       const settleRequest = settleAgentRequestForSideTurn(
         thread,
@@ -3417,7 +3421,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         eventBase,
         command.createdAt,
         error,
-        command.fromPreviousProcess === true,
+        restart,
       );
       // An invite the user accepted while this answer ran starts its review now.
       const nextInvite = startQueuedInvite(
@@ -3425,7 +3429,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.sideTurnId,
         eventBase,
         command.createdAt,
-        command.fromPreviousProcess === true,
+        restart,
       );
       return [
         ...closeAnswer,

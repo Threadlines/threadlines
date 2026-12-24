@@ -791,7 +791,7 @@ export default function Sidebar() {
   const setInboxWrappedOpen = useUiStateStore((store) => store.setInboxWrappedOpen);
   const navigate = useNavigate();
   const selectedDestination = useSelectedDestination();
-  // Experimental: the list sorted by whose turn it is, in place of the inbox.
+  // The list sorted by whose turn it is, in place of the inbox.
   const sortsByTurn = useSettings((s) => s.enableYourTurnSidebar);
   const sidebarGroupingSetting = useSettings((s) => s.sidebarGrouping);
   const inboxSort = useSettings((s) => s.inboxSort);

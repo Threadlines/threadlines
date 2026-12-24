@@ -19,6 +19,8 @@
 import "../styles/window-parts.css";
 
 import AgentMark from "./AgentMark.astro";
+import AppComposer from "./AppComposer.astro";
+import { appIcon } from "../lib/appIcons";
 import {
   HERO_COMPOSER_PLACEHOLDER,
   HERO_FIRST_THEME,
@@ -72,16 +74,11 @@ const icon = {
   usage: `<path d="M5 20V10M12 20V4M19 20v-7"/>`,
   settings: `<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.2 6.5l2.6 1.5M17.2 16l2.6 1.5M4.2 17.5 6.8 16M17.2 8l2.6-1.5"/>`,
   search: `<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>`,
-  chevron: `<path d="m9 6 6 6-6 6"/>`,
   menu: `<path d="M4 7h16M4 12h16M4 17h16"/>`,
-  send: `<path d="M12 19V5M6 11l6-6 6 6"/>`,
   sidebar: `<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/>`,
   back: `<path d="m15 6-6 6 6 6"/>`,
   fwd: `<path d="m9 6 6 6-6 6"/>`,
   eye: `<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>`,
-  sliders: `<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>`,
-  lock: `<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>`,
-  hammer: `<path d="m14 6 4 4-9.5 9.5a2.1 2.1 0 0 1-3-3z"/><path d="m13 3 8 8-2 2-8-8z"/>`,
 } as const;
 const svg = (name: keyof typeof icon) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon[name]}</svg>`;
@@ -150,55 +147,46 @@ const svg = (name: keyof typeof icon) =>
             <p class="hw-user">Some customers get charged twice at checkout. Find out why.</p>
             <div class="hw-turn">
               <p class="hw-who"><span class="hw-mark"><AgentMark slug="claude-code" /></span><b>Opus 5.5</b><span class="hw-dim">· High</span></p>
-              <p class="hw-tool"><Fragment set:html={svg("chevron")} />Read 3 files <span class="hw-dim">· tests passed</span></p>
-              <p>Double clicks are blocked and the checkout tests pass. I can't reproduce it yet.</p>
-              <p class="hw-meta">Worked for 1m 15s · <span class="hw-ok">checks passed</span></p>
+              <div class="hw-steps">
+                <p class="hw-step"><Fragment set:html={appIcon("right")} /><span>Read 3 files · tests passed</span></p>
+              </div>
+              <p class="hw-end">Double clicks are blocked and the checkout tests pass. I can't reproduce it yet.</p>
+              <p class="hw-meta">Worked for 1m 15s <span>·</span> <span class="hw-ok">checks passed</span></p>
             </div>
             <p class="hw-user">I added Sol. Ask it to take a look.</p>
             <div class="hw-turn">
               <p class="hw-who"><span class="hw-mark"><AgentMark slug="claude-code" /></span><b>Opus 5.5</b><span class="hw-dim">· High</span></p>
-              <p class="hw-meta">to GPT-6.1-Sol · question on the side</p>
-              <p>Checkout tests pass. What could still cause two charges?</p>
-              <div class="hw-side">
-                <p class="hw-who"><span class="hw-mark hw-mark-codex"><AgentMark slug="codex" /></span><b>GPT-6.1-Sol</b><span class="hw-dim">· on the side</span></p>
-                <p>The payment succeeds, the reply times out, and retry.ts has no idempotency key.</p>
+              <div class="hw-steps">
+                <p class="hw-step"><Fragment set:html={appIcon("ask")} /><span><b>Asked GPT-6.1-Sol</b> · What could still cause two charges?</span></p>
+                <div class="hw-side">
+                  <span class="hw-mark hw-mark-codex"><AgentMark slug="codex" /></span><b>GPT-6.1-Sol</b><span class="hw-dim">· High</span>
+                  <span class="hw-side-text">Payment succeeds, reply times out, and retry.ts charges again.</span>
+                  <span class="hw-side-time">12s</span><Fragment set:html={appIcon("right")} />
+                </div>
+                <p class="hw-step"><Fragment set:html={svg("eye")} /><span>Read retry.ts</span></p>
               </div>
-              <p class="hw-tool"><Fragment set:html={svg("eye")} />Read retry.ts</p>
-              <p class="hw-meta"><span class="hw-working-dots"><i></i><i></i><i></i></span>Working · 5s</p>
+              <p class="hw-end hw-meta"><span class="hw-working-dots"><i></i><i></i><i></i></span>Working · 5s</p>
             </div>
           </div>
-          <div class="hw-composer" data-zone="composer">
-            <p class="hw-ask">
-              {
-                themes.map((theme) =>
-                  theme.ask === null ? (
-                    <span class="hw-for" data-for={theme.id}>
-                      <span class="hw-caret" />
-                      <span class="hw-placeholder">{HERO_COMPOSER_PLACEHOLDER}</span>
-                    </span>
-                  ) : (
-                    <span class="hw-for" data-for={theme.id}>
-                      {theme.ask}
-                      <span class="hw-caret" />
-                    </span>
-                  ),
-                )
-              }
-              <!-- The strip's "Yours" tile types here (scripts/heroWindow.ts). -->
-              <span class="hw-yours"><span class="hw-yours-text"></span><span class="hw-caret"></span></span>
-            </p>
-            <div class="hw-chips">
-              <span class="hw-chip"
-                ><span class="hw-mark"><AgentMark slug="claude-code" /></span><span class="hw-mark hw-mark-codex"
-                  ><AgentMark slug="codex" /></span
-                >Opus 5.5</span
-              >
-              <span class="hw-chip hw-chip-more"><Fragment set:html={svg("sliders")} />High</span>
-              <span class="hw-chip hw-chip-more"><Fragment set:html={svg("hammer")} />Build</span>
-              <span class="hw-chip hw-chip-more hw-chip-last"><Fragment set:html={svg("lock")} />Full access</span>
-              <span class="hw-send"><Fragment set:html={svg("send")} /></span>
-            </div>
-          </div>
+          <AppComposer zone="composer">
+            {
+              themes.map((theme) =>
+                theme.ask === null ? (
+                  <span class="hw-for" data-for={theme.id}>
+                    <span class="hw-caret" />
+                    <span class="hw-placeholder">{HERO_COMPOSER_PLACEHOLDER}</span>
+                  </span>
+                ) : (
+                  <span class="hw-for" data-for={theme.id}>
+                    {theme.ask}
+                    <span class="hw-caret" />
+                  </span>
+                ),
+              )
+            }
+            <!-- The strip's "Yours" tile types here (scripts/heroWindow.ts). -->
+            <span class="hw-yours"><span class="hw-yours-text"></span><span class="hw-caret"></span></span>
+          </AppComposer>
         </div>
       </main>
     </div>
@@ -484,6 +472,7 @@ const svg = (name: keyof typeof icon) =>
   /* Both sides of the seam. */
   .hw,
   .hw-plain {
+    --hw-small: 13px;
     color: var(--hw-foreground, var(--fg));
     font-family: var(--hw-sans, var(--font-sans));
     font-size: 14px;
@@ -539,23 +528,15 @@ const svg = (name: keyof typeof icon) =>
 
   /* Surfaces are solid until the art draws its first frame; then the frame tints them. */
   .hw-glass,
-  .hw-composer,
+  .hw :global(.hw-composer),
   .hw-main {
     transition: background-color 240ms var(--ease);
   }
 
   .hw[data-art="live"] .hw-glass,
   .hw[data-art="live"] .hw-main,
-  .hw[data-art="live"] .hw-composer {
+  .hw[data-art="live"] :global(.hw-composer) {
     background-color: transparent;
-  }
-
-  .hw-ok {
-    color: var(--hw-success-foreground);
-  }
-
-  .hw-bad {
-    color: var(--hw-destructive);
   }
 
   /* Title bar */
@@ -816,66 +797,9 @@ const svg = (name: keyof typeof icon) =>
     mask-image: linear-gradient(to bottom, transparent, #000 40px);
   }
 
-  .hw-thread p {
-    margin: 0;
-  }
-
-  .hw-user {
-    align-self: flex-end;
-    max-width: 82%;
-    padding: 9px 14px;
-    border-radius: 14px;
-    background: var(--hw-secondary);
-    color: var(--hw-secondary-foreground);
-  }
-
-  .hw-turn {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    padding-left: 22px;
-    position: relative;
-  }
-
-  .hw-turn > .hw-who {
-    margin-left: -22px;
-  }
-
-  .hw-tool {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--hw-muted-foreground);
-  }
-
-  .hw-tool :global(svg) {
-    width: 14px;
-    height: 14px;
-  }
-
-  .hw-side {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    margin: 4px 0 2px;
-    padding: 10px 14px;
-    border-radius: 12px;
-    box-shadow: inset 0 0 0 1px var(--hw-border);
-  }
-
-  /* Composer */
-  .hw-composer {
-    flex: none;
-    padding: 14px 14px 12px 16px;
-    border-radius: 16px;
-    background-color: var(--hw-card);
-    color: var(--hw-card-foreground);
-    box-shadow: inset 0 0 0 1px var(--hw-border);
-  }
-
-  .hw-ask {
-    margin: 0;
-    min-height: 44px;
+  /* Default types no draft, so its send button is dimmed, as in the app. */
+  :global(html[data-hero-theme="default"]) :is(.hw, .hw-plain):not([data-yours]) :global(.hw-send) {
+    opacity: 0.3;
   }
 
   .hw-caret {
@@ -885,45 +809,6 @@ const svg = (name: keyof typeof icon) =>
     margin-left: 2px;
     vertical-align: -0.2em;
     background: var(--hw-primary-readable);
-  }
-
-  .hw-chips {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    color: var(--hw-muted-foreground);
-    white-space: nowrap;
-  }
-
-  .hw-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .hw-chip > .hw-mark + .hw-mark {
-    margin-left: -9px;
-  }
-
-  .hw-chip :global(svg) {
-    width: 15px;
-    height: 15px;
-  }
-
-  .hw-send {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    margin-left: auto;
-    border-radius: 50%;
-    background: var(--hw-primary);
-    color: var(--hw-primary-foreground);
-  }
-
-  .hw-send :global(svg) {
-    width: 17px;
-    height: 17px;
   }
 
   /* One theme's words show at a time: the page's data-hero-theme picks (heroThemeCss). */
@@ -939,10 +824,6 @@ const svg = (name: keyof typeof icon) =>
 
     .hw-list,
     .hw-tb-icons {
-      display: none;
-    }
-
-    .hw-chip-last {
       display: none;
     }
   }
@@ -997,10 +878,6 @@ const svg = (name: keyof typeof icon) =>
 
     .hw-user {
       max-width: 90%;
-    }
-
-    .hw-chip-more {
-      display: none;
     }
   }
 
@@ -1181,7 +1058,7 @@ const svg = (name: keyof typeof icon) =>
   }
 
   .hw-tile-mini i + i {
-    background: #1b1c1f;
+    background: oklch(0.228 0 0);
   }
 
   /* A title bar and a line of text in each half. */
@@ -1249,7 +1126,7 @@ const svg = (name: keyof typeof icon) =>
     display: none;
   }
 
-  :is(.hw, .hw-plain)[data-yours] .hw-ask :global(.hw-for) {
+  :is(.hw, .hw-plain)[data-yours] :global(.hw-ask .hw-for) {
     display: none !important;
   }
 

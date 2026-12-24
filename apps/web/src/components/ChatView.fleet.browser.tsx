@@ -2068,7 +2068,7 @@ describe("ChatView (full app): Fleet and computer links", () => {
     }
   });
 
-  it("parts each section of the experimental sidebar by computer", async () => {
+  it("parts each section of the Your turn list by computer", async () => {
     const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
     const asks = "thread-windows-asks" as ThreadId;
     const quiet = "thread-windows-quiet-turn" as ThreadId;
@@ -2157,7 +2157,7 @@ describe("ChatView (full app): Fleet and computer links", () => {
     }
   });
 
-  it("counts a request to start a thread under Your turn in the experimental sidebar", async () => {
+  it("counts a request to start a thread under Your turn in the Your turn list", async () => {
     const windowsLinks = fakeComputerLinksClient();
     const mounted = await mountChatView({
       viewport: WIDE_FOOTER_VIEWPORT,

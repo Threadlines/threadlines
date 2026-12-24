@@ -17,6 +17,7 @@ import {
   matchCodexExecCommand,
   parseCodexExecAgentId,
   readCodexExecFinalMessage,
+  readCodexExecPrompt,
   readCodexExecRolloutHead,
   readCodexExecRolloutLines,
   readCodexExecTurnContext,
@@ -115,6 +116,12 @@ describe("matchCodexExecCommand", () => {
     assert.deepEqual(matchCodexExecCommand(`codex exec --effort=xhigh < prompt.md`), {
       reasoningEffort: "xhigh",
     });
+    // Words the shell still has to read are not the prompt.
+    for (const prompt of ['"$(cat /tmp/prompt.txt)"', "- <<'EOF'\nReview the diff.\nEOF"]) {
+      assert.deepEqual(matchCodexExecCommand(`codex exec -m gpt-5.6-sol ${prompt}`), {
+        model: "gpt-5.6-sol",
+      });
+    }
   });
 
   it("rejects commands that only mention codex exec", () => {
@@ -159,6 +166,26 @@ describe("readCodexExecRolloutHead", () => {
       null,
     );
     assert.equal(readCodexExecRolloutHead("not json"), null);
+  });
+});
+
+describe("readCodexExecPrompt", () => {
+  it("reads the prompt from both record shapes, and nothing before codex writes it", () => {
+    const head = [
+      sessionMeta({ sessionId: SESSION_A, cwd: "/tmp/work" }),
+      turnContext("gpt-5.6-sol", "medium"),
+    ];
+    const prompt = "Review the diff.\nReport bugs.";
+    assert.equal(readCodexExecPrompt(head), null);
+    for (const payload of [
+      { type: "user_message", message: prompt },
+      {
+        type: "item_completed",
+        item: { type: "UserMessage", content: [{ type: "text", text: prompt }] },
+      },
+    ]) {
+      assert.equal(readCodexExecPrompt([...head, line({ type: "event_msg", payload })]), prompt);
+    }
   });
 });
 

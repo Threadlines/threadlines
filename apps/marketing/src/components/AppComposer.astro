@@ -1,0 +1,49 @@
+---
+/**
+ * The app's message box, as the app draws it (apps/web, ChatComposer): the
+ * message, then one row of controls. The hero window and the Rooms panel both
+ * use this one, so the site never shows two different boxes. Its look is in
+ * styles/window-parts.css.
+ *
+ * `.hw-chip-agent` is the part the hero swaps while an agent is hovered
+ * (scripts/threads/hero.ts).
+ */
+import "../styles/window-parts.css";
+
+import AgentMark from "./AgentMark.astro";
+import { appIcon } from "../lib/appIcons";
+
+interface Props {
+  /** Nothing typed yet: the send button is dimmed, as in the app. */
+  empty?: boolean;
+  /** Marks the box as one of the hero's glass zones. */
+  zone?: string;
+}
+
+const { empty = false, zone } = Astro.props;
+---
+
+<div class:list={["hw-composer", { "is-empty": empty }]} data-zone={zone}>
+  <p class="hw-ask"><slot /></p>
+  <div class="hw-chips">
+    <span class="hw-plus" set:html={appIcon("plus")} />
+    <span class="hw-chip"
+      ><span class="hw-chip-agent"
+        ><span class="hw-mark"><AgentMark slug="claude-code" /></span><span class="hw-mark hw-mark-codex"
+          ><AgentMark slug="codex" /></span
+        >Opus 5.5</span
+      ><span class="hw-chip-effort">· High</span><Fragment set:html={appIcon("down")} /></span
+    >
+    <span class="hw-chip hw-chip-more"><Fragment set:html={appIcon("hammer")} />Build</span>
+    <span class="hw-chip hw-chip-more hw-chip-access"
+      ><Fragment set:html={appIcon("unlock")} />Full access<Fragment set:html={appIcon("down")} /></span
+    >
+    <span class="hw-chips-end">
+      <span class="hw-mic"><Fragment set:html={appIcon("mic")} /><Fragment set:html={appIcon("down")} /></span>
+      <svg class="hw-ring" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.75" aria-hidden="true"
+        ><circle cx="12" cy="12" r="9.5"></circle></svg
+      >
+      <span class="hw-send" set:html={appIcon("send")} />
+    </span>
+  </div>
+</div>

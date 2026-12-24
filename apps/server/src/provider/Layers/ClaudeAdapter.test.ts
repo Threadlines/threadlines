@@ -13683,28 +13683,22 @@ describe("ClaudeAdapterLive", () => {
               "Pass -m",
             );
 
-            // Foreground Bash calls exceeding the 10-minute foreground ceiling are denied,
+            // A foreground wait past 10 minutes is shortened, without approving the command,
             // while run_in_background: true keeps the 24-day ceiling for dev servers.
             const hugeForegroundTimeout = (yield* Effect.promise(() =>
               bashEntry!.hooks[0]!(
                 {
                   tool_name: "Bash",
-                  tool_input: { command: "sleep 3600", timeout: 3_600_000 },
+                  tool_input: { command: "pnpm test", timeout: 3_600_000, description: "Test" },
                 } as never,
                 undefined,
                 { signal: new AbortController().signal },
               ),
-            )) as {
-              hookSpecificOutput?: {
-                permissionDecision?: string;
-                permissionDecisionReason?: string;
-              };
-            };
-            assert.equal(hugeForegroundTimeout.hookSpecificOutput?.permissionDecision, "deny");
-            assert.include(
-              hugeForegroundTimeout.hookSpecificOutput?.permissionDecisionReason ?? "",
-              "run_in_background: true",
-            );
+            )) as { hookSpecificOutput?: unknown };
+            assert.deepEqual(hugeForegroundTimeout.hookSpecificOutput, {
+              hookEventName: "PreToolUse",
+              updatedInput: { command: "pnpm test", timeout: 600_000, description: "Test" },
+            });
 
             const backgroundDevServer = (yield* Effect.promise(() =>
               bashEntry!.hooks[0]!(
@@ -13779,6 +13773,23 @@ describe("ClaudeAdapterLive", () => {
           });
         yield* start("dev", { command: "pnpm dev", run_in_background: true });
         yield* start("tests", { command: "pnpm test", timeout: LIMIT_MS });
+        /** Commands too short to be reported as tasks. */
+        const quickCommands = (count: number) =>
+          Effect.promise(() =>
+            Promise.all(
+              Array.from({ length: count }, (_, index) =>
+                allow(
+                  {
+                    tool_name: "Bash",
+                    tool_use_id: `call-quick-${index}`,
+                    tool_input: { command: "git status" },
+                  } as never,
+                  undefined,
+                  { signal: new AbortController().signal },
+                ),
+              ),
+            ),
+          );
         const move = emit({
           subtype: "task_updated",
           task_id: "tests",
@@ -13797,7 +13808,7 @@ describe("ClaudeAdapterLive", () => {
           assert.notEqual(sent.shouldQuery, false);
           return sent.text ?? "";
         });
-        return { move, pass, note };
+        return { move, pass, note, quickCommands };
       });
 
     it.effect("gives a command that moved to the background an hour, then tells the agent", () => {
@@ -13883,8 +13894,33 @@ describe("ClaudeAdapterLive", () => {
       );
     });
 
-    it.effect("stops a command that never left the foreground shortly after its own limit", () => {
+    it.effect("moves a command Claude Code left in the foreground, then gives it an hour", () => {
       const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { move, pass, quickCommands } = yield* runningCommands(harness);
+        yield* quickCommands(200);
+        yield* pass(LIMIT_MS + 29_000);
+        assert.deepEqual(harness.query.backgroundTasksCalls, []);
+
+        yield* pass("1 second");
+        assert.deepEqual(harness.query.backgroundTasksCalls, ["call-tests"]);
+        // Claude Code's report of the move arrives after its answer.
+        yield* move;
+        yield* pass("59 minutes");
+        assert.deepEqual(harness.query.stopTaskCalls, []);
+
+        yield* pass("1 minute");
+        assert.deepEqual(harness.query.stopTaskCalls, ["tests"]);
+        assert.deepEqual(harness.query.backgroundTasksCalls, ["call-tests"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("stops a command that can't be moved shortly after its own limit", () => {
+      const harness = makeHarness({ environment });
+      Object.assign(harness.query, { backgroundTasks: async () => false });
       return Effect.gen(function* () {
         const { pass, note } = yield* runningCommands(harness);
         yield* pass(LIMIT_MS + 29_000);
@@ -15535,7 +15571,12 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
     return { codexHome, cleanup: () => rmSync(codexHome, { recursive: true, force: true }) };
   }
 
-  function seedRollout(codexHome: string, cwd: string): void {
+  type SubagentMetadata = Extract<
+    ProviderRuntimeEvent,
+    { type: "subagent.metadata.updated" }
+  >["payload"];
+
+  function seedRollout(codexHome: string, cwd: string): string {
     const now = new Date();
     const directory = path.join(
       codexHome,
@@ -15545,8 +15586,9 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
       String(now.getDate()).padStart(2, "0"),
     );
     mkdirSync(directory, { recursive: true });
+    const rolloutPath = path.join(directory, `rollout-now-${CODEX_SESSION_ID}.jsonl`);
     writeFileSync(
-      path.join(directory, `rollout-now-${CODEX_SESSION_ID}.jsonl`),
+      rolloutPath,
       [
         JSON.stringify({
           // A just-started run's recorded start time; the correlation gate
@@ -15571,6 +15613,7 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
         "",
       ].join("\n"),
     );
+    return rolloutPath;
   }
 
   function emitBashToolUse(
@@ -15723,7 +15766,6 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
         agentThreadId: `codex-exec:${CODEX_SESSION_ID}`,
         transcriptAgentId: `codex-exec:${CODEX_SESSION_ID}`,
         agentProvider: ProviderDriverKind.make("codex"),
-        status: "running",
         model: "gpt-5.6-sol",
         resolvedModel: "gpt-5.6-sol",
         modelSource: "provider",
@@ -15810,6 +15852,64 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
       }).pipe(Effect.provide(fixture.harness.layer), Effect.ensuring(Effect.sync(fixture.cleanup)));
     },
   );
+
+  it.effect("learns what an undescribed codex exec run was asked from its rollout", () => {
+    const fixture = makeCodexExecHarness();
+    // Codex creates the rollout first and writes the prompt a moment later.
+    const rolloutPath = seedRollout(fixture.codexHome, fixture.cwd);
+    const command = `codex exec "$(cat /tmp/prompt.txt)" < /dev/null`;
+    const prompt = "Review the last commit on this branch.\nReport bugs.";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const metadata = yield* Queue.unbounded<SubagentMetadata>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) =>
+          event.type === "subagent.metadata.updated"
+            ? Queue.offer(metadata, event.payload)
+            : Effect.void,
+        ),
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        cwd: fixture.cwd,
+        runtimeMode: "full-access",
+      });
+      emitBashToolUse(fixture.harness, { toolUseId: "tool-codex-exec", command });
+      fixture.harness.query.emit({
+        type: "system",
+        subtype: "task_started",
+        task_id: "task-codex-exec",
+        // What the SDK sends when the call gave no description.
+        description: command,
+        task_type: "local_bash",
+        tool_use_id: "tool-codex-exec",
+        session_id: "sdk-session-codex-exec",
+        uuid: "task-codex-exec-started",
+      } as unknown as SDKMessage);
+
+      const started = yield* Queue.take(metadata);
+      assert.equal(started.agentRole, "codex");
+      assert.equal(started.objective, undefined);
+
+      yield* TestClock.adjust("1 second");
+      const linked = yield* Queue.take(metadata);
+      assert.equal(linked.agentThreadId, `codex-exec:${CODEX_SESSION_ID}`);
+      assert.equal(linked.objective, undefined);
+
+      appendFileSync(
+        rolloutPath,
+        `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: prompt } })}\n`,
+      );
+      yield* TestClock.adjust("2 seconds");
+      assert.deepEqual(yield* Queue.take(metadata), {
+        callId: "tool-codex-exec",
+        objective: prompt,
+      });
+    }).pipe(Effect.provide(fixture.harness.layer), Effect.ensuring(Effect.sync(fixture.cleanup)));
+  });
 
   it.effect("leaves ordinary background commands alone", () => {
     const fixture = makeCodexExecHarness();
