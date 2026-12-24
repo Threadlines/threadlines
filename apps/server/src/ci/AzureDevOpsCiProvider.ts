@@ -16,7 +16,6 @@ import {
   AzureDevOpsCli,
   type AzureDevOpsCliError,
   type AzureDevOpsInvokeInput,
-  isSafeForAzCommand,
 } from "../sourceControl/AzureDevOpsCli.ts";
 import {
   type AzureJob,
@@ -266,15 +265,6 @@ export const make = Effect.fn("makeAzureDevOpsCiProvider")(function* () {
     organization: string,
     input: InvokeInput,
   ) {
-    // Branches, files and searches: whoever can push a branch picks its name.
-    if (!Object.values(input.queryParameters ?? {}).every((value) => isSafeForAzCommand(value))) {
-      return yield* new CiProviderError({
-        operation,
-        reason: "failed",
-        detail:
-          "The Azure CLI on Windows can't use a name with \" or % in it. Open this on Azure DevOps instead.",
-      });
-    }
     yield* note(repository);
     return yield* azure
       .invoke({
@@ -306,7 +296,6 @@ export const make = Effect.fn("makeAzureDevOpsCiProvider")(function* () {
     repository: CiProviderRepository,
     parts: ReadonlyArray<string>,
   ) {
-    if (!isSafeForAzCommand(parts.at(-1) ?? "")) return [];
     yield* note(repository);
     const output = yield* azure
       .execute({
@@ -676,8 +665,6 @@ export const make = Effect.fn("makeAzureDevOpsCiProvider")(function* () {
     branch: string,
     path: string,
   ) {
-    // One pipeline's odd file name must not hide the others.
-    if (!isSafeForAzCommand(path)) return null;
     const key = JSON.stringify([target.id, branch, path]);
     const known = files.get(key, yield* Clock.currentTimeMillis);
     if (known !== undefined) return known;

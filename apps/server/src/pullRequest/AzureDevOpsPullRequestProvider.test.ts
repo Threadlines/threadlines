@@ -214,7 +214,7 @@ describe("AzureDevOpsPullRequestProvider.runAction", () => {
 });
 
 describe("AzureDevOpsPullRequestProvider.updateChangeRequest", () => {
-  it.effect("keeps the new words in one argument, so a leading dash is not read as a flag", () =>
+  it.effect("hands over the new words as text, so none of them is read as a flag or a file", () =>
     Effect.gen(function* () {
       mockExecute.mockReturnValue(Effect.succeed(processOutput("")));
       const provider = yield* AzureDevOpsPullRequestProvider.make();
@@ -222,22 +222,29 @@ describe("AzureDevOpsPullRequestProvider.updateChangeRequest", () => {
       yield* provider.updateChangeRequest({
         ...repository,
         number: 7,
-        body: "- Tidies the toolbox",
+        title: "@tools/box: tidy",
+        body: "- Tidies the toolbox\n- Oils the hinges",
       });
 
-      assert.deepStrictEqual(calls()[0]?.args, [
-        "repos",
-        "pr",
-        "update",
-        "--detect",
-        "true",
-        "--id",
-        "7",
-        "--description=- Tidies the toolbox",
-        "--only-show-errors",
-        "--output",
-        "json",
-      ]);
+      assert.deepStrictEqual(calls()[0], {
+        cwd: repository.cwd,
+        args: [
+          "repos",
+          "pr",
+          "update",
+          "--detect",
+          "true",
+          "--id",
+          "7",
+          "--only-show-errors",
+          "--output",
+          "json",
+        ],
+        textArgs: {
+          "--title": "@tools/box: tidy",
+          "--description": "- Tidies the toolbox\n- Oils the hinges",
+        },
+      });
     }).pipe(Effect.provide(layer)),
   );
 });

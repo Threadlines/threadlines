@@ -101,6 +101,12 @@ export interface AzureDevOpsCliShape {
   readonly execute: (input: {
     readonly cwd: string;
     readonly args: ReadonlyArray<string>;
+    /**
+     * Words someone wrote, by flag, such as `{ "--title": title }`. Each goes in through a
+     * private file: on Windows a command line can't hold line breaks or long text, and
+     * `az` takes a value that starts with `@` for a file to read.
+     */
+    readonly textArgs?: Readonly<Record<string, string>>;
     readonly stdin?: string;
     readonly timeoutMs?: number;
     readonly maxOutputBytes?: number;
@@ -574,16 +580,6 @@ function validateTrustedAzureDevOpsUrl(
   return Effect.succeed(parsedUrl);
 }
 
-/**
- * `az` is a batch file on Windows, so cmd.exe reads its command line first. There a `"`
- * ends the quoted part, so what follows can run as a command, and `%NAME%` turns into that
- * variable's value. Neither can be escaped.
- */
-export const isSafeForAzCommand = (
-  value: string,
-  platform: NodeJS.Platform = process.platform,
-): boolean => platform !== "win32" || !/["%]/u.test(value);
-
 function encodeInvokeParamPairs(
   operation: string,
   kind: "route" | "query",
@@ -610,16 +606,6 @@ function encodeInvokeParamPairs(
         }),
       );
     }
-    // A route is part of the address, so its names are already encoded: "My%20Project".
-    const plain = kind === "route" ? value.replace(/%[0-9A-F]{2}/giu, "") : value;
-    if (!isSafeForAzCommand(plain)) {
-      return Effect.fail(
-        new AzureDevOpsCliError({
-          operation,
-          detail: `Azure CLI on Windows can't take " or % in the ${kind} parameter "${key}".`,
-        }),
-      );
-    }
     encoded.push(`${key}=${value}`);
   }
   return Effect.succeed(encoded);
@@ -637,12 +623,48 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
         .remove(dirToRemove, { recursive: true, force: true })
         .pipe(Effect.ignore);
     }
-    return Effect.promise(() => NodeFs.rm(dirToRemove, { recursive: true, force: true })).pipe(
+    return Effect.tryPromise(() => NodeFs.rm(dirToRemove, { recursive: true, force: true })).pipe(
       Effect.ignore,
     );
   };
 
-  const execute: AzureDevOpsCliShape["execute"] = (input) => {
+  /** Writes each text to a file only this user can read, there for as long as `use` runs. */
+  const withTextFiles = <A>(
+    texts: Readonly<Record<string, string>>,
+    use: (args: ReadonlyArray<string>) => Effect.Effect<A, AzureDevOpsCliError>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+        catch: (cause) =>
+          new AzureDevOpsCliError({
+            operation: "execute",
+            detail: "Could not create a temporary folder for Azure DevOps text.",
+            cause,
+          }),
+      }),
+      (folder) =>
+        Effect.forEach(Object.entries(texts), ([flag, text], index) => {
+          const textFile = NodePath.join(folder, `${index}.txt`);
+          return Effect.tryPromise({
+            try: () => NodeFs.writeFile(textFile, text, { encoding: "utf8", mode: 0o600 }),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: "execute",
+                detail: "Could not write Azure DevOps text to a temporary file.",
+                cause,
+              }),
+          }).pipe(Effect.as(`${flag}=@${textFile}`));
+        }).pipe(Effect.flatMap(use)),
+      cleanupTempDir,
+    );
+
+  const execute: AzureDevOpsCliShape["execute"] = ({ textArgs, ...input }) => {
+    if (textArgs !== undefined && Object.keys(textArgs).length > 0) {
+      return withTextFiles(textArgs, (args) =>
+        execute({ ...input, args: [...input.args, ...args] }),
+      );
+    }
     const jjEnv = jjBackingGitEnvSync(input.cwd);
     const hasJjEnv = Object.keys(jjEnv).length > 0;
     return process
@@ -1580,12 +1602,12 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           input.target?.refName ?? input.baseBranch,
           "--source-branch",
           SourceControlProvider.sourceBranch(input),
-          "--title",
-          input.title,
-          "--description",
-          `@${input.bodyFile}`,
+          // One argument: `az` swaps in the file's text before it looks for flags, and a
+          // description can start with a dash.
+          `--description=@${input.bodyFile}`,
           ...(input.draft ? ["--draft", "true"] : []),
         ],
+        textArgs: { "--title": input.title },
       }).pipe(Effect.asVoid),
     getDefaultBranch: (input) =>
       executeJson({

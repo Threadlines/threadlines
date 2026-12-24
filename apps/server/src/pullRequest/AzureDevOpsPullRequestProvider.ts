@@ -389,12 +389,14 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
     readonly operation: string;
     readonly cwd: string;
     readonly args: ReadonlyArray<string>;
+    readonly textArgs?: Readonly<Record<string, string>>;
     readonly timeoutMs?: number;
   }) =>
     azure
       .execute({
         cwd: input.cwd,
         args: [...input.args, "--only-show-errors", "--output", "json"],
+        ...(input.textArgs === undefined ? {} : { textArgs: input.textArgs }),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       })
       .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
@@ -1704,19 +1706,11 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       run({
         operation: "update",
         cwd: input.cwd,
-        args: [
-          "repos",
-          "pr",
-          "update",
-          ...detectArgs,
-          "--id",
-          String(input.number),
-          // One argument rather than a flag and a value beside it: a description
-          // usually opens with a bullet, and `az` reads a dash in the next argv
-          // slot as a flag of its own.
-          ...(input.title === undefined ? [] : [`--title=${input.title}`]),
-          ...(input.body === undefined ? [] : [`--description=${input.body}`]),
-        ],
+        args: ["repos", "pr", "update", ...detectArgs, "--id", String(input.number)],
+        textArgs: {
+          ...(input.title === undefined ? {} : { "--title": input.title }),
+          ...(input.body === undefined ? {} : { "--description": input.body }),
+        },
       }).pipe(Effect.asVoid),
 
     updateComment: (input) => {

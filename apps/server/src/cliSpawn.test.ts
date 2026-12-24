@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
 import { planCliSpawn, type CliSpawnFileSystem } from "./cliSpawn.ts";
@@ -100,7 +104,7 @@ describe("planCliSpawn", () => {
         [`${NODE_DIR}\\node.exe`]: "",
       }),
     ).toEqual({
-      command: `${NPM}\\codex.cmd --json-schema "{\\"a\\":\\"b c\\"}" "C:\\path with space\\\\"`,
+      command: `${NPM}\\codex.cmd --json-schema "{""a"":""b c""}" "C:\\path with space\\\\"`,
       args: [],
       options: { shell: true },
     });
@@ -115,11 +119,75 @@ describe("planCliSpawn", () => {
       [`${NPM}\\tool.cmd`]: "@echo off",
     });
     expect(result).toEqual({
-      command: `${NPM}\\tool.cmd "" "a\\\\\\\\\\"b" "a\\\\\\"" "a\\"\\\\" "${longBackslashes}"`,
+      command: `${NPM}\\tool.cmd "" "a\\\\\\\\""b" "a\\\\""" "a""\\\\" "${longBackslashes}"`,
       args: [],
       options: { shell: true },
     });
   });
+
+  it("lets cmd.exe run and fill in nothing from an argument for a batch file", () => {
+    const words = ['main"&calc&"', "%TOKEN%", "one\r\ntwo\nthree"];
+    expect(plan("az", words, { [`${NPM}\\az.cmd`]: "@echo off" }).command).toBe(
+      `${NPM}\\az.cmd "main""&calc&""" "%%cd:~,%TOKEN%%cd:~,%" "one two three"`,
+    );
+    const oddFolder = "C:\\tools,v=2\\az.cmd";
+    expect(plan(oddFolder, ["a=b,c"], { [oddFolder]: "@echo off" }).command).toBe(
+      `"${oddFolder}" "a=b,c"`,
+    );
+  });
+
+  // Real cmd.exe, a real batch file and a real program behind it.
+  it.skipIf(process.platform !== "win32")(
+    "hands a batch file's program each argument as given",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "threadlines-cmd-args-"));
+      try {
+        const folder = join(root, "100% of %TOKEN% & more");
+        mkdirSync(folder);
+        writeFileSync(
+          join(folder, "print.cjs"),
+          "console.log(JSON.stringify(process.argv.slice(2)))",
+        );
+        const batchFile = join(folder, "tool.cmd");
+        // The parentheses are the Azure CLI's own: cmd.exe reads the whole block first.
+        writeFileSync(
+          batchFile,
+          `@IF EXIST "%~dp0print.cjs" (\r\n  "${process.execPath}" "%~dp0print.cjs" %*\r\n)\r\n`,
+        );
+        const args = [
+          "plain",
+          "a=b,c",
+          "",
+          "two words",
+          'main"&echo ran&"',
+          'x" & echo ran & rem "',
+          "a|b>c<d^e(f)g!h!",
+          ")&echo ran",
+          "%TOKEN%",
+          "100%",
+          "%%TOKEN%%",
+          "%TOKEN:~0,2%",
+          "--title=%TOKEN%",
+          "My%20Project/%2E",
+          '{"a":"b c","d":["%TOKEN%"]}',
+          "C:\\folder with space\\",
+          'back\\\\"slash\\"',
+          "caf\u00e9 \u2713",
+          "last",
+        ];
+        const env = { ...process.env, TOKEN: "leaked" };
+        const launch = planCliSpawn(batchFile, [...args, "one\r\ntwo\nthree", "end"], env);
+        expect(launch.options).toEqual({ shell: true });
+        const result = spawnSync(launch.command, { ...launch.options, env, encoding: "utf8" });
+        expect({ stderr: result.stderr, args: JSON.parse(result.stdout) }).toEqual({
+          stderr: "",
+          args: [...args, "one two three", "end"],
+        });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("follows PATH order before PATHEXT order, as Windows does", () => {
     expect(
