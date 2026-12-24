@@ -35,6 +35,7 @@ import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as IpcChannels from "../ipc/channels.ts";
+import * as DesktopLaunchScripts from "../launchScripts/DesktopLaunchScripts.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import {
   SortedPrivateGitHubProvider,
@@ -442,6 +443,7 @@ const make = Effect.gen(function* () {
   const control = Option.getOrUndefined(yield* Effect.serviceOption(DesktopControlServer));
   const config = yield* DesktopConfig.DesktopConfig;
   const backendManager = yield* DesktopBackendManager.DesktopBackendManager;
+  const launchScripts = yield* DesktopLaunchScripts.DesktopLaunchScripts;
   const desktopState = yield* DesktopState.DesktopState;
   const electronUpdater = yield* ElectronUpdater.ElectronUpdater;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -785,6 +787,7 @@ const make = Effect.gen(function* () {
       reduceDesktopUpdateStateOnInstallFailure(current, message, missing),
     );
     yield* backendManager.start;
+    yield* launchScripts.start;
     yield* logUpdaterError("failed to install update", { message });
   });
 
@@ -802,7 +805,11 @@ const make = Effect.gen(function* () {
     yield* Ref.set(updateInstallInFlightRef, true);
 
     return yield* Effect.gen(function* () {
-      yield* backendManager.stop({ timeout: Duration.seconds(5) });
+      // Both run the app's own program, which the Windows installer replaces.
+      yield* Effect.all(
+        [backendManager.stop({ timeout: Duration.seconds(5) }), launchScripts.stop],
+        { concurrency: "unbounded" },
+      );
       yield* electronWindow.destroyAll;
       yield* electronUpdater.quitAndInstall({
         isSilent: true,

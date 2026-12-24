@@ -169,6 +169,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getBackgroundOptions: () => ipcRenderer.invoke(IpcChannels.GET_BACKGROUND_OPTIONS_CHANNEL),
   setBackgroundOptions: (patch) =>
     ipcRenderer.invoke(IpcChannels.SET_BACKGROUND_OPTIONS_CHANNEL, patch),
+  getLaunchScripts: () => ipcRenderer.invoke(IpcChannels.GET_LAUNCH_SCRIPTS_CHANNEL),
+  saveLaunchScript: (input) => ipcRenderer.invoke(IpcChannels.SAVE_LAUNCH_SCRIPT_CHANNEL, input),
+  removeLaunchScript: (id) => ipcRenderer.invoke(IpcChannels.REMOVE_LAUNCH_SCRIPT_CHANNEL, id),
+  onLaunchScriptsChanged: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, scripts: unknown) => {
+      if (!Array.isArray(scripts)) return;
+      listener(scripts as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.LAUNCH_SCRIPTS_CHANGED_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.LAUNCH_SCRIPTS_CHANGED_CHANNEL, wrappedListener);
+    };
+  },
   getCliCommandStatus: () => ipcRenderer.invoke(IpcChannels.GET_CLI_COMMAND_STATUS_CHANNEL),
   installCliCommand: () => ipcRenderer.invoke(IpcChannels.INSTALL_CLI_COMMAND_CHANNEL),
   removeCliCommand: () => ipcRenderer.invoke(IpcChannels.REMOVE_CLI_COMMAND_CHANNEL),

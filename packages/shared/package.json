@@ -259,6 +259,10 @@
       "types": "./src/shell.ts",
       "import": "./src/shell.ts"
     },
+    "./commandEnvironment": {
+      "types": "./src/commandEnvironment.ts",
+      "import": "./src/commandEnvironment.ts"
+    },
     "./windowsCommandLookup": {
       "types": "./src/windowsCommandLookup.ts",
       "import": "./src/windowsCommandLookup.ts"

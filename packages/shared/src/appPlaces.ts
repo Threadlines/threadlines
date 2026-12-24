@@ -799,6 +799,19 @@ const SECTIONS = [
     about: "Keeping this computer awake, running in the background, and where new projects start.",
   },
   {
+    id: "general.launchScripts",
+    kind: "section",
+    parent: "settings.general",
+    title: "Scripts at launch",
+    about:
+      "The user's own commands on this computer, started when the desktop app opens and stopped when it quits, each with whether it runs, finished or failed.",
+    keywords: ["startup", "autostart", "commands", "run on start", "background"],
+    scope: "desktop",
+    appliesWhen: "desktop",
+    // It runs any command, outside every thread's access rules.
+    widensAgents: true,
+  },
+  {
     id: "general.about",
     kind: "section",
     parent: "settings.general",

@@ -4,6 +4,9 @@
  * and restarts it whenever one is rebuilt.
  */
 export const devBundles = [
-  { directory: "dist-electron", files: ["main.cjs", "preload.cjs", "startupStatusPreload.cjs"] },
+  {
+    directory: "dist-electron",
+    files: ["main.cjs", "preload.cjs", "startupStatusPreload.cjs", "scriptWatcher.cjs"],
+  },
   { directory: "../server/dist", files: ["bin.mjs"] },
 ];

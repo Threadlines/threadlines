@@ -78,6 +78,8 @@ export interface PlaceSignals {
   readonly desktopApp: boolean;
   readonly keepAwakeForTasks: boolean;
   readonly runInBackground: boolean;
+  /** The desktop app can keep them; one that predates them can't. */
+  readonly launchScripts: boolean;
   readonly dictationSupported: boolean;
   readonly dictationModelsDownloaded: boolean;
   /** Phone alerts work here and a paired computer can send them. */
@@ -146,6 +148,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
   "general.keepAwakeForScheduledTasks": (s) => !s.phone && s.keepAwakeForTasks,
   "general.runInBackground": (s) => !s.phone && s.runInBackground,
+  "general.launchScripts": (s) => s.launchScripts,
   "general.clearBrowserData": (s) => !s.phone,
   "general.phoneSettings": (s) => s.phone,
   "settings.keybindings": (s) => !s.phone,
@@ -235,6 +238,7 @@ export const STATIC_SIGNALS: PlaceSignals = {
   desktopApp: isElectron,
   keepAwakeForTasks: true,
   runInBackground: true,
+  launchScripts: true,
   dictationSupported: true,
   dictationModelsDownloaded: true,
   alertsShown: true,
@@ -387,6 +391,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       desktopApp: isElectron,
       keepAwakeForTasks: canSetBackground,
       runInBackground: canSetBackground && background.runInBackgroundSupported,
+      launchScripts: window.desktopBridge?.getLaunchScripts !== undefined,
       dictationSupported: dictation?.runtime.supported !== false,
       dictationModelsDownloaded: (dictation?.models ?? []).some((model) => model.state === "ready"),
       alertsShown,

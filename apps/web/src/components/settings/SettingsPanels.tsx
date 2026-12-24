@@ -140,6 +140,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { browserStorageQueryKey } from "./BrowserStorage";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
+import { LaunchScriptsSection } from "./LaunchScriptsSection";
 import {
   BROWSER_PAGE_SIZE_PRESETS,
   RESPONSIVE_PAGE_SIZE_ID,
@@ -1430,6 +1431,10 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
           </ShownPlace>
           {isPhoneSurface ? <UsageAnalyticsRow /> : null}
         </SettingsSection>
+
+        <ShownPlace place="general.launchScripts">
+          <LaunchScriptsSection />
+        </ShownPlace>
 
         {/* A phone has no privacy rows here, so the section is only "About". */}
         <SettingsSection place="general.about" title={isPhoneSurface ? "About" : undefined}>
