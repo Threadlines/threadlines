@@ -67,7 +67,7 @@ import {
 } from "@threadlines/contracts";
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { agentTextsAt } from "@threadlines/shared/agentTexts";
-import { agentAuthor, outsideAgentAuthor } from "@threadlines/shared/messageAuthor";
+import { agentAuthor, outsideAgentAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
 import {
   renderThreadContextSeed,
   seedAgentTexts,
@@ -9416,6 +9416,14 @@ const make = Effect.gen(function* () {
         candidate = next !== undefined && next.messageId !== current ? next.messageId : undefined;
         continue;
       }
+      // The setting may have been turned off since the notice was queued.
+      if (entry !== undefined && isRestartNotice(entry) && !(yield* continuesAfterRestart)) {
+        yield* takeBackQueued(threadId, current, createdAt);
+        const latest = yield* resolveThread(threadId);
+        const next = latest ? nextQueuedFollowUp(latest) : undefined;
+        candidate = next !== undefined && next.messageId !== current ? next.messageId : undefined;
+        continue;
+      }
       const origin = entry?.fromThread;
       const verdict = yield* remoteRequestVerdict(threadId, current, origin);
       if (verdict === "unknown") {
@@ -9593,19 +9601,21 @@ const make = Effect.gen(function* () {
    * Tells an agent that a restart cut off a review it was waiting for (queued
    * by the settle at startup, before anything listened). Not ahead of the
    * user's own queued messages, which wait for the user after a restart, nor
-   * in a thread that has started working.
+   * in a thread that has started working. With Continue after a restart off,
+   * one an earlier startup queued is taken back.
    */
   const sendRestartNotice = Effect.fnUntraced(function* (threadId: ThreadId) {
     const thread = yield* resolveThread(threadId);
     const queued = thread?.queuedFollowUps ?? [];
-    if (
-      thread === undefined ||
-      !queued.some(isRestartNotice) ||
-      thread.session?.status === "running" ||
-      thread.session?.status === "starting"
-    ) {
+    const notices = queued.filter(isRestartNotice);
+    if (thread === undefined || notices.length === 0) return;
+    if (!(yield* continuesAfterRestart)) {
+      for (const notice of notices) {
+        yield* takeBackQueued(threadId, notice.messageId, yield* nowIso);
+      }
       return;
     }
+    if (thread.session?.status === "running" || thread.session?.status === "starting") return;
     const next = queueWaitsForMove(thread)
       ? moveDrainHead(thread)
       : queued.every(isAgentOrigin)
@@ -9618,8 +9628,8 @@ const make = Effect.gen(function* () {
 
   /**
    * Read from the queue, so a notice an earlier startup queued and stopped
-   * before sending goes out too. A thread in `working` had a turn cut off: that
-   * turn continues first, and its end sends the queue.
+   * before sending goes out too. A thread in `working` had a turn cut off,
+   * which is dealt with first (continueTurnsCutByRestart).
    */
   const sendRestartNotices = Effect.fnUntraced(function* (working: ReadonlySet<ThreadId>) {
     const threads = yield* projectionSnapshotQuery
@@ -11037,13 +11047,13 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => undefined),
       );
 
-  /** The thread as its agents know it: a queued message has started nothing yet. */
-  const withoutQueued = (thread: OrchestrationThread): OrchestrationThread => {
-    const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
-    return queued.size === 0
-      ? thread
-      : { ...thread, messages: thread.messages.filter((message) => !queued.has(message.id)) };
-  };
+  /** Without what started nothing: messages still queued, or taken back from the queue. */
+  const withoutUnsent = (thread: OrchestrationThread): OrchestrationThread => ({
+    ...thread,
+    messages: thread.messages.filter(
+      (message) => message.requestOutcome !== "cancelled" && reachedAgent(message, thread),
+    ),
+  });
 
   /** What startup needs to continue a session's cut turn, read before the session is settled. */
   const cutTurnRecord = Effect.fn("cutTurnRecord")(function* (
@@ -11055,7 +11065,7 @@ const make = Effect.gen(function* () {
     const participantId = sessionSlotParticipantId(session);
     const thread = yield* resolveThreadWithAllMessages(threadId);
     const activities = thread?.activities ?? [];
-    const latest = thread && latestTurnStartFor(withoutQueued(thread), null);
+    const latest = thread && latestTurnStartFor(withoutUnsent(thread), null);
     // The message the cut turn was started with, from its turn record: a
     // check-back's turn has none and is never continued.
     const turnRow =
@@ -11398,20 +11408,18 @@ const make = Effect.gen(function* () {
   /**
    * Whether a turn an earlier startup left behind still stands as the thread's
    * last word: nothing ran and nobody wrote since. (A turn cut off just now
-   * needs no such check; the decision itself looks at the session.)
+   * needs no such check, unless it is tried again later; the decision itself
+   * looks at the session.)
    */
   const leftOverStillStands = (record: RestartContinueRecord) =>
     resolveThreadWithAllMessages(record.threadId).pipe(
       Effect.map((thread) => {
         if (thread === undefined) return false;
-        const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
         return (
           (record.turnId === null || thread.latestTurn?.turnId === record.turnId) &&
-          !thread.messages.some(
+          !withoutUnsent(thread).messages.some(
             (message) =>
-              message.role === "user" &&
-              !queued.has(message.id) &&
-              Date.parse(message.createdAt) > Date.parse(record.cutAt),
+              message.role === "user" && Date.parse(message.createdAt) > Date.parse(record.cutAt),
           )
         );
       }),
@@ -11429,7 +11437,7 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const cut = turnsCutByRestart.splice(0);
       const settingOn = yield* continuesAfterRestart;
-      if (settingOn) yield* sendRestartNotices(workingAtRestart);
+      yield* sendRestartNotices(workingAtRestart);
       if (cut.length === 0) return;
       if (Option.isSome(analytics)) {
         yield* analytics.value.record("provider.turn.restart_recovery", {
@@ -11463,109 +11471,143 @@ const make = Effect.gen(function* () {
           awaitingUsageProbe(source.instanceId, accounts, initial)
             ? initial.find((provider) => provider.instanceId === source.instanceId)
             : undefined;
-        const recover = Effect.gen(function* () {
-          if (leftOver && !(yield* leftOverStillStands(record))) return;
-          let enabled = settingOn;
-          if (pendingSource && registry && source) {
-            const id = source.instanceId;
-            yield* Effect.gen(function* () {
-              do {
-                yield* Effect.sleep("1 second");
-              } while (
-                notStopped() &&
-                awaitingUsageProbe(id, accounts, yield* registry.getProviders)
-              );
-            }).pipe(Effect.timeoutOption(Duration.nanos(STARTUP_PROBE_GRACE_NS)));
-            const latest = yield* resolveThreadWithAllMessages(threadId);
-            if (
-              !latest ||
-              latestTurnStartFor(withoutQueued(latest), null)?.id !== source.messageId ||
-              // What was queued before the restart waits for the continue, and
-              // so does what an agent or another thread queues since.
-              (latest.queuedFollowUps ?? []).some(
-                (queued) =>
-                  !isAgentOrigin(queued) && !record.queuedMessageIds.includes(queued.messageId),
+        const recover = (again: boolean) =>
+          Effect.gen(function* () {
+            if ((leftOver || again) && !(yield* leftOverStillStands(record))) return;
+            let enabled = again ? yield* continuesAfterRestart : settingOn;
+            if (pendingSource && registry && source) {
+              const id = source.instanceId;
+              if (!again) {
+                yield* Effect.gen(function* () {
+                  do {
+                    yield* Effect.sleep("1 second");
+                  } while (
+                    notStopped() &&
+                    awaitingUsageProbe(id, accounts, yield* registry.getProviders)
+                  );
+                }).pipe(Effect.timeoutOption(Duration.nanos(STARTUP_PROBE_GRACE_NS)));
+              }
+              const latest = yield* resolveThreadWithAllMessages(threadId);
+              if (
+                !latest ||
+                latestTurnStartFor(withoutUnsent(latest), null)?.id !== source.messageId ||
+                // What was queued before the restart waits for the continue, and
+                // so does what an agent or another thread queues since.
+                (latest.queuedFollowUps ?? []).some(
+                  (queued) =>
+                    !isAgentOrigin(queued) && !record.queuedMessageIds.includes(queued.messageId),
+                )
               )
-            )
-              return;
-            // Opting out during startup must not turn the waiting restart
-            // into an unguarded send on a different account.
-            const settings = yield* serverSettingsService.readStored.pipe(
-              Effect.orElseSucceed(() => undefined),
-            );
-            // A pending source has no login yet. Its driver and native history
-            // are known. When waiting for a peer, bind the known login too.
-            const current = (yield* registry.getProviders).find((p) => p.instanceId === id);
-            enabled =
-              settings?.continueAfterRestart === true &&
-              settings.usageSwitchAccounts.some(({ instanceId }) => instanceId === id) &&
-              sentAgentModel(latest, null).instanceId === id &&
-              current?.driver === pendingSource.driver &&
-              current.continuation?.groupKey === pendingSource.continuation?.groupKey &&
-              (pendingSource.statusReason === "provider_probe_pending" ||
-                usageBinding([current], id, id).fingerprint ===
-                  usageBinding([pendingSource], id, id).fingerprint);
-          }
-          yield* orchestrationEngine.dispatch({
-            type: "thread.restart.continue",
-            commandId: record.commandId,
-            threadId,
-            turnId,
-            ...(record.turnMessageId !== undefined ? { turnMessageId: record.turnMessageId } : {}),
-            ...(record.turnMessageAssumed === true ? { turnMessageAssumed: true as const } : {}),
-            ...(record.chainEpoch !== undefined ? { chainEpoch: record.chainEpoch } : {}),
-            ...(record.stoppedWork !== undefined ? { stoppedWork: record.stoppedWork } : {}),
-            participantId,
-            waitingOnUser: record.waitingOnUser,
-            continueAfterRestart: enabled && notStopped(),
-            messageId: record.messageId,
-            activityId: record.activityId,
-            createdAt: yield* nowIso,
-          });
-        }).pipe(
-          Effect.as(true),
-          Effect.catchCause((cause) =>
-            Effect.logWarning(
-              "provider command reactor could not continue a turn a restart cut off",
-              {
-                threadId,
-                cause: Cause.pretty(cause),
-              },
-            ).pipe(
-              // Refused, it is settled. One that couldn't be written is kept
-              // for the next startup: nothing in the thread says it was cut off.
-              Effect.as(
-                cause.reasons.some(
-                  (reason) =>
-                    Cause.isFailReason(reason) &&
-                    (reason.error._tag === "OrchestrationCommandInvariantError" ||
-                      reason.error._tag === "OrchestrationCommandPreviouslyRejectedError"),
+                return;
+              // Opting out during startup must not turn the waiting restart
+              // into an unguarded send on a different account.
+              const settings = yield* serverSettingsService.readStored.pipe(
+                Effect.orElseSucceed(() => undefined),
+              );
+              // A pending source has no login yet. Its driver and native history
+              // are known. When waiting for a peer, bind the known login too.
+              const current = (yield* registry.getProviders).find((p) => p.instanceId === id);
+              enabled =
+                settings?.continueAfterRestart === true &&
+                settings.usageSwitchAccounts.some(({ instanceId }) => instanceId === id) &&
+                sentAgentModel(latest, null).instanceId === id &&
+                current?.driver === pendingSource.driver &&
+                current.continuation?.groupKey === pendingSource.continuation?.groupKey &&
+                (pendingSource.statusReason === "provider_probe_pending" ||
+                  usageBinding([current], id, id).fingerprint ===
+                    usageBinding([pendingSource], id, id).fingerprint);
+            }
+            yield* orchestrationEngine.dispatch({
+              type: "thread.restart.continue",
+              commandId: record.commandId,
+              threadId,
+              turnId,
+              ...(record.turnMessageId !== undefined
+                ? { turnMessageId: record.turnMessageId }
+                : {}),
+              ...(record.turnMessageAssumed === true ? { turnMessageAssumed: true as const } : {}),
+              ...(record.chainEpoch !== undefined ? { chainEpoch: record.chainEpoch } : {}),
+              ...(record.stoppedWork !== undefined ? { stoppedWork: record.stoppedWork } : {}),
+              participantId,
+              waitingOnUser: record.waitingOnUser,
+              continueAfterRestart: enabled && notStopped(),
+              messageId: record.messageId,
+              activityId: record.activityId,
+              createdAt: yield* nowIso,
+            });
+          }).pipe(
+            Effect.as(true),
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                "provider command reactor could not continue a turn a restart cut off",
+                {
+                  threadId,
+                  cause: Cause.pretty(cause),
+                },
+              ).pipe(
+                // Refused, it is settled. One that couldn't be written is tried
+                // again: nothing in the thread says it was cut off.
+                Effect.as(
+                  cause.reasons.some(
+                    (reason) =>
+                      Cause.isFailReason(reason) &&
+                      (reason.error._tag === "OrchestrationCommandInvariantError" ||
+                        reason.error._tag === "OrchestrationCommandPreviouslyRejectedError"),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-        const finish = Effect.gen(function* () {
-          const settled = yield* recover;
-          // Whatever the outcome (continued, noted, or the thread moved on):
-          // what waited for it is told, and only then is the turn let go.
+          );
+        // Whatever the outcome (continued, noted, or the thread moved on): what
+        // waited for it is told, and only then is the turn let go.
+        let noticeCanGo = false;
+        const letGo = Effect.gen(function* () {
           const continued = (yield* resolveThreadWithAllMessages(threadId))?.messages.some(
             (message) => message.id === record.messageId,
           );
+          // A turn that wasn't continued has no end to send a notice queued
+          // for another agent in the thread.
+          noticeCanGo = continued !== true && notStopped();
           waitingRestarts.delete(threadId);
           yield* dealtWith({
             threadId,
             continuedWith: continued === true ? record.messageId : null,
           });
-          if (settled) yield* restartContinues.remove(record);
+          yield* restartContinues.remove(record);
           const queued = queuedDuringRestart.get(threadId);
           queuedDuringRestart.delete(threadId);
           if (queued !== undefined) yield* processFollowUpQueued(queued);
         }).pipe(Effect.ignoreCause({ log: true }));
+        const sendNoticeLeft = Effect.gen(function* () {
+          if (!noticeCanGo) return;
+          yield* worker.enqueue(String(threadId), {
+            type: "continue",
+            run: sendRestartNotice(threadId),
+          });
+        });
+        // Until it is written, at most a minute apart (a server that stops
+        // meanwhile has it on record). What waits for the turn keeps waiting,
+        // or it would run first and the turn would read as moved on.
+        const tryAgain = Effect.gen(function* () {
+          let tries = 0;
+          do {
+            yield* Effect.sleep(Duration.seconds(Math.min(2 ** tries++, 60)));
+          } while (!(yield* recover(true)));
+          yield* letGo;
+          yield* sendNoticeLeft;
+        });
+        let settledNow = false;
         if (pendingSource && scope) {
-          yield* finish.pipe(Effect.forkIn(scope));
+          yield* recover(false).pipe(
+            Effect.flatMap((settled) =>
+              settled ? Effect.andThen(letGo, sendNoticeLeft) : tryAgain,
+            ),
+            Effect.forkIn(scope),
+          );
         } else {
-          yield* finish;
+          settledNow = yield* recover(false);
+          if (settledNow) yield* letGo;
+          else if (scope) yield* tryAgain.pipe(Effect.forkIn(scope));
         }
         if (Option.isSome(priorPendingStart)) {
           const remaining = yield* projectionTurnRepository
@@ -11580,6 +11622,7 @@ const make = Effect.gen(function* () {
               .pipe(Effect.ignoreCause({ log: true }));
           }
         }
+        if (settledNow) yield* sendNoticeLeft;
       }
     });
 

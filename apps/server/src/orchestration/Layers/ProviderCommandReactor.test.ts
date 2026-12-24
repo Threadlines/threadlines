@@ -7886,16 +7886,26 @@ describe("ProviderCommandReactor", () => {
      * `working`, if anyone, at a turn of its own. `already told`: a startup
      * since queued the notice, then stopped before sending it. `astra kept`:
      * that startup had also settled astra's turn and kept it to continue.
+     * `asking`: astra's turn waited on an approval, so it isn't continued.
      */
     const seedRoom = (
       engine: OrchestrationEngineShape,
       sql: SqlClient.SqlClient,
       threadId: ThreadId,
-      working: "caller" | "astra" | "nobody" | "already told" | "astra kept",
+      working:
+        | "caller"
+        | "astra"
+        | "astra asking"
+        | "nobody"
+        | "already told"
+        | "astra kept"
+        | "astra kept asking",
     ) =>
       Effect.gen(function* () {
         const id = (name: string) => `${threadId}-${name}`;
         const commandId = (name: string) => CommandId.make(id(name));
+        const kept = working === "astra kept" || working === "astra kept asking";
+        const asking = working === "astra asking" || working === "astra kept asking";
         const turn = (participantId: ThreadParticipantId | null) =>
           Effect.gen(function* () {
             const name = participantId === null ? "caller" : "astra";
@@ -7986,8 +7996,25 @@ describe("ProviderCommandReactor", () => {
         });
         if (working === "caller") return;
         yield* session("caller-ready", {});
-        if (working === "astra" || working === "astra kept") yield* turn(astraId);
-        if (working === "already told" || working === "astra kept") {
+        if (working === "astra" || kept || asking) yield* turn(astraId);
+        if (asking) {
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: commandId("approval"),
+            threadId,
+            activity: {
+              id: EventId.make(id("approval")),
+              kind: APPROVAL_ACTIVITY_KINDS.requested,
+              tone: "approval",
+              summary: "Command approval requested",
+              payload: { requestId: id("approval-request") },
+              turnId: asTurnId(id("astra")),
+              createdAt: now,
+            },
+            createdAt: now,
+          });
+        }
+        if (working === "already told" || kept) {
           yield* engine.dispatch({
             type: "thread.side-turn.settle",
             commandId: commandId("settle"),
@@ -8000,14 +8027,14 @@ describe("ProviderCommandReactor", () => {
             createdAt: now,
           });
         }
-        if (working === "astra kept") {
+        if (kept) {
           yield* session("astra-settled", { participantId: astraId, status: "interrupted" });
           const record = {
             threadId,
             turnId: id("astra"),
             turnMessageId: id("astra"),
             participantId: astraId,
-            waitingOnUser: false,
+            waitingOnUser: asking,
             queuedMessageIds: [replyTo(threadId)],
             commandId: id("restart-continue"),
             messageId: id("restart-message"),
@@ -8099,15 +8126,79 @@ describe("ProviderCommandReactor", () => {
       }
     });
 
+    it("wakes the agent that asked after another agent's turn that can't continue", async () => {
+      const cut = ThreadId.make("thread-restart-review-asking");
+      const kept = ThreadId.make("thread-restart-review-kept-asking");
+      const { harness, readThread, sent } = await start(
+        [
+          [cut, "astra asking"],
+          [kept, "astra kept asking"],
+        ],
+        true,
+      );
+      await waitFor(() => sent().length >= 2);
+      await harness.drain();
+      expect(sent().map(({ threadId, messageId }) => [threadId, messageId])).toEqual(
+        expect.arrayContaining([
+          [cut, replyTo(cut)],
+          [kept, replyTo(kept)],
+        ]),
+      );
+      expect(sent()).toHaveLength(2);
+      for (const room of [cut, kept]) {
+        expect((await readThread(room))?.activities.map(({ kind }) => kind)).toContain(
+          "provider.session.restart-interrupted",
+        );
+      }
+    });
+
+    it("takes a notice back when the setting is turned off while it waits its turn", async () => {
+      const room = ThreadId.make("thread-restart-review-turned-off");
+      const { harness, readThread, sent } = await start([[room, "astra"]], true);
+      await waitFor(
+        async () => (await readThread(room))?.session?.status === "running" && sent().length === 1,
+      );
+      await harness.drain();
+      expect((await readThread(room))?.queuedFollowUps).toMatchObject([
+        { messageId: replyTo(room) },
+      ]);
+
+      await harness.updateServerSettings({ continueAfterRestart: false });
+      const session = (await readThread(room))!.session!;
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-astra-continued-done"),
+          threadId: room,
+          session: { ...session, status: "ready", activeTurnId: null },
+          createdAt: now,
+        }),
+      );
+      await waitFor(async () => (await readThread(room))?.queuedFollowUps?.length === 0);
+      await harness.drain();
+      expect(sent()).toHaveLength(1);
+    });
+
     it("starts nothing with Continue after a restart off", async () => {
       const idle = ThreadId.make("thread-restart-review-off");
-      const { harness, readThread, sent } = await start([[idle, "nobody"]], false);
+      // Queued by a startup from when it was still on.
+      const told = ThreadId.make("thread-restart-review-told-off");
+      const { harness, readThread, sent } = await start(
+        [
+          [idle, "nobody"],
+          [told, "already told"],
+        ],
+        false,
+      );
+      await waitFor(async () => (await readThread(told))?.queuedFollowUps?.length === 0);
       await harness.drain();
       expect(sent()).toEqual([]);
-      expect(await readThread(idle)).toMatchObject({
-        agentRequests: { open: [] },
-        queuedFollowUps: [],
-      });
+      for (const room of [idle, told]) {
+        expect(await readThread(room)).toMatchObject({
+          agentRequests: { open: [] },
+          queuedFollowUps: [],
+        });
+      }
     });
   });
 
@@ -12216,22 +12307,60 @@ describe("ProviderCommandReactor", () => {
     expect(parent?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual(["helper-answer"]);
   });
 
-  it("keeps a cut turn for the next startup when what became of it can't be written", async () => {
-    const { harness, threadId } = await restartHarness({
-      settingOn: true,
-      whileCut: ({ sql }) =>
-        sql`
-          CREATE TRIGGER refuse_restart_continue BEFORE INSERT ON orchestration_events
-          WHEN NEW.command_id LIKE 'server:restart-continue:%'
-          BEGIN SELECT RAISE(ABORT, 'disk full'); END
-        `.pipe(Effect.asVoid),
-    });
-    await harness.drain();
-    expect(harness.sendTurn).not.toHaveBeenCalled();
-    expect(
-      await Effect.runPromise(harness.sql`SELECT thread_id FROM restart_continues`),
-    ).toMatchObject([{ thread_id: threadId }]);
-  });
+  it.each([
+    { answer: "waits", queued: ["helper-answer"] },
+    { answer: "is taken back", queued: [] },
+  ])(
+    "continues a cut turn once it can be written, when a helper's answer $answer meanwhile",
+    async ({ queued }) => {
+      const clockScope = await Effect.runPromise(Scope.make());
+      onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
+      const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(clockScope)));
+      await Effect.runPromise(clock.setTime(Date.now()));
+      const { harness, threadId } = await restartHarness({
+        settingOn: true,
+        restartClock: clock,
+        whileCut: (left) =>
+          Effect.gen(function* () {
+            yield* helper.asked(left);
+            yield* left.sql`
+            CREATE TRIGGER refuse_restart_continue BEFORE INSERT ON orchestration_events
+            WHEN NEW.command_id LIKE 'server:restart-continue:%'
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END
+          `;
+          }),
+        beforeContinue: helper.answers,
+      });
+      const left = () => Effect.runPromise(harness.sql`SELECT thread_id FROM restart_continues`);
+      await harness.drain();
+      // Nothing overtakes it, and a server that stops now still has it.
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect(await left()).toMatchObject([{ thread_id: threadId }]);
+
+      if (queued.length === 0) {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.follow-up.unqueue",
+            commandId: CommandId.make("cmd-helper-answer-taken-back"),
+            threadId,
+            messageId: asMessageId("helper-answer"),
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      }
+      await Effect.runPromise(harness.sql`DROP TRIGGER refuse_restart_continue`);
+      await waitFor(async () => {
+        await Effect.runPromise(clock.adjust("1 minute"));
+        return harness.sendTurn.mock.calls.length > 0 && (await left()).length === 0;
+      });
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls.map(([sent]) => sent)).toMatchObject([
+        { threadId, input: RESTART_CONTINUE_MESSAGE },
+      ]);
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.queuedFollowUps?.map(({ messageId }) => messageId)).toEqual(queued);
+    },
+  );
 
   it("tells the agent what a clean quit stopped", async () => {
     const { harness, threadId } = await restartHarness({
