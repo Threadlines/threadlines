@@ -14,7 +14,6 @@ import {
 import { formatDiffLineStats } from "@threadlines/shared/diffStats";
 
 import {
-  formatSubagentDisplayName,
   formatSubagentListName,
   isActiveSubagentStatus,
   type SubagentProgressItem,
@@ -169,7 +168,7 @@ function subagentBranch(
     kind: "subagent",
     key: `subagent:${item.id}`,
     status,
-    name: formatSubagentDisplayName(item),
+    name: formatSubagentListName(item),
     statusLabel: item.statusLabel,
     // Identity first, then the running totals: a live row's meta line had the
     // width for both and was spending it on the elapsed clock alone. Leading
@@ -267,7 +266,7 @@ function historyBranch(entry: ThreadSubagentHistoryEntry): AgentSubagentBranch {
     kind: "subagent",
     key: `history:${item.id}`,
     status: subagentBranchStatus(item.status),
-    name: formatSubagentDisplayName(item),
+    name: formatSubagentListName(item),
     statusLabel: item.statusLabel,
     meta: formatAgentHistoryMeta(item),
     timeAt: item.updatedAt,

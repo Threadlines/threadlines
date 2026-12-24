@@ -15535,7 +15535,12 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
     return { codexHome, cleanup: () => rmSync(codexHome, { recursive: true, force: true }) };
   }
 
-  function seedRollout(codexHome: string, cwd: string): void {
+  type SubagentMetadata = Extract<
+    ProviderRuntimeEvent,
+    { type: "subagent.metadata.updated" }
+  >["payload"];
+
+  function seedRollout(codexHome: string, cwd: string): string {
     const now = new Date();
     const directory = path.join(
       codexHome,
@@ -15545,8 +15550,9 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
       String(now.getDate()).padStart(2, "0"),
     );
     mkdirSync(directory, { recursive: true });
+    const rolloutPath = path.join(directory, `rollout-now-${CODEX_SESSION_ID}.jsonl`);
     writeFileSync(
-      path.join(directory, `rollout-now-${CODEX_SESSION_ID}.jsonl`),
+      rolloutPath,
       [
         JSON.stringify({
           // A just-started run's recorded start time; the correlation gate
@@ -15571,6 +15577,7 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
         "",
       ].join("\n"),
     );
+    return rolloutPath;
   }
 
   function emitBashToolUse(
@@ -15723,7 +15730,6 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
         agentThreadId: `codex-exec:${CODEX_SESSION_ID}`,
         transcriptAgentId: `codex-exec:${CODEX_SESSION_ID}`,
         agentProvider: ProviderDriverKind.make("codex"),
-        status: "running",
         model: "gpt-5.6-sol",
         resolvedModel: "gpt-5.6-sol",
         modelSource: "provider",
@@ -15810,6 +15816,64 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
       }).pipe(Effect.provide(fixture.harness.layer), Effect.ensuring(Effect.sync(fixture.cleanup)));
     },
   );
+
+  it.effect("learns what an undescribed codex exec run was asked from its rollout", () => {
+    const fixture = makeCodexExecHarness();
+    // Codex creates the rollout first and writes the prompt a moment later.
+    const rolloutPath = seedRollout(fixture.codexHome, fixture.cwd);
+    const command = `codex exec "$(cat /tmp/prompt.txt)" < /dev/null`;
+    const prompt = "Review the last commit on this branch.\nReport bugs.";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const metadata = yield* Queue.unbounded<SubagentMetadata>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) =>
+          event.type === "subagent.metadata.updated"
+            ? Queue.offer(metadata, event.payload)
+            : Effect.void,
+        ),
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        cwd: fixture.cwd,
+        runtimeMode: "full-access",
+      });
+      emitBashToolUse(fixture.harness, { toolUseId: "tool-codex-exec", command });
+      fixture.harness.query.emit({
+        type: "system",
+        subtype: "task_started",
+        task_id: "task-codex-exec",
+        // What the SDK sends when the call gave no description.
+        description: command,
+        task_type: "local_bash",
+        tool_use_id: "tool-codex-exec",
+        session_id: "sdk-session-codex-exec",
+        uuid: "task-codex-exec-started",
+      } as unknown as SDKMessage);
+
+      const started = yield* Queue.take(metadata);
+      assert.equal(started.agentRole, "codex");
+      assert.equal(started.objective, undefined);
+
+      yield* TestClock.adjust("1 second");
+      const linked = yield* Queue.take(metadata);
+      assert.equal(linked.agentThreadId, `codex-exec:${CODEX_SESSION_ID}`);
+      assert.equal(linked.objective, undefined);
+
+      appendFileSync(
+        rolloutPath,
+        `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: prompt } })}\n`,
+      );
+      yield* TestClock.adjust("2 seconds");
+      assert.deepEqual(yield* Queue.take(metadata), {
+        callId: "tool-codex-exec",
+        objective: prompt,
+      });
+    }).pipe(Effect.provide(fixture.harness.layer), Effect.ensuring(Effect.sync(fixture.cleanup)));
+  });
 
   it.effect("leaves ordinary background commands alone", () => {
     const fixture = makeCodexExecHarness();

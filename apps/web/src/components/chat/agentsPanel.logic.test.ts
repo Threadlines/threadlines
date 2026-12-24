@@ -550,20 +550,30 @@ describe("formatLiveAgentStatusRows", () => {
         generalPurpose("Research Effect 4 stable upgrade"),
         generalPurpose("Research build/test toolchain upgrades", "Pauli"),
         generalPurpose("audit_auth_flow"),
-        // A whole prompt is not a name.
+        // A whole prompt lends its first sentence.
         generalPurpose("Read the composer.\nCount every listener it registers."),
         generalPurpose(null),
+        // A kind that names the job beats the opening of its prompt.
+        { ...generalPurpose("Analyze the update.\nCompare versions."), role: "SDK Update Analyst" },
       ],
-      5,
+      8,
     );
 
     expect(roster.rows.map((row) => row.name)).toEqual([
       "Research Effect 4 stable upgrade",
       "Pauli",
       "Audit auth flow",
+      "Read the composer",
       "General purpose",
-      "General purpose",
+      "SDK Update Analyst",
     ]);
+
+    // The Agents tab calls the same agent the same thing, running or finished.
+    const item = generalPurpose("Research Effect 4 stable upgrade");
+    const live = buildAgentsPanelView({ subagents: [item] });
+    const finished = buildAgentsPanelView({ subagents: [], history: [{ item, resultBody: null }] });
+    expect(live.current[0]?.name).toBe("Research Effect 4 stable upgrade");
+    expect(finished.earlier[0]?.name).toBe("Research Effect 4 stable upgrade");
   });
 
   it("words a reported step the way the conversation words steps", () => {
