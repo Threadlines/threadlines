@@ -42,6 +42,7 @@ import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
+import type { ChildThreadReactorShape } from "../Services/ChildThreadReactor.ts";
 import { ChildBootstrapError, ThreadBootstrap } from "../Services/ThreadBootstrap.ts";
 import { makeChildThreadReactor } from "./ChildThreadReactor.ts";
 
@@ -157,6 +158,7 @@ interface Harness {
   readonly providerChecks: ProviderInstanceId[];
   readonly setProviders: (next: ReadonlyArray<ServerProvider>) => void;
   readonly publishProviders: (published: ReadonlyArray<ServerProvider>) => Effect.Effect<void>;
+  readonly cutTurnDealtWith: ChildThreadReactorShape["cutTurnDealtWith"];
 }
 
 /** The reactor over fakes: threads in a map, dispatches recorded, setup scripted. */
@@ -180,6 +182,8 @@ function withReactor<A, E>(
     readonly checkedProviders?: ReadonlyArray<ServerProvider>;
     /** What an in-flight startup probe publishes after 30 seconds (defaults to `checkedProviders`). */
     readonly startupCheckedProviders?: ReadonlyArray<ServerProvider>;
+    /** Threads whose cut turn may still continue (ProviderCommandReactor). */
+    readonly cutByRestart?: ReadonlyArray<ThreadId>;
     /** Optional override for `getThreadDetailById` to simulate a transient read error. */
     readonly failReadThreadId?: ThreadId;
   },
@@ -201,7 +205,7 @@ function withReactor<A, E>(
               }),
             ),
           );
-    const harness: Harness = {
+    const harness: Omit<Harness, "cutTurnDealtWith"> = {
       threads: new Map(threads.map((entry) => [entry.id, entry])),
       detailReads: [],
       dispatched: [],
@@ -323,8 +327,10 @@ function withReactor<A, E>(
         yield* Effect.forkScoped(publishAfter(startupNext));
       }
       const reactor = yield* makeChildThreadReactor;
-      yield* reactor.start();
-      return yield* body(harness);
+      yield* reactor.start(
+        options.cutByRestart ? { cutByRestart: new Set(options.cutByRestart) } : undefined,
+      );
+      return yield* body({ ...harness, cutTurnDealtWith: reactor.cutTurnDealtWith });
     }).pipe(Effect.provide(layers), Effect.scoped);
   });
 }
@@ -372,6 +378,81 @@ describe("ChildThreadReactor", () => {
               "thread.follow-up.unqueue",
             );
           }),
+      ),
+  );
+
+  // The child's turn on REQUEST was cut off, with a second request in line.
+  const LATER = ChildRequestId.make("request-later");
+  const LATER_MESSAGE = MessageId.make("later-message");
+  const cutFamily = () => [
+    parentWith([
+      request({ status: "running" }),
+      request({ requestId: LATER, status: "queued", childMessageId: LATER_MESSAGE }),
+    ]),
+    thread(CHILD, {
+      queuedFollowUps: [
+        {
+          messageId: LATER_MESSAGE,
+          text: "Then the readme.",
+          attachments: [],
+          fromThread: { threadId: PARENT, requestId: LATER, kind: "request" },
+          runtimeMode: "auto-accept-edits",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          createdAt: now,
+        },
+      ],
+    }),
+  ];
+
+  it.effect("leaves what a cut turn owes its parent open while the turn continues", () =>
+    withReactor(cutFamily(), { cutByRestart: [CHILD] }, (harness) =>
+      Effect.gen(function* () {
+        expect(harness.dispatched).toEqual([]);
+        // The continue took the running request over; the other stays in line.
+        const continuedWith = MessageId.make("continue");
+        const parent = harness.threads.get(PARENT)!;
+        harness.threads.set(PARENT, {
+          ...parent,
+          childRequests: {
+            ...parent.childRequests,
+            open: parent.childRequests.open.map((open) =>
+              open.requestId === REQUEST ? { ...open, childMessageId: continuedWith } : open,
+            ),
+          },
+        });
+        yield* harness.cutTurnDealtWith({ threadId: CHILD, continuedWith });
+        expect(harness.dispatched).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "tells the parent when a cut turn is not continued, but only about older requests",
+    () =>
+      withReactor(cutFamily(), { cutByRestart: [CHILD] }, (harness) =>
+        Effect.gen(function* () {
+          // Asked while startup was still deciding: not the restart's to end.
+          const parent = harness.threads.get(PARENT)!;
+          const since = request({
+            requestId: ChildRequestId.make("request-since"),
+            childMessageId: MessageId.make("since-message"),
+          });
+          harness.threads.set(PARENT, {
+            ...parent,
+            childRequests: {
+              ...parent.childRequests,
+              open: [...parent.childRequests.open, since],
+            },
+          });
+          yield* harness.cutTurnDealtWith({ threadId: CHILD, continuedWith: null });
+          expect(settles(harness)).toMatchObject([
+            { requestId: REQUEST, outcome: "failed" },
+            { requestId: LATER, outcome: "failed" },
+          ]);
+          expect(
+            harness.dispatched.filter((command) => command.type === "thread.follow-up.unqueue"),
+          ).toMatchObject([{ messageId: LATER_MESSAGE }]);
+        }),
       ),
   );
 

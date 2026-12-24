@@ -4766,6 +4766,19 @@ const ThreadStartBootstrap = Schema.Struct({
 
 export type ThreadStartBootstrap = typeof ThreadStartBootstrap.Type;
 
+/**
+ * The turn a server restart cut off, as its record names it. A parent's
+ * request that turn was answering moves onto the turn that continues it, and
+ * the report it owed is owed by that one instead.
+ */
+export const RestartedTurn = Schema.Struct({
+  /** Null: the provider had not taken it yet. */
+  turnId: Schema.NullOr(TurnId),
+  /** The message its record says it was started with; null when none is recorded. */
+  messageId: Schema.NullOr(MessageId),
+});
+export type RestartedTurn = typeof RestartedTurn.Type;
+
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
@@ -4820,6 +4833,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
   sentFrom: Schema.optional(MessageSentFrom),
   /** See MessageTrigger. A client can only name `accountSwitch`. */
   trigger: Schema.optional(MessageTrigger),
+  /** Server only, with the `serverRestart` trigger: the turn this one picks back up. */
+  continuesTurn: Schema.optional(RestartedTurn),
   /** Server only: a scheduled or event task's run sent it (see ThreadTurnStartRequestedPayload). */
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   createdAt: IsoDateTime,
@@ -5603,6 +5618,16 @@ const ThreadRestartContinueCommand = Schema.Struct({
    * Absent: not known, and the newest message that starts a turn stands in.
    */
   turnMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  /**
+   * `turnMessageId` is the start still pending when the server stopped, not
+   * what the turn's record names. The running turn may be one the provider
+   * started by itself meanwhile, so it never stands for a parent's request.
+   */
+  turnMessageAssumed: Schema.optional(Schema.Literal(true)),
+  /** The thread's Stop count when the turn was cut off: a Stop since then wins. */
+  chainEpoch: Schema.optional(NonNegativeInt),
+  /** Commands and tools the shutdown itself stopped, named to the agent. */
+  stoppedWork: Schema.optional(Schema.Array(Schema.String)),
   participantId: Schema.NullOr(ThreadParticipantId),
   waitingOnUser: Schema.Boolean,
   continueAfterRestart: Schema.Boolean,
