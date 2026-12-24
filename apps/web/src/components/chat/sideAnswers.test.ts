@@ -106,11 +106,15 @@ describe("deriveSideAnswers", () => {
     ]);
   });
 
-  it("explains an older empty review using the denied read, skipping cancelled batch siblings", () => {
+  it("explains an older empty review using the denied read, whatever its batch did after it", () => {
     const id = SideTurnId.make("side-review");
-    const read = (file: string, rawOutput?: string): OrchestrationThreadActivity => ({
+    const read = (
+      file: string,
+      rawOutput?: string,
+      status = "failed",
+    ): OrchestrationThreadActivity => ({
       ...outcome(id, {
-        status: "failed",
+        status,
         detail: "/private/checkout/DuplicateWarning/" + file,
         data: { kind: "read", rawOutput },
       }),
@@ -125,6 +129,8 @@ describe("deriveSideAnswers", () => {
     const activities = [
       read("index.tsx", "permission check failed for read_file: user denied permission"),
       read("DuplicateWarning.tsx"),
+      read("styles.css", "body {}", "completed"),
+      read("missing.ts", "file does not exist"),
       outcome(id, { outcome: "completed" }),
     ];
     const view = (messages: ChatMessage[]) =>

@@ -6161,11 +6161,14 @@ const ThreadSideTurnSettleCommand = Schema.Struct({
   outcome: OrchestrationSideTurnOutcome,
   answerMessageId: Schema.optional(MessageId),
   error: Schema.optional(TrimmedNonEmptyString),
-  /**
-   * Left running by the server's previous process. Nothing after a restart
-   * picks up on its own, so no reply goes back to the agent that asked.
-   */
+  /** Left running by the server's previous process. */
   fromPreviousProcess: Schema.optional(Schema.Boolean),
+  /**
+   * The Continue after a restart setting, sent with `fromPreviousProcess`. On,
+   * the agent that asked is told no answer is coming, unless the restart cut
+   * its own turn off too.
+   */
+  continueAfterRestart: Schema.optional(Schema.Boolean),
   createdAt: IsoDateTime,
 });
 

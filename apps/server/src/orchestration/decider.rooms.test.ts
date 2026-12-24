@@ -1,6 +1,7 @@
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -10,6 +11,7 @@ import {
   SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
   SideTurnId,
   ThreadId,
+  ThreadMoveRequestId,
   ThreadParticipantId,
   TurnId,
   type OrchestrationCommand,
@@ -1945,6 +1947,7 @@ describe("decider rooms", () => {
       outcome: "completed" | "failed" | "interrupted",
       text: string,
       fromPreviousProcess = false,
+      continueAfterRestart = true,
     ) => {
       const thread = threadOf(model);
       const sideTurn = thread.sideTurn!;
@@ -1978,7 +1981,7 @@ describe("decider rooms", () => {
             sideTurnId: sideTurn.sideTurnId,
             outcome,
             ...(outcome === "failed" ? { error: text } : {}),
-            ...(fromPreviousProcess ? { fromPreviousProcess } : {}),
+            ...(fromPreviousProcess ? { fromPreviousProcess, continueAfterRestart } : {}),
             createdAt: now,
           },
           withAnswer,
@@ -2082,7 +2085,7 @@ describe("decider rooms", () => {
       ]);
     });
 
-    it("sends nothing back for a late answer asked to stop or cut off by a restart, but does for a crash", async () => {
+    it("sends nothing back for a late answer asked to stop, but does for a crash, and for a restart once its caller's turn is over", async () => {
       const lateAsk = async (model: OrchestrationReadModel) => {
         const ask = request("ask");
         model = await apply(model, await decideEvents(ask, model));
@@ -2113,10 +2116,38 @@ describe("decider rooms", () => {
       model = await settle(model, "completed", "Too late.");
       expect(threadOf(model).queuedFollowUps ?? []).toEqual([]);
 
-      // The server restarted with it running.
+      // The server restarted with it running, and cut off the caller's turn
+      // too: that turn is continued or noted on its own.
+      const restarted = "The server restarted before this finished.";
       model = await lateAsk(fresh(model));
-      model = await settle(model, "failed", "The server restarted before this finished.", true);
+      const callerIdle = readModel({ ...threadOf(model), session: session() });
+      model = await settle(model, "failed", restarted, true);
       expect(threadOf(model).queuedFollowUps ?? []).toEqual([]);
+
+      // With its turn over, nothing else would tell the caller.
+      expect(threadOf(await settle(callerIdle, "failed", restarted, true))).toMatchObject({
+        agentRequests: { open: [] },
+        queuedFollowUps: [{ text: `(No answer came: ${restarted})` }],
+      });
+      // Not in an archived thread, nor one a queued message would keep from
+      // moving, nor with Continue after a restart off.
+      const waitingMove = {
+        requestId: ThreadMoveRequestId.make("move"),
+        target: { environmentId: EnvironmentId.make("environment-mini"), label: "Mac mini" },
+        requestedAt: now,
+        mode: "when-done",
+        stage: "waiting",
+        requestedBy: { kind: "user" },
+      } as const;
+      for (const [quiet, continueAfterRestart] of [
+        [readModel({ ...threadOf(callerIdle), archivedAt: now }), true],
+        [readModel({ ...threadOf(callerIdle), pendingMove: waitingMove }), true],
+        [callerIdle, false],
+      ] as const) {
+        const after = await settle(quiet, "failed", restarted, true, continueAfterRestart);
+        expect(threadOf(after).agentRequests.open).toEqual([]);
+        expect(threadOf(after).queuedFollowUps ?? []).toEqual([]);
+      }
 
       // Its process died: nobody asked it to stop, so the caller hears.
       model = await lateAsk(fresh(model));
@@ -2550,6 +2581,33 @@ describe("decider rooms", () => {
         expect(thread.queuedFollowUps).toMatchObject([
           { text: "The backoff never caps.", requestId: second.requestId },
         ]);
+      });
+
+      it("tells an agent whose turn was over about each review a restart cut off, one that had not started included", async () => {
+        let model = plainThread();
+        const running = invite({ autoChoice: "review" });
+        const waiting = invite({ autoChoice: "review" });
+        model = await apply(model, await decideEvents(running, model));
+        model = await apply(model, await decideEvents(waiting, model));
+        expect(threadOf(model).agentRequests.open).toMatchObject([
+          { requestId: running.requestId, status: "running" },
+          { requestId: waiting.requestId, status: "queued" },
+        ]);
+        model = readModel({ ...threadOf(model), session: session() });
+        model = await settle(model, "failed", "The server restarted before this finished.", true);
+        expect(threadOf(model)).toMatchObject({
+          agentRequests: { open: [] },
+          queuedFollowUps: [
+            {
+              requestId: running.requestId,
+              text: "(No answer came: The server restarted before this finished.)",
+            },
+            {
+              requestId: waiting.requestId,
+              text: "(No answer came: The server restarted before this review started.)",
+            },
+          ],
+        });
       });
 
       it("invites an earlier guest again at the reasoning the new invite names", async () => {

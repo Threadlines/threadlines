@@ -67,11 +67,15 @@ export function answerHeadline(text: string): string {
 }
 
 // Antigravity can report end_turn after a denial and mark the rest of the
-// batch failed without output. Only describe the failure that has evidence.
+// batch failed without output. Only describe the failure that has evidence. A
+// denial ends the review, so it is the reason even when another read of its
+// batch settled after it.
 export function reviewToolFailure(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
   sideTurnId: SideTurnId,
 ): string | undefined {
+  let lastFailure: string | undefined;
+  let recovered = false;
   for (let i = activities.length - 1; i >= 0; i--) {
     const activity = activities[i]!;
     if (activity.sideTurnId !== sideTurnId || activity.kind !== "tool.completed") continue;
@@ -80,10 +84,14 @@ export function reviewToolFailure(
       detail?: unknown;
       data?: { kind?: unknown; rawOutput?: unknown; rawInput?: { Path?: unknown } };
     } | null;
-    if (payload?.status !== "failed") break;
+    if (payload?.status !== "failed") {
+      recovered = true;
+      continue;
+    }
     const output = payload.data?.rawOutput;
     if (typeof output !== "string" || !output.trim()) continue;
     const denied = /^permission check failed for /i.test(output);
+    if (!denied && (recovered || lastFailure !== undefined)) continue;
     if (payload.data?.kind !== "read") {
       if (denied) return "The review blocked a tool that requires permission.";
       continue;
@@ -97,12 +105,13 @@ export function reviewToolFailure(
     const name =
       /^[\w.@()+ -]+(?:\/[\w.@()+ -]+)?$/.test(file) && file.length <= 100 ? file : "the file";
     if (denied) return `The reviewer was denied access to ${name}.`;
-    if (/file does not exist|no such file or directory|file not found|\bENOENT\b/i.test(output)) {
-      return `The reviewer couldn't find ${name}.`;
-    }
-    return `The reviewer couldn't read ${name}.`;
+    lastFailure = /file does not exist|no such file or directory|file not found|\bENOENT\b/i.test(
+      output,
+    )
+      ? `The reviewer couldn't find ${name}.`
+      : `The reviewer couldn't read ${name}.`;
   }
-  return undefined;
+  return lastFailure;
 }
 
 /** What a configured reviewer can read. Only the built-in side-answer
