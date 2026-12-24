@@ -8136,6 +8136,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           turnId: command.sideTurnId !== undefined ? null : (command.turnId ?? null),
           streaming: false,
           completesTurn: command.sideTurnId !== undefined ? false : command.completesTurn,
+          ...(command.headline !== undefined ? { headline: command.headline } : {}),
           createdAt: command.createdAt,
           updatedAt: command.createdAt,
         },
