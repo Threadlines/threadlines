@@ -2,6 +2,7 @@ import "../../index.css";
 
 import {
   CiServiceError,
+  type CiRefsInput,
   type CiRun,
   type CiRunInput,
   type CiRunsInput,
@@ -65,6 +66,7 @@ describe("CiView", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await rendered?.cleanup();
     rendered = null;
     resetCiPage();
@@ -224,7 +226,8 @@ describe("CiView", () => {
 
     await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
     await userEvent.click(page.getByRole("checkbox", { name: "Force" }));
-    await userEvent.fill(page.getByRole("textbox", { name: "Branch" }), "release/2.0");
+    await userEvent.click(page.getByRole("combobox", { name: "Branch or tag" }));
+    await userEvent.click(page.getByRole("option", { name: "release/2.0" }));
     await userEvent.dblClick(page.getByRole("button", { name: "Run on release/2.0" }));
 
     await expect
@@ -239,6 +242,59 @@ describe("CiView", () => {
       ref: "release/2.0",
       inputs: { channel: "nightly", force: "true" },
     });
+  });
+
+  it("finds a branch or tag the first list leaves out", async () => {
+    const ci = makeCiApi({
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+      refs: vi.fn(async ({ query }: CiRefsInput) =>
+        query === undefined
+          ? { branches: ["feat/newest"], tags: ["v3.0.0"], hasMore: true }
+          : { branches: ["fix/old-login"], tags: ["v1.0.0-login"], hasMore: true },
+      ),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
+    await userEvent.click(page.getByRole("combobox", { name: "Branch or tag" }));
+    // The default branch leads, also when the list came without it.
+    await expect.element(page.getByRole("option").nth(0)).toMatchTextContent("main");
+    await expect.element(page.getByRole("option", { name: "v3.0.0" })).toBeVisible();
+
+    await userEvent.click(page.getByPlaceholder("Search branches and tags"));
+    // The clock stands still while the word goes in: on a busy machine the gap between two
+    // letters can outlast the pause that starts a search. `keyboard` leaves a fake clock
+    // alone, while `type` keeps it moving.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await userEvent.keyboard("login");
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    await expect.element(page.getByRole("option", { name: "fix/old-login" })).toBeVisible();
+    await expect.element(page.getByText("More names match. Keep typing.")).toBeVisible();
+    // One request for the word, not one for each letter.
+    expect(vi.mocked(ci.refs).mock.calls.map(([input]) => input.query)).toEqual([
+      undefined,
+      "login",
+    ]);
+    await userEvent.click(page.getByRole("option", { name: "v1.0.0-login" }));
+    await expect.element(page.getByRole("button", { name: "Run on v1.0.0-login" })).toBeVisible();
+  });
+
+  it("takes a typed branch when the list can't be loaded", async () => {
+    const ci = makeCiApi({
+      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
+      refs: vi.fn(async () => {
+        throw new Error("Unknown request tag: ci.refs");
+      }),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
+    await userEvent.click(page.getByRole("combobox", { name: "Branch or tag" }));
+    await expect.element(page.getByRole("option", { name: "main" })).toBeVisible();
+    await userEvent.type(page.getByPlaceholder("Search branches and tags"), "fix/a");
+    await userEvent.click(page.getByRole("option", { name: 'Use "fix/a"' }));
+    await userEvent.click(page.getByRole("button", { name: "Run on fix/a" }));
+    await expect.element(page.getByText("Desktop Release started.")).toBeVisible();
+    expect(ci.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ref: "fix/a" }));
   });
 
   it("opens the run even when the form is edited while it starts", async () => {

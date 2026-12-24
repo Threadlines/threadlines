@@ -214,7 +214,7 @@ const tools: { id: string; name: string; text: string; media: ToolMedia }[] = [
 
 const themes = heroThemes();
 const heroLabel =
-  "The Threadlines window. The thread Double charges at checkout is open: Opus 5.5 can't reproduce the bug, so the user adds GPT-6.1-Sol, which answers on the side that the payment succeeds, the reply times out, and retry.ts has no idempotency key.";
+  "The Threadlines window. The thread Double charges at checkout is open: Opus 5.5 can't reproduce the bug, so the user adds GPT-6.1-Sol, which answers on the side that the payment succeeds, the reply times out, and retry.ts charges again.";
 // Applies a stored pick, or the scheme's first theme, before first paint.
 const heroPrepaint = `(() => {
   const ids = ${JSON.stringify(themes.map((theme) => theme.id))};

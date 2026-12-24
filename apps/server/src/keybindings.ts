@@ -23,7 +23,6 @@ import * as Array from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -41,6 +40,7 @@ import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import { ServerConfig } from "./config.ts";
 import { writeFileStringAtomically } from "./atomicWrite.ts";
+import { watchConfigFile } from "./watchConfigFile.ts";
 import { fromJsonStringPretty, fromLenientJson } from "@threadlines/shared/schemaJson";
 import {
   DEFAULT_KEYBINDINGS,
@@ -566,8 +566,6 @@ const makeKeybindings = Effect.gen(function* () {
 
   const startWatcher = Effect.gen(function* () {
     const keybindingsConfigDir = path.dirname(keybindingsConfigPath);
-    const keybindingsConfigFile = path.basename(keybindingsConfigPath);
-    const keybindingsConfigPathResolved = path.resolve(keybindingsConfigPath);
 
     yield* fs.makeDirectory(keybindingsConfigDir, { recursive: true }).pipe(
       Effect.mapError(
@@ -582,36 +580,12 @@ const makeKeybindings = Effect.gen(function* () {
 
     const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
 
-    const samePath = (left: string, right: string): boolean =>
-      process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-
-    // Debounce watch events so the file is fully written before we read it.
-    // Editors emit multiple events per save (truncate, write, rename) and
-    // `fs.watch` can fire before the content has been flushed to disk.
-    const watchLoop = Effect.gen(function* () {
-      while (true) {
-        const debouncedKeybindingsEvents = fs.watch(keybindingsConfigDir).pipe(
-          Stream.filter((event) => {
-            return (
-              samePath(event.path, keybindingsConfigFile) ||
-              samePath(event.path, keybindingsConfigPath) ||
-              samePath(
-                path.resolve(keybindingsConfigDir, event.path),
-                keybindingsConfigPathResolved,
-              )
-            );
-          }),
-          Stream.debounce(Duration.millis(100)),
-        );
-        yield* Stream.runForEach(debouncedKeybindingsEvents, () => revalidateAndEmitSafely).pipe(
-          Effect.ignoreCause({ log: true }),
-        );
-        // Transient Windows EPERM on stateDir restarts the watcher cleanly.
-        yield* Effect.sleep(Duration.seconds(1));
-      }
-    });
-
-    yield* watchLoop.pipe(Effect.forkIn(watcherScope), Effect.asVoid);
+    yield* watchConfigFile(keybindingsConfigPath, revalidateAndEmitSafely).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.forkIn(watcherScope),
+      Effect.asVoid,
+    );
   });
 
   const start = Effect.gen(function* () {

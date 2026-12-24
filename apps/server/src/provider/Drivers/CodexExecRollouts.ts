@@ -36,6 +36,8 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 const TRANSCRIPT_TEXT_MAX_CHARS = 4_000;
 const TRANSCRIPT_OUTPUT_PREVIEW_MAX_CHARS = 2_000;
+/** A run's prompt is stored with its row, and a piped-in file can be any size. */
+const PROMPT_MAX_CHARS = 16_000;
 /** Head lines scanned for the first `turn_context`. It lands within the first
  *  handful of records; a cap keeps a huge rollout from being read whole. */
 const HEAD_SCAN_MAX_LINES = 64;
@@ -51,7 +53,8 @@ export interface CodexExecInvocation {
   readonly model?: string;
   /** Effort from an explicit `--effort` or `-c model_reasoning_effort=…`. */
   readonly reasoningEffort?: string;
-  /** The prompt argument, when it is a plain positional. */
+  /** The prompt argument, when it is a plain positional the shell passes on
+   *  as written. */
   readonly prompt?: string;
 }
 
@@ -253,7 +256,7 @@ const CODEX_EXEC_VALUE_FLAGS = new Set([
 function readCodexExecFlags(tokens: ReadonlyArray<ShellToken>): CodexExecInvocation {
   let model: string | undefined;
   let reasoningEffort: string | undefined;
-  let prompt: string | undefined;
+  let promptWord: string | undefined;
 
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
@@ -298,10 +301,14 @@ function readCodexExecFlags(tokens: ReadonlyArray<ShellToken>): CodexExecInvocat
     if (token.bare && /^\d*[<>]/u.test(text)) {
       break;
     }
-    if (prompt === undefined && text.trim().length > 0) {
-      prompt = text.trim();
+    if (promptWord === undefined && text.trim().length > 0) {
+      promptWord = text.trim();
     }
   }
+  // `"$(cat prompt.txt)"`, `<<'EOF'` and escaped quotes only become the prompt
+  // once the shell has read them. The rollout records what codex was given.
+  const prompt =
+    promptWord !== undefined && !/[$`\\]|^\d*[<>]/u.test(promptWord) ? promptWord : undefined;
 
   return {
     ...(model ? { model } : {}),
@@ -429,6 +436,40 @@ function readCompletedItem(
   return record.type === "event_msg" && payload.type === "item_completed"
     ? readRecord(payload.item)
     : null;
+}
+
+/** What the user said in this record, if it is one of theirs. */
+function readUserMessage(
+  record: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string | null {
+  if (record.type !== "event_msg") {
+    return null;
+  }
+  if (payload.type === "user_message") {
+    return readText(payload.message);
+  }
+  const item = readCompletedItem(record, payload);
+  return item?.type === "UserMessage" ? readText(readContentText(item.content)) : null;
+}
+
+/** The prompt the run was given, from the file's head. Null until codex has
+ *  written it, a second or two after it creates the file. */
+export function readCodexExecPrompt(lines: Iterable<string>): string | null {
+  let scanned = 0;
+  for (const line of lines) {
+    if (scanned >= HEAD_SCAN_MAX_LINES) {
+      break;
+    }
+    scanned += 1;
+    const record = parseJsonRecord(line);
+    const payload = readRecord(record?.payload);
+    const text = record && payload ? readUserMessage(record, payload) : null;
+    if (text !== null) {
+      return capText(text, PROMPT_MAX_CHARS);
+    }
+  }
+  return null;
 }
 
 /** Codex's own last word on the run, for the agent row's result line. */
@@ -647,12 +688,12 @@ export function mapCodexExecRolloutTranscript(lines: Iterable<string>): CodexExe
         );
         continue;
       }
-      if (payload.type === "user_message" || item?.type === "UserMessage") {
-        const text = readText(item === null ? payload.message : readContentText(item.content));
-        if (text) {
-          prompt = prompt ?? text;
-          push(withAt({ role: "user" as const, text: capText(text, TRANSCRIPT_TEXT_MAX_CHARS) }));
-        }
+      const userMessage = readUserMessage(record, payload);
+      if (userMessage !== null) {
+        prompt = prompt ?? userMessage;
+        push(
+          withAt({ role: "user" as const, text: capText(userMessage, TRANSCRIPT_TEXT_MAX_CHARS) }),
+        );
         continue;
       }
       if (payload.type === "agent_message" || item?.type === "AgentMessage") {

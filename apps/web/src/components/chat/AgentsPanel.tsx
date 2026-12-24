@@ -27,10 +27,11 @@ import {
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { useServerProviders } from "../../rpc/serverState";
-import type {
-  SubagentProgressItem,
-  ThreadSubagentHistoryEntry,
-  WorkLogEntry,
+import {
+  formatSubagentKind,
+  type SubagentProgressItem,
+  type ThreadSubagentHistoryEntry,
+  type WorkLogEntry,
 } from "../../session-logic";
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 import { cn } from "~/lib/utils";
@@ -358,6 +359,7 @@ function agentIdentityLine(
   return [
     modelLabel ?? fallbackProviderName,
     item.reasoningEffort?.trim() || null,
+    formatSubagentKind(item),
     live && item.isBackgrounded === true ? "background" : null,
     status === "failed" ? "failed" : status === "stopped" ? "stopped" : null,
   ]

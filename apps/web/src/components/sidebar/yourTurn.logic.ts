@@ -1,8 +1,7 @@
 /**
- * The "Your turn" thread list (the experimental sidebar): the inbox's live
- * rows sorted by whose turn it is. Pure, over the rows `buildInboxSections`
- * already makes, so families, scope and Wrapped follow the same rules here as
- * in the inbox.
+ * The "Your turn" thread list: the inbox's live rows sorted by whose turn it
+ * is. Pure, over the rows `buildInboxSections` already makes, so families,
+ * scope and Wrapped follow the same rules here as in the inbox.
  */
 import { toSortableTimestamp } from "../../lib/threadSort";
 import type { SidebarThreadSummary } from "../../types";

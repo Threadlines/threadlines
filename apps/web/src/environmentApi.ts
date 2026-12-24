@@ -243,6 +243,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       run: rpcClient.ci.run,
       jobLog: rpcClient.ci.jobLog,
       workflows: rpcClient.ci.workflows,
+      refs: rpcClient.ci.refs,
       dispatch: rpcClient.ci.dispatch,
       runAction: rpcClient.ci.runAction,
       updateAlerts: rpcClient.ci.updateAlerts,

@@ -1771,7 +1771,7 @@ export interface InboxChildRowProps {
   computerLabel?: string | null | undefined;
   /** See InboxThreadRowProps.onSwipeAction. */
   onSwipeAction?: ThreadRowSwipeHandler | undefined;
-  /** Lines it up under its parent's title, in the experimental sidebar. */
+  /** Lines it up under its parent's title, in the "Your turn" list. */
   indented?: boolean | undefined;
 }
 

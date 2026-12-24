@@ -5,15 +5,18 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   WS_METHODS,
+  type ProjectId,
   type ThreadId,
 } from "@threadlines/contracts";
+import { scopeThreadRef } from "@threadlines/client-runtime";
 import { createModelSelection } from "@threadlines/shared/model";
 import { page, userEvent } from "vite-plus/test/browser";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { markLaunchVisitConsumed } from "../launchVisit";
+import { resetLaunchVisitForTests } from "../launchVisit";
+import { recordLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { useStore } from "../store";
-import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
+import { emitWelcome, getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { recordFirstChatStep, resetFirstChatStepsForTests } from "./chat/firstChat";
 import {
@@ -56,6 +59,7 @@ import {
   openCommandPaletteFromTrigger,
   waitForNewThreadShortcutLabel,
   waitForCommandPaletteShortcutLabel,
+  fixture,
   mountChatView,
   registerChatViewSuiteHooks,
   withPrimaryCapabilities,
@@ -164,8 +168,8 @@ describe("ChatView (full app): new threads and drafts", () => {
       await expect.element(prompts).not.toBeInTheDocument();
       setServerConfigSnapshot(config);
       await expect.element(prompts).toBeVisible();
-      // Starting Threadlines from a folder opens an empty thread there. It is
-      // still a first chat until someone sends a message.
+      // Starting Threadlines from a folder used to make an empty thread there.
+      // It is still a first chat until someone sends a message.
       setOtherThread(null);
       await expect.element(prompts).toBeVisible();
       setOtherThread(NOW_ISO);
@@ -239,21 +243,91 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
-  it("opens a new chat, not the empty startup thread, before the first message", async () => {
-    const snapshot = createDraftOnlySnapshot();
-    const startupThread = createSnapshotForTargetUser({
-      targetMessageId: "msg-startup" as MessageId,
-      targetText: "startup",
-    }).threads[0]!;
-    // The launch landing would open a chat too; this is about the startup thread alone.
-    markLaunchVisitConsumed();
-    await using mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      initialPath: "/",
-      snapshot: { ...snapshot, threads: [{ ...startupThread, messages: [] }] },
+  describe("started from a folder", () => {
+    const NEW_FOLDER = "project-new-folder" as ProjectId;
+
+    /** Opens the app from a folder added `addedAt`, on a computer with one thread. */
+    const launchFrom = (addedAt: string, threadProjectId = PROJECT_ID) => {
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-last" as MessageId,
+        targetText: "last",
+      });
+      return mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        initialPath: "/",
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) => ({ ...thread, projectId: threadProjectId })),
+          projects: [
+            ...snapshot.projects,
+            {
+              ...snapshot.projects[0]!,
+              id: NEW_FOLDER,
+              title: "New folder",
+              workspaceRoot: "/repo/new-folder",
+              createdAt: addedAt,
+            },
+          ],
+        },
+        configureFixture: (next) => {
+          next.welcome = { ...next.welcome, bootstrapProjectId: NEW_FOLDER };
+        },
+      });
+    };
+
+    beforeEach(() => {
+      resetLaunchVisitForTests();
+      recordLastVisitedThreadRoute(LOCAL_ENVIRONMENT_ID, {
+        kind: "server",
+        threadRef: scopeThreadRef(LOCAL_ENVIRONMENT_ID, THREAD_ID),
+      });
     });
-    await expect.element(page.getByTestId("starter-prompts")).toBeVisible();
-    expect(mounted.router.state.location.pathname).toMatch(/^\/draft\//);
+
+    it("opens a new chat there the first time, then that chat while it has words", async () => {
+      let path: string;
+      {
+        await using mounted = await launchFrom("2099-01-01T00:00:00.000Z");
+        path = await waitForURL(
+          mounted.router,
+          (pathname) => pathname.startsWith("/draft/"),
+          "The folder should open in a new chat.",
+        );
+        const draftId = draftIdFromPath(path);
+        const store = useComposerDraftStore.getState();
+        expect(store.getDraftSession(draftId)?.projectId).toBe(NEW_FOLDER);
+        store.setPrompt(draftId, "Half a message");
+      }
+      resetLaunchVisitForTests();
+      await using again = await launchFrom("2099-01-01T00:00:00.000Z");
+      await waitForURL(
+        again.router,
+        (pathname) => pathname === path,
+        "The chat with words should open.",
+      );
+    });
+
+    it.each([
+      ["once the folder isn't new", "2000-01-01T00:00:00.000Z", PROJECT_ID],
+      ["when it is in the new folder", "2099-01-01T00:00:00.000Z", NEW_FOLDER],
+    ])("opens the last thread %s", async (_when, addedAt, threadProjectId) => {
+      await using mounted = await launchFrom(addedAt, threadProjectId);
+      await waitForURL(
+        mounted.router,
+        (pathname) => pathname === serverThreadPath(THREAD_ID),
+        "The last thread should open.",
+      );
+    });
+
+    it("stays on Home when the server restarts", async () => {
+      await using mounted = await launchFrom("2000-01-01T00:00:00.000Z");
+      const { router } = mounted;
+      await waitForURL(router, (pathname) => pathname !== "/", "The launch should open a thread.");
+      await router.navigate({ to: "/" });
+      // The server is back, and welcomes the app again.
+      emitWelcome({ ...fixture.welcome });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(router.state.location.pathname).toBe("/");
+    });
   });
 
   it.each([false, true])("sends the first prompt once (General chat %s)", async (general) => {

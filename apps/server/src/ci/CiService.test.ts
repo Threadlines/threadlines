@@ -106,6 +106,7 @@ function setup(
     listJobs: unexpected("listJobs"),
     jobLog: unexpected("jobLog"),
     listWorkflows: unexpected("listWorkflows"),
+    listRefs: unexpected("listRefs"),
     dispatch: unexpected("dispatch"),
     runAction: unexpected("runAction"),
     invalidateAuthCaches: Effect.void,

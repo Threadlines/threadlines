@@ -28,6 +28,8 @@ import {
   type CiRunsResult,
   type CiStatus,
   type CiWorkflow,
+  type CiRefsInput,
+  type CiRefsResult,
   type CiWorkflowsInput,
   type CiWorkflowsResult,
   type OrchestrationProjectShell,
@@ -60,6 +62,7 @@ export interface CiServiceShape {
   readonly run: (input: CiRunInput) => Effect.Effect<CiRunDetail, CiServiceError>;
   readonly jobLog: (input: CiJobLogInput) => Effect.Effect<CiJobLog, CiServiceError>;
   readonly workflows: (input: CiWorkflowsInput) => Effect.Effect<CiWorkflowsResult, CiServiceError>;
+  readonly refs: (input: CiRefsInput) => Effect.Effect<CiRefsResult, CiServiceError>;
   readonly dispatch: (input: CiDispatchInput) => Effect.Effect<CiDispatchResult, CiServiceError>;
   readonly runAction: (input: CiRunActionInput) => Effect.Effect<void, CiServiceError>;
   readonly invalidateAuthCaches: Effect.Effect<void>;
@@ -91,6 +94,8 @@ const NARROW_RUNS_PER_PAGE = 50;
 const RUNS_KEEP_MS = 8_000;
 const RUN_KEEP_MS = 4_000;
 const WORKFLOWS_KEEP_MS = 60_000;
+/** Short, so a branch pushed just now is there when someone looks for it. */
+const REFS_KEEP_MS = 10_000;
 const ACCESS_KEEP_MS = 10 * 60_000;
 /** A finished attempt's jobs and logs don't change. */
 const FINISHED_KEEP_MS = 6 * 3_600_000;
@@ -348,6 +353,7 @@ export const make = Effect.fn("makeCiService")(function* () {
     capacity: 64,
     keepMs: () => WORKFLOWS_KEEP_MS,
   });
+  const refsReads = yield* makeReads<CiRefsResult>({ capacity: 64, keepMs: () => REFS_KEEP_MS });
 
   const resolve = Effect.fn("CiService.resolve")(function* (
     operation: string,
@@ -579,6 +585,16 @@ export const make = Effect.fn("makeCiService")(function* () {
     },
   );
 
+  const refs: CiServiceShape["refs"] = Effect.fn("CiService.refs")(function* (input) {
+    const target = yield* resolve("refs", input);
+    const query = input.query ?? "";
+    return yield* refsReads.get(
+      target,
+      `refs|${query}`,
+      ask("refs", target.host, provider.listRefs(target, query)),
+    );
+  });
+
   const wrote = (target: CiTarget) => {
     writes.set(target.key, (writes.get(target.key) ?? 0) + 1);
   };
@@ -626,6 +642,7 @@ export const make = Effect.fn("makeCiService")(function* () {
     run: (input) => sameAccount(run(input)),
     jobLog: (input) => sameAccount(jobLog(input)),
     workflows: (input) => sameAccount(workflows(input)),
+    refs: (input) => sameAccount(refs(input)),
     dispatch,
     runAction,
     invalidateAuthCaches: Effect.gen(function* () {
@@ -638,6 +655,7 @@ export const make = Effect.fn("makeCiService")(function* () {
       yield* jobsReads.clear;
       yield* logReads.clear;
       yield* workflowReads.clear;
+      yield* refsReads.clear;
       yield* provider.invalidateAuthCaches;
     }),
     access: (ref) => resolve("access", ref).pipe(Effect.flatMap(accessOf)),

@@ -1,11 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  DEFAULT_MODEL,
-  type OrchestrationCommand,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-} from "@threadlines/contracts";
+import { type OrchestrationCommand, ProjectId, ProviderInstanceId } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -27,7 +21,6 @@ import { ServerSettingsService } from "./serverSettings.ts";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
 import { ThemeLibrary } from "./themes/ThemeLibrary.ts";
 import {
-  getAutoBootstrapDefaultModelSelection,
   launchStartupHeartbeat,
   makeCommandGate,
   recordStartupHeartbeat,
@@ -35,13 +28,6 @@ import {
   resolveWelcomeBase,
   ServerRuntimeStartupError,
 } from "./serverRuntimeStartup.ts";
-
-it("uses the canonical Codex default for auto-bootstrapped model selection", () => {
-  assert.deepStrictEqual(getAutoBootstrapDefaultModelSelection(), {
-    instanceId: ProviderInstanceId.make("codex"),
-    model: DEFAULT_MODEL,
-  });
-});
 
 it.effect("enqueueCommand waits for readiness and then drains queued work", () =>
   Effect.scoped(
@@ -113,7 +99,6 @@ it.effect("launchStartupHeartbeat does not block the caller while counts are loa
           isProjectPhoneAlertsMuted: () => Effect.succeed(false),
           listProjectShells: () => Effect.die("unused"),
           getProjectShellById: () => Effect.succeed(Option.none()),
-          getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
           getThreadCheckpointContext: () => Effect.succeed(Option.none()),
           getFullThreadDiffContext: () => Effect.succeed(Option.none()),
           listThreadDiffStatBaselines: () => Effect.succeed([]),
@@ -174,7 +159,6 @@ it.effect("recordStartupHeartbeat includes feature adoption counts and flags", (
         isProjectPhoneAlertsMuted: () => Effect.succeed(false),
         listProjectShells: () => Effect.die("unused"),
         getProjectShellById: () => Effect.succeed(Option.none()),
-        getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
         getThreadCheckpointContext: () => Effect.succeed(Option.none()),
         getFullThreadDiffContext: () => Effect.succeed(Option.none()),
         listThreadDiffStatBaselines: () => Effect.succeed([]),
@@ -269,9 +253,8 @@ it.effect("resolveWelcomeBase derives cwd and project name from server config", 
   }),
 );
 
-it.effect("resolveAutoBootstrapWelcomeTargets returns existing project and thread ids", () => {
+it.effect("resolveAutoBootstrapWelcomeTargets returns the existing project", () => {
   const bootstrapProjectId = ProjectId.make("project-startup-bootstrap");
-  const bootstrapThreadId = ThreadId.make("thread-startup-bootstrap");
 
   return Effect.gen(function* () {
     const dispatchCalls = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -297,7 +280,7 @@ it.effect("resolveAutoBootstrapWelcomeTargets returns existing project and threa
               kind: "workspace" as const,
               title: "Startup Project",
               workspaceRoot: "/tmp/startup-project",
-              defaultModelSelection: getAutoBootstrapDefaultModelSelection(),
+              defaultModelSelection: null,
               scripts: [],
               createdAt: "2026-01-01T00:00:00.000Z",
               updatedAt: "2026-01-01T00:00:00.000Z",
@@ -307,7 +290,6 @@ it.effect("resolveAutoBootstrapWelcomeTargets returns existing project and threa
         isProjectPhoneAlertsMuted: () => Effect.succeed(false),
         listProjectShells: () => Effect.die("unused"),
         getProjectShellById: () => Effect.die("unused"),
-        getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.some(bootstrapThreadId)),
         getThreadCheckpointContext: () => Effect.succeed(Option.none()),
         getFullThreadDiffContext: () => Effect.succeed(Option.none()),
         listThreadDiffStatBaselines: () => Effect.succeed([]),
@@ -339,15 +321,12 @@ it.effect("resolveAutoBootstrapWelcomeTargets returns existing project and threa
       Effect.provide(NodeServices.layer),
     );
 
-    assert.deepStrictEqual(targets, {
-      bootstrapProjectId,
-      bootstrapThreadId,
-    });
+    assert.deepStrictEqual(targets, { bootstrapProjectId });
     assert.deepStrictEqual(yield* Ref.get(dispatchCalls), []);
   });
 });
 
-it.effect("resolveAutoBootstrapWelcomeTargets creates a project and thread when missing", () =>
+it.effect("resolveAutoBootstrapWelcomeTargets creates a missing project, and no thread in it", () =>
   Effect.gen(function* () {
     const dispatchCalls = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
     const targets = yield* resolveAutoBootstrapWelcomeTargets.pipe(
@@ -369,7 +348,6 @@ it.effect("resolveAutoBootstrapWelcomeTargets creates a project and thread when 
         isProjectPhoneAlertsMuted: () => Effect.succeed(false),
         listProjectShells: () => Effect.die("unused"),
         getProjectShellById: () => Effect.die("unused"),
-        getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
         getThreadCheckpointContext: () => Effect.succeed(Option.none()),
         getFullThreadDiffContext: () => Effect.succeed(Option.none()),
         listThreadDiffStatBaselines: () => Effect.succeed([]),
@@ -401,21 +379,15 @@ it.effect("resolveAutoBootstrapWelcomeTargets creates a project and thread when 
       Effect.provide(NodeServices.layer),
     );
 
-    assert.equal(typeof targets.bootstrapProjectId, "string");
-    assert.equal(typeof targets.bootstrapThreadId, "string");
     const commands = yield* Ref.get(dispatchCalls);
     assert.deepStrictEqual(
       commands.map((command) => command.type),
-      ["project.create", "thread.create"],
+      ["project.create"],
     );
-
     const projectCreate = commands[0];
-    const threadCreate = commands[1];
-    assert.equal(projectCreate?.type, "project.create");
-    assert.equal(threadCreate?.type, "thread.create");
-    if (projectCreate?.type === "project.create" && threadCreate?.type === "thread.create") {
+    if (projectCreate?.type === "project.create") {
       assert.equal(projectCreate.defaultModelSelection, null);
-      assert.deepStrictEqual(threadCreate.modelSelection, getAutoBootstrapDefaultModelSelection());
+      assert.deepStrictEqual(targets, { bootstrapProjectId: projectCreate.projectId });
     }
   }),
 );

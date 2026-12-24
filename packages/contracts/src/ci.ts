@@ -270,6 +270,23 @@ export const CiWorkflowsResult = Schema.Struct({
 });
 export type CiWorkflowsResult = typeof CiWorkflowsResult.Type;
 
+export const CiRefsInput = Schema.Struct({
+  ...CiRepositoryRef.fields,
+  /** Part of a name, to find the ones a long list leaves out. */
+  query: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(255))),
+});
+export type CiRefsInput = typeof CiRefsInput.Type;
+
+/** What a workflow can be started on. */
+export const CiRefsResult = Schema.Struct({
+  /** By last commit, newest first. A name that is exactly the query leads, here and in `tags`. */
+  branches: Schema.Array(TrimmedNonEmptyString),
+  tags: Schema.Array(TrimmedNonEmptyString),
+  /** The repository has more that match than these. */
+  hasMore: Schema.Boolean,
+});
+export type CiRefsResult = typeof CiRefsResult.Type;
+
 /** Starts a workflow on the project's own remote; any other repository is refused. */
 export const CiDispatchInput = Schema.Struct({
   ...CiRepositoryRef.fields,

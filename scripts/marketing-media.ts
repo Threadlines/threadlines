@@ -584,7 +584,8 @@ async function rendererSnapshot(manifest: CaptureManifest): Promise<{
             height: window.innerHeight,
             deviceScaleFactor: window.devicePixelRatio,
             theme: document.documentElement.classList.contains("dark") ? "dark" : "light",
-            readyState: document.readyState,
+            // With the theme already on, the page about to reload would pass for the new one.
+            readyState: window.captureReloading ? "reloading" : document.readyState,
             activeProjectName: activeHeader?.getAttribute("data-active-project-name") ?? null,
             activeThreadTitle: activeHeader?.getAttribute("data-active-thread-title") ?? null,
             text: document.body?.innerText ?? "",
@@ -881,6 +882,7 @@ async function applyShowcaseTheme(
       }
       await settings.updateClientSettingsAndPersist({ themeGlass: ${String(scene.glass)} });
       sessionStorage.setItem("threadlines:marketing-capture-scene", ${JSON.stringify(scene.id)});
+      window.captureReloading = true;
       setTimeout(() => location.reload(), 50);
       return true;
     })()`,
@@ -920,7 +922,10 @@ function sceneAppearanceProblem(
   if (appearance.glass !== scene.glass) {
     return `Scene requires Glass ${String(scene.glass)}, but it is ${appearance.glass === null ? "unset" : String(appearance.glass)}.`;
   }
-  if (appearance.backdrop !== "running" || appearance.backdropFps <= 0) {
+  // "running" means a frame is on screen. The art then rests while the window is behind another
+  // app, which a still can show and a recording can't.
+  const isMoving = appearance.backdropFps > 0;
+  if (appearance.backdrop !== "running" || (scene.kind !== "still" && !isMoving)) {
     return `The ${showcaseName ?? scene.theme} art hasn't drawn yet (${appearance.backdrop ?? "no art"}).`;
   }
   return null;

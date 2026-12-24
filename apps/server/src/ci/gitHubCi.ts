@@ -2,6 +2,7 @@
 import type {
   CiAccess,
   CiJob,
+  CiRefsResult,
   CiRun,
   CiRunKind,
   CiStatus,
@@ -142,6 +143,81 @@ export const RawWorkflowFilesJson = Schema.fromJsonString(
     }),
   }),
 );
+
+/**
+ * GitHub sorts tags by date and branches only by name, so the branches' dates
+ * are read too. A name given in full is looked up by itself: a search for `v1`
+ * can fill its page with `v1.30` and the like.
+ */
+export const REFS_QUERY = `query($owner: String!, $name: String!, $query: String!, $branch: String!, $tag: String!) {
+  repository(owner: $owner, name: $name) {
+    branch: ref(qualifiedName: $branch) { name }
+    tag: ref(qualifiedName: $tag) { name }
+    branches: refs(refPrefix: "refs/heads/", query: $query, first: 100) {
+      nodes { name target { ... on Commit { committedDate } } }
+      pageInfo { hasNextPage }
+    }
+    tags: refs(
+      refPrefix: "refs/tags/", query: $query, first: 30
+      orderBy: { field: TAG_COMMIT_DATE, direction: DESC }
+    ) {
+      nodes { name }
+      pageInfo { hasNextPage }
+    }
+  }
+}`;
+
+const RawRef = Schema.optional(Schema.NullOr(Schema.Struct({ name: Schema.String })));
+
+const RawRefs = Schema.NullOr(
+  Schema.Struct({
+    nodes: Schema.NullOr(
+      Schema.Array(
+        Schema.NullOr(
+          Schema.Struct({
+            name: Schema.String,
+            target: Schema.optional(
+              Schema.NullOr(Schema.Struct({ committedDate: Schema.optional(NullableString) })),
+            ),
+          }),
+        ),
+      ),
+    ),
+    pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
+  }),
+);
+
+export const RawRefsJson = Schema.fromJsonString(
+  Schema.Struct({
+    data: Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({ branch: RawRef, tag: RawRef, branches: RawRefs, tags: RawRefs }),
+      ),
+    }),
+  }),
+);
+
+export function toRefs({ data: { repository } }: typeof RawRefsJson.Type): CiRefsResult {
+  const branches = (repository?.branches?.nodes ?? [])
+    .flatMap((node) =>
+      // The merge queue's own, gone within minutes.
+      node === null || node.name.startsWith("gh-readonly-queue/")
+        ? []
+        : [{ name: node.name, committedAt: node.target?.committedDate ?? "" }],
+    )
+    .toSorted((left, right) => right.committedAt.localeCompare(left.committedAt));
+  const tags = (repository?.tags?.nodes ?? []).flatMap((node) => node ?? []);
+  const names = (exact: typeof RawRef.Type, found: ReadonlyArray<{ readonly name: string }>) => [
+    ...new Set([...(exact ? [exact] : []), ...found].map(({ name }) => name)),
+  ];
+  return {
+    branches: names(repository?.branch, branches),
+    tags: names(repository?.tag, tags),
+    hasMore:
+      repository?.branches?.pageInfo.hasNextPage === true ||
+      repository?.tags?.pageInfo.hasNextPage === true,
+  };
+}
 
 export const RawDispatchJson = Schema.fromJsonString(
   Schema.Struct({ workflow_run_id: Schema.optional(Schema.NullOr(Schema.Int)) }),

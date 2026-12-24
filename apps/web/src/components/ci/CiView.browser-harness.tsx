@@ -137,6 +137,7 @@ export function makeCiApi(overrides: Partial<CiApi> = {}): CiApi {
     })),
     jobLog: vi.fn(async () => ({ lines: [], omitted: 0 })),
     workflows: vi.fn(async () => ({ access: ACCESS, workflows: [] })),
+    refs: vi.fn(async () => ({ branches: ["release/2.0", "main"], tags: [], hasMore: false })),
     dispatch: vi.fn(async () => ({ runId: null })),
     runAction: vi.fn(async () => undefined),
     updateAlerts: vi.fn(async () => ({ repositories: [], failures: [] })),

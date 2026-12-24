@@ -36,6 +36,9 @@ vi.mock("./subagentTranscriptClient", () => ({
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const THREAD_ID = ThreadId.make("thread-agents");
 
+// Several lines, so it is what the agent was asked rather than its name.
+const ROUTER_PROMPT = "Sweep the router for panel wiring.\nList every route it touches.";
+
 function buildSubagent(overrides: Partial<SubagentProgressItem> = {}): SubagentProgressItem {
   return {
     id: "agent-1",
@@ -45,7 +48,7 @@ function buildSubagent(overrides: Partial<SubagentProgressItem> = {}): SubagentP
     label: "Explore subagent",
     nickname: null,
     role: null,
-    objective: "Sweep the router for panel wiring",
+    objective: null,
     status: "running",
     statusLabel: "Running",
     model: null,
@@ -601,13 +604,21 @@ describe("AgentsPanel", () => {
   it("stands the objective in as the instruction rather than saying it twice", async () => {
     // The default transcript opens on the agent's own work, with no leading
     // message: the shape a forked Codex child arrives in.
-    const mounted = await renderPanel({ subagents: [buildSubagent({ label: "Router sweep" })] });
+    const mounted = await renderPanel({
+      subagents: [buildSubagent({ objective: ROUTER_PROMPT })],
+    });
 
     try {
-      await page.getByRole("button", { name: "Open Router sweep transcript" }).click();
+      await page
+        .getByRole("button", { name: "Open Sweep the router for panel wiring transcript" })
+        .click();
       await expect.element(page.getByText("Walked the route files.")).toBeVisible();
 
-      expect(drilledInInstructionText()).toContain("Sweep the router for panel wiring");
+      // A title that is only the prompt's opening still leaves the prompt to show.
+      await expect
+        .element(page.getByRole("heading", { name: "Sweep the router for panel wiring" }))
+        .toBeVisible();
+      expect(drilledInInstructionText()).toContain("List every route it touches.");
       expect(headerObjectiveText()).toBeNull();
     } finally {
       await mounted.unmount();
@@ -621,7 +632,7 @@ describe("AgentsPanel", () => {
       entries: [
         {
           role: "user",
-          text: "Sweep the router for panel wiring. Report back with a list.",
+          text: `${ROUTER_PROMPT} Report back with a list.`,
           toolUses: [],
         },
         { role: "assistant", text: "Walked the route files.", toolUses: [] },
@@ -630,10 +641,14 @@ describe("AgentsPanel", () => {
       offset: 0,
       totalEntries: 2,
     });
-    const mounted = await renderPanel({ subagents: [buildSubagent({ label: "Router sweep" })] });
+    const mounted = await renderPanel({
+      subagents: [buildSubagent({ objective: ROUTER_PROMPT })],
+    });
 
     try {
-      await page.getByRole("button", { name: "Open Router sweep transcript" }).click();
+      await page
+        .getByRole("button", { name: "Open Sweep the router for panel wiring transcript" })
+        .click();
       await expect.element(page.getByText(/Report back with a list/)).toBeVisible();
 
       expect(drilledInInstructionText()).toContain("Report back with a list");
@@ -653,13 +668,64 @@ describe("AgentsPanel", () => {
       offset: 0,
       totalEntries: 2,
     });
-    const mounted = await renderPanel({ subagents: [buildSubagent({ label: "Router sweep" })] });
+    const mounted = await renderPanel({
+      subagents: [buildSubagent({ objective: ROUTER_PROMPT })],
+    });
 
     try {
-      await page.getByRole("button", { name: "Open Router sweep transcript" }).click();
+      await page
+        .getByRole("button", { name: "Open Sweep the router for panel wiring transcript" })
+        .click();
       await expect.element(page.getByText("Continue where the last agent stopped.")).toBeVisible();
 
       expect(headerObjectiveText()).toContain("Sweep the router for panel wiring");
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("titles an agent with its task, and keeps its kind on the quiet line", async () => {
+    const onMessageThroughParent = vi.fn();
+    const mounted = await renderPanel({
+      providerLabel: "claudeAgent",
+      onMessageThroughParent,
+      subagents: [
+        buildSubagent({
+          id: "review",
+          agentThreadId: "review",
+          role: "general-purpose",
+          objective: "Review PR #1660",
+          model: "opus",
+        }),
+        buildSubagent({
+          id: "explore",
+          agentThreadId: "explore",
+          role: "Explore",
+          objective: "Find where PR checks are read",
+          model: "haiku",
+        }),
+      ],
+    });
+
+    try {
+      const review = page.getByRole("button", { name: "Open Review PR #1660 transcript" });
+      const explore = page.getByRole("button", {
+        name: "Open Find where PR checks are read transcript",
+      });
+      await expect.element(review).toBeVisible();
+      // "General purpose" says nothing, so only the model is left.
+      expect(review.element().textContent).toMatch(/Opus$/);
+      expect(explore.element().textContent).toMatch(/Haiku · Explore$/);
+
+      await review.click();
+      await expect.element(page.getByRole("heading", { name: "Review PR #1660" })).toBeVisible();
+      await expect.element(page.getByText("Walked the route files.")).toBeVisible();
+      // The title already says the task, so neither place below repeats it.
+      expect(drilledInInstructionText()).toBeNull();
+      expect(headerObjectiveText()).toBeNull();
+
+      await page.getByRole("button", { name: "Message through parent" }).click();
+      expect(onMessageThroughParent).toHaveBeenCalledWith("Review PR #1660");
     } finally {
       await mounted.unmount();
     }

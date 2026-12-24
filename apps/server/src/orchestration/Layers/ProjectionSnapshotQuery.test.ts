@@ -1188,14 +1188,6 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
 
         const missingProject = yield* snapshotQuery.getActiveProjectByWorkspaceRoot("/tmp/missing");
         assert.equal(missingProject._tag, "None");
-
-        const firstThreadId = yield* snapshotQuery.getFirstActiveThreadIdByProjectId(
-          asProjectId("project-active"),
-        );
-        assert.equal(firstThreadId._tag, "Some");
-        if (firstThreadId._tag === "Some") {
-          assert.equal(firstThreadId.value, ThreadId.make("thread-first"));
-        }
       }),
   );
 

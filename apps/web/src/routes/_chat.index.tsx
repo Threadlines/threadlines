@@ -23,14 +23,16 @@ import {
   readLastVisitedThreadRoute,
   resolveRestorableThreadRoute,
 } from "../lastVisitedThreadRoute";
-import { isLaunchVisitConsumed, markLaunchVisitConsumed } from "../launchVisit";
+import { isLaunchVisitConsumed, markLaunchVisitConsumed, readLaunchFolder } from "../launchVisit";
 import {
   selectBootstrapCompleteForActiveEnvironment,
   selectProjectsAcrossEnvironments,
-  selectThreadExistsByRef,
+  selectThreadShellByRef,
   useStore,
 } from "../store";
-import { isFolderLaunch } from "../rpc/serverState";
+import { isElectron } from "../env";
+import { getPrimaryKnownEnvironment } from "../environments/primary";
+import { useServerWelcome } from "../rpc/serverState";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
 import { isFirstLaunchOfLaterDay, noteOpenedOn, today } from "../gettingStarted";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
@@ -38,7 +40,7 @@ import { getClientSettings, useClientSettingsHydrated } from "../hooks/useSettin
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "../components/setup/firstRunGateState";
 import { deriveChatIndexState, resolveChatIndexLanding } from "./-chatIndexState";
 
-const SETTINGS_WAIT_MS = 1_000;
+const LAUNCH_WAIT_MS = 1_000;
 
 function ChatIndexRouteView() {
   const { authGateState } = Route.useRouteContext();
@@ -84,8 +86,9 @@ function ChatIndexRouteView() {
  * What `/` resolves to once the workspace has loaded.
  *
  * The launch visit redirects into work: the last thread or draft this
- * environment had open when it still exists, else a fresh draft in the default
- * project (the long-standing cold-start behaviour). Every visit after that is
+ * environment had open when it still exists, else a fresh draft in the folder
+ * Threadlines was started from or the default project. A folder it was started
+ * from for the first time comes before the last thread. Every visit after that is
  * a navigation the user chose, and renders Home instead (the first run when
  * there is no project yet). A new install's first launch on a later day is
  * Home too: it lists what was left (chat/PickUp.tsx). The
@@ -106,13 +109,17 @@ function DefaultProjectDraftRedirect() {
   // this mount is Home, even though it began as the launch.
   const [launchSettled, setLaunchSettled] = useState(false);
   const settingsHydrated = useClientSettingsHydrated();
-  // Slow storage must not hold a launch up: it opens the last thread, then.
+  // The server's welcome names the folder it was started from. The desktop app
+  // is never started from one, and the hosted app has no server of its own.
+  const hasWelcome = useServerWelcome() !== null;
+  const isWelcomed = hasWelcome || isElectron || getPrimaryKnownEnvironment() === null;
+  // Neither may hold a launch up for long: it opens the last thread, then.
   const [stoppedWaiting, setStoppedWaiting] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(() => setStoppedWaiting(true), SETTINGS_WAIT_MS);
+    const timer = setTimeout(() => setStoppedWaiting(true), LAUNCH_WAIT_MS);
     return () => clearTimeout(timer);
   }, []);
-  const canLaunch = settingsHydrated || stoppedWaiting;
+  const canLaunch = (settingsHydrated && isWelcomed) || stoppedWaiting;
   const pickUps = usePickUps();
 
   const openLastVisitedOrDefaultDraft = useEffectEvent(() => {
@@ -129,25 +136,34 @@ function DefaultProjectDraftRedirect() {
     const day = today();
     const isLaterDay = isFirstLaunchOfLaterDay(getClientSettings().gettingStarted, day);
     noteOpenedOn(day);
-    if (isLaterDay && defaultProjectRef && pickUps.length > 0 && !isFolderLaunch()) {
+    const launchFolder = readLaunchFolder();
+    if (isLaterDay && defaultProjectRef && pickUps.length > 0 && !launchFolder) {
       setLaunchSettled(true);
       return;
     }
     const entry = readLastVisitedThreadRoute(activeEnvironmentId);
+    const lastDraft =
+      entry?.kind === "draft"
+        ? useComposerDraftStore.getState().getDraftSession(entry.draftId as DraftId)
+        : null;
+    const lastThread =
+      entry?.kind === "server"
+        ? selectThreadShellByRef(
+            useStore.getState(),
+            scopeThreadRef(activeEnvironmentId, entry.threadId as ThreadId),
+          )
+        : undefined;
+    const lastProjectId = (lastThread ?? lastDraft)?.projectId;
+    // A chat already open in the new folder can have words in it: keep that one.
+    if (launchFolder?.isNew && lastProjectId !== launchFolder.projectRef.projectId) {
+      void handleNewThread(launchFolder.projectRef, { replace: true, focusComposer: false });
+      return;
+    }
     const restored = resolveRestorableThreadRoute({
       entry,
       environmentId: activeEnvironmentId,
-      serverThreadExists:
-        entry?.kind === "server" && activeEnvironmentId
-          ? selectThreadExistsByRef(
-              useStore.getState(),
-              scopeThreadRef(activeEnvironmentId, entry.threadId as ThreadId),
-            )
-          : false,
-      draftThreadExists:
-        entry?.kind === "draft"
-          ? useComposerDraftStore.getState().getDraftSession(entry.draftId as DraftId) !== null
-          : false,
+      serverThreadExists: lastThread !== undefined,
+      draftThreadExists: lastDraft !== null,
     });
 
     if (restored?.kind === "server") {
@@ -166,9 +182,10 @@ function DefaultProjectDraftRedirect() {
       });
       return;
     }
-    if (defaultProjectRef) {
+    const projectRef = launchFolder?.projectRef ?? defaultProjectRef;
+    if (projectRef) {
       // The app opened this draft, not the user: it leaves the keyboard alone.
-      void handleNewThread(defaultProjectRef, { replace: true, focusComposer: false });
+      void handleNewThread(projectRef, { replace: true, focusComposer: false });
       return;
     }
     setLaunchSettled(true);

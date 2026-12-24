@@ -556,9 +556,6 @@ const TurnActivityLookupInput = Schema.Struct({
   turnId: TurnId,
 });
 const ProjectionProjectLookupRowSchema = ProjectionProjectDbRowSchema;
-const ProjectionThreadIdLookupRowSchema = Schema.Struct({
-  threadId: ThreadId,
-});
 const ProjectionThreadCheckpointContextThreadRowSchema = Schema.Struct({
   threadId: ThreadId,
   projectId: ProjectId,
@@ -2093,22 +2090,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_projects
         WHERE project_id = ${projectId}
           AND deleted_at IS NULL
-        LIMIT 1
-      `,
-  });
-
-  const getFirstActiveThreadIdByProject = SqlSchema.findOneOption({
-    Request: ProjectIdLookupInput,
-    Result: ProjectionThreadIdLookupRowSchema,
-    execute: ({ projectId }) =>
-      sql`
-        SELECT
-          thread_id AS "threadId"
-        FROM projection_threads
-        WHERE project_id = ${projectId}
-          AND deleted_at IS NULL
-          AND archived_at IS NULL
-        ORDER BY created_at ASC, thread_id ASC
         LIMIT 1
       `,
   });
@@ -4912,18 +4893,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
-  const getFirstActiveThreadIdByProjectId: ProjectionSnapshotQueryShape["getFirstActiveThreadIdByProjectId"] =
-    (projectId) =>
-      getFirstActiveThreadIdByProject({ projectId }).pipe(
-        Effect.mapError(
-          toPersistenceSqlOrDecodeError(
-            "ProjectionSnapshotQuery.getFirstActiveThreadIdByProjectId:query",
-            "ProjectionSnapshotQuery.getFirstActiveThreadIdByProjectId:decodeRow",
-          ),
-        ),
-        Effect.map(Option.map((row) => row.threadId)),
-      );
-
   const getThreadCheckpointContext: ProjectionSnapshotQueryShape["getThreadCheckpointContext"] = (
     threadId,
   ) =>
@@ -5977,7 +5946,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     listProjectShells,
     getProjectShellById,
     isProjectPhoneAlertsMuted,
-    getFirstActiveThreadIdByProjectId,
     getThreadCheckpointContext,
     getFullThreadDiffContext,
     listThreadDiffStatBaselines,

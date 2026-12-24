@@ -4,7 +4,6 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProjectId,
-  ThreadId,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
@@ -236,7 +235,6 @@ describe("serverState", () => {
         cwd: "/tmp/workspace",
         projectName: "t3-code",
         bootstrapProjectId: ProjectId.make("project-1"),
-        bootstrapThreadId: ThreadId.make("thread-1"),
       },
     });
 
@@ -245,7 +243,6 @@ describe("serverState", () => {
       cwd: "/tmp/workspace",
       projectName: "t3-code",
       bootstrapProjectId: ProjectId.make("project-1"),
-      bootstrapThreadId: ThreadId.make("thread-1"),
     });
 
     const lateListener = vi.fn();
@@ -255,7 +252,6 @@ describe("serverState", () => {
       cwd: "/tmp/workspace",
       projectName: "t3-code",
       bootstrapProjectId: ProjectId.make("project-1"),
-      bootstrapThreadId: ThreadId.make("thread-1"),
     });
 
     unsubscribeLate();
