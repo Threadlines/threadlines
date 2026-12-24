@@ -1441,14 +1441,24 @@ describe("MessagesTimeline", () => {
       }
     });
 
-    it("folds an agent's answered side question to its first line", async () => {
+    it("folds an agent's answered side question to its first line, marked done", async () => {
       await waitForProductionStyles();
       const screen = await renderTimeline(
-        timeline([sideView({ fromAgent: true, state: "answered", answer: ANSWER })]),
+        timeline([
+          sideView({ fromAgent: true, state: "answered", answer: ANSWER }),
+          sideView({ id: "side-live", fromAgent: true, state: "answering" }),
+        ]),
       );
       try {
         await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
-        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(row()!.textContent).toContain("Answered · The lock is released in finally.");
+        // The same agent is still on another question: only that row's dots move.
+        const marks = (id?: string) => [
+          row(id)!.querySelectorAll("[data-side-mark]").length,
+          row(id)!.querySelectorAll(".working-dots").length,
+        ];
+        expect(marks()).toEqual([1, 0]);
+        expect(marks("side-live")).toEqual([0, 1]);
         expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
         row()!.click();
         await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { SideTurnId } from "@threadlines/contracts";
 import type { TimestampFormat } from "@threadlines/contracts/settings";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 import { roomAgentKey, type RoomAgentLabel, type RoomAgentNames } from "../../rooms";
@@ -16,6 +16,7 @@ import {
   sideAnswerLiveWork,
   sideCount,
   sideEndedAt,
+  sideEnding,
   sideLiveWords,
   sideResult,
   type SideAnswerView,
@@ -37,26 +38,56 @@ interface RowProps {
   slim?: boolean;
 }
 
-/** What it is doing now, or how it ended. */
-function sideTitle(view: SideAnswerView, names: RoomAgentNames | null, tail?: string) {
-  if (view.state === "stopping") return "Stopping";
-  if (!sideLive(view)) return tail ?? sideResult(view);
+/** The mark before a row's words: moving dots while the agent works, then a
+ *  check for an answer or a cross for any other end. The check stays neutral.
+ *  It says the agent is done, not that a review passed. */
+function SideMark({ view }: { view: SideAnswerView }) {
+  if (view.state === "stopping") return null;
+  if (view.state === "answering")
+    return <WorkingAnchorDots state="working" className="shrink-0 text-primary-graph" />;
+  const Icon = view.state === "answered" ? CheckIcon : XIcon;
   return (
-    sideAnswerLiveWork(view, names).step ||
-    sideLiveWords(view.answer?.text ?? "") ||
-    (view.steps.length ? "Thinking" : "Starting")
+    <Icon
+      aria-hidden
+      className={cn("size-3.5 shrink-0", !sideFailed(view) && "text-foreground")}
+      data-side-mark={view.state}
+    />
   );
 }
 
-function sideTone(view: SideAnswerView, tail?: string) {
-  if (sideLive(view) || (tail !== undefined && view.state === "answered"))
-    return "text-muted-foreground";
+/** What it is doing now, or how it ended. */
+function SideWords({
+  view,
+  names,
+  tail,
+}: {
+  view: SideAnswerView;
+  names: RoomAgentNames | null;
+  tail?: string | undefined;
+}) {
+  if (view.state === "stopping") return "Stopping";
+  if (sideLive(view))
+    return (
+      sideAnswerLiveWork(view, names).step ||
+      sideLiveWords(view.answer?.text ?? "") ||
+      (view.steps.length ? "Thinking" : "Starting")
+    );
+  if (tail !== undefined) return tail;
+  const { status, text } = sideEnding(view);
   return (
-    view.state === "failed" &&
-    (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
-    "text-destructive-foreground"
+    <>
+      <span className={cn(!sideFailed(view) && "text-foreground")}>{status}</span>
+      {text && ` · ${text}`}
+    </>
   );
 }
+
+function sideFailed(view: SideAnswerView) {
+  return view.state === "failed" && (view.outcome ?? view.question.requestOutcome) !== "timeout";
+}
+
+const sideTone = (view: SideAnswerView) =>
+  sideFailed(view) ? "text-destructive-foreground" : "text-muted-foreground";
 
 function SideClock({ view, className }: { view: SideAnswerView; className?: string }) {
   return (
@@ -163,10 +194,12 @@ export function SideRow({
             </span>
           )}
         </span>
-        <span className={cn("side-tail flex min-w-0 items-center gap-1.5", sideTone(view, tail))}>
-          {view.state === "answering" && <WorkingAnchorDots state="working" className="shrink-0" />}
+        <span className={cn("side-tail flex min-w-0 items-center gap-1.5", sideTone(view))}>
+          <SideMark view={view} />
           <span data-chat-find-body={!stop && !view.answer ? "" : undefined} className="truncate">
-            <bdi>{sideTitle(view, names, tail)}</bdi>
+            <bdi>
+              <SideWords view={view} names={names} tail={tail} />
+            </bdi>
           </span>
           {note && (
             <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">
@@ -357,15 +390,13 @@ function SideLine({
       >
         {!unfolded && (
           <>
-            {shown.state === "answering" && (
-              <WorkingAnchorDots state="working" className="shrink-0" />
-            )}
+            <SideMark view={shown} />
             <span className="truncate">
               <bdi>
                 <span className="side-who">
                   {agents?.get(roomAgentKey(shown.participantId))?.name ?? "Former agent"}:{" "}
                 </span>
-                {sideTitle(shown, names)}
+                <SideWords view={shown} names={names} />
               </bdi>
             </span>
           </>

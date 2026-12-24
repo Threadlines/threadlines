@@ -19,6 +19,51 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 
+/** One line of Markdown as plain words. */
+export const plainMarkdownLine = (line: string) =>
+  line
+    .replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
+    .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
+    .trim();
+
+/** Longer than any row shows, so a one-paragraph answer isn't kept twice. */
+const HEADLINE_MAX = 300;
+
+/**
+ * What an answer says first, as one line of plain words. A heading on its own
+ * ("Findings") says little, so the line right under it comes along. A table or
+ * code has no such line, and the next one can belong to another section ("The
+ * rest is fine"), so a heading over either stands alone. Empty when there are
+ * no words.
+ */
+export function answerHeadline(text: string): string {
+  let heading = "";
+  let words = "";
+  let inCode = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    const fence = /^(?:```|~~~)/.test(line);
+    if (fence) inCode = !inCode;
+    if (fence || inCode || line.startsWith("|")) {
+      if (heading) break;
+      continue;
+    }
+    const plain = plainMarkdownLine(line);
+    if (!/[\p{L}\d]/u.test(plain)) continue;
+    if (/^#+\s/.test(line)) {
+      heading ||= plain;
+      continue;
+    }
+    words = plain;
+    break;
+  }
+  const headline = [heading, words].filter(Boolean).join(/[.:!?]$/.test(heading) ? " " : ": ");
+  const characters = Array.from(headline);
+  return characters.length > HEADLINE_MAX
+    ? `${characters.slice(0, HEADLINE_MAX).join("").trimEnd()}…`
+    : headline;
+}
+
 // Antigravity can report end_turn after a denial and mark the rest of the
 // batch failed without output. Only describe the failure that has evidence.
 export function reviewToolFailure(

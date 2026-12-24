@@ -460,6 +460,7 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.agentModels ? { agentModels: message.agentModels } : {}),
     ...(message.sentFrom ? { sentFrom: message.sentFrom } : {}),
     ...(message.pastedRanges ? { pastedRanges: message.pastedRanges } : {}),
+    ...(message.headline !== undefined ? { headline: message.headline } : {}),
     ...(message.trigger ? { trigger: message.trigger } : {}),
     ...(message.notSent ? { notSent: true as const } : {}),
     ...(message.imported ? { imported: true as const } : {}),
@@ -2464,6 +2465,7 @@ function upsertThreadMessage(
     ...(message.text.length > 0 && !message.streaming
       ? { pastedRanges: message.pastedRanges }
       : {}),
+    ...(message.headline !== undefined ? { headline: message.headline } : {}),
     ...(message.imported ? { imported: true as const } : {}),
     ...(existingMessage.afterMove === true || message.afterMove === true
       ? { afterMove: true as const }
@@ -3555,6 +3557,7 @@ function applyEnvironmentOrchestrationEvent(
           ...(event.payload.pastedRanges !== undefined
             ? { pastedRanges: event.payload.pastedRanges }
             : {}),
+          ...(event.payload.headline !== undefined ? { headline: event.payload.headline } : {}),
           ...(event.payload.trigger !== undefined ? { trigger: event.payload.trigger } : {}),
           ...(event.payload.imported ? { imported: true } : {}),
           ...(event.payload.notSent === true ? { notSent: true as const } : {}),
