@@ -51,7 +51,11 @@ import {
   type CursorSdkWorkerClientShape,
 } from "../cursorSdk/CursorSdkWorkerClient.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
-import { cursorPresentation, isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
+import {
+  cursorAuth,
+  cursorPresentation,
+  isCursorScheduledProbeDue,
+} from "../Drivers/CursorDriver.ts";
 import {
   classifyWireErrorCategory,
   cursorSdkUsageLimitFromError,
@@ -2020,6 +2024,15 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
         }),
       ).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("keeps the account's email out of the label every list prints", () => {
+    expect(cursorAuth({ source: "stored", email: "someone@example.com" })).toEqual({
+      status: "authenticated",
+      type: "oauth",
+      label: "Grok Build account",
+      email: "someone@example.com",
+    });
   });
 
   it("isCursorScheduledProbeDue re-checks past key expiry and backs off persistent failures to 30m", () => {
