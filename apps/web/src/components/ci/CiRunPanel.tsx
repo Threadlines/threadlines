@@ -1,11 +1,13 @@
 import { scopeProjectRef } from "@threadlines/client-runtime";
-import type { CiJob, CiRunAction, CiRunDetail, CiStatus } from "@threadlines/contracts";
+import type { CiJob, CiRun, CiRunAction, CiStatus } from "@threadlines/contracts";
+import { sourceControlHostLabel } from "@threadlines/shared/sourceControl";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLinkIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import {
+  ciErrorReason,
   ciErrorText,
   ciJobLogQueryOptions,
   ciQueryKeys,
@@ -33,12 +35,13 @@ import {
   ciDetailStatusText,
   ciFailedStep,
   ciRunPlace,
+  hasCiJobLog,
   isCiFailed,
   isCiLive,
   type CiRepositoryEntry,
 } from "./ci.logic";
 import { ciRunLabel, type CiChange } from "./ciChanges.logic";
-import { buildCiFailureHandoff } from "./ciHandoff.logic";
+import { buildCiFailureHandoff, ciRunUrl } from "./ciHandoff.logic";
 import { CiElapsed, CiJobBar, CiStatusGlyph } from "./ciPresentation";
 
 /** The frame around whatever stands beside the list: the way out, then a scrolling column. */
@@ -71,11 +74,11 @@ export function CiPanelFrame({
   );
 }
 
-function OpenOnGitHubButton({ url }: { readonly url: string }) {
+function OpenOnHostButton({ name, url }: { readonly name: string; readonly url: string }) {
   return (
     <Button variant="ghost" size="sm" onClick={() => openExternalUrl(url)}>
       <ExternalLinkIcon />
-      GitHub
+      {name}
     </Button>
   );
 }
@@ -112,13 +115,15 @@ export function CiRunPanel({
       awaitsChange: request !== null,
     }),
   );
-  const url =
-    answer.data?.run.url ??
-    `https://${repository.host}/${repository.repository}/actions/runs/${runId}`;
   return (
     <CiPanelFrame
       name={repositoryName}
-      actions={<OpenOnGitHubButton url={url} />}
+      actions={
+        <OpenOnHostButton
+          name={sourceControlHostLabel(repository.provider, repository.host)}
+          url={answer.data?.run.url ?? ciRunUrl(repository, runId, null)}
+        />
+      }
       onClose={onClose}
     >
       {change && change.runs.length + change.earlier.length > 1 ? (
@@ -142,7 +147,7 @@ export function CiRunPanel({
         />
       ) : answer.isError ? (
         isCiSignInError(answer.error) ? (
-          <CiSignIn error={answer.error} />
+          <CiSignIn error={answer.error} provider={repository.provider} />
         ) : (
           <Empty>
             <EmptyHeader>
@@ -244,15 +249,18 @@ export function CiRunSkeleton({ label }: { readonly label: string }) {
 /** What was asked of the host, until the run shows it. */
 interface CiActionRequest {
   readonly action: CiRunAction;
-  readonly attempt: number;
+  /** The run as it was then. */
+  readonly run: Pick<CiRun, "attempt" | "endedAt">;
 }
 
 /** After this long without a sign of it, the button may be pressed again. */
 const ACTION_WAIT_MS = 90_000;
 
-function isActionDone(request: CiActionRequest, { run }: CiRunDetail): boolean {
-  if (run.attempt > request.attempt) return true;
-  return request.action === "cancel" ? !isCiLive(run.status) : isCiLive(run.status);
+function isActionDone(request: CiActionRequest, run: CiRun): boolean {
+  if (run.attempt > request.run.attempt) return true;
+  if (request.action === "cancel") return !isCiLive(run.status);
+  // It can be over again before anyone looks: then only its end has moved.
+  return isCiLive(run.status) || run.endedAt !== request.run.endedAt;
 }
 
 function CiRunBody({
@@ -278,7 +286,7 @@ function CiRunBody({
     if (autoFocusTitle) title.current?.focus();
   }, [autoFocusTitle]);
 
-  const isDone = request !== null && isActionDone(request, answer);
+  const isDone = request !== null && isActionDone(request, run);
   const queryClient = useQueryClient();
   useEffect(() => {
     if (request === null) return;
@@ -358,8 +366,7 @@ function CiRunBody({
         {/* Another attempt has other jobs, and what was open in the last one means nothing there. */}
         <CiJobs
           key={run.attempt}
-          environmentId={source.environmentId}
-          repository={source.repository}
+          source={source}
           detail={{ access, run, jobs, readAt: answer.readAt }}
         />
       </div>
@@ -390,19 +397,22 @@ function CiRunActions({
   const failed = isCiFailed(run.status);
   const failedJobs = jobs.filter((job) => isCiFailed(job.status));
 
+  const allows = (wanted: CiRunAction) =>
+    access.canWrite && (access.runActions?.includes(wanted) ?? true);
+
   const ask = (next: CiRunAction) => {
     if (request !== null || action.isPending) return;
-    onRequestChange({ action: next, attempt: run.attempt });
+    onRequestChange({ action: next, run });
     action.mutate({ source, action: next }, { onError: () => onRequestChange(null) });
   };
   const readFailedLog = async (job: CiJob | undefined) => {
-    if (!job || job.message !== undefined) return null;
+    if (!job || (job.steps.length === 0 && !hasCiJobLog(job))) return null;
     try {
       return await queryClient.fetchQuery({
         ...ciJobLogQueryOptions({
           source,
-          runId: run.id,
-          jobId: job.id,
+          run,
+          job,
           stepNumber: ciFailedStep(job)?.number ?? null,
         }),
         retry: false,
@@ -417,6 +427,7 @@ function CiRunActions({
     setIsPreparing(true);
     try {
       const prompt = buildCiFailureHandoff({
+        provider: repository.provider,
         host: repository.host,
         repository: repository.repository,
         run,
@@ -440,7 +451,7 @@ function CiRunActions({
           </Button>,
         ]
       : []),
-    ...(access.canWrite && live
+    ...(allows("cancel") && live
       ? [
           <Button
             key="cancel"
@@ -453,7 +464,7 @@ function CiRunActions({
           </Button>,
         ]
       : []),
-    ...(access.canWrite && !live && failedJobs.length > 0
+    ...(allows("rerun-failed") && !live && failedJobs.length > 0
       ? [
           <Button
             key="rerun-failed"
@@ -470,7 +481,7 @@ function CiRunActions({
           </Button>,
         ]
       : []),
-    ...(access.canWrite && !live
+    ...(allows("rerun-all") && !live
       ? [
           <Button
             key="rerun-all"
@@ -489,7 +500,9 @@ function CiRunActions({
       {buttons.length > 0 ? <div className="mt-3 flex flex-wrap gap-2">{buttons}</div> : null}
       {action.isError ? (
         <p role="alert" className="mt-2 text-xs wrap-anywhere text-destructive-foreground">
-          {ciErrorText(action.error)}
+          {ciErrorReason(action.error) === null
+            ? "No answer came back, so this may have worked. Check the run before trying again."
+            : ciErrorText(action.error)}
         </p>
       ) : null}
     </>

@@ -45,7 +45,7 @@ import { openExternalUrl } from "../../lib/externalLinks";
 import { cn, pluralize } from "../../lib/utils";
 import ChatMarkdown from "../ChatMarkdown";
 import { CiJobSteps } from "../ci/CiJobs";
-import { parseCiCheckUrl, type CiCheckJob } from "../ci/ciCheckUrl.logic";
+import { ciCheckJob, type CiCheckJob } from "../ci/ciCheckUrl.logic";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { Textarea } from "../ui/textarea";
@@ -499,17 +499,21 @@ function PullRequestChecksSection({
       ? null
       : CHECK_TONES[summary.state === "success" ? "success" : summary.state];
   const rows = showAll ? checks : summary.attention;
-  // Steps are read from GitHub only, though Gitea's check links look the same. An older
-  // server has none to show. Those checks open on the host, as before.
+  // An older server has no steps to show: its checks open on the host, as before.
   const hasCi = useCiEnvironments().some((entry) => entry.environmentId === environmentId);
-  const showsSteps = hasCi && detail.provider === "github";
+  const { provider, host } = detail;
   const renderCheck = (check: PullRequestCheck, key: string) => (
     <PullRequestCheckRow
       key={key}
       check={check}
       environmentId={environmentId}
       projectId={reference.projectId}
-      job={showsSteps && detail.host ? parseCiCheckUrl(check.url, detail.host) : null}
+      provider={provider}
+      job={
+        hasCi && host
+          ? ciCheckJob(check, { provider, host, repository: reference.repository })
+          : null
+      }
       {...(onFixCheck ? { onFixCheck } : {})}
     />
   );
@@ -593,12 +597,14 @@ function PullRequestCheckRow({
   check,
   environmentId,
   projectId,
+  provider,
   job,
   onFixCheck,
 }: {
   readonly check: PullRequestCheck;
   readonly environmentId: EnvironmentId;
   readonly projectId: PullRequestRef["projectId"];
+  readonly provider: PullRequestDetail["provider"];
   readonly job: CiCheckJob | null;
   readonly onFixCheck?: (check: PullRequestCheck) => void;
 }) {
@@ -680,10 +686,14 @@ function PullRequestCheckRow({
       {job && open ? (
         <div className="pb-3 pl-5.5">
           <CiJobSteps
-            environmentId={environmentId}
-            repository={{ projectId, repository: job.repository, host: job.host }}
+            source={{
+              environmentId,
+              provider,
+              repository: { projectId, repository: job.repository, host: job.host },
+            }}
             runId={job.runId}
             jobId={job.jobId}
+            checkName={check.name}
           />
         </div>
       ) : null}

@@ -116,7 +116,7 @@ const makeHarness = Effect.gen(function* () {
     });
   const outside = Layer.mergeAll(
     Layer.mock(CiService)({
-      repositories: Effect.sync(() => ({ repositories: host.repositories })),
+      repositories: () => Effect.sync(() => ({ repositories: host.repositories })),
       access: () =>
         Effect.suspend((): Effect.Effect<CiAccess, CiServiceError> =>
           host.accessError !== null
@@ -135,6 +135,7 @@ const makeHarness = Effect.gen(function* () {
               (run) =>
                 (query.branch === undefined || run.branch === query.branch) &&
                 (query.workflowId === undefined || run.workflowId === query.workflowId) &&
+                (query.event === undefined || run.kind === query.event) &&
                 (query.failedOnly !== true || run.status === "failure") &&
                 (query.createdSince === undefined ||
                   Date.parse(run.createdAt) >= Date.parse(query.createdSince)),
@@ -146,6 +147,7 @@ const makeHarness = Effect.gen(function* () {
             hasMore: matching.length > end,
           };
         }),
+      releaseEvents: () => Effect.succeed(["release"]),
       readRun: (ref, id) =>
         Effect.gen(function* () {
           yield* asked(ref.repository);
@@ -190,10 +192,9 @@ const makeHarness = Effect.gen(function* () {
       Layer.buildWithScope(scope),
     );
     const alerts = Context.get(context, CiFailureAlerts.CiFailureAlerts);
-    const snapshot: Effect.Effect<CiAlertsSnapshot, CiServiceError> = alerts.snapshots.pipe(
-      Stream.runHead,
-      Effect.map(Option.getOrThrow),
-    );
+    const snapshot: Effect.Effect<CiAlertsSnapshot, CiServiceError> = alerts
+      .snapshots({})
+      .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
     return { alerts, snapshot, stop: Scope.close(scope, Exit.void) };
   });
 
@@ -406,7 +407,7 @@ it.effect("announces a release that waited seven hours and then failed, also aft
   ),
 );
 
-it.effect("finds old runs that failed again on a tag, and on main behind a page of others", () =>
+it.effect("finds old runs that failed again on a tag, and behind a page of others", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { phone, addRun, changeRun, pass, start } = yield* makeHarness;
@@ -418,6 +419,14 @@ it.effect("finds old runs that failed again on a tag, and on main behind a page 
         branch: "v2.0.0",
       });
       const main = yield* addRun("cancelled", { agoMinutes, workflowId: "8" });
+      const laterTag = yield* addRun("waiting", {
+        agoMinutes,
+        kind: "release",
+        event: "push",
+        branch: "v3.0.0",
+        workflowId: "9",
+        passedSoFar: true,
+      });
       const { snapshot } = yield* start;
       yield* pass(2);
       yield* changeRun(tag.id, { attempt: 2, status: "failure" });
@@ -428,9 +437,11 @@ it.effect("finds old runs that failed again on a tag, and on main behind a page 
         yield* addRun("failure", { kind: "pull-request", event: "pull_request", branch: "topic" });
       }
       yield* changeRun(main.id, { attempt: 2, status: "failure" });
+      // Someone pressed its manual step after all.
+      yield* changeRun(laterTag.id, { status: "failure", passedSoFar: false });
       yield* pass(4);
-      assert.sameMembers(runIds(yield* snapshot), [tag.id, main.id]);
-      assert.strictEqual(phone.sent.length, 2);
+      assert.sameMembers(runIds(yield* snapshot), [tag.id, main.id, laterTag.id]);
+      assert.strictEqual(phone.sent.length, 3);
     }),
   ),
 );
@@ -561,7 +572,7 @@ it.effect("an account that can't see a repository never sees or sends its failur
       phone.sent.length = 0;
       const second = yield* start;
       const seen: CiAlertsSnapshot[] = [];
-      yield* second.alerts.snapshots.pipe(
+      yield* second.alerts.snapshots({}).pipe(
         Stream.runForEach((snapshot) => Effect.sync(() => seen.push(snapshot))),
         Effect.forkScoped,
       );

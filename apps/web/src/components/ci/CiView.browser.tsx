@@ -376,6 +376,38 @@ describe("CiView", () => {
     }
   });
 
+  it("shows a job without steps by its whole log, with the buttons and the name of its host", async () => {
+    const repository = { host: "gitlab.com", repository: "acme/mobile/app" };
+    const run = makeRun({ status: "failure", endedAt: ago(500) });
+    const ci = makeCiApi({
+      repositories: vi.fn(async () => ({
+        repositories: [
+          {
+            projectId: PROJECT_ID,
+            projectTitle: "App",
+            provider: "gitlab" as const,
+            ...repository,
+          },
+        ],
+      })),
+      run: vi.fn(async () => ({
+        access: { ...ACCESS, runActions: ["cancel" as const, "rerun-failed" as const] },
+        run,
+        jobs: [makeJob({ name: "test: unit", status: "failure", hasLog: true })],
+        readAt: ago(0),
+      })),
+      jobLog: vi.fn(async () => ({ lines: [{ text: "Job failed: exit code 1" }], omitted: 9 })),
+    });
+    rendered = await renderCiView(ci, { selection: { ...repository, runId: "1" } });
+
+    await expect.element(page.getByText("Job failed: exit code 1")).toBeVisible();
+    expect(ci.jobLog).toHaveBeenCalledWith(expect.not.objectContaining({ stepNumber: 1 }));
+    await expect.element(page.getByRole("button", { name: "Open log on GitLab" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "GitLab", exact: true })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Re-run failed job" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Re-run all jobs" }).query()).toBeNull();
+  });
+
   it("keeps saying a run is being cancelled until GitHub shows it", async () => {
     let status: "running" | "cancelled" = "running";
     const ci = makeCiApi({

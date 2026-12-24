@@ -8,6 +8,7 @@ import {
   type CiAccess,
   type CiAlertsSnapshot,
   type CiAlertsUpdateInput,
+  type CiClientInput,
   type CiFailure,
   type CiRepository,
   type CiRepositoryRef,
@@ -44,7 +45,7 @@ import { CiService } from "./CiService.ts";
 
 export interface CiFailureAlertsShape {
   /** What is broken and which repositories are watched, now and after each change. */
-  readonly snapshots: Stream.Stream<CiAlertsSnapshot, CiServiceError>;
+  readonly snapshots: (client: CiClientInput) => Stream.Stream<CiAlertsSnapshot, CiServiceError>;
   readonly updateAlerts: (
     input: CiAlertsUpdateInput,
   ) => Effect.Effect<CiAlertsSnapshot, CiServiceError>;
@@ -70,7 +71,7 @@ const START_DELAY_MS = 30_000;
 const WAKE_EVERY_MS = 30_000;
 const LOOKS_AT_ONCE = 3;
 const PAGE_SIZE = 100;
-/** GitHub lists at most 1,000 runs for one question. */
+/** 1,000 runs, the most GitHub lists for one question. */
 const MAX_PAGES = 10;
 /** Read again each time, for a run the host lists late. */
 const OVERLAP_MS = 10 * MINUTE_MS;
@@ -86,7 +87,7 @@ const MAX_UNFINISHED = 50;
 const ACCESS_FRESH_MS = 6 * 60 * MINUTE_MS;
 const ACCESS_RETRY_MS = 10 * MINUTE_MS;
 
-/** The host's word that this account may not see the repository. GitHub hides a private one as missing. */
+/** The host's word that this account may not see the repository. Most hide a private one as missing. */
 const isRefusal = (error: CiServiceError) =>
   error.reason === "not-found" || error.reason === "forbidden";
 
@@ -114,10 +115,9 @@ const make = Effect.gen(function* () {
   const accesses = new Map<string, { readonly access: CiAccess | null; readonly at: number }>();
   /** When each repository last had its turn, whatever came of it. */
   const lookedAt = new Map<string, number>();
-  /** When a run was last read by itself, so they take turns. */
+  /** When a run was last read by itself, so they take turns. Ids can repeat between repositories. */
   const readAt = new Map<string, number>();
-  const byTurn = (left: string, right: string) =>
-    (readAt.get(left) ?? 0) - (readAt.get(right) ?? 0);
+  const turnKey = (ref: CiRepositoryRef, runId: string) => `${ref.host}/${ref.repository}/${runId}`;
 
   // ----- what clients see ---------------------------------------------------------
 
@@ -175,7 +175,7 @@ const make = Effect.gen(function* () {
   });
 
   const refreshRepositories = Effect.gen(function* () {
-    const read = yield* ci.repositories;
+    const read = yield* ci.repositories({ allHosts: true });
     repositories = read.repositories;
     repositoriesReadAt = yield* Clock.currentTimeMillis;
     yield* publish;
@@ -258,6 +258,11 @@ const make = Effect.gen(function* () {
         // Failed pull requests can fill the page.
         const main = yield* ci.scanRuns(ref, { ...failed, branch: input.defaultBranch });
         for (const run of main.runs) found.set(run.id, run);
+        // So can they for a release that went on after days at a manual step.
+        for (const event of yield* ci.releaseEvents(ref)) {
+          const releases = yield* ci.scanRuns(ref, { ...failed, event });
+          for (const run of releases.runs) found.set(run.id, run);
+        }
       }
       const inList = new Set(listed.runs.map((run) => run.id));
       const runs: CiRun[] = [];
@@ -303,8 +308,10 @@ const make = Effect.gen(function* () {
   const readSingly = (ref: CiRepositoryRef, runIds: ReadonlyArray<string>, atMost: number) =>
     Effect.gen(function* () {
       const read = new Map<string, CiRun | null>();
-      for (const runId of runIds.toSorted(byTurn).slice(0, atMost)) {
-        readAt.set(runId, yield* Clock.currentTimeMillis);
+      const lastTurn = (runId: string) => readAt.get(turnKey(ref, runId)) ?? 0;
+      const inTurn = runIds.toSorted((left, right) => lastTurn(left) - lastTurn(right));
+      for (const runId of inTurn.slice(0, atMost)) {
+        readAt.set(turnKey(ref, runId), yield* Clock.currentTimeMillis);
         const run = yield* ci
           .readRun(ref, runId)
           .pipe(
@@ -325,8 +332,9 @@ const make = Effect.gen(function* () {
         .toSorted((left, right) => Date.parse(right.failedAt) - Date.parse(left.failedAt))
         .slice(0, MAX_JOB_READS);
       const jobs = new Map<string, string | null>();
-      for (const { id, runId, attempt } of wanted) {
-        yield* ci.failureOf(ref, { id: runId, attempt }).pipe(
+      for (const { id, runId, attempt, endedAt } of wanted) {
+        const run = { id: runId, attempt, ...(endedAt === undefined ? {} : { endedAt }) };
+        yield* ci.failureOf(ref, run).pipe(
           Effect.tap((failure) => Effect.sync(() => jobs.set(id, failure?.job ?? null))),
           Effect.ignore,
         );
@@ -383,9 +391,7 @@ const make = Effect.gen(function* () {
       const newest = Math.max(since, ...listed.runs.map((run) => Date.parse(run.createdAt)));
       const stillGoing = [
         ...unread(unfinished),
-        ...runs
-          .filter((run) => countsForAlerts(run) && isUnfinished(run.status))
-          .map((run) => run.id),
+        ...runs.filter((run) => countsForAlerts(run) && isUnfinished(run)).map((run) => run.id),
       ];
       yield* store.saveLook({
         startedFrom,
@@ -566,24 +572,37 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const snapshots: CiFailureAlertsShape["snapshots"] = Stream.unwrap(
-    Effect.gen(function* () {
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          subscribers += 1;
-        }),
-        () =>
+  /** For a client that knows GitHub only. */
+  const onGitHub = (snapshot: CiAlertsSnapshot): CiAlertsSnapshot => {
+    const others = new Set(
+      (repositories ?? []).flatMap(({ provider, host }) => (provider === "github" ? [] : [host])),
+    );
+    return {
+      repositories: snapshot.repositories.filter(({ host }) => !others.has(host)),
+      failures: snapshot.failures.filter(({ host }) => !others.has(host)),
+    };
+  };
+
+  const snapshots: CiFailureAlertsShape["snapshots"] = ({ allHosts }) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        yield* Effect.acquireRelease(
           Effect.sync(() => {
-            subscribers -= 1;
+            subscribers += 1;
           }),
-      );
-      yield* ensureRepositories;
-      yield* Queue.offer(bell, undefined);
-      return SubscriptionRef.changes(snapshotRef).pipe(
-        Stream.filter((snapshot): snapshot is CiAlertsSnapshot => snapshot !== null),
-      );
-    }),
-  );
+          () =>
+            Effect.sync(() => {
+              subscribers -= 1;
+            }),
+        );
+        yield* ensureRepositories;
+        yield* Queue.offer(bell, undefined);
+        return SubscriptionRef.changes(snapshotRef).pipe(
+          Stream.filter((snapshot): snapshot is CiAlertsSnapshot => snapshot !== null),
+          Stream.map((snapshot) => (allHosts === true ? snapshot : onGitHub(snapshot))),
+        );
+      }),
+    );
 
   const invalidateAuthCaches = Effect.gen(function* () {
     yield* store.nextEpoch;

@@ -41,6 +41,7 @@ import {
 import {
   CiAlertsSnapshot,
   CiAlertsUpdateInput,
+  CiClientInput,
   CiDispatchInput,
   CiDispatchResult,
   CiJobLog,
@@ -2292,7 +2293,7 @@ export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraCle
 });
 
 export const WsCiRepositoriesRpc = Rpc.make(WS_METHODS.ciRepositories, {
-  payload: Schema.Struct({}),
+  payload: CiClientInput,
   success: CiRepositoriesResult,
   error: CiServiceError,
 });
@@ -2340,7 +2341,7 @@ export const WsCiRunActionRpc = Rpc.make(WS_METHODS.ciRunAction, {
 });
 
 export const WsCiSubscribeAlertsRpc = Rpc.make(WS_METHODS.ciSubscribeAlerts, {
-  payload: Schema.Struct({}),
+  payload: CiClientInput,
   success: CiAlertsSnapshot,
   error: CiServiceError,
   stream: true,

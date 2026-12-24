@@ -39,6 +39,7 @@ import {
   deriveBitbucketReviewDecision,
   mergeBitbucketKeyedChecks,
   partitionBitbucketComments,
+  withPipelineRun,
   type BitbucketKeyedCheck,
   type BitbucketPage,
   type BitbucketPullRequestRow,
@@ -405,7 +406,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       ),
 
     getChangeRequest: (input) =>
-      withRepository("detail", input.repository, ({ path }) =>
+      withRepository("detail", input.repository, ({ path, fullName }) =>
         Effect.gen(function* () {
           const target = pullRequestPath(path, input.number);
           // Read the pull request first so status lookups bind directly to its
@@ -491,7 +492,9 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
             ],
             { concurrency: 3 },
           );
-          const checks = mergeBitbucketKeyedChecks(keyedStatuses);
+          const checks = mergeBitbucketKeyedChecks(keyedStatuses).map((check) =>
+            withPipelineRun(check, fullName),
+          );
           const checksState = deriveBitbucketChecksState(checks);
           const reviewDecision = deriveBitbucketReviewDecision(row.reviews);
           return {

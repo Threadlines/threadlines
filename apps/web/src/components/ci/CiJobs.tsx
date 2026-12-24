@@ -1,7 +1,7 @@
 import type {
   CiJob,
   CiJobLog,
-  CiRepositoryRef,
+  CiRun,
   CiRunDetail,
   CiStep,
   EnvironmentId,
@@ -23,10 +23,14 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import {
   ciFailedStep,
+  ciHostName,
+  ciRunSetup,
+  ciJobOfCheck,
   ciJobStatusLine,
   ciJobSpans,
   ciJobTimeText,
   ciJobsOpenAtStart,
+  hasCiJobLog,
   isCiFailed,
   isCiLive,
   splitCiJobs,
@@ -47,12 +51,10 @@ import {
  * the pull request panel both draw it; whoever does keeps `detail` current.
  */
 export function CiJobs({
-  environmentId,
-  repository,
+  source,
   detail,
 }: {
-  readonly environmentId: EnvironmentId;
-  readonly repository: CiRepositoryRef;
+  readonly source: CiSource;
   readonly detail: CiRunDetail;
 }) {
   const { run, jobs } = detail;
@@ -69,9 +71,9 @@ export function CiJobs({
     return (
       <p className="py-3 text-sm text-muted-foreground">
         {isCiLive(run.status)
-          ? "The jobs show up here once GitHub starts them."
+          ? `The jobs show up here once ${ciHostName(source)} starts them.`
           : isCiFailed(run.status)
-            ? "GitHub couldn't start this run. Check the workflow file for errors."
+            ? `${ciHostName(source)} couldn't start this run. Check ${ciRunSetup(source.provider)} for errors.`
             : "This run has no jobs."}
       </p>
     );
@@ -79,12 +81,11 @@ export function CiJobs({
 
   const { shown, passed } = splitCiJobs(detail);
   const spans = ciJobSpans(jobs, detail.readAt);
-  const source = { environmentId, repository };
   const renderJob = (job: CiJob) => (
     <CiJobRow
       key={job.id}
       source={source}
-      runId={run.id}
+      run={run}
       job={job}
       span={spans?.get(job.id) ?? null}
       hasTimeline={spans !== null}
@@ -120,7 +121,7 @@ export function CiJobs({
 
 function CiJobRow({
   source,
-  runId,
+  run,
   job,
   span,
   hasTimeline,
@@ -128,7 +129,7 @@ function CiJobRow({
   onOpenChange,
 }: {
   readonly source: CiSource;
-  readonly runId: string;
+  readonly run: CiRun;
   readonly job: CiJob;
   /** Null for a job that has not run. */
   readonly span: CiJobSpan | null;
@@ -156,7 +157,7 @@ function CiJobRow({
   );
   const rowClass = "-mx-2 flex w-[calc(100%+1rem)] items-start gap-2.5 px-2 py-2.5 text-left";
   // A job that has not begun, or never ran, has nothing to open.
-  if (job.steps.length === 0 && job.message === undefined && !isCiFailed(job.status)) {
+  if (job.steps.length === 0 && job.message === undefined && !hasCiJobLog(job)) {
     return (
       <div>
         <div className={rowClass}>{content}</div>
@@ -178,7 +179,7 @@ function CiJobRow({
       </button>
       {open ? (
         <div className="pb-3 pl-6.5">
-          <CiStepList source={source} runId={runId} job={job} />
+          <CiStepList source={source} run={run} job={job} />
         </div>
       ) : null}
     </div>
@@ -238,11 +239,11 @@ function CiItemTime({
 
 function CiStepList({
   source,
-  runId,
+  run,
   job,
 }: {
   readonly source: CiSource;
-  readonly runId: string;
+  readonly run: CiRun;
   readonly job: CiJob;
 }) {
   const failedStep = ciFailedStep(job);
@@ -261,7 +262,7 @@ function CiStepList({
             <CiStepRow
               key={step.number}
               source={source}
-              runId={runId}
+              run={run}
               job={job}
               step={step}
               hasLog={hasLog && step.status !== "skipped" && !isCiLive(step.status)}
@@ -269,8 +270,8 @@ function CiStepList({
             />
           ))}
         </ol>
-      ) : job.message === undefined && isCiFailed(job.status) ? (
-        <CiStepLog source={source} runId={runId} job={job} stepNumber={null} />
+      ) : hasCiJobLog(job) ? (
+        <CiStepLog source={source} run={run} job={job} stepNumber={null} />
       ) : null}
       {failedStep && !hasLog ? (
         <p className="pt-1 text-xs text-muted-foreground">
@@ -283,14 +284,14 @@ function CiStepList({
 
 function CiStepRow({
   source,
-  runId,
+  run,
   job,
   step,
   hasLog,
   opensLog,
 }: {
   readonly source: CiSource;
-  readonly runId: string;
+  readonly run: CiRun;
   readonly job: CiJob;
   readonly step: CiStep;
   readonly hasLog: boolean;
@@ -335,7 +336,7 @@ function CiStepRow({
       ) : (
         <div className={rowClass}>{content}</div>
       )}
-      {open ? <CiStepLog source={source} runId={runId} job={job} stepNumber={step.number} /> : null}
+      {open ? <CiStepLog source={source} run={run} job={job} stepNumber={step.number} /> : null}
     </li>
   );
 }
@@ -345,17 +346,17 @@ const LOG_LINES_SHOWN = 15;
 /** The end of a step's log. The text is whatever the job printed, so it is only ever text. */
 function CiStepLog({
   source,
-  runId,
+  run,
   job,
   stepNumber,
 }: {
   readonly source: CiSource;
-  readonly runId: string;
+  readonly run: CiRun;
   readonly job: CiJob;
   readonly stepNumber: number | null;
 }) {
   const [showsAll, setShowsAll] = useState(false);
-  const log = useQuery(ciJobLogQueryOptions({ source, runId, jobId: job.id, stepNumber }));
+  const log = useQuery(ciJobLogQueryOptions({ source, run, job, stepNumber }));
 
   if (log.isPending) {
     return (
@@ -417,7 +418,7 @@ function CiStepLog({
             className={cn(TEXT_BUTTON_CLASS, "text-muted-foreground pointer-coarse:py-1.5")}
             onClick={() => openExternalUrl(jobUrl)}
           >
-            Open log on GitHub
+            Open log on {ciHostName(source)}
           </button>
         ) : null}
       </div>
@@ -449,21 +450,21 @@ function CiLogText({ lines }: { readonly lines: CiJobLog["lines"] }) {
 }
 
 /**
- * One job of a run that is not open anywhere, such as a pull request's check:
- * reads the run by itself and keeps it current while the job is live.
+ * One job of a run that is not open anywhere, such as a pull request's check,
+ * or all of them: reads the run by itself and keeps it current while it is live.
  */
 export function CiJobSteps({
-  environmentId,
-  repository,
+  source,
   runId,
   jobId,
+  checkName,
 }: {
-  readonly environmentId: EnvironmentId;
-  readonly repository: CiRepositoryRef;
+  readonly source: CiSource;
   readonly runId: string;
-  readonly jobId: string;
+  /** Null for a check that only says which run it is of. */
+  readonly jobId: string | null;
+  readonly checkName: string;
 }) {
-  const source = { environmentId, repository };
   const run = useQuery(
     ciRunQueryOptions({ repositoryKey: ciSourceKey(source), sources: [source], runId }),
   );
@@ -486,8 +487,12 @@ export function CiJobSteps({
       </div>
     );
   }
-  const job = run.data.jobs.find((candidate) => candidate.id === jobId);
+  const job =
+    jobId === null
+      ? ciJobOfCheck(run.data.jobs, checkName)
+      : run.data.jobs.find((candidate) => candidate.id === jobId);
   if (!job) {
+    if (jobId === null) return <CiJobs source={source} detail={run.data} />;
     // A re-run gives its jobs new ids.
     return (
       <p className="py-1 text-xs text-muted-foreground">
@@ -495,16 +500,18 @@ export function CiJobSteps({
       </p>
     );
   }
-  if (job.steps.length === 0 && job.message === undefined && !isCiFailed(job.status)) {
+  if (job.steps.length === 0 && job.message === undefined && !hasCiJobLog(job)) {
     return (
       <p className="py-1 text-xs text-muted-foreground">
         {job.status === "running"
-          ? "Starting this job."
+          ? job.hasLog === true
+            ? "The log appears once this job finishes."
+            : "Starting this job."
           : isCiLive(job.status)
             ? "This job hasn't started yet."
             : "This job has no steps."}
       </p>
     );
   }
-  return <CiStepList source={source} runId={runId} job={job} />;
+  return <CiStepList source={source} run={run.data.run} job={job} />;
 }

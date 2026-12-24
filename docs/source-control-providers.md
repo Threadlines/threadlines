@@ -47,7 +47,7 @@ Bitbucket Cloud uses the Bitbucket REST API directly and does not require a CLI 
 **In-app setup (recommended):**
 
 1. Open **Settings > Source Control** and click **Configure** on **Bitbucket** (or **Update** if already connected).
-2. Choose either **API token** (your Atlassian account email plus a Bitbucket API token with pull request and repository scopes) or **Access token** (a workspace or repository access token; if a repository access token cannot list workspaces, enter a private `workspace/repo` slug so Threadlines can verify it).
+2. Choose either **API token** (your Atlassian account email plus a Bitbucket API token with pull request and repository scopes, and `read:pipeline:bitbucket` and `write:pipeline:bitbucket` for the CI page) or **Access token** (a workspace or repository access token; if a repository access token cannot list workspaces, enter a private `workspace/repo` slug so Threadlines can verify it).
 3. Threadlines verifies the credentials and stores them in the server's secret store. Use **Disconnect** on the same row to remove them.
 
 **Headless server environment variables:**
@@ -130,10 +130,20 @@ Threadlines supports Jujutsu (`jj` v0.22+) for pure `.jj` repositories, secondar
 
 ## CI runs and failure alerts
 
-The **CI** page shows GitHub Actions runs from your projects on every connected computer. It supports GitHub and GitHub Enterprise Server through the `gh` sign-in on each computer. Other hosts are not supported yet.
+The **CI** page shows CI runs from your projects on every connected computer, from every supported host. It uses the same sign-in as pull requests: `gh`, `glab` or `az` on each computer, or the token saved for Bitbucket, Gitea, Forgejo or Codeberg. A Bitbucket token also needs the scopes `read:pipeline:bitbucket` and `write:pipeline:bitbucket`.
 
-- **Runs.** Open a run to see its jobs, their current steps, and the logs of finished steps. A job's log is available once that job finishes.
-- **Actions.** With write access to the repository, you can start a workflow that has a `workflow_dispatch` trigger, cancel a run, and re-run its failed jobs or all of them.
+- **Runs.** Open a run to see its jobs, their current steps, and the logs of finished steps. A job's log is available once that job finishes. GitLab and Bitbucket list no steps inside a job, so a job there opens on its log.
+- **Actions.** With write access to the repository, you can start a workflow by hand, cancel a run, and re-run its failed jobs or all of them. What a host doesn't let other apps do is left out:
+
+| Host                                  | What the page shows                       | Start by hand                                         | Cancel          | Re-run failed jobs | Re-run all jobs |
+| ------------------------------------- | ----------------------------------------- | ----------------------------------------------------- | --------------- | ------------------ | --------------- |
+| **GitHub**                            | Actions runs                              | Workflows with a `workflow_dispatch` trigger          | Yes             | Yes                | Yes             |
+| **GitLab**                            | Pipelines                                 | A pipeline on any branch or tag                       | Yes             | Yes                | No              |
+| **Azure DevOps**                      | Pipeline runs of the repository           | Any enabled pipeline of the repository                | Yes             | Yes                | No              |
+| **Bitbucket Cloud**                   | Pipelines                                 | Pipelines under `custom` in `bitbucket-pipelines.yml` | Yes             | No                 | No              |
+| **Gitea** 1.25 or later               | Actions runs                              | Workflows with a `workflow_dispatch` trigger          | From Gitea 28   | From Gitea 1.26    | From Gitea 1.26 |
+| **Forgejo** 15 or later, **Codeberg** | Actions runs, jobs from 16, steps from 17 | Workflows with a `workflow_dispatch` trigger          | From Forgejo 16 | No                 | From Forgejo 17 |
+
 - **Failure alerts.** Threadlines alerts you when a workflow goes from passing to failing on the default branch or in a release, and at most once every 12 hours while it keeps failing. Each repository has its own switch on the CI page, on by default only for repositories you administer. The choice applies to all your connected computers. Pull request and merge queue runs do not alert.
 
 ## Per-project overrides and Fleet management

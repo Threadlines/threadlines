@@ -1257,7 +1257,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.issuesJiraClearCredentials](input)),
     },
     ci: {
-      repositories: () => transport.request((client) => client[WS_METHODS.ciRepositories]({})),
+      repositories: () =>
+        transport.request((client) => client[WS_METHODS.ciRepositories]({ allHosts: true })),
       runs: (input) =>
         transport.request((client) => client[WS_METHODS.ciRuns](input), {
           timeout: LIST_REQUEST_TIMEOUT,
@@ -1272,10 +1273,11 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       dispatch: (input) => transport.request((client) => client[WS_METHODS.ciDispatch](input)),
       runAction: (input) => transport.request((client) => client[WS_METHODS.ciRunAction](input)),
       subscribeAlerts: (listener, options) =>
-        transport.subscribe((client) => client[WS_METHODS.ciSubscribeAlerts]({}), listener, {
-          ...options,
-          tag: WS_METHODS.ciSubscribeAlerts,
-        }),
+        transport.subscribe(
+          (client) => client[WS_METHODS.ciSubscribeAlerts]({ allHosts: true }),
+          listener,
+          { ...options, tag: WS_METHODS.ciSubscribeAlerts },
+        ),
       updateAlerts: (input) =>
         transport.request((client) => client[WS_METHODS.ciUpdateAlerts](input)),
     },

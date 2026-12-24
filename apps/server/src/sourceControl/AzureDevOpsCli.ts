@@ -574,6 +574,16 @@ function validateTrustedAzureDevOpsUrl(
   return Effect.succeed(parsedUrl);
 }
 
+/**
+ * `az` is a batch file on Windows, so cmd.exe reads its command line first. There a `"`
+ * ends the quoted part, so what follows can run as a command, and `%NAME%` turns into that
+ * variable's value. Neither can be escaped.
+ */
+export const isSafeForAzCommand = (
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => platform !== "win32" || !/["%]/u.test(value);
+
 function encodeInvokeParamPairs(
   operation: string,
   kind: "route" | "query",
@@ -597,6 +607,16 @@ function encodeInvokeParamPairs(
         new AzureDevOpsCliError({
           operation,
           detail: `Invalid control characters in Azure DevOps ${kind} parameter "${key}".`,
+        }),
+      );
+    }
+    // A route is part of the address, so its names are already encoded: "My%20Project".
+    const plain = kind === "route" ? value.replace(/%[0-9A-F]{2}/giu, "") : value;
+    if (!isSafeForAzCommand(plain)) {
+      return Effect.fail(
+        new AzureDevOpsCliError({
+          operation,
+          detail: `Azure CLI on Windows can't take " or % in the ${kind} parameter "${key}".`,
         }),
       );
     }

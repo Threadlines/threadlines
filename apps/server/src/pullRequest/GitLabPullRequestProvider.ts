@@ -436,8 +436,9 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           { concurrency: 2 },
         );
 
+        const { headPipelineId } = row;
         const checks =
-          row.headPipelineId === null
+          headPipelineId === null
             ? row.checks
             : yield* Effect.gen(function* () {
                 const jobs: GitLabPipelineJobEntry[] = [];
@@ -447,7 +448,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
                     subject: "pipeline jobs",
                     cwd: input.cwd,
                     ...hostOpt(input.host),
-                    path: `projects/${projectPath(input.repository)}/pipelines/${row.headPipelineId}/jobs?${query(
+                    path: `projects/${projectPath(input.repository)}/pipelines/${headPipelineId}/jobs?${query(
                       [
                         ["per_page", String(MAX_PAGE_SIZE)],
                         ["page", String(pageNumber)],
@@ -463,6 +464,8 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
                 return mergeGitLabPipelineChecks({
                   jobs,
                   headPipelineCheck: row.checks[0] ?? null,
+                  // GitLab found it in this project, or the jobs would be a 404.
+                  pipelineId: headPipelineId,
                 });
               }).pipe(
                 // UI reads can degrade to the summary pipeline check on any

@@ -709,6 +709,38 @@ describe("AzureDevOpsCli.layer", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("never hands cmd.exe a value it could run or fill in on Windows", () =>
+    Effect.gen(function* () {
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const refs = (filter: string, project = "My%20Platform") =>
+        az.invoke({
+          operation: "test.refs",
+          cwd: "/repo",
+          organization: "https://dev.azure.com/acme",
+          area: "git",
+          resource: "refs",
+          method: "GET",
+          routeParameters: { project },
+          queryParameters: { filter },
+        });
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      yield* Effect.gen(function* () {
+        yield* refs('heads/main"&calc&').pipe(Effect.flip);
+        yield* refs("heads/%AZURE_DEVOPS_EXT_PAT%").pipe(Effect.flip);
+        yield* refs("heads/main", "%AZURE_DEVOPS_EXT_PAT%").pipe(Effect.flip);
+        expect(mockRun).not.toHaveBeenCalled();
+        mockRun.mockReturnValue(Effect.succeed(processOutput("{}")));
+        yield* refs("heads/fix&tidy");
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => Object.defineProperty(process, "platform", platform))),
+      );
+      // Elsewhere `az` gets each value as it is, without a shell.
+      yield* refs('heads/100%-"done"');
+      expect(mockRun).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "rejects sub-revision preview api versions in invoke and resolves checkout organization from git remotes",
     () =>

@@ -2,6 +2,7 @@ import {
   CI_LOG_MAX_LINES,
   type CiDispatchInput,
   type CiDispatchResult,
+  type CiJob,
   type CiRun,
   type CiRunAction,
   type CiRunDetail,
@@ -119,8 +120,26 @@ export const ciQueryKeys = {
     ["ci", "runs", repositoryKey, filter, pages] as const,
   repositoryRuns: (repositoryKey: string) => ["ci", "runs", repositoryKey] as const,
   run: (repositoryKey: string, runId: string) => ["ci", "run", repositoryKey, runId] as const,
-  log: (source: CiSource, runId: string, jobId: string, stepNumber: number | null) =>
-    ["ci", "log", ciSourceKey(source), source.environmentId, runId, jobId, stepNumber] as const,
+  /**
+   * By when the job ended too: some hosts run a job again under its old id. Older
+   * Forgejo servers don't say when that was, so the run's own times stand in.
+   */
+  log: (
+    source: CiSource,
+    run: Pick<CiRun, "id" | "startedAt" | "endedAt">,
+    job: Pick<CiJob, "id" | "completedAt">,
+    stepNumber: number | null,
+  ) =>
+    [
+      "ci",
+      "log",
+      ciSourceKey(source),
+      source.environmentId,
+      run.id,
+      job.id,
+      job.completedAt ?? run.endedAt ?? run.startedAt,
+      stepNumber,
+    ] as const,
   workflows: (repositoryKey: string) => ["ci", "workflows", repositoryKey] as const,
   refs: (source: CiSource, query: string) =>
     ["ci", "refs", ciSourceKey(source), source.environmentId, query] as const,
@@ -197,7 +216,7 @@ export function useCiRepositories(): CiRepositoriesSnapshot {
 /** An answer, and the computer it came from: what the user does next goes to the same one. */
 export type CiAnswer<Result> = Result & { readonly source: CiSource };
 
-/** Asks the computers in turn, moving on only from one that has no `gh` or is signed out of it. */
+/** Asks the computers in turn, moving on only from one that lacks the host's tool or is signed out of it. */
 export async function readFromCiSources<Result>(
   sources: readonly CiSource[],
   read: (source: CiSource) => Promise<Result>,
@@ -396,19 +415,19 @@ export function ciRunQueryOptions(input: {
 
 export function ciJobLogQueryOptions(input: {
   readonly source: CiSource;
-  readonly runId: string;
-  readonly jobId: string;
+  readonly run: Pick<CiRun, "id" | "startedAt" | "endedAt">;
+  readonly job: Pick<CiJob, "id" | "completedAt">;
   /** Null reads the whole job. */
   readonly stepNumber: number | null;
 }) {
-  const { source, runId, jobId, stepNumber } = input;
+  const { source, run, job, stepNumber } = input;
   return queryOptions({
-    queryKey: ciQueryKeys.log(source, runId, jobId, stepNumber),
+    queryKey: ciQueryKeys.log(source, run, job, stepNumber),
     queryFn: () =>
       ensureEnvironmentApi(source.environmentId).ci.jobLog({
         ...source.repository,
-        runId,
-        jobId,
+        runId: run.id,
+        jobId: job.id,
         ...(stepNumber === null ? {} : { stepNumber }),
         lines: LOG_LINES,
       }),

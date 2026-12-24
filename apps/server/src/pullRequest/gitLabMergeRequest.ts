@@ -727,7 +727,14 @@ export function decodeGitLabPipelineJobsPageJson(
 export function mergeGitLabPipelineChecks(input: {
   readonly jobs: ReadonlyArray<GitLabPipelineJobEntry>;
   readonly headPipelineCheck: PullRequestCheck | null;
+  /** The pipeline of `jobs`, in the project the checks are shown for. */
+  readonly pipelineId: number;
 }): ReadonlyArray<PullRequestCheck> {
+  const runId = String(input.pipelineId);
+  const headPipelineCheck =
+    input.headPipelineCheck === null
+      ? null
+      : { ...input.headPipelineCheck, ci: { runId, jobId: null } };
   const latestByName = new Map<string, GitLabPipelineJobEntry>();
   for (const job of input.jobs) {
     const existing = latestByName.get(job.name);
@@ -736,20 +743,21 @@ export function mergeGitLabPipelineChecks(input: {
     }
   }
   if (latestByName.size === 0) {
-    return input.headPipelineCheck === null ? [] : [input.headPipelineCheck];
+    return headPipelineCheck === null ? [] : [headPipelineCheck];
   }
   const checks: PullRequestCheck[] = [...latestByName.values()].map((job) => ({
     name: job.name,
     status: job.status,
     description: job.description,
     url: job.url,
+    ci: { runId, jobId: String(job.id) },
   }));
   if (
-    input.headPipelineCheck !== null &&
-    input.headPipelineCheck.status === "failure" &&
+    headPipelineCheck !== null &&
+    headPipelineCheck.status === "failure" &&
     !checks.some((check) => check.status === "failure")
   ) {
-    checks.push(input.headPipelineCheck);
+    checks.push(headPipelineCheck);
   }
   return checks;
 }

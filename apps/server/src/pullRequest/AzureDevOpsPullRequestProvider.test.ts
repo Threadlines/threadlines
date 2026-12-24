@@ -1340,6 +1340,7 @@ describe("AzureDevOpsPullRequestProvider policy checks, fresh reads, viewer erro
             description: null,
             url: "https://dev.azure.com/acme/Platform/_build/results?buildId=888",
             required: true,
+            ci: { runId: "888", jobId: null },
           },
           {
             id: "status:deploy/preview",

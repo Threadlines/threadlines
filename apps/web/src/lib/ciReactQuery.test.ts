@@ -14,6 +14,7 @@ const refusal = (reason: CiServiceError["reason"]) =>
 
 const source = (id: string) => ({
   environmentId: EnvironmentId.make(id),
+  provider: "github" as const,
   repository: { projectId: ProjectId.make(id), host: "github.com", repository: "acme/app" },
 });
 
