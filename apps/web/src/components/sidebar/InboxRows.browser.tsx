@@ -1312,7 +1312,7 @@ describe("InboxThreadRow background wait", () => {
       clock: /^2m/,
     },
   ])(
-    "says $says under Working in the experimental sidebar",
+    "says $says under Working in the Your turn list",
     async ({ says, thread, startedWorkSince, clock }) => {
       renderRow(null, [], thread, false, {
         turn: "working",

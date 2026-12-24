@@ -461,15 +461,95 @@ export function formatSubagentDisplayName(input: {
 }
 
 const MAX_SUBAGENT_TASK_NAME_LENGTH = 120;
+const MAX_SUBAGENT_PROMPT_NAME_LENGTH = 80;
+
+/** A `codex exec` launch, wherever a command can start. Runs recorded before
+ *  their prompt was read keep this in place of a task, and it is no name. */
+const CODEX_LAUNCH_COMMAND =
+  /(?:^|[;&|\n][ \t]*|\b(?:timeout|gtimeout)[ \t]+\S+[ \t]+|\b(?:env|nohup)[ \t]+)codex[ \t]+(?:exec|e)[ \t]/u;
+
+/** What providers call an agent with no specialty. Naming one says nothing the
+ *  provider's own mark doesn't. */
+const PLAIN_SUBAGENT_KINDS: ReadonlySet<string> = new Set([
+  "general purpose",
+  "general",
+  "worker",
+  "claude",
+  "codex",
+]);
+
+/** An agent's kind in words, unless it is one that says nothing. */
+function specialSubagentKind(role: string | null | undefined): string | null {
+  const kind = formatSubagentNameToken(role ?? "");
+  return kind === null || PLAIN_SUBAGENT_KINDS.has(kind.toLowerCase()) ? null : kind;
+}
 
 /**
- * What a list of agents calls each one, where several run side by side (the
- * live roster, the header's faces, a finished agent's receipt). An agent the
- * provider named (a Codex nickname) keeps its name. Otherwise its task, when
- * it was given one short enough to read as a title ("Research Effect 4 stable
- * upgrade"), tells it apart from others of its kind ("General purpose"). An
- * objective that is a whole prompt (several lines, or longer than a title)
- * falls back to the display name; a lone slug (`auth_audit`) reads as words.
+ * An agent's whole task as its name, when it was given one short enough to
+ * read as a title ("Research Effect 4 stable upgrade"). A lone slug
+ * (`auth_audit`) reads as words.
+ */
+export function formatSubagentTaskName(objective: string | null): string | null {
+  const task = objective?.trim() ?? "";
+  if (task.length === 0 || /[\r\n]/u.test(task) || CODEX_LAUNCH_COMMAND.test(task)) {
+    return null;
+  }
+  const title = task.replace(/\s+/gu, " ");
+  if (title.length > MAX_SUBAGENT_TASK_NAME_LENGTH) {
+    return null;
+  }
+  return /^[\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)+$/u.test(title)
+    ? (formatSubagentNameToken(title) ?? title)
+    : title;
+}
+
+/**
+ * The first sentence of a whole prompt, up to any aside, as a name: "Review
+ * the last commit on this branch" from "Review the last commit on this branch
+ * (run `git show`). It is…".
+ */
+function formatSubagentPromptName(objective: string | null): string | null {
+  if (!objective || CODEX_LAUNCH_COMMAND.test(objective)) {
+    return null;
+  }
+  const isLabel = (text: string) => text.split(" ").length < 3;
+  const upTo = (text: string, end: RegExp) => {
+    const index = text.search(end);
+    return index === -1 ? text : text.slice(0, index);
+  };
+  for (const rawLine of objective.split("\n")) {
+    const line = rawLine
+      .replace(/^[\s#>*-]+/u, "")
+      .replace(/\s+/gu, " ")
+      .trim();
+    // "# Task", "Context:" and "<task>" head a prompt without saying it.
+    const heads = /^\s*#/u.test(rawLine) || line.endsWith(":");
+    if (line.length === 0 || (heads && isLabel(line)) || /^<[^<>]*>$/u.test(line)) {
+      continue;
+    }
+    const sentence = upTo(line, /[.?!:;](?: |$)| \(/u);
+    // "Goal: fix the login button" runs past its own label.
+    const name =
+      line[sentence.length] === ":" && isLabel(sentence)
+        ? upTo(line, /[.?!;](?: |$)| \(/u)
+        : sentence;
+    if (name.length <= MAX_SUBAGENT_PROMPT_NAME_LENGTH) {
+      return name || null;
+    }
+    const clipped = name.slice(0, MAX_SUBAGENT_PROMPT_NAME_LENGTH);
+    const lastSpace = clipped.lastIndexOf(" ");
+    return `${lastSpace > 0 ? clipped.slice(0, lastSpace) : clipped}…`;
+  }
+  return null;
+}
+
+/**
+ * What the app calls an agent wherever several can run side by side (the live
+ * roster, the header's faces, a finished agent's receipt, the Agents tab and
+ * an agent opened from it). The first of these it has: the name its provider
+ * gave it (a Codex nickname), its task, a kind that says what it does ("Cursor
+ * SDK update analyst"), the opening of its prompt, and last the plain kind it
+ * shares with every other ("General purpose").
  */
 export function formatSubagentListName(input: {
   label: string;
@@ -477,20 +557,28 @@ export function formatSubagentListName(input: {
   role?: string | null;
   objective: string | null;
 }): string {
-  const nickname = asTrimmedString(input.nickname);
-  if (nickname) {
-    return nickname;
-  }
-  const objective = input.objective?.trim() ?? "";
-  if (objective.length > 0 && !/[\r\n]/u.test(objective)) {
-    const title = objective.replace(/\s+/gu, " ");
-    if (title.length <= MAX_SUBAGENT_TASK_NAME_LENGTH) {
-      return /^[\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)+$/u.test(title)
-        ? (formatSubagentNameToken(title) ?? title)
-        : title;
-    }
-  }
-  return formatSubagentDisplayName(input);
+  return (
+    asTrimmedString(input.nickname) ??
+    formatSubagentTaskName(input.objective) ??
+    specialSubagentKind(input.role) ??
+    formatSubagentPromptName(input.objective) ??
+    formatSubagentDisplayName(input)
+  );
+}
+
+/**
+ * The kind of agent ("Explore", "Web fetch"), for the quiet line beside a name
+ * that is its task. Null for a kind that says nothing, and when the kind is
+ * already the name.
+ */
+export function formatSubagentKind(input: {
+  label: string;
+  nickname?: string | null;
+  role?: string | null;
+  objective: string | null;
+}): string | null {
+  const kind = specialSubagentKind(input.role);
+  return kind === formatSubagentListName(input) ? null : kind;
 }
 
 export function shouldShowSubagentDisplayChip(input: {

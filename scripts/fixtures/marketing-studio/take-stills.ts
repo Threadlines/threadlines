@@ -29,7 +29,8 @@ const here = NodePath.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = NodePath.resolve(here, "..", "..", "..");
 const STORY_DIR = NodePath.join(REPO_ROOT, "docs/marketing/rooms-launch/source");
 const PUBLIC_DIR = NodePath.join(REPO_ROOT, "apps/marketing/public/Screenshots/app");
-const MASTERS_DIR = "/Users/Shared/Threadlines Marketing Studio/Captures/Masters";
+const STUDIO_ROOT = "/Users/Shared/Threadlines Marketing Studio";
+const MASTERS_DIR = NodePath.join(STUDIO_ROOT, "Captures/Masters");
 const HOLD_FILE = "/tmp/rooms-promo/hold";
 const DEBUG_URL = "http://127.0.0.1:9223";
 const RENDERER = "http://127.0.0.1:6066";
@@ -84,7 +85,6 @@ export const PICTURES: ReadonlyArray<Picture> = [
     quality: 60,
   },
   { name: "onboarding", scene: "still-onboarding", setup: true },
-  { name: "setup", scene: "still-setup", setup: true },
   { name: "picker-claude", scene: "still-picker-claude", holdAt: "sol-done", pickerTab: "Claude" },
   { name: "picker-muse", scene: "still-picker-muse", holdAt: "sol-done", pickerTab: "Muse" },
   {
@@ -96,6 +96,12 @@ export const PICTURES: ReadonlyArray<Picture> = [
   { name: "picker-fx", scene: "still-picker-fx", holdAt: "sol-done", pickerTab: "fx" },
   { name: "picker-grok", scene: "still-picker-grok", holdAt: "sol-done", pickerTab: "Grok Build" },
   { name: "picker-pi", scene: "still-picker-pi", holdAt: "sol-done", pickerTab: "Pi" },
+  {
+    name: "picker-antigravity",
+    scene: "still-picker-antigravity",
+    holdAt: "sol-done",
+    pickerTab: "Antigravity",
+  },
 ];
 
 /** The few Playwright calls this script makes, typed here: it isn't a dependency of scripts/. */
@@ -247,9 +253,31 @@ async function openPicker(page: Page, tab: string): Promise<void> {
   await assertPicker(page, tab, "after clearing the highlight");
 }
 
+/** What the start screen reads from the agents' history: the studio's own projects, never the real one. */
+const SETUP_FOLDERS = [
+  { name: "Orbit", agent: "claudeAgent", minutesAgo: 35 },
+  { name: "threadlines", agent: "claudeAgent", minutesAgo: 2 * 60 },
+  { name: "Northstar", agent: "codex", minutesAgo: 3 * 60 },
+  { name: "Lumen", agent: "claudeAgent", minutesAgo: 26 * 60 },
+];
+
+/** The agents are the real installs, so their history names real projects: the page never asks for it. */
+async function useStudioFolders(page: Page): Promise<void> {
+  await page.evaluate(`(async () => {
+    const { ensureLocalApi } = await import("/src/localApi.ts");
+    const folders = ${JSON.stringify(SETUP_FOLDERS)}.map(({ name, agent, minutesAgo }) => ({
+      path: ${JSON.stringify(STUDIO_ROOT)} + "/" + name,
+      agent,
+      lastUsedAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+    }));
+    ensureLocalApi().server.listRecentAgentFolders = async () => ({ folders });
+    window.studioFoldersOnly = true;
+  })()`);
+}
+
 async function openSetup(page: Page): Promise<void> {
-  await page.locator('button[aria-label="Settings"]').first().click();
-  await page.locator('a:has-text("Providers"), button:has-text("Providers")').first().click();
+  await useStudioFolders(page);
+  await page.evaluate(`location.hash = "#/settings/providers"`);
   await page.locator('button:has-text("Open setup"), a:has-text("Open setup")').first().click();
   await page.locator('text="What should we work on?"').first().waitFor({ timeout: 10_000 });
   await page.locator('button:has-text("See all agents")').first().click();
@@ -259,6 +287,17 @@ async function openSetup(page: Page): Promise<void> {
   );
   if (unready > 0)
     throw new Error("An agent on the setup screen isn't ready; fix it in the studio first.");
+  // The list names the accounts, and pushes the projects and the first message off the page.
+  await page.locator('button:has-text("Hide agents")').first().click();
+  // The branch drawing at the top draws itself in.
+  await page.waitForTimeout(3_000);
+  // A reload since useStudioFolders would have read the real history.
+  const studioOnly = await page.evaluate<boolean>(
+    `window.studioFoldersOnly === true &&
+      [...document.querySelectorAll('[data-testid="start-project-row"][title]')]
+        .every((row) => row.title.startsWith(${JSON.stringify(`${STUDIO_ROOT}/`)}))`,
+  );
+  if (!studioOnly) throw new Error("The setup screen may list a real project from this computer.");
 }
 
 /**
@@ -292,6 +331,10 @@ async function cleanFrame(page: Page): Promise<void> {
     return [/\\d+% of (week|day|month)/, /\\d+% used/].filter((pattern) => pattern.test(text)).map(String);
   })()`);
   if (leaks.length > 0) throw new Error(`Real usage would be in the picture: ${leaks.join(", ")}`);
+  const emails = await page.evaluate<number>(
+    `(document.body.innerText.match(/[\\w.+-]+@[\\w-]+\\.[a-z]{2,}/gi) ?? []).length`,
+  );
+  if (emails > 0) throw new Error("An email address would be in the picture.");
   // A hovered model row shows a "Switch … to this" chip that cuts its name short.
   const hovered = await page.evaluate<string[]>(`(() => {
     const picker = document.querySelector(${JSON.stringify(PICKER)});

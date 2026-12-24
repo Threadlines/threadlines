@@ -19,6 +19,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Skeleton } from "../ui/skeleton";
 import type { CiRepositoryEntry, CiSource } from "./ci.logic";
+import { CiRefPicker } from "./CiRefPicker";
 import { CiSignIn } from "./CiSignIn";
 import { CI_CHEVRON_CLASS, CI_FOLD_CLASS, CI_TIME_CLASS, CiAge } from "./ciPresentation";
 import {
@@ -257,6 +258,7 @@ function WorkflowList({
           <WorkflowForm
             workflow={workflow}
             title={workflow.id === startWith?.workflowId ? startWith.title : null}
+            source={source}
             defaultBranch={defaultBranch}
             isStarting={startingId === workflow.id}
             error={failure?.workflowId === workflow.id ? failure.error : null}
@@ -298,6 +300,7 @@ function WorkflowList({
 function WorkflowForm({
   workflow,
   title,
+  source,
   defaultBranch,
   isStarting,
   error,
@@ -307,6 +310,7 @@ function WorkflowForm({
   readonly workflow: CiWorkflow;
   /** An earlier run's, when this starts another one like it. */
   readonly title: string | null;
+  readonly source: CiSource;
   readonly defaultBranch: string;
   readonly isStarting: boolean;
   readonly error: unknown;
@@ -314,13 +318,12 @@ function WorkflowForm({
   readonly onEdit: () => void;
 }) {
   const [values, setValues] = useState<CiFormValues>(() => ciFormValuesLike(workflow, title));
-  const [branch, setBranch] = useState(defaultBranch);
+  const [ref, setRef] = useState(defaultBranch);
   const [showsErrors, setShowsErrors] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const pressedAt = useRef(Number.NEGATIVE_INFINITY);
   const form = useRef<HTMLFormElement>(null);
 
-  const ref = branch.trim();
   const errors = ciFormErrors(workflow, values);
   const confirmation = ciStartConfirmation(workflow, values);
   const change = (apply: () => void) => {
@@ -334,7 +337,7 @@ function WorkflowForm({
     const isSamePress = now - pressedAt.current < SAME_PRESS_MS;
     pressedAt.current = now;
     if (isSamePress || isStarting) return;
-    if (ref === "" || Object.keys(errors).length > 0) {
+    if (Object.keys(errors).length > 0) {
       setShowsErrors(true);
       // The marks are drawn by then.
       requestAnimationFrame(() =>
@@ -371,15 +374,12 @@ function WorkflowForm({
       ))}
       <Field className="w-full max-w-xs gap-1.5">
         <FieldLabel>Branch or tag</FieldLabel>
-        <Input
-          value={branch}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          aria-invalid={(showsErrors && ref === "") || undefined}
-          onChange={(event) => change(() => setBranch(event.target.value))}
+        <CiRefPicker
+          source={source}
+          defaultBranch={defaultBranch}
+          value={ref}
+          onChange={(next) => change(() => setRef(next))}
         />
-        {showsErrors && ref === "" ? <FieldNote isError>Fill this in.</FieldNote> : null}
       </Field>
       {isConfirming && confirmation !== null ? (
         <p role="alert" className="text-xs wrap-anywhere text-warning-foreground">
@@ -405,9 +405,7 @@ function WorkflowForm({
             ? "Starting…"
             : isConfirming && confirmation !== null
               ? confirmation.button
-              : ref === ""
-                ? "Run"
-                : `Run on ${ref}`}
+              : `Run on ${ref}`}
         </span>
       </Button>
     </form>

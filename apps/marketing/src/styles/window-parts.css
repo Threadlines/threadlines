@@ -3,19 +3,24 @@
  * place: the live window (components/HeroWindow.astro) and the panels down
  * the page (components/HelpFeatures.astro). Both are hosts for the theme's
  * --hw-* tokens (`.hw`, its plain side `.hw-plain`, `.hw-tokens`;
- * lib/heroThemes.ts heroThemeCss). Low specificity, so any host can adjust a
- * part.
+ * lib/heroThemes.ts heroThemeCss). The host adds no specificity: a part's own
+ * class beats the site's reset, and a component's scoped rule beats the part.
+ *
+ * They copy the app (apps/web, dark and light): sizes, weights, the line down
+ * an agent's work and the message box. When the app's look changes, change it
+ * here too. `--hw-small` is the app's 12px small text; the hero sets it to
+ * 13px, the smallest its screen allows.
  */
 :where(.hw, .hw-plain, .hw-tokens) svg {
   display: block;
   flex: none;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-dim) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-dim {
   color: var(--hw-muted-foreground);
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-row-mark, .hw-mark) {
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-row-mark, .hw-mark) {
   display: inline-grid;
   place-items: center;
   width: 15px;
@@ -23,55 +28,399 @@
   flex: none;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-row-mark, .hw-mark) svg,
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-row-mark, .hw-mark) img {
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-row-mark, .hw-mark) svg,
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-row-mark, .hw-mark) img {
   width: 15px;
   height: 15px;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-mark-codex) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-mark-codex {
   color: var(--hw-foreground);
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-who) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-who {
   display: flex;
   align-items: center;
   gap: 7px;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-who b) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-who b {
   font-weight: 600;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-meta) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 0 6px;
   color: var(--hw-muted-foreground);
-  font-family: var(--hw-mono);
-  font-size: 13px;
+  font-size: var(--hw-small, 12px);
+  font-variant-numeric: tabular-nums;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-working-dots) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-working-dots {
   display: inline-flex;
   gap: 3px;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-working-dots i) {
-  width: 4px;
-  height: 4px;
+:where(.hw, .hw-plain, .hw-tokens) .hw-working-dots i {
+  width: 3.5px;
+  height: 3.5px;
   border-radius: 50%;
-  background: var(--hw-primary-readable);
+  background: var(--hw-muted-foreground);
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-working-dots i + i) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-placeholder {
+  color: var(--hw-placeholder);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-ok {
+  color: var(--hw-success-foreground);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-bad {
+  color: var(--hw-destructive);
+}
+
+/* ---- A thread: the user's message, and an agent's work down its line ------- */
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-user {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--hw-secondary);
+  color: var(--hw-secondary-foreground);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-user time {
+  display: block;
+  margin-top: 6px;
+  color: var(--hw-muted-foreground);
+  font-size: var(--hw-small, 12px);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-turn {
+  container: hw-turn / inline-size;
+  display: flex;
+  flex-direction: column;
+  padding-left: 24px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-turn > .hw-who {
+  gap: 6px;
+  margin-left: -24px;
+  font-size: var(--hw-small, 12px);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-turn > .hw-who b {
+  font-weight: 500;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-turn > .hw-who .hw-mark {
+  width: 14px;
+  height: 14px;
+  margin-right: 4px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-turn > .hw-who .hw-mark svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* The work itself, with the line that runs from the agent's mark to its answer. */
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-steps, .hw-end) {
+  position: relative;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 10px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-steps, .hw-end)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -17px;
+  width: 9px;
+  border-left: 1px solid var(--hw-agent-line);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-steps::before {
+  bottom: 0;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-end::before {
+  height: 12px;
+  border-bottom: 1px solid var(--hw-agent-line);
+  border-bottom-left-radius: 6px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--hw-muted-foreground);
+  font-size: var(--hw-small, 12px);
+  line-height: 20px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-step svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-step b {
+  color: color-mix(in srgb, var(--hw-foreground) 80%, transparent);
+  font-weight: 500;
+}
+
+/* Another agent's answer on the side: a branch off the line, then one row. */
+:where(.hw, .hw-plain, .hw-tokens) .hw-side {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0 8px;
+  padding: 3px 0 3px 12px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: -17px;
+  width: 21px;
+  height: 7px;
+  border: solid var(--hw-agent-line);
+  border-width: 0 0 1px 1px;
+  border-bottom-left-radius: 6px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side b {
+  flex: none;
+  font-weight: 600;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side > .hw-dim {
+  flex: none;
+  margin-left: -2px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side-text {
+  flex: 1;
+  min-width: 0;
+  margin-left: 4px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side-time {
+  flex: none;
+  color: var(--hw-muted-foreground);
+  font-family: var(--hw-mono);
+  font-size: var(--hw-small, 12px);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-side > svg {
+  width: 12px;
+  height: 12px;
+  color: var(--hw-muted-foreground);
+}
+
+/* On a phone the answer goes under the agent's name. */
+@container hw-turn (width < 480px) {
+  :where(.hw, .hw-plain, .hw-tokens) .hw-side {
+    flex-wrap: wrap;
+  }
+
+  :where(.hw, .hw-plain, .hw-tokens) .hw-side-text {
+    order: 1;
+    flex: none;
+    width: 100%;
+    margin-left: 0;
+    padding-left: 23px;
+  }
+
+  :where(.hw, .hw-plain, .hw-tokens) .hw-side-time {
+    margin-left: auto;
+  }
+}
+
+/* The narrowest phones have no room for the effort beside the name. */
+@container hw-turn (width < 230px) {
+  :where(.hw, .hw-plain, .hw-tokens) .hw-side > .hw-dim {
+    display: none;
+  }
+}
+
+/* ---- The message box (components/AppComposer.astro) ------------------------ */
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-composer {
+  container: hw-composer / inline-size;
+  flex: none;
+  border-radius: 12px;
+  background-color: var(--hw-card);
+  color: var(--hw-card-foreground);
+  box-shadow:
+    inset 0 0 0 1px var(--hw-border),
+    0 4px 10px -4px light-dark(rgb(0 0 0 / 0.07), transparent);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-ask {
+  margin: 0;
+  min-height: 70px;
+  padding: 16px 16px 0;
+}
+
+/* One line, cut short where it doesn't fit; the 6px is the hero's caret. */
+:where(.hw, .hw-plain, .hw-tokens) .hw-ask .hw-placeholder {
+  display: inline-block;
+  max-width: calc(100% - 6px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chips {
+  display: flex;
+  align-items: center;
+  height: 44px;
+  padding: 0 12px 12px;
+  color: color-mix(in srgb, var(--hw-muted-foreground) 70%, transparent);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chips > * {
+  flex: none;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-plus {
+  margin: 0 15px 0 5px;
+  color: var(--hw-muted-foreground);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-plus svg {
+  width: 18px;
+  height: 18px;
+  opacity: 0.8;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) :is(.hw-chip, .hw-chip-agent) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip-more {
+  gap: 6px;
+  margin-left: 22px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip-access {
+  color: var(--hw-warning-foreground);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip svg {
+  width: 14px;
+  height: 14px;
+  opacity: 0.8;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip-agent .hw-mark,
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip-agent .hw-mark :is(svg, img) {
+  width: 16px;
+  height: 16px;
+}
+
+/* The room's other agents, fainter than the one the message goes to. */
+:where(.hw, .hw-plain, .hw-tokens) .hw-chip-agent > .hw-mark + .hw-mark {
+  margin-left: -13px;
+  opacity: 0.55;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-composer .hw-i-down {
+  width: 12px;
+  height: 12px;
   opacity: 0.6;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-working-dots i + i + i) {
+:where(.hw, .hw-plain, .hw-tokens) .hw-chips-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding-left: 12px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-mic {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  opacity: 0.64;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-mic .hw-i-mic {
+  width: 16px;
+  height: 16px;
+}
+
+/* How full the chat is. */
+:where(.hw, .hw-plain, .hw-tokens) .hw-ring {
+  width: 24px;
+  height: 24px;
+  color: color-mix(in srgb, var(--hw-muted-foreground) 24%, transparent);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-send {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--hw-primary);
+  color: var(--hw-primary-foreground);
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .hw-send svg {
+  width: 16px;
+  height: 16px;
+}
+
+:where(.hw, .hw-plain, .hw-tokens) .is-empty .hw-send {
   opacity: 0.3;
 }
 
-:where(.hw, .hw-plain, .hw-tokens) :where(.hw-placeholder) {
-  color: var(--hw-placeholder);
+/* A phone's message box: the agent's name, the microphone and send. */
+@container hw-composer (width < 560px) {
+  :where(.hw, .hw-plain, .hw-tokens) .hw-ask {
+    min-height: 52px;
+    padding: 13px 14px 0;
+  }
+
+  :where(.hw, .hw-plain, .hw-tokens)
+    :is(.hw-chip-effort, .hw-chip-more, .hw-ring, .hw-mic > .hw-i-down) {
+    display: none;
+  }
+}
+
+@container hw-composer (width < 260px) {
+  :where(.hw, .hw-plain, .hw-tokens) .hw-plus {
+    margin: 0 10px 0 2px;
+  }
+
+  :where(.hw, .hw-plain, .hw-tokens) .hw-chips-end {
+    padding-left: 0;
+  }
+
+  :where(.hw, .hw-plain, .hw-tokens) .hw-chip > .hw-i-down {
+    display: none;
+  }
 }

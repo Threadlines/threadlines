@@ -1,8 +1,7 @@
 /**
- * What the "Your turn" thread list (the experimental sidebar) draws in place of
- * the inbox: its section headers, and the lines inside a thread's row.
- * `InboxThreadRow` keeps everything a row does and hands its parts to
- * {@link TurnRowLines}.
+ * What the "Your turn" thread list draws in place of the inbox: its section
+ * headers, and the lines inside a thread's row. `InboxThreadRow` keeps
+ * everything a row does and hands its parts to {@link TurnRowLines}.
  */
 import { ActivityIcon, ChevronDownIcon, HandIcon, type LucideIcon, MoonIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -28,7 +27,7 @@ export function turnStatusNote(status: ThreadStatusPill): TurnNote {
 }
 
 /** Each section's icon, over the projects' marks, in the colour its state has everywhere else. */
-const TURN_ICONS: Readonly<
+export const TURN_ICONS: Readonly<
   Record<InboxTurn, { readonly Icon: LucideIcon; readonly className?: string }>
 > = {
   yours: { Icon: HandIcon, className: NEEDS_USER_STATUS_TONE },

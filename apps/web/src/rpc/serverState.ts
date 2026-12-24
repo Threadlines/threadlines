@@ -159,9 +159,8 @@ export function emitWelcome(payload: ServerLifecycleWelcomePayload): void {
   appAtomRegistry.set(welcomeAtom, payload);
 }
 
-/** Whether the server was started from a folder, whose thread it opens. */
-export const isFolderLaunch = (): boolean =>
-  appAtomRegistry.get(welcomeAtom)?.bootstrapThreadId !== undefined;
+export const getServerWelcome = (): ServerLifecycleWelcomePayload | null =>
+  appAtomRegistry.get(welcomeAtom);
 
 export function onWelcome(listener: (payload: ServerLifecycleWelcomePayload) => void): () => void {
   return subscribeLatest(welcomeAtom, listener);
@@ -300,6 +299,10 @@ export function useServerKeybindingsConfigPath(): string | null {
 
 export function useServerObservability(): ServerConfig["observability"] | null {
   return useAtomValue(serverConfigAtom, selectObservability);
+}
+
+export function useServerWelcome(): ServerLifecycleWelcomePayload | null {
+  return useAtomValue(welcomeAtom);
 }
 
 export function useServerWelcomeSubscription(

@@ -4678,7 +4678,7 @@ export function selectBootstrapCompleteForActiveEnvironment(state: AppState): bo
 /**
  * True once `environmentId` has loaded and no thread on any computer has a
  * message from the user. Threads alone don't count: starting Threadlines from
- * a folder opens an empty one there.
+ * a folder used to make an empty one there.
  */
 export function selectIsFirstChat(state: AppState, environmentId: EnvironmentId | null): boolean {
   return (

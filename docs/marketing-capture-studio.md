@@ -215,10 +215,10 @@ renderer (`vp run marketing:studio`), whose modules the scripts load in the page
 
 The pictures in `apps/marketing/public/Screenshots/app` are `still-*` scenes, each in its
 showcase theme at Glass 80. Two more scene fields cover what they show: `screen: "setup"` for
-the first-run setup screen (no thread to select), and `stagedStory: "rooms"` for a thread the
+the start screen (no thread to select), and `stagedStory: "rooms"` for a thread the
 Rooms story (`docs/marketing/rooms-launch/source/take.ts`) creates with no agent running, so
 preparation leaves the thread to the story. The steps preparation can't express (holding the
-story at a moment, opening the model picker on one agent's tab, opening setup) are in
+story at a moment, opening the model picker on one agent's tab, opening the start screen) are in
 `scripts/fixtures/marketing-studio/take-stills.ts`:
 
 ```sh
@@ -230,9 +230,10 @@ For each picture it prepares the scene, does the steps, hides notices and the dr
 hides real usage (a model's "% of week" in the picker and the sidebar's meter) and refuses a
 frame that still shows any, clears the picker's highlighted row (opening the list highlights
 one by keyboard position, and in a room it carries a "Switch … to this" chip; a pointer passing
-over a row and out of the list clears it) and refuses a frame that still has one, refuses a picker picture unless the picker is open on the wanted agent's tab with models listed, both just before and just after the still (the still is taken by another process), takes the master with `still`, and writes the 2400px WebP. A setup
-picture is refused while any agent on the setup screen isn't ready. No agent runs and no
-message is sent: the story's turns come from its stand-in server. Look at every master before
+over a row and out of the list clears it) and refuses a frame that still has one, refuses a picker picture unless the picker is open on the wanted agent's tab with models listed, both just before and just after the still (the still is taken by another process), takes the master with `still`, and writes the 2400px WebP. A picture with an
+email address in it is refused too. The start screen would list the folders this computer's own
+Claude and Codex were used in, so its picture gets the studio's projects instead, and is refused
+if any other folder could be on it or any agent isn't ready. No agent runs and no message is sent: the story's turns come from its stand-in server. Look at every master before
 publishing; one that shows anything personal is deleted, not cropped.
 
 Preflight fails unless all of the following are true:

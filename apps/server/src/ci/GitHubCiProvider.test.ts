@@ -254,6 +254,47 @@ on:
     }).pipe(Effect.provide(github.provide));
   });
 
+  it.effect("lists branches by their last commit, and a name given in full first", () => {
+    const branch = (name: string, committedDate: string) => ({ name, target: { committedDate } });
+    const github = fakeGitHub(() =>
+      JSON.stringify({
+        data: {
+          repository: {
+            branch: null,
+            tag: { name: "v1" },
+            branches: {
+              nodes: [
+                branch("feat/a", "2026-12-01T09:00:00Z"),
+                branch("gh-readonly-queue/main/pr-1-abc", "2026-12-23T09:00:00Z"),
+                branch("main", "2026-12-22T09:00:00Z"),
+              ],
+              pageInfo: { hasNextPage: false },
+            },
+            tags: {
+              nodes: [{ name: "v1.30" }, { name: "v1.29" }],
+              pageInfo: { hasNextPage: true },
+            },
+          },
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const provider = yield* CiProvider;
+      expect(yield* provider.listRefs(REPOSITORY, "v1")).toEqual({
+        branches: ["main", "feat/a"],
+        tags: ["v1", "v1.30", "v1.29"],
+        hasMore: true,
+      });
+      expect(JSON.parse(github.calls[0]?.stdin ?? "").variables).toEqual({
+        owner: "acme",
+        name: "app",
+        query: "v1",
+        branch: "refs/heads/v1",
+        tag: "refs/tags/v1",
+      });
+    }).pipe(Effect.provide(github.provide));
+  });
+
   it.effect(
     "starts a workflow once, and again only when an older server refused the option",
     () => {

@@ -27,13 +27,16 @@ import {
   RawAnnotationsJson,
   RawDispatchJson,
   RawJobsJson,
+  RawRefsJson,
   RawRunJson,
   RawRunsJson,
   RawWorkflowFilesJson,
   RawWorkflowsJson,
+  REFS_QUERY,
   RUN_JQ,
   toAccess,
   toJob,
+  toRefs,
   toRun,
   WORKFLOW_FILES_QUERY,
 } from "./gitHubCi.ts";
@@ -478,6 +481,23 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
               },
             ];
       });
+    }),
+
+    listRefs: Effect.fn("GitHubCi.listRefs")(function* (repository, query) {
+      const { owner, name } = yield* checked("listRefs", repository, []);
+      const output = yield* call("listRefs", repository, ["graphql", "--input", "-"], {
+        stdin: JSON.stringify({
+          query: REFS_QUERY,
+          variables: {
+            owner,
+            name,
+            query,
+            branch: `refs/heads/${query}`,
+            tag: `refs/tags/${query}`,
+          },
+        }),
+      }).pipe(Effect.mapError(toError("listRefs")));
+      return toRefs(yield* decode("listRefs", RawRefsJson, output.stdout));
     }),
 
     dispatch: Effect.fn("GitHubCi.dispatch")(function* (repository, input) {

@@ -7,6 +7,7 @@ import type {
   CiAccess,
   CiDispatchInput,
   CiJob,
+  CiRefsResult,
   CiRun,
   CiRunAction,
   CiWorkflow,
@@ -100,6 +101,8 @@ export interface CiProviderShape {
     repository: CiProviderRepository,
     access: CiAccess,
   ) => Call<ReadonlyArray<CiWorkflow>>;
+  /** Branches and tags with `query` in their name, one with just that name first. An empty one matches all. */
+  readonly listRefs: (repository: CiProviderRepository, query: string) => Call<CiRefsResult>;
   /** The new run's id, or null where the host does not say. */
   readonly dispatch: (
     repository: CiProviderRepository,
