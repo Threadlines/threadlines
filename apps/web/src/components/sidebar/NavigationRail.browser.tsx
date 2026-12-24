@@ -200,7 +200,7 @@ describe("NavigationRail and SidebarDestinationRow", () => {
     expect(issuesBtn.querySelector('[data-testid="rail-needs-you-badge"]')).toBeNull();
   });
 
-  it("wraps all 10 phone destinations cleanly within 288px without horizontal overflow or overlapping targets", async () => {
+  it("wraps all 10 phone destinations cleanly within 288px without overlapping, each name inside its button", async () => {
     const issuesListMock = vi.fn();
     seedEnvironment(issuesListMock);
     await waitForProductionStyles();
@@ -254,7 +254,21 @@ describe("NavigationRail and SidebarDestinationRow", () => {
     expect(sortedTops.length).toBe(2);
     expect(sortedTops[1]! - sortedTops[0]!).toBeLessThan(80);
 
-    // No two icon buttons overlap.
+    // The name is part of the button: a finger on it, or just under it, lands
+    // on the button, which is big enough to hit.
+    for (const button of buttons) {
+      const rect = button.getBoundingClientRect();
+      expect(rect.width).toBeGreaterThanOrEqual(44);
+      expect(rect.height).toBeGreaterThanOrEqual(44);
+      const name = [...button.querySelectorAll("span")].find((span) => span.textContent !== "")!;
+      const nameRect = name.getBoundingClientRect();
+      const x = nameRect.left + nameRect.width / 2;
+      for (const y of [nameRect.top + nameRect.height / 2, nameRect.bottom + 4]) {
+        expect(document.elementFromPoint(x, y)?.closest("button")).toBe(button);
+      }
+    }
+
+    // No two buttons overlap.
     for (let i = 0; i < rects.length; i += 1) {
       for (let j = i + 1; j < rects.length; j += 1) {
         const a = rects[i]!;
