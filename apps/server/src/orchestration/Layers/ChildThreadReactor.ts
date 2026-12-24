@@ -8,6 +8,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationThread,
+  type OwedReportKey,
   type ProviderInstanceId,
   type ServerProvider,
   type ThreadId,
@@ -33,7 +34,12 @@ import { ProjectionThreadRepository } from "../../persistence/Services/Projectio
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
+import {
+  effectiveRequestCeiling,
+  isOwedReport,
+  narrowerModeCeiling,
+  owedReportKeyOf,
+} from "@threadlines/shared/childThreads";
 import { verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
@@ -50,6 +56,7 @@ import {
   childDeliveryForQuietCandidate,
   childReportAfterRestart,
   childReportForTurnEnd,
+  failedTurnMessage,
   finishedTurnAfterRestart,
   isHeldByContinueAtReset,
   isQuietCandidate,
@@ -304,6 +311,20 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const settingUp = new Set<ChildRequestId>();
   const quietChecks = new Set<ChildRequestId>();
   const stopChecks = new Set<ThreadId>();
+  /**
+   * What startup left open for threads whose cut turn may continue, by thread:
+   * the requests on it, as they stood, and the reports it owed. Exactly these
+   * are settled once the turn was dealt with (`cutTurnDealtWith`); a request
+   * made since is not the restart's to end.
+   */
+  const leftForContinue = new Map<
+    ThreadId,
+    {
+      readonly requests: Map<ChildRequestId, OrchestrationChildRequest["status"]>;
+      readonly owedReports: OwedReportKey[];
+      queuedReport?: MessageId;
+    }
+  >();
   // One in-flight refresh per provider instance so a batch of children waiting
   // on one timed-out or failed provider shares a single probe instead of
   // queueing N probes in a row. Detached so a timeout never interrupts an
@@ -767,7 +788,9 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           request.childThreadId !== childId ||
           (request.status !== "running" && request.status !== "awaiting_background") ||
           // Waiting to continue at a usage limit's reset: the continue answers it.
-          isHeldByContinueAtReset(child, request)
+          isHeldByContinueAtReset(child, request) ||
+          // Waiting for its cut turn to continue (cutTurnDealtWith).
+          leftForContinue.get(childId)?.requests.has(request.requestId) === true
         ) {
           continue;
         }
@@ -820,12 +843,45 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   });
 
   /**
+   * A request the restart ended: its finished answer, or that the restart
+   * interrupted it. Its message still queued in the child is taken back, so
+   * nothing runs with no one to read it.
+   */
+  const settleRequestAfterRestart = (
+    parentId: ThreadId,
+    child: OrchestrationThread,
+    request: OrchestrationChildRequest,
+    finishedTurnId: TurnId | null,
+  ) =>
+    Effect.gen(function* () {
+      const delivery = childDeliveryAfterRestart(child, request, finishedTurnId);
+      yield* dispatch(
+        { ...delivery, threadId: parentId, createdAt: yield* nowIso },
+        "settle a child request after a restart",
+      );
+      if (
+        (child.queuedFollowUps ?? []).some((queued) => queued.messageId === request.childMessageId)
+      ) {
+        yield* dispatch(
+          {
+            type: "thread.follow-up.unqueue",
+            commandId: CommandId.make(`server:child-request:${request.requestId}:restart-unqueue`),
+            threadId: child.id,
+            messageId: request.childMessageId,
+            createdAt: yield* nowIso,
+          },
+          "take back a child's queued request after a restart",
+        );
+      }
+    });
+
+  /**
    * Whatever the previous process left open. A setup that had not reached
    * the child's first turn resumes (every stage is idempotent); an answer that
-   * finished durably is delivered; anything else was cut off and is reported
-   * as interrupted, so the agent that asked can send the child a message to
-   * continue. Its message still queued in the child is taken back, so nothing
-   * runs with no one to read it.
+   * finished durably is delivered; one whose turn may still continue is left
+   * for it (`leftForContinue`); anything else was cut off and is reported as
+   * interrupted, so the agent that asked can send the child a message to
+   * continue.
    */
   const settleFromPreviousProcess = Effect.gen(function* () {
     const parents = yield* parentsWithOpenRequests;
@@ -873,29 +929,16 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           .listByThreadId({ threadId: child.id })
           .pipe(Effect.orElseSucceed(() => [] as const));
         const finishedTurnId = finishedTurnAfterRestart(childTurns, request);
-        const delivery = childDeliveryAfterRestart(child, request, finishedTurnId);
-        yield* dispatch(
-          { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
-          "settle a child request after a restart",
-        );
+        const left = leftForContinue.get(child.id);
         if (
-          (child.queuedFollowUps ?? []).some(
-            (queued) => queued.messageId === request.childMessageId,
-          )
+          left !== undefined &&
+          finishedTurnId === null &&
+          (request.status === "running" || request.status === "queued")
         ) {
-          yield* dispatch(
-            {
-              type: "thread.follow-up.unqueue",
-              commandId: CommandId.make(
-                `server:child-request:${request.requestId}:restart-unqueue`,
-              ),
-              threadId: child.id,
-              messageId: request.childMessageId,
-              createdAt: yield* nowIso,
-            },
-            "take back a child's queued request after a restart",
-          );
+          left.requests.set(request.requestId, request.status);
+          continue;
         }
+        yield* settleRequestAfterRestart(parent.id, child, request, finishedTurnId);
       }
     }
   });
@@ -904,8 +947,9 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * Reports the previous process owed and never settled (rule 14): every
    * entry on every child's owed list made before this process started. A
    * turn that completed is delivered, one that failed delivers its failure,
-   * and one the restart cut off, or that never started, says so. Turns from
-   * before the owed list existed have no entry and send nothing.
+   * and one the restart cut off, or that never started, says so, unless its
+   * turn may still continue (`leftForContinue`). Turns from before the owed
+   * list existed have no entry and send nothing.
    */
   const settleOwedReportsFromPreviousProcess = (startedAt: string) =>
     Effect.gen(function* () {
@@ -934,6 +978,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
             "turnId" in entry
               ? childTurns.find((candidate) => candidate.turnId === entry.turnId)
               : undefined;
+          const left = leftForContinue.get(child.id);
+          if (left !== undefined && turn?.state !== "completed" && turn?.state !== "error") {
+            left.owedReports.push(owedReportKeyOf(entry));
+            continue;
+          }
           const delivery = childReportAfterRestart(child, entry, turn);
           yield* dispatch(
             { ...delivery, threadId: child.id, createdAt: yield* nowIso },
@@ -977,6 +1026,13 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       reports,
       (report) =>
         Effect.gen(function* () {
+          // A thread whose own cut turn may continue finishes that first; the
+          // report goes out when it ends, like any other.
+          const left = leftForContinue.get(report.threadId);
+          if (left !== undefined) {
+            left.queuedReport = report.messageId;
+            return;
+          }
           // Its own id each startup: a send an earlier startup tried, whose
           // start then died and was put back, must not replay that receipt.
           const createdAt = yield* nowIso;
@@ -994,6 +1050,74 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           );
         }),
       { discard: true },
+    );
+
+  const cutTurnDealtWith: ChildThreadReactorShape["cutTurnDealtWith"] = ({
+    threadId,
+    continuedWith,
+  }) =>
+    Effect.gen(function* () {
+      const left = leftForContinue.get(threadId);
+      leftForContinue.delete(threadId);
+      const child = left === undefined ? undefined : yield* readThreadWithHistory(threadId);
+      if (left === undefined || child === undefined) return;
+      // Its queue goes on by itself once the turn it runs now has ended.
+      const working =
+        continuedWith !== null ||
+        child.session?.status === "starting" ||
+        child.session?.status === "running";
+      const parent =
+        child.parentThreadId === null ? undefined : yield* readThread(child.parentThreadId);
+      if (parent !== undefined && !familyWorkStopped(parent)) {
+        for (const request of parent.childRequests.open) {
+          const before = left.requests.get(request.requestId);
+          if (before === undefined || request.childThreadId !== threadId) continue;
+          const answeredNow =
+            // The continue answers it, or its own message was sent again.
+            (working &&
+              request.childMessageId === (continuedWith ?? failedTurnMessage(child)?.id)) ||
+            // Still in line, or its turn came since.
+            (working && before === "queued");
+          if (answeredNow) continue;
+          yield* settleRequestAfterRestart(parent.id, child, request, null);
+        }
+        const childTurns =
+          left.owedReports.length === 0
+            ? []
+            : yield* turns
+                .listByThreadId({ threadId })
+                .pipe(Effect.orElseSucceed(() => [] as const));
+        for (const entry of child.childRequests.owedReports ?? []) {
+          if (!left.owedReports.some((key) => isOwedReport(entry, key))) continue;
+          const turn =
+            "turnId" in entry
+              ? childTurns.find((candidate) => candidate.turnId === entry.turnId)
+              : undefined;
+          yield* dispatch(
+            {
+              ...childReportAfterRestart(child, entry, turn),
+              threadId,
+              createdAt: yield* nowIso,
+            },
+            "settle a child's owed report after a restart",
+          );
+        }
+      }
+      if (left.queuedReport !== undefined && !working) {
+        const messageId = left.queuedReport;
+        yield* sendReportsQueuedBeforeRestart(
+          (yield* reportsQueuedBeforeRestart).filter(
+            (report) => report.threadId === threadId && report.messageId === messageId,
+          ),
+        );
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("child thread reactor could not settle what a cut turn left open", {
+          threadId,
+          cause: Cause.pretty(cause),
+        }),
+      ),
     );
 
   const processEvent = (event: ReactorEvent) =>
@@ -1051,7 +1175,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 
   const worker = yield* makeDrainableWorker(processEvent);
 
-  const start: ChildThreadReactorShape["start"] = Effect.fn("start")(function* () {
+  const start: ChildThreadReactorShape["start"] = Effect.fn("start")(function* (options) {
+    for (const threadId of options?.cutByRestart ?? []) {
+      leftForContinue.set(threadId, { requests: new Map(), owedReports: [] });
+    }
     // Subscribed before the previous process's requests are settled, so the
     // events that settling writes are seen here too.
     const events = yield* engine.subscribeDomainEvents;
@@ -1101,7 +1228,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
     );
   });
 
-  return { start, drain: worker.drain } satisfies ChildThreadReactorShape;
+  return { start, cutTurnDealtWith, drain: worker.drain } satisfies ChildThreadReactorShape;
 });
 
 export const ChildThreadReactorLive = Layer.effect(ChildThreadReactor, makeChildThreadReactor).pipe(

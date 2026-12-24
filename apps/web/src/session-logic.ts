@@ -5959,7 +5959,7 @@ export function deriveTimelineEntries(
     ...(request.eventSequence !== undefined ? { eventSequence: request.eventSequence } : {}),
     request,
   }));
-  return [
+  const entries = [
     ...forkContextRows,
     ...movedInRows,
     ...messageRows,
@@ -5978,6 +5978,56 @@ export function deriveTimelineEntries(
     }
     const rank = (entry: TimelineEntry) => (entry.kind === "fork-context" ? 0 : 1);
     return rank(a) - rank(b);
+  });
+  return workEntries.some(isExitWarning) ? withoutRestartExitWarnings(entries) : entries;
+}
+
+/** Claude Code's own warning, on coming back, that it exited with code still running. */
+function isExitWarning(entry: WorkLogEntry): boolean {
+  return (
+    entry.activityKind === "runtime.warning" &&
+    entry.detail?.includes("Lost: Claude Code exited before this finished") === true
+  );
+}
+
+/**
+ * The timeline without the warnings Claude Code gives on coming back from a
+ * Threadlines restart: the restart's own line says it already. One that no
+ * restart explains stays.
+ */
+function withoutRestartExitWarnings(entries: ReadonlyArray<TimelineEntry>): TimelineEntry[] {
+  let asked: ChatMessage | undefined;
+  let afterRestart = false;
+  let restartTurnSeen = false;
+  const turnsSeen = new Set<TurnId>();
+  return entries.filter((entry) => {
+    if (
+      entry.kind === "message" &&
+      entry.message.role === "user" &&
+      // Another agent or thread writing in between changes nothing.
+      entry.message.fromAgent === undefined &&
+      entry.message.fromThread === undefined
+    ) {
+      // The user's message that a restart's own gave way to comes after it too.
+      afterRestart =
+        entry.message.trigger === "serverRestart" ||
+        (asked?.trigger === "serverRestart" && asked.notSent === true);
+      asked = entry.message;
+      restartTurnSeen = false;
+    }
+    const turnId =
+      entry.kind === "work"
+        ? entry.entry.turnId
+        : entry.kind === "message"
+          ? entry.message.turnId
+          : null;
+    if (turnId && !turnsSeen.has(turnId)) {
+      turnsSeen.add(turnId);
+      // The first turn since is the restart's. What a later one says is its own.
+      if (restartTurnSeen) afterRestart = false;
+      restartTurnSeen = true;
+    }
+    return !(afterRestart && entry.kind === "work" && isExitWarning(entry.entry));
   });
 }
 

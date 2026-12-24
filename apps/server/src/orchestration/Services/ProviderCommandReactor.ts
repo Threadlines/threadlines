@@ -8,6 +8,7 @@
  */
 import type {
   GitCommandError,
+  MessageId,
   OrchestrationWarmUpTurnInput,
   ThreadId,
 } from "@threadlines/contracts";
@@ -16,6 +17,13 @@ import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
 import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
+
+/** What became of a turn a restart cut off. */
+export interface CutTurnOutcome {
+  readonly threadId: ThreadId;
+  /** The message that continues it. Null: it was noted as stopped, or the thread had moved on. */
+  readonly continuedWith: MessageId | null;
+}
 
 /**
  * ProviderCommandReactorShape - Service API for provider command reactors.
@@ -62,11 +70,21 @@ export interface ProviderCommandReactorShape {
   ) => Effect.Effect<void, GitCommandError | ProjectionRepositoryError>;
 
   /**
-   * Continues, or notes as stopped, each turn the previous server process was
-   * running when it stopped (`thread.restart.continue`). Run once at startup,
-   * after every reactor has started listening. Never fails.
+   * The threads whose turn a restart cut off and that
+   * `continueTurnsCutByRestart` has not dealt with yet. Known once `start`
+   * returns.
    */
-  readonly continueTurnsCutByRestart: Effect.Effect<void>;
+  readonly threadsCutByRestart: Effect.Effect<ReadonlySet<ThreadId>>;
+
+  /**
+   * Continues, or notes as stopped, each turn a restart cut off
+   * (`thread.restart.continue`). Run once at startup, after every reactor has
+   * started listening. `dealtWith` runs for each thread once that is decided,
+   * whichever way it went. Never fails.
+   */
+  readonly continueTurnsCutByRestart: (
+    dealtWith?: (turn: CutTurnOutcome) => Effect.Effect<void>,
+  ) => Effect.Effect<void>;
 }
 
 /**

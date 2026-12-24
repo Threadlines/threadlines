@@ -12,7 +12,7 @@ import {
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
-import { reportsToRequester } from "./requesterQuestions.ts";
+import { questionRecipient, reportsToRequester } from "./requesterQuestions.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -113,6 +113,30 @@ describe("childDeliveryForTurnEnd", () => {
         },
       }),
     ).toBe(false);
+  });
+
+  it("asks the requesting thread again in the turn a restart continued", () => {
+    const message = (id: string, extra: object) => ({
+      id: MessageId.make(id),
+      role: "user" as const,
+      text: id,
+      turnId: null,
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+      ...extra,
+    });
+    const child = thread(CHILD, {
+      messages: [
+        message("asked", {
+          fromThread: { threadId: PARENT, kind: "request", requestId: later.requestId },
+        }),
+        message("restarted", { trigger: "serverRestart" }),
+      ],
+    });
+    expect(
+      questionRecipient(child, MessageId.make("restarted"), TurnId.make("turn-again"), null),
+    ).toEqual({ childRequestId: later.requestId });
   });
 
   it("gives a turn's answer to the request its message started, not an older one waiting on background work", () => {

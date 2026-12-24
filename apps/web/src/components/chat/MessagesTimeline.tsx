@@ -143,6 +143,7 @@ import {
   MonitorDownIcon,
   NotebookPenIcon,
   RefreshCwIcon,
+  RotateCwIcon,
   ReplyIcon,
   PencilIcon,
   SplitIcon,
@@ -213,6 +214,7 @@ import {
   resolveAssistantMessageCopyState,
   foldsAgentMessage,
   movedInBroughtLine,
+  restartLine,
   scheduledRunMessageId,
   shouldCollapseUserMessage,
   stretchDurationMs,
@@ -3174,6 +3176,8 @@ function MessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "messag
       ) : null;
     case "after-move":
       return <AfterMoveMessageTimelineRow row={row} />;
+    case "restart":
+      return <RestartTimelineRow row={row} />;
     case "user":
       return <UserTimelineRow row={row} />;
     case "invite":
@@ -3310,6 +3314,94 @@ function MovedInTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "moved-
               {sentence}
             </p>
           ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Where Threadlines restarted under the agent: a quiet rule across the
+ * conversation that says when the work was picked back up, or why it wasn't.
+ * It opens to the message Threadlines sent the agent, and keeps as the reader
+ * left it (agentMessageFolds.ts). Find and a jump from search open it too.
+ */
+function RestartTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const ctx = use(TimelineRowCtx);
+  const { message } = row;
+  const opened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
+  const failed = ctx.failedTurnRetry?.messageId === message.id;
+  return (
+    <div className="mx-auto max-w-4xl px-1" data-restart-line="">
+      <div className="flex min-w-0 items-center gap-3">
+        <button
+          type="button"
+          aria-expanded={opened}
+          data-scroll-anchor-ignore
+          // All of the message is counted (chatFindRows): a match in it opens it.
+          data-chat-find-folded={opened ? undefined : ""}
+          className="relative flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-sm text-xs leading-[18px] text-muted-foreground transition-colors outline-none focus-ring hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-3"
+          onClick={() => setAgentMessageOpened(ctx.routeThreadKey, row.id, !opened)}
+        >
+          <span aria-hidden="true" className="h-px min-w-6 flex-1 bg-border" />
+          {/* The icons sit in the text, so they stay beside it when a phone wraps it. */}
+          <span className="min-w-0 text-center text-balance">
+            <RotateCwIcon aria-hidden="true" className="mr-1.5 inline size-3.5 align-[-2.5px]" />
+            <span data-chat-find-ignore="">
+              {restartLine(
+                message,
+                formatShortTimestamp(message.createdAt, ctx.timestampFormat),
+                failed,
+              )}
+            </span>
+            <ChevronRightIcon
+              aria-hidden="true"
+              className={cn(
+                "ml-1.5 inline size-3 align-[-2px] transition-transform",
+                opened && "rotate-90",
+              )}
+            />
+          </span>
+          <span aria-hidden="true" className="h-px min-w-6 flex-1 bg-border" />
+        </button>
+        {failed ? <RetryUserMessageButton /> : null}
+      </div>
+      {opened ? (
+        <div className="mt-2" data-restart-message="">
+          <ChatCaption>
+            <span className="min-w-0 truncate">
+              {message.notSent ? "Not sent to the agent" : "Message to the agent"}
+            </span>
+            <CaptionSeparator />
+            <span className="shrink-0">
+              {formatDateAndTime(message.createdAt, ctx.timestampFormat)}
+            </span>
+          </ChatCaption>
+          <div className="border-l border-border pl-3">
+            <div data-chat-find-body="">
+              <ChatMarkdown
+                text={message.text}
+                cwd={ctx.markdownCwd}
+                environmentId={ctx.activeThreadEnvironmentId}
+                skills={ctx.skills}
+                searchHighlightQuery={
+                  ctx.activeSearchTargetMessageId === message.id ? ctx.searchTargetQuery : undefined
+                }
+                className="text-muted-foreground"
+              />
+            </div>
+            <div className="mt-1.5 -ml-1.5 flex items-center gap-1.5">
+              <MessageCopyButton
+                text={message.text}
+                ariaLabel="Copy message"
+                className="text-muted-foreground hover:text-foreground"
+              />
+              <ContinueInNewThreadButton messageId={message.id} />
+              {typeof row.revertTurnCount === "number" ? (
+                <RevertUserMessageButton messageId={message.id} />
+              ) : null}
+            </div>
+          </div>
         </div>
       ) : null}
     </div>
@@ -3602,11 +3694,13 @@ function MessageSentFromGlyph({ sentFrom }: { sentFrom: MessageSentFrom | undefi
   );
 }
 
-/** Why Threadlines sent a message the user didn't type (OrchestrationMessage.trigger). */
-const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
+/**
+ * Why Threadlines sent a message the user didn't type (OrchestrationMessage.trigger).
+ * A restart's has a line of its own instead (RestartTimelineRow).
+ */
+const MESSAGE_TRIGGER_LABELS: Record<Exclude<MessageTrigger, "serverRestart">, string> = {
   usageLimitReset: "Sent at reset",
   accountSwitch: "Sent on switching accounts",
-  serverRestart: "Sent after a restart",
   verificationRetry: "Automatic verification retry",
 };
 
@@ -3620,13 +3714,9 @@ function MessageTriggerLabel({ message }: { message: ChatMessage }) {
   }
   if (message.agentModels?.primary?.automaticSwitchFrom !== undefined) {
     // Preparation can still fail. Report the account choice without claiming the turn ran.
-    const label =
-      trigger === "serverRestart"
-        ? "Automatic account switch after restart"
-        : "Automatic account switch";
-    return <span>{label} ·</span>;
+    return <span>Automatic account switch ·</span>;
   }
-  if (trigger === undefined) return null;
+  if (trigger === undefined || trigger === "serverRestart") return null;
   return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
 }
 
