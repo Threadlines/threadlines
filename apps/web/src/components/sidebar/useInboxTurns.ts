@@ -79,7 +79,7 @@ export interface InboxTurns<E extends TurnEntry> {
 }
 
 /**
- * The live rows sorted by whose turn it is, for the experimental sidebar. A
+ * The live rows sorted by whose turn it is, for the "Your turn" list. A
  * row moves when its thread stops or starts, and that must not happen under a
  * pointer about to click it: from the first movement over the list the rows
  * stay where they were drawn, until the pointer leaves or rests. Touch holds

@@ -58,6 +58,7 @@ import {
 } from "./settingsLayout";
 import { NewWorktreeBranchPicker } from "./NewWorktreeBranchPicker";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
+import { SidebarLayoutRow } from "./SidebarLayoutRow";
 import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
 import { SettingsSurfaceContext, ShownPlace } from "./settingsPlaceAvailability";
 import {
@@ -73,10 +74,9 @@ const PAIRED_COMPUTER_NOTE = "Applies to your paired computer.";
 /**
  * Settings › Threads: how a new thread starts (its agent, the agents beside
  * it, where it works), what keeps work going, the model that writes titles,
- * what happens when a thread is done, and where General Chats sit in the
- * sidebar. What agents may do inside threads is on Agent abilities. The phone
- * shows the same page; the computer's settings there are the paired
- * computer's.
+ * what happens when a thread is done, and how the sidebar is laid out. What
+ * agents may do inside threads is on Agent abilities. The phone shows the
+ * same page; the computer's settings there are the paired computer's.
  */
 export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | "phone" }) {
   const computerNote = surface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
@@ -113,7 +113,7 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
       </SettingsSection>
 
       <SettingsSection place="threads.sidebar">
-        <YourTurnSidebarRow />
+        <SidebarLayoutRow />
         <GeneralChatsPlacementRow />
       </SettingsSection>
     </SettingsPageContainer>
@@ -1402,32 +1402,6 @@ export function ConfirmDeleteRow() {
           checked={settings.confirmThreadDelete}
           onCheckedChange={(checked) => updateSettings({ confirmThreadDelete: Boolean(checked) })}
           aria-label="Confirm thread deletion"
-        />
-      }
-    />
-  );
-}
-
-/** The experimental thread list, sorted by whose turn it is. Off unless chosen, on this device. */
-export function YourTurnSidebarRow() {
-  const on = useSettings((settings) => settings.enableYourTurnSidebar);
-  const { updateSettings } = useUpdateSettings();
-  return (
-    <SettingsRow
-      place="threads.yourTurnSidebar"
-      resetAction={
-        on ? (
-          <SettingResetButton
-            label="new sidebar"
-            onClick={() => updateSettings({ enableYourTurnSidebar: false })}
-          />
-        ) : null
-      }
-      control={
-        <Switch
-          checked={on}
-          onCheckedChange={(checked) => updateSettings({ enableYourTurnSidebar: Boolean(checked) })}
-          aria-label="Use the new sidebar"
         />
       }
     />

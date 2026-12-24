@@ -1,4 +1,4 @@
-// The "Your turn" thread list: the experimental sidebar, behind its setting.
+// The "Your turn" thread list, behind its setting.
 import type { MessageId, OrchestrationReadModel, ThreadId, TurnId } from "@threadlines/contracts";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
