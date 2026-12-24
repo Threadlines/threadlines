@@ -8,7 +8,7 @@ import {
   type TerminalTab,
 } from "@threadlines/contracts";
 import { makeKeyedCoalescingWorker } from "@threadlines/shared/KeyedCoalescingWorker";
-import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
+import { userCommandEnvironment } from "@threadlines/shared/commandEnvironment";
 import {
   isProcessAlive,
   listDescendantProcessIds,
@@ -120,7 +120,6 @@ const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
 const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
 const DEFAULT_OPEN_COLS = 120;
 const DEFAULT_OPEN_ROWS = 30;
-const TERMINAL_ENV_BLOCKLIST = new Set(["PORT", "ELECTRON_RENDERER_PORT", "ELECTRON_RUN_AS_NODE"]);
 const COMMAND_FINISHED_OSC_CONTENT = "633;D";
 /** How long an `insert` waits for a shell that never says its prompt is ready. */
 const COMMAND_INSERT_READY_FALLBACK_MS = 1_500;
@@ -1243,23 +1242,6 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string): boolean {
-  const normalizedKey = key.toUpperCase();
-  if (normalizedKey.startsWith("THREADLINES_")) {
-    return true;
-  }
-  if (normalizedKey.startsWith("BADCODE_")) {
-    return true;
-  }
-  if (normalizedKey.startsWith("T3CODE_")) {
-    return true;
-  }
-  if (normalizedKey.startsWith("VITE_")) {
-    return true;
-  }
-  return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
-}
-
 function isPathEnvKey(key: string): boolean {
   return key.toUpperCase() === "PATH";
 }
@@ -1371,14 +1353,7 @@ function createTerminalSpawnEnv(
     platform?: NodeJS.Platform;
   },
 ): NodeJS.ProcessEnv {
-  const spawnEnv: NodeJS.ProcessEnv = {};
-  // First, while the server's marker is still there to say what it added:
-  // the filter below drops every THREADLINES_ variable.
-  for (const [key, value] of Object.entries(withUsualCommandLookup(baseEnv))) {
-    if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key)) continue;
-    spawnEnv[key] = value;
-  }
+  const spawnEnv = userCommandEnvironment(baseEnv);
   let runtimePath: string | null = null;
   let runtimePathKey: string | null = null;
   if (runtimeEnv) {

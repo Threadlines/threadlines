@@ -232,8 +232,14 @@ export function shouldRenderThreadScopedToast(
 
 /**
  * The reason a failure notice shows for a raw error: its message without a
- * leading type tag ("TypeError: Failed to fetch" reads "Failed to fetch").
+ * leading type tag ("TypeError: Failed to fetch" reads "Failed to fetch"),
+ * and without what Electron puts before an error from the desktop app.
  */
 export function describeFailureReason(message: string): string {
-  return message.trim().replace(/^[A-Z][A-Za-z]*Error:\s*/, "") || "Something went wrong.";
+  return (
+    message
+      .trim()
+      .replace(/^Error invoking remote method '[^']*':\s*/, "")
+      .replace(/^[A-Z][A-Za-z]*Error:\s*/, "") || "Something went wrong."
+  );
 }

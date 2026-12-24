@@ -27,6 +27,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as DesktopLaunchScripts from "../launchScripts/DesktopLaunchScripts.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import {
@@ -101,6 +102,8 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
   let downloadCount = 0;
   let installCount = 0;
   let starts = 0;
+  /** The launch scripts' stops and starts, and the installer's, in order. */
+  const scriptsAndInstalls: string[] = [];
   let allowDowngrade = false;
   let registeredLogger: ElectronUpdater.ElectronUpdaterLogger | null = null;
   const feedUrls: ElectronUpdater.ElectronUpdaterFeedUrl[] = [];
@@ -153,6 +156,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
     quitAndInstall: () =>
       Effect.sync(() => {
         installCount += 1;
+        scriptsAndInstalls.push("install");
       }).pipe(Effect.andThen(options.quitAndInstall ?? Effect.void)),
     on: (eventName, listener) =>
       Effect.acquireRelease(
@@ -223,6 +227,15 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
     ),
   );
 
+  const launchScriptsLayer = Layer.mock(DesktopLaunchScripts.DesktopLaunchScripts)({
+    start: Effect.sync(() => {
+      scriptsAndInstalls.push("start scripts");
+    }),
+    stop: Effect.sync(() => {
+      scriptsAndInstalls.push("stop scripts");
+    }),
+  });
+
   let remote: ((command: FleetDesktopCommand) => Promise<FleetDesktopStatus>) | undefined;
   const layer = DesktopUpdates.layer.pipe(
     Layer.provideMerge(
@@ -238,6 +251,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
       }),
     ),
     Layer.provideMerge(updaterLayer),
+    Layer.provideMerge(launchScriptsLayer),
     Layer.provideMerge(windowLayer),
     Layer.provideMerge(backendLayer),
     Layer.provideMerge(DesktopState.layer),
@@ -262,6 +276,7 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
     downloadCount: () => downloadCount,
     starts: () => starts,
     installCount: () => installCount,
+    scriptsAndInstalls,
     logger: () => registeredLogger,
     feedUrls: () => feedUrls,
     listenerCount: () =>
@@ -937,7 +952,7 @@ describe("DesktopUpdates", () => {
   });
 
   for (const failure of ["throw", "event", "both"] as const) {
-    it.effect(`restores the backend once after an install failure (${failure})`, () => {
+    it.effect(`restores the backend and scripts once after an install failure (${failure})`, () => {
       const harness = makeHarness({
         quitAndInstall:
           failure === "event"
@@ -957,6 +972,11 @@ describe("DesktopUpdates", () => {
           if (failure !== "throw") harness.emit("error", new Error("failed"));
           yield* flushCallbacks;
           assert.equal(harness.starts(), 1);
+          assert.deepEqual(harness.scriptsAndInstalls, [
+            "stop scripts",
+            "install",
+            "start scripts",
+          ]);
           assert.equal((yield* updates.getState).errorContext, "install");
         }),
       ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
