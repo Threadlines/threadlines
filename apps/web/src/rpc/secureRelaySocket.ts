@@ -1,4 +1,6 @@
+import { isLocalNetworkAllowed, onLocalNetworkAllowed } from "../localNetworkAccess";
 import {
+  isLocalNetworkRoute,
   probeDirectRoutes as probeSharedDirectRoutes,
   SECURE_CHANNEL_OPEN,
   SecureChannel,
@@ -8,6 +10,7 @@ import {
 } from "@threadlines/shared/relaySecureSocket";
 
 export {
+  isLocalNetworkRoute,
   SECURE_CLOSE_CODE_NO_ROUTE,
   SECURE_CLOSE_CODE_PROTOCOL,
   SECURE_CLOSE_CODE_STALE,
@@ -18,15 +21,9 @@ export {
 
 const pageProtocol = () => globalThis.location?.protocol ?? "http:";
 
-/**
- * Direct routes a page can use: an https page can't open `ws://` (mixed
- * content), so phones on the hosted app only get Tailscale HTTPS routes.
- */
-export function usableDirectRoutes(
-  routes: ReadonlyArray<string>,
-  protocol: string = pageProtocol(),
-): ReadonlyArray<string> {
-  return usableSharedDirectRoutes(routes, protocol);
+/** The direct routes this page can use right now. */
+export function usableDirectRoutes(routes: ReadonlyArray<string>): ReadonlyArray<string> {
+  return usableSharedDirectRoutes(routes, pageProtocol(), isLocalNetworkAllowed());
 }
 
 /**
@@ -38,7 +35,39 @@ export function probeDirectRoutes(
   signal?: AbortSignal,
   timeoutMs?: number,
 ): Promise<string | null> {
-  return probeSharedDirectRoutes(target, pageProtocol(), signal, timeoutMs);
+  return probeSharedDirectRoutes(
+    target,
+    pageProtocol(),
+    signal,
+    timeoutMs,
+    isLocalNetworkAllowed(),
+  );
+}
+
+/** Long enough to read the browser's question and answer it. */
+const LOCAL_NETWORK_ANSWER_MS = 60_000;
+
+/**
+ * Dials the computer's private addresses before the user allowed it, which is
+ * what makes the browser ask. Only call it from a tap. Resolves once the
+ * attempt is over, which allowing it brings about.
+ */
+export async function askForLocalNetwork(target: SecureRelayTarget): Promise<void> {
+  // Whoever connects from here on dials for itself, and a computer takes only
+  // a few unfinished handshakes from one address.
+  const allowed = new AbortController();
+  const stopWatching = onLocalNetworkAllowed(() => allowed.abort());
+  try {
+    await probeSharedDirectRoutes(
+      { ...target, directRoutes: target.directRoutes.filter(isLocalNetworkRoute) },
+      pageProtocol(),
+      allowed.signal,
+      LOCAL_NETWORK_ANSWER_MS,
+      true,
+    );
+  } finally {
+    stopWatching();
+  }
 }
 
 /**
@@ -81,6 +110,7 @@ export class SecureRelaySocket extends EventTarget implements WebSocket {
     this.channel = new SecureChannel({
       resolveTarget: options.resolveTarget,
       pageProtocol: pageProtocol(),
+      localNetworkAllowed: isLocalNetworkAllowed,
       handlers: {
         onOpen: (route) => {
           options.onRoute?.(route);

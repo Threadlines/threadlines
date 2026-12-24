@@ -78,8 +78,11 @@ until it expires, so a joiner whose first reply was lost can retry its join.
 
 Connecting: the device first tries the direct routes the host last reported
 (LAN addresses when the host listens on the network, the Tailscale HTTPS name
-when Tailscale Serve is on; https pages only use `wss://` routes), for at most
-1.5 seconds, at `/relay/direct/{deviceId}` on the host's own server. Otherwise
+when Tailscale Serve is on), for at most 1.5 seconds, at
+`/relay/direct/{deviceId}` on the host's own server. An https page only uses
+`wss://` routes, plus `ws://` to a private IPv4 address where the browser can
+ask for local network access and the user allowed it (**Connect on this
+network**). Otherwise
 it opens `/v2/hosts/{h}/devices/{d}/connect`; the relay holds the upgrade,
 tells the host's control socket `device.connecting`, and the host opens
 `/v2/hosts/{h}/pipes/{p}`. The two sockets are spliced. A host that refuses

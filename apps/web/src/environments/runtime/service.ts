@@ -131,7 +131,10 @@ import { getWsConnectionStatus, getWsReconnectDelayMsForRetry } from "../../rpc/
 import { WsTransport } from "../../rpc/wsTransport";
 import { createWsRpcClient, type WsRpcClient } from "../../rpc/wsRpcClient";
 import { relayWebSocketProtocols } from "../../relayTransport";
+import { localNetworkAccessKnown, onLocalNetworkAllowed } from "../../localNetworkAccess";
 import {
+  askForLocalNetwork,
+  isLocalNetworkRoute,
   probeDirectRoutes,
   SECURE_CLOSE_CODE_NO_ROUTE,
   SECURE_CLOSE_CODE_PROTOCOL,
@@ -1135,13 +1138,9 @@ function runRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
   const record = getSavedEnvironmentRecord(environmentId);
   if (!record || !isRelayV2Record(record)) return;
   const relay = record.relay;
-  if (
-    !relay ||
-    !("version" in relay) ||
-    usableDirectRoutes(relay.directRoutes ?? []).length === 0
-  ) {
-    return;
-  }
+  if (!relay || !("version" in relay)) return;
+  const routeCount = usableDirectRoutes(relay.directRoutes ?? []).length;
+  if (routeCount === 0) return;
   relayDirectUpgradeInFlight.add(environmentId);
   void resolveSecureRelayTarget(environmentId)
     .then((target) => probeDirectRoutes(target, undefined, DIRECT_UPGRADE_PROBE_TIMEOUT_MS))
@@ -1158,6 +1157,10 @@ function runRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
     .catch(() => undefined)
     .finally(() => {
       relayDirectUpgradeInFlight.delete(environmentId);
+      // Access allowed during the check brought routes it didn't try.
+      if (usableDirectRoutes(relay.directRoutes ?? []).length > routeCount) {
+        runRelayDirectUpgradeProbe(environmentId);
+      }
     });
 }
 
@@ -1166,12 +1169,14 @@ function scheduleRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
   if (relayDirectUpgradeSuppressed.has(environmentId)) return;
   const record = getSavedEnvironmentRecord(environmentId);
   const relay = record?.relay;
+  // Each check decides which routes this page can use by then, since the user
+  // can allow local network access at any time.
   if (
     !record ||
     !relay ||
     !("version" in relay) ||
     relay.version !== 2 ||
-    usableDirectRoutes(relay.directRoutes ?? []).length === 0
+    !relay.directRoutes?.length
   ) {
     return;
   }
@@ -1179,10 +1184,6 @@ function scheduleRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
     runRelayDirectUpgradeProbe(environmentId);
   }, RELAY_DIRECT_UPGRADE_PROBE_MS);
   relayDirectUpgradeProbes.set(environmentId, timer);
-}
-
-function isHttpsPage(): boolean {
-  return typeof globalThis.location !== "undefined" && globalThis.location?.protocol === "https:";
 }
 
 function cantReachComputerMessage(label: string): string {
@@ -1423,6 +1424,7 @@ async function resolveSecureRelayTarget(environmentId: EnvironmentId): Promise<S
   if (!credentials) {
     throw new Error("This computer's keys are missing. Connect it again.");
   }
+  await localNetworkAccessKnown();
   return {
     hostId: relay.hostId,
     deviceId: relay.deviceId,
@@ -1433,6 +1435,15 @@ async function resolveSecureRelayTarget(environmentId: EnvironmentId): Promise<S
       ? null
       : { url: record.wsBaseUrl, protocols: relayWebSocketProtocols(credentials.deviceSecret) },
   };
+}
+
+/**
+ * Has the browser ask for local network access, from a tap. Allowing it moves
+ * this computer, and every other saved one in reach, off the relay through
+ * `onLocalNetworkAllowed`.
+ */
+export async function connectOnThisNetwork(environmentId: EnvironmentId): Promise<void> {
+  await askForLocalNetwork(await resolveSecureRelayTarget(environmentId));
 }
 
 /** Saves the host's latest direct routes on its record (used from the next connection on). */
@@ -1455,15 +1466,9 @@ function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHol
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   const record = getSavedEnvironmentRecord(environmentId);
   const relay = record?.relay;
-  if (
-    !record ||
-    !relay ||
-    !("version" in relay) ||
-    relay.version !== 2 ||
-    usableDirectRoutes(relay.directRoutes ?? []).length === 0
-  ) {
-    return;
-  }
+  if (!record || !relay || !("version" in relay) || relay.version !== 2) return;
+  const routeCount = usableDirectRoutes(relay.directRoutes ?? []).length;
+  if (routeCount === 0) return;
   hold.probeInFlight = true;
   void resolveSecureRelayTarget(environmentId)
     .then((target) => probeDirectRoutes(target))
@@ -1475,6 +1480,10 @@ function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHol
     .catch(() => undefined)
     .finally(() => {
       hold.probeInFlight = false;
+      // Access allowed during the check brought routes it didn't try.
+      if (usableDirectRoutes(relay.directRoutes ?? []).length > routeCount) {
+        probeHeldRelayDirectRoutes(environmentId, hold);
+      }
     });
 }
 
@@ -1527,13 +1536,13 @@ function holdRelayEnvironment(
       ).catch(() => undefined);
     }
   }
-  const hasUsableDirectRoutes =
+  const hasDirectRoutes =
     willRetry &&
     record?.relay !== undefined &&
     "version" in record.relay &&
     record.relay.version === 2 &&
-    usableDirectRoutes(record.relay.directRoutes ?? []).length > 0;
-  if (hasUsableDirectRoutes && !skipBackgroundWake(environmentId)) {
+    (record.relay.directRoutes ?? []).length > 0;
+  if (hasDirectRoutes && !skipBackgroundWake(environmentId)) {
     hold.probe = setInterval(() => {
       if (relayHolds.get(environmentId) !== hold || skipBackgroundWake(environmentId)) {
         if (hold.probe) clearInterval(hold.probe);
@@ -1623,9 +1632,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
         environmentId,
         "limit",
         RELAY_LIMIT_RETRY_MS,
-        isHttpsPage()
-          ? `Today's relay allowance for ${label} is used up. It resets at midnight UTC. Set up Tailscale HTTPS on ${label} for unlimited direct use.`
-          : `Today's relay allowance for ${label} is used up. It resets at midnight UTC. On the same network? Turn on Same network on that computer for unlimited use.`,
+        `Today's relay allowance for ${label} is used up. It resets at midnight UTC.`,
       );
       return true;
     case RELAY_CLOSE_CODE_RELAY_BUSY:
@@ -2908,6 +2915,7 @@ function wakeHeldRelayEnvironments(reason: "resume" | "online", hiddenDurationMs
 function reconnectEnvironmentConnectionsAfterBrowserResume(
   reason: string,
   hiddenDurationMs = 0,
+  alreadyRestarted?: ReadonlySet<EnvironmentId>,
 ): void {
   const now = Date.now();
   const isOnlineEvent = reason === "online";
@@ -2932,6 +2940,7 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
   }
 
   for (const connection of environmentConnections.values()) {
+    if (alreadyRestarted?.has(connection.environmentId)) continue;
     if (connection.kind === "saved") {
       const runtime = useSavedEnvironmentRuntimeStore.getState().byId[connection.environmentId];
       if (isOnlineEvent && runtime?.retryStartedAtMs != null) {
@@ -2975,6 +2984,28 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
   }
 }
 
+/** Starts over the attempts that chose their routes before private ones were allowed. */
+function restartConnectingOnThisNetwork(): ReadonlySet<EnvironmentId> {
+  const restarted = new Set<EnvironmentId>();
+  for (const { environmentId, relay } of listSavedEnvironmentRecords()) {
+    const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+    // A first attempt also counts between its tries, and while it loads over the relay.
+    const isUnderWay =
+      runtime?.connectionState === "connecting" ||
+      pendingSavedEnvironmentConnections.has(environmentId);
+    if (!isUnderWay || !relay || !("version" in relay)) continue;
+    if (!relay.directRoutes?.some(isLocalNetworkRoute)) continue;
+    restarted.add(environmentId);
+    // A first attempt has to end, or trying again would only join it. A live
+    // session reconnects in place, which keeps the requests it still has to send.
+    const ended = environmentConnections.has(environmentId)
+      ? Promise.resolve()
+      : detachSavedEnvironment(environmentId);
+    void ended.then(() => retrySavedEnvironment(environmentId)).catch(() => undefined);
+  }
+  return restarted;
+}
+
 function subscribeBrowserResumeReconnects(
   getForegroundEnvironmentId?: () => EnvironmentId | null,
 ): () => void {
@@ -2982,8 +3013,10 @@ function subscribeBrowserResumeReconnects(
     return NOOP;
   }
 
+  let allowedWhileHidden = false;
   const resume = (reason: string, hiddenDurationMs: number) => {
-    reconnectEnvironmentConnectionsAfterBrowserResume(reason, hiddenDurationMs);
+    if (allowedWhileHidden) handleAccessAllowed();
+    else reconnectEnvironmentConnectionsAfterBrowserResume(reason, hiddenDurationMs);
     // A phone can sleep past the deadline without an online event. Returning
     // to the open chat should wake just its computer, like opening it again.
     if (hiddenDurationMs < NORMAL_RETRY_WINDOW_MS) return;
@@ -3016,14 +3049,33 @@ function subscribeBrowserResumeReconnects(
 
   // Back on a network (or switched Wi-Fi <-> cellular): wake unreachable direct
   // and held relay computers, verify active sockets, and check direct upgrades.
-  const handleOnline = () => {
-    reconnectEnvironmentConnectionsAfterBrowserResume("online", RELAY_RESUME_WAKE_MIN_HIDDEN_MS);
+  const wakeOnNewNetwork = (alreadyRestarted?: ReadonlySet<EnvironmentId>) =>
+    reconnectEnvironmentConnectionsAfterBrowserResume(
+      "online",
+      RELAY_RESUME_WAKE_MIN_HIDDEN_MS,
+      alreadyRestarted,
+    );
+  const handleOnline = () => wakeOnNewNetwork();
+
+  // Allowing local network access brings new routes into reach, as a network
+  // change does. The browser's own settings can cover this page while the user
+  // allows it, and a hidden page checks no routes, so that waits for its return.
+  const handleAccessAllowed = () => {
+    allowedWhileHidden = document.visibilityState === "hidden";
+    if (allowedWhileHidden) {
+      // A page that opened hidden never noted when that began.
+      lastBrowserHiddenAt ??= Date.now();
+      return;
+    }
+    wakeOnNewNetwork(restartConnectingOnThisNetwork());
   };
 
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("pageshow", handlePageShow);
   window.addEventListener("online", handleOnline);
+  const stopWatchingAccess = onLocalNetworkAllowed(handleAccessAllowed);
   return () => {
+    stopWatchingAccess();
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("pageshow", handlePageShow);
     window.removeEventListener("online", handleOnline);

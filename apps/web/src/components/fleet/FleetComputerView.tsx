@@ -537,7 +537,10 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
           </header>
 
           {entry.kind === "saved" && entry.environmentId !== null ? (
-            <ComputerConnectionGroup environmentId={entry.environmentId} />
+            <ComputerConnectionGroup
+              key={entry.environmentId}
+              environmentId={entry.environmentId}
+            />
           ) : entry.kind === "linked" ? (
             <SettingsSection place="fleet.connection">
               <SettingsRow
