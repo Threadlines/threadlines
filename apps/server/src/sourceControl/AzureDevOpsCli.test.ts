@@ -1,6 +1,10 @@
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -280,14 +284,22 @@ describe("AzureDevOpsCli.layer", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const bodyFile = `/tmp/threadlines-azure-devops-cli-.md`;
       yield* fileSystem.writeFileString(bodyFile, "Generated body");
-      mockRun.mockReturnValueOnce(Effect.succeed(processOutput("{}")));
+      // `az` would swap a bare `@.env` for that file's contents, and post them.
+      const title = '@.env: 100% "done" & dusted';
+      let titleFile = "";
+      let titleRead = "";
+      mockRun.mockImplementationOnce((input) => {
+        titleFile = input.args.at(-1)?.replace(/^--title=@/u, "") ?? "";
+        titleRead = NodeFs.readFileSync(titleFile, "utf8");
+        return Effect.succeed(processOutput("{}"));
+      });
 
       const az = yield* AzureDevOpsCli.AzureDevOpsCli;
       yield* az.createPullRequest({
         cwd: "/repo",
         baseBranch: "main",
         headSelector: "feature/provider",
-        title: "Provider PR",
+        title,
         bodyFile,
       });
 
@@ -295,10 +307,60 @@ describe("AzureDevOpsCli.layer", () => {
         expect.objectContaining({
           command: "az",
           cwd: "/repo",
-          args: expect.arrayContaining(["--description", `@${bodyFile}`]),
+          args: expect.arrayContaining([`--description=@${bodyFile}`]),
         }),
       );
       expect(mockRun.mock.calls[0]?.[0].args).not.toContain("--output");
+      expect(titleRead).toBe(title);
+      expect(yield* fileSystem.exists(titleFile)).toBe(false);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps text for az private, and removes it when az fails or is cancelled", () =>
+    Effect.gen(function* () {
+      const folders: string[] = [];
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const run = (outcome: ReturnType<VcsProcess.VcsProcessShape["run"]>) => {
+        mockRun.mockImplementationOnce((input) => {
+          const files = input.args.slice(1).map((arg) => arg.replace(/^--\w+=@/u, ""));
+          expect(files.map((file) => NodeFs.readFileSync(file, "utf8"))).toEqual([
+            "One",
+            "- Two\n",
+          ]);
+          const folder = NodePath.dirname(files[0]!);
+          folders.push(folder);
+          if (process.platform !== "win32") {
+            const modes = [folder, ...files].map((path) => NodeFs.statSync(path).mode & 0o777);
+            expect(modes).toEqual([0o700, 0o600, 0o600]);
+          }
+          return outcome;
+        });
+        return az.execute({
+          cwd: "/repo",
+          args: ["update"],
+          textArgs: { "--title": "One", "--description": "- Two\n" },
+        });
+      };
+
+      yield* run(
+        Effect.fail(
+          new VcsProcessExitError({
+            operation: "test",
+            command: "az",
+            cwd: "/repo",
+            exitCode: 1,
+            detail: "refused",
+          }),
+        ),
+      ).pipe(Effect.flip);
+      const started = yield* Deferred.make<void>();
+      const pending = Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+      const fiber = yield* run(pending).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(fiber);
+
+      expect(folders.length).toBe(2);
+      expect(folders.filter((folder) => NodeFs.existsSync(folder))).toEqual([]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -707,38 +769,6 @@ describe("AzureDevOpsCli.layer", () => {
         assert.include(tooLarge.detail, AzureDevOpsCli.AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER);
         assert.equal(yield* fs.exists(oversizedOutFile!), false);
       }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect("never hands cmd.exe a value it could run or fill in on Windows", () =>
-    Effect.gen(function* () {
-      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
-      const refs = (filter: string, project = "My%20Platform") =>
-        az.invoke({
-          operation: "test.refs",
-          cwd: "/repo",
-          organization: "https://dev.azure.com/acme",
-          area: "git",
-          resource: "refs",
-          method: "GET",
-          routeParameters: { project },
-          queryParameters: { filter },
-        });
-      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
-      yield* Effect.gen(function* () {
-        yield* refs('heads/main"&calc&').pipe(Effect.flip);
-        yield* refs("heads/%AZURE_DEVOPS_EXT_PAT%").pipe(Effect.flip);
-        yield* refs("heads/main", "%AZURE_DEVOPS_EXT_PAT%").pipe(Effect.flip);
-        expect(mockRun).not.toHaveBeenCalled();
-        mockRun.mockReturnValue(Effect.succeed(processOutput("{}")));
-        yield* refs("heads/fix&tidy");
-      }).pipe(
-        Effect.ensuring(Effect.sync(() => Object.defineProperty(process, "platform", platform))),
-      );
-      // Elsewhere `az` gets each value as it is, without a shell.
-      yield* refs('heads/100%-"done"');
-      expect(mockRun).toHaveBeenCalledTimes(2);
-    }).pipe(Effect.provide(layer)),
   );
 
   it.effect(

@@ -16,11 +16,11 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { quoteForCmd } from "../cliSpawn.ts";
 import {
   isCommandAvailable,
   launchBrowser,
   launchEditorProcess,
-  quoteWindowsShellArg,
   resolveAvailableEditors,
   resolveBrowserLaunch,
   resolveEditorLaunch,
@@ -865,7 +865,7 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
     Effect.gen(function* () {
       let spawnedCommand: ChildProcess.StandardCommand | undefined;
       let didUnref = false;
-      const expectedArgs = ["-e", "process.exit(0)"];
+      const expectedArgs = ["-e", "process.exit(0)", 'a"&b%PATH%.ts'];
 
       const spawnerLayer = Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {
         spawn: (command) =>
@@ -894,7 +894,7 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
       assert.equal(
         spawnedCommand.command,
         isWin32
-          ? [process.execPath, ...expectedArgs].map((word) => `"${word}"`).join(" ")
+          ? `${quoteForCmd(process.execPath)} "-e" "process.exit(0)" "a""&b%%cd:~,%PATH%%cd:~,%.ts"`
           : process.execPath,
       );
       assert.deepEqual(spawnedCommand.args.map(String), isWin32 ? [] : expectedArgs);
@@ -978,9 +978,9 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
   );
 
   it("quotes Windows shell args so a trailing backslash cannot escape the quote", () => {
-    assert.equal(quoteWindowsShellArg("C:\\work space\\a.ts"), '"C:\\work space\\a.ts"');
-    assert.equal(quoteWindowsShellArg("C:\\"), '"C:\\\\"');
-    assert.equal(quoteWindowsShellArg("\\\\server\\share\\"), '"\\\\server\\share\\\\"');
+    assert.equal(quoteForCmd("C:\\work space\\a.ts"), '"C:\\work space\\a.ts"');
+    assert.equal(quoteForCmd("C:\\"), '"C:\\\\"');
+    assert.equal(quoteForCmd("\\\\server\\share\\"), '"\\\\server\\share\\\\"');
   });
 
   it.effect("does not wrap args, use a shell, or hide the window when a launch opts out", () =>

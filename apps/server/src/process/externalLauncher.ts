@@ -32,6 +32,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { quoteForCmd } from "../cliSpawn.ts";
+
 // ==============================
 // Definitions
 // ==============================
@@ -606,15 +608,6 @@ export const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(functio
 });
 
 /**
- * Quotes one argument for a command line cmd.exe passes on to the editor.
- * Trailing backslashes are doubled so the editor's own parser does not read
- * `\"` as an escaped quote: a folder like `C:\` must not swallow what follows.
- */
-export function quoteWindowsShellArg(arg: string): string {
-  return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
-}
-
-/**
  * Runs a quick request: false when it is missing, cannot start, or exits with
  * an error within {@link ATTACHED_LAUNCH_WAIT}; true when it succeeds or is
  * still running then (it is let go, not killed).
@@ -704,8 +697,8 @@ export const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProce
   const command = isWin32 ? resolvedCommand : launch.command;
   yield* launchAndUnref(
     {
-      command: isWin32 && shell ? `"${command}"` : command,
-      args: isWin32 && shell ? launch.args.map(quoteWindowsShellArg) : [...launch.args],
+      command: isWin32 && shell ? quoteForCmd(command) : command,
+      args: isWin32 && shell ? launch.args.map(quoteForCmd) : [...launch.args],
       options: {
         detached: true,
         shell,

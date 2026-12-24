@@ -90,8 +90,7 @@ What each host doesn't tell:
 - **GitLab** lists no steps and doesn't say what a pipeline is called unless `workflow:name`
   is set. Its form offers the variables that have a description.
 - **Azure DevOps** needs Build scope in a token. With one, it doesn't say what the user may
-  do, so the buttons show and a refusal comes from Azure. On Windows `az` is a batch file, which
-  goes through cmd.exe, so a branch, file or search with `"` or `%` in it is refused before the call.
+  do, so the buttons show and a refusal comes from Azure.
 - **Bitbucket** lists no steps, and can start only the pipelines under `custom`. Its allowance
   is 1,000 requests an hour, so the page's own limits are a fifth of those below.
 - **Gitea** has run lists for other apps from 1.25, re-runs from 1.26, one workflow's runs

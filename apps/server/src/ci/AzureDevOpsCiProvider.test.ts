@@ -583,37 +583,6 @@ steps:
     }).pipe(Effect.provide(azure.provide));
   });
 
-  it.effect("on Windows, never asks az for a name cmd.exe could run, and lists the rest", () => {
-    const definition = (id: number, yamlFilename: string) => ({
-      id,
-      name: `Pipeline ${id}`,
-      queueStatus: "enabled",
-      quality: "definition",
-      repository: { id: REPOSITORY_ID },
-      process: { type: 2, yamlFilename },
-    });
-    const azure = fakeAzure(({ to, routeParameters }) => {
-      if (to === "GET git/items") return { content: "steps: []" };
-      return routeParameters?.["definitionId"] === undefined
-        ? { value: [definition(1, '/ci/x"&calc&.yml'), definition(2, "/ci/a.yml")] }
-        : definition(2, "/ci/a.yml");
-    });
-    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-    return Effect.gen(function* () {
-      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
-      const ci = yield* provider;
-      const workflows = yield* ci.listWorkflows(REPOSITORY, ACCESS);
-      expect(workflows.map(({ id }) => id)).toEqual(["2"]);
-      const start = { workflowId: "2", ref: "%AZURE_DEVOPS_EXT_PAT%", inputs: {} };
-      const error = yield* ci.dispatch(REPOSITORY, start).pipe(Effect.flip);
-      expect(error.detail).toContain("on Windows can't use a name with");
-      expect(JSON.stringify(azure.calls)).not.toMatch(/calc|EXT_PAT/u);
-    }).pipe(
-      Effect.ensuring(Effect.sync(() => Object.defineProperty(process, "platform", platform))),
-      Effect.provide(azure.provide),
-    );
-  });
-
   it.effect("starts a pipeline on a tag, a parameter and a variable of one name kept apart", () => {
     const azure = fakeAzure(({ to, routeParameters, queryParameters }) => {
       switch (to) {

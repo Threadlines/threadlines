@@ -173,41 +173,51 @@ function isFile(fileSystem: CommandFileSystem, filePath: string): boolean {
   }
 }
 
-/** Arguments that survive cmd.exe and CommandLineToArgvW without quoting. */
-const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+=.,:\\/@]+$/;
+/**
+ * Arguments that need no quoting. `,` and `=` do: cmd.exe ends a command's name at either,
+ * and splits a batch file's `%1` there.
+ */
+const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+.:\\/@]+$/;
 
 /**
- * Quote a single argument for a cmd.exe command line so the target program's
- * argv parser (CommandLineToArgvW) reconstructs it verbatim: backslashes
- * before a quote are doubled and the quote itself is backslash-escaped.
- * cmd.exe-only metacharacters (`%`, `!`) are not escapable inside quotes; the
- * CLI arguments composed here never rely on them.
+ * Quotes one argument for a cmd.exe command line, so the program that a batch file starts
+ * with `%*` gets it as given and cmd.exe runs and fills in none of it. These are the rules
+ * Rust's standard library uses for batch files:
+ * - A quote is doubled. cmd.exe doesn't know `\"`: it ends the quoted part there, and a
+ *   `&` after it starts a command of its own.
+ * - Each `%` becomes `%%cd:~,%`, which cmd.exe reads as a plain `%` and then an empty piece
+ *   of `%cd%`. A bare `%NAME%` would turn into that variable's value, even inside quotes.
+ * - Backslashes are doubled before a quote, the closing one included.
+ *
+ * cmd.exe stops reading at a line break, which would drop every argument after it, so a
+ * line break becomes a space. Text that needs its lines must go in through a file or stdin.
+ *
+ * Two limits. Go programs read `""` their own way, which matters only for one behind a batch
+ * file that {@link planCliSpawn} can't look through. And `!NAME!` is still filled in where
+ * someone turned on cmd.exe's delayed expansion for the whole computer, because Node's
+ * `shell` option can't turn it off.
  */
-function quoteWindowsShellArg(arg: string): string {
-  if (WINDOWS_SHELL_SAFE_ARG.test(arg)) return arg;
+export function quoteForCmd(arg: string): string {
   let result = '"';
   let backslashes = 0;
-  for (let index = 0; index < arg.length; index += 1) {
-    const ch = arg[index]!;
+  for (const ch of arg.replace(/\r\n|\r|\n/gu, " ")) {
     if (ch === "\\") {
       backslashes += 1;
+      result += ch;
       continue;
     }
     if (ch === '"') {
-      result += `${"\\".repeat(backslashes * 2 + 1)}"`;
+      result += `${"\\".repeat(backslashes)}""`;
     } else {
-      if (backslashes > 0) {
-        result += "\\".repeat(backslashes);
-      }
-      result += ch;
+      result += ch === "%" ? "%%cd:~,%" : ch;
     }
     backslashes = 0;
   }
-  if (backslashes > 0) {
-    result += "\\".repeat(backslashes * 2);
-  }
-  result += '"';
-  return result;
+  return `${result}${"\\".repeat(backslashes)}"`;
+}
+
+function quoteWindowsShellArg(arg: string): string {
+  return WINDOWS_SHELL_SAFE_ARG.test(arg) ? arg : quoteForCmd(arg);
 }
 
 export interface CliSpawnPlan {
