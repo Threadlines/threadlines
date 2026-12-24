@@ -13,7 +13,7 @@ export const ScriptReportSchema = Schema.Union([
     exitCode: Schema.NullOr(Schema.Number),
     output: Schema.String,
   }),
-  // Nothing it started is left, so another program can get its process number.
+  // Its process number is free again, so another program can get it.
   Schema.Struct({ id: Schema.String, state: Schema.Literal("gone") }),
 ]);
 export type ScriptReport = typeof ScriptReportSchema.Type;

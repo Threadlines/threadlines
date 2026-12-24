@@ -64,58 +64,61 @@ function spawnShell(command: string, cwd: string, env: NodeJS.ProcessEnv): Child
   return spawn("/bin/sh", ["-c", command], { ...options, detached: true });
 }
 
-/** Ends a process and everything under it. */
-function taskkill(pid: number): Promise<void> {
+/** What one of the system's own tools printed, or null when it failed, for whatever reason. */
+function runTool(file: string, args: string[], timeout: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
-      resolveWindowsSystemExecutable("taskkill.exe"),
-      ["/F", "/T", "/PID", String(pid)],
-      { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS },
-      // It also fails for a process that ended first, so the caller looks for itself.
-      () => resolve(),
-    );
+    try {
+      execFile(
+        file,
+        args,
+        { encoding: "utf8", windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
+        (error, output) => resolve(error === null ? output : null),
+      );
+    } catch {
+      // Node throws when memory is out, and a stop has to go on without the tool.
+      resolve(null);
+    }
   });
 }
 
 /** What programs in the shell's group put in groups of their own, as a shell's jobs are. */
-function listOtherGroups(shellPid: number): Promise<number[]> {
-  return new Promise((resolve) => {
-    execFile(
-      "ps",
-      ["-A", "-o", "pid=,ppid=,pgid="],
-      { encoding: "utf8", timeout: PROCESS_TABLE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
-      (error, table) => {
-        if (error !== null) return resolve([]);
-        const rows = table
-          .split("\n")
-          .map((line) => line.trim().split(/\s+/).map(Number))
-          .map(([pid = 0, ppid = 0, group = 0]) => ({ pid, ppid, group }));
-        const groups = new Map(rows.map((row) => [row.pid, row.group]));
-        // From the whole group: the shell may have ended before the rest of it.
-        const started = rows
-          .filter(({ group }) => group === shellPid)
-          .flatMap(({ pid }) => descendantsFromSnapshot(rows, pid));
-        resolve([...new Set(started)].filter((pid) => groups.get(pid) !== shellPid));
-      },
-    );
-  });
+async function listOtherGroups(shellPid: number): Promise<number[]> {
+  const table = await runTool("ps", ["-A", "-o", "pid=,ppid=,pgid="], PROCESS_TABLE_TIMEOUT_MS);
+  const rows = (table ?? "")
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).map(Number))
+    .map(([pid = 0, ppid = 0, group = 0]) => ({ pid, ppid, group }));
+  const groups = new Map(rows.map((row) => [row.pid, row.group]));
+  // From the whole group: the shell may have ended before the rest of it.
+  const started = rows
+    .filter(({ group }) => group === shellPid)
+    .flatMap(({ pid }) => descendantsFromSnapshot(rows, pid));
+  return [...new Set(started)].filter((pid) => groups.get(pid) !== shellPid);
 }
 
 /** Stops a script by its shell, asking first where the system has a way to ask. */
 export async function stopScript(shellPid: number): Promise<void> {
   if (IS_WINDOWS) {
-    await taskkill(shellPid);
+    // It also fails for a script that ended first, so what counts is whether it is gone.
+    await runTool(
+      resolveWindowsSystemExecutable("taskkill.exe"),
+      ["/F", "/T", "/PID", String(shellPid)],
+      TASKKILL_TIMEOUT_MS,
+    );
     await waitUntilGone(() => isProcessAlive(shellPid), FORCED_STOP_MS);
     return;
   }
   // Read before the first signal: once a parent is gone, its children can't be told apart.
-  const targets = [-shellPid, ...(await listOtherGroups(shellPid))];
-  const isAlive = () => targets.some(isProcessAlive);
-  for (const target of targets) signalProcessSilently(target, "SIGTERM");
-  await waitUntilGone(isAlive, STOP_GRACE_MS);
-  if (!isAlive()) return;
-  for (const target of targets) signalProcessSilently(target, "SIGKILL");
-  await waitUntilGone(isAlive, FORCED_STOP_MS);
+  let left = [-shellPid, ...(await listOtherGroups(shellPid))];
+  const isAnyAlive = () => {
+    // What is gone is forgotten at once: another program can get its number.
+    left = left.filter(isProcessAlive);
+    return left.length > 0;
+  };
+  for (const target of left) signalProcessSilently(target, "SIGTERM");
+  await waitUntilGone(isAnyAlive, STOP_GRACE_MS);
+  for (const target of left) signalProcessSilently(target, "SIGKILL");
+  await waitUntilGone(isAnyAlive, FORCED_STOP_MS);
 }
 
 /** Starts a command as a terminal would run it. */

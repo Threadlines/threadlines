@@ -36,7 +36,7 @@ export function watcherExecutable(env: NodeJS.ProcessEnv, execPath: string): str
 
 export interface ScriptWatcherEvents {
   readonly onReport: (report: Exclude<ScriptReport, { readonly state: "gone" }>) => void;
-  /** The watcher ended by itself, and none of its scripts run any more. */
+  /** The watcher ended by itself, and its scripts were stopped. */
   readonly onLost: (reason: string) => void;
 }
 
@@ -71,7 +71,7 @@ export function startScriptWatcher(
       // It exits with 0 only after it stopped every script.
       if (exitCode !== 0) {
         await new Promise((done) => setTimeout(done, LAST_REPORT_MS));
-        // Windows ends what a dead one left.
+        // Windows ends what a dead one left (windowsJob.ts).
         if (process.platform !== "win32") {
           await Promise.all([...shellPids.values()].map(stopScript));
         }
