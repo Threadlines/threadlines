@@ -2332,7 +2332,6 @@ label:has(> select#reasoning-effort) select {
   width: 15px;
   height: 12px;
   flex: none;
-  color: currentColor;
 }
 
 .working-dots > span {

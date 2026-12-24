@@ -5786,12 +5786,12 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
         className={cn(
           "block w-full cursor-pointer text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground",
           question.fromAgent ? "text-left" : "text-right",
-          !open && "line-clamp-2",
         )}
         data-chat-find-body=""
         data-transcript-message-body="true"
       >
-        {question.text}
+        {/* Not on the button: Safari doesn't cut a button's own text to lines. */}
+        <span className={cn("block", !open && "line-clamp-2")}>{question.text}</span>
       </button>
       {!open && <span hidden data-chat-find-folded="" />}
     </div>

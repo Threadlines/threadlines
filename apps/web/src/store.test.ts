@@ -2191,6 +2191,28 @@ describe("incremental orchestration updates", () => {
     expect(answering?.sideTurns?.[0]?.modelSelection).toEqual(sideModel);
     expect(selectSidebarThreadSummaryByRef(state, ref)?.roomSideModelSelection).toEqual(sideModel);
 
+    // The answer streams in, and says what it came to as it completes.
+    const answer = {
+      threadId,
+      messageId: MessageId.make("side-answer-1"),
+      role: "assistant",
+      sideTurnId,
+      turnId: null,
+      createdAt: "2026-02-27T00:00:08.000Z",
+      updatedAt: "2026-02-27T00:00:08.000Z",
+    } as const;
+    const text = "I'll check the cap.\n\nThree attempts.";
+    for (const piece of [
+      { text, streaming: true },
+      { text: "", streaming: false, headline: "Three attempts." },
+    ]) {
+      state = apply(state, makeEvent("thread.message-sent", { ...answer, ...piece }));
+    }
+    expect(selectThreadByRef(state, ref)?.messages.at(-1)).toMatchObject({
+      text,
+      headline: "Three attempts.",
+    });
+
     state = apply(
       state,
       makeEvent("thread.side-turn-settled", {

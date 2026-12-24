@@ -7846,6 +7846,245 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
+  describe("a review cut off by a restart", () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const projectId = asProjectId("project-restart-review");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const neonId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+    const codex = (model: string) => ({ instanceId: ProviderInstanceId.make("codex"), model });
+    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f74");
+    const replyTo = (threadId: ThreadId) => `review-reply:${threadId}-request`;
+    /**
+     * The thread's own agent asked neon for a review that comes back as a
+     * message. When the server stopped, neon was at it, and so was
+     * `working`, if anyone, at a turn of its own. `already told`: a startup
+     * since queued the notice, then stopped before sending it. `astra kept`:
+     * that startup had also settled astra's turn and kept it to continue.
+     */
+    const seedRoom = (
+      engine: OrchestrationEngineShape,
+      sql: SqlClient.SqlClient,
+      threadId: ThreadId,
+      working: "caller" | "astra" | "nobody" | "already told" | "astra kept",
+    ) =>
+      Effect.gen(function* () {
+        const id = (name: string) => `${threadId}-${name}`;
+        const commandId = (name: string) => CommandId.make(id(name));
+        const turn = (participantId: ThreadParticipantId | null) =>
+          Effect.gen(function* () {
+            const name = participantId === null ? "caller" : "astra";
+            const agent = participantId === null ? {} : { participantId };
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: commandId(`turn-${name}`),
+              threadId,
+              message: {
+                messageId: asMessageId(id(name)),
+                role: "user",
+                text: "Fix the retry.",
+                attachments: [],
+              },
+              ...agent,
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "full-access",
+              composer: "typed",
+              createdAt: now,
+            });
+            yield* session(name, { ...agent, status: "running", activeTurnId: asTurnId(id(name)) });
+          });
+        const session = (name: string, state: Partial<OrchestrationSession>) =>
+          engine.dispatch({
+            type: "thread.session.set",
+            commandId: commandId(`session-${name}`),
+            threadId,
+            ...(state.status === "running"
+              ? { turnStartedBy: { messageId: asMessageId(id(name)) } }
+              : {}),
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+              ...state,
+            },
+            createdAt: now,
+          });
+
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: commandId("create"),
+          threadId,
+          projectId,
+          title: "Review room",
+          modelSelection: codex("gpt-5-codex"),
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt: now,
+        });
+        for (const [participantId, handle] of [
+          [astraId, "astra"],
+          [neonId, "neon"],
+        ] as const) {
+          yield* engine.dispatch({
+            type: "thread.participant.add",
+            commandId: commandId(`add-${handle}`),
+            threadId,
+            participant: { id: participantId, handle, modelSelection: codex(`gpt-6-${handle}`) },
+            createdAt: now,
+          });
+        }
+        yield* turn(null);
+        yield* engine.dispatch({
+          type: "thread.agent-request.submit",
+          commandId: commandId("submit"),
+          threadId,
+          requestId: RoomAgentRequestId.make(id("request")),
+          kind: "review",
+          from: { participantId: null },
+          to: { participantId: neonId },
+          callerTurnId: asTurnId(id("caller")),
+          chainEpoch: 0,
+          message: { messageId: asMessageId(id("review")), text: "Check the retry backoff." },
+          sideTurnId,
+          reviewInput: {
+            basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
+            diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+          },
+          replyAsMessage: true,
+          createdAt: now,
+        });
+        if (working === "caller") return;
+        yield* session("caller-ready", {});
+        if (working === "astra" || working === "astra kept") yield* turn(astraId);
+        if (working === "already told" || working === "astra kept") {
+          yield* engine.dispatch({
+            type: "thread.side-turn.settle",
+            commandId: commandId("settle"),
+            threadId,
+            sideTurnId,
+            outcome: "failed",
+            error: "The server restarted before this finished.",
+            fromPreviousProcess: true,
+            continueAfterRestart: true,
+            createdAt: now,
+          });
+        }
+        if (working === "astra kept") {
+          yield* session("astra-settled", { participantId: astraId, status: "interrupted" });
+          const record = {
+            threadId,
+            turnId: id("astra"),
+            turnMessageId: id("astra"),
+            participantId: astraId,
+            waitingOnUser: false,
+            queuedMessageIds: [replyTo(threadId)],
+            commandId: id("restart-continue"),
+            messageId: id("restart-message"),
+            activityId: id("restart-activity"),
+            cutAt: now,
+          };
+          yield* sql`
+            INSERT INTO restart_continues (thread_id, record_json, created_at)
+            VALUES (${threadId}, ${JSON.stringify(record)}, ${now})
+          `;
+        }
+      });
+    const start = async (
+      rooms: ReadonlyArray<readonly [ThreadId, Parameters<typeof seedRoom>[3]]>,
+      continueAfterRestart: boolean,
+    ) => {
+      const harness = await createHarness({
+        serverSettings: { continueAfterRestart },
+        beforeStart: (engine, sql) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "project.create",
+              commandId: CommandId.make("cmd-project-restart-review"),
+              projectId,
+              title: "Restart Review",
+              workspaceRoot: PROJECT_ROOT,
+              defaultModelSelection: null,
+              createdAt: now,
+            });
+            for (const [threadId, working] of rooms) {
+              yield* seedRoom(engine, sql, threadId, working);
+            }
+          }),
+      });
+      const readThread = async (threadId: ThreadId) =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      const sent = () =>
+        harness.sendTurn.mock.calls.map(
+          ([request]) => request as { threadId: string; messageId?: string; input?: string },
+        );
+      return { harness, readThread, sent };
+    };
+
+    it("wakes the agent that asked only if its turn was over, and never ahead of a turn to continue", async () => {
+      const idle = ThreadId.make("thread-restart-review-idle");
+      const told = ThreadId.make("thread-restart-review-told");
+      const busy = ThreadId.make("thread-restart-review-busy");
+      const other = ThreadId.make("thread-restart-review-other");
+      // More than one: the later ones still wait when notices start going out.
+      const kept = [1, 2, 3, 4].map((n) => ThreadId.make(`thread-restart-review-kept-${n}`));
+      const { harness, readThread, sent } = await start(
+        [
+          [idle, "nobody"],
+          [told, "already told"],
+          [busy, "caller"],
+          [other, "astra"],
+          ...kept.map((threadId) => [threadId, "astra kept"] as const),
+        ],
+        true,
+      );
+      await waitFor(() => sent().length >= 8);
+      await harness.drain();
+      expect(sent()).toHaveLength(8);
+
+      const notice = sent().find((request) => request.messageId === replyTo(idle));
+      expect(notice?.threadId).toBe(idle);
+      expect(notice?.input).toContain(
+        "(No answer came: The server restarted before this finished.)",
+      );
+      // So does a notice an earlier startup queued but stopped before sending.
+      expect(sent().filter((request) => request.messageId === replyTo(told))).toHaveLength(1);
+      // The caller's own turn was cut off too: it continues, with no notice.
+      expect(sent().find((request) => request.threadId === busy)?.input).toContain(
+        RESTART_CONTINUE_MESSAGE,
+      );
+      expect(
+        (await readThread(busy))?.messages.some((message) => message.id === replyTo(busy)),
+      ).toBe(false);
+      // Another agent's turn continues first, also one an earlier startup
+      // kept; the notice waits for its end.
+      for (const room of [other, ...kept]) {
+        expect(
+          sent().find((request) => request.threadId === participantSessionKey(room, astraId))
+            ?.input,
+        ).toContain(RESTART_CONTINUE_MESSAGE);
+        expect((await readThread(room))?.queuedFollowUps).toMatchObject([
+          { messageId: replyTo(room) },
+        ]);
+      }
+    });
+
+    it("starts nothing with Continue after a restart off", async () => {
+      const idle = ThreadId.make("thread-restart-review-off");
+      const { harness, readThread, sent } = await start([[idle, "nobody"]], false);
+      await harness.drain();
+      expect(sent()).toEqual([]);
+      expect(await readThread(idle)).toMatchObject({
+        agentRequests: { open: [] },
+        queuedFollowUps: [],
+      });
+    });
+  });
+
   it("does not start an agent whose session was stopped while its turn waited to take over", async () => {
     const { harness, threadId, astraId, dispatch, settle, now } =
       await startRoomWithMessageQueuedForAstra();

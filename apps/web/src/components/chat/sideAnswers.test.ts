@@ -21,6 +21,7 @@ import {
   sideCount,
   sideLiveWords,
   sideOpen,
+  sideEnding,
   sideResult,
   sideStatus,
   sideExchangeRows,
@@ -105,11 +106,15 @@ describe("deriveSideAnswers", () => {
     ]);
   });
 
-  it("explains an older empty review using the denied read, skipping cancelled batch siblings", () => {
+  it("explains an older empty review using the denied read, whatever its batch did after it", () => {
     const id = SideTurnId.make("side-review");
-    const read = (file: string, rawOutput?: string): OrchestrationThreadActivity => ({
+    const read = (
+      file: string,
+      rawOutput?: string,
+      status = "failed",
+    ): OrchestrationThreadActivity => ({
       ...outcome(id, {
-        status: "failed",
+        status,
         detail: "/private/checkout/DuplicateWarning/" + file,
         data: { kind: "read", rawOutput },
       }),
@@ -124,6 +129,8 @@ describe("deriveSideAnswers", () => {
     const activities = [
       read("index.tsx", "permission check failed for read_file: user denied permission"),
       read("DuplicateWarning.tsx"),
+      read("styles.css", "body {}", "completed"),
+      read("missing.ts", "file does not exist"),
       outcome(id, { outcome: "completed" }),
     ];
     const view = (messages: ChatMessage[]) =>
@@ -1238,6 +1245,20 @@ describe("side exchange rows", () => {
     expect(sideResult(view({ state: "failed", outcome: "timeout" }))).toBe(
       "Timed out · Yes, except when the write fails.",
     );
+    // A finished row says it is done, whatever its answer opens with.
+    const plan = { ...view({}).answer!, text: "I'll compare the two.\n\nBoth are safe." };
+    expect(sideEnding(view({ answer: plan }))).toEqual({
+      status: "Answered",
+      text: "I'll compare the two.",
+    });
+    // One that says what it came to shows that instead.
+    expect(
+      sideEnding(view({ kind: "review", answer: { ...plan, headline: "Both are safe." } })),
+    ).toEqual({ status: "Reviewed", text: "Both are safe." });
+    // Nor does it fall back to the plan when its last part is only a table.
+    expect(sideEnding(view({ answer: { ...plan, headline: "" } })).text).toBe("");
+    expect(sideEnding(view({ state: "failed", outcome: "timeout" })).status).toBe("Timed out");
+    expect(sideEnding(view({ state: "stopped", answer: null })).status).toBe("Ended");
   });
 
   it("finds an agent's question as its plain text, and a live reply's row not at all", () => {

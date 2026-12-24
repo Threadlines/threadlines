@@ -12,6 +12,7 @@
  * printed. The buffers reset on navigation so they describe the current page.
  */
 
+import { readMacScreenLock } from "./macScreenLock.ts";
 import { createPreviewClip } from "./PreviewClip.ts";
 import type {
   DesktopPreviewAnnotationMode,
@@ -303,6 +304,8 @@ const FRAME_FIELD_FOCUS_LOST =
  * animation, a fetch), so it gets nearly all of the broker's deadline.
  */
 const AGENT_SCRIPT_TIMEOUT = "18 seconds";
+const SCRIPT_DID_NOT_FINISH =
+  "the script did not finish within 18 seconds. Split a longer wait over several calls";
 /** How deep `routePoint` and `snapshot` follow frames inside frames. */
 const MAX_FRAME_DEPTH = 8;
 /** A snapshot ref in a frame: `f2e7` is element 7 in frame 2. */
@@ -798,8 +801,18 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
    * built, hence the wait.
    */
   let screenLocked = false;
-  // Asked of the system as well, at the moment of capture: the notices only
-  // cover locks that began after the app was ready to hear them.
+  // The notices only cover locks that began after the app was ready to hear
+  // them. Windows says at the moment of capture. On macOS Electron goes by the
+  // same notices, so an app started behind a locked screen (after an update)
+  // asks macOS itself, once, unless a notice came first.
+  let screenLockKnown = false;
+  const learnScreenLock = Effect.promise(async () => {
+    if (screenLockKnown) return;
+    const locked = await readMacScreenLock();
+    if (screenLockKnown) return;
+    screenLockKnown = true;
+    screenLocked = locked;
+  });
   const isScreenLocked = () => {
     if (screenLocked) return true;
     try {
@@ -810,10 +823,12 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   };
   void app.whenReady().then(() => {
     powerMonitor.on("lock-screen", () => {
+      screenLockKnown = true;
       screenLocked = true;
       for (const clip of clips.values()) clip.stop();
     });
     powerMonitor.on("unlock-screen", () => {
+      screenLockKnown = true;
       screenLocked = false;
     });
   });
@@ -5380,6 +5395,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     ) {
       const contents = yield* resolveAttached(input.webContentsId);
       const forAgent = input.forAgent === true;
+      yield* learnScreenLock;
       const lockedAtStart = isScreenLocked();
 
       const captureFrame = () =>
@@ -5935,9 +5951,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               returnByValue: true,
               awaitPromise: true,
             },
-            { timeout: AGENT_SCRIPT_TIMEOUT },
+            { timeout: AGENT_SCRIPT_TIMEOUT, timedOut: () => SCRIPT_DID_NOT_FINISH },
           )) as {
-            result?: { value?: unknown };
+            result?: { value?: unknown; unserializableValue?: string };
             exceptionDetails?: {
               text?: string;
               exception?: { description?: string; value?: unknown };
@@ -5952,7 +5968,8 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               "the expression threw an exception";
             return yield* failCommand(contents, "Runtime.evaluate", detail);
           }
-          return result.result?.value;
+          // NaN, Infinity and a bigint arrive as text ("NaN", "10n").
+          return result.result?.value ?? result.result?.unserializableValue;
         }),
       );
     }),
@@ -6034,6 +6051,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         });
       }
       const contents = yield* resolveAttached(webContentsId);
+      yield* learnScreenLock;
       if (isScreenLocked()) return yield* failCommand(contents, "record", SCREEN_LOCKED);
       if (
         clips.has(webContentsId) ||

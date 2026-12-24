@@ -284,7 +284,7 @@ import {
   HandoverCaptureWait,
 } from "../checkpointHandover.ts";
 import { inviteAnswerRefusal } from "../agentInvites.ts";
-import { handOffReplyText } from "../agentRequestDecisions.ts";
+import { handOffReplyText, isRestartNotice, RESTART_CUT_ERROR } from "../agentRequestDecisions.ts";
 import { childReportMessageId, isCancelledReport } from "../childThreadDecisions.ts";
 import { hasBackgroundWork, NO_BACKGROUND_TASKS } from "../sessionBackgroundTasks.ts";
 import { isRestorePaid } from "../threadMoveDecisions.ts";
@@ -9573,11 +9573,62 @@ const make = Effect.gen(function* () {
         ? event.payload.followUp
         : ((thread.queuedFollowUps ?? []).find((entry) => isAgentOrigin(entry)) ??
           event.payload.followUp);
-    if (yield* releaseSlotForQueuedAgent(thread, next)) {
-      releasedMessageByThread.set(thread.id, next.messageId);
+    yield* sendQueuedAtRest(thread, next, event.occurredAt);
+  });
+
+  /** Send a queued message in a thread with no turn running, once its agent has the slot. */
+  const sendQueuedAtRest = Effect.fnUntraced(function* (
+    thread: Pick<OrchestrationThread, "id" | "session" | "participants">,
+    queued: OrchestrationQueuedFollowUp,
+    createdAt: string,
+  ) {
+    if (yield* releaseSlotForQueuedAgent(thread, queued)) {
+      releasedMessageByThread.set(thread.id, queued.messageId);
       return;
     }
-    yield* sendQueuedFollowUpWhenFree(thread.id, next.messageId, event.occurredAt);
+    yield* sendQueuedFollowUpWhenFree(thread.id, queued.messageId, createdAt);
+  });
+
+  /**
+   * Tells an agent that a restart cut off a review it was waiting for (queued
+   * by the settle at startup, before anything listened). Not ahead of the
+   * user's own queued messages, which wait for the user after a restart, nor
+   * in a thread that has started working.
+   */
+  const sendRestartNotice = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const thread = yield* resolveThread(threadId);
+    const queued = thread?.queuedFollowUps ?? [];
+    if (
+      thread === undefined ||
+      !queued.some(isRestartNotice) ||
+      thread.session?.status === "running" ||
+      thread.session?.status === "starting"
+    ) {
+      return;
+    }
+    const next = queueWaitsForMove(thread)
+      ? moveDrainHead(thread)
+      : queued.every(isAgentOrigin)
+        ? queued[0]
+        : undefined;
+    if (next !== undefined) {
+      yield* sendQueuedAtRest(thread, next, yield* nowIso);
+    }
+  });
+
+  /**
+   * Read from the queue, so a notice an earlier startup queued and stopped
+   * before sending goes out too. A thread in `working` had a turn cut off: that
+   * turn continues first, and its end sends the queue.
+   */
+  const sendRestartNotices = Effect.fnUntraced(function* (working: ReadonlySet<ThreadId>) {
+    const threads = yield* projectionSnapshotQuery
+      .listThreadShells({ with: "queuedFollowUps", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => []));
+    for (const { id, queuedFollowUps } of threads) {
+      if (working.has(id) || !(queuedFollowUps ?? []).some(isRestartNotice)) continue;
+      yield* worker.enqueue(String(id), { type: "continue", run: sendRestartNotice(id) });
+    }
   });
 
   /**
@@ -10011,6 +10062,7 @@ const make = Effect.gen(function* () {
     readonly outcome: OrchestrationSideTurnOutcome;
     readonly error?: string;
     readonly fromPreviousProcess?: boolean;
+    readonly continueAfterRestart?: boolean;
     readonly createdAt: string;
   }) => {
     const flushPendingSideTurn =
@@ -10031,6 +10083,7 @@ const make = Effect.gen(function* () {
           outcome: input.outcome,
           ...(input.error !== undefined ? { error: input.error.slice(0, 500) } : {}),
           ...(input.fromPreviousProcess === true ? { fromPreviousProcess: true } : {}),
+          ...(input.continueAfterRestart === true ? { continueAfterRestart: true } : {}),
           createdAt: input.createdAt,
         }),
       ),
@@ -10875,7 +10928,7 @@ const make = Effect.gen(function* () {
             : {
                 outcome:
                   request.status === "pending" ? ("cancelled" as const) : ("failed" as const),
-                error: "The server restarted before this finished.",
+                error: RESTART_CUT_ERROR,
               }),
           createdAt: yield* nowIso,
         })
@@ -10951,6 +11004,9 @@ const make = Effect.gen(function* () {
     readonly record: RestartContinueRecord;
     readonly leftOver: boolean;
   }> = [];
+  // Every thread with a turn a restart cut off, continued or not: found by the
+  // settle below, or left over from an earlier startup.
+  const workingAtRestart = new Set<ThreadId>();
   // The ones not dealt with yet. Stop takes a thread out: it does not always
   // raise the chain epoch on a single-agent thread.
   const waitingRestarts = new Map<ThreadId, RestartContinueRecord>();
@@ -11108,6 +11164,12 @@ const make = Effect.gen(function* () {
       return yield* takeBackReportStart(threadId, pending.value.messageId, "restart");
     }).pipe(Effect.orElseSucceed(() => false));
 
+  /** The Continue after a restart setting; off when it can't be read. */
+  const continuesAfterRestart = serverSettingsService.readStored.pipe(
+    Effect.map((settings) => settings.continueAfterRestart),
+    Effect.orElseSucceed(() => false),
+  );
+
   const settleSessionsFromPreviousProcess = Effect.fn("settleSessionsFromPreviousProcess")(
     function* () {
       const settlement = projectionSnapshotQuery.listStartupSessionSettlementState
@@ -11136,18 +11198,22 @@ const make = Effect.gen(function* () {
           sideTurns: entry.sideTurns,
         })),
       ];
+      const continueAfterRestart = yield* continuesAfterRestart;
       for (const thread of threads) {
         // Side runtimes lived in the previous process too. One answering an
         // agent's request fails it with the reason, like other requests the
-        // restart cut off; the user's own side answer just stopped.
+        // restart cut off; the user's own side answer just stopped. Before the
+        // session is settled: an agent whose turn was over is told, and the
+        // session still says whose was not.
         for (const sideTurn of thread.sideTurns) {
           const forAgent = sideTurn.requestId !== undefined;
           yield* settleSideTurn({
             threadId: thread.id,
             sideTurnId: sideTurn.sideTurnId,
             outcome: forAgent ? "failed" : "interrupted",
-            ...(forAgent ? { error: "The server restarted before this finished." } : {}),
+            ...(forAgent ? { error: RESTART_CUT_ERROR } : {}),
             fromPreviousProcess: true,
+            continueAfterRestart,
             createdAt: yield* nowIso,
           });
         }
@@ -11195,6 +11261,7 @@ const make = Effect.gen(function* () {
             .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
+        workingAtRestart.add(thread.id);
         const createdAt = yield* nowIso;
         // Marked before the session is settled: a startup that dies in
         // between finds the session still cut off and marks it again.
@@ -11285,6 +11352,7 @@ const make = Effect.gen(function* () {
       );
       for (const record of kept) {
         if (waitingRestarts.has(record.threadId)) continue;
+        workingAtRestart.add(record.threadId);
         turnsCutByRestart.push({ record, leftOver: true });
         waitingRestarts.set(record.threadId, record);
       }
@@ -11343,20 +11411,18 @@ const make = Effect.gen(function* () {
 
   /**
    * Each turn a restart cut off is continued or noted as stopped
-   * (`thread.restart.continue`). Run once every reactor listens, so a
-   * continued turn starts like any other: checkpoints, alerts and the sleep
-   * guard all see it.
+   * (`thread.restart.continue`), and agents waiting for a review it cut off
+   * are told. Run once every reactor listens, so a turn this starts is like
+   * any other: checkpoints, alerts and the sleep guard all see it.
    */
   const continueTurnsCutByRestart: ProviderCommandReactorShape["continueTurnsCutByRestart"] = (
     dealtWith = () => Effect.void,
   ) =>
     Effect.gen(function* () {
       const cut = turnsCutByRestart.splice(0);
+      const settingOn = yield* continuesAfterRestart;
+      if (settingOn) yield* sendRestartNotices(workingAtRestart);
       if (cut.length === 0) return;
-      const settingOn = yield* serverSettingsService.readStored.pipe(
-        Effect.map((settings) => settings.continueAfterRestart),
-        Effect.orElseSucceed(() => false),
-      );
       if (Option.isSome(analytics)) {
         yield* analytics.value.record("provider.turn.restart_recovery", {
           count: cut.length,
