@@ -2,6 +2,8 @@ import { QueryClient } from "@tanstack/react-query";
 import { EnvironmentId } from "@threadlines/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { createMemoryStorage } from "../../lib/storage";
+
 const mockCreateEnvironmentConnection = vi.fn();
 const mockCreateWsRpcClient = vi.fn();
 const mockFetchRemoteSessionState = vi.fn();
@@ -814,13 +816,14 @@ describe("saved environment startup", () => {
   });
 
   const PRIVATE_ROUTE = "ws://192.168.1.20:3773/relay/direct/d";
+  const TAILSCALE_ROUTE = "wss://studio.example.ts.net/relay/direct/d";
   const localRecord = {
     ...relayRecord,
     relay: { ...relayRecord.relay, directRoutes: [PRIVATE_ROUTE] },
   };
 
-  /** An https page whose browser hasn't asked about the local network yet. */
-  function openHttpsPage(records: ReadonlyArray<typeof localRecord>, opened = "visible") {
+  /** An https page whose user tapped "Connect on this network" and hasn't answered the browser yet. */
+  async function openHttpsPage(records: ReadonlyArray<typeof localRecord>, opened = "visible") {
     mockListSavedEnvironmentRecords.mockReturnValue(records);
     mockGetSavedEnvironmentRecord.mockImplementation((environmentId: EnvironmentId) =>
       records.find((record) => record.environmentId === environmentId),
@@ -834,10 +837,16 @@ describe("saved environment startup", () => {
     );
     const access = Object.assign(new EventTarget(), { state: "prompt" });
     vi.stubGlobal("location", { protocol: "https:" });
-    vi.stubGlobal("navigator", { onLine: true, permissions: { query: async () => access } });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      userAgentData: { brands: [{ brand: "Chromium" }] },
+      permissions: { query: async () => access },
+    });
+    vi.stubGlobal("localStorage", createMemoryStorage());
     vi.stubGlobal("window", new EventTarget());
     const browserPage = Object.assign(new EventTarget(), { visibilityState: opened });
     vi.stubGlobal("document", browserPage);
+    (await import("../../localNetworkAccess")).chooseLocalNetwork();
     return {
       showAs: (visibilityState: string) => {
         if (browserPage.visibilityState === visibilityState) return;
@@ -855,7 +864,7 @@ describe("saved environment startup", () => {
   async function startOnRelayAndHeld(routes: string[], opened?: string) {
     const held = { ...localRecord, relay: { ...localRecord.relay, directRoutes: routes } };
     const onRelay = { ...held, environmentId: EnvironmentId.make("env-on-relay") };
-    const browserPage = openHttpsPage([onRelay, held], opened);
+    const browserPage = await openHttpsPage([onRelay, held], opened);
     // Its server reports the route, which starts the regular checks for one.
     savedEnvironmentRuntimeById[onRelay.environmentId] = { route: "relay" };
     mockCreateWsRpcClient.mockImplementation(() => ({
@@ -917,7 +926,7 @@ describe("saved environment startup", () => {
 
   it("checks private routes as soon as a check that began before access was allowed ends", async () => {
     const { browserPage, probeDirectRoutes, connection, heldIssue, stop } =
-      await startOnRelayAndHeld(["wss://studio.example.ts.net/relay/direct/d", PRIVATE_ROUTE]);
+      await startOnRelayAndHeld([TAILSCALE_ROUTE, PRIVATE_ROUTE]);
     const unanswered: Array<(route: null) => void> = [];
     probeDirectRoutes.mockImplementation(() => new Promise((end) => unanswered.push(end)));
     await vi.advanceTimersByTimeAsync(3 * 60_000);
@@ -933,13 +942,15 @@ describe("saved environment startup", () => {
     stop();
   });
 
-  // What a first attempt was doing when the user allowed access.
-  it.each<[string, (attempt: (typeof transports)[number]["handlers"]) => void]>([
-    ["while it dials", (attempt) => attempt.onAttempt()],
-    ["between its tries", (attempt) => attempt.onError("Not answered.")],
-    ["while it loads over the relay", (attempt) => attempt.onOpen()],
-  ])("starts an attempt over when access is allowed %s", async (_name, reach) => {
-    const browserPage = openHttpsPage([localRecord]);
+  // What a first attempt was doing when the user allowed access, and the computer's route.
+  it.each<[string, string, (attempt: (typeof transports)[number]["handlers"]) => void]>([
+    ["while it dials", PRIVATE_ROUTE, (attempt) => attempt.onAttempt()],
+    ["while it dials", TAILSCALE_ROUTE, (attempt) => attempt.onAttempt()],
+    ["between its tries", PRIVATE_ROUTE, (attempt) => attempt.onError("Not answered.")],
+    ["while it loads over the relay", PRIVATE_ROUTE, (attempt) => attempt.onOpen()],
+  ])("starts an attempt over when access is allowed %s, for %s", async (_name, route, reach) => {
+    const relay = { ...localRecord.relay, directRoutes: [route] };
+    const browserPage = await openHttpsPage([{ ...localRecord, relay }]);
     // The computer never answers, so each attempt stays under way.
     const client = createClient();
     client.server.getConfig.mockReturnValue(new Promise(() => undefined));
@@ -978,7 +989,7 @@ describe("saved environment startup", () => {
   ])(
     "reconnects a session once and in place when allowed %s",
     async (_name, state, seen, tried) => {
-      const browserPage = openHttpsPage([localRecord]);
+      const browserPage = await openHttpsPage([localRecord]);
       mockCreateWsRpcClient.mockReturnValue({ ...createClient(), isHeartbeatFresh: () => false });
       const { localNetworkAccessKnown } = await import("../../localNetworkAccess");
       const { startEnvironmentConnectionService, readEnvironmentConnection } =

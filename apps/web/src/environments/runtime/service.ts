@@ -134,7 +134,6 @@ import { relayWebSocketProtocols } from "../../relayTransport";
 import { localNetworkAccessKnown, onLocalNetworkAllowed } from "../../localNetworkAccess";
 import {
   askForLocalNetwork,
-  isLocalNetworkRoute,
   probeDirectRoutes,
   SECURE_CLOSE_CODE_NO_ROUTE,
   SECURE_CLOSE_CODE_PROTOCOL,
@@ -2984,8 +2983,8 @@ function reconnectEnvironmentConnectionsAfterBrowserResume(
   }
 }
 
-/** Starts over the attempts that chose their routes before private ones were allowed. */
-function restartConnectingOnThisNetwork(): ReadonlySet<EnvironmentId> {
+/** Starts over the attempts that chose their routes before the user allowed access. */
+function restartConnectingEnvironments(): ReadonlySet<EnvironmentId> {
   const restarted = new Set<EnvironmentId>();
   for (const { environmentId, relay } of listSavedEnvironmentRecords()) {
     const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
@@ -2994,7 +2993,7 @@ function restartConnectingOnThisNetwork(): ReadonlySet<EnvironmentId> {
       runtime?.connectionState === "connecting" ||
       pendingSavedEnvironmentConnections.has(environmentId);
     if (!isUnderWay || !relay || !("version" in relay)) continue;
-    if (!relay.directRoutes?.some(isLocalNetworkRoute)) continue;
+    if (usableDirectRoutes(relay.directRoutes ?? []).length === 0) continue;
     restarted.add(environmentId);
     // A first attempt has to end, or trying again would only join it. A live
     // session reconnects in place, which keeps the requests it still has to send.
@@ -3067,7 +3066,7 @@ function subscribeBrowserResumeReconnects(
       lastBrowserHiddenAt ??= Date.now();
       return;
     }
-    wakeOnNewNetwork(restartConnectingOnThisNetwork());
+    wakeOnNewNetwork(restartConnectingEnvironments());
   };
 
   document.addEventListener("visibilitychange", handleVisibilityChange);

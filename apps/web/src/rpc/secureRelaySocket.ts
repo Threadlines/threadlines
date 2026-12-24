@@ -1,4 +1,8 @@
-import { isLocalNetworkAllowed, onLocalNetworkAllowed } from "../localNetworkAccess";
+import {
+  chooseLocalNetwork,
+  isLocalNetworkAllowed,
+  onLocalNetworkAllowed,
+} from "../localNetworkAccess";
 import {
   isLocalNetworkRoute,
   probeDirectRoutes as probeSharedDirectRoutes,
@@ -48,11 +52,14 @@ export function probeDirectRoutes(
 const LOCAL_NETWORK_ANSWER_MS = 60_000;
 
 /**
- * Dials the computer's private addresses before the user allowed it, which is
- * what makes the browser ask. Only call it from a tap. Resolves once the
- * attempt is over, which allowing it brings about.
+ * Saves the user's tap, then dials the computer's private addresses before
+ * access is allowed, which is what makes the browser ask. Only call it from a
+ * tap. Resolves once the attempt is over, which allowing it brings about, or at
+ * once where access was allowed before.
  */
 export async function askForLocalNetwork(target: SecureRelayTarget): Promise<void> {
+  chooseLocalNetwork();
+  if (isLocalNetworkAllowed()) return;
   // Whoever connects from here on dials for itself, and a computer takes only
   // a few unfinished handshakes from one address.
   const allowed = new AbortController();
