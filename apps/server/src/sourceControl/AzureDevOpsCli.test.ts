@@ -24,6 +24,16 @@ const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   stderrTruncated: false,
 });
 
+/** What `az` does with its arguments first: `@file` and `flag=@file` become the file's text. */
+const readAsAz = (args: ReadonlyArray<string>) =>
+  args.map((arg) => {
+    const valueStart = arg.indexOf("=") + 1;
+    return arg.startsWith("@", valueStart)
+      ? arg.slice(0, valueStart) +
+          NodeFs.readFileSync(arg.slice(valueStart + 1), "utf8").replace(/\n+$/u, "")
+      : arg;
+  });
+
 const mockRun = vi.fn<VcsProcess.VcsProcessShape["run"]>();
 
 const supportLayer = Layer.mergeAll(
@@ -279,18 +289,14 @@ describe("AzureDevOpsCli.layer", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("creates pull requests using the body file as the Azure description", () =>
+  it.effect("creates pull requests with the title and the body file's text as written", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
-      const bodyFile = `/tmp/threadlines-azure-devops-cli-.md`;
-      yield* fileSystem.writeFileString(bodyFile, "Generated body");
-      // `az` would swap a bare `@.env` for that file's contents, and post them.
-      const title = '@.env: 100% "done" & dusted';
-      let titleFile = "";
-      let titleRead = "";
+      const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "azure-body-" });
+      yield* fileSystem.writeFileString(bodyFile, "- Generated body");
+      let received: ReadonlyArray<string> = [];
       mockRun.mockImplementationOnce((input) => {
-        titleFile = input.args.at(-1)?.replace(/^--title=@/u, "") ?? "";
-        titleRead = NodeFs.readFileSync(titleFile, "utf8");
+        received = readAsAz(input.args);
         return Effect.succeed(processOutput("{}"));
       });
 
@@ -299,20 +305,41 @@ describe("AzureDevOpsCli.layer", () => {
         cwd: "/repo",
         baseBranch: "main",
         headSelector: "feature/provider",
-        title,
+        title: '@.env: 100% "done" & dusted',
         bodyFile,
       });
 
       expect(mockRun).toHaveBeenCalledWith(
-        expect.objectContaining({
-          command: "az",
-          cwd: "/repo",
-          args: expect.arrayContaining([`--description=@${bodyFile}`]),
-        }),
+        expect.objectContaining({ command: "az", cwd: "/repo" }),
       );
-      expect(mockRun.mock.calls[0]?.[0].args).not.toContain("--output");
-      expect(titleRead).toBe(title);
-      expect(yield* fileSystem.exists(titleFile)).toBe(false);
+      expect(received).toContain('--title=@.env: 100% "done" & dusted');
+      expect(received).toContain("--description=- Generated body");
+      expect(received).not.toContain("--output");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("hands az a name that looks like a file as a name, not as that file's contents", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const secret = yield* fileSystem.makeTempFileScoped({ prefix: "azure-secret-" });
+      yield* fileSystem.writeFileString(secret, "TOKEN=abc");
+      const args = [
+        `--source-branch=@${secret}`,
+        "--reviewers",
+        `@${secret}`,
+        "--query-parameters",
+        `path=@${secret}`,
+        "me@example.com",
+      ];
+      let received: ReadonlyArray<string> = [];
+      mockRun.mockImplementationOnce((input) => {
+        received = readAsAz(input.args);
+        return Effect.succeed(processOutput("{}"));
+      });
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      yield* az.execute({ cwd: "/repo", args });
+      expect(received).toEqual(args);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -435,10 +462,8 @@ describe("AzureDevOpsCli.layer", () => {
 
       let capturedBodyPath: string | null = null;
       mockRun.mockImplementationOnce((input) => {
-        const bodyFlagIndex = input.args.indexOf("--body");
-        if (bodyFlagIndex >= 0) {
-          capturedBodyPath = input.args[bodyFlagIndex + 1]?.replace(/^@/, "") ?? null;
-        }
+        const bodyArg = input.args.find((arg) => arg.startsWith("--body=@"));
+        capturedBodyPath = bodyArg?.slice("--body=@".length) ?? null;
         return Effect.succeed(processOutput('{"id":7}'));
       });
 

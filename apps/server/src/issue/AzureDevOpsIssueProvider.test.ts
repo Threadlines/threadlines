@@ -1,5 +1,4 @@
 // @effect-diagnostics preferSchemaOverJson:off
-import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
@@ -35,12 +34,8 @@ function extractUrl(args: ReadonlyArray<string>): string {
   return index >= 0 ? (args[index + 1] ?? "") : "";
 }
 
-function readTempBody(args: ReadonlyArray<string>): unknown {
-  const index = args.indexOf("--body");
-  if (index < 0) return null;
-  const raw = args[index + 1] ?? "";
-  if (!raw.startsWith("@")) return JSON.parse(raw);
-  return JSON.parse(readFileSync(raw.slice(1), "utf8"));
+function readBody(input: Parameters<AzureDevOpsCliShape["execute"]>[0]): unknown {
+  return JSON.parse(input.textArgs?.["--body"] ?? "null");
 }
 
 afterEach(() => {
@@ -121,7 +116,7 @@ describe("AzureDevOpsIssueProvider", () => {
           );
         }
         if (url.includes("/_apis/wit/workitems/77?api-version=")) {
-          patchedPayload = readTempBody(input.args);
+          patchedPayload = readBody(input);
           return Effect.succeed(processOutput(JSON.stringify({ id: 77 })));
         }
         return Effect.succeed(processOutput("{}"));
@@ -149,7 +144,7 @@ describe("AzureDevOpsIssueProvider", () => {
       mockExecute.mockImplementation((input) => {
         const url = extractUrl(input.args);
         if (url.includes("/_apis/wit/workitems/88")) {
-          patchedPayload = readTempBody(input.args);
+          patchedPayload = readBody(input);
           return Effect.succeed(processOutput(JSON.stringify({ id: 88 })));
         }
         return Effect.succeed(processOutput("{}"));
@@ -403,7 +398,7 @@ describe("AzureDevOpsIssueProvider", () => {
             );
           }
           if (url.includes("/_apis/wit/workitems/99?api-version=")) {
-            savedPatch = readTempBody(input.args);
+            savedPatch = readBody(input);
             return Effect.succeed(processOutput(JSON.stringify({ id: 99 })));
           }
           return Effect.succeed(processOutput("{}"));

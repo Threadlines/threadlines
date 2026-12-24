@@ -1,9 +1,4 @@
-import * as NodeCrypto from "node:crypto";
-import * as NodeFs from "node:fs/promises";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type {
@@ -465,7 +460,6 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* (
   options?: AzureDevOpsIssueProviderOptions,
 ) {
   const azure = yield* AzureDevOpsCli;
-  const fs = yield* FileSystem.FileSystem;
   const commandAvailable =
     options?.commandAvailable ??
     ((command: string) => isCommandAvailable(command, { bypassCache: true }));
@@ -531,66 +525,28 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* (
         });
       }
 
-      const baseArgs = [
-        "rest",
-        "--method",
-        input.method,
-        "--url",
-        input.url,
-        "--resource",
-        AZURE_DEVOPS_RESOURCE_ID,
-        "--only-show-errors",
-        "--output",
-        "json",
-        ...(input.contentType ? ["--headers", `Content-Type=${input.contentType}`] : []),
-      ];
-
-      if (input.body === undefined) {
-        const output = yield* azure
-          .execute({ cwd: input.cwd, args: baseArgs })
-          .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
-        return yield* parseJson(input.operation, output.stdout);
-      }
-
-      // Acquire a private 0700 temp directory with acquireUseRelease so
-      // interruption during creation still cleans it up, and write a 0600 file
-      // so private work item payloads are never readable by other local users.
-      const bodyPayload = JSON.stringify(input.body);
-      return yield* Effect.acquireUseRelease(
-        Effect.tryPromise({
-          try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
-          catch: (err) =>
-            new IssueProviderError({
-              provider: PROVIDER_KIND,
-              operation: input.operation,
-              reason: "failed",
-              detail: `Could not create temporary directory for request body: ${err instanceof Error ? err.message : String(err)}`,
-            }),
-        }),
-        (tempDir) =>
-          Effect.gen(function* () {
-            const tempBodyFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
-            yield* Effect.tryPromise({
-              try: () =>
-                NodeFs.writeFile(tempBodyFile, bodyPayload, {
-                  encoding: "utf8",
-                  mode: 0o600,
-                }),
-              catch: (err) =>
-                new IssueProviderError({
-                  provider: PROVIDER_KIND,
-                  operation: input.operation,
-                  reason: "failed",
-                  detail: `Could not stage request body: ${err instanceof Error ? err.message : String(err)}`,
-                }),
-            });
-            const output = yield* azure
-              .execute({ cwd: input.cwd, args: [...baseArgs, "--body", `@${tempBodyFile}`] })
-              .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
-            return yield* parseJson(input.operation, output.stdout);
-          }),
-        (tempDir) => fs.remove(tempDir, { recursive: true, force: true }).pipe(Effect.ignore),
-      );
+      const output = yield* azure
+        .execute({
+          cwd: input.cwd,
+          args: [
+            "rest",
+            "--method",
+            input.method,
+            "--url",
+            input.url,
+            "--resource",
+            AZURE_DEVOPS_RESOURCE_ID,
+            "--only-show-errors",
+            "--output",
+            "json",
+            ...(input.contentType ? ["--headers", `Content-Type=${input.contentType}`] : []),
+          ],
+          ...(input.body === undefined
+            ? {}
+            : { textArgs: { "--body": JSON.stringify(input.body) } }),
+        })
+        .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
+      return yield* parseJson(input.operation, output.stdout);
     });
 
   const discoverAccounts: IssueProviderApi["discoverAccounts"] = (input) =>
