@@ -308,6 +308,7 @@ export interface WsRpcClient {
     readonly run: RpcUnaryMethod<typeof WS_METHODS.ciRun>;
     readonly jobLog: RpcUnaryMethod<typeof WS_METHODS.ciJobLog>;
     readonly workflows: RpcUnaryMethod<typeof WS_METHODS.ciWorkflows>;
+    readonly refs: RpcUnaryMethod<typeof WS_METHODS.ciRefs>;
     readonly dispatch: RpcUnaryMethod<typeof WS_METHODS.ciDispatch>;
     readonly runAction: RpcUnaryMethod<typeof WS_METHODS.ciRunAction>;
     readonly subscribeAlerts: RpcStreamMethod<typeof WS_METHODS.ciSubscribeAlerts>;
@@ -1267,6 +1268,7 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
           timeout: LIST_REQUEST_TIMEOUT,
         }),
       workflows: (input) => transport.request((client) => client[WS_METHODS.ciWorkflows](input)),
+      refs: (input) => transport.request((client) => client[WS_METHODS.ciRefs](input)),
       dispatch: (input) => transport.request((client) => client[WS_METHODS.ciDispatch](input)),
       runAction: (input) => transport.request((client) => client[WS_METHODS.ciRunAction](input)),
       subscribeAlerts: (listener, options) =>

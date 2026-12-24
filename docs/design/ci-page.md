@@ -20,7 +20,8 @@ now; the server side sits behind a provider so GitLab and others can follow.
    the failed step's log. The change's other runs are one press away above the title.
 3. Cancel a run, re-run failed jobs, re-run all jobs, open it on GitHub.
 4. Run a workflow: every workflow with a `workflow_dispatch` trigger, with a form made
-   from its own inputs (choice, boolean, string, number, environment) and a branch.
+   from its own inputs (choice, boolean, string, number, environment) and a branch or tag,
+   picked from the ones the repository has.
    Afterwards the new run opens. A workflow somebody started by hand before has a Run
    button on its line. It opens the same form and picks the list option its title names,
    so the stable line starts at "stable". It never starts anything by itself.
@@ -46,6 +47,8 @@ now; the server side sits behind a provider so GitLab and others can follow.
   nothing. The page then says it started and shows the list: guessing the newest run could
   open, and offer to cancel, someone else's.
 - One GraphQL read returns every workflow file, the default branch and the environments.
+- GraphQL finds branches and tags by any part of their name, in either case. It sorts tags
+  by date, but branches only by name.
 
 ## Server
 
@@ -59,9 +62,10 @@ now; the server side sits behind a provider so GitLab and others can follow.
   short shared caches, and the calls behind the RPCs.
 - `CiFailureAlerts.ts`, `CiFailureStore.ts`, `ciFailureRules.ts`: failures, below.
 
-RPCs: `ci.repositories`, `ci.runs`, `ci.run`, `ci.jobLog`, `ci.workflows`, `ci.dispatch`,
-`ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`. Capability `ci` on the environment
-descriptor, so clients skip older servers.
+RPCs: `ci.repositories`, `ci.runs`, `ci.run`, `ci.jobLog`, `ci.workflows`, `ci.refs`,
+`ci.dispatch`, `ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`. Capability `ci` on
+the environment descriptor, so clients skip older servers. A server from before `ci.refs`
+refuses that one call, and the form then takes a typed branch.
 
 Which repository a call reaches:
 
@@ -118,6 +122,9 @@ is recorded about it is deleted. The user's switch stays.
   (usually 4 or 5, never more than 12 at a time, one or two requests each) every 15 minutes, or every 2
   while one of its runs goes on. The lists bring in what is new. The Pull
   requests tab reads neither.
+- The form to run a workflow reads the first 100 branches and the 30 newest tags (one
+  request), and again when the list opens more than 10 seconds later. When the repository has
+  more, each pause in typing is one request. Otherwise the list is searched on the page.
 - The server counts every CI request over the last hour, per host, and keeps answers longer
   as the count grows (8 s, then 30 s above 1,000, then 90 s above 2,000), whatever clients
   ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a

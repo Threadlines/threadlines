@@ -114,6 +114,8 @@ import type {
   CiRunInput,
   CiRunsInput,
   CiRunsResult,
+  CiRefsInput,
+  CiRefsResult,
   CiWorkflowsInput,
   CiWorkflowsResult,
 } from "./ci.ts";
@@ -2923,6 +2925,7 @@ export interface EnvironmentApi {
     run: (input: CiRunInput) => Promise<CiRunDetail>;
     jobLog: (input: CiJobLogInput) => Promise<CiJobLog>;
     workflows: (input: CiWorkflowsInput) => Promise<CiWorkflowsResult>;
+    refs: (input: CiRefsInput) => Promise<CiRefsResult>;
     dispatch: (input: CiDispatchInput) => Promise<CiDispatchResult>;
     runAction: (input: CiRunActionInput) => Promise<void>;
     updateAlerts: (input: CiAlertsUpdateInput) => Promise<CiAlertsSnapshot>;
