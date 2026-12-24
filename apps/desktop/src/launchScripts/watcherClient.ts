@@ -53,7 +53,10 @@ export function startScriptWatcher(
   const shellPids = new Map<string, number>();
   let stopping: Promise<void> | null = null;
 
-  const child: ChildProcess = spawn(input.executable, [input.entryPath, input.listFile], {
+  // Without the flag, some systems have an AppImage's launcher add it in front,
+  // where Node refuses it. At the end it is only a word for the watcher.
+  const args = [input.entryPath, input.listFile, "--no-sandbox"];
+  const child: ChildProcess = spawn(input.executable, args, {
     cwd: input.cwd,
     env: { ...input.env, ELECTRON_RUN_AS_NODE: "1" },
     // Windows ends a process that isn't detached together with the app.
@@ -68,7 +71,7 @@ export function startScriptWatcher(
     };
     child.once("error", (error) => finish(error.message));
     child.once("exit", async (exitCode) => {
-      // It exits with 0 only after it stopped every script.
+      // It exits with 0 only after it stopped every script it could.
       if (exitCode !== 0) {
         await new Promise((done) => setTimeout(done, LAST_REPORT_MS));
         // Windows ends what a dead one left (windowsJob.ts).

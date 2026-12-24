@@ -105,22 +105,41 @@ function start(id: string, command: string): void {
   }
 }
 
+/** A newer list comes next, or leaving does, and either one stops what this list drops. */
+const isOutdated = (wanted: WantedScripts) => appGone || wanted !== latest;
+
 async function apply(wanted: WantedScripts): Promise<void> {
+  if (isOutdated(wanted)) return;
   const ids = new Set(wanted.map(({ id }) => id));
   const dropped = [...scripts].filter(([id]) => !ids.has(id));
-  for (const [id] of dropped) scripts.delete(id);
+  const stillRunning: string[] = [];
   // First, so that an edited command finds its port or file free.
-  await Promise.all(dropped.map(([, script]) => script.stop()));
+  await Promise.all(
+    dropped.map(async ([id, script]) => {
+      if (await script.stop()) scripts.delete(id);
+      else stillRunning.push(script.command);
+    }),
+  );
 
+  if (isOutdated(wanted)) return;
   const added = wanted.filter(({ id }) => !scripts.has(id));
+  // Any of them can be the edited command, which must not run twice. The next list tries again.
+  if (stillRunning.length > 0) {
+    for (const { id } of added) {
+      reportFailure(
+        id,
+        `This script wasn't started, because one you changed or removed is still running and couldn't be stopped. Save this one to try again.\n\nStill running: ${stillRunning.join("\n")}`,
+      );
+    }
+    return;
+  }
   try {
     nameHolder ??= await waitForName();
   } catch (error) {
     for (const { id } of added) reportFailure(id, error);
     return;
   }
-  // A newer list may have dropped these again, and it comes next.
-  if (appGone || wanted !== latest) return;
+  if (isOutdated(wanted)) return;
   for (const { id, command } of added) start(id, command);
 }
 
@@ -146,7 +165,13 @@ process.stdin.on("error", () => {});
 process.stdout.on("error", () => {});
 createInterface({ input: process.stdin })
   .on("line", (line) => {
-    const wanted = JSON.parse(line) as WantedScripts;
+    let wanted: WantedScripts;
+    try {
+      wanted = JSON.parse(line) as WantedScripts;
+    } catch {
+      // The app died partway through sending it, so "close" comes next.
+      return;
+    }
     latest = wanted;
     work = work.then(() => apply(wanted));
   })

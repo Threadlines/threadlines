@@ -30,13 +30,16 @@ export interface ScriptEnd {
 }
 
 export interface RunningScript {
+  readonly command: string;
   /** The shell's process, or undefined when it never started. */
   readonly pid: number | undefined;
   /**
-   * Stops the shell and what it started, and resolves once they are gone. On
-   * Windows, a program that outlived its shell runs until the watcher ends.
+   * Stops the shell and what it started, and resolves to whether they are
+   * gone. On Windows, a program that outlived its shell runs until the watcher
+   * ends. Elsewhere, one in a process group of its own is missed when its
+   * parent ended first or `ps` fails.
    */
-  readonly stop: () => Promise<void>;
+  readonly stop: () => Promise<boolean>;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -96,8 +99,11 @@ async function listOtherGroups(shellPid: number): Promise<number[]> {
   return [...new Set(started)].filter((pid) => groups.get(pid) !== shellPid);
 }
 
-/** Stops a script by its shell, asking first where the system has a way to ask. */
-export async function stopScript(shellPid: number): Promise<void> {
+/**
+ * Stops a script by its shell, asking first where the system has a way to ask.
+ * Resolves to whether it is gone.
+ */
+export async function stopScript(shellPid: number): Promise<boolean> {
   if (IS_WINDOWS) {
     // It also fails for a script that ended first, so what counts is whether it is gone.
     await runTool(
@@ -106,7 +112,7 @@ export async function stopScript(shellPid: number): Promise<void> {
       TASKKILL_TIMEOUT_MS,
     );
     await waitUntilGone(() => isProcessAlive(shellPid), FORCED_STOP_MS);
-    return;
+    return !isProcessAlive(shellPid);
   }
   // Read before the first signal: once a parent is gone, its children can't be told apart.
   let left = [-shellPid, ...(await listOtherGroups(shellPid))];
@@ -119,6 +125,7 @@ export async function stopScript(shellPid: number): Promise<void> {
   await waitUntilGone(isAnyAlive, STOP_GRACE_MS);
   for (const target of left) signalProcessSilently(target, "SIGKILL");
   await waitUntilGone(isAnyAlive, FORCED_STOP_MS);
+  return !isAnyAlive();
 }
 
 /** Starts a command as a terminal would run it. */
@@ -151,8 +158,9 @@ export function startScript(input: {
     end(null);
   });
 
+  const { command } = input;
   const { pid } = child;
-  if (pid === undefined) return { pid, stop: () => Promise.resolve() };
+  if (pid === undefined) return { command, pid, stop: () => Promise.resolve(true) };
 
   child.once("exit", (exitCode) => {
     // A program left running holds the output open, so "close" may never come.
@@ -170,5 +178,5 @@ export function startScript(input: {
     forgetEmptyGroup();
   });
 
-  return { pid, stop: () => (gone ? Promise.resolve() : stopScript(pid)) };
+  return { command, pid, stop: () => (gone ? Promise.resolve(true) : stopScript(pid)) };
 }

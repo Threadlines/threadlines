@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { isProcessAlive, signalProcessSilently } from "@threadlines/shared/processTree";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { toJsonLine } from "./jsonLine.ts";
 import { type ScriptWatcher, startScriptWatcher, watcherExecutable } from "./watcherClient.ts";
 import type { ScriptReport } from "./watcherProtocol.ts";
 
@@ -37,6 +38,29 @@ if (manner === "supervisor") {
     process.exit(1);
   })
   .listen(Number(port), "127.0.0.1", () => appendFileSync(log, process.pid + "\\n"));
+`;
+
+/**
+ * Loaded into a watcher, it has every attempt to stop a script fail, though not
+ * at once, while the file "stuck" exists. It leaves the file "tried" behind.
+ */
+const STUCK = `
+import childProcess from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const failsToStop = () => {
+  if (!existsSync("stuck")) return false;
+  writeFileSync("tried", "");
+  return true;
+};
+const { kill } = process;
+process.kill = (pid, signal) => (signal !== 0 && failsToStop()) || kill.call(process, pid, signal);
+const { execFile } = childProcess;
+childProcess.execFile = (file, args, options, done) =>
+  file.endsWith("taskkill.exe") && failsToStop()
+    ? setTimeout(done, 3_000, new Error("taskkill failed"), "")
+    : execFile(file, args, options, done);
+syncBuiltinESMExports();
 `;
 
 let folder: string;
@@ -74,7 +98,10 @@ function openApp(command: string): ChildProcess {
   return owner;
 }
 
-function startWatcher(executable = process.execPath): {
+function startWatcher(
+  executable = process.execPath,
+  env = process.env,
+): {
   readonly watcher: ScriptWatcher;
   readonly reports: ScriptReport[];
   readonly lost: string[];
@@ -86,12 +113,23 @@ function startWatcher(executable = process.execPath): {
     entryPath: watcherEntry,
     listFile,
     cwd: folder,
-    env: process.env,
+    env,
     onReport: (report) => reports.push(report),
     onLost: (reason) => lost.push(reason),
   });
   watchers.push(watcher);
   return { watcher, reports, lost };
+}
+
+/** Has a watcher run a script that it can't stop for now. */
+async function startStuckScript() {
+  fs.writeFileSync(path.join(folder, "stuck.mjs"), STUCK);
+  fs.writeFileSync(path.join(folder, "stuck"), "");
+  const env = { ...process.env, NODE_OPTIONS: "--import=./stuck.mjs" };
+  const { watcher, reports } = startWatcher(process.execPath, env);
+  watcher.send([{ id: "old", command: programCommand() }]);
+  await waitForRuns(1);
+  return { watcher, reports };
 }
 
 beforeEach(async () => {
@@ -111,6 +149,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const owner of owners) owner.kill("SIGKILL");
+  fs.rmSync(path.join(folder, "stuck"), { force: true });
   await Promise.all(watchers.map((watcher) => watcher.stop()));
   for (const pid of runs().map(Number).filter(Number.isInteger)) {
     signalProcessSilently(pid, "SIGKILL");
@@ -132,6 +171,27 @@ describe("the script watcher", () => {
       app.kill("SIGKILL");
 
       await waitUntilGone(pid!);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "stops every script when the app dies partway through sending the list",
+    async () => {
+      const watcher = spawn(process.execPath, [watcherEntry, listFile], {
+        cwd: folder,
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+      owners.push(watcher);
+      const list = toJsonLine([{ id: "script", command: programCommand() }]);
+      watcher.stdin.write(list);
+      const [pid] = await waitForRuns(1);
+
+      watcher.stdin.end(list.slice(0, 20));
+
+      await waitUntilGone(pid!);
+      // On Windows its scripts end with it, however it ends.
+      await vi.waitFor(() => expect(watcher.exitCode).toBe(0), WAIT);
     },
     TEST_TIMEOUT,
   );
@@ -160,6 +220,45 @@ describe("the script watcher", () => {
       await waitForRuns(1);
 
       watcher.send([{ id: "new", command: programCommand() }]);
+
+      const [, edited] = await waitForRuns(2);
+      expect(edited).not.toBeNaN();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "says so instead of starting an edited script when the old one can't be stopped",
+    async () => {
+      const { watcher, reports } = await startStuckScript();
+      watcher.send([{ id: "mistyped", command: "echo mistyped" }]);
+      const tried = path.join(folder, "tried");
+      await vi.waitFor(() => expect(fs.existsSync(tried)).toBe(true), WAIT);
+
+      watcher.send([{ id: "new", command: programCommand() }]);
+
+      await vi.waitFor(() => expect(reports.at(-1)?.id).toBe("new"), WAIT);
+      expect(reports.slice(1)).toEqual([
+        {
+          id: "new",
+          state: "failed",
+          exitCode: null,
+          output: expect.stringContaining(`Still running: ${programCommand()}`),
+        },
+      ]);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "starts an edited script on a later save, once the old one can be stopped",
+    async () => {
+      const { watcher, reports } = await startStuckScript();
+      watcher.send([{ id: "new", command: programCommand() }]);
+      await vi.waitFor(() => expect(reports.at(-1)?.id).toBe("new"), WAIT);
+      fs.rmSync(path.join(folder, "stuck"));
+
+      watcher.send([{ id: "newer", command: programCommand() }]);
 
       const [, edited] = await waitForRuns(2);
       expect(edited).not.toBeNaN();
@@ -255,6 +354,29 @@ describe("the script watcher", () => {
       startWatcher().watcher.send([{ id: "script", command: programCommand() }]);
       const [, again] = await waitForRuns(2);
       expect(again).not.toBeNaN();
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe("an AppImage", () => {
+  it.skipIf(isWindows)(
+    "runs scripts when its launcher adds --no-sandbox",
+    async () => {
+      // As the launcher does where the system allows no sandbox: in front, unless it is there.
+      const appRun = path.join(folder, "Threadlines.AppImage");
+      const launcher = `#!/usr/bin/env bash
+for arg in "$@"; do [ "$arg" = --no-sandbox ] && exec "${process.execPath}" "$@"; done
+exec "${process.execPath}" --no-sandbox "$@"
+`;
+      fs.writeFileSync(appRun, launcher, { mode: 0o755 });
+      const { watcher, reports, lost } = startWatcher(appRun);
+
+      watcher.send([{ id: "script", command: "echo ready" }]);
+
+      await vi.waitFor(() => expect(reports.length + lost.length * 2).toBeGreaterThan(1), WAIT);
+      expect(lost).toEqual([]);
+      expect(reports).toContainEqual(expect.objectContaining({ id: "script", state: "finished" }));
     },
     TEST_TIMEOUT,
   );
