@@ -11037,6 +11037,14 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => undefined),
       );
 
+  /** The thread as its agents know it: a queued message has started nothing yet. */
+  const withoutQueued = (thread: OrchestrationThread): OrchestrationThread => {
+    const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+    return queued.size === 0
+      ? thread
+      : { ...thread, messages: thread.messages.filter((message) => !queued.has(message.id)) };
+  };
+
   /** What startup needs to continue a session's cut turn, read before the session is settled. */
   const cutTurnRecord = Effect.fn("cutTurnRecord")(function* (
     threadId: ThreadId,
@@ -11047,7 +11055,7 @@ const make = Effect.gen(function* () {
     const participantId = sessionSlotParticipantId(session);
     const thread = yield* resolveThreadWithAllMessages(threadId);
     const activities = thread?.activities ?? [];
-    const latest = thread && latestTurnStartFor(thread, null);
+    const latest = thread && latestTurnStartFor(withoutQueued(thread), null);
     // The message the cut turn was started with, from its turn record: a
     // check-back's turn has none and is never continued.
     const turnRow =
@@ -11471,10 +11479,12 @@ const make = Effect.gen(function* () {
             const latest = yield* resolveThreadWithAllMessages(threadId);
             if (
               !latest ||
-              latestTurnStartFor(latest, null)?.id !== source.messageId ||
-              // What was queued before the restart waits for the continue.
+              latestTurnStartFor(withoutQueued(latest), null)?.id !== source.messageId ||
+              // What was queued before the restart waits for the continue, and
+              // so does what an agent or another thread queues since.
               (latest.queuedFollowUps ?? []).some(
-                (queued) => !record.queuedMessageIds.includes(queued.messageId),
+                (queued) =>
+                  !isAgentOrigin(queued) && !record.queuedMessageIds.includes(queued.messageId),
               )
             )
               return;

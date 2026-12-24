@@ -3963,6 +3963,7 @@ describe("ProviderCommandReactor", () => {
     const restartDuringProbe = async (
       pending: "source" | "peer",
       beforeThreadRead?: () => Effect.Effect<void>,
+      whileCut?: Parameters<typeof restartHarness>[0]["whileCut"],
     ) => {
       const clockScope = await Effect.runPromise(Scope.make());
       onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
@@ -3974,6 +3975,7 @@ describe("ProviderCommandReactor", () => {
       const recovery = Effect.runSync(Deferred.make<Fiber.Fiber<unknown, unknown>>());
       const { harness, threadId } = await restartHarness({
         settingOn: true,
+        ...(whileCut ? { whileCut } : {}),
         restartClock: clock,
         usageSwitchAccounts: pending === "source" ? accounts.slice(0, 1) : accounts,
         getProviders: () => providers,
@@ -4099,6 +4101,30 @@ describe("ProviderCommandReactor", () => {
         "user-message-cut",
         "restart-newer",
       ]);
+    });
+
+    it("still continues the cut turn when a helper answers while it waits for a probe", async () => {
+      const { harness, threadId, finishProbe, awaitRecovery, advance } = await restartDuringProbe(
+        "peer",
+        undefined,
+        helper.asked,
+      );
+      await Effect.runPromise(helper.answers(harness.engine));
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      nextStart(harness, { resumed: true });
+      finishProbe();
+      await advance("1 second");
+      await awaitRecovery();
+      await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        threadId,
+        input: expect.stringContaining(RESTART_CONTINUE_MESSAGE),
+      });
+      // The answer waits its turn.
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual(["helper-answer"]);
     });
 
     it("decides a restart with available readings when an enrolled peer still has no probe after 90 seconds", async () => {
@@ -11827,6 +11853,66 @@ describe("ProviderCommandReactor", () => {
     };
   }
 
+  /** The cut turn had asked a thread of its own for something, and that answers. */
+  const helper = {
+    asked: ({
+      engine,
+      threadId,
+      turnId,
+      now,
+    }: {
+      readonly engine: OrchestrationEngineShape;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly now: string;
+    }) =>
+      Effect.gen(function* () {
+        const childId = ThreadId.make("helper-done");
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-helper-done-create"),
+          threadId: childId,
+          projectId: asProjectId("project-cut"),
+          title: "Watch CI",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          parentThreadId: threadId,
+          attachedToParent: true,
+          createdAt: now,
+        });
+        yield* engine.dispatch({
+          type: "thread.child.send",
+          commandId: CommandId.make("cmd-helper-done-send"),
+          threadId,
+          requestId: ChildRequestId.make("request-done"),
+          from: { participantId: null },
+          callerTurnId: turnId,
+          childThreadId: childId,
+          childMessageId: asMessageId("helper-asked"),
+          text: "Check CI.",
+          createdAt: now,
+        });
+      }),
+    answers: (engine: OrchestrationEngineShape) =>
+      engine
+        .dispatch({
+          type: "thread.child-request.settle",
+          commandId: CommandId.make("cmd-helper-done-settle"),
+          threadId: ThreadId.make("thread-cut-by-restart"),
+          requestId: ChildRequestId.make("request-done"),
+          outcome: "answered",
+          reply: { messageId: asMessageId("helper-answer"), text: "CI is green.", turnId: null },
+          createdAt: new Date().toISOString(),
+        })
+        .pipe(Effect.asVoid),
+  };
+
   async function restartHarness({
     settingOn,
     waitingOnApproval,
@@ -12114,55 +12200,10 @@ describe("ProviderCommandReactor", () => {
 
   it("picks a parent's own work back up before a helper's answer that comes in at startup", async () => {
     const parentId = ThreadId.make("thread-cut-by-restart");
-    const childId = ThreadId.make("helper-done");
-    const requestId = ChildRequestId.make("request-done");
     const { harness } = await restartHarness({
       settingOn: true,
-      whileCut: ({ engine, threadId, turnId, now }) =>
-        Effect.gen(function* () {
-          yield* engine.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("cmd-helper-done-create"),
-            threadId: childId,
-            projectId: asProjectId("project-cut"),
-            title: "Watch CI",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("codex"),
-              model: "gpt-5-codex",
-            },
-            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-            runtimeMode: "approval-required",
-            branch: null,
-            worktreePath: null,
-            parentThreadId: threadId,
-            attachedToParent: true,
-            createdAt: now,
-          });
-          yield* engine.dispatch({
-            type: "thread.child.send",
-            commandId: CommandId.make("cmd-helper-done-send"),
-            threadId,
-            requestId,
-            from: { participantId: null },
-            callerTurnId: turnId,
-            childThreadId: childId,
-            childMessageId: asMessageId("helper-asked"),
-            text: "Check CI.",
-            createdAt: now,
-          });
-        }),
-      beforeContinue: (engine) =>
-        engine
-          .dispatch({
-            type: "thread.child-request.settle",
-            commandId: CommandId.make("cmd-helper-done-settle"),
-            threadId: parentId,
-            requestId,
-            outcome: "answered",
-            reply: { messageId: asMessageId("helper-answer"), text: "CI is green.", turnId: null },
-            createdAt: new Date().toISOString(),
-          })
-          .pipe(Effect.asVoid),
+      whileCut: helper.asked,
+      beforeContinue: helper.answers,
     });
     await waitFor(() => harness.sendTurn.mock.calls.length > 0);
     await harness.drain();
