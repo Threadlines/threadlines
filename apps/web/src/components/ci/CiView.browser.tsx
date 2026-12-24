@@ -66,6 +66,7 @@ describe("CiView", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await rendered?.cleanup();
     rendered = null;
     resetCiPage();
@@ -259,7 +260,14 @@ describe("CiView", () => {
     await expect.element(page.getByRole("option").nth(0)).toMatchTextContent("main");
     await expect.element(page.getByRole("option", { name: "v3.0.0" })).toBeVisible();
 
-    await userEvent.type(page.getByPlaceholder("Search branches and tags"), "login");
+    await userEvent.click(page.getByPlaceholder("Search branches and tags"));
+    // The clock stands still while the word goes in: on a busy machine the gap between two
+    // letters can outlast the pause that starts a search. `keyboard` leaves a fake clock
+    // alone, while `type` keeps it moving.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await userEvent.keyboard("login");
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
     await expect.element(page.getByRole("option", { name: "fix/old-login" })).toBeVisible();
     await expect.element(page.getByText("More names match. Keep typing.")).toBeVisible();
     // One request for the word, not one for each letter.
