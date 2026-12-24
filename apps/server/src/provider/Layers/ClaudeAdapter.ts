@@ -293,6 +293,7 @@ import {
   matchCodexExecCommand,
   parseCodexExecAgentId,
   readCodexExecFinalMessage,
+  readCodexExecPrompt,
   readCodexExecRolloutLines,
   readCodexExecTurnContext,
   type CodexExecInvocation,
@@ -649,6 +650,9 @@ interface CodexExecRun {
   readonly startedAtMs: number;
   readonly cwd: string;
   rolloutPath: string | null;
+  /** Whether its row says what the run was asked to do. A run launched with
+   *  no description learns it from the rollout. */
+  hasObjective: boolean;
   settled: boolean;
 }
 
@@ -7413,12 +7417,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     });
 
+  /** The run's prompt, for a row that does not yet say what it was asked. */
+  const takeCodexExecPrompt = (
+    run: CodexExecRun,
+    lines: ReadonlyArray<string>,
+  ): { readonly objective?: string } => {
+    const objective = run.hasObjective ? null : readCodexExecPrompt(lines);
+    if (objective === null) {
+      return {};
+    }
+    run.hasObjective = true;
+    return { objective };
+  };
+
   /**
    * Attribute a started `codex exec` run to the rollout file it is writing and
    * report what that file says about the run.
    *
-   * Returns false while the file has not appeared yet, which is the normal
-   * state for the first second or two of a run.
+   * Leaves the run without a rollout while the file has not appeared yet, which
+   * is the normal state for the first second or two of a run.
    */
   const resolveCodexExecRollout = Effect.fn("resolveCodexExecRollout")(function* (
     context: ClaudeSessionContext,
@@ -7435,7 +7452,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.catch(() => Effect.succeed(null)),
     );
     if (!match) {
-      return false;
+      return;
     }
     context.claimedCodexExecRolloutPaths.add(match.rolloutPath);
     run.rolloutPath = match.rolloutPath;
@@ -7445,12 +7462,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     );
     const turnContext = readCodexExecTurnContext(lines);
     const agentId = codexExecAgentId(match.sessionId);
+    // States no status: the run may have settled while its file was read, and
+    // "running" here would bring its row back to life for good.
     yield* emitSubagentMetadata(context, {
       callId: run.toolUseId,
       agentThreadId: agentId,
       transcriptAgentId: agentId,
       agentProvider: CODEX_EXEC_SUBAGENT_PROVIDER,
-      status: "running",
+      ...takeCodexExecPrompt(run, lines),
       ...(turnContext?.model
         ? {
             model: turnContext.model,
@@ -7465,21 +7484,34 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
         : {}),
     });
-    return true;
   });
 
-  /** Backs off while the rollout has not appeared. Forked as a child of the
-   *  session's stream fiber, so it dies when the session does. */
+  /** Backs off until the rollout has appeared and, for a run with no
+   *  description, holds the prompt. Forked as a child of the session's stream
+   *  fiber, so it dies when the session does. */
   const pollCodexExecRollout = Effect.fn("pollCodexExecRollout")(function* (
     context: ClaudeSessionContext,
     run: CodexExecRun,
   ) {
     for (const delay of CODEX_EXEC_ROLLOUT_POLL_DELAYS_MS) {
       yield* Effect.sleep(Duration.millis(delay));
-      if (run.settled || run.rolloutPath !== null || context.stopped) {
+      if (run.settled || context.stopped) {
         return;
       }
-      if (yield* resolveCodexExecRollout(context, run)) {
+      if (run.rolloutPath === null) {
+        yield* resolveCodexExecRollout(context, run);
+      } else {
+        const prompt = takeCodexExecPrompt(
+          run,
+          yield* readCodexExecRolloutLines(run.rolloutPath).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          ),
+        );
+        if (prompt.objective) {
+          yield* emitSubagentMetadata(context, { callId: run.toolUseId, ...prompt });
+        }
+      }
+      if (run.rolloutPath !== null && run.hasObjective) {
         return;
       }
     }
@@ -7505,12 +7537,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (!cwd || context.codexExecRuns.has(input.taskId)) {
       return;
     }
+    // With no description of its own, the SDK describes a task by its command
+    // line, which says how the run was launched rather than what it is for.
+    const description =
+      input.description && matchCodexExecCommand(input.description) === null
+        ? input.description
+        : undefined;
+    const objective = description ?? input.invocation.prompt;
     const run: CodexExecRun = {
       taskId: input.taskId,
       toolUseId: input.toolUseId,
       startedAtMs: Date.now(),
       cwd,
       rolloutPath: null,
+      hasObjective: objective !== undefined,
       settled: false,
     };
     context.codexExecRuns.set(input.taskId, run);
@@ -7522,7 +7562,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* publishBackgroundTasks(context);
     }
 
-    const objective = input.description ?? input.invocation.prompt;
     const { model, reasoningEffort } = input.invocation;
     yield* emitSubagentMetadata(context, {
       callId: input.toolUseId,
@@ -7556,14 +7595,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (run.rolloutPath === null) {
       yield* resolveCodexExecRollout(context, run);
     }
-    const resultBody =
+    const lines =
       run.rolloutPath === null
-        ? null
-        : readCodexExecFinalMessage(
-            yield* readCodexExecRolloutLines(run.rolloutPath).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-            ),
+        ? []
+        : yield* readCodexExecRolloutLines(run.rolloutPath).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
           );
+    const resultBody = readCodexExecFinalMessage(lines);
     const createdAt = yield* nowIso;
     yield* emitSubagentMetadata(context, {
       callId: run.toolUseId,
@@ -7573,6 +7611,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : input.status === "stopped"
             ? "interrupted"
             : "completed",
+      ...takeCodexExecPrompt(run, lines),
       ...(resultBody ? { resultBody, resultCreatedAt: createdAt } : {}),
     });
   });

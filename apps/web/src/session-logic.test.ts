@@ -40,6 +40,7 @@ import {
   formatBackgroundWaitWord,
   isLatestTurnSettled,
   isWholeBase64,
+  formatSubagentListName,
 } from "./session-logic";
 
 function makeActivity(overrides: {
@@ -265,6 +266,31 @@ describe("deriveWorkLogEntries subagent operations", () => {
       expect.objectContaining({ id: "native-agent-started", subagentOperation: "delegation" }),
       expect.objectContaining({ id: "empty-wait", subagentOperation: "coordination" }),
     ]);
+  });
+});
+
+describe("formatSubagentListName", () => {
+  it.each([
+    [
+      "Review the last commit on this branch (run `git show HEAD`). It is a feature.\nReport bugs.",
+      "Review the last commit on this branch",
+    ],
+    // The job, however short, rather than the longer rule after it.
+    ["Fix tests.\nDo not edit production files.", "Fix tests"],
+    ["# Task\n\nContext:\nGoal: fix the login button. Then stop.", "Goal: fix the login button"],
+    [
+      "Review one commit on branch feat/faster-startup-for-everyone of a desktop chat app\nReport bugs.",
+      "Review one commit on branch feat/faster-startup-for-everyone of a desktop chat…",
+    ],
+    // How an older Codex run was launched is not its job.
+    ["codex exec -m gpt-5.6-sol < /tmp/prompt.txt", "Codex"],
+    [
+      'cat > /tmp/p.txt <<EOF\nReview it.\nEOF\ntimeout 900 codex exec "$(cat /tmp/p.txt)"',
+      "Codex",
+    ],
+    ["Check what codex exec reports", "Check what codex exec reports"],
+  ])("names an agent asked %j", (objective, name) => {
+    expect(formatSubagentListName({ label: "Codex", role: "codex", objective })).toBe(name);
   });
 });
 
