@@ -147,6 +147,8 @@ export interface ChatMessage {
   sentFrom?: MessageSentFrom | undefined;
   /** See OrchestrationMessage.pastedRanges: the parts of `text` its sender brought in. */
   pastedRanges?: MessagePastedRanges | undefined;
+  /** See OrchestrationMessage.headline: what a finished side answer came to. */
+  headline?: string | undefined;
   /** See OrchestrationMessage.trigger: why Threadlines sent it for the user. */
   trigger?: MessageTrigger | undefined;
   /** See OrchestrationMessage.notSent: it never reached the agent (a continue the user overtook, a pass refused). */
