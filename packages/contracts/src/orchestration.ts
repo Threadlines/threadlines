@@ -672,6 +672,9 @@ export type RoomReviewBasis = typeof RoomReviewBasis.Type;
 export const RoomReviewInput = Schema.Struct({
   /** Reviews started together share this id, including after a reload. */
   batchId: Schema.optional(CommandId),
+  /** What is under review, in the asking agent's few words, for the user.
+   *  The reviewer isn't given it. */
+  title: Schema.optional(TrimmedNonEmptyString),
   basis: RoomReviewBasis,
   /** The captured diff, bounded. */
   diff: Schema.String,

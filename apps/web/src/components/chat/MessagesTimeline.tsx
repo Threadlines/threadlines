@@ -1548,7 +1548,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           hasAuthorLine =
             agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
         }
-      } else if ((row.kind === "work" || row.kind === "progress") && row.agentLine?.heads) {
+      } else if (
+        (row.kind === "work" || row.kind === "progress" || row.kind === "review-group") &&
+        row.agentLine?.heads
+      ) {
         hasAuthorLine =
           row.agentLine.agent !== null ||
           resolveAgentLabel(row.agentLine.agent, row.agentLine.turnId, row.agentLine.asWritten) !==
@@ -5675,12 +5678,96 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
       <CaptionAgentName agent={agent} />
     </Fragment>
   ));
+  const toggle = () => setAgentMessageOpened(routeThreadKey, row.id, !open);
+  // An agent writes the reviewer a long brief. It is a step in the agent's
+  // line, and the brief waits inside. What you wrote yourself stays in view.
+  if (question.fromAgent) {
+    const input = question.reviewInput;
+    const about = [
+      input?.title,
+      input && input.basis.files > 0
+        ? `${input.basis.files} ${input.basis.files === 1 ? "file" : "files"}`
+        : null,
+    ].filter((part) => part != null);
+    return (
+      <div data-review-group="" className="px-1 pt-1 text-[13px] leading-5 text-muted-foreground">
+        {row.agentLine?.heads ? (
+          <AgentAuthorLine
+            agent={row.agentLine.agent}
+            turnId={row.agentLine.turnId}
+            asWritten={row.agentLine.asWritten}
+          />
+        ) : null}
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={toggle}
+          className="block w-full cursor-pointer text-left transition-colors hover:text-foreground"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate">
+              Asked{" "}
+              {agents.length === 1 ? (
+                <>{names} for a review</>
+              ) : (
+                <>
+                  <span className="review-names">{names}</span>
+                  <span className="review-count hidden">
+                    {agents.map((agent, index) =>
+                      agent.entry ? (
+                        <RoomAgentIcon
+                          key={row.members[index]!.view.sideTurnId}
+                          entry={agent.entry}
+                          className="mr-1 inline-flex size-3 align-[-2px]"
+                          iconClassName="size-3"
+                        />
+                      ) : null,
+                    )}
+                    <CaptionName>{agents.length} agents</CaptionName>
+                  </span>{" "}
+                  for reviews
+                </>
+              )}
+            </span>
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 shrink-0 text-muted-foreground", open && "rotate-90")}
+            />
+          </span>
+          {about.length > 0 && (
+            <span className="flex min-w-0 text-xs leading-[18px]" data-review-about="">
+              <span className="min-w-0 truncate">{about[0]}</span>
+              {about.length > 1 && <span className="shrink-0 whitespace-pre"> · {about[1]}</span>}
+            </span>
+          )}
+        </button>
+        {open ? (
+          <>
+            <p
+              className="mt-2 whitespace-pre-wrap wrap-anywhere"
+              data-chat-find-body=""
+              data-transcript-message-body="true"
+            >
+              {question.text}
+            </p>
+            <div className="mt-1.5">
+              <RoomReviewTag
+                request={question}
+                timestampFormat={timestampFormat}
+                label="What the reviewer got"
+              />
+            </div>
+          </>
+        ) : (
+          // Find counts the brief, and opens the row for a match in it.
+          <span hidden data-chat-find-folded="" />
+        )}
+      </div>
+    );
+  }
   return (
-    <div
-      data-review-group=""
-      className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
-    >
-      <ChatCaption className={cn("mb-0 flex-nowrap", !question.fromAgent && "justify-end")}>
+    <div data-review-group="" className="px-1 pt-1 text-right text-muted-foreground">
+      <ChatCaption className="mb-0 flex-nowrap justify-end">
         <span className="min-w-0 truncate">to {names}</span>
         <CaptionSeparator />
         <RoomReviewTag
@@ -5692,11 +5779,8 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setAgentMessageOpened(routeThreadKey, row.id, !open)}
-        className={cn(
-          "block w-full cursor-pointer text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground",
-          question.fromAgent ? "text-left" : "text-right",
-        )}
+        onClick={toggle}
+        className="block w-full cursor-pointer text-right text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground"
         data-chat-find-body=""
         data-transcript-message-body="true"
       >

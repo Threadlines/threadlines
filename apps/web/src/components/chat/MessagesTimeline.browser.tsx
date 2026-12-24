@@ -874,6 +874,7 @@ describe("MessagesTimeline", () => {
           requestKind: "review",
           reviewInput: {
             batchId: CommandId.make("batch"),
+            title: "Retry fix",
             basis: { kind: "uncommitted", files: 2, capturedAt: at(-38), truncated: false },
             diff: "+try {",
           },
@@ -994,7 +995,10 @@ describe("MessagesTimeline", () => {
     };
     const screen = await renderTimeline(timeline(0));
     try {
-      await expect.element(page.getByText(request)).toBeVisible();
+      // The brief waits inside the step. The row says what it is about.
+      const asked = () => document.querySelector("[data-review-group] button")!;
+      expect(asked().textContent).toContain("Retry fix · 2 files");
+      expect(page.getByText(request).elements()).toHaveLength(0);
       expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(0);
       await screen.rerender(timeline(1, { queued: true }));
       await expect.element(page.getByText("queued for Opus 5.5")).toBeVisible();
@@ -1009,11 +1013,8 @@ describe("MessagesTimeline", () => {
         document.querySelector<HTMLButtonElement>(
           '[data-timeline-row-id="review-arrival:side2"] button',
         )!;
-      expect(
-        document
-          .querySelector("[data-review-group] button[data-chat-find-body]")
-          ?.getAttribute("aria-expanded"),
-      ).toBe("true");
+      expect(asked().getAttribute("aria-expanded")).toBe("true");
+      await expect.element(page.getByText(request)).toBeVisible();
       expect(result().getAttribute("aria-expanded")).toBe("false");
       for (const searchFor of ["a2", "rep1"]) {
         await screen.rerender(timeline(3, { searchFor }));
@@ -3676,7 +3677,6 @@ describe("MessagesTimeline", () => {
           "Opus 5.5 to Gemini 4 Neon · wants a review",
           "Antigravity · API key · billed per use · the request",
           "Sent GPT-6.3-Astra's answer to Opus 5.5",
-          "to GPT-6.3-Astra and Gemini 4 Neon · independent review",
         ]);
         // No arrows, and nothing in a caption in the typewriter font.
         expect(captions.some((caption) => caption.textContent?.includes("→"))).toBe(false);
@@ -3691,9 +3691,9 @@ describe("MessagesTimeline", () => {
           [
             ...document.querySelectorAll(`[data-chat-caption] [data-chat-caption-agent="${name}"]`),
           ].map((agent) => agent.childElementCount === 2);
-        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true, true]);
+        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true]);
         expect(marked("Opus 5.5")).toEqual([true, true, true]);
-        expect(marked("Gemini 4 Neon")).toEqual([false, false]);
+        expect(marked("Gemini 4 Neon")).toEqual([false]);
       } finally {
         await screen.unmount();
       }

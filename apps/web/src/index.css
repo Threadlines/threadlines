@@ -3393,8 +3393,12 @@ label:has(> select#reasoning-effort) select {
   /* One line has no room for these. The open row says who asked. */
   .side-row[data-slim] .side-effort,
   .side-asker,
-  .side-who {
+  .side-who,
+  .review-names {
     display: none;
+  }
+  .review-count {
+    display: inline;
   }
   /* Stop sits beside the first of the row's two lines. */
   .side-row:not([data-slim]) .side-stop {
@@ -3404,6 +3408,50 @@ label:has(> select#reasoning-effort) select {
   }
   [data-timeline-row-kind="review-arrival"] {
     --side-middle: 17px;
+  }
+}
+/* Under the box's row while the chat waits on a review: the reviewer's last
+   note and its step. The step moves down here from the row, where a phone has
+   room for a word of it. */
+.side-peek {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.side-peek[data-open] {
+  grid-template-rows: 1fr;
+  @starting-style {
+    grid-template-rows: 0fr;
+  }
+}
+.side-note {
+  animation: side-note-in 0.2s ease-out;
+}
+@keyframes side-note-in {
+  from {
+    opacity: 0;
+  }
+}
+[data-side-box][data-peek] .side-words {
+  display: none;
+}
+/* The on-screen keyboard needs the room, so the box is one line again. */
+@media (pointer: coarse) {
+  [data-chat-composer-form]:has(:is([contenteditable="true"], textarea, input):focus) {
+    .side-peek[data-open] {
+      grid-template-rows: 0fr;
+    }
+    [data-side-box][data-peek] .side-words {
+      display: block;
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .side-peek {
+    transition: none;
+  }
+  .side-note {
+    animation: none;
   }
 }
 [data-review-stem] {
