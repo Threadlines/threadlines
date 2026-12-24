@@ -71,7 +71,6 @@ import { preloadOutsideAgentDialog } from "../components/outsideAgents/outsideAg
 import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
 import { ProviderUpdateProgress } from "../components/ProviderUpdateProgress";
 import { SourceControlToolUpdateLaunchNotification } from "../components/SourceControlToolUpdateLaunchNotification";
-import { SavedEnvironmentConnectionOverlay } from "../components/SavedEnvironmentConnectionOverlay";
 import { AppReloadingState, AppReloadNeededState } from "../components/ConnectionStatusStates";
 import {
   WebSocketConnectionCoordinator,
@@ -184,6 +183,17 @@ const BrowserHostLayerLazy = lazyWithPreload(() =>
 );
 if (isElectron) {
   void BrowserHostLayerLazy.preload();
+}
+
+// What covers the app while its computer can't be reached: the hosted app only,
+// which fetches it as it starts, beside everything else.
+const SavedEnvironmentConnectionOverlayLazy = lazyWithPreload(() =>
+  import("../components/SavedEnvironmentConnectionOverlay").then(
+    (module) => module.SavedEnvironmentConnectionOverlay,
+  ),
+);
+if (isHostedStaticApp()) {
+  void SavedEnvironmentConnectionOverlayLazy.preload();
 }
 
 // The theme library's sync across computers: after first paint, never at startup.
@@ -374,7 +384,12 @@ function RootRouteView() {
           )}
         </InboxThreadsProvider>
         {authGateState.status === "hosted-static" ? <HostedStaticServerStateBridge /> : null}
-        {authGateState.status === "hosted-static" ? <SavedEnvironmentConnectionOverlay /> : null}
+        {/* Plain Suspense: without it the app wouldn't say why nothing loads, so a failure shows. */}
+        {authGateState.status === "hosted-static" ? (
+          <Suspense fallback={null}>
+            <SavedEnvironmentConnectionOverlayLazy.Component />
+          </Suspense>
+        ) : null}
       </AnchoredToastProvider>
     </ToastProvider>
   );
