@@ -307,7 +307,10 @@ function picksBackupOf(move: UnsentHandoff | undefined, pick: ModelSelection): b
 /** The pick the chat left, for a message set to the backup that the message box shows by itself. */
 export function pickBehindBackup(
   thread: OrchestrationThread,
-  { modelSelection, scheduledTaskId }: Partial<OrchestrationQueuedFollowUp>,
+  {
+    modelSelection,
+    scheduledTaskId,
+  }: Pick<OrchestrationQueuedFollowUp, "modelSelection" | "scheduledTaskId">,
 ): ModelSelection | undefined {
   // A scheduled run goes out on its task's own account.
   if (!modelSelection || scheduledTaskId !== undefined) return undefined;
