@@ -736,6 +736,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly kind: "ask" | "review";
     readonly arrival: RequestArrival;
     readonly text: string;
+    readonly title?: string | undefined;
     readonly basis: RoomReviewBasisRequest | undefined;
     readonly abandoned: Effect.Effect<void>;
     /** A review asked of several agents: its batch, and the basis captured once for all. */
@@ -857,7 +858,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
                 detail: `The review's basis could not be captured: ${captured.failure.message}`,
               } satisfies RoomAnswerResult;
             }
-            reviewInput = captured.success;
+            reviewInput = { ...captured.success, ...reviewTitle(input.title) };
           }
           const rejected = yield* submitCommand({
             scope,
@@ -985,6 +986,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly kind: "ask" | "review";
     readonly agent: string;
     readonly text: string;
+    readonly title?: string | undefined;
     readonly basis?: RoomReviewBasisRequest | undefined;
   }): Effect.Effect<RoomAnswerResult> =>
     Effect.gen(function* () {
@@ -1012,6 +1014,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           wait: input.wait,
           arrival,
           text: input.text.trim(),
+          title: input.title,
           basis: input.basis,
           abandoned,
         }),
@@ -1030,6 +1033,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly scope: McpInvocationScope;
     readonly agents: ReadonlyArray<string>;
     readonly text: string;
+    readonly title?: string | undefined;
     readonly basis: RoomReviewBasisRequest | undefined;
   }): Effect.Effect<RoomAnswerResult> =>
     Effect.gen(function* () {
@@ -1131,7 +1135,11 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           const batchId = randomUUID();
           const batch = {
             batchId: RoomAgentBatchId.make(batchId),
-            reviewInput: { ...captured.success, batchId: CommandId.make(batchId) },
+            reviewInput: {
+              ...captured.success,
+              ...reviewTitle(input.title),
+              batchId: CommandId.make(batchId),
+            },
           };
           const recordAnalytics = deps.recordAnalytics;
           let remainingSubmissions = arrivals.length;
@@ -1602,6 +1610,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         readonly agents?: ReadonlyArray<string> | undefined;
         readonly wait?: boolean | undefined;
         readonly request: string;
+        readonly title?: string | undefined;
         readonly basis?: RoomReviewBasisRequest | undefined;
       },
     ): Effect.Effect<RoomAnswerResult> =>
@@ -1613,6 +1622,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
               wait: input.wait,
               agents: input.agents,
               text: input.request,
+              title: input.title,
               basis: input.basis,
             })
           : input.agent !== undefined
@@ -1622,12 +1632,31 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
                 wait: input.wait,
                 agent: input.agent,
                 text: input.request,
+                title: input.title,
                 basis: input.basis,
               })
             : Effect.succeed(refused("Name the agent to review in `agent`.")),
     room_hand_off: roomHandOff,
     room_available_agents: roomAvailableAgents,
     room_invite: roomInvite,
+  };
+}
+
+/** Longer than a phone's line. An agent that writes a sentence gets it cut. */
+const REVIEW_TITLE_MAX = 80;
+
+/** An agent's title for its review, on one line; nothing when it gave no words. */
+function reviewTitle(title: string | undefined): { readonly title?: string } {
+  const line = Array.from((title ?? "").replace(/\s+/g, " ").trim());
+  if (line.length === 0) return {};
+  return {
+    title:
+      line.length > REVIEW_TITLE_MAX
+        ? `${line
+            .slice(0, REVIEW_TITLE_MAX - 1)
+            .join("")
+            .trimEnd()}…`
+        : line.join(""),
   };
 }
 

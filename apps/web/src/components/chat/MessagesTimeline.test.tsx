@@ -2034,7 +2034,7 @@ describe("MessagesTimeline", () => {
       ],
     ]);
 
-    it("keeps the request tag and the result after a review ends", async () => {
+    it("keeps the request and the result after a review ends", async () => {
       const { MessagesTimeline } = await import("./MessagesTimeline");
       const { deriveSideAnswers } = await import("./sideAnswers");
       const sideTurnId = SideTurnId.make("side-review");
@@ -2075,10 +2075,9 @@ describe("MessagesTimeline", () => {
         />,
       );
 
-      expect(markup.replace(/<[^>]+>/gu, "")).toContain("to GPT-6 Astra 2");
+      expect(markup.replace(/<[^>]+>/gu, "")).toContain("Asked GPT-6 Astra 2 for a review");
       expect(markup).toContain('data-timeline-row-kind="review-arrival"');
       expect(markup).toContain("It leaks when the write fails.");
-      expect(markup).toContain("independent review");
     });
 
     it("says where an answer that outran its call goes, then sends it there in one line", async () => {

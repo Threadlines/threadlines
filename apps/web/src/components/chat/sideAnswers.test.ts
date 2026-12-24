@@ -14,11 +14,16 @@ import { describe, expect, it } from "vite-plus/test";
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
 import { findableRowBlocks } from "./chatFind/chatFindRows";
-import { deriveMessagesTimelineRows, type MessagesTimelineRow } from "./MessagesTimeline.logic";
+import {
+  deriveMessagesTimelineRows,
+  type MessagesTimelineRow,
+  waitsOnReview,
+} from "./MessagesTimeline.logic";
 import {
   deriveSideAnswers,
   foldedSideExchanges,
   sideCount,
+  sideLiveNote,
   sideLiveWords,
   sideOpen,
   sideEnding,
@@ -200,6 +205,26 @@ describe("sideLiveWords", () => {
       sideLiveWords("## Findings\n\n- **One issue** in [the picker](src/picker.ts:4)\n---\n"),
     ).toBe("Findings One issue in the picker");
     expect(sideLiveWords("")).toBe("");
+  });
+});
+
+describe("sideLiveNote", () => {
+  it("shows whole sentences from the end of the newest line, as many as fit", () => {
+    const plan = "I'll trace the headline through storage, then check the scrubber.";
+    expect(sideLiveNote(plan)).toBe(plan);
+    expect(
+      sideLiveNote(
+        `${plan}\n\nThe migration, snapshot queries, and message merges carry it through. I found a case where a stopped request can still get a headline.`,
+      ),
+    ).toBe("I found a case where a stopped request can still get a headline.");
+  });
+  it("waits for the end of a sentence still being typed", () => {
+    expect(sideLiveNote("The scrubber holds. Next I'll look at")).toBe("The scrubber holds.");
+    expect(sideLiveNote("The scrubber holds.\n\nNext I'll look at")).toBe("The scrubber holds.");
+    expect(sideLiveNote("Next I'll look at")).toBe("");
+  });
+  it("leaves out tables", () => {
+    expect(sideLiveNote("Two defects.\n\n| File | Defect |\n| --- | --- |")).toBe("Two defects.");
   });
 });
 
@@ -469,6 +494,46 @@ describe("side exchanges in the timeline", () => {
     );
   });
 
+  it("drops a finished review call that its request already shows, and keeps one turned down", () => {
+    const call = (id: string, from: number, to: number, result: object) => ({
+      id,
+      kind: "work" as const,
+      createdAt: at(from),
+      entry: {
+        id,
+        createdAt: at(from),
+        completedAt: at(to),
+        label: "Tool call",
+        tone: "tool",
+        itemType: "mcp_tool_call",
+        detail: "threadlines_room · room_review: agent=GPT-6-Astra request=Check the lock",
+        toolResult: JSON.stringify(result),
+        executionState: "completed",
+        turnId: "turn-1" as never,
+      } satisfies WorkLogEntry,
+    });
+    const steps = (sideAnswers: ReadonlyArray<SideAnswerView>) =>
+      derive(
+        [
+          userEntry,
+          call("sent", 4, 10, { outcome: "completed" }),
+          call("refused", 4, 6, { outcome: "refused", detail: "Out of quota" }),
+          call("no-request", 12, 13, { outcome: "completed" }),
+          // It ran at the same time, and its own request is not in the chat.
+          call("other", 4, 10, { outcome: "answered", requestId: "request-elsewhere" }),
+          call("named", 4, 10, { outcome: "answered", requestId: "request-side-1" }),
+        ],
+        sideAnswers,
+      ).flatMap((row) => (row.kind === "work" ? row.groupedEntries.map((entry) => entry.id) : []));
+    expect(steps([batchReview(sideTurnId, { askedBy: { participantId: null } })])).toEqual([
+      "refused",
+      "no-request",
+      "other",
+    ]);
+    // A review you asked for yourself is not the agent's call.
+    expect(steps([batchReview(sideTurnId, { askedBy: null })])).toContain("sent");
+  });
+
   it("keeps streaming text out of find and partial answers in the finished review", () => {
     const live = batchReview(sideTurnId, {
       answer: { ...answer(sideTurnId, at(6)), streaming: true },
@@ -586,11 +651,16 @@ describe("side exchanges in the timeline", () => {
     };
 
     const batch = [batchReview(sideTurnId), batchReview(SideTurnId.make("other"))];
-    expect(live([userEntry, call("review")], batch).label).toBe("Opus 5.5 is waiting for reviews");
+    expect(live([userEntry, call("review")], batch).label).toBe(
+      "Opus 5.5 is waiting for 2 reviews",
+    );
+    expect(
+      live([userEntry, call("review")], [{ ...batch[0]!, state: "answered" }, batch[1]!]).label,
+    ).toBe("Opus 5.5 is waiting for the last review");
     expect(live([userEntry], batch).label).toBe("Opus 5.5 is working");
     for (const steps of [[reading], [thinking]]) {
       expect(live([userEntry, call("review")], [review({ steps })])).toEqual({
-        label: "Opus 5.5 is waiting for reviews",
+        label: "Opus 5.5 is waiting for the review",
         thought: null,
         row: false,
       });
@@ -851,7 +921,50 @@ describe("side exchanges in the timeline", () => {
     ]);
   });
 
+  it("waits on a review past a command its agent moved on from", () => {
+    const running = (id: string, s: number, entry: Partial<WorkLogEntry>) => ({
+      ...step(id, s),
+      entry: { ...step(id, s).entry, executionState: "running" as const, ...entry },
+    });
+    const call = running("call", 6, {
+      itemType: "mcp_tool_call",
+      detail: "threadlines_room · room_review: agent=GPT-6-Astra request=Check the lock",
+    });
+    const command = running("server", 1, { itemType: "command_execution", command: "npm start" });
+    const said = {
+      id: "said",
+      kind: "message" as const,
+      createdAt: at(3),
+      message: {
+        id: MessageId.make("said"),
+        role: "assistant" as const,
+        turnId: command.entry.turnId ?? null,
+        text: "The server is up.",
+        streaming: false,
+        createdAt: at(3),
+      },
+    };
+    const waits = (timelineEntries: Parameters<typeof waitsOnReview>[0]["timelineEntries"]) =>
+      waitsOnReview({
+        timelineEntries,
+        turnId: "turn-1" as never,
+        sideAnswers: [exchange({ askedBy: { participantId: null }, kind: "review" })],
+        openAgentRequests: [],
+      });
+    expect(waits([userEntry, command, said, call])).toBe(true);
+    expect(waits([userEntry, said, { ...command, createdAt: at(5) }, call])).toBe(false);
+  });
+
   describe("on agents' lines", () => {
+    it("names the agent whose first step is to ask for a review", () => {
+      const asked = derive(
+        [userEntry, step("edit", 20)],
+        [batchReview(sideTurnId, { askedBy: { participantId: null } })],
+      );
+      expect(lines(asked)[layout(asked).indexOf("review-group:round-1")]).toBe("start own named");
+      expect(lines(asked).filter((line) => line?.includes("named"))).toHaveLength(1);
+    });
+
     const lines = (rows: ReadonlyArray<MessagesTimelineRow>) =>
       rows.map((row) =>
         row.agentLine

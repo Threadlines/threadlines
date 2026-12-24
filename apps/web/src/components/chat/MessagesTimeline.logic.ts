@@ -44,7 +44,6 @@ import {
   liveActivityLabel,
   liveThoughtText,
   OPEN_TAIL_LINES,
-  threadlinesRoomToolOf,
 } from "./activitySteps";
 import type { AgentCheck } from "./agentChecks.logic";
 import { standingCheckResults, unfinishedCheckRuns, type CheckResult } from "./checkScope";
@@ -53,6 +52,8 @@ import {
   isSideRow,
   placeSideExchanges,
   planSideExchanges,
+  repeatsReviewRequest,
+  sideAnswerAwaitedBy,
   sideExchangeBreaks,
   sideLive,
   type SideAnswerView,
@@ -475,6 +476,34 @@ function settleSupersededRunningCommandEntry(
   return { ...entry, executionState: "completed", unfinished: "running" };
 }
 
+/**
+ * Whether the working agent's only running step is a review it waits on, so
+ * the reviewers have the chat to themselves. The working row says the same
+ * ("Opus 5.6 is waiting for the review").
+ */
+export function waitsOnReview(input: {
+  readonly timelineEntries: ReadonlyArray<TimelineEntry>;
+  readonly turnId: TurnId | null;
+  readonly sideAnswers: ReadonlyArray<SideAnswerView>;
+  readonly openAgentRequests: ReadonlyArray<OrchestrationAgentRequest> | undefined;
+}): boolean {
+  const superseded = inferSupersededRunningCommandEntryIds(input.timelineEntries);
+  const running = input.timelineEntries.flatMap((timelineEntry) =>
+    timelineEntry.kind === "work" &&
+    timelineEntry.entry.executionState === "running" &&
+    !superseded.has(timelineEntry.entry.id) &&
+    (timelineEntry.entry.turnId ?? input.turnId) === input.turnId &&
+    activityStepFromWorkLogEntry(timelineEntry.entry) !== null
+      ? [timelineEntry.entry]
+      : [],
+  );
+  if (running.length !== 1) return false;
+  const requests = new Map(
+    input.openAgentRequests?.map((request) => [request.requestMessageId, request]),
+  );
+  return sideAnswerAwaitedBy(running[0]!, input.sideAnswers, requests)?.kind === "review";
+}
+
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
   const lastAssistantMessageIdByResponseKey = new Map<string, string>();
   let nullTurnResponseIndex = 0;
@@ -837,6 +866,9 @@ function deriveRows(
           return;
         }
         if (settled.providerLifecyclePhase) {
+          return;
+        }
+        if (repeatsReviewRequest(settled, sidePlans)) {
           return;
         }
         (isAgentLifecycleEntry(entry) ? agentAnchorEntries : groupedEntries).push(settled);
@@ -1681,6 +1713,10 @@ function placeAgentLines(
     if (row.kind === "progress") {
       return row.participantId;
     }
+    // Asking for a review is a step of the agent that asked, and can be its first.
+    if (row.kind === "review-group") {
+      return row.members[0]!.view.askedBy?.participantId;
+    }
     if (isSideRow(row) || !isAgentRow(row)) {
       return undefined;
     }
@@ -1893,7 +1929,10 @@ function placeAgentLines(
                 ? row.message.fromAgent.participantId
                 : agent,
         turnId: sideTurnId === undefined ? turnId : null,
-        heads: sideTurnId === undefined ? index === first : headsAnswer.has(index),
+        heads:
+          sideTurnId === undefined || row.kind === "review-group"
+            ? index === first
+            : headsAnswer.has(index),
         nested: nested.get(index) ?? null,
         echoesAnswer: false,
         asWritten:
@@ -2404,20 +2443,20 @@ function resolveLiveAnchor(
       : null;
   // The box already names each reviewer's step. The tail belongs
   // to the main agent, including while it waits for the whole batch.
-  const grouped = sidePlans.some(
-    (plan) =>
-      plan.reviewGroup &&
-      (waitedOn
-        ? plan.view === waitedOn
-        : plan.view.state === "answering" || plan.view.state === "stopping"),
-  );
+  const grouped = sidePlans.find(
+    (plan) => plan.reviewGroup && (waitedOn ? plan.view === waitedOn : sideLive(plan.view)),
+  )?.reviewGroup;
   if (grouped && (waitedOn || running.length === 0)) {
     const agent = roomAgentNames?.get(roomAgentKey(input.workingParticipantId ?? null));
+    const batch = sidePlans.filter((plan) => plan.reviewGroup === grouped);
+    const left = batch.filter((plan) => sideLive(plan.view)).length;
+    const reviews =
+      left > 1 ? `${left} reviews` : batch.length > 1 ? "the last review" : "the review";
     return {
       label: waitedOn
         ? agent
-          ? `${agent} is waiting for reviews`
-          : "Waiting for reviews"
+          ? `${agent} is waiting for ${reviews}`
+          : `Waiting for ${reviews}`
         : agent
           ? `${agent} is working`
           : label,
@@ -2438,33 +2477,6 @@ function resolveLiveAnchor(
     label: liveActivityLabel(running.map(({ step }) => step)) ?? label,
     thought,
   };
-}
-
-/**
- * The side answer a running `room_ask` or `room_review` call waits on: one
- * an agent asked for, of the call's kind, still being written, whose call
- * has not stopped waiting for it. For a batch the first active member
- * identifies the group. Detached calls deliver a message instead.
- */
-function sideAnswerAwaitedBy(
-  call: WorkLogEntry,
-  sideAnswers: ReadonlyArray<SideAnswerView> | undefined,
-  openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest> | undefined,
-): SideAnswerView | null {
-  const tool = threadlinesRoomToolOf(call);
-  if (tool !== "room_ask" && tool !== "room_review") {
-    return null;
-  }
-  const kind = tool === "room_review" ? "review" : "ask";
-  return (
-    sideAnswers?.find(
-      (view) =>
-        view.askedBy !== null &&
-        view.kind === kind &&
-        (view.state === "answering" || view.state === "stopping") &&
-        openAgentRequestByMessageId?.get(view.question.id)?.replyAsMessage !== true,
-    ) ?? null
-  );
 }
 
 /** The newest words of the thought running right now, when the newest step in
@@ -3518,8 +3530,10 @@ function estimateRowContentHeight(
     case "command-request":
       // Header, reason, the command's lines, the folder line and the buttons.
       return 150 + 20 * Math.min(row.request.command.split("\n").length, 12);
-    case "review-group":
-      return 40 + (row.members[0]!.view.question.text.length * 7 > contentWidth ? 40 : 20);
+    case "review-group": {
+      const { fromAgent, text } = row.members[0]!.view.question;
+      return fromAgent ? 42 : 40 + (text.length * 7 > contentWidth ? 40 : 20);
+    }
     case "review-arrival": {
       // Open, a line under the row says why it ended (ReviewArrival).
       const { view } = row;
