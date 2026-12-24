@@ -2491,6 +2491,65 @@ describe("decider rooms", () => {
         expect(Exit.isFailure(await decide(revert, model))).toBe(true);
       });
 
+      describe("on a third account, after a move to a backup failed", () => {
+        const on = (login: string) => ({
+          instanceId: ProviderInstanceId.make(login),
+          model: "fable-5-1",
+        });
+        const [first, third, backup] = [on("claude-first"), on("claude-third"), on("codex")];
+        /** A goal took the chat to the third account, and its agent is at work there. */
+        const movedAway = () =>
+          readModel({
+            participants: [],
+            modelSelection: third,
+            sentModels: { primary: backup },
+            session: { ...working(), providerInstanceId: third.instanceId },
+            messages: [
+              {
+                id: MessageId.make("moved"),
+                role: "user",
+                text: "go on",
+                turnId: null,
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+                agentModels: {
+                  primary: {
+                    modelSelection: backup,
+                    automaticSwitchFrom: first.instanceId,
+                    automaticSwitchFromModel: first,
+                    nameIndex: 1,
+                  },
+                },
+              },
+            ],
+          });
+
+        it("ends the move when the user accepts a teammate", async () => {
+          const ask = invite({ suggestion: "teammate" });
+          const asked = await apply(movedAway(), await decideEvents(ask, movedAway()));
+
+          const joined = await decideEvents(respond(ask.requestId, "teammate"), asked);
+
+          const thread = threadOf(await apply(asked, joined));
+          expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([third, third]);
+        });
+
+        it("ends the move when a teammate joins without asking", async () => {
+          const joined = await decideEvents(invite({ autoChoice: "teammate" }), movedAway());
+
+          const thread = threadOf(await apply(movedAway(), joined));
+          expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([third, third]);
+        });
+
+        it("leaves the move open for a guest that only reviews", async () => {
+          const reviews = await decideEvents(invite({ autoChoice: "review" }), movedAway());
+
+          const thread = threadOf(await apply(movedAway(), reviews));
+          expect(thread.sentModels?.primary).toEqual(backup);
+        });
+      });
+
       it("lets the user accept an invite while its agent still reviews, and starts it when that review settles", async () => {
         let model = plainThread();
         const secondGuestId = ThreadParticipantId.make("7e6f5a4b-3c2d-4e1f-8a9b-0c1d2e3f4a5b");

@@ -147,23 +147,30 @@ export function usageBinding(
   };
 }
 
-/** The user's waiting messages for the logins `from` accepts, now picked for `modelSelection`. */
-export function redirectWaiting(
-  thread: OrchestrationThread,
-  from: (login: ProviderInstanceId) => boolean,
-  modelSelection: ModelSelection,
-): readonly OrchestrationQueuedFollowUp[] {
+type PickedFollowUp = OrchestrationQueuedFollowUp & { readonly modelSelection: ModelSelection };
+
+/** The user's waiting messages that go out on a pick of their own. */
+function pickedWaiting(thread: OrchestrationThread): readonly PickedFollowUp[] {
   // Agents' messages run on the chat's model, and scheduled runs on their task's.
-  return (thread.queuedFollowUps ?? [])
-    .filter(
-      (queued) =>
-        queued.modelSelection !== undefined &&
-        queued.participantId == null &&
-        queued.scheduledTaskId === undefined &&
-        !isAgentOrigin(queued) &&
-        from(queued.modelSelection.instanceId),
-    )
-    .map((queued) => ({ ...queued, modelSelection }));
+  return (thread.queuedFollowUps ?? []).filter(
+    (queued): queued is PickedFollowUp =>
+      queued.modelSelection !== undefined &&
+      queued.participantId == null &&
+      queued.scheduledTaskId === undefined &&
+      !isAgentOrigin(queued),
+  );
+}
+
+/** The messages an unfinished move has wait for `backup`, back on the user's own picks. */
+export function returnWaiting(
+  thread: OrchestrationThread,
+  backup: ProviderInstanceId | undefined,
+): readonly OrchestrationQueuedFollowUp[] {
+  return pickedWaiting(thread).flatMap(({ automaticSwitchFromModel: own, ...queued }) =>
+    own && own.instanceId !== backup && queued.modelSelection.instanceId === backup
+      ? [{ ...queued, modelSelection: own }]
+      : [],
+  );
 }
 
 /** A listed backup keeps no history of the chat, so it starts from a recap of it. */
@@ -186,7 +193,16 @@ function handoffRoute(
       handoff: true,
     },
     leaves,
-    redirected: redirectWaiting(thread, left, modelSelection),
+    redirected: pickedWaiting(thread).flatMap((queued) => {
+      const waitsFor = queued.modelSelection;
+      const own = queued.automaticSwitchFromModel ?? waitsFor;
+      if (left(waitsFor.instanceId) || left(own.instanceId))
+        return { ...queued, modelSelection, automaticSwitchFromModel: own };
+      // One the user picked this backup for is marked too, so that calling the move off leaves it.
+      return waitsFor.instanceId === modelSelection.instanceId
+        ? { ...queued, automaticSwitchFromModel: own }
+        : [];
+    }),
   };
 }
 
@@ -200,17 +216,27 @@ export interface UnsentHandoff {
   readonly wentElsewhere: boolean;
 }
 
-/** The user's sent messages, without waiting or cancelled ones. */
-function sentByUser(thread: OrchestrationThread): readonly OrchestrationMessage[] {
+/** The sent messages that decide where the chat goes, without waiting or cancelled ones. */
+function steeringMessages(thread: OrchestrationThread): readonly OrchestrationMessage[] {
   const queued = new Set((thread.queuedFollowUps ?? []).map(({ messageId }) => messageId));
   return thread.messages.filter(
     (message) =>
       message.role === "user" &&
       message.participantId == null &&
       message.requestOutcome !== "cancelled" &&
+      // Another agent's message goes wherever the chat is going, unless it made the move itself.
+      // A thread's request is routed like the user's own message.
+      (!isAgentOrigin(message) ||
+        message.fromThread?.kind === "request" ||
+        movedFrom(message) !== undefined) &&
       !isTurnAside(message) &&
       !queued.has(message.id),
   );
+}
+
+/** The pick that `message` left for a backup, if it made the chat move to one. */
+function movedFrom(message: OrchestrationMessage): ModelSelection | undefined {
+  return message.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
 }
 
 /** The move to a backup that `message` made, until the backup takes it. */
@@ -221,6 +247,9 @@ function handoffOf(
   const stamp = message?.agentModels?.[roomAgentKey(null)];
   // One a move brought names logins of the computer it left.
   if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
+  // Adding an agent ends an unfinished move, so in a room the backup has the chat. The latest
+  // turn and session there may be an added agent's.
+  if (isRoomThread(thread)) return undefined;
   const backup = stamp.modelSelection;
   const leaves = stamp.automaticSwitchFromModel;
   // A turn since the move means the backup has the message, or the chat went on elsewhere.
@@ -235,15 +264,13 @@ function handoffOf(
 
 /** The chat's move to a backup, when its latest message made one the backup hasn't taken. */
 export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
-  return handoffOf(thread, sentByUser(thread).at(-1));
+  return handoffOf(thread, steeringMessages(thread).at(-1));
 }
 
 /** The move whose backup is up and never got its message, so that its session holds nothing. */
 function unusedBackup(thread: OrchestrationThread): UnsentHandoff | undefined {
   // A later message for another account may have failed too, and left this session in place.
-  const move = sentByUser(thread).findLast(
-    (message) => message.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel !== undefined,
-  );
+  const move = steeringMessages(thread).findLast((message) => movedFrom(message) !== undefined);
   const unsent = handoffOf(thread, move);
   const bound = thread.session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
   return bound === unsent?.backup.instanceId ? unsent : undefined;
@@ -264,14 +291,60 @@ function leavesUnusedBackup(
 }
 
 /** The move the chat is still on, whose message the backup has yet to take. */
-function standingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+export function standingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
   const handoff = unsentHandoff(thread);
   // A move already called off gave the chat its account back.
-  return handoff?.message.notSent !== true &&
-    sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
+  return sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
     ? handoff
     : undefined;
 }
+
+/** Whether `pick` is the backup of `move`, on the model the move chose. */
+function picksBackupOf(move: UnsentHandoff | undefined, pick: ModelSelection): boolean {
+  return pick.instanceId === move?.backup.instanceId && pick.model === move.backup.model;
+}
+
+/** The pick the chat left, for a message set to the backup that the message box shows by itself. */
+export function pickBehindBackup(
+  thread: OrchestrationThread,
+  { modelSelection, scheduledTaskId }: Partial<OrchestrationQueuedFollowUp>,
+): ModelSelection | undefined {
+  // A scheduled run goes out on its task's own account.
+  if (!modelSelection || scheduledTaskId !== undefined) return undefined;
+  const move = standingHandoff(thread);
+  return move && !move.wentElsewhere && picksBackupOf(move, modelSelection)
+    ? move.leaves
+    : undefined;
+}
+
+/** What a waiting message goes out on: the backup a move took it to, or the user's own pick. */
+export const waitingPick = Effect.fn("waitingPick")(function* (
+  thread: OrchestrationThread,
+  { modelSelection, automaticSwitchFromModel: own }: OrchestrationQueuedFollowUp,
+): Effect.fn.Return<ModelSelection | undefined> {
+  if (!modelSelection || !own) return modelSelection;
+  const move = standingHandoff(thread);
+  if (move && !move.wentElsewhere) {
+    // It goes on with an unfinished move only where the send checks the backup again.
+    return ownsSlot(thread, thread.session) && move.backup.instanceId === modelSelection.instanceId
+      ? modelSelection
+      : own;
+  }
+  const sent = sentAgentModel(thread, null).instanceId;
+  // The session can be an added agent's, or that of a backup which never got its message.
+  const ownSession = thread.session?.participantId == null && !unusedBackup(thread);
+  const current = (ownSession ? thread.session?.providerInstanceId : undefined) ?? sent;
+  const snapshot = yield* yield* UsageRouting;
+  // The chat may have changed accounts since, and still be with the same provider.
+  const withChat = ({ instanceId }: ModelSelection) =>
+    instanceId === current ||
+    (snapshot !== null &&
+      "providers" in snapshot &&
+      sharedHistoryBetween(snapshot.providers, current, instanceId));
+  return !withChat(own) && withChat(modelSelection)
+    ? { ...modelSelection, instanceId: current }
+    : own;
+});
 
 /** A move to a backup that is still being prepared, so Stop can call it off. */
 export function preparingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
@@ -355,6 +428,18 @@ function hasOpenGoal(thread: OrchestrationThread): boolean {
   return thread.goal !== null && thread.goal.status !== "complete";
 }
 
+/** Checks the backup a new goal would start on while the chat's move there is unfinished. */
+export const checkGoalStart = Effect.fn("checkGoalStart")(function* (
+  thread: OrchestrationThread,
+  commandType: OrchestrationCommand["type"],
+): Effect.fn.Return<void, OrchestrationCommandInvariantError> {
+  const move = standingHandoff(thread);
+  // Once the chat went on elsewhere, the backup is the user's own pick.
+  if (!move || move.wentElsewhere || hasOpenGoal(thread)) return;
+  if (picksBackupOf(move, thread.modelSelection))
+    yield* routeHandoffRetry(thread, move, commandType);
+});
+
 type TurnStart = Extract<OrchestrationCommand, { readonly type: "thread.turn.start" }>;
 
 /** The limit notice addresses the agent that stopped, even if the composer moved on. */
@@ -436,11 +521,24 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
         detail: "Choose a backup account for this agent in the usage limit notice.",
       });
     }
-  } else if (
-    command.participantId != null ||
-    command.fromOutside ||
-    command.scheduledTaskId ||
-    (command.fromThread && command.fromThread.kind !== "request")
+  } else if (command.participantId != null || command.scheduledTaskId) return undefined;
+  const fromAgent = isAgentOrigin(command);
+  // Another agent's message runs on the account the chat is set to.
+  const pick =
+    command.modelSelection ?? (fromAgent ? thread.modelSelection : sentAgentModel(thread, null));
+  const move = standingHandoff(thread);
+  // The message box shows the backup before it has a message, so one sent to it goes on with the move.
+  // Another model there is the user's own pick. So is the backup itself once the chat went on
+  // elsewhere. A message without a pick of the user's never reaches the backup unchecked.
+  const ownPick = command.modelSelection !== undefined && !fromAgent;
+  const continuesMove =
+    command.trigger !== "accountSwitch" &&
+    (!ownPick || (!move?.wentElsewhere && ownsSlot(thread, thread.session))) &&
+    picksBackupOf(move, pick);
+  // Other agents' messages otherwise stay on the chat's account. A child's first request is routed.
+  if (
+    !continuesMove &&
+    (command.fromOutside || (command.fromThread && command.fromThread.kind !== "request"))
   )
     return undefined;
   // The sweeper already chose a target. Keep its exclusion list intact and
@@ -487,25 +585,14 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
         : {}),
     };
   }
-  const pick = command.modelSelection ?? sentAgentModel(thread, null);
-  const move = standingHandoff(thread);
-  // The message box shows the backup before it has a message, so one sent to it goes on with the move.
-  // Another model there is the user's own pick. So is the backup itself once the chat went on
-  // elsewhere, but a message without a pick must not reach it unchecked. Nor must a waiting one,
-  // which the move may have picked the backup for.
-  const continuesMove =
-    command.trigger !== "accountSwitch" &&
-    !(move?.wentElsewhere && command.modelSelection && !draining) &&
-    ownsSlot(thread, thread.session) &&
-    pick.instanceId === move?.backup.instanceId &&
-    pick.model === move.backup.model;
-  const route = continuesMove
-    ? {
-        ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type)),
-        switched: true,
-        leaves: move.leaves,
-      }
-    : yield* routeUsageSelection(thread, pick, command.type, command);
+  const route =
+    move && continuesMove
+      ? {
+          ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type)),
+          switched: true,
+          leaves: move.leaves,
+        }
+      : yield* routeUsageSelection(thread, pick, command.type, command);
   // A queued message may have just superseded a starting continuation.
   // Direct starts must never replace an active account under a running turn.
   const state = thread.session?.status;

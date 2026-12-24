@@ -58,8 +58,8 @@ earlier work can be lost. The transcript marks the message **Automatic switch to
 
 The recap goes to the backup's provider, which may be a different company. It has the thread's
 recent messages word for word, a short log of the agent's steps (commands, edits, searches and
-other tools) with some command output, and up to eight attached files. Older messages that
-don't fit are left out.
+other tools) with some command output, the path of the folder it works in, and up to eight
+attached files. Older messages that don't fit are left out.
 
 - **Which threads move.** Only a thread on an account you listed as a backup or chose under
   **Switch accounts automatically**. An account in the second list also moves a thread before
@@ -78,13 +78,18 @@ don't fit are left out.
 - **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
   added as backups.
 - **It stays there.** Messages already waiting for the account the thread leaves, or for one it
-  could have switched to, go to the backup too. A thread doesn't return to its first provider
-  when that provider's limit resets. List that provider too if threads may go back when the
-  backup runs out.
+  could have switched to, go to the backup too. If the thread leaves the backup's provider
+  before the backup takes it, they go to the account you picked for them. A thread doesn't
+  return to its first provider when that provider's limit resets. List that provider too if
+  threads may go back when the backup runs out.
 
 Rooms, scheduled runs and threads with an unfinished goal stay on their provider. So does a
-thread that is busy, such as one with an open approval. If messages are waiting when a limit
-stops a turn, the thread doesn't move by itself, to a backup or to another account.
+thread that is busy, such as one with an open approval. A move the backup hasn't taken yet
+ends when you add an agent or revert, and when a scheduled run starts. The thread then goes
+back to the account it left. Sending a message on another account ends the move too. If
+messages are waiting when a limit stops a turn, the thread doesn't move right then, to a
+backup or to another account. It can still move when you send something or **Continue at
+reset** comes due.
 
 ## When a turn hits a limit
 

@@ -593,7 +593,7 @@ const newestTurnFor = (
 
 /** What thread_wait says of a followed message that left the queue unsent. */
 const TAKEN_BACK =
-  "Your message was taken back before it was sent: the user pressed Stop or removed it, its turn didn't finish, or you may no longer send there. Read the thread, then send again if it still makes sense.";
+  "Your message was taken back before it was sent: the user pressed Stop or removed it, its turn didn't finish, the account had no usage left, or you may no longer send there. Read the thread, then send again if it still makes sense.";
 
 /**
  * Whether `messageId` never reached the agent: it left the queue unsent (so

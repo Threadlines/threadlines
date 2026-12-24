@@ -4707,6 +4707,76 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: backup });
       });
 
+      it("takes back an outside agent's message the backup has no room for", async () => {
+        const providers = [reading(primary), reading(alternate.instanceId), backupReading()];
+        const agent = {
+          connectionId: OutsideAgentConnectionId.make("connection"),
+          name: "Grok Bot",
+          access: "work",
+          maxRuntimeMode: "full-access",
+        } as const;
+        const harness = await createHarness({
+          serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
+          getProviders: () => providers,
+          outsideConnections: {
+            authenticate: () => Effect.succeed(null),
+            grant: () => Effect.succeed({ ...agent, projectIds: null }),
+          },
+        });
+        const chat = { threadId: ThreadId.make("thread-1"), createdAt: "2026-01-01T00:00:02.000Z" };
+        const dispatch = (command: OrchestrationCommand) =>
+          Effect.runPromise(harness.engine.dispatch(command));
+        await startTurn(harness, "first");
+        await harness.drain();
+        const session = { ...(await projectedSession(harness))!, updatedAt: chat.createdAt };
+        const turnId = asTurnId("turn-first");
+        const setSession = (status: "running" | "ready", activeTurnId: TurnId | null) =>
+          dispatch({
+            ...chat,
+            type: "thread.session.set",
+            commandId: CommandId.make(status),
+            session: { ...session, status, activeTurnId },
+          });
+        await setSession("running", turnId);
+        await setSession("ready", null);
+        await dispatch({
+          ...chat,
+          type: "thread.turn.complete",
+          commandId: CommandId.make("complete"),
+          turnId,
+          state: "completed",
+          completedAt: chat.createdAt,
+        });
+        providers.splice(0, 2, reading(primary, 100), reading(alternate.instanceId, 100));
+        const release = holdNextStart(harness);
+        await startTurn(harness, "moves", { createdAt: "2026-01-01T00:00:03.000Z" });
+        await waitFor(() => harness.startSession.mock.calls.length === 2);
+        // The backup fills up while it starts, so nothing may go to it.
+        providers[2] = backupReading(100);
+        await dispatch({
+          ...chat,
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("outside"),
+          turnId,
+          message: {
+            messageId: asMessageId("outside"),
+            role: "user",
+            text: "Check the build",
+            attachments: [],
+          },
+          delivery: "queue",
+          fromOutside: agent,
+        });
+
+        release();
+        await harness.drain();
+
+        const thread = (await harness.readModel()).threads.find(({ id }) => id === chat.threadId);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(thread?.modelSelection).toEqual(backup);
+        expect(thread?.queuedFollowUps).toEqual([]);
+      });
+
       it("never starts without the recap", async () => {
         const { harness, fire } = await pendingHandoff(() => true);
 
@@ -5493,6 +5563,132 @@ describe("ProviderCommandReactor", () => {
       expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
         threadId,
         input: "Run after cap clears",
+      });
+    });
+
+    it("retries a child's report for the backup while a move to another computer waits", async () => {
+      const threadId = ThreadId.make("thread-1");
+      const child = ThreadId.make("child");
+      const createdAt = new Date().toISOString();
+      const providers = [reading(primary), reading(alternate.instanceId), backupReading()];
+      const changes = await Effect.runPromise(Queue.unbounded<readonly ServerProvider[]>());
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
+        getProviders: () => providers,
+        providerChanges: Stream.fromQueue(changes),
+      });
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      const chat = async () =>
+        (await harness.readModel()).threads.find(({ id }) => id === threadId)!;
+      await startTurn(harness, "first");
+      await harness.drain();
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("first-ends"),
+        threadId,
+        session: { ...(await projectedSession(harness))!, status: "ready", activeTurnId: null },
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-child"),
+        threadId: child,
+        projectId: asProjectId("project-1"),
+        title: "Watch CI",
+        modelSelection: createModelSelection(primary, alternate.model),
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        parentThreadId: threadId,
+        attachedToParent: true,
+        createdAt,
+      });
+      const childTurn = asTurnId("child-turn");
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("child-works"),
+        threadId: child,
+        turnStartedBy: { provider: true },
+        session: {
+          threadId: child,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: childTurn,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      });
+      // The chat moves to the backup, which can't start.
+      providers.splice(0, 2, reading(primary, 100), reading(alternate.instanceId, 100));
+      harness.startSession.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "claudeAgent",
+            method: "thread.turn.start",
+            detail: "spawn failed in test harness",
+          }),
+        ),
+      );
+      await startTurn(harness, "moves", { createdAt: new Date().toISOString() });
+      await harness.drain();
+      // The backup fills up, so the user's own message waits, and goes with the chat.
+      providers[2] = backupReading(100);
+      await dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("waits"),
+        threadId,
+        turnId: asTurnId("turn-first"),
+        delivery: "queue",
+        message: {
+          messageId: asMessageId("waits"),
+          role: "user",
+          text: "Then the changelog",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+      await harness.drain();
+      await dispatch({
+        type: "thread.move.queue",
+        commandId: CommandId.make("move-computer"),
+        threadId,
+        requestId: ThreadMoveRequestId.make("move-computer"),
+        target: { environmentId: EnvironmentId.make("laptop"), label: "Laptop" },
+        agent: createModelSelection(primary, alternate.model),
+        mode: "when-done",
+        requestedBy: { kind: "user" },
+        targetTakes: { threadState: true, families: true },
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.child-report.settle",
+        commandId: CommandId.make("child-reports"),
+        threadId: child,
+        owed: { turnId: childTurn },
+        turnId: childTurn,
+        text: "CI is green.",
+        createdAt,
+      });
+      await harness.drain();
+      const report = MessageId.make(`child-report:report:${child}:${childTurn}`);
+      expect((await chat()).queuedFollowUps?.map(({ messageId }) => messageId)).toEqual([
+        "waits",
+        report,
+      ]);
+
+      providers[2] = backupReading();
+      await Effect.runPromise(Queue.offer(changes, providers));
+
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        messageId: report,
+        modelSelection: backup,
       });
     });
   });
@@ -13622,6 +13818,39 @@ describe("ProviderCommandReactor", () => {
       await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
       await waitFor(() => harness.sendTurn.mock.calls.length === 1);
       expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ messageId });
+    });
+
+    it("keeps the user's own pick for a message a backup's turn couldn't take", async () => {
+      const harness = await createHarness({ activeTurnSteering: "unsupported" });
+      const messageId = asMessageId("carried-to-backup");
+      const queued = { threadId, messageId, createdAt: "2026-01-01T00:00:02.000Z" };
+      const own = createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-opus-4-8");
+      await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...queued,
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("carry"),
+          turnId,
+          message: { messageId, role: "user", text: "and then this", attachments: [] },
+          delivery: "queue",
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5-codex"),
+          automaticSwitchFromModel: own,
+        }),
+      );
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...queued,
+          type: "thread.follow-up.send-now",
+          commandId: CommandId.make("send-now"),
+        }),
+      );
+      await harness.drain();
+
+      const thread = await readThread(harness);
+      expect(harness.steerTurn).not.toHaveBeenCalled();
+      expect(thread?.queuedFollowUps).toMatchObject([{ messageId, automaticSwitchFromModel: own }]);
     });
 
     it("steers the running turn with the user's typed words marked as theirs", async () => {

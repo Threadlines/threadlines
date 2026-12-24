@@ -2967,6 +2967,8 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
   attachments: Schema.Array(ChatAttachment),
   skills: Schema.optional(ChatSkillReferenceList),
   modelSelection: Schema.optional(ModelSelection),
+  /** The user's own pick, kept while a switch to a backup has this message wait for the backup. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /** In a room, the agent the message is for. Absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   /**
@@ -4843,6 +4845,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
   }),
   delivery: Schema.optional(FollowUpDelivery),
   modelSelection: Schema.optional(ModelSelection),
+  /** Server only: see OrchestrationQueuedFollowUp.automaticSwitchFromModel. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /**
    * In a room, the agent the message is for. A message for an agent that is
    * not the one working can not steer; it waits in the queue for it.
@@ -8092,6 +8096,8 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
    */
   fromQueue: Schema.optional(Schema.Literal(true)),
   modelSelection: Schema.optional(ModelSelection),
+  /** See OrchestrationQueuedFollowUp.automaticSwitchFromModel. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   runtimeMode: Schema.optional(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
   createdAt: IsoDateTime,

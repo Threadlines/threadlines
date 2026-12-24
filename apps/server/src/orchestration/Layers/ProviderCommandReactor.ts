@@ -709,6 +709,12 @@ const moveDrainHead = (
     ? (thread.queuedFollowUps ?? []).find((entry) => drainsWhileMoveWaits(thread, entry))
     : undefined;
 
+/** The queued message that may go out now, also while a move to another computer waits. */
+const nextToSend = (
+  thread: Pick<OrchestrationThread, "pendingMove" | "move" | "queuedFollowUps" | "parentThreadId">,
+): OrchestrationQueuedFollowUp | undefined =>
+  queueWaitsForMove(thread) ? moveDrainHead(thread) : nextQueuedFollowUp(thread);
+
 const decodeFellBackPayload = Schema.decodeUnknownOption(ThreadNativeSessionFellBackPayload);
 
 /** A carried session fell back, and its refused message couldn't go again on its own. */
@@ -6667,6 +6673,9 @@ const make = Effect.gen(function* () {
           ...(event.payload.modelSelection !== undefined
             ? { modelSelection: event.payload.modelSelection }
             : {}),
+          ...(event.payload.automaticSwitchFromModel !== undefined
+            ? { automaticSwitchFromModel: event.payload.automaticSwitchFromModel }
+            : {}),
           ...(event.payload.runtimeMode !== undefined
             ? { runtimeMode: event.payload.runtimeMode }
             : {}),
@@ -9817,11 +9826,7 @@ const make = Effect.gen(function* () {
     if (turnFinished && thread !== undefined && !waitsForMove) {
       yield* giveGoalAfterMove(thread, event.occurredAt);
     }
-    const next = thread
-      ? waitsForMove
-        ? moveDrainHead(thread)
-        : nextQueuedFollowUp(thread)
-      : undefined;
+    const next = thread ? nextToSend(thread) : undefined;
     if (!thread || !next) {
       return;
     }
@@ -11785,7 +11790,7 @@ const make = Effect.gen(function* () {
       if (usageBlockedQueueThreads.size === 0) return;
       for (const threadId of Array.from(usageBlockedQueueThreads)) {
         const thread = yield* resolveThread(threadId);
-        const next = thread ? nextQueuedFollowUp(thread) : undefined;
+        const next = thread ? nextToSend(thread) : undefined;
         const session = thread?.session ?? null;
         if (!thread || !next) {
           usageBlockedQueueThreads.delete(threadId);
