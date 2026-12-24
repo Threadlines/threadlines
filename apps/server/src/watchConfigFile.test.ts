@@ -101,6 +101,41 @@ describe("watchConfigFile", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("on Windows reports a config file that was removed while no watch was attached", () =>
+    Effect.gen(function* () {
+      const exists = yield* Ref.make(true);
+      const { reports } = yield* watchOnWindows({
+        exists: Ref.get(exists),
+        attach: Effect.fail(accessDenied),
+      });
+      yield* TestClock.adjust("10 seconds");
+      const before = yield* Ref.get(reports);
+
+      yield* Ref.set(exists, false);
+      yield* TestClock.adjust("10 seconds");
+
+      assert.deepStrictEqual([before, yield* Ref.get(reports)], [0, 1]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("waits for the watch to attach before it reports a change it may have missed", () =>
+    Effect.gen(function* () {
+      const exists = yield* Ref.make(false);
+      const { reports } = yield* watchOnWindows({
+        exists: Ref.get(exists),
+        attach: Effect.sleep("1 minute"),
+      });
+      yield* TestClock.adjust("10 seconds");
+      yield* Ref.set(exists, true);
+
+      yield* TestClock.adjust("30 seconds");
+      const whileAttaching = yield* Ref.get(reports);
+      yield* TestClock.adjust("1 minute");
+
+      assert.deepStrictEqual([whileAttaching, yield* Ref.get(reports)], [0, 1]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live("still notices an edit after the config file has been replaced", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

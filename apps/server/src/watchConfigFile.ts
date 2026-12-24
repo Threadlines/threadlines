@@ -30,16 +30,16 @@ export const watchConfigFile = Effect.fnUntraced(function* <R>(
   // the file only compares names, and still follows a replaced file there.
   // Elsewhere a file watch is lost with the replaced file, so the directory it is.
   const watchesFile = platform === "win32";
-  // Set while no watch is attached, when a change can go unseen.
+  // Set once a watch has ended or its file was missing, when a change can go unseen.
   let mayHaveMissedChange = false;
 
   const watchUntilItEnds = Effect.gen(function* () {
     // A file watch can't start before its file exists.
-    if (watchesFile) {
-      while (!(yield* fs.exists(filePath))) {
-        mayHaveMissedChange = true;
-        yield* Effect.sleep(RETRY_DELAY);
-      }
+    if (watchesFile && !(yield* fs.exists(filePath))) {
+      // The last watch may have ended before it could report the removal.
+      if (mayHaveMissedChange) yield* onChange;
+      mayHaveMissedChange = true;
+      while (!(yield* fs.exists(filePath))) yield* Effect.sleep(RETRY_DELAY);
     }
 
     // Reported only once the watch is attached, so no edit falls in between.
