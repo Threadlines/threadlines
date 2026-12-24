@@ -11,9 +11,7 @@ import {
   createRootRouteWithContext,
   type ErrorComponentProps,
   type MakeRouteMatchUnion,
-  useLocation,
   useMatches,
-  useNavigate,
   useRouter,
 } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
@@ -126,7 +124,6 @@ import {
   type AppState,
   isThreadOnPrimaryEnvironment,
   selectBootstrapCompleteForActiveEnvironment,
-  selectIsFirstChat,
   selectRunningSidebarThreadsAcrossEnvironments,
   useStore,
 } from "../store";
@@ -164,9 +161,7 @@ import {
 import { hasHostedPairingRouteIntent, isHostedStaticApp } from "../hostedPairing";
 import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { isLaunchVisitConsumed } from "../launchVisit";
-import { composerDraftHasUserContent, DraftId, useComposerDraftStore } from "../composerDraftStore";
-import { useFirstRunSetupDismissalStore } from "../components/setup/firstRunGate";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import {
   isStaleBuildError,
@@ -1016,12 +1011,7 @@ function WhatsNewNotice() {
 
 function EventRouter() {
   const setActiveEnvironmentId = useStore((store) => store.setActiveEnvironmentId);
-  const navigate = useNavigate();
-  const { handleNewThread } = useNewThreadHandler();
-  const pathname = useLocation({ select: (loc) => loc.pathname });
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
-  const readPathname = useEffectEvent(() => pathname);
-  const handledBootstrapThreadIdRef = useRef<string | null>(null);
   const seenServerConfigUpdateIdRef = useRef(getServerConfigUpdatedNotification()?.id ?? 0);
   const disposedRef = useRef(false);
   const serverConfig = useServerConfig();
@@ -1047,7 +1037,7 @@ function EventRouter() {
         return;
       }
 
-      if (!payload.bootstrapProjectId || !payload.bootstrapThreadId) {
+      if (!payload.bootstrapProjectId) {
         return;
       }
       const bootstrapEnvironmentState =
@@ -1065,38 +1055,6 @@ function EventRouter() {
           scopeProjectRef(payload.environment.environmentId, payload.bootstrapProjectId),
         );
       useUiStateStore.getState().setProjectExpanded(bootstrapProjectKey, true);
-
-      if (readPathname() !== "/") {
-        return;
-      }
-      if (handledBootstrapThreadIdRef.current === payload.bootstrapThreadId) {
-        return;
-      }
-      // Before the first message, a new chat in the folder instead: it has the
-      // suggestions and starts on an agent that is ready, which the server's
-      // empty thread doesn't. Setup, when it is still to come, opens its own.
-      const environmentId = payload.environment.environmentId;
-      if (
-        selectIsFirstChat(useStore.getState(), environmentId) &&
-        useFirstRunSetupDismissalStore.getState().dismissedKeys.has(environmentId) &&
-        !composerDraftHasUserContent(
-          useComposerDraftStore
-            .getState()
-            .getComposerDraft(scopeThreadRef(environmentId, payload.bootstrapThreadId)),
-        )
-      ) {
-        await handleNewThread(scopeProjectRef(environmentId, payload.bootstrapProjectId), {
-          replace: true,
-          focusComposer: false,
-        });
-      } else {
-        await navigate({
-          to: "/$environmentId/$threadId",
-          params: { environmentId, threadId: payload.bootstrapThreadId },
-          replace: true,
-        });
-      }
-      handledBootstrapThreadIdRef.current = payload.bootstrapThreadId;
     })().catch(() => undefined);
   });
 

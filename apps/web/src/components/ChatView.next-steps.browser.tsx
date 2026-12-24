@@ -428,11 +428,7 @@ describe("ChatView (full app): a new install's next steps", () => {
         snapshot: yesterdaysSnapshot(),
         waitForBootstrap: false,
         configureFixture: (next) => {
-          const {
-            bootstrapThreadId: _thread,
-            bootstrapProjectId: _project,
-            ...welcome
-          } = next.welcome;
+          const { bootstrapProjectId: _project, ...welcome } = next.welcome;
           next.welcome = welcome;
           configureFixture?.(next);
         },

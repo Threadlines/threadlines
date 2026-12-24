@@ -86,7 +86,7 @@ export function useNoAgentReady(): boolean {
 
 /**
  * Sends a first run to setup from any empty surface it lands on: home, an
- * empty project draft, or an empty thread (the server opens one for the
+ * empty project draft, or an empty thread (servers used to make one for the
  * folder Threadlines was started from). Conversations, General Chat, and
  * every page outside the chat layout are left alone. Mounted once, in the
  * chat layout.

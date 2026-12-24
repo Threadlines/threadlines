@@ -399,13 +399,6 @@ export interface ProjectionSnapshotQueryShape {
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**
-   * Read the earliest active thread for a project.
-   */
-  readonly getFirstActiveThreadIdByProjectId: (
-    projectId: ProjectId,
-  ) => Effect.Effect<Option.Option<ThreadId>, ProjectionRepositoryError>;
-
-  /**
    * Read the checkpoint context needed to resolve a single thread diff.
    */
   readonly getThreadCheckpointContext: (

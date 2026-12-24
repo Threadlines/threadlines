@@ -674,7 +674,6 @@ function buildFixture(snapshot: OrchestrationReadModel): TestFixture {
       cwd: "/repo/project",
       projectName: "Project",
       bootstrapProjectId: PROJECT_ID,
-      bootstrapThreadId: THREAD_ID,
     },
   };
 }
