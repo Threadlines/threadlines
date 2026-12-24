@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   ProjectId,
   type CiFailure,
+  type DesktopBridge,
   type EnvironmentApi,
   type ExecutionEnvironmentDescriptor,
   type IssueListResult,
@@ -154,6 +155,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await cleanup();
+  Reflect.deleteProperty(window, "desktopBridge");
   __resetEnvironmentApiOverridesForTests();
   resetSavedEnvironmentRuntimeStoreForTests();
   resetAppAtomRegistryForTests();
@@ -198,6 +200,48 @@ describe("NavigationRail and SidebarDestinationRow", () => {
     expect(issuesListMock).not.toHaveBeenCalled();
     const issuesBtn = document.querySelector('[data-testid="rail-issues"]')!;
     expect(issuesBtn.querySelector('[data-testid="rail-needs-you-badge"]')).toBeNull();
+  });
+
+  it("puts the update button above Settings once the desktop app says it can update", async () => {
+    seedEnvironment(vi.fn());
+    await waitForProductionStyles();
+    window.desktopBridge = {
+      getUpdateState: vi.fn().mockResolvedValue({
+        enabled: true,
+        status: "downloaded",
+        channel: "latest",
+        currentVersion: "0.8.1",
+        availableVersion: "0.8.2",
+        downloadedVersion: "0.8.2",
+      }),
+      onUpdateState: () => () => {},
+    } as unknown as DesktopBridge;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rootRoute = createRootRoute({
+      component: () => (
+        <SidebarProvider defaultOpen>
+          <NavigationRail />
+        </SidebarProvider>
+      ),
+    });
+    const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([indexRoute]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+    await render(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    const update = page.getByTestId("rail-update");
+    await expect.element(update).toHaveAccessibleName(/^Update to v0\.8\.2/);
+    expect(update.element().nextElementSibling).toBe(page.getByTestId("rail-settings").element());
   });
 
   it("wraps all 10 phone destinations cleanly within 288px without overlapping, each name inside its button", async () => {

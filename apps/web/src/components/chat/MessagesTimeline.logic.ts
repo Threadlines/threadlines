@@ -3175,8 +3175,8 @@ const MAX_COLLAPSED_USER_MESSAGE_LENGTH = 600;
 /**
  * How a message row is drawn (TimelineRowContent): the agent's own answer, a
  * message from another thread or from an agent outside Threadlines, the
- * user's message, an agent's invite or side reply, or a message one room
- * agent wrote to another. Null draws nothing. Find in chat reads the same
+ * line a restart leaves, the user's message, an agent's invite or side reply,
+ * or a message one room agent wrote to another. Null draws nothing. Find in chat reads the same
  * choice to know what text the row shows.
  */
 export type TimelineMessageView =
@@ -3185,6 +3185,8 @@ export type TimelineMessageView =
   | "outside-message"
   /** Threadlines wrote it for the agent when the thread moved (ChatMessage.afterMove). */
   | "after-move"
+  /** Threadlines had the agent pick its work back up after a restart. */
+  | "restart"
   | "user"
   | "invite"
   | "side-answer-reply"
@@ -3193,7 +3195,14 @@ export type TimelineMessageView =
 export function timelineMessageView(
   message: Pick<
     ChatMessage,
-    "role" | "fromThread" | "fromOutside" | "fromAgent" | "requestKind" | "requestId" | "afterMove"
+    | "role"
+    | "fromThread"
+    | "fromOutside"
+    | "fromAgent"
+    | "requestKind"
+    | "requestId"
+    | "afterMove"
+    | "trigger"
   >,
   sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean },
 ): TimelineMessageView | null {
@@ -3202,7 +3211,9 @@ export function timelineMessageView(
   if (message.fromThread !== undefined) return "thread-message";
   if (message.fromOutside !== undefined) return "outside-message";
   if (message.afterMove === true) return "after-move";
-  if (message.fromAgent === undefined) return "user";
+  if (message.fromAgent === undefined) {
+    return message.trigger === "serverRestart" ? "restart" : "user";
+  }
   if (message.requestKind === "invite") return "invite";
   if (
     message.requestKind === "reply" &&
@@ -3293,6 +3304,32 @@ const MOVED_IN_ROW_ESTIMATED_PX = 34;
 /** Each line under it: what came along, and each thing that didn't. */
 const MOVED_IN_LINE_PX = 18;
 
+/** A restart's line, closed (RestartTimelineRow): 18px and the row's 16px bottom padding. */
+const RESTART_ROW_ESTIMATED_PX = 34;
+
+/**
+ * What the line a restart leaves in the chat says: the agent picked its work
+ * back up at `time`, or why it didn't. `failed`: that turn failed, and may
+ * never have reached the agent.
+ */
+export function restartLine(
+  message: Pick<ChatMessage, "notSent" | "agentModels">,
+  time: string,
+  failed = false,
+): string {
+  const primary = message.agentModels?.primary;
+  if (message.notSent) {
+    // A switch with a reset fallback can fail while it is being prepared.
+    return primary?.resetAfterSwitch !== undefined
+      ? "Threadlines restarted, account switch skipped, nothing sent"
+      : "Threadlines restarted, not picked back up because you wrote first";
+  }
+  if (failed) return "Threadlines restarted, tried to pick back up";
+  return primary?.automaticSwitchFrom !== undefined
+    ? `Threadlines restarted, picked back up on another account at ${time}`
+    : `Threadlines restarted, picked back up at ${time}`;
+}
+
 /**
  * What came along with a thread that moved here, as the line under its
  * boundary says it: "Its goal · 2 queued messages · auto-fix for #212".
@@ -3381,6 +3418,9 @@ function estimateRowContentHeight(
         return foldsAgentMessage(row.message.text)
           ? 28 + TEXT_LINE_PX
           : 28 + estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 24));
+      }
+      if (row.message.role === "user" && row.message.trigger === "serverRestart") {
+        return RESTART_ROW_ESTIMATED_PX;
       }
       if (row.message.role === "user") {
         const text = deriveDisplayedUserMessageState(row.message.text, {

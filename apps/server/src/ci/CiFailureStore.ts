@@ -1,5 +1,5 @@
 /**
- * What the failure alerts remember across restarts (migrations 144 and 147): the
+ * What the failure alerts remember across restarts (migrations 144 and 148): the
  * streams of runs being followed, the last complete look at each repository,
  * and the user's switches. Read once, then kept in memory; every change is in
  * SQLite before anyone sees it.

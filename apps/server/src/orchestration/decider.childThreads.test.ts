@@ -2667,6 +2667,98 @@ describe("decider child reports", () => {
     ).toBeNull();
   });
 
+  it("moves the parent's request and the report owed onto the turn that continues after a restart", async () => {
+    const answering = TurnId.make("child-turn-1");
+    const restart = (
+      id: string,
+      cut: { readonly turnId: TurnId; readonly turnMessageId: MessageId | null },
+      extra: { readonly turnMessageAssumed?: true } = {},
+    ): Extract<OrchestrationCommand, { type: "thread.restart.continue" }> => ({
+      type: "thread.restart.continue",
+      commandId: CommandId.make(`restart-${id}`),
+      threadId: CHILD,
+      ...cut,
+      ...extra,
+      participantId: null,
+      waitingOnUser: false,
+      continueAfterRestart: true,
+      messageId: MessageId.make(id),
+      activityId: EventId.make(`note-${id}`),
+      createdAt: at(60),
+    });
+    const cutOff = (current: OrchestrationReadModel): OrchestrationReadModel => ({
+      ...current,
+      threads: current.threads.map((entry) =>
+        entry.id === CHILD
+          ? {
+              ...entry,
+              session: session(CHILD, { status: "interrupted", activeTurnId: null }),
+              latestTurn: null,
+            }
+          : entry,
+      ),
+    });
+    const requestOf = (current: OrchestrationReadModel) =>
+      threadIn(current, PARENT).childRequests.open[0];
+
+    const working = await run(await familyWithRunningChild(), {
+      ...providerTurn("child-turn-1", at(5)),
+      turnStartedBy: { messageId: CHILD_MESSAGE, turnId: answering },
+    });
+    expect(requestOf(working.model)).toMatchObject({ answeringTurnId: answering });
+
+    const cut = { turnId: answering, turnMessageId: CHILD_MESSAGE };
+    const continued = await run(cutOff(working.model), restart("continue-1", cut));
+    // The request goes on under the new turn, so nothing else is reported.
+    expect(requestOf(continued.model)).toMatchObject({
+      status: "running",
+      childMessageId: "continue-1",
+    });
+    expect(requestOf(continued.model)?.answeringTurnId).toBeUndefined();
+    expect(owesOf(continued.events)).toEqual([null]);
+    expect(threadIn(continued.model, CHILD).messages.at(-1)).toMatchObject({
+      id: "continue-1",
+      trigger: "serverRestart",
+    });
+
+    // The turn running may have been one the provider began by itself, so a
+    // start that was only still pending never stands for the request.
+    const assumed = await run(
+      cutOff(working.model),
+      restart(
+        "continue-assumed",
+        { turnId: TurnId.make("check-back"), turnMessageId: CHILD_MESSAGE },
+        { turnMessageAssumed: true },
+      ),
+    );
+    expect(assumed.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+
+    // A child's own thread reported to it: the report its cut turn owed its
+    // parent is owed by the continue, once.
+    const woken = await run(
+      await answeredFamily(),
+      turnStart("woken", {
+        fromThread: {
+          threadId: ThreadId.make("grandchild"),
+          requestId: ChildRequestId.make("g"),
+          kind: "report",
+        },
+      }),
+    );
+    const reporting = TurnId.make("child-turn-2");
+    const wokenRunning = await run(woken.model, {
+      ...providerTurn("child-turn-2"),
+      turnStartedBy: { messageId: MessageId.make("woken"), turnId: reporting },
+    });
+    const resumed = await run(
+      cutOff(wokenRunning.model),
+      restart("continue-2", { turnId: reporting, turnMessageId: MessageId.make("woken") }),
+    );
+    expect(threadIn(resumed.model, CHILD).childRequests.owedReports).toMatchObject([
+      { messageId: "continue-2" },
+    ]);
+  });
+
   it("delivers a report into the parent once, for the agent that started the child", async () => {
     const family = await answeredFamily();
     const checkBack = await run(family, providerTurn("child-turn-2"));

@@ -2190,7 +2190,7 @@ const ROWS = [
     parent: "threads.keepingGoing",
     title: "Continue after a restart",
     about:
-      "When Threadlines quits, updates or crashes while an agent works on something you asked for, the agent picks it back up when Threadlines starts again.",
+      "When Threadlines quits, updates or crashes, agents pick your work back up on the next start. This includes threads an agent started.",
     keywords: ["restart", "quit", "update", "crash", "resume", "interrupted"],
     value: onOff((settings) => settings.continueAfterRestart),
     widensAgents: true,
