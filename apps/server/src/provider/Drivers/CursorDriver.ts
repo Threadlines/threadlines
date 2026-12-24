@@ -35,7 +35,10 @@ import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextG
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import { mapCursorSdkModelsToServerModels } from "../cursorSdk/CursorSdkModels.ts";
 import { cursorSdkInstancePaths, cursorSdkToolsDir } from "../cursorSdk/CursorSdkPaths.ts";
-import type { CursorSdkModelListItem } from "../cursorSdk/CursorSdkProtocol.ts";
+import type {
+  CursorSdkAuthStatusResult,
+  CursorSdkModelListItem,
+} from "../cursorSdk/CursorSdkProtocol.ts";
 import {
   CURSOR_SDK_PACKAGE_NAME,
   CURSOR_SDK_PINNED_VERSION,
@@ -113,6 +116,26 @@ export const cursorPresentation = (version: string | undefined): ServerProviderP
       ? ["approval-required", "auto", "full-access"]
       : ["auto", "full-access"],
 });
+
+/**
+ * What Settings shows for the sign-in. The account's email goes in `email`,
+ * which stays hidden until clicked; the label is printed wherever the agent
+ * is listed, so it only says what kind of sign-in this is.
+ */
+export function cursorAuth(
+  status: Pick<CursorSdkAuthStatusResult, "source" | "email">,
+): ServerProviderAuth {
+  if (status.source === "instanceEnv" || status.source === "processEnv") {
+    return { status: "authenticated", type: "apiKey", label: "API key" };
+  }
+  const email = status.email?.trim();
+  return {
+    status: "authenticated",
+    type: "oauth",
+    label: `${DISPLAY_NAME} account`,
+    ...(email ? { email } : {}),
+  };
+}
 
 const NO_MAINTENANCE: ProviderMaintenanceCapabilities = {
   provider: CURSOR_DRIVER_KIND,
@@ -516,16 +539,6 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               liveServerModels = mapCursorSdkModelsToServerModels(liveCatalog);
             }
 
-            const auth: ServerProviderAuth = {
-              status: "authenticated",
-              ...(authStatus.source === "instanceEnv" || authStatus.source === "processEnv"
-                ? { type: "apiKey" as const, label: "API key" }
-                : {
-                    type: "oauth" as const,
-                    ...(authStatus.email ? { label: authStatus.email } : {}),
-                  }),
-            };
-
             const customModels: ReadonlyArray<ServerProviderModel> = settings.customModels
               .map((raw) => raw.trim())
               .filter(
@@ -554,7 +567,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                     installed: true,
                     version: installedVersion,
                     status: ready || liveServerModels.length > 0 ? "ready" : "warning",
-                    auth,
+                    auth: cursorAuth(authStatus),
                     ...(modelsResult._tag === "Failure"
                       ? {
                           message: `Signed in, but could not refresh models: ${modelsResult.failure.message}`,
