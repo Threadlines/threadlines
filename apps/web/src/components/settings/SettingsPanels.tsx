@@ -102,6 +102,7 @@ import {
 import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
+import { restartsWhen, useWaitingRestart } from "../desktop/waitingRestart";
 import {
   recordGitHubStarEvent,
   THREADLINES_GITHUB_URL,
@@ -332,6 +333,7 @@ function DesktopVersionRow() {
     disabled: updateButtonDisabled,
     run: runUpdateAction,
   } = useDesktopUpdateAction();
+  const waiting = useWaitingRestart();
 
   const buttonTooltip = updateState ? getDesktopUpdateButtonTooltip(updateState) : null;
 
@@ -345,9 +347,11 @@ function DesktopVersionRow() {
     actionLabel[updateAction] ?? statusLabel[updateState?.status ?? ""] ?? "Check for Updates";
   const description = (
     <>
-      {updateAction === "download" || updateAction === "install"
-        ? "Update available."
-        : "Current version of the application."}{" "}
+      {updateAction === "install" && waiting
+        ? `Restarts to update ${restartsWhen(waiting)}.`
+        : updateAction === "download" || updateAction === "install"
+          ? "Update available."
+          : "Current version of the application."}{" "}
       <WhatsNewLink />
     </>
   );

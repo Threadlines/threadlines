@@ -62,6 +62,7 @@ export function restartBlockers(input: {
     | "title"
     | "session"
     | "voiceActive"
+    | "verificationStatus"
     | "sideTurns"
     | "sideTurn"
     | "latestTurn"
@@ -104,6 +105,7 @@ export function restartBlockers(input: {
       thread.latestTurn?.state === "running" ||
       (thread.queuedFollowUps?.length ?? 0) > 0 ||
       thread.voiceActive ||
+      thread.verificationStatus === "running" ||
       thread.sideTurn ||
       thread.sideTurns?.length
     ) {
@@ -375,7 +377,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
           isFleetUpdateError(error) ? error : failed("Couldn't reach the desktop updater."),
       });
 
-    const inspect = (desktop: FleetDesktopStatus | null) =>
+    const inspect = (desktop: FleetDesktopStatus | null, stopTerminals = false) =>
       Effect.gen(function* () {
         if (!terminals.restartBlockerCount)
           return {
@@ -393,7 +395,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
           downloadedAt,
           scheduled: active.scheduled,
           incoming: active.incoming,
-          terminals: yield* terminals.restartBlockerCount,
+          terminals: stopTerminals ? 0 : yield* terminals.restartBlockerCount,
           updating: (yield* registry.getProviders).some(
             (provider) =>
               provider.updateState?.status === "queued" ||
@@ -411,11 +413,11 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
         ),
       );
 
-    const inspectIdle = (desktop: FleetDesktopStatus | null) =>
+    const inspectIdle = (desktop: FleetDesktopStatus | null, stopTerminals = false) =>
       Effect.gen(function* () {
         const revision = restartAdmission.idleRevision();
         const criticalRevision = restartAdmission.criticalIdleRevision();
-        const work = yield* inspect(desktop);
+        const work = yield* inspect(desktop, stopTerminals);
         const criticalChanged =
           criticalRevision === null || criticalRevision !== restartAdmission.criticalIdleRevision();
         if (criticalChanged && !work.hardBlockers.length) {
@@ -491,9 +493,10 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
         }
         let stopping = false;
         return yield* Effect.gen(function* () {
-          const { blockers, hardBlockers, failedMoves } = yield* inspect(desktop).pipe(
-            Effect.interruptible,
-          );
+          const { blockers, hardBlockers, failedMoves } = yield* inspect(
+            desktop,
+            job?.stopTerminals,
+          ).pipe(Effect.interruptible);
           if (job && (blockers.length || failedMoves.length)) {
             job.quiet(null);
             return desktop;
@@ -671,7 +674,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
             }
             if (!agentCommand || current !== agentCommand) return job.finish("changed");
           }
-          const work = yield* inspectIdle(desktop);
+          const work = yield* inspectIdle(desktop, job.stopTerminals);
           const revision = restartAdmission.idleRevision();
           const waitingFor = work.failedMoves.length
             ? "an unfinished move"
