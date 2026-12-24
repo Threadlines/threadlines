@@ -203,6 +203,7 @@ const WINDOW_TOKENS = [
   "sidebar-border",
   "sidebar-accent",
   "sidebar-accent-foreground",
+  "agent-line",
   "secondary",
   "secondary-foreground",
   "muted-foreground",
@@ -480,38 +481,14 @@ export function heroFontFiles(): Map<string, Uint8Array<ArrayBuffer>> {
   return files;
 }
 
-/**
- * Default's dark as this site draws it. The app's own is a neutral grey, which
- * looks washed out on the page's blue-black, so the drawing takes the page's
- * ink: the same steps from ground to card, deeper and a little blue.
- */
-const PAGE_DARK: ThemeTokens = {
-  ...BUILTIN_THEME_TOKENS.dark,
-  background: "#0f1218",
-  "surface-solid": "#0f1218",
-  frame: "#151922",
-  rail: "#12151d",
-  sidebar: "#12151d",
-  card: "#181c26",
-  popover: "#1b202b",
-  foreground: "#eef0f4",
-  "card-foreground": "#eef0f4",
-  "sidebar-foreground": "#eef0f4",
-  "sidebar-accent-foreground": "#eef0f4",
-  "secondary-foreground": "#eef0f4",
-  "muted-foreground": "#99a1b0",
-  placeholder: "#7a8291",
-  "sidebar-accent": "rgb(160 180 255 / 0.1)",
-  secondary: "rgb(160 180 255 / 0.09)",
-  "sidebar-border": "rgb(190 205 255 / 0.11)",
-  border: "rgb(190 205 255 / 0.13)",
-};
-
 const tokenCss = (tokens: ThemeTokens, dark?: ThemeTokens) =>
   WINDOW_TOKENS.map(
     (name) =>
       `--hw-${name}:${dark && dark[name] !== tokens[name] ? `light-dark(${tokens[name]},${dark[name]})` : tokens[name]};`,
   ).join("");
+
+/** Default, in the app's own light and dark, exactly as it ships. */
+const DEFAULT_TOKEN_CSS = tokenCss(BUILTIN_THEME_TOKENS.light, BUILTIN_THEME_TOKENS.dark);
 
 /**
  * The window's colors and fonts for every theme, and which theme's words
@@ -541,10 +518,7 @@ export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
             ? "dark"
             : null;
       const scheme = theme.base ? `color-scheme:${theme.base};` : "";
-      const tokens =
-        theme.base === null
-          ? tokenCss(BUILTIN_THEME_TOKENS.light, PAGE_DARK)
-          : tokenCss(theme.tokens);
+      const tokens = theme.base === null ? DEFAULT_TOKEN_CSS : tokenCss(theme.tokens);
       // `.hw-tokens`: the window's own pieces that sit outside it (the strip, the ports).
       const window = `${on} :is(.hw, .hw-tokens)`;
       const words = `${on} .hw-for[data-for="${theme.id}"]`;
@@ -560,7 +534,7 @@ export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
   const stacks = `--hw-sans:${SANS_FALLBACK};--hw-mono:${MONO_FALLBACK};`;
   // As specific as a theme's rule, and after it.
   const panels = "html .nt-feats .hw-tokens";
-  const plain = `:is(.hw-plain, ${panels}){${tokenCss(BUILTIN_THEME_TOKENS.light, PAGE_DARK)}${stacks}}\n${panels} > *{color-scheme:inherit;}`;
+  const plain = `:is(.hw-plain, ${panels}){${DEFAULT_TOKEN_CSS}${stacks}}\n${panels} > *{color-scheme:inherit;}`;
   return [...faces, rules, plain].join("\n");
 }
 
