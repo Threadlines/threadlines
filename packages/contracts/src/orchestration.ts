@@ -1585,6 +1585,16 @@ export const OrchestrationMessage = Schema.Struct({
   composer: Schema.optional(MessageComposer),
   /** See MessagePastedRanges. */
   pastedRanges: Schema.optional(MessagePastedRanges),
+  /**
+   * What a finished side answer came to, as one line of plain words: the
+   * first words of the last part it wrote. An agent that says what it is
+   * about to do, works and then answers writes all of it into one message, so
+   * the message's own first line is often a plan. Set when the answer
+   * completes, and empty when its last part has no such line (only a table).
+   * Absent on every other message, on an answer that didn't finish, and on
+   * ones from before it was kept.
+   */
+  headline: Schema.optional(Schema.String),
   /** See MessageSentFrom. Written with the message and kept. */
   sentFrom: Schema.optional(MessageSentFrom),
   /**
@@ -5703,6 +5713,8 @@ const ThreadMessageAssistantCompleteCommand = Schema.Struct({
   /** True only when the authoritative provider turn (or imported historical
    * turn) has settled. Completing one live assistant segment is non-terminal. */
   completesTurn: Schema.Boolean,
+  /** See OrchestrationMessage.headline. */
+  headline: Schema.optional(Schema.String),
   createdAt: IsoDateTime,
 });
 
@@ -7957,6 +7969,8 @@ export const ThreadMessageSentPayload = Schema.Struct({
   trigger: Schema.optional(MessageTrigger),
   /** See OrchestrationMessage.agentModels. Only the write that creates the message counts. */
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
+  /** See OrchestrationMessage.headline. */
+  headline: Schema.optional(Schema.String),
   turnId: Schema.NullOr(TurnId),
   streaming: Schema.Boolean,
   /** See OrchestrationMessage.imported. */

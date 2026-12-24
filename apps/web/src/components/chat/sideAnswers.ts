@@ -6,7 +6,11 @@ import {
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
-import { reviewToolFailure } from "@threadlines/shared/sideTurns";
+import {
+  answerHeadline,
+  plainMarkdownLine,
+  reviewToolFailure,
+} from "@threadlines/shared/sideTurns";
 
 import type { RoomAgentNames } from "../../rooms";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
@@ -202,16 +206,24 @@ export function sideStatus(view: SideAnswerView): string | null {
           : null;
 }
 
-/** One line of Markdown as plain words. */
-const plainLine = (line: string) =>
-  line
-    .replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
-    .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
-    .trim();
+/** What the answer came to, or its first words when that wasn't kept. */
+const sideHeadline = (view: SideAnswerView) =>
+  view.answer?.headline ?? answerHeadline(view.answer?.text ?? "");
 
 export function sideResult(view: SideAnswerView) {
-  const text = plainLine(view.answer?.text.trim().split("\n", 1)[0] ?? "");
-  return [sideStatus(view), text].filter(Boolean).join(" · ") || "Ended";
+  return [sideStatus(view), sideHeadline(view)].filter(Boolean).join(" · ") || "Ended";
+}
+
+/**
+ * The words of a finished exchange's row: how it ended, then what it came to.
+ * A clean answer names its ending too. One from before headlines were kept
+ * shows its first words, which are often the plan the agent opened with
+ * ("I'll compare the two") and on their own read as work still going on.
+ */
+export function sideEnding(view: SideAnswerView): { status: string; text: string } {
+  const clean =
+    view.state !== "answered" ? "Ended" : view.kind === "review" ? "Reviewed" : "Answered";
+  return { status: sideStatus(view) ?? clean, text: sideHeadline(view) };
 }
 
 /** Fewer characters than this and the sentence before comes along. */
@@ -230,7 +242,7 @@ export function sideLiveWords(text: string): string {
     text.length > LIVE_WORDS_MAX ? text.slice(-LIVE_WORDS_MAX).replace(/^\S*\s+/u, "") : text;
   const sentences = recent
     .split("\n")
-    .map(plainLine)
+    .map(plainMarkdownLine)
     .filter((line) => /[\p{L}\d]/u.test(line))
     .flatMap((line) => line.split(/(?<=[.!?])\s+/));
   let words = "";

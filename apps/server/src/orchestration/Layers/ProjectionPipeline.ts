@@ -1888,6 +1888,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             ...(event.payload.pastedRanges !== undefined
               ? { pastedRanges: event.payload.pastedRanges }
               : {}),
+            ...(event.payload.headline !== undefined ? { headline: event.payload.headline } : {}),
             ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
             ...(event.payload.trigger !== undefined ? { trigger: event.payload.trigger } : {}),
             ...(event.payload.notSent === true ? { notSent: true as const } : {}),
