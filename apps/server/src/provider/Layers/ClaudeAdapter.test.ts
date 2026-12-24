@@ -13683,28 +13683,22 @@ describe("ClaudeAdapterLive", () => {
               "Pass -m",
             );
 
-            // Foreground Bash calls exceeding the 10-minute foreground ceiling are denied,
+            // A foreground wait past 10 minutes is shortened, without approving the command,
             // while run_in_background: true keeps the 24-day ceiling for dev servers.
             const hugeForegroundTimeout = (yield* Effect.promise(() =>
               bashEntry!.hooks[0]!(
                 {
                   tool_name: "Bash",
-                  tool_input: { command: "sleep 3600", timeout: 3_600_000 },
+                  tool_input: { command: "pnpm test", timeout: 3_600_000, description: "Test" },
                 } as never,
                 undefined,
                 { signal: new AbortController().signal },
               ),
-            )) as {
-              hookSpecificOutput?: {
-                permissionDecision?: string;
-                permissionDecisionReason?: string;
-              };
-            };
-            assert.equal(hugeForegroundTimeout.hookSpecificOutput?.permissionDecision, "deny");
-            assert.include(
-              hugeForegroundTimeout.hookSpecificOutput?.permissionDecisionReason ?? "",
-              "run_in_background: true",
-            );
+            )) as { hookSpecificOutput?: unknown };
+            assert.deepEqual(hugeForegroundTimeout.hookSpecificOutput, {
+              hookEventName: "PreToolUse",
+              updatedInput: { command: "pnpm test", timeout: 600_000, description: "Test" },
+            });
 
             const backgroundDevServer = (yield* Effect.promise(() =>
               bashEntry!.hooks[0]!(
@@ -13779,6 +13773,23 @@ describe("ClaudeAdapterLive", () => {
           });
         yield* start("dev", { command: "pnpm dev", run_in_background: true });
         yield* start("tests", { command: "pnpm test", timeout: LIMIT_MS });
+        /** Commands too short to be reported as tasks. */
+        const quickCommands = (count: number) =>
+          Effect.promise(() =>
+            Promise.all(
+              Array.from({ length: count }, (_, index) =>
+                allow(
+                  {
+                    tool_name: "Bash",
+                    tool_use_id: `call-quick-${index}`,
+                    tool_input: { command: "git status" },
+                  } as never,
+                  undefined,
+                  { signal: new AbortController().signal },
+                ),
+              ),
+            ),
+          );
         const move = emit({
           subtype: "task_updated",
           task_id: "tests",
@@ -13797,7 +13808,7 @@ describe("ClaudeAdapterLive", () => {
           assert.notEqual(sent.shouldQuery, false);
           return sent.text ?? "";
         });
-        return { move, pass, note };
+        return { move, pass, note, quickCommands };
       });
 
     it.effect("gives a command that moved to the background an hour, then tells the agent", () => {
@@ -13883,8 +13894,33 @@ describe("ClaudeAdapterLive", () => {
       );
     });
 
-    it.effect("stops a command that never left the foreground shortly after its own limit", () => {
+    it.effect("moves a command Claude Code left in the foreground, then gives it an hour", () => {
       const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { move, pass, quickCommands } = yield* runningCommands(harness);
+        yield* quickCommands(200);
+        yield* pass(LIMIT_MS + 29_000);
+        assert.deepEqual(harness.query.backgroundTasksCalls, []);
+
+        yield* pass("1 second");
+        assert.deepEqual(harness.query.backgroundTasksCalls, ["call-tests"]);
+        // Claude Code's report of the move arrives after its answer.
+        yield* move;
+        yield* pass("59 minutes");
+        assert.deepEqual(harness.query.stopTaskCalls, []);
+
+        yield* pass("1 minute");
+        assert.deepEqual(harness.query.stopTaskCalls, ["tests"]);
+        assert.deepEqual(harness.query.backgroundTasksCalls, ["call-tests"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("stops a command that can't be moved shortly after its own limit", () => {
+      const harness = makeHarness({ environment });
+      Object.assign(harness.query, { backgroundTasks: async () => false });
       return Effect.gen(function* () {
         const { pass, note } = yield* runningCommands(harness);
         yield* pass(LIMIT_MS + 29_000);

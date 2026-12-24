@@ -3568,9 +3568,13 @@ const MINIMUM_CLAUDE_APPEND_ONLY_VERSION = "2.1.226";
 /** How long a `/goal` command waits for the CLI's answer. Sent with
  *  priority "now", it is answered within moments even mid-turn. */
 const CLAUDE_GOAL_REPLY_TIMEOUT = Duration.seconds(30);
-/** How far past its limit a foreground command may run before Threadlines stops
- *  it. Claude Code moves it to the background at the limit; this leaves it time to. */
+/** How far past its limit a foreground command may run before Threadlines moves
+ *  it to the background. Claude Code does that itself at the limit, except for a
+ *  Code Mode command that names no timeout; this leaves it time to. */
 const CLAUDE_FOREGROUND_BASH_GRACE_MS = 30_000;
+/** How long that move may take before the command counts as stuck and is
+ *  stopped. Long, since a late move would find its command killed. */
+const CLAUDE_FOREGROUND_BASH_MOVE_TIMEOUT = Duration.seconds(30);
 /** How often the transcript is read for goal records while a goal is live. */
 const CLAUDE_GOAL_WATCH_INTERVAL = Duration.millis(1_500);
 /** How long after the model proposes a goal its record may still land. */
@@ -7151,16 +7155,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  /** Moves one command to the background, where it keeps running. False when
+   *  Claude Code can't, or doesn't answer in time. */
+  const moveCommandToBackground = (context: ClaudeSessionContext, toolUseId: string) => {
+    const backgroundTasks = context.query.backgroundTasks?.bind(context.query);
+    return backgroundTasks === undefined
+      ? Effect.succeed(false)
+      : Effect.tryPromise(() => backgroundTasks(toolUseId)).pipe(
+          Effect.timeout(CLAUDE_FOREGROUND_BASH_MOVE_TIMEOUT),
+          Effect.orElseSucceed(() => false),
+        );
+  };
+
   /**
-   * Starts the countdown that ends a command the agent ran in the foreground,
-   * or restarts it with the longer limit when the command moves to the background.
+   * Starts the countdown for a command the agent ran in the foreground. At its
+   * end the command moves to the background and gets the longer limit there; one
+   * that can't be moved, or runs past the longer limit, is stopped.
    */
   const scheduleForegroundBashDeadline = Effect.fn("scheduleForegroundBashDeadline")(function* (
     context: ClaudeSessionContext,
     taskId: string,
     toolUseId: string,
     movedToBackground: boolean,
-  ) {
+  ): Effect.fn.Return<void> {
     const foregroundLimitMs = context.foregroundBashToolUseIds.get(toolUseId)?.limitMs;
     const running = context.foregroundBashDeadlines.get(taskId);
     // Neither: the agent asked for a background command, which keeps its own timeout.
@@ -7184,6 +7201,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const fiber = yield* Effect.sleep(Duration.millis(limitMs + graceMs)).pipe(
       Effect.andThen(
         Effect.gen(function* () {
+          if (!movedToBackground && (yield* moveCommandToBackground(context, toolUseId))) {
+            // Claude Code's own report of the move ends this countdown and starts
+            // the longer one. When the answer comes first, it starts here, also
+            // for a call that later ones pushed out of the bounded map.
+            context.foregroundBashDeadlines.delete(taskId);
+            context.foregroundBashToolUseIds.set(toolUseId, { limitMs });
+            yield* scheduleForegroundBashDeadline(context, taskId, toolUseId, true);
+            return;
+          }
           // Both, so a move reported after this can't start another countdown.
           context.foregroundBashDeadlines.delete(taskId);
           context.foregroundBashToolUseIds.delete(toolUseId);
@@ -11213,13 +11239,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   return deviceVerdict.reason;
                 }
               }
-              if (
-                !isBackground &&
-                requestedTimeout !== undefined &&
-                requestedTimeout > foregroundBashMaxTimeoutMs
-              ) {
-                return `Foreground shell timeout (${Math.round(requestedTimeout)}ms) exceeds the ${Math.max(1, Math.round(foregroundBashMaxTimeoutMs / 60_000))}-minute foreground limit (${foregroundBashMaxTimeoutMs}ms). Pass timeout <= ${foregroundBashMaxTimeoutMs} or set run_in_background: true for long-running commands.`;
-              }
               if (!isBackground && toolUseId !== undefined) {
                 const context = yield* Ref.get(contextRef);
                 if (context && !context.stopped) {
@@ -11240,17 +11259,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }
               return undefined;
             }),
-          ).then((reason) =>
-            reason === undefined
-              ? {}
-              : {
+          ).then((reason) => {
+            if (reason !== undefined) {
+              return {
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "deny" as const,
+                  permissionDecisionReason: reason,
+                },
+              };
+            }
+            // Claude is told it may wait up to 24 days, the ceiling background
+            // commands need. A longer wait than ours is shortened: the command
+            // still runs, and moves to the background when the wait is over. No
+            // permissionDecision, since "allow" would skip the user's approval.
+            return !isBackground &&
+              requestedTimeout !== undefined &&
+              requestedTimeout > foregroundBashMaxTimeoutMs
+              ? {
                   hookSpecificOutput: {
                     hookEventName: "PreToolUse" as const,
-                    permissionDecision: "deny" as const,
-                    permissionDecisionReason: reason,
+                    updatedInput: { ...toolInput, timeout: foregroundBashMaxTimeoutMs },
                   },
-                },
-          );
+                }
+              : {};
+          });
         };
 
       // A session that started with artifacts on keeps the tool for its
