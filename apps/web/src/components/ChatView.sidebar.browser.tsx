@@ -87,6 +87,7 @@ import {
   waitForServerConfigToApply,
   withCodexModels,
   sendShellThreadUpsert,
+  withPrimaryCapabilities,
   mountChatView,
   fixture,
   rpcHarness,
@@ -95,6 +96,7 @@ import {
   registerChatViewSuiteHooks,
   openCommandPaletteCommands,
 } from "./ChatView.browser-harness";
+import { preloadInboxListDrags } from "./sidebar/InboxLiveList";
 
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
@@ -1949,6 +1951,112 @@ describe("ChatView (full app): sidebar", () => {
       expect(useUiStateStore.getState().collapsedInboxGroups).toEqual({
         [secondHeader.dataset.testid!.slice("inbox-group-".length)]: true,
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("puts a thread under another one when it is dropped there, with its own project's mark, and Undo takes it out", async () => {
+    const releaseId = "thread-drag-release" as ThreadId;
+    const designId = "thread-drag-design" as ThreadId;
+    const base = addThreadToSnapshot(
+      addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-thread-drag" as MessageId,
+          targetText: "thread drag",
+        }),
+        releaseId,
+      ),
+      designId,
+    );
+    const moves: Array<Record<string, unknown>> = [];
+    // The list fetches these once it has drawn; here the drag comes straight after.
+    await preloadInboxListDrags();
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        projects: [
+          ...base.projects,
+          {
+            ...base.projects[0]!,
+            id: SECOND_PROJECT_ID,
+            title: "Second project",
+            workspaceRoot: "/repo/second-project",
+          },
+        ],
+        threads: base.threads.map((thread) =>
+          thread.id === designId
+            ? { ...thread, projectId: SECOND_PROJECT_ID, title: "Design the page" }
+            : thread.id === releaseId
+              ? { ...thread, title: "Ship the release" }
+              : thread,
+        ),
+      },
+      configureFixture: (nextFixture) =>
+        withPrimaryCapabilities(nextFixture, { threadPlacement: true }),
+      // The server's answer: the thread's new place, on the shell stream.
+      resolveRpc: (body) => {
+        if (
+          body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand ||
+          body.type !== "thread.place"
+        ) {
+          return undefined;
+        }
+        moves.push(body);
+        const underThreadId = body.underThreadId as ThreadId | null;
+        fixture.snapshot = {
+          ...fixture.snapshot,
+          snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+          threads: fixture.snapshot.threads.map((thread) =>
+            thread.id === designId ? { ...thread, placedUnderThreadId: underThreadId } : thread,
+          ),
+        };
+        sendShellThreadUpsert(designId);
+        return { sequence: fixture.snapshot.snapshotSequence };
+      },
+    });
+    const pointer = (type: string, target: Element) => {
+      const box = target.getBoundingClientRect();
+      return new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+        clientX: box.left + box.width / 2,
+        clientY: box.top + box.height / 2,
+      });
+    };
+
+    try {
+      await waitForServerConfigToApply();
+      const release = page.getByTestId(`thread-row-${releaseId}`);
+      const design = page.getByTestId(`thread-row-${designId}`);
+      await expect.element(design).toBeVisible();
+      design.element().dispatchEvent(pointer("pointerdown", design.element()));
+      window.dispatchEvent(pointer("pointermove", release.element()));
+      await expect.element(release).toMatchTextContent("Drop to put it under this thread");
+      window.dispatchEvent(pointer("pointerup", release.element()));
+
+      // Under it, open to show it, and marked with the project it is from.
+      await expect.element(page.getByTestId(`child-row-${designId}`)).toBeVisible();
+      await expect
+        .element(page.getByTestId(`child-project-${designId}`))
+        .toHaveAccessibleName("Second project");
+      await expect.element(design).not.toBeInTheDocument();
+      expect(moves).toEqual([
+        expect.objectContaining({
+          threadId: designId,
+          underThreadId: releaseId,
+          childOrder: [designId],
+        }),
+      ]);
+
+      const undo = page.getByTestId("swipe-undo-bar");
+      await expect.element(undo).toMatchTextContent(/Put under Ship the release/);
+      await undo.getByRole("button", { name: "Undo" }).click();
+      await expect.element(design).toBeVisible();
+      expect(moves[1]).toMatchObject({ threadId: designId, underThreadId: null });
     } finally {
       await mounted.cleanup();
     }

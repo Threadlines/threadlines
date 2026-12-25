@@ -3748,6 +3748,10 @@ export const OrchestrationThread = Schema.Struct({
   attachedToParent: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** See OrchestrationThreadShell.stopsWithParent. */
   stopsWithParent: Schema.optional(Schema.Literal(true)),
+  /** See OrchestrationThreadShell.placedUnderThreadId. */
+  placedUnderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  /** See OrchestrationThreadShell.childOrder. */
+  childOrder: Schema.optional(Schema.Array(ThreadId)),
   /**
    * Raised each time this child's answers to its parent are cut off (it was
    * separated, put back, or stopped), so an answer delivered under an earlier
@@ -4032,6 +4036,23 @@ export const OrchestrationThreadShell = Schema.Struct({
    * before it was kept).
    */
   stopsWithParent: Schema.optional(Schema.Literal(true)),
+  /**
+   * The thread the user put this one under in the sidebar, whatever project
+   * either is in. It only says where the row sits: unlike `parentThreadId`
+   * and `attachedToParent`, it gives that thread's agent no say over this one,
+   * and archiving, deleting or stopping that thread leaves this one alone
+   * (@threadlines/shared/threadPlacement). It is kept while that thread is
+   * archived, and counts again once it is back. Null or absent: not put
+   * under any.
+   */
+  placedUnderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  /**
+   * The order the user gave the threads under this one, the ones its agent
+   * started and the ones put there alike. A thread missing here comes after
+   * the named ones, oldest first; an id that is under this thread no longer is
+   * skipped. Absent: oldest first throughout.
+   */
+  childOrder: Schema.optional(Schema.Array(ThreadId)),
   /**
    * The turn whose answer last went back to the parent, and when: as a report,
    * as a late reply its agent was told of at its next turn, or a turn the
@@ -5210,6 +5231,40 @@ const ThreadParentAttachmentSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** A thread's children in the user's order name at most this many; the rest follow by age. */
+export const THREAD_CHILD_ORDER_MAX = 1_000;
+
+const ThreadChildOrderInput = Schema.Array(ThreadId).check(
+  Schema.isMaxLength(THREAD_CHILD_ORDER_MAX),
+);
+
+/**
+ * The user puts a thread under another one in the sidebar, or takes it out
+ * (`underThreadId` null). It only moves the row
+ * (`OrchestrationThreadShell.placedUnderThreadId`). `childOrder` is the new
+ * parent's order with this thread in its place; absent, it goes last.
+ *
+ * A thread its parent's agent started leaves that family on the way, as "Make
+ * it its own thread" does, but only while that agent is owed nothing from it.
+ */
+const ThreadPlaceCommand = Schema.Struct({
+  type: Schema.Literal("thread.place"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  underThreadId: Schema.NullOr(ThreadId),
+  childOrder: Schema.optional(ThreadChildOrderInput),
+  createdAt: IsoDateTime,
+});
+
+/** The user reorders the threads under this one (`OrchestrationThreadShell.childOrder`). */
+const ThreadChildOrderSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.child-order.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  childOrder: ThreadChildOrderInput,
+  createdAt: IsoDateTime,
+});
+
 /**
  * Child threads: stop threads in this thread's family, whole sessions with
  * their background work. Their answers no longer come back, and this
@@ -5463,6 +5518,8 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadChildRequestRespondCommand,
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
+  ThreadPlaceCommand,
+  ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
   ThreadSessionStopCommand,
@@ -5525,6 +5582,8 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadChildRequestRespondCommand,
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
+  ThreadPlaceCommand,
+  ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
   ThreadSessionStopCommand,
@@ -7308,6 +7367,8 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.history-seed-delivered",
   "thread.handed-back",
   "thread.parent-attachment-set",
+  "thread.placed",
+  "thread.child-order-set",
   "thread.meta-updated",
   "thread.runtime-mode-set",
   "thread.interaction-mode-set",
@@ -7918,6 +7979,20 @@ export const ThreadParentAttachmentSetPayload = Schema.Struct({
       fromLink: ThreadAdoptedFromLink,
     }),
   ),
+});
+
+/** The user put this thread under another one, or took it out (null). No `updatedAt`: not work on it. */
+export const ThreadPlacedPayload = Schema.Struct({
+  threadId: ThreadId,
+  underThreadId: Schema.NullOr(ThreadId),
+  at: IsoDateTime,
+});
+
+/** The user's order for the threads under this one. No `updatedAt`, as above. */
+export const ThreadChildOrderSetPayload = Schema.Struct({
+  threadId: ThreadId,
+  childOrder: Schema.Array(ThreadId),
+  at: IsoDateTime,
 });
 
 export const ThreadRoomContextRecordedPayload = Schema.Struct({
@@ -8876,6 +8951,16 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.parent-attachment-set"),
     payload: ThreadParentAttachmentSetPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.placed"),
+    payload: ThreadPlacedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.child-order-set"),
+    payload: ThreadChildOrderSetPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

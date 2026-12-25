@@ -62,6 +62,7 @@ import {
   countPendingUserInputs,
 } from "@threadlines/shared/pendingRequests";
 import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { PLACEMENT_REFUSALS } from "@threadlines/shared/threadPlacement";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { activeParticipants } from "@threadlines/shared/threadParticipants";
@@ -204,6 +205,40 @@ export const attachedChildrenOf = (readModel: OrchestrationReadModel, parentId: 
   readModel.threads.filter(
     (thread) =>
       thread.deletedAt === null && thread.parentThreadId === parentId && thread.attachedToParent,
+  );
+
+/** The threads the user put under `parentId` in the sidebar, archived ones aside. */
+export const placedThreadsUnder = (readModel: OrchestrationReadModel, parentId: ThreadId) =>
+  readModel.threads.filter(
+    (thread) =>
+      thread.deletedAt === null &&
+      thread.archivedAt === null &&
+      thread.placedUnderThreadId === parentId,
+  );
+
+/**
+ * Threads the user put under `parentId` and archived since lose that place
+ * once `parentId` goes under a thread itself: brought back there, they would
+ * sit two levels deep.
+ */
+export const archivedPlacesCleared = (
+  readModel: OrchestrationReadModel,
+  parentId: ThreadId,
+  baseFor: ChildEventBase,
+  at: string,
+): PlannedEvent[] =>
+  readModel.threads.flatMap((thread): PlannedEvent[] =>
+    thread.deletedAt === null &&
+    thread.archivedAt !== null &&
+    thread.placedUnderThreadId === parentId
+      ? [
+          {
+            ...baseFor(thread.id),
+            type: "thread.placed",
+            payload: { threadId: thread.id, underThreadId: null, at },
+          },
+        ]
+      : [],
   );
 
 const isPresent = (thread: OrchestrationThread, agent: { readonly participantId: unknown }) =>
@@ -1432,13 +1467,53 @@ export function decideParentAttachmentSet(
       parent,
       attachedChildrenOf(readModel, child.id).length > 0,
     );
-    return refusal !== null ? refuse(refusal) : [attachmentEvent];
+    if (refusal !== null) return refuse(refusal);
+    // A family has no room for threads the user put under one of its children.
+    if (placedThreadsUnder(readModel, child.id).length > 0) {
+      return refuse(PLACEMENT_REFUSALS.hasThreads);
+    }
+    return [
+      attachmentEvent,
+      ...archivedPlacesCleared(readModel, child.id, baseFor, command.createdAt),
+      // Back in its starter's family, it no longer sits where the user put it.
+      ...((child.placedUnderThreadId ?? null) === null
+        ? []
+        : [
+            {
+              ...baseFor(child.id),
+              type: "thread.placed" as const,
+              payload: { threadId: child.id, underThreadId: null, at: command.createdAt },
+            },
+          ]),
+    ];
   }
   return [
     attachmentEvent,
     ...separationEvents(readModel, baseFor, parent, child, command.createdAt),
   ];
 }
+
+/**
+ * Whether `parent`'s agent still waits for `child`: an open request, a report
+ * queued for the parent or one the child has yet to send, all of which making
+ * the child its own thread would cancel.
+ */
+export const parentAwaitsChild = (parent: OrchestrationThread, child: OrchestrationThread) =>
+  requestsFor(parent, child.id).length > 0 ||
+  (child.childRequests.owedReports ?? []).length > 0 ||
+  (parent.queuedFollowUps ?? []).some(
+    (queued) => queued.fromThread?.kind === "report" && queued.fromThread.threadId === child.id,
+  );
+
+/**
+ * Whether a message from `parent`'s agent is still queued in `child`. One
+ * taken back since (the parent was wrapped or stopped) never runs while the
+ * child is attached, but would once it is its own.
+ */
+export const parentMessageQueuedIn = (child: OrchestrationThread, parent: OrchestrationThread) =>
+  (child.queuedFollowUps ?? []).some(
+    (queued) => queued.fromThread?.kind === "request" && queued.fromThread.threadId === parent.id,
+  );
 
 /** Activity on a child that moved to another computer without its parent. */
 export const MovedAloneActivityKind = "thread.moved-alone";

@@ -144,6 +144,8 @@ import {
   ThreadHistorySeedDeliveredPayload,
   ThreadMoveRestoreSetPayload,
   ThreadParentAttachmentSetPayload,
+  ThreadPlacedPayload,
+  ThreadChildOrderSetPayload,
   ThreadSideTurnInterruptRequestedPayload,
   ThreadSideTurnRunningPayload,
   ThreadSideTurnSettledPayload,
@@ -1298,6 +1300,28 @@ export function projectEvent(
             childRequestStateOn.owedRemoved(state, payload.owed),
           ),
         ),
+      );
+
+    // Where the user put a thread in the sidebar: neither is work on it, so
+    // neither moves the thread's `updatedAt`.
+    case "thread.placed":
+      return decodeForEvent(ThreadPlacedPayload, event.payload, event.type, "payload").pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            placedUnderThreadId: payload.underThreadId,
+          }),
+        })),
+      );
+
+    case "thread.child-order-set":
+      return decodeForEvent(ThreadChildOrderSetPayload, event.payload, event.type, "payload").pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            childOrder: payload.childOrder,
+          }),
+        })),
       );
 
     case "thread.parent-attachment-set":

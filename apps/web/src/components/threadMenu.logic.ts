@@ -17,6 +17,7 @@ export type ThreadMenuAction =
   | "move-down"
   | "make-lead"
   | "stop-lead"
+  | "put-under"
   | "separate"
   | "attach"
   | "stop-children"
@@ -33,8 +34,23 @@ export interface ThreadMenuFacts {
   readonly inbox: { readonly isDone: boolean; readonly canMarkDone: boolean } | null;
   /** A child thread still attached to the thread that started it. */
   readonly attachedChild: boolean;
-  /** A separated child whose parent could take it back; `refusal` says why it can't now. */
-  readonly putBack: { readonly parentTitle: string; readonly refusal: string | null } | null;
+  /** The user put it under another thread. */
+  readonly placed?: boolean | undefined;
+  /**
+   * Whether it can go under another thread; `refusal` says why it can't now.
+   * Null where that is never offered.
+   */
+  readonly putUnder?: { readonly refusal: string | null } | null | undefined;
+  /**
+   * A separated child whose parent could take it back; `refusal` says why it
+   * can't now. `isThere`: the user put it under that parent already, so what
+   * is left is to answer to its agent again.
+   */
+  readonly putBack: {
+    readonly parentTitle: string;
+    readonly refusal: string | null;
+    readonly isThere?: boolean | undefined;
+  } | null;
   /**
    * Threads its Stop would stop (`countThreadsToStop`): one that only checks
    * back, one started without report back, and one on a linked computer included.
@@ -157,19 +173,38 @@ export function describeThreadMenu(facts: ThreadMenuFacts): ContextMenuItem<Thre
   }
 
   const family: ContextMenuItem<ThreadMenuAction>[] = [];
-  if (facts.attachedChild) {
+  const familyItem = (
+    id: ThreadMenuAction,
+    label: string,
+    refusal: string | null,
+  ): ContextMenuItem<ThreadMenuAction> => ({
+    id,
+    label:
+      refusal === null
+        ? label
+        : `${label}: ${refusal.charAt(0).toLowerCase()}${refusal.slice(1).replace(/\.$/, "")}`,
+    disabled: refusal !== null,
+  });
+  if (facts.putUnder) {
+    const { refusal } = facts.putUnder;
+    family.push(
+      refusal === null
+        ? { id: "put-under", label: "Put under another thread…" }
+        : familyItem("put-under", "Put under another thread", refusal),
+    );
+  }
+  if (facts.attachedChild || facts.placed === true) {
     family.push({ id: "separate", label: "Make it its own thread" });
   }
   if (facts.putBack !== null) {
-    const { parentTitle, refusal } = facts.putBack;
-    family.push({
-      id: "attach",
-      label:
-        refusal === null
-          ? `Put back under ${parentTitle}`
-          : `Put back under ${parentTitle}: ${refusal.charAt(0).toLowerCase()}${refusal.slice(1).replace(/\.$/, "")}`,
-      disabled: refusal !== null,
-    });
+    const { parentTitle, refusal, isThere } = facts.putBack;
+    family.push(
+      familyItem(
+        "attach",
+        isThere === true ? `Reconnect to ${parentTitle}` : `Put back under ${parentTitle}`,
+        refusal,
+      ),
+    );
   }
   if (facts.stopCount > 0) {
     family.push({

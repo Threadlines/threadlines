@@ -29,6 +29,7 @@ import { startOfLocalDayMs } from "../timestampFormat";
 import { nextCheckBack } from "./chat/checkBacks";
 import { shortFamilyTitles } from "./familyTitles.logic";
 import { isHandedBackCompletion, type StillGoingInput } from "@threadlines/shared/childThreads";
+import { sortByChildOrder } from "@threadlines/shared/threadPlacement";
 import {
   hasUnseenCompletion as hasUnseenCompletionSince,
   hasUnseenSessionFailure as hasUnseenSessionFailureSince,
@@ -1753,6 +1754,28 @@ export function familyParentKeyOf(
     : scopedThreadKey(scopeThreadRef(remoteOrigin.environmentId, remoteOrigin.threadId));
 }
 
+/**
+ * The key of the thread the user put this one under, on the same computer;
+ * null for none. One another thread's agent started, and that still answers to
+ * it, sits with that thread whatever this says.
+ */
+export function placedParentKeyOf(
+  thread: Pick<
+    SidebarThreadSummary,
+    | "environmentId"
+    | "id"
+    | "parentThreadId"
+    | "attachedToParent"
+    | "remoteOrigin"
+    | "placedUnderThreadId"
+  >,
+): string | null {
+  const under = thread.placedUnderThreadId ?? null;
+  return under === null || under === thread.id || familyParentKeyOf(thread) !== null
+    ? null
+    : scopedThreadKey(scopeThreadRef(thread.environmentId, under));
+}
+
 /** What a family's summary and counts read about each of its threads. */
 export interface InboxFamilyStatus {
   readonly status: ThreadStatusPill | null;
@@ -1780,7 +1803,7 @@ export interface InboxFamilyExit extends InboxFamilyStatus {
 /** What the family rules read about each inbox thread. */
 export interface InboxFamilyEntry extends InboxFamilyExit {
   readonly threadKey: string;
-  readonly thread: Pick<SidebarThreadSummary, "id" | "createdAt" | "title">;
+  readonly thread: Pick<SidebarThreadSummary, "id" | "createdAt" | "title" | "childOrder">;
   readonly seenAt: string | undefined;
   readonly wrappedByUser: boolean;
 }
@@ -1865,11 +1888,29 @@ export interface InboxRemoteChild extends InboxFamilyExit {
   readonly parentRef?: ScopedThreadRef | undefined;
 }
 
+/** Which threads under a row its own agent did not start, and whose they are. */
+export interface InboxRowPlacement {
+  /** The ones the user put there, by key. */
+  readonly placedKeys: ReadonlySet<string>;
+  /**
+   * The ones started by a thread the user put there, which come along with it:
+   * that thread's key, by theirs. Children on computers this app can't see
+   * included.
+   */
+  readonly starterKeyByKey: ReadonlyMap<string, string>;
+}
+
 /** One live row: a thread, the family it heads, and what shows under it. */
 export interface InboxLiveRow<E extends InboxFamilyEntry> {
   readonly entry: E;
-  /** The threads in its family, oldest first; empty unless it is a parent. */
+  /**
+   * The threads under it, in the user's order, else oldest first: the ones its
+   * agent started and the ones the user put there, each of those followed by
+   * the ones it started. Empty unless it has any.
+   */
   readonly children: readonly E[];
+  /** Absent while its agent started every one of them. */
+  readonly placement?: InboxRowPlacement | undefined;
   /** The children drawn under it: all of them while open, else only those
    *  that need the user and the one open in the chat. */
   readonly shownChildren: readonly E[];
@@ -1883,7 +1924,10 @@ export interface InboxLiveRow<E extends InboxFamilyEntry> {
    * A child missing here shows its title.
    */
   readonly childShortTitles: ReadonlyMap<string, string>;
-  /** A live child whose parent is wrapped stands on its own, naming the parent. */
+  /**
+   * A live child whose parent is wrapped stands on its own, naming the parent.
+   * So does a thread the user put under one that wrapped.
+   */
   readonly wrappedParent: E | null;
   /**
    * A child on another computer whose parent the machine filter hides: it
@@ -1919,6 +1963,8 @@ export interface InboxDoneRow<E extends InboxFamilyEntry> {
    * parent.
    */
   readonly startedBy: E | null;
+  /** The wrapped thread the user put it under. Each keeps a row of its own here. */
+  readonly placedUnder?: E | undefined;
 }
 
 const NO_SHORT_TITLES: ReadonlyMap<string, string> = new Map();
@@ -2082,13 +2128,23 @@ export function countThreadAttention(
  * {@link hasLeftLiveFamily} says so, unless the family held it open in the chat
  * ({@link isLiveFamilyMember}). The live
  * and wrapped orders come from the caller's sorts, applied to the rows that
- * stand on their own; children keep creation order and are never re-sorted.
+ * stand on their own; children keep the user's order, or creation order, and
+ * are never re-sorted.
+ *
+ * `placedParentKeyOf` names the thread the user put one under. While that one
+ * has a live row, the thread is drawn there with the ones it started, wrapped
+ * or not, and shares its scope. Otherwise it stands on its own.
  */
-/** A parent's children in family order: oldest first, never re-sorted. */
+/** A parent's children in the order the user gave them, the rest oldest first. */
 export function sortFamilyChildren<
   E extends { readonly thread: { readonly createdAt: string; readonly id: string } },
->(children: readonly E[]): E[] {
-  return children.toSorted((left, right) => compareFamilyChildren(left.thread, right.thread));
+>(children: readonly E[], order?: readonly ThreadId[] | undefined): E[] {
+  return sortByChildOrder(
+    children,
+    order,
+    (child) => child.thread.id as ThreadId,
+    (left, right) => compareFamilyChildren(left.thread, right.thread),
+  );
 }
 
 /**
@@ -2181,8 +2237,8 @@ export function liveFamilyOf<E extends InboxFamilyEntry>(input: {
   readonly now: string;
 }): { readonly children: E[]; readonly remoteChildren: InboxRemoteChild[] } | null {
   if (!headsLiveFamily(input.parent, input.remoteChildren)) return null;
-  const children = sortFamilyChildren(input.children).filter((child) =>
-    isLiveFamilyMember(child, input.parent, input),
+  const children = sortFamilyChildren(input.children, input.parent.thread.childOrder).filter(
+    (child) => isLiveFamilyMember(child, input.parent, input),
   );
   // One held open in the chat (read through the link) stays, as a child here does.
   const remoteChildren = input.remoteChildren.filter((child) =>
@@ -2203,6 +2259,7 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
   readonly index?: Pick<ReadonlyMap<string, E>, "get" | "has">;
   readonly entries: readonly E[];
   readonly parentKeyOf: (entry: E) => string | null;
+  readonly placedParentKeyOf?: ((entry: E) => string | null) | undefined;
   readonly inScope: (entry: E) => boolean;
   readonly standsAlone?: ((child: E, parent: E) => boolean) | undefined;
   readonly remoteChildrenOf?: ((parent: E) => readonly InboxRemoteChild[]) | undefined;
@@ -2247,7 +2304,34 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
     childrenByParentKey.set(parent.threadKey, siblings);
   }
   for (const [parentKey, siblings] of childrenByParentKey) {
-    childrenByParentKey.set(parentKey, sortFamilyChildren(siblings));
+    childrenByParentKey.set(
+      parentKey,
+      sortFamilyChildren(siblings, entryByKey.get(parentKey)?.thread.childOrder),
+    );
+  }
+
+  // Threads the user put under another: one level, so a thread that sits under
+  // one itself takes none.
+  const placedParentOf = (entry: E): E | null => {
+    const key = input.placedParentKeyOf?.(entry) ?? null;
+    if (key === null || key === entry.threadKey || parentOf(entry) !== null) return null;
+    return entryByKey.get(key) ?? null;
+  };
+  const placedByParentKey = new Map<string, E[]>();
+  const placedKeys = new Set<string>();
+  const wrappedPlaceByKey = new Map<string, E>();
+  for (const entry of input.entries) {
+    const under = placedParentOf(entry);
+    if (under === null || parentOf(under) !== null || placedParentOf(under) !== null) continue;
+    if (!input.inScope(under)) continue;
+    if (wrapped(under)) {
+      wrappedPlaceByKey.set(entry.threadKey, under);
+      continue;
+    }
+    placedKeys.add(entry.threadKey);
+    const siblings = placedByParentKey.get(under.threadKey) ?? [];
+    siblings.push(entry);
+    placedByParentKey.set(under.threadKey, siblings);
   }
 
   const liveHeads: E[] = [];
@@ -2258,8 +2342,18 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
   for (const entry of input.entries) {
     const parent = parentOf(entry);
     if (parent === null) {
-      if (!input.inScope(entry)) continue;
+      // Drawn under the thread the user put it under.
+      if (placedKeys.has(entry.threadKey) || !input.inScope(entry)) continue;
       (wrapped(entry) ? doneHeads : liveHeads).push(entry);
+      continue;
+    }
+    if (placedKeys.has(parent.threadKey)) {
+      // It comes along with its parent. Finished with, it moves to Wrapped,
+      // unless its parent is wrapped too: then they stay together.
+      if (!wrapped(parent) && !isLiveFamilyMember(entry, parent, input)) {
+        doneHeads.push(entry);
+        liveParentByKey.set(entry.threadKey, parent);
+      }
       continue;
     }
     if (!input.inScope(parent)) {
@@ -2285,12 +2379,38 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
   }
 
   const doneRemote: InboxDoneRemoteRow<E>[] = [];
+  const staysInSight = (child: InboxFamilyStatus & { readonly threadKey: string }) =>
+    isChildThreadNeedingYou(child) || child.threadKey === input.activeThreadKey;
+  /** The threads one the user put somewhere started, which are drawn under it there. */
+  const comesAlong = (starter: E) => {
+    const own = childrenByParentKey.get(starter.threadKey) ?? [];
+    const remote = remoteChildrenOf(starter);
+    // Wrapped, it has no row in Wrapped to hold them, so all of them stay here.
+    if (wrapped(starter)) return { children: own, remoteChildren: remote };
+    const remoteChildren: InboxRemoteChild[] = [];
+    for (const child of remote) {
+      if (isLiveFamilyMember(child, starter, input)) remoteChildren.push(child);
+      else doneRemote.push({ child, startedBy: starter });
+    }
+    return {
+      children: own.filter((child) => !liveParentByKey.has(child.threadKey)),
+      remoteChildren,
+    };
+  };
   const live = input.sortLive(liveHeads).map((entry): InboxLiveRow<E> => {
-    const wrappedParent = wrappedParentByKey.get(entry.threadKey) ?? null;
+    const startedFrom = wrappedParentByKey.get(entry.threadKey) ?? null;
+    const wrappedParent = startedFrom ?? wrappedPlaceByKey.get(entry.threadKey) ?? null;
     const scopedOutParent = scopedOutParentByKey.get(entry.threadKey) ?? null;
-    const heads = wrappedParent === null && scopedOutParent === null;
+    const heads = startedFrom === null && scopedOutParent === null;
     const remote = heads ? remoteChildrenOf(entry) : [];
-    if (heads && remote.length === 0 && !childrenByParentKey.has(entry.threadKey)) {
+    const placed = heads ? (placedByParentKey.get(entry.threadKey) ?? []) : [];
+    if (
+      heads &&
+      wrappedParent === null &&
+      remote.length === 0 &&
+      placed.length === 0 &&
+      !childrenByParentKey.has(entry.threadKey)
+    ) {
       const cached = input.rowCache?.live.get(entry);
       if (cached) return cached;
       const row = {
@@ -2306,35 +2426,67 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
       input.rowCache?.live.set(entry, row);
       return row;
     }
-    const children = heads
+    const started = heads
       ? (childrenByParentKey.get(entry.threadKey) ?? []).filter(
           (child) => !liveParentByKey.has(child.threadKey),
         )
       : [];
-    const remoteChildren: InboxRemoteChild[] = [];
+    const startedRemote: InboxRemoteChild[] = [];
     for (const child of remote) {
       // One held open in the chat (read through the link) stays, as a child here does.
-      if (isLiveFamilyMember(child, entry, input)) remoteChildren.push(child);
+      if (isLiveFamilyMember(child, entry, input)) startedRemote.push(child);
       else doneRemote.push({ child, startedBy: entry });
     }
     const open = input.isFamilyOpen(entry.threadKey);
-    const shownChildren = open
-      ? children
-      : children.filter(
-          (child) => isChildThreadNeedingYou(child) || child.threadKey === input.activeThreadKey,
-        );
-    const shownRemoteChildren = open
-      ? remoteChildren
-      : remoteChildren.filter(
-          (child) => isChildThreadNeedingYou(child) || child.threadKey === input.activeThreadKey,
-        );
+    let children: readonly E[] = started;
+    let remoteChildren: readonly InboxRemoteChild[] = startedRemote;
+    let childShortTitles = childShortTitlesOf(started, startedRemote);
+    let placement: InboxRowPlacement | undefined;
+    if (placed.length > 0) {
+      const starterKeyByKey = new Map<string, string>();
+      const placedHere = new Set(placed.map((child) => child.threadKey));
+      const nestedRemote: InboxRemoteChild[] = [];
+      const shortTitles = new Map(childShortTitles);
+      children = sortFamilyChildren([...started, ...placed], entry.thread.childOrder).flatMap(
+        (child) => {
+          if (!placedHere.has(child.threadKey)) return [child];
+          const along = comesAlong(child);
+          for (const { threadKey } of [...along.children, ...along.remoteChildren]) {
+            starterKeyByKey.set(threadKey, child.threadKey);
+          }
+          for (const [key, title] of childShortTitlesOf(along.children, along.remoteChildren)) {
+            shortTitles.set(key, title);
+          }
+          nestedRemote.push(...along.remoteChildren);
+          return [child, ...along.children];
+        },
+      );
+      remoteChildren = [...startedRemote, ...nestedRemote];
+      childShortTitles = shortTitles;
+      placement = { placedKeys: placedHere, starterKeyByKey };
+    }
+    const shownRemoteChildren = open ? remoteChildren : remoteChildren.filter(staysInSight);
+    let shownChildren = open ? children : children.filter(staysInSight);
+    if (!open && placement !== undefined) {
+      // One shown under the thread that started it shows that thread too.
+      const { starterKeyByKey } = placement;
+      const starters = new Set(
+        [...shownChildren, ...shownRemoteChildren].map((child) =>
+          starterKeyByKey.get(child.threadKey),
+        ),
+      );
+      shownChildren = children.filter(
+        (child) => staysInSight(child) || starters.has(child.threadKey),
+      );
+    }
     return {
       entry,
       children,
+      ...(placement !== undefined ? { placement } : {}),
       shownChildren,
       remoteChildren,
       shownRemoteChildren,
-      childShortTitles: childShortTitlesOf(children, remoteChildren),
+      childShortTitles,
       wrappedParent,
       scopedOutParent,
     };
@@ -2343,8 +2495,14 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
     const startedBy =
       liveParentByKey.get(entry.threadKey) ?? scopedOutParentByKey.get(entry.threadKey) ?? null;
     const standsApart = startedBy !== null;
+    const placedUnder = wrappedPlaceByKey.get(entry.threadKey);
     const remoteChildren = standsApart ? [] : remoteChildrenOf(entry);
-    if (!standsApart && !remoteChildren.length && !childrenByParentKey.has(entry.threadKey)) {
+    if (
+      !standsApart &&
+      placedUnder === undefined &&
+      !remoteChildren.length &&
+      !childrenByParentKey.has(entry.threadKey)
+    ) {
       const cached = input.rowCache?.done.get(entry);
       if (cached) return cached;
       const row = {
@@ -2367,6 +2525,7 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
       openChild:
         children.find((child) => child.isDone && child.threadKey === input.activeThreadKey) ?? null,
       startedBy,
+      ...(placedUnder !== undefined ? { placedUnder } : {}),
     };
   });
   doneRemote.sort(
@@ -2375,6 +2534,90 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
       (toSortableTimestamp(left.child.settledAt ?? undefined) ?? 0),
   );
   return { live, done, doneRemote };
+}
+
+/**
+ * The line that hangs from a thread past the ones its agent started: `elbow`
+ * turns in to this row, `passes` goes on down to a later one.
+ */
+export interface InboxFamilyLine {
+  readonly elbow: boolean;
+  readonly passes: boolean;
+}
+
+/** One row drawn under a live row: a thread, or a child on a computer this app can't see. */
+export type InboxFamilyRow<E extends InboxFamilyEntry> = (
+  | { readonly kind: "thread"; readonly child: E }
+  | { readonly kind: "remote"; readonly child: InboxRemoteChild }
+) & {
+  /** The line from the thread at the top. */
+  readonly line: InboxFamilyLine;
+  /** For one a thread the user put here started: that thread's line. It sits one step further in. */
+  readonly starterLine: InboxFamilyLine | null;
+  /** The user put it here; the thread above didn't start it, so no line turns in to it. */
+  readonly placed: boolean;
+};
+
+/** The thread a drawn row sits under, or null for a top-level one (or one that isn't drawn). */
+export function drawnParentKey(
+  rows: readonly InboxLiveRow<InboxFamilyEntry>[],
+  threadKey: string,
+): string | null {
+  const row = rows.find((candidate) =>
+    candidate.children.some((child) => child.threadKey === threadKey),
+  );
+  return row === undefined
+    ? null
+    : (row.placement?.starterKeyByKey.get(threadKey) ?? row.entry.threadKey);
+}
+
+/**
+ * The rows drawn under a live row, top to bottom, with the line that tells the
+ * threads an agent started from the ones the user put there: it turns in to
+ * each it started, passes the others by, and ends at the last one.
+ */
+export function inboxFamilyRows<E extends InboxFamilyEntry>(
+  row: Pick<InboxLiveRow<E>, "shownChildren" | "shownRemoteChildren" | "placement">,
+): InboxFamilyRow<E>[] {
+  const starterKeyOf = (key: string) => row.placement?.starterKeyByKey.get(key) ?? null;
+  const isPlaced = (key: string) => row.placement?.placedKeys.has(key) === true;
+  const drawn: (
+    | { readonly kind: "thread"; readonly child: E }
+    | { readonly kind: "remote"; readonly child: InboxRemoteChild }
+  )[] = row.shownChildren.map((child) => ({ kind: "thread", child }) as const);
+  for (const child of row.shownRemoteChildren) {
+    const starterKey = starterKeyOf(child.threadKey);
+    // After the last of the threads its starter started here, or at the end.
+    const after =
+      starterKey === null
+        ? -1
+        : drawn.findLastIndex(
+            (other) =>
+              other.child.threadKey === starterKey ||
+              starterKeyOf(other.child.threadKey) === starterKey,
+          );
+    drawn.splice(after === -1 ? drawn.length : after + 1, 0, { kind: "remote", child });
+  }
+  const isStarted = (key: string) => !isPlaced(key) && starterKeyOf(key) === null;
+  const lastStarted = drawn.findLastIndex(({ child }) => isStarted(child.threadKey));
+  return drawn.map((item, index) => {
+    const key = item.child.threadKey;
+    const starterKey = starterKeyOf(key);
+    return {
+      ...item,
+      line: { elbow: isStarted(key), passes: index < lastStarted },
+      starterLine:
+        starterKey === null
+          ? null
+          : {
+              elbow: true,
+              passes: drawn
+                .slice(index + 1)
+                .some((other) => starterKeyOf(other.child.threadKey) === starterKey),
+            },
+      placed: isPlaced(key),
+    };
+  });
 }
 
 /** One row of the Wrapped shelf: a thread this app has, or a child on a computer it can't see. */

@@ -202,6 +202,13 @@ export const ProjectionThread = Schema.Struct({
   handedBackAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   handedBackTurnId: Schema.optional(Schema.NullOr(TurnId)),
   archivedWithParentAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /**
+   * Where the user put the thread in the sidebar; see
+   * `OrchestrationThread.placedUnderThreadId` and `childOrder`. Absent or null
+   * reads as none.
+   */
+  placedUnderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  childOrder: Schema.optional(Schema.NullOr(Schema.Array(ThreadId))),
   /** See `OrchestrationThread.remoteOrigin`. Absent or null reads as none. */
   remoteOrigin: Schema.optional(Schema.NullOr(ThreadRemoteOrigin)),
   /** See `OrchestrationThread.adoptedFromLink`. Absent or null reads as none. */

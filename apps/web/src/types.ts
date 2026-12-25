@@ -299,6 +299,10 @@ export interface Thread {
   attachedToParent?: boolean;
   /** See OrchestrationThreadShell.stopsWithParent: under its parent's Stop though never attached. */
   stopsWithParent?: true;
+  /** The thread the user put this one under in the sidebar. Only where its row sits. */
+  placedUnderThreadId?: ThreadId | null;
+  /** The order the user gave the threads under this one. Absent: oldest first. */
+  childOrder?: ReadonlyArray<ThreadId>;
   /** When its last answer went back to its parent, and from which turn. */
   handedBackAt?: string | null;
   handedBackTurnId?: TurnId | null;
@@ -431,6 +435,10 @@ export interface ThreadShell {
   attachedToParent?: boolean;
   /** See OrchestrationThreadShell.stopsWithParent: under its parent's Stop though never attached. */
   stopsWithParent?: true;
+  /** The thread the user put this one under in the sidebar. Only where its row sits. */
+  placedUnderThreadId?: ThreadId | null;
+  /** The order the user gave the threads under this one. Absent: oldest first. */
+  childOrder?: ReadonlyArray<ThreadId>;
   /** When its last answer went back to its parent, and from which turn. */
   handedBackAt?: string | null;
   handedBackTurnId?: TurnId | null;
@@ -585,6 +593,10 @@ export interface SidebarThreadSummary {
   attachedToParent?: boolean;
   /** See ThreadShell.stopsWithParent: under its parent's Stop though never attached. */
   stopsWithParent?: true;
+  /** See ThreadShell.placedUnderThreadId. */
+  placedUnderThreadId?: ThreadId | null;
+  /** See ThreadShell.childOrder. */
+  childOrder?: ReadonlyArray<ThreadId>;
   /** See ThreadShell.scheduledRun. */
   scheduledRun?: ThreadScheduledRun | null;
   /** Its worktree is another thread's (ThreadWorktreeOrigin): a guest there, not its owner. */
