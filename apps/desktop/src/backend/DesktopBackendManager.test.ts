@@ -285,7 +285,13 @@ describe("DesktopBackendManager", () => {
           8_000,
         );
 
-        assert.deepEqual(yield* decodeBootstrap(bootstrapJson), configWithObservability);
+        // The two go together: told to stop when stdin ends, a backend with no
+        // open stdin would stop as soon as it had started.
+        assert.deepEqual(yield* decodeBootstrap(bootstrapJson), {
+          ...configWithObservability,
+          stopOnStdinEnd: true,
+        });
+        assert.isObject(spawnedCommand.options.stdin);
       }).pipe(Effect.provide(managerLayer));
     }),
   );
