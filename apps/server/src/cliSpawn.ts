@@ -6,6 +6,7 @@ import {
   defaultCommandFileSystem,
   makeCommandPathResolver,
   resolveCommandPath,
+  resolveWindowsSystemExecutable,
   type CommandFileSystem,
 } from "@threadlines/shared/shell";
 
@@ -192,10 +193,9 @@ const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+.:\\/@]+$/;
  * cmd.exe stops reading at a line break, which would drop every argument after it, so a
  * line break becomes a space. Text that needs its lines must go in through a file or stdin.
  *
- * Two limits. Go programs read `""` their own way, which matters only for one behind a batch
- * file that {@link planCliSpawn} can't look through. And `!NAME!` is still filled in where
- * someone turned on cmd.exe's delayed expansion for the whole computer, because Node's
- * `shell` option can't turn it off.
+ * A `!` stays as it is: see {@link keepExclamationMarks}. One limit: Go programs read `""`
+ * their own way, which matters only for one behind a batch file that {@link planCliSpawn}
+ * can't look through.
  */
 export function quoteForCmd(arg: string): string {
   let result = '"';
@@ -218,6 +218,26 @@ export function quoteForCmd(arg: string): string {
 
 function quoteWindowsShellArg(arg: string): string {
   return WINDOWS_SHELL_SAFE_ARG.test(arg) ? arg : quoteForCmd(arg);
+}
+
+/**
+ * Makes a line of {@link quoteForCmd} words safe for a computer where someone turned on
+ * cmd.exe's delayed expansion. There, cmd.exe replaces `!NAME!` with that variable's value
+ * and drops a lone `!`, first in this line and again in the batch file it starts. Only
+ * `/v:off` stops that, and Node's `shell` option can't pass it, so a line with a `!` runs in a
+ * second cmd.exe that gets the flag.
+ *
+ * The first cmd.exe must do the same thing whether the setting is on or off, so it never
+ * sees a `!` in the line. It stores `^!` in a variable, which comes out as `!` or `^!`, and
+ * the second one fills in the last character of that. Each `%` is hidden from the first
+ * cmd.exe as in {@link quoteForCmd}. The quotes around the line are escaped, so both read
+ * the quotes inside it alike.
+ */
+function keepExclamationMarks(commandLine: string): string {
+  if (!commandLine.includes("!")) return commandLine;
+  const line = commandLine.replaceAll("!", "%TL_BANG:~-1%").replaceAll("%", "%%cd:~,%");
+  const cmd = resolveWindowsSystemExecutable("cmd.exe");
+  return `set "TL_BANG=^!"&"${cmd}" /d /v:off /s /c ^"${line}^"`;
 }
 
 export interface CliSpawnPlan {
@@ -307,8 +327,8 @@ function planFromResolvedTarget(
   if (directShim !== null) {
     return { command: directShim.executable, args: [...directShim.args, ...args], options: {} };
   }
-  const commandLine = [quoteWindowsShellArg(target), ...args.map(quoteWindowsShellArg)].join(" ");
-  return { command: commandLine, args: [], options: { shell: true } };
+  const commandLine = [target, ...args].map(quoteWindowsShellArg).join(" ");
+  return { command: keepExclamationMarks(commandLine), args: [], options: { shell: true } };
 }
 
 export function planCliSpawn(
