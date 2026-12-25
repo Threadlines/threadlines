@@ -235,7 +235,9 @@ function quoteWindowsShellArg(arg: string): string {
  */
 function keepExclamationMarks(commandLine: string): string {
   if (!commandLine.includes("!")) return commandLine;
-  const line = commandLine.replaceAll("!", "%TL_BANG:~-1%").replaceAll("%", "%%cd:~,%");
+  const line = commandLine.replace(/[!%]/gu, (ch) =>
+    ch === "!" ? "%%cd:~,%TL_BANG:~-1%%cd:~,%" : "%%cd:~,%",
+  );
   const cmd = resolveWindowsSystemExecutable("cmd.exe");
   return `set "TL_BANG=^!"&"${cmd}" /d /v:off /s /c ^"${line}^"`;
 }
