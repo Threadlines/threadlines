@@ -309,3 +309,25 @@ export function replaceTextRange(
   const nextText = `${text.slice(0, safeStart)}${replacement}${text.slice(safeEnd)}`;
   return { text: nextText, cursor: safeStart + replacement.length };
 }
+
+/** What Shift+Enter does on a numbered line, when continuing lists is on. */
+export type NumberedListBreak =
+  | { type: "continue"; marker: string }
+  | { type: "end"; markerLength: number };
+
+/**
+ * `before` and `after` are the caret line's text on each side of the caret.
+ * Null means an ordinary new line: not an `N. ` line, or the caret is before or
+ * inside the marker.
+ */
+export function resolveNumberedListBreak(before: string, after: string): NumberedListBreak | null {
+  const match = /^( *)(\d{1,9})\. /.exec(before);
+  if (!match) {
+    return null;
+  }
+  const [marker, indent = "", number = ""] = match;
+  if (`${before.slice(marker.length)}${after}`.trim() === "") {
+    return { type: "end", markerLength: before.length };
+  }
+  return { type: "continue", marker: `${indent}${Number(number) + 1}. ` };
+}

@@ -36,6 +36,8 @@ import {
   KEY_BACKSPACE_COMMAND,
   $getRoot,
   HISTORY_MERGE_TAG,
+  HISTORY_PUSH_TAG,
+  $addUpdateTag,
   DecoratorNode,
   TextNode,
   type EditorConfig,
@@ -66,6 +68,7 @@ import {
   collapseExpandedComposerCursor,
   expandCollapsedComposerCursor,
   isCollapsedCursorAdjacentToInlineToken,
+  resolveNumberedListBreak,
 } from "~/composer-logic";
 import {
   selectionTouchesMentionBoundary,
@@ -2059,6 +2062,39 @@ function collectTerminalContextIds(node: LexicalNode): string[] {
   return [];
 }
 
+/** Continues or ends a numbered list at the caret. False leaves the key alone. */
+function $breakNumberedListAtCaret(): boolean {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || !selection.isCollapsed()) {
+    return false;
+  }
+  const anchorNode = selection.anchor.getNode();
+  const caret = getExpandedAbsoluteOffsetForPoint(anchorNode, selection.anchor.offset);
+  const text = $getRoot().getTextContent();
+  const listBreak = resolveNumberedListBreak(
+    text.slice(0, caret).split("\n").at(-1) ?? "",
+    text.slice(caret).split("\n", 1)[0] ?? "",
+  );
+  if (!listBreak) {
+    return false;
+  }
+  // One undo step of its own, never folded into the typing before it.
+  $addUpdateTag(HISTORY_PUSH_TAG);
+  if (listBreak.type === "continue") {
+    selection.insertLineBreak();
+    selection.insertText(listBreak.marker);
+    return true;
+  }
+  // The line holds nothing but its marker (and spaces): clear it.
+  const end = getAbsoluteOffsetForPoint(anchorNode, selection.anchor.offset);
+  $setSelectionRangeAtComposerOffsets(end - listBreak.markerLength, end);
+  const marker = $getSelection();
+  if ($isRangeSelection(marker)) {
+    marker.removeText();
+  }
+  return true;
+}
+
 export interface ComposerPromptEditorHandle {
   focus: () => void;
   focusAt: (cursor: number) => void;
@@ -2117,12 +2153,15 @@ interface ComposerPromptEditorProps {
     terminalContextIds: string[],
   ) => void;
   onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean;
+  /** Shift+Enter on a numbered line starts the next number. */
+  continueNumberedLists?: boolean;
   onPaste: React.ClipboardEventHandler<HTMLElement>;
   editorRef: React.RefObject<ComposerPromptEditorHandle | null>;
 }
 
 function ComposerCommandKeyPlugin(props: {
   onCommandKeyDown?: (key: ComposerCommandKey, event: KeyboardEvent) => boolean;
+  continueNumberedLists: boolean;
 }) {
   const [editor] = useLexicalComposerContext();
 
@@ -2160,7 +2199,24 @@ function ComposerCommandKeyPlugin(props: {
     );
     const unregisterEnter = editor.registerCommand(
       KEY_ENTER_COMMAND,
-      (event) => handleCommand("Enter", event),
+      (event) => {
+        if (handleCommand("Enter", event)) {
+          return true;
+        }
+        if (
+          !props.continueNumberedLists ||
+          !event?.shiftKey ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.altKey ||
+          !$breakNumberedListAtCaret()
+        ) {
+          return false;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+      },
       COMMAND_PRIORITY_HIGH,
     );
     const unregisterTab = editor.registerCommand(
@@ -2676,6 +2732,7 @@ function ComposerPromptEditorInner({
   onRemoveTerminalContext,
   onChange,
   onCommandKeyDown,
+  continueNumberedLists = false,
   onPaste,
   editorRef,
 }: ComposerPromptEditorProps) {
@@ -2956,7 +3013,10 @@ function ComposerPromptEditorInner({
           linkPillContainerRef={linkPillContainerRef}
         />
         <ComposerKeywordHighlightPlugin enabled={highlightWorkflowKeyword === true} />
-        <ComposerCommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
+        <ComposerCommandKeyPlugin
+          continueNumberedLists={continueNumberedLists}
+          {...(onCommandKeyDown ? { onCommandKeyDown } : {})}
+        />
         <ComposerSurroundSelectionPlugin terminalContexts={terminalContexts} skills={skills} />
         <ComposerInlineTokenArrowPlugin />
         <ComposerInlineTokenSelectionNormalizePlugin />
@@ -2985,6 +3045,7 @@ export function ComposerPromptEditor({
   onRemoveTerminalContext,
   onChange,
   onCommandKeyDown,
+  continueNumberedLists = false,
   onPaste,
   editorRef,
 }: ComposerPromptEditorProps) {
@@ -3034,6 +3095,7 @@ export function ComposerPromptEditor({
           onRemoveTerminalContext={onRemoveTerminalContext}
           onChange={onChange}
           onPaste={onPaste}
+          continueNumberedLists={continueNumberedLists}
           editorRef={editorRef}
           {...(linkPillContainerRef ? { linkPillContainerRef } : {})}
           {...(recognizedSlashCommands ? { recognizedSlashCommands } : {})}

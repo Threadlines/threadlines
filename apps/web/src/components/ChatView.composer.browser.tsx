@@ -27,6 +27,7 @@ import {
 import { PROMPT_STASH_STORAGE_KEY, usePromptStashStore } from "../promptStashStore";
 import { useRoomRecipientStore } from "../rooms";
 import { pictureDragProps } from "../lib/pictureDrag";
+import { getClientSettings, updateClientSettingsAndPersist } from "../hooks/useSettings";
 import { isMacPlatform } from "../lib/utils";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { chooseTheme, readThemeState } from "../theme/themeStore";
@@ -135,6 +136,35 @@ describe("ChatView (full app): composer", () => {
       });
       await pressComposerKey("(");
       await waitForComposerText("selected(");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("continues a numbered list on Shift+Enter only once the setting is turned on", async () => {
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "1. one");
+    const prompt = () => useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt;
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-numbered-list" as MessageId,
+        targetText: "numbered list",
+      }),
+    });
+
+    try {
+      await waitForComposerText("1. one");
+      await setComposerSelectionByTextOffsets({ start: 6, end: 6 });
+
+      expect(getClientSettings().composerContinueNumberedLists).toBe(false);
+      await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+      await expect.poll(prompt).toBe("1. one\n");
+
+      await updateClientSettingsAndPersist({ composerContinueNumberedLists: true });
+      await userEvent.keyboard("2. two");
+      await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+      await expect.poll(prompt).toBe("1. one\n2. two\n3. ");
     } finally {
       await mounted.cleanup();
     }
