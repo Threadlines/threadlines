@@ -373,7 +373,12 @@ describe("ComposerDictationControl", () => {
 
       expect(calls.cancel).toHaveBeenCalledTimes(1);
       expect(calls.stop).not.toHaveBeenCalled();
-      await expect.element(page.getByText(/while you talk/), { timeout: 5_000 }).toBeVisible();
+      const label = isMacPlatform(navigator.platform) ? "\u21e7\u2318D" : "Ctrl+Shift+D";
+      await expect
+        .element(page.getByText(`Hold the mic or ${label} while you talk, then let go`), {
+          timeout: 5_000,
+        })
+        .toBeVisible();
       await mounted.unmount();
     });
 

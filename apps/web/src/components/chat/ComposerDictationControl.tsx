@@ -50,7 +50,7 @@ import type { DictationControl } from "../../dictation/useDictation";
 import { useMicrophoneDevices } from "../../dictation/useMicrophoneDevices";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { readEnvironmentApi } from "../../environmentApi";
-import { resolveShortcutCommand } from "../../keybindings";
+import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { formatDownloadSize } from "../../lib/formatBytes";
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { Button } from "../ui/button";
@@ -261,8 +261,17 @@ export function useDictationGestures(input: {
     };
   }, []);
 
+  const shortcutLabel = shortcutLabelForCommand(input.keybindings, "composer.dictate", {
+    context: {
+      terminalFocus: false,
+      terminalOpen: input.terminalOpen,
+      modelPickerOpen: input.modelPickerOpen,
+    },
+  });
+
   return {
     status,
+    shortcutLabel,
     holdToRecord,
     selectedModel,
     platformUnsupported,
@@ -298,6 +307,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
   const { environmentId, disabledReason, isMobileViewport, dictation, gestures } = props;
   const {
     status,
+    shortcutLabel,
     holdToRecord,
     selectedModel,
     platformUnsupported,
@@ -474,7 +484,10 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
         }}
       >
         <TooltipPopup side="top" anchor={micRef}>
-          Hold the mic while you talk, then let go
+          {/* A phone has no keys to hold. */}
+          {shortcutLabel && !isMobileViewport
+            ? `Hold the mic or ${shortcutLabel} while you talk, then let go`
+            : "Hold the mic while you talk, then let go"}
         </TooltipPopup>
       </Tooltip>
       {blocked ? (
