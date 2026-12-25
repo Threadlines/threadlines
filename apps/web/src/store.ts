@@ -110,6 +110,7 @@ import {
   type ThreadMoveState,
 } from "@threadlines/shared/threadMoveProjection";
 import { withQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import { withoutPicture } from "@threadlines/shared/removedPictures";
 import {
   roomSideModelSelection,
   roomSideRole,
@@ -463,6 +464,7 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.headline !== undefined ? { headline: message.headline } : {}),
     ...(message.trigger ? { trigger: message.trigger } : {}),
     ...(message.notSent ? { notSent: true as const } : {}),
+    ...(message.removedPictures ? { removedPictures: message.removedPictures } : {}),
     ...(message.imported ? { imported: true as const } : {}),
     ...(message.afterMove ? { afterMove: true as const } : {}),
   };
@@ -3692,6 +3694,16 @@ function applyEnvironmentOrchestrationEvent(
             }
           : thread,
       );
+
+    case "thread.message-picture-removed":
+      return updateThreadState(state, event.payload.threadId, (thread) => ({
+        ...thread,
+        messages: thread.messages.map((message) =>
+          message.id === event.payload.messageId
+            ? withoutPicture(message, event.payload.attachmentId)
+            : message,
+        ),
+      }));
 
     case "thread.continue-at-reset-skipped":
       return updateThreadState(state, event.payload.threadId, (thread) => ({

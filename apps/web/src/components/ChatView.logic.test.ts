@@ -740,6 +740,16 @@ describe("deriveFailedTurnRetryMessageId", () => {
     ).toBe(userMessage.id);
   });
 
+  it("offers no Retry once the pictures that were all of the message are removed", () => {
+    const retryFor = (message: { text: string }) =>
+      deriveFailedTurnRetryMessageId({
+        messages: [{ ...userMessage, ...message, attachments: [], removedPictures: 1 }],
+        sessionLastError: "Provider process exited",
+      });
+    expect(retryFor({ text: "" })).toBeNull();
+    expect(retryFor({ text: "What is this?" })).toBe(userMessage.id);
+  });
+
   it("targets a session failure, a stopped turn, and nothing when the turn completed", () => {
     expect(
       deriveFailedTurnRetryMessageId({

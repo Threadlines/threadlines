@@ -1070,6 +1070,18 @@ export interface RemoteParentLine {
   readonly computerLabel: string;
 }
 
+/** What letting go over a row does, in place of the words it covers. */
+export function RowDropHint({ files }: { readonly files: boolean }) {
+  return (
+    <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-info-foreground">
+      <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
+      <span className="min-w-0 truncate">
+        {files ? "Drop to add it to the draft" : "Drop to put it under this thread"}
+      </span>
+    </span>
+  );
+}
+
 /**
  * One live thread in the inbox: two lines, ~46px, no card.
  *
@@ -1451,22 +1463,18 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
       </Tooltip>
     </RowFloatingActions>
   ) : null;
-  const dropHint = (
-    <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-info-foreground">
-      <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
-      <span className="min-w-0 truncate">Drop to put it under this thread</span>
-    </span>
-  );
+  const isDropTarget = dragState === "target" || dragState === "files";
+  const dropHint = <RowDropHint files={dragState === "files"} />;
   const inboxLines = (
     <>
       {/* Line one: where the work lives, and what it is doing. A thread held
           over the row covers it with what dropping there does. */}
-      {dragState === "target" ? dropHint : null}
+      {isDropTarget ? dropHint : null}
       <div
         data-testid={`thread-detail-${thread.id}`}
         className={cn(
           "flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground/45",
-          dragState === "target" && "hidden",
+          isDropTarget && "hidden",
         )}
       >
         {status ? (
@@ -1631,7 +1639,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
       ? `${remoteParent.title} on ${remoteParent.computerLabel}`
       : wrappedParentTitle;
   const oneLine = turn === "idle";
-  const oneLineDropHint = oneLine && dragState === "target";
+  const oneLineDropHint = oneLine && isDropTarget;
   const countsFamily = family !== null && oneLine && !jumpLabel;
   const turnNote =
     turn !== "working"
@@ -1764,7 +1772,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         </span>
       }
       place={
-        dragState === "target" ? (
+        isDropTarget ? (
           dropHint
         ) : startedByTitle !== null ? (
           <span className="flex min-w-0 items-center gap-1">
@@ -1817,9 +1825,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         <div
           ref={setRowSurface}
           className={
-            dragState === "target"
-              ? "bg-info-foreground/13"
-              : resolveRowSurfaceTone({ isActive, isSelected })
+            isDropTarget ? "bg-info-foreground/13" : resolveRowSurfaceTone({ isActive, isSelected })
           }
         >
           <ThreadHoverCard thread={thread} status={status} lineage={lineage}>
@@ -2111,7 +2117,9 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
               ROW_SURFACE_CLASS_NAME,
               "flex min-w-0 items-center gap-1.5 px-3 py-[5px] pointer-coarse:py-2",
               familyRowIndent(place, indented),
-              resolveRowSurfaceTone({ isActive, isSelected }),
+              dragState === "files"
+                ? "bg-info-foreground/13"
+                : resolveRowSurfaceTone({ isActive, isSelected }),
             )}
             onClick={handleRowClick}
             onKeyDown={handleRowKeyDown}
@@ -2168,7 +2176,11 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
                 )}
                 data-testid={`child-title-${thread.id}`}
               >
-                <FamilyChildTitle title={thread.title} shortTitle={shortTitle} />
+                {dragState === "files" ? (
+                  <RowDropHint files />
+                ) : (
+                  <FamilyChildTitle title={thread.title} shortTitle={shortTitle} />
+                )}
               </span>
             )}
             <span className={ROW_META_SLOT_CLASS_NAME}>

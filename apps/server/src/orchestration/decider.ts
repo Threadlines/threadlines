@@ -26,6 +26,8 @@ import {
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import { isEmptiedMessage } from "@threadlines/shared/removedPictures";
+import { pictureRemovalRefusal } from "./pictureRemoval.ts";
 import {
   APPROVAL_ACTIVITY_KINDS,
   collectOpenPendingRequests,
@@ -4085,6 +4087,36 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       );
     }
 
+    case "thread.message.picture.remove": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const refusal = pictureRemovalRefusal(thread, command);
+      if (refusal !== null) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: refusal,
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.message-picture-removed",
+        payload: {
+          threadId: command.threadId,
+          messageId: command.messageId,
+          attachmentId: command.attachmentId,
+          at: command.createdAt,
+        },
+      };
+    }
+
     case "thread.children.stop": {
       const thread = yield* requireThread({
         readModel,
@@ -5434,6 +5466,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               : lastUserMessage.fromThread?.ceiling !== undefined
                 ? "This message the lead chat passed on was never sent. Send it yourself to run it."
                 : "This message was never sent. Write it again to send it.",
+        });
+      }
+      // Sent with nothing of its own, the agent would answer the context around it.
+      if (isEmptiedMessage(lastUserMessage)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Nothing is left in this message to send. Write a new message instead.",
         });
       }
       // Stopping a thread ends any agent hand-off or child request chain;

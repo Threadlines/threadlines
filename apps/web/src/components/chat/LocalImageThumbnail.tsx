@@ -1,8 +1,10 @@
 import { memo } from "react";
 
 import { openFileInActiveViewer } from "../../fileViewerStore";
+import { pictureDragProps } from "../../lib/pictureDrag";
 import { cn } from "../../lib/utils";
 import { openExpandedImagePreview } from "./ExpandedImagePreview";
+import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./usePictureMenu";
 import { usePinchToExpand } from "./usePinchToExpand";
 
 /** The one thumbnail shape every chat surface shows a local image at. */
@@ -17,6 +19,8 @@ interface LocalImageThumbnailProps {
   /** Alt text and the caption in the expanded viewer. */
   readonly name: string;
   readonly className?: string | undefined;
+  /** The thread it is shown in, which its menu leaves out of "another thread". */
+  readonly threadKey: string | null;
 }
 
 /**
@@ -29,7 +33,10 @@ export const LocalImageThumbnail = memo(function LocalImageThumbnail({
   filePath,
   name,
   className,
+  threadKey,
 }: LocalImageThumbnailProps) {
+  const picture = { src: dataUrl, name: filePath.split(/[\\/]/).at(-1) || name };
+  const menu = usePictureMenu<HTMLSpanElement>({ picture, fromThreadKey: threadKey });
   const expand = () => {
     if (openExpandedImagePreview({ images: [{ src: dataUrl, name, path: filePath }], index: 0 })) {
       return;
@@ -40,23 +47,29 @@ export const LocalImageThumbnail = memo(function LocalImageThumbnail({
   };
   const pinchRef = usePinchToExpand(expand);
   return (
-    <button
-      ref={pinchRef}
-      type="button"
-      className={cn(THUMBNAIL_BUTTON_CLASS_NAME, className)}
-      aria-label={`Preview ${name}`}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        expand();
-      }}
-    >
-      <img
-        src={dataUrl}
-        alt={name}
-        className="block h-auto max-h-[260px] w-full object-contain"
-        draggable={false}
-      />
-    </button>
+    <span {...menu.frameProps} className="group/picture relative block max-w-full">
+      <button
+        ref={pinchRef}
+        type="button"
+        className={cn(THUMBNAIL_BUTTON_CLASS_NAME, className)}
+        aria-label={`Preview ${name}`}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          expand();
+        }}
+      >
+        <img
+          {...pictureDragProps(picture)}
+          src={dataUrl}
+          alt={name}
+          className={cn(
+            PICTURE_TOUCH_CLASS_NAME,
+            "block h-auto max-h-[260px] w-full object-contain",
+          )}
+        />
+      </button>
+      {menu.button}
+    </span>
   );
 });

@@ -12,5 +12,10 @@ export function publishComposerImageSupport(threadKey: string, acceptsImages: bo
 }
 
 export function composerAcceptsImages(threadKey: string): boolean {
-  return imagesByThreadKey.get(threadKey) ?? true;
+  return composerImageSupport(threadKey) ?? true;
+}
+
+/** The same, or undefined for a thread whose composer has not been on screen. */
+export function composerImageSupport(threadKey: string): boolean | undefined {
+  return imagesByThreadKey.get(threadKey);
 }

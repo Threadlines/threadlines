@@ -499,6 +499,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * would refuse both, so clients don't offer either for them.
    */
   threadPlacement: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The user can take a picture out of a message they already sent
+   * (`thread.message.picture.remove`). Older servers omit it and would refuse.
+   */
+  messagePictureRemoval: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 
