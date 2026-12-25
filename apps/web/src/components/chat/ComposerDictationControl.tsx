@@ -72,6 +72,11 @@ const UNSUPPORTED_PLATFORM_REASON = "Dictation isn't available on this server's 
 /** A press this short in hold mode is a tap, not speech: drop it and explain. */
 const HOLD_TAP_MS = 300;
 const HOLD_HINT_MS = 2_500;
+/**
+ * How long the shortcut's key has to stay up to count as let go. fcitx5 on Linux
+ * repeats a held key as a release and a new press, neither marked as a repeat.
+ */
+const KEY_RELEASE_GRACE_MS = 50;
 /** Chromium lists the system default as its own device under this id. */
 const BROWSER_DEFAULT_DEVICE_ID = "default";
 
@@ -107,6 +112,8 @@ export function useDictationGestures(input: {
   const heldKeysRef = useRef<{ code: string; modifiers: ReadonlySet<string> } | null>(null);
   /** The shortcut's own key, whose repeats stay claimed until it is pressed afresh. */
   const claimedCodeRef = useRef<string | null>(null);
+  /** That key has come up, but may be going straight back down as a repeat. */
+  const keyUpRef = useRef<{ at: number; timer: ReturnType<typeof setTimeout> } | null>(null);
 
   useEffect(
     () => () => {
@@ -163,13 +170,13 @@ export function useDictationGestures(input: {
     dictation.start();
   };
 
-  const release = (source: HoldSource) => {
+  const release = (source: HoldSource, releasedAt = Date.now()) => {
     const hold = holdRef.current;
     if (hold?.source !== source) {
       return;
     }
     holdRef.current = null;
-    if (Date.now() - hold.startedAt < HOLD_TAP_MS) {
+    if (releasedAt - hold.startedAt < HOLD_TAP_MS) {
       dictation.cancel();
       showHoldHint();
       return;
@@ -177,15 +184,27 @@ export function useDictationGestures(input: {
     dictation.stop();
   };
 
+  const forgetKeyUp = () => {
+    const keyUp = keyUpRef.current;
+    if (keyUp) {
+      clearTimeout(keyUp.timer);
+      keyUpRef.current = null;
+    }
+    return keyUp;
+  };
+
   const releaseKeys = () => {
+    // A tap is judged by when the key came up, not by when the wait ran out.
+    const releasedAt = forgetKeyUp()?.at;
     heldKeysRef.current = null;
-    release("keyboard");
+    release("keyboard", releasedAt);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
     const code = event.code || event.key;
     if (claimedCodeRef.current === code) {
-      if (event.repeat) {
+      // Straight back down after coming up: the same hold, repeating.
+      if (forgetKeyUp() || event.repeat) {
         // With a modifier already up, a repeat would otherwise type the letter
         // or run another shortcut.
         event.preventDefault();
@@ -234,23 +253,30 @@ export function useDictationGestures(input: {
   // macOS sends no keyup for a letter while Cmd is down, so a modifier coming
   // up ends the hold too.
   const onKeyUp = (event: KeyboardEvent) => {
-    const held = heldKeysRef.current;
-    if (held && ((event.code || event.key) === held.code || held.modifiers.has(event.key))) {
+    if ((event.code || event.key) === claimedCodeRef.current) {
+      forgetKeyUp();
+      keyUpRef.current = {
+        at: Date.now(),
+        timer: setTimeout(() => listenersRef.current.onKeyLetGo(), KEY_RELEASE_GRACE_MS),
+      };
+      return;
+    }
+    if (heldKeysRef.current?.modifiers.has(event.key)) {
       releaseKeys();
     }
   };
 
   // The listeners are added once and call through to the latest render, so a
   // release is never judged against the state from before the recording began.
-  const listenersRef = useRef({ onKeyDown, onKeyUp, onBlur: releaseKeys });
+  const listenersRef = useRef({ onKeyDown, onKeyUp, onKeyLetGo: releaseKeys });
   useLayoutEffect(() => {
-    listenersRef.current = { onKeyDown, onKeyUp, onBlur: releaseKeys };
+    listenersRef.current = { onKeyDown, onKeyUp, onKeyLetGo: releaseKeys };
   });
   useEffect(() => {
     const keyDown = (event: KeyboardEvent) => listenersRef.current.onKeyDown(event);
     const keyUp = (event: KeyboardEvent) => listenersRef.current.onKeyUp(event);
     // The keyup goes to whatever took the focus, so losing it counts as letting go.
-    const blur = () => listenersRef.current.onBlur();
+    const blur = () => listenersRef.current.onKeyLetGo();
     window.addEventListener("keydown", keyDown, true);
     window.addEventListener("keyup", keyUp, true);
     window.addEventListener("blur", blur);
@@ -258,6 +284,9 @@ export function useDictationGestures(input: {
       window.removeEventListener("keydown", keyDown, true);
       window.removeEventListener("keyup", keyUp, true);
       window.removeEventListener("blur", blur);
+      // `useDictation` lets go of the microphone when the composer unmounts.
+      clearTimeout(keyUpRef.current?.timer);
+      keyUpRef.current = null;
     };
   }, []);
 

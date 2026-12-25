@@ -311,6 +311,18 @@ describe("ComposerDictationControl", () => {
       return event;
     }
 
+    /** Long enough for a released letter to count as let go. */
+    const letGo = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+    /** A held key as fcitx5 repeats it: a release and a new press, unmarked. */
+    function repeatAsPairs() {
+      for (let repeat = 0; repeat < 5; repeat += 1) {
+        now += repeat === 0 ? 250 : 25;
+        key("keyup", "D");
+        expect(key("keydown", "D").defaultPrevented).toBe(true);
+      }
+    }
+
     async function renderReady(props: Parameters<typeof Harness>[0] = {}) {
       installEnvironmentApi(makeStatus("ready"));
       const mounted = await renderInApp(<Harness {...props} />);
@@ -333,7 +345,7 @@ describe("ComposerDictationControl", () => {
       now += 1_000;
       key("keyup", "D");
 
-      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(calls.stop).toHaveBeenCalledTimes(1));
       await mounted.unmount();
     });
 
@@ -363,6 +375,24 @@ describe("ComposerDictationControl", () => {
       await mounted.unmount();
     });
 
+    it("keeps recording through repeats that arrive as release and press pairs", async () => {
+      const mounted = await renderReady();
+
+      key("keydown", "D");
+      await recording();
+      repeatAsPairs();
+      await letGo();
+
+      expect(calls.start).toHaveBeenCalledTimes(1);
+      expect(calls.cancel).not.toHaveBeenCalled();
+      expect(calls.stop).not.toHaveBeenCalled();
+
+      key("keyup", "D");
+      await letGo();
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await mounted.unmount();
+    });
+
     it("drops a short tap and says how to use it", async () => {
       const mounted = await renderReady();
 
@@ -371,7 +401,7 @@ describe("ComposerDictationControl", () => {
       now += 100;
       key("keyup", "D");
 
-      expect(calls.cancel).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(calls.cancel).toHaveBeenCalledTimes(1));
       expect(calls.stop).not.toHaveBeenCalled();
       const label = isMacPlatform(navigator.platform) ? "\u21e7\u2318D" : "Ctrl+Shift+D";
       await expect
@@ -427,7 +457,7 @@ describe("ComposerDictationControl", () => {
       now += 1_000;
       key("keyup", "D");
 
-      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(calls.stop).toHaveBeenCalledTimes(1));
       await mounted.unmount();
     });
 
@@ -439,10 +469,30 @@ describe("ComposerDictationControl", () => {
         key("keydown", "D");
         key("keyup", "D");
         await recording();
+        await letGo();
         expect(calls.stop).not.toHaveBeenCalled();
         key("keydown", "D");
 
         expect(calls.stop).toHaveBeenCalledTimes(1);
+        await mounted.unmount();
+      } finally {
+        updateSettings({ dictationHoldToRecord: true });
+      }
+    });
+
+    it("toggles once through release and press pairs when hold-to-record is off", async () => {
+      updateSettings({ dictationHoldToRecord: false });
+      try {
+        const mounted = await renderReady();
+
+        key("keydown", "D");
+        await recording();
+        repeatAsPairs();
+        key("keyup", "D");
+        await letGo();
+
+        expect(calls.start).toHaveBeenCalledTimes(1);
+        expect(calls.stop).not.toHaveBeenCalled();
         await mounted.unmount();
       } finally {
         updateSettings({ dictationHoldToRecord: true });
@@ -465,7 +515,7 @@ describe("ComposerDictationControl", () => {
       now += 1_000;
       key("keyup", "d", { shift: false });
 
-      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(calls.stop).toHaveBeenCalledTimes(1));
       await mounted.unmount();
     });
   });
