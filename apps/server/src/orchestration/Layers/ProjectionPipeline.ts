@@ -1049,6 +1049,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        // Neither moves `updatedAt`: where the user put it is not work on it.
+        case "thread.placed":
+        case "thread.child-order-set": {
+          const existingRow = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isNone(existingRow)) {
+            return;
+          }
+          yield* projectionThreadRepository.upsert({
+            ...existingRow.value,
+            ...(event.type === "thread.placed"
+              ? { placedUnderThreadId: event.payload.underThreadId }
+              : { childOrder: event.payload.childOrder }),
+          });
+          return;
+        }
+
         // Neither moves `updatedAt`: not work on the child.
         case "thread.handed-back":
         case "thread.parent-attachment-set": {

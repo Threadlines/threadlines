@@ -41,6 +41,7 @@ import {
   preloadThreadRenameDialog,
   ThreadRenameDialogHost,
 } from "../components/ThreadRenameDialog";
+import { preloadThreadPlaceDialog, ThreadPlaceDialogHost } from "../components/ThreadPlaceDialog";
 import {
   announceUpdateOnce,
   preloadWhatsNewDialog,
@@ -66,9 +67,7 @@ import {
 } from "../components/chat/ProviderSignInDialog";
 import { OutsideAgentsHost } from "../components/outsideAgents/OutsideAgentsHost";
 import { preloadOutsideAgentDialog } from "../components/outsideAgents/outsideAgentDialog";
-import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
 import { ProviderUpdateProgress } from "../components/ProviderUpdateProgress";
-import { SourceControlToolUpdateLaunchNotification } from "../components/SourceControlToolUpdateLaunchNotification";
 import { SavedEnvironmentConnectionOverlay } from "../components/SavedEnvironmentConnectionOverlay";
 import { AppReloadingState, AppReloadNeededState } from "../components/ConnectionStatusStates";
 import {
@@ -189,6 +188,19 @@ const ThemeLibrarySyncLazy = lazyWithPreload(() =>
 // Shows once, days after the first use and only in a quiet moment.
 const GitHubStarPromptRuntimeLazy = lazyWithPreload(() =>
   import("../components/GitHubStarPromptRuntime").then((module) => module.GitHubStarPromptRuntime),
+);
+
+// The launch notices about updates to agents and to git tools.
+const ProviderUpdateLaunchNotificationLazy = lazyWithPreload(() =>
+  import("../components/ProviderUpdateLaunchNotification").then(
+    (module) => module.ProviderUpdateLaunchNotification,
+  ),
+);
+
+const SourceControlToolUpdateLaunchNotificationLazy = lazyWithPreload(() =>
+  import("../components/SourceControlToolUpdateLaunchNotification").then(
+    (module) => module.SourceControlToolUpdateLaunchNotification,
+  ),
 );
 
 const LowSpaceNoticesLazy = lazyWithPreload(() =>
@@ -335,6 +347,7 @@ function RootRouteView() {
           <MoveThreadsDialogHost />
           <ProjectSetupDialogHost />
           <ThreadRenameDialogHost />
+          <ThreadPlaceDialogHost />
           <DeviceRenameDialogHost />
           <ConnectComputerDialogHost />
           <WhatsNewDialogHost />
@@ -352,9 +365,17 @@ function RootRouteView() {
             </OptionalChunk>
           ) : null}
           <GettingStartedRuntime />
-          {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
+          {primaryEnvironmentAuthenticated ? (
+            <OptionalChunk>
+              <ProviderUpdateLaunchNotificationLazy.Component />
+            </OptionalChunk>
+          ) : null}
           <ProviderUpdateProgress />
-          {primaryEnvironmentAuthenticated ? <SourceControlToolUpdateLaunchNotification /> : null}
+          {primaryEnvironmentAuthenticated ? (
+            <OptionalChunk>
+              <SourceControlToolUpdateLaunchNotificationLazy.Component />
+            </OptionalChunk>
+          ) : null}
           {primaryEnvironmentAuthenticated ? <WebSocketConnectionCoordinator /> : null}
           <ComputerStallNotices />
           {shownRouteId !== "/setup" ? (
@@ -972,6 +993,7 @@ function AppShellIdlePreloads() {
       preloadCommandPaletteDialog();
       preloadDestinationLists();
       void preloadThreadRenameDialog();
+      void preloadThreadPlaceDialog();
       void preloadDeviceRenameDialog();
       void preloadThreadMoveDialog();
       void preloadMoveThreadsDialog();

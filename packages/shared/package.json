@@ -503,6 +503,10 @@
       "types": "./src/threadGoal.ts",
       "import": "./src/threadGoal.ts"
     },
+    "./threadPlacement": {
+      "types": "./src/threadPlacement.ts",
+      "import": "./src/threadPlacement.ts"
+    },
     "./projectLead": {
       "types": "./src/projectLead.ts",
       "import": "./src/projectLead.ts"

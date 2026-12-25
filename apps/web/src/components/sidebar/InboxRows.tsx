@@ -84,6 +84,7 @@ import {
   WAITING_STATUS_TONE,
   WORKING_PILL,
   type ChildThreadsSummary,
+  type InboxFamilyLine,
   type InboxRemoteChild,
   type ThreadStatusPill,
 } from "../Sidebar.logic";
@@ -97,6 +98,7 @@ import {
   threadMoveStatusWord,
 } from "../../threadMoveStatus";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { inboxDragRowProps, useInboxRowDrag } from "./InboxLiveList";
 import { type TurnNote, TurnRowLines, turnStatusNote } from "./YourTurnRows";
 import type { InboxTurn } from "./yourTurn.logic";
 import {
@@ -111,6 +113,88 @@ const ROW_ITEM_CLASS_NAME = "group/thread-row relative w-full";
 
 /** The left edge of a title after its project's mark (see TurnRowLines). */
 const ROW_INDENT_CLASS_NAME = "pl-[34px]";
+
+/**
+ * A thread row being dragged: still there, plainly on its way elsewhere. Its
+ * buttons go (the press that began the drag focused it, which shows them), and
+ * the line passing it by stays whole.
+ */
+const ROW_DRAGGED_CLASS_NAME =
+  "[&>*:not([data-family-line])]:opacity-45 [&_[data-row-actions]]:invisible";
+
+/** How a row under another thread hangs from it (`inboxFamilyRows`). */
+export interface FamilyRowPlace {
+  readonly line: InboxFamilyLine;
+  readonly starterLine: InboxFamilyLine | null;
+}
+
+/** The one place of a thread its parent's agent started, with nothing after it. */
+export const ONLY_CHILD_PLACE: FamilyRowPlace = {
+  line: { elbow: true, passes: false },
+  starterLine: null,
+};
+
+/** Where a child row's dot starts, clear of the line; a step further in for one that came along. */
+const familyRowIndent = (place: FamilyRowPlace, indented: boolean) =>
+  place.starterLine === null
+    ? indented
+      ? ROW_INDENT_CLASS_NAME
+      : "pl-[30px]"
+    : indented
+      ? "pl-[52px]"
+      : "pl-[48px]";
+
+/**
+ * The line from a thread to the ones its agent started, drawn a row at a time:
+ * down past this row, in to it, or both. A thread the user put there has none
+ * turning in to it.
+ */
+function FamilyLine({
+  place,
+  indented,
+  elbowAt = "[--elbow:50%]",
+}: {
+  readonly place: FamilyRowPlace;
+  /** See InboxChildRowProps.indented. */
+  readonly indented: boolean;
+  /** Sets how far down the row the line turns in: the middle of the title's line. */
+  readonly elbowAt?: string | undefined;
+}) {
+  const piece = (line: InboxFamilyLine, left: string) => (
+    <>
+      {line.passes ? (
+        <span
+          className={cn(
+            "absolute bottom-0 border-l border-foreground/30",
+            // From where the elbow bends away: see-through lines darken where they overlap.
+            line.elbow ? "top-[calc(var(--elbow)-6px)]" : "top-0",
+            left,
+          )}
+        />
+      ) : null}
+      {line.elbow ? (
+        <span
+          className={cn(
+            "absolute top-0 h-(--elbow) w-[9px] rounded-bl-md border-b border-l border-foreground/30",
+            left,
+          )}
+        />
+      ) : null}
+    </>
+  );
+  return (
+    <span
+      aria-hidden="true"
+      data-family-line
+      className={cn("pointer-events-none absolute inset-y-0 left-0", elbowAt)}
+    >
+      {piece(place.line, indented ? "left-[19px]" : "left-4")}
+      {place.starterLine === null
+        ? null
+        : piece(place.starterLine, indented ? "left-[37px]" : "left-[33px]")}
+    </span>
+  );
+}
 
 /** A row on a computer this app has lost: still there to read, plainly not live. */
 const ROW_OUT_OF_REACH_CLASS_NAME = "opacity-60";
@@ -338,6 +422,7 @@ function RowFloatingActions(props: {
 }) {
   return (
     <div
+      data-row-actions
       className={cn(
         ROW_ACTIONS_CLASS_NAME,
         props.alwaysVisible === true && "sm:pointer-events-auto sm:opacity-100",
@@ -943,6 +1028,8 @@ export interface InboxThreadRowProps {
    * project name usually sits ("↳ Ship the 0.6 release").
    */
   wrappedParentTitle?: string | null | undefined;
+  /** The user put it under that one; its agent didn't start it. */
+  wrappedParentPlacedIt?: boolean | undefined;
   /**
    * A thread an agent on another computer started, standing on its own (the
    * machine filter hides its parent, or the app can't see that computer):
@@ -1023,6 +1110,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     family = null,
     onToggleFamily,
     wrappedParentTitle = null,
+    wrappedParentPlacedIt = false,
     remoteParent = null,
     lineage,
     onSwipeAction,
@@ -1034,6 +1122,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
+  const dragState = useInboxRowDrag(threadKey);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
   const runningTerminalIds = useTerminalStateStore(
     (state) =>
@@ -1362,12 +1451,23 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
       </Tooltip>
     </RowFloatingActions>
   ) : null;
+  const dropHint = (
+    <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-info-foreground">
+      <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
+      <span className="min-w-0 truncate">Drop to put it under this thread</span>
+    </span>
+  );
   const inboxLines = (
     <>
-      {/* Line one: where the work lives, and what it is doing. */}
+      {/* Line one: where the work lives, and what it is doing. A thread held
+          over the row covers it with what dropping there does. */}
+      {dragState === "target" ? dropHint : null}
       <div
         data-testid={`thread-detail-${thread.id}`}
-        className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground/45"
+        className={cn(
+          "flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground/45",
+          dragState === "target" && "hidden",
+        )}
       >
         {status ? (
           <span
@@ -1531,6 +1631,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
       ? `${remoteParent.title} on ${remoteParent.computerLabel}`
       : wrappedParentTitle;
   const oneLine = turn === "idle";
+  const oneLineDropHint = oneLine && dragState === "target";
   const countsFamily = family !== null && oneLine && !jumpLabel;
   const turnNote =
     turn !== "working"
@@ -1555,7 +1656,9 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         ) : null
       }
       title={
-        isRenaming ? (
+        oneLineDropHint ? (
+          <span className="flex min-w-0 flex-1">{dropHint}</span>
+        ) : isRenaming ? (
           renameField
         ) : (
           <>
@@ -1590,7 +1693,15 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
             )}
             {/* On two lines, the second names it in the project's place. */}
             {startedByTitle !== null && oneLine ? (
-              <span role="img" aria-label={`Started by ${startedByTitle}`} className="inline-flex">
+              <span
+                role="img"
+                aria-label={
+                  wrappedParentPlacedIt && remoteParent === null
+                    ? `Under ${startedByTitle}`
+                    : `Started by ${startedByTitle}`
+                }
+                className="inline-flex"
+              >
                 <CornerDownRightIcon className="size-3" />
               </span>
             ) : null}
@@ -1653,7 +1764,9 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         </span>
       }
       place={
-        startedByTitle !== null ? (
+        dragState === "target" ? (
+          dropHint
+        ) : startedByTitle !== null ? (
           <span className="flex min-w-0 items-center gap-1">
             <CornerDownRightIcon aria-hidden className="size-2.5 shrink-0" />
             <span className="min-w-0 truncate">{startedByTitle}</span>
@@ -1674,10 +1787,15 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   return (
     // The column measures the inbox's kinds of row to fill its height.
     <li
-      className={cn(ROW_ITEM_CLASS_NAME, outOfReach && ROW_OUT_OF_REACH_CLASS_NAME)}
+      className={cn(
+        ROW_ITEM_CLASS_NAME,
+        outOfReach && ROW_OUT_OF_REACH_CLASS_NAME,
+        dragState === "dragged" && ROW_DRAGGED_CLASS_NAME,
+      )}
       data-thread-item
       data-out-of-reach={outOfReach ? "true" : undefined}
       data-inbox-live-row={oneLine ? "compact" : family ? "family" : "plain"}
+      {...inboxDragRowProps(threadKey, dragState)}
     >
       {/* Swiped right it pins (or unpins); swiped left it wraps up, when the
           Wrap up button would. */}
@@ -1696,7 +1814,14 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
       >
         {/* The surface holds the row and its family's summary line, so the two
           read, hover and highlight as one row. */}
-        <div ref={setRowSurface} className={resolveRowSurfaceTone({ isActive, isSelected })}>
+        <div
+          ref={setRowSurface}
+          className={
+            dragState === "target"
+              ? "bg-info-foreground/13"
+              : resolveRowSurfaceTone({ isActive, isSelected })
+          }
+        >
           <ThreadHoverCard thread={thread} status={status} lineage={lineage}>
             <div
               role="button"
@@ -1773,6 +1898,10 @@ export interface InboxChildRowProps {
   onSwipeAction?: ThreadRowSwipeHandler | undefined;
   /** Lines it up under its parent's title, in the "Your turn" list. */
   indented?: boolean | undefined;
+  /** How it hangs from the thread it is under. */
+  place: FamilyRowPlace;
+  /** Its project isn't its parent's: the row carries that project's mark. */
+  showProjectMark?: boolean | undefined;
 }
 
 /**
@@ -1835,10 +1964,14 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
     computerLabel = null,
     onSwipeAction,
     indented = false,
+    place,
+    showProjectMark = false,
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const dragState = useInboxRowDrag(threadKey);
+  const threadProject = useThreadProject(thread);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
   const isRenaming = renamingThreadKey === threadKey;
   const shownStatus = isDone ? null : status;
@@ -1942,9 +2075,14 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
 
   return (
     <li
-      className={cn(ROW_ITEM_CLASS_NAME, outOfReach && ROW_OUT_OF_REACH_CLASS_NAME)}
+      className={cn(
+        ROW_ITEM_CLASS_NAME,
+        outOfReach && ROW_OUT_OF_REACH_CLASS_NAME,
+        dragState === "dragged" && ROW_DRAGGED_CLASS_NAME,
+      )}
       data-thread-item
       data-inbox-child-row="local"
+      {...inboxDragRowProps(threadKey, dragState)}
     >
       {/* The same action as its button: Reopen once wrapped (swiped right),
           Wrap up while it can be (swiped left). */}
@@ -1972,7 +2110,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
             className={cn(
               ROW_SURFACE_CLASS_NAME,
               "flex min-w-0 items-center gap-1.5 px-3 py-[5px] pointer-coarse:py-2",
-              indented && ROW_INDENT_CLASS_NAME,
+              familyRowIndent(place, indented),
               resolveRowSurfaceTone({ isActive, isSelected }),
             )}
             onClick={handleRowClick}
@@ -1993,6 +2131,21 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
                 )}
               />
             )}
+            {showProjectMark && threadProject ? (
+              <span
+                role="img"
+                aria-label={threadProject.name}
+                data-testid={`child-project-${thread.id}`}
+                className="inline-flex shrink-0 items-center"
+              >
+                <ProjectFavicon
+                  cwd={threadProject.cwd}
+                  environmentId={thread.environmentId}
+                  name={threadProject.name}
+                  className="size-3 shrink-0"
+                />
+              </span>
+            ) : null}
             {isRenaming ? (
               <input
                 ref={handleRenameInputRef}
@@ -2090,6 +2243,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
           </div>
         </ThreadHoverCard>
       </SwipeableRow>
+      <FamilyLine place={place} indented={indented} />
     </li>
   );
 });
@@ -2112,8 +2266,11 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
   onOpen,
   isActive = false,
   indented = false,
+  place,
 }: {
   child: InboxRemoteChild;
+  /** See InboxChildRowProps.place. */
+  place: FamilyRowPlace;
   /** See InboxChildRowProps.indented. */
   indented?: boolean | undefined;
   /** See InboxChildRowProps.shortTitle. */
@@ -2131,7 +2288,11 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
   const showAction = onSetDone !== undefined && child.canWrap === true;
   const open = useRemoteChildOpen(child, onOpen);
   return (
-    <li className={ROW_ITEM_CLASS_NAME} data-inbox-child-row="remote">
+    <li
+      className={ROW_ITEM_CLASS_NAME}
+      data-inbox-child-row="remote"
+      {...inboxDragRowProps(child.threadKey, null)}
+    >
       <div
         data-testid={`remote-child-row-${child.threadKey}`}
         data-wrapped={child.isDone ? "true" : undefined}
@@ -2139,7 +2300,7 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
         {...open}
         className={cn(
           "px-3 py-[5px] select-none pointer-coarse:py-2",
-          indented && ROW_INDENT_CLASS_NAME,
+          familyRowIndent(place, indented),
           open.role === undefined
             ? "cursor-default"
             : cn(ROW_SURFACE_CLASS_NAME, resolveRowSurfaceTone({ isActive, isSelected: false })),
@@ -2211,6 +2372,15 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
           </TooltipPopup>
         </Tooltip>
       </div>
+      <FamilyLine
+        place={place}
+        indented={indented}
+        // Two lines here, and a finger's button makes the first one taller.
+        elbowAt={cn(
+          "[--elbow:13px]",
+          showAction ? "pointer-coarse:[--elbow:22px]" : "pointer-coarse:[--elbow:16px]",
+        )}
+      />
     </li>
   );
 });
@@ -2669,6 +2839,8 @@ export interface InboxDoneRowProps {
   childCount?: number | undefined;
   /** A child standing apart from its parent's family (InboxDoneRow.startedBy): the parent's title. */
   startedByTitle?: string | null | undefined;
+  /** The wrapped thread the user put it under (InboxDoneRow.placedUnder): that one's title. */
+  placedUnderTitle?: string | null | undefined;
   /** See ThreadHoverCardPayload.lineage. */
   lineage?: ThreadHoverCardLineage | undefined;
   /** See InboxThreadRowProps.onSwipeAction. */
@@ -2699,6 +2871,7 @@ export const InboxDoneRow = memo(function InboxDoneRow(props: InboxDoneRowProps)
     openPrLink,
     childCount = 0,
     startedByTitle = null,
+    placedUnderTitle = null,
     lineage,
     onSwipeAction,
   } = props;
@@ -2816,6 +2989,12 @@ export const InboxDoneRow = memo(function InboxDoneRow(props: InboxDoneRowProps)
     [attemptArchiveThread, threadRef],
   );
   const isConfirmingArchive = confirmingArchiveThreadKey === threadKey;
+  const fromLabel =
+    startedByTitle !== null
+      ? `Started by ${startedByTitle}`
+      : placedUnderTitle !== null
+        ? `Under ${placedUnderTitle}`
+        : null;
 
   return (
     <li
@@ -2894,11 +3073,11 @@ export const InboxDoneRow = memo(function InboxDoneRow(props: InboxDoneRowProps)
             {/* A child standing here apart from its parent's family: the
               arrow marks it as started by another thread, which the hover card
               names. */}
-            {startedByTitle !== null ? (
+            {fromLabel !== null ? (
               <span
                 role="img"
-                aria-label={`Started by ${startedByTitle}`}
-                title={`Started by ${startedByTitle}`}
+                aria-label={fromLabel}
+                title={fromLabel}
                 data-testid={`done-started-by-${thread.id}`}
                 className="-mr-1 inline-flex shrink-0 items-center text-muted-foreground/60"
               >

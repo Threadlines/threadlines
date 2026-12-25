@@ -40,6 +40,7 @@ import {
   resolveThreadAttention,
   inboxLiveRowHasAttention,
   inboxLiveRowHoldsOpenChild,
+  inboxFamilyRows,
   inboxLiveRowThreadKeys,
   isThreadDone,
   isUnreadFinishedWork,
@@ -2084,11 +2085,18 @@ describe("child thread families", () => {
     dotClass: `dot-${label}`,
     pulse: false,
   });
-  type Entry = InboxFamilyEntry & { readonly parent: string | null };
+  type Entry = InboxFamilyEntry & {
+    readonly parent: string | null;
+    readonly placedUnder: string | null;
+  };
   const entry = (
     id: string,
     options: {
       parent?: string;
+      /** The thread the user put it under. */
+      under?: string;
+      /** The user's order for the threads under it. */
+      order?: readonly string[];
       status?: ThreadStatusPill | null;
       done?: boolean;
       createdAt?: string;
@@ -2104,6 +2112,7 @@ describe("child thread families", () => {
       id: ThreadId.make(id),
       createdAt: options.createdAt ?? "2026-10-01T00:00:00.000Z",
       title: options.title ?? id,
+      ...(options.order ? { childOrder: options.order.map((key) => ThreadId.make(key)) } : {}),
     },
     status: options.status ?? null,
     isDone: options.done ?? false,
@@ -2112,6 +2121,7 @@ describe("child thread families", () => {
     deliveredAt: options.deliveredAt ?? null,
     wrappedByUser: options.wrappedByUser ?? false,
     parent: options.parent ?? null,
+    placedUnder: options.under ?? null,
   });
   const rowCache = createInboxRowCache<Entry>();
   const sections = (
@@ -2129,6 +2139,7 @@ describe("child thread families", () => {
       entries,
       rowCache,
       parentKeyOf: (candidate) => candidate.parent,
+      placedParentKeyOf: (candidate) => candidate.placedUnder,
       inScope: options.inScope ?? (() => true),
       isFamilyOpen: (key) => options.open?.includes(key) ?? false,
       activeThreadKey: options.active ?? null,
@@ -2495,6 +2506,83 @@ describe("child thread families", () => {
         inScope: (candidate) => candidate.threadKey !== "release",
       }).live.map((row) => row.entry.threadKey),
     ).toEqual(["separated"]);
+  });
+
+  it("draws threads the user put under one in their order, off the line, with the ones those started", () => {
+    const entries = [
+      entry("release", { order: ["design", "changelog", "flake"] }),
+      entry("flake", { parent: "release", createdAt: "2026-10-01T00:01:00.000Z" }),
+      entry("changelog", { parent: "release", createdAt: "2026-10-01T00:02:00.000Z" }),
+      entry("design", { under: "release", done: true }),
+      entry("icons", { parent: "design" }),
+      // Not in the order yet: after the ones that are.
+      entry("newest", { under: "release", createdAt: "2026-10-01T00:03:00.000Z" }),
+      entry("paste"),
+    ];
+    const { live, done } = sections(entries, { open: ["release"] });
+    expect(live.map((row) => row.entry.threadKey)).toEqual(["release", "paste"]);
+    // Wrapped, it still sits where the user put it.
+    expect(done).toEqual([]);
+    const lines = (row: (typeof live)[number]) =>
+      inboxFamilyRows(row).map(({ child, line, starterLine, placed }) => [
+        child.threadKey,
+        `${line.passes ? "|" : ""}${line.elbow ? "L" : ""}`,
+        starterLine === null ? null : `${starterLine.passes ? "|" : ""}L`,
+        placed,
+      ]);
+    expect(lines(live[0]!)).toEqual([
+      ["design", "|", null, true],
+      ["icons", "|", "L", false],
+      ["changelog", "|L", null, false],
+      ["flake", "L", null, false],
+      ["newest", "", null, true],
+    ]);
+
+    // Wrapped there, it holds the threads it started, wrapped or not: Wrapped has no row for them.
+    const wrappedToo = entries.map((candidate) =>
+      candidate.threadKey === "icons" ? { ...candidate, isDone: true } : candidate,
+    );
+    const { live: held, done: shelf } = sections(wrappedToo, { open: ["release"] });
+    expect(held[0]!.shownChildren.map((child) => child.threadKey)).toContain("icons");
+    expect(shelf).toEqual([]);
+
+    // Folded, one that needs the user brings the thread that started it along.
+    const [folded] = sections(
+      entries.map((candidate) =>
+        candidate.threadKey === "icons"
+          ? { ...candidate, status: status("Awaiting Input") }
+          : candidate,
+      ),
+    ).live;
+    expect(folded!.shownChildren.map((child) => child.threadKey)).toEqual(["design", "icons"]);
+  });
+
+  it("gives a thread back its own row while the one the user put it under is wrapped or gone", () => {
+    const wrapped = sections([
+      entry("release", { done: true }),
+      entry("design", { under: "release" }),
+      entry("notes", { under: "release", done: true }),
+      entry("orphan", { under: "archived" }),
+    ]);
+    expect(
+      wrapped.live.map((row) => [row.entry.threadKey, row.wrappedParent?.threadKey ?? null]),
+    ).toEqual([
+      ["design", "release"],
+      ["orphan", null],
+    ]);
+    expect(
+      wrapped.done.map((row) => [row.entry.threadKey, row.placedUnder?.threadKey ?? null]),
+    ).toEqual([
+      ["release", null],
+      ["notes", "release"],
+    ]);
+    // It goes with the thread it is under, not with its own project's scope.
+    const scoped = sections([entry("release"), entry("design", { under: "release" })], {
+      inScope: (candidate) => candidate.threadKey === "release",
+    });
+    expect(scoped.live.map((row) => row.children.map((child) => child.threadKey))).toEqual([
+      ["design"],
+    ]);
   });
 
   it("says what matters most on the summary line", () => {

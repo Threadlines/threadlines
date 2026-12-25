@@ -4964,6 +4964,118 @@ it.effect("keeps first transcript event order after clock rollback, updates, and
   ),
 );
 
+it.effect("keeps where the user put threads, and their order, after reopening SQLite", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig;
+    const makeLayer = () =>
+      Layer.mergeAll(
+        OrchestrationProjectionPipelineLive,
+        OrchestrationProjectionSnapshotQueryLive,
+      ).pipe(
+        Layer.provideMerge(OrchestrationEventStoreLive),
+        Layer.provide(RepositoryIdentityResolverLive),
+        Layer.provideMerge(makeSqlitePersistenceLive(dbPath)),
+      );
+    const parent = ThreadId.make("placement-parent");
+    const child = ThreadId.make("placement-child");
+    const createdAt = "2026-12-01T00:00:00.000Z";
+    const placedAt = "2026-12-02T00:00:00.000Z";
+    const envelope = (id: string, occurredAt = createdAt) => ({
+      eventId: EventId.make(id),
+      occurredAt,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+    });
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore;
+      for (const [index, threadId] of [parent, child].entries()) {
+        const projectId = ProjectId.make(`placement-project-${index}`);
+        yield* store.append({
+          ...envelope(projectId),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          type: "project.created",
+          payload: {
+            projectId,
+            title: projectId,
+            workspaceRoot: `/tmp/${projectId}`,
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        yield* store.append({
+          ...envelope(threadId),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          type: "thread.created",
+          payload: {
+            threadId,
+            projectId,
+            title: threadId,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+      }
+      yield* store.append({
+        ...envelope("ordered", placedAt),
+        aggregateKind: "thread",
+        aggregateId: parent,
+        type: "thread.child-order-set",
+        payload: { threadId: parent, childOrder: [child], at: placedAt },
+      });
+      yield* store.append({
+        ...envelope("placed", placedAt),
+        aggregateKind: "thread",
+        aggregateId: child,
+        type: "thread.placed",
+        payload: { threadId: child, underThreadId: parent, at: placedAt },
+      });
+      yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+    }).pipe(Effect.provide(makeLayer()));
+
+    yield* Effect.gen(function* () {
+      yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+      const query = yield* ProjectionSnapshotQuery;
+      for (const threads of [
+        (yield* query.getShellSnapshot()).threads,
+        (yield* query.getSnapshot()).threads,
+        (yield* query.getCommandReadModel()).threads,
+        [
+          ...Option.toArray(yield* query.getThreadShellById(parent)),
+          ...Option.toArray(yield* query.getThreadShellById(child)),
+        ],
+        [
+          ...Option.toArray(yield* query.getThreadDetailById(parent)),
+          ...Option.toArray(yield* query.getThreadDetailById(child)),
+        ],
+      ]) {
+        assert.deepStrictEqual(threads.find((thread) => thread.id === parent)?.childOrder, [child]);
+        const placed = threads.find((thread) => thread.id === child);
+        assert.strictEqual(placed?.placedUnderThreadId, parent);
+        // Organizing isn't activity: it must not resort the list.
+        assert.strictEqual(placed?.updatedAt, createdAt);
+      }
+    }).pipe(Effect.provide(makeLayer()));
+  }).pipe(
+    Effect.provide(
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-placement-restart-" }),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
 it.effect(
   "restores peer approval cards, session grants and quiet inboxes after reopening SQLite",
   () =>

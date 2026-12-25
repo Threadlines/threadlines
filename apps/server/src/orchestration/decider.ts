@@ -189,6 +189,7 @@ import { NOT_THE_LINKS_THREAD, stillLinksThread, turnLiftsMoveFence } from "./li
 import { decideThreadActionReview, expireThreadActionReview } from "./threadActionDecisions.ts";
 import { projectEvent } from "./projector.ts";
 import { checkoutSelectedEvents, leavesLentWorktree, movesCheckout } from "./threadCheckout.ts";
+import { decideChildOrderSet, decideThreadPlace } from "./threadPlacementDecisions.ts";
 import { canReplaceThreadTitle } from "./threadTitle.ts";
 import { familyWorkStopped } from "./threadMoveCarry.ts";
 import {
@@ -2066,7 +2067,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // One pointer: naming a new lead replaces the old one in this event.
       const occurredAt = yield* nowIso;
-      return {
+      const leadEvent: PlannedOrchestrationEvent = {
         ...withEventBase({
           aggregateKind: "project",
           aggregateId: command.projectId,
@@ -2080,6 +2081,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: occurredAt,
         },
       };
+      const lead = readModel.threads.find((thread) => thread.id === command.threadId);
+      if (lead === undefined || (lead.placedUnderThreadId ?? null) === null) return leadEvent;
+      // A lead stands at the top of the list, so it leaves the thread it was under.
+      return [
+        leadEvent,
+        {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: lead.id,
+            occurredAt,
+            commandId: command.commandId,
+          }),
+          type: "thread.placed",
+          payload: { threadId: lead.id, underThreadId: null, at: occurredAt },
+        },
+      ];
     }
 
     case "project.delete": {
@@ -4049,6 +4066,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command,
           childEventBase(command, command.createdAt),
         ),
+      );
+    }
+
+    case "thread.place":
+    case "thread.child-order.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const baseFor = childEventBase(command, command.createdAt);
+      return yield* planChildThreadDecision(
+        command.type,
+        command.type === "thread.place"
+          ? decideThreadPlace(readModel, thread, command, baseFor)
+          : decideChildOrderSet(thread, command, baseFor),
       );
     }
 

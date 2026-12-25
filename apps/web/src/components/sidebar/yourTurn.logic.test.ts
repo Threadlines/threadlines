@@ -178,11 +178,17 @@ describe("arrangeByTurn", () => {
       row(entry("child-works", null), [entry("c3", pill("Working"))]),
       // Its result goes to the parent's agent, not to the user.
       row(entry("child-finished", null), [entry("c4", COMPLETED_PILL)]),
+      // The result of one the user put there goes to nobody else.
+      {
+        ...row(entry("placed-finished", null), [entry("c7", COMPLETED_PILL, { endedAt: at(9) })]),
+        placement: { placedKeys: new Set(["c7"]), starterKeyByKey: new Map() },
+      },
     ]);
     expect(drawn(rows)).toEqual([
       "yours child-asks",
       "yours child-blocked",
       "yours child-plan",
+      "yours placed-finished",
       "working child-works",
       "idle child-finished",
     ]);
