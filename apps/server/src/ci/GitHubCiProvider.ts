@@ -7,33 +7,34 @@ import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import {
-  CiProvider,
   CiProviderError,
   type CiProviderErrorReason,
   type CiProviderRepository,
+  type CiProviderShape,
   type CiRawLog,
-  RATE_LIMITED,
 } from "./CiProvider.ts";
 import { CiRequests } from "./ciRequestBudget.ts";
+import { hostFailure, parseDispatchInputs, unreadableAnswer } from "./ciShared.ts";
 import {
   JOBS_JQ,
-  parseDispatchInputs,
   RawAccessJson,
   RawAnnotationsJson,
   RawDispatchJson,
   RawJobsJson,
+  RawRefsJson,
   RawRunJson,
   RawRunsJson,
   RawWorkflowFilesJson,
   RawWorkflowsJson,
+  REFS_QUERY,
   RUN_JQ,
   toAccess,
   toJob,
+  toRefs,
   toRun,
   WORKFLOW_FILES_QUERY,
 } from "./gitHubCi.ts";
@@ -85,51 +86,31 @@ function failureReason(error: GitHubCli.GitHubCliError): CiProviderErrorReason {
 /** How `gh` passes on what GitHub answered: "gh: Not Found (HTTP 404)". */
 const GITHUB_ANSWER =
   /^(?:VCS process failed in .* exited with \d+ - )?gh: (.+?)(?: \(HTTP \d{3}\))?$/u;
+/** Only what says that no connection was made: a "read tcp" that times out comes after the request. */
 const UNREACHABLE =
-  /error connecting to|dial tcp|no such host|connection refused|network is unreachable|tls handshake|i\/o timeout/iu;
+  /error connecting to|dial tcp|no such host|connection refused|network is unreachable|tls handshake/iu;
 
-const TIMED_OUT_READ = "GitHub didn't answer in time. Try again.";
-/** A write may have worked, so trying again blindly could start it twice. */
-const TIMED_OUT: Readonly<Record<string, string>> = {
-  dispatch:
-    "GitHub didn't answer in time, so the workflow may have started. Check the run list before trying again.",
-  runAction:
-    "GitHub didn't answer in time, so this may have worked. Check the run before trying again.",
-};
-
-/**
- * What to say on screen: GitHub's own answer, or a sentence of ours. Anything
- * else `gh` or the process runner says can name the command and local folders.
- */
-function failureDetail(operation: string, reason: CiProviderErrorReason, detail: string): string {
-  if (reason === "missing-tool") {
-    return "GitHub CLI (gh) isn't installed on this computer. Install it and try again.";
-  }
-  if (reason === "unauthenticated") {
-    return "This computer isn't signed in to GitHub. Sign in under Source Control settings.";
-  }
-  if (reason === "rate-limited") {
-    return RATE_LIMITED;
-  }
-  const lines = detail.split("\n").map((line) => line.trim());
-  const answer = lines.flatMap((line) => GITHUB_ANSWER.exec(line)?.[1] ?? []).at(-1);
-  if (answer === "Not Found")
-    return "Couldn't find that on GitHub. Check your access and try again.";
-  if (answer !== undefined) return answer.slice(0, MESSAGE_MAX_LENGTH);
-  if (detail.includes("VcsProcessTimeoutError")) return TIMED_OUT[operation] ?? TIMED_OUT_READ;
-  return UNREACHABLE.test(detail)
-    ? "This computer can't reach GitHub. Check its connection and try again."
-    : "The GitHub CLI stopped before GitHub answered. Try again.";
-}
-
-const toError = (operation: string) => (error: GitHubCli.GitHubCliError) => {
-  const reason = failureReason(error);
-  return new CiProviderError({
-    operation,
-    reason,
-    detail: failureDetail(operation, reason, error.detail),
-  });
-};
+const toError =
+  (operation: string) =>
+  (error: GitHubCli.GitHubCliError): CiProviderError => {
+    const { detail } = error;
+    const answer = detail
+      .split("\n")
+      .flatMap((line) => GITHUB_ANSWER.exec(line.trim())?.[1] ?? [])
+      .at(-1);
+    return hostFailure({
+      operation,
+      kind: "github",
+      host: "github.com",
+      reason: failureReason(error),
+      answer: answer === undefined || answer === "Not Found" ? null : answer,
+      silence: detail.includes("VcsProcessTimeoutError")
+        ? "timed-out"
+        : UNREACHABLE.test(detail)
+          ? "unreachable"
+          : null,
+    });
+  };
 
 /** Splits `gh api -i` output into the headers we need and the body. */
 export function splitLogResponse(stdout: string): {
@@ -211,15 +192,7 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
         Effect.logWarning("GitHub's CI answer could not be read", {
           operation,
           detail: formatSchemaError(cause),
-        }).pipe(
-          Effect.andThen(
-            new CiProviderError({
-              operation,
-              reason: "failed",
-              detail: "GitHub sent an answer Threadlines can't read. Try again.",
-            }),
-          ),
-        ),
+        }).pipe(Effect.andThen(unreadableAnswer(operation, "github", "github.com"))),
       ),
     );
 
@@ -336,7 +309,11 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
           Effect.orElseSucceed(() => job),
         );
 
-  return CiProvider.of({
+  const provider: CiProviderShape = {
+    kind: "github",
+    events: { pullRequests: ["pull_request", "merge_group"], releases: ["release"] },
+    logsPerStep: false,
+
     access: Effect.fn("GitHubCi.access")(function* (repository) {
       const { path } = yield* checked("access", repository, []);
       const raw = yield* read(
@@ -421,12 +398,12 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
       return yield* Effect.forEach(jobs, withMessage(repository, path), { concurrency: 4 });
     }),
 
-    jobLog: Effect.fn("GitHubCi.jobLog")(function* (repository, jobId): Effect.fn.Return<
-      CiRawLog,
-      CiProviderError
-    > {
-      const { path } = yield* checked("jobLog", repository, [jobId]);
-      const logPath = `${path}/actions/jobs/${jobId}/logs`;
+    jobLog: Effect.fn("GitHubCi.jobLog")(function* (
+      repository,
+      { job },
+    ): Effect.fn.Return<CiRawLog, CiProviderError> {
+      const { path } = yield* checked("jobLog", repository, [job.id]);
+      const logPath = `${path}/actions/jobs/${job.id}/logs`;
       const first = yield* readLogPart(repository, logPath, `0-${LOG_MAX_BYTES - 1}`);
       if (first.total === null || first.total <= LOG_MAX_BYTES) {
         return { text: first.body, truncated: false };
@@ -478,6 +455,23 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
               },
             ];
       });
+    }),
+
+    listRefs: Effect.fn("GitHubCi.listRefs")(function* (repository, query) {
+      const { owner, name } = yield* checked("listRefs", repository, []);
+      const output = yield* call("listRefs", repository, ["graphql", "--input", "-"], {
+        stdin: JSON.stringify({
+          query: REFS_QUERY,
+          variables: {
+            owner,
+            name,
+            query,
+            branch: `refs/heads/${query}`,
+            tag: `refs/tags/${query}`,
+          },
+        }),
+      }).pipe(Effect.mapError(toError("listRefs")));
+      return toRefs(yield* decode("listRefs", RawRefsJson, output.stdout));
     }),
 
     dispatch: Effect.fn("GitHubCi.dispatch")(function* (repository, input) {
@@ -534,7 +528,6 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
     }),
 
     invalidateAuthCaches: Cache.invalidateAll(workflowNames),
-  });
+  };
+  return provider;
 });
-
-export const layer = Layer.effect(CiProvider, make());

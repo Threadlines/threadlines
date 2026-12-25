@@ -1,6 +1,10 @@
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -19,6 +23,16 @@ const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   stdoutTruncated: false,
   stderrTruncated: false,
 });
+
+/** What `az` does with its arguments first: `@file` and `flag=@file` become the file's text. */
+const readAsAz = (args: ReadonlyArray<string>) =>
+  args.map((arg) => {
+    const valueStart = arg.indexOf("=") + 1;
+    return arg.startsWith("@", valueStart)
+      ? arg.slice(0, valueStart) +
+          NodeFs.readFileSync(arg.slice(valueStart + 1), "utf8").replace(/\n+$/u, "")
+      : arg;
+  });
 
 const mockRun = vi.fn<VcsProcess.VcsProcessShape["run"]>();
 
@@ -275,30 +289,105 @@ describe("AzureDevOpsCli.layer", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("creates pull requests using the body file as the Azure description", () =>
+  it.effect("creates pull requests with the title and the body file's text as written", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
-      const bodyFile = `/tmp/threadlines-azure-devops-cli-.md`;
-      yield* fileSystem.writeFileString(bodyFile, "Generated body");
-      mockRun.mockReturnValueOnce(Effect.succeed(processOutput("{}")));
+      const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "azure-body-" });
+      yield* fileSystem.writeFileString(bodyFile, "- Generated body");
+      let received: ReadonlyArray<string> = [];
+      mockRun.mockImplementationOnce((input) => {
+        received = readAsAz(input.args);
+        return Effect.succeed(processOutput("{}"));
+      });
 
       const az = yield* AzureDevOpsCli.AzureDevOpsCli;
       yield* az.createPullRequest({
         cwd: "/repo",
         baseBranch: "main",
         headSelector: "feature/provider",
-        title: "Provider PR",
+        title: '@.env: 100% "done" & dusted',
         bodyFile,
       });
 
       expect(mockRun).toHaveBeenCalledWith(
-        expect.objectContaining({
-          command: "az",
-          cwd: "/repo",
-          args: expect.arrayContaining(["--description", `@${bodyFile}`]),
-        }),
+        expect.objectContaining({ command: "az", cwd: "/repo" }),
       );
-      expect(mockRun.mock.calls[0]?.[0].args).not.toContain("--output");
+      expect(received).toContain('--title=@.env: 100% "done" & dusted');
+      expect(received).toContain("--description=- Generated body");
+      expect(received).not.toContain("--output");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("hands az a name that looks like a file as a name, not as that file's contents", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const secret = yield* fileSystem.makeTempFileScoped({ prefix: "azure-secret-" });
+      yield* fileSystem.writeFileString(secret, "TOKEN=abc");
+      const args = [
+        `--source-branch=@${secret}`,
+        "--reviewers",
+        `@${secret}`,
+        "--query-parameters",
+        `path=@${secret}`,
+        "me@example.com",
+      ];
+      let received: ReadonlyArray<string> = [];
+      mockRun.mockImplementationOnce((input) => {
+        received = readAsAz(input.args);
+        return Effect.succeed(processOutput("{}"));
+      });
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      yield* az.execute({ cwd: "/repo", args });
+      expect(received).toEqual(args);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps text for az private, and removes it when az fails or is cancelled", () =>
+    Effect.gen(function* () {
+      const folders: string[] = [];
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const run = (outcome: ReturnType<VcsProcess.VcsProcessShape["run"]>) => {
+        mockRun.mockImplementationOnce((input) => {
+          const files = input.args.slice(1).map((arg) => arg.replace(/^--\w+=@/u, ""));
+          expect(files.map((file) => NodeFs.readFileSync(file, "utf8"))).toEqual([
+            "One",
+            "- Two\n",
+          ]);
+          const folder = NodePath.dirname(files[0]!);
+          folders.push(folder);
+          if (process.platform !== "win32") {
+            const modes = [folder, ...files].map((path) => NodeFs.statSync(path).mode & 0o777);
+            expect(modes).toEqual([0o700, 0o600, 0o600]);
+          }
+          return outcome;
+        });
+        return az.execute({
+          cwd: "/repo",
+          args: ["update"],
+          textArgs: { "--title": "One", "--description": "- Two\n" },
+        });
+      };
+
+      yield* run(
+        Effect.fail(
+          new VcsProcessExitError({
+            operation: "test",
+            command: "az",
+            cwd: "/repo",
+            exitCode: 1,
+            detail: "refused",
+          }),
+        ),
+      ).pipe(Effect.flip);
+      const started = yield* Deferred.make<void>();
+      const pending = Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+      const fiber = yield* run(pending).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(fiber);
+
+      expect(folders.length).toBe(2);
+      expect(folders.filter((folder) => NodeFs.existsSync(folder))).toEqual([]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -373,10 +462,8 @@ describe("AzureDevOpsCli.layer", () => {
 
       let capturedBodyPath: string | null = null;
       mockRun.mockImplementationOnce((input) => {
-        const bodyFlagIndex = input.args.indexOf("--body");
-        if (bodyFlagIndex >= 0) {
-          capturedBodyPath = input.args[bodyFlagIndex + 1]?.replace(/^@/, "") ?? null;
-        }
+        const bodyArg = input.args.find((arg) => arg.startsWith("--body=@"));
+        capturedBodyPath = bodyArg?.slice("--body=@".length) ?? null;
         return Effect.succeed(processOutput('{"id":7}'));
       });
 

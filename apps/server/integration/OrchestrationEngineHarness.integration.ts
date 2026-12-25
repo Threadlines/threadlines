@@ -499,6 +499,7 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(
         Layer.succeed(ChildThreadReactor, {
           start: () => Effect.void,
+          cutTurnDealtWith: () => Effect.void,
           drain: Effect.void,
         }),
       ),

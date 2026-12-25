@@ -5,13 +5,23 @@ import { formatTokensCompact } from "@threadlines/shared/usageFormat";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { type LucideIcon, SquarePenIcon } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useGeneralChatsInThreads } from "../chats/generalChatsPlacement";
 import { startNewThreadFromContext } from "../../lib/chatThreadActions";
 import { useCiAvailable, useUnseenCiFailureCount } from "../../lib/ciAlertsStore";
+import { useDesktopUpdateState } from "../../lib/desktopUpdateReactQuery";
 import { useIssueEnvironments, useWorkspaceIssuesUnread } from "../../lib/issuesReactQuery";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
@@ -37,13 +47,13 @@ import {
 } from "../../store";
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { resolveThreadRouteRef, resolveThreadRouteTarget } from "../../threadRoutes";
+import { shouldShowDesktopUpdaterControls } from "../desktopUpdate.logic";
 import { countNeedsYou } from "../pull-requests/pullRequests.logic";
 import { THREAD_STATUS_DOT_CLASSES, type ThreadAttentionCounts } from "../Sidebar.logic";
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
 import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
 import { useListNewThreadStore } from "./listNewThreadStore";
-import { RailUpdateButton } from "./RailUpdateButton";
 import { useSidebar } from "../ui/sidebar";
 import {
   NAVIGATION_DESTINATION_ICONS,
@@ -56,6 +66,11 @@ import {
 
 /** The rail's width: a 34px button and its margins. */
 export const NAVIGATION_RAIL_WIDTH_PX = 48;
+
+// Not startup code: a browser or a phone has no updater and never fetches it.
+const RailUpdateButton = lazy(() =>
+  import("./RailUpdateButton").then((module) => ({ default: module.RailUpdateButton })),
+);
 
 const DESTINATION_SHORTCUTS: Partial<Record<NavigationDestinationId, KeybindingCommand>> = {
   terminals: "navigate.terminals",
@@ -487,15 +502,18 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
 function CornerMarks({
   needsYou,
   unread,
+  className,
 }: {
   readonly needsYou: number;
   readonly unread: boolean;
+  /** Where the marks sit against what holds them. */
+  readonly className: string;
 }) {
   if (needsYou === 0 && !unread) return null;
   return (
     <span
       aria-hidden="true"
-      className="pointer-events-none absolute -top-1 -right-1 flex items-center gap-0.5"
+      className={cn("pointer-events-none absolute flex items-center gap-0.5", className)}
     >
       {unread ? (
         <span
@@ -542,9 +560,10 @@ function DestinationTooltip({ destination }: { readonly destination: NavigationD
 
 /**
  * A destination's button, with its counts. Every count is part of the button,
- * so a click on one goes where the icon does: in the rail the working count
- * sits inside it, under the icon, and the button grows to hold it; on a phone
- * the button reaches down over its name and count.
+ * so a click on one goes where the icon does: the working count sits inside
+ * it, under the icon, and the button grows to hold it. On a phone the button
+ * is a tile that fills its place in the row, with the name inside it too, so
+ * a finger that lands beside the icon still lands on the button.
  */
 function DestinationButton({
   destination,
@@ -584,51 +603,63 @@ function DestinationButton({
         {working}
       </span>
     ) : null;
-  // The icon keeps the place it has in an empty 34px button, the count sits
-  // under it, and the bottom gap matches the top one to the eye.
-  const holdsCount = !named && workingCount !== null;
   return (
-    <div className="flex flex-col items-center">
-      <ChromeIconButton
-        size="rail"
-        label={label}
-        tooltip={<DestinationTooltip destination={destination} />}
-        selected={destination.selected}
-        expanded={destination.listOpen}
-        glide={glide}
-        side={side}
-        testId={`rail-${destination.id}`}
-        className={cn(
-          holdsCount && "h-auto flex-col justify-start pt-[9px] pb-[7px]",
-          // A finger lands on the name or count as often as on the icon.
-          named &&
-            cn(
-              "after:absolute after:-inset-x-1.5 after:top-0",
-              workingCount !== null ? "after:-bottom-7" : "after:-bottom-3.5",
-            ),
-        )}
-        onClick={(event) => onSelect(destination.id, event.detail)}
-      >
-        <Icon aria-hidden="true" />
-        {holdsCount ? workingCount : null}
-        <CornerMarks needsYou={destination.needsYou} unread={unread} />
-      </ChromeIconButton>
+    <ChromeIconButton
+      size="rail"
+      label={label}
+      tooltip={<DestinationTooltip destination={destination} />}
+      selected={destination.selected}
+      expanded={destination.listOpen}
+      glide={glide}
+      side={side}
+      testId={`rail-${destination.id}`}
+      className={cn(
+        named
+          ? "h-auto min-h-11 w-full min-w-0 flex-1 flex-col justify-start pt-2 pb-1.5"
+          : // The icon keeps the place it has in an empty 34px button, the count
+            // sits under it, and the bottom gap matches the top one to the eye.
+            workingCount !== null && "h-auto flex-col justify-start pt-[9px] pb-[7px]",
+      )}
+      onClick={(event) => onSelect(destination.id, event.detail)}
+    >
       {named ? (
         <>
-          <span
-            aria-hidden="true"
-            className={cn(
-              "mt-1 text-[10px] leading-none whitespace-nowrap select-none",
-              destination.selected ? "text-foreground" : "text-muted-foreground",
-            )}
-          >
+          <span className="relative">
+            <Icon aria-hidden="true" />
+            <CornerMarks
+              needsYou={destination.needsYou}
+              unread={unread}
+              className="-top-1.5 left-3 h-4"
+            />
+          </span>
+          <span className="mt-1 text-[10px] leading-none whitespace-nowrap">
             {destination.shortLabel}
           </span>
           {workingCount}
         </>
-      ) : null}
-    </div>
+      ) : (
+        <>
+          <Icon aria-hidden="true" />
+          {workingCount}
+          <CornerMarks
+            needsYou={destination.needsYou}
+            unread={unread}
+            className="-top-1 -right-1"
+          />
+        </>
+      )}
+    </ChromeIconButton>
   );
+}
+
+/** The app's update button, once the desktop app says it can update. */
+function RailUpdate() {
+  const shown = shouldShowDesktopUpdaterControls(useDesktopUpdateState().data ?? null);
+  return shown ? (
+    <Suspense fallback={null}>
+      <RailUpdateButton />
+    </Suspense>
+  ) : null;
 }
 
 /**
@@ -763,7 +794,7 @@ export function NavigationRail() {
         />
       ))}
       <div className="min-h-2 flex-1" />
-      <RailUpdateButton />
+      <RailUpdate />
       {settings ? (
         <DestinationButton destination={settings} side="right" glide onSelect={select} />
       ) : null}
@@ -794,10 +825,9 @@ export function SidebarDestinationRow() {
       aria-label="Main"
       data-testid="sidebar-destination-row"
       className={cn(
-        "shrink-0 self-start pb-2.5",
-        ordered.length > 5
-          ? "grid w-full grid-cols-5 content-start items-start gap-x-0.5 gap-y-2.5 px-1.5"
-          : "flex w-full items-start justify-between px-2",
+        // The buttons meet almost edge to edge, leaving no gap to tap by mistake.
+        "w-full shrink-0 gap-0.5 self-start px-3 pb-1.5 select-none",
+        ordered.length > 5 ? "grid grid-cols-5" : "flex",
       )}
     >
       {ordered.map((destination) => (

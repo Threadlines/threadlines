@@ -1236,7 +1236,6 @@ const buildAppUnderTest = (options?: {
             getThreadDetailById: () => Effect.succeed(Option.none()),
             getCounts: () => Effect.succeed({ projectCount: 0, threadCount: 0 }),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
-            getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getThreadCheckpointContext: () => Effect.succeed(Option.none()),
             ...options?.layers?.projectionSnapshotQuery,
           }),
@@ -2735,10 +2734,30 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     () =>
       Effect.gen(function* () {
         let terminals = 0;
+        let working = false;
         const { actions, state, config } = yield* serveFleetDesktop;
         yield* buildAppUnderTest({
           config: { host: "0.0.0.0", ...config },
-          layers: { terminalManager: { restartBlockerCount: Effect.sync(() => terminals) } },
+          layers: {
+            terminalManager: { restartBlockerCount: Effect.sync(() => terminals) },
+            providerService: {
+              listSessions: () =>
+                Effect.sync(() =>
+                  working
+                    ? [
+                        {
+                          provider: ProviderDriverKind.make("codex"),
+                          status: "running" as const,
+                          runtimeMode: "full-access" as const,
+                          threadId: ThreadId.make("active-thread"),
+                          createdAt: "2026-01-01T00:00:00.000Z",
+                          updatedAt: "2026-01-01T00:00:00.000Z",
+                        },
+                      ]
+                    : [],
+                ),
+            },
+          },
         });
         const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
         const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
@@ -2917,6 +2936,19 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 yield* advance(12);
                 assert.equal(actions.filter((action) => action === "restart").length, 1);
                 assert.equal((yield* read())?.idleUpdate?.phase, "failed");
+
+                // "Restart when agents finish" waits for the agent, not for a terminal.
+                terminals = 1;
+                working = true;
+                yield* call({ environmentId, command: { ...schedule, stopTerminals: true } });
+                yield* advance(5);
+                const waiting = (yield* read())?.idleUpdate;
+                assert.include(waiting?.waitingFor ?? "", "active thread");
+                assert.isTrue(waiting?.stopTerminals);
+                assert.equal(actions.filter((action) => action === "restart").length, 1);
+                working = false;
+                yield* advance(5);
+                assert.equal(actions.filter((action) => action === "restart").length, 2);
               }),
             ),
           ),

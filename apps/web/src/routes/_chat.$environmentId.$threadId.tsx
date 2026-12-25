@@ -640,7 +640,7 @@ function ChatThreadRouteView() {
       }
       const composerDrafts = useComposerDraftStore.getState();
       const currentPrompt = composerDrafts.getComposerDraft(threadRef)?.prompt ?? "";
-      const relayPrompt = `Please send this message to ${agentName}: `;
+      const relayPrompt = `Please send this message to the agent "${agentName}": `;
       composerDrafts.setPrompt(
         threadRef,
         currentPrompt.trim().length > 0 ? `${currentPrompt}\n\n${relayPrompt}` : relayPrompt,

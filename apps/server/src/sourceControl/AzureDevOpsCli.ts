@@ -100,7 +100,17 @@ export const AZURE_DEVOPS_BINARY_LIMIT_EXCEEDED_MARKER = "binary response exceed
 export interface AzureDevOpsCliShape {
   readonly execute: (input: {
     readonly cwd: string;
+    /**
+     * Each reaches `az` as written. `az` would swap `@name` or `path=@name` for the contents
+     * of that file, so such an argument goes in through a private file itself.
+     */
     readonly args: ReadonlyArray<string>;
+    /**
+     * Long text by flag, such as `{ "--description": body }`. It always goes in through a
+     * private file: on Windows a command line can't hold line breaks or long text, and
+     * elsewhere other users could read it in the process list.
+     */
+    readonly textArgs?: Readonly<Record<string, string>>;
     readonly stdin?: string;
     readonly timeoutMs?: number;
     readonly maxOutputBytes?: number;
@@ -108,8 +118,8 @@ export interface AzureDevOpsCliShape {
 
   /**
    * Executes an authenticated `az rest` request against a strictly validated
-   * built-in Azure DevOps HTTPS host, staging any JSON payload in a temporary
-   * file (`--body @file`) so untrusted content never appears in process argv.
+   * built-in Azure DevOps HTTPS host, handing over any JSON payload in a
+   * private file (`--body=@file`) so untrusted content never appears in process argv.
    */
   readonly rest: (input: {
     readonly operation: string;
@@ -617,12 +627,63 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
         .remove(dirToRemove, { recursive: true, force: true })
         .pipe(Effect.ignore);
     }
-    return Effect.promise(() => NodeFs.rm(dirToRemove, { recursive: true, force: true })).pipe(
+    return Effect.tryPromise(() => NodeFs.rm(dirToRemove, { recursive: true, force: true })).pipe(
       Effect.ignore,
     );
   };
 
-  const execute: AzureDevOpsCliShape["execute"] = (input) => {
+  /**
+   * Hands `use` its arguments with each `text` in a file only this user can read. The files
+   * are there for as long as `use` runs.
+   */
+  const withTextFiles = <A>(
+    words: ReadonlyArray<string | { readonly before: string; readonly text: string }>,
+    use: (args: ReadonlyArray<string>) => Effect.Effect<A, AzureDevOpsCliError>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+        catch: (cause) =>
+          new AzureDevOpsCliError({
+            operation: "execute",
+            detail: `Could not create a temporary folder for Azure DevOps text: ${errorText(cause)}`,
+            cause,
+          }),
+      }),
+      (folder) =>
+        Effect.forEach(words, (word, index) => {
+          if (typeof word === "string") return Effect.succeed(word);
+          const textFile = NodePath.join(folder, `${index}.txt`);
+          return Effect.tryPromise({
+            try: () => NodeFs.writeFile(textFile, word.text, { encoding: "utf8", mode: 0o600 }),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: "execute",
+                detail: `Could not write Azure DevOps text to a temporary file: ${errorText(cause)}`,
+                cause,
+              }),
+            // Cut off partway, the write could still create the file after the folder is removed.
+          }).pipe(Effect.uninterruptible, Effect.as(`${word.before}@${textFile}`));
+        }).pipe(Effect.flatMap(use)),
+      cleanupTempDir,
+    );
+
+  const execute: AzureDevOpsCliShape["execute"] = ({ textArgs = {}, ...input }) => {
+    const words = [
+      ...input.args.map((arg) => {
+        const valueStart = arg.indexOf("=") + 1;
+        return arg.startsWith("@", valueStart)
+          ? { before: arg.slice(0, valueStart), text: arg.slice(valueStart) }
+          : arg;
+      }),
+      ...Object.entries(textArgs).map(([flag, text]) => ({ before: `${flag}=`, text })),
+    ];
+    return words.every((word) => typeof word === "string")
+      ? runAz(input)
+      : withTextFiles(words, (args) => runAz({ ...input, args }));
+  };
+
+  const runAz = (input: Omit<Parameters<AzureDevOpsCliShape["execute"]>[0], "textArgs">) => {
     const jjEnv = jjBackingGitEnvSync(input.cwd);
     const hasJjEnv = Object.keys(jjEnv).length > 0;
     return process
@@ -649,9 +710,9 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
     Effect.gen(function* () {
       yield* validateTrustedAzureDevOpsUrl(input.operation, input.url, "REST endpoint");
 
-      let tempDir: string | null = null;
-      const runEffect = Effect.gen(function* () {
-        const args = [
+      return yield* execute({
+        cwd: input.cwd,
+        args: [
           "rest",
           "--method",
           input.method,
@@ -662,48 +723,12 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           "--only-show-errors",
           "--output",
           "json",
-        ];
-        if (input.contentType) {
-          args.push("--headers", `Content-Type=${input.contentType}`);
-        }
-        if (input.body !== undefined) {
-          // Stage inside a private 0700 temp directory with a 0600 file so
-          // private PR comment payloads are never readable by other local users.
-          tempDir = yield* Effect.tryPromise({
-            try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
-            catch: (cause) =>
-              new AzureDevOpsCliError({
-                operation: input.operation,
-                detail: "Could not create temporary directory for Azure DevOps REST request body.",
-                cause,
-              }),
-          });
-          const tempBodyFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
-          const payload = JSON.stringify(input.body);
-          yield* Effect.tryPromise({
-            try: () => NodeFs.writeFile(tempBodyFile, payload, { encoding: "utf8", mode: 0o600 }),
-            catch: (cause) =>
-              new AzureDevOpsCliError({
-                operation: input.operation,
-                detail: "Could not stage Azure DevOps REST request body.",
-                cause,
-              }),
-          });
-          args.push("--body", `@${tempBodyFile}`);
-        }
-        return yield* execute({
-          cwd: input.cwd,
-          args,
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          ...(input.maxOutputBytes !== undefined ? { maxOutputBytes: input.maxOutputBytes } : {}),
-        });
+          ...(input.contentType ? ["--headers", `Content-Type=${input.contentType}`] : []),
+        ],
+        ...(input.body === undefined ? {} : { textArgs: { "--body": JSON.stringify(input.body) } }),
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        ...(input.maxOutputBytes !== undefined ? { maxOutputBytes: input.maxOutputBytes } : {}),
       });
-
-      return yield* runEffect.pipe(
-        Effect.ensuring(
-          Effect.suspend(() => (tempDir === null ? Effect.void : cleanupTempDir(tempDir))),
-        ),
-      );
     });
 
   const buildInvokeArgs = (input: {
@@ -1547,26 +1572,34 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
       );
     },
     createPullRequest: (input) =>
-      execute({
-        cwd: input.cwd,
-        args: [
-          "repos",
-          "pr",
-          "create",
-          "--only-show-errors",
-          "--detect",
-          "true",
-          "--target-branch",
-          input.target?.refName ?? input.baseBranch,
-          "--source-branch",
-          SourceControlProvider.sourceBranch(input),
-          "--title",
-          input.title,
-          "--description",
-          `@${input.bodyFile}`,
-          ...(input.draft ? ["--draft", "true"] : []),
-        ],
-      }).pipe(Effect.asVoid),
+      Effect.gen(function* () {
+        const description = yield* Effect.tryPromise({
+          try: () => NodeFs.readFile(input.bodyFile, "utf8"),
+          catch: (cause) =>
+            new AzureDevOpsCliError({
+              operation: "createPullRequest",
+              detail: "Could not read the pull request description.",
+              cause,
+            }),
+        });
+        yield* execute({
+          cwd: input.cwd,
+          args: [
+            "repos",
+            "pr",
+            "create",
+            "--only-show-errors",
+            "--detect",
+            "true",
+            "--target-branch",
+            input.target?.refName ?? input.baseBranch,
+            "--source-branch",
+            SourceControlProvider.sourceBranch(input),
+            ...(input.draft ? ["--draft", "true"] : []),
+          ],
+          textArgs: { "--title": input.title, "--description": description },
+        });
+      }),
     getDefaultBranch: (input) =>
       executeJson({
         cwd: input.cwd,

@@ -95,6 +95,8 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   readonly desktopControlToken?: string | undefined;
   /** The Mac app's program for reading folder sizes. */
   readonly storageMeasureHelperPath?: string | undefined;
+  /** Stop when stdin ends, because the desktop that started this server is gone; see contracts. */
+  readonly stopOnStdinEnd?: boolean | undefined;
   /** The desktop already loaded the user's shell environment into this process. */
   readonly shellEnvironmentPrepared: boolean;
   readonly autoBootstrapProjectFromCwd: boolean;

@@ -1715,6 +1715,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           resolveReadOnlyShellPaths({
             root: ctx.directory,
             cwd: NodePath.resolve(ctx.directory, call.workdir ?? "."),
+            folder: command.folder,
             words: command.paths,
             usesGit: command.usesGit,
           }),

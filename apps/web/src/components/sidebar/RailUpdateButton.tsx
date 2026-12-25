@@ -11,6 +11,7 @@ import {
   shouldShowDesktopUpdaterControls,
   type SidebarDesktopUpdateTagTone,
 } from "../desktopUpdate.logic";
+import { restartsWhen, useWaitingRestart } from "../desktop/waitingRestart";
 import { ChromeIconButton } from "./ChromeIconButton";
 import { RailUpdateCard } from "./RailUpdateCard";
 import { UPDATE_STATUS_DOT_STYLES, type UpdateStatusTone } from "./updateStatusVisuals";
@@ -45,6 +46,7 @@ const DOT_TONE: Record<SidebarDesktopUpdateTagTone, UpdateStatusTone | null> = {
  */
 export function RailUpdateButton() {
   const { state, kind, disabled, run } = useDesktopUpdateAction();
+  const waiting = useWaitingRestart();
   const nowMs = useRelativeTimeTick(30_000);
   const checking = state?.status === "checking";
   // One full turn each time a check starts.
@@ -68,6 +70,7 @@ export function RailUpdateButton() {
     checkedAgo: state?.checkedAt ? formatRelativeTimeLabel(state.checkedAt, nowMs) : null,
     nowMs,
     runs,
+    restartsWhen: waiting ? restartsWhen(waiting) : undefined,
   });
   const versionLabel = [
     card.lead,

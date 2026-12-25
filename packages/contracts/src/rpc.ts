@@ -41,6 +41,7 @@ import {
 import {
   CiAlertsSnapshot,
   CiAlertsUpdateInput,
+  CiClientInput,
   CiDispatchInput,
   CiDispatchResult,
   CiJobLog,
@@ -52,6 +53,8 @@ import {
   CiRunsInput,
   CiRunsResult,
   CiServiceError,
+  CiRefsInput,
+  CiRefsResult,
   CiWorkflowsInput,
   CiWorkflowsResult,
 } from "./ci.ts";
@@ -841,6 +844,7 @@ export const WS_METHODS = {
   ciRun: "ci.run",
   ciJobLog: "ci.jobLog",
   ciWorkflows: "ci.workflows",
+  ciRefs: "ci.refs",
   ciDispatch: "ci.dispatch",
   ciRunAction: "ci.runAction",
   ciSubscribeAlerts: "ci.subscribeAlerts",
@@ -2289,7 +2293,7 @@ export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraCle
 });
 
 export const WsCiRepositoriesRpc = Rpc.make(WS_METHODS.ciRepositories, {
-  payload: Schema.Struct({}),
+  payload: CiClientInput,
   success: CiRepositoriesResult,
   error: CiServiceError,
 });
@@ -2318,6 +2322,12 @@ export const WsCiWorkflowsRpc = Rpc.make(WS_METHODS.ciWorkflows, {
   error: CiServiceError,
 });
 
+export const WsCiRefsRpc = Rpc.make(WS_METHODS.ciRefs, {
+  payload: CiRefsInput,
+  success: CiRefsResult,
+  error: CiServiceError,
+});
+
 export const WsCiDispatchRpc = Rpc.make(WS_METHODS.ciDispatch, {
   payload: CiDispatchInput,
   success: CiDispatchResult,
@@ -2331,7 +2341,7 @@ export const WsCiRunActionRpc = Rpc.make(WS_METHODS.ciRunAction, {
 });
 
 export const WsCiSubscribeAlertsRpc = Rpc.make(WS_METHODS.ciSubscribeAlerts, {
-  payload: Schema.Struct({}),
+  payload: CiClientInput,
   success: CiAlertsSnapshot,
   error: CiServiceError,
   stream: true,
@@ -4245,6 +4255,7 @@ export const WsCiRpcGroup = RpcGroup.make(
   WsCiRunRpc,
   WsCiJobLogRpc,
   WsCiWorkflowsRpc,
+  WsCiRefsRpc,
   WsCiDispatchRpc,
   WsCiRunActionRpc,
   WsCiSubscribeAlertsRpc,

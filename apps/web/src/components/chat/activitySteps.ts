@@ -41,6 +41,7 @@ import {
   pathBasename,
   phrase,
   searchPhrase,
+  textSearchPhrase,
   toolTitleText,
   truncate,
   urlLabel,
@@ -972,24 +973,29 @@ export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
   return call?.server === "threadlines_room" ? call.tool.toLowerCase() : null;
 }
 
-/** The agent a call names, as the call wrote it, from structured arguments or
- *  its argument preview (`agent=GPT-6-Astra 2 text=…` or
+/** One text argument, as the call wrote it, from structured arguments or its
+ *  argument preview (`agent=GPT-6-Astra 2 text=…` or
  *  `{"agent":"GPT-6-Astra 2",…}`). */
-function agentArgument(call: Pick<ResolvedMcpCall, "args" | "structuredArgs">): string | null {
-  if (isRecord(call.structuredArgs) && typeof call.structuredArgs.agent === "string") {
-    return call.structuredArgs.agent.trim() || null;
+function textArgument(
+  call: Pick<ResolvedMcpCall, "args" | "structuredArgs">,
+  key: "agent" | "search" | "view",
+): string | null {
+  const structured = isRecord(call.structuredArgs) ? call.structuredArgs[key] : undefined;
+  if (typeof structured === "string") {
+    return structured.trim() || null;
   }
   const args = call.args;
   if (!args) return null;
   const parsed = parseJsonObject(args);
-  if (parsed && typeof parsed.agent === "string") {
-    return parsed.agent.trim() || null;
+  const named = parsed?.[key];
+  if (typeof named === "string") {
+    return named.trim() || null;
   }
   // A JSON preview is read by its key, so `agent=` inside the request text
   // cannot stand in for the agent.
   const match = args.trimStart().startsWith("{")
-    ? /"agent"\s*:\s*"([^"]+)"/u.exec(args)
-    : /(?:^|\s)agent=(.+?)(?=\s+\w+=|$)/su.exec(args);
+    ? new RegExp(`"${key}"\\s*:\\s*"([^"]+)"`, "u").exec(args)
+    : new RegExp(`(?:^|\\s)${key}=(.+?)(?=\\s+\\w+=|$)`, "su").exec(args);
   return match ? match[1]!.trim() || null : null;
 }
 
@@ -1032,7 +1038,7 @@ function roomToolAgent(
     });
     return names.length ? joinWords(names) : null;
   }
-  const named = agentArgument(call);
+  const named = textArgument(call, "agent");
   if (named === null) return null;
   // An id in quotes or before a stray comma is still an id to whoever reads
   // it. Only an id is read that loosely: "primary!" can be an agent's name.
@@ -1215,6 +1221,18 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
     };
   }
   if (call.server === "threadlines_room") {
+    // Its code search reads like any other search.
+    if (tool === "room_diff" && textArgument(call, "view") === "grep") {
+      const wording = textSearchPhrase(textArgument(call, "search"));
+      return {
+        routine: true,
+        tallies: [{ tally: "search" }],
+        icon: "search",
+        label: wording.past,
+        liveLabel: wording.live,
+        detail: { call: callText },
+      };
+    }
     const room = roomToolDraft(tool, roomToolAgent(call, options.roomAgentNames));
     if (room) {
       return {

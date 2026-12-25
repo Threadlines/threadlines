@@ -19,6 +19,7 @@ import serverPackageJson from "../../server/package.json" with { type: "json" };
 
 import type { DesktopSettings as DesktopSettingsValue } from "./settings/DesktopAppSettings.ts";
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
+import * as DesktopLaunchScripts from "./launchScripts/DesktopLaunchScripts.ts";
 import * as ElectronApp from "./electron/ElectronApp.ts";
 import * as ElectronDialog from "./electron/ElectronDialog.ts";
 import * as ElectronMenu from "./electron/ElectronMenu.ts";
@@ -431,7 +432,12 @@ const desktopApplicationLayer = Layer.mergeAll(
   DesktopRelayRetirement.layer,
   DesktopCliCommand.layer,
   desktopSshLayer,
-).pipe(Layer.provideMerge(DesktopUpdates.layer), Layer.provideMerge(desktopBackendLayer));
+).pipe(
+  Layer.provideMerge(DesktopUpdates.layer),
+  // Installing an update stops the scripts first.
+  Layer.provideMerge(DesktopLaunchScripts.layer),
+  Layer.provideMerge(desktopBackendLayer),
+);
 
 const desktopRuntimeLayer = ElectronProtocol.layerSchemePrivileges.pipe(
   Layer.flatMap(() =>

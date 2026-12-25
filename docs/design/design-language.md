@@ -39,7 +39,7 @@ Applies to the app (web, desktop, phone view). Check both light and dark modes b
 
 ## Deliberate exceptions
 
-- Thread inbox rows keep their exact layout. The experimental sidebar (`enableYourTurnSidebar`) has its own: two lines under Your turn and Working (the thread, then a dot and what it waits for or is doing), one under Idle. Its three section headers carry an icon in the status color; the rows get no more icons. Grouped by computer, each section names a computer over its rows, with a hairline to tell the name from a title.
+- Thread inbox rows keep their exact layout. The "Your turn first" sidebar layout (`enableYourTurnSidebar`) has its own: two lines under Your turn and Working (the thread, then a dot and what it waits for or is doing), one under Idle. Its three section headers carry an icon in the status color; the rows get no more icons. Grouped by computer, each section names a computer over its rows, with a hairline to tell the name from a title.
 - The navigation rail keeps New thread first with status color only on counts/dots.
 - Title-row and rail buttons always keep a tooltip naming the action and shortcut (disabled ones explain why).
 - Sign-in, error, and connection screens keep a centered floating card.
@@ -51,5 +51,6 @@ Applies to the app (web, desktop, phone view). Check both light and dark modes b
 - `apps/marketing` is flatter than the app: type, spacing, and hairlines only; no cards, eyebrow labels, pills, or chips above headings; no text under 13px on the opening screen; no autoplaying video (open on click).
 - Every site token follows system light/dark (`light-dark()`); inner pages reuse `styles/kit.css` and `components/kit/`.
 - The eight agent threads (`--t0` to `--t7`, one color per agent, always in the agents' order) are the site's signature: the strings on the homepage, the footer logo they run into from the agent list (`lib/footerMark.ts`), and the light and dark switch. They draw or move once, on arrival or on touch, and never while idle.
+- Drawings of the app copy the app: its own theme tokens (`lib/heroThemes.ts`), never tinted to suit the page, and the shared parts in `styles/window-parts.css` and `components/AppComposer.astro`. When the app's message box or thread changes, change them there.
 - One background (`--bg` under the weave) runs from the top of a page to the bottom. No tinted bands: they grey the threads.
 - Browser sign-in pages share `@threadlines/shared/signInPage` (inline nonced CSS, zero external requests, reduced-motion safe).

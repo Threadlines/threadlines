@@ -24,6 +24,7 @@ describe("parseReadOnlyShellCommand", () => {
     "git branch --show-current\ngit remote -v",
     "git status -uno",
     "git branch -a | cut -d/ -f2 | sort -t / -k 2 | uniq",
+    "cd '/work/my app' && git status && echo '===' && git diff --stat | head -5",
   ])("lets %j through", (command) => {
     expect(parseReadOnlyShellCommand(command)).not.toBeNull();
   });
@@ -106,6 +107,20 @@ describe("parseReadOnlyShellCommand", () => {
     "rg --type-add 'x:.env' -t x KEY",
     "rg -f patterns.txt",
     "git show HEAD:.env",
+    // The rest could run in another folder than the one named, or the folder isn't.
+    "cd /work/app | ls",
+    "cd /work/app || ls",
+    "cd /work/app; ls",
+    "cd /work/app\nls",
+    "cd src && ls",
+    "cd - && ls",
+    "cd ~ && ls",
+    "cd && ls",
+    "cd -P /work/app && ls",
+    "cd /work /app && ls",
+    "cd /work/app && cd /etc && ls",
+    "ls && cd /etc && ls",
+    "cd /work/app && rm x",
     // Keeps running, or takes orders from elsewhere.
     "tail -f log.txt",
     "tail -20f log.txt",
@@ -142,10 +157,14 @@ describe("resolveReadOnlyShellPaths", () => {
     writeFileSync(join(base, "outside.txt"), "x");
     symlinkSync(join(root, ".env"), join(root, "settings"));
     symlinkSync(base, join(root, "out"));
-    const resolve = (words: ReadonlyArray<string>, options: { cwd?: string; git?: boolean } = {}) =>
+    const resolve = (
+      words: ReadonlyArray<string>,
+      options: { cwd?: string; folder?: string; git?: boolean } = {},
+    ) =>
       resolveReadOnlyShellPaths({
         root,
         cwd: options.cwd ?? root,
+        folder: options.folder ?? null,
         words,
         usesGit: options.git ?? false,
       });
@@ -176,6 +195,22 @@ describe("resolveReadOnlyShellPaths", () => {
     expect(await resolve(["src"], { cwd: join(root, "gone") })).toBeNull();
   });
 
+  it("follows a cd to the project folder, and to nowhere else", async () => {
+    const { base, root, resolve } = project();
+    const cwd = join(root, "src");
+    // The rest runs in the project folder, so that is where its files are.
+    const paths = await resolve(["settings"], { cwd, folder: root });
+    expect(paths?.get("settings")).toEqual(["settings", ".env"]);
+    symlinkSync(root, join(base, "link"));
+    // The file system finds the project here. The shell goes to `base`.
+    symlinkSync(cwd, join(base, "deep"));
+    expect(await resolve(["src"], { folder: join(base, "link") })).not.toBeNull();
+    for (const folder of [base, cwd, join(root, "gone"), `${base}/deep/..`]) {
+      expect(await resolve(["src"], { folder })).toBeNull();
+    }
+    expect(await resolve(["src"], { cwd: base, folder: root })).toBeNull();
+  });
+
   it("runs git only in the project folder, when that is a repository", async () => {
     const { root, resolve } = project();
     expect(await resolve([], { git: true })).toBeNull();
@@ -183,6 +218,7 @@ describe("resolveReadOnlyShellPaths", () => {
     writeFileSync(join(root, ".git", "config"), "[core]\n\tbare = false\n\tfsmonitor = true\n");
     expect(await resolve([], { git: true })).not.toBeNull();
     expect(await resolve([], { git: true, cwd: join(root, "src") })).toBeNull();
+    expect(await resolve([], { git: true, cwd: join(root, "src"), folder: root })).not.toBeNull();
     // Submodules have configs of their own.
     mkdirSync(join(root, ".git", "modules"));
     expect(await resolve([], { git: true })).toBeNull();

@@ -778,6 +778,33 @@ export function mergeBitbucketKeyedChecks(
   return [...byKey.values()];
 }
 
+const PIPELINE_PATH =
+  /^\/([\w-]+\/[\w.-]+)\/(?:pipelines\/results\/([1-9]\d{0,9})|addon\/pipelines\/home)$/u;
+const OLD_PIPELINE_HASH = /^#!\/results\/([1-9]\d{0,9})$/u;
+
+/**
+ * Names the pipeline behind a check, for a status whose address is exactly one
+ * of `repository`'s. Whoever posts a status picks its address, so anything else
+ * stays a plain link.
+ */
+export function withPipelineRun(check: PullRequestCheck, repository: string): PullRequestCheck {
+  if (check.url === null || !URL.canParse(check.url)) return check;
+  const url = new URL(check.url);
+  if (url.origin !== "https://bitbucket.org" || url.username !== "" || url.search !== "") {
+    return check;
+  }
+  const [, owner, number] = PIPELINE_PATH.exec(url.pathname) ?? [];
+  const runId =
+    number === undefined
+      ? OLD_PIPELINE_HASH.exec(url.hash)?.[1]
+      : url.hash === ""
+        ? number
+        : undefined;
+  return runId === undefined || owner?.toLowerCase() !== repository.toLowerCase()
+    ? check
+    : { ...check, ci: { runId, jobId: null } };
+}
+
 /**
  * Decodes one page of Bitbucket statuses while preserving each status's dedupe
  * key so multi-page reads merge later runs over earlier runs cleanly.

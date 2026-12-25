@@ -594,7 +594,6 @@ describe("OrchestrationEngine", () => {
           isProjectPhoneAlertsMuted: () => Effect.succeed(false),
           listProjectShells: () => Effect.die("unused"),
           getProjectShellById: () => Effect.succeed(Option.none()),
-          getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
           getThreadCheckpointContext: () => Effect.succeed(Option.none()),
           getFullThreadDiffContext: () => Effect.succeed(Option.none()),
           listThreadDiffStatBaselines: () => Effect.succeed([]),

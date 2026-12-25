@@ -183,9 +183,9 @@ const CLAUDE_BASH_MAX_TIMEOUT_MS = String(2 ** 31 - 1);
 /**
  * Claude Code's native foreground Bash timeout ceiling (10 minutes). Because
  * `makeClaudeEnvironment` raises `BASH_MAX_TIMEOUT_MS` to 24 days so
- * background dev servers stay alive, `ClaudeAdapter` enforces this ceiling for
- * foreground shell calls unless the user explicitly configured
- * `BASH_MAX_TIMEOUT_MS`.
+ * background dev servers stay alive, `ClaudeAdapter` shortens a longer
+ * foreground wait to this, after which the command goes on in the background,
+ * unless the user explicitly configured `BASH_MAX_TIMEOUT_MS`.
  */
 export const CLAUDE_FOREGROUND_BASH_MAX_TIMEOUT_MS = 10 * 60 * 1_000;
 

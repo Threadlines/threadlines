@@ -1,21 +1,31 @@
 # CI page
 
-A destination beside Pull Requests and Issues that shows GitHub Actions runs with
-live steps, starts workflows, reads the log of a failed step, and tells the user when
-main, a nightly or a release fails. Will asked for it so he can stop opening
-github.com to follow a run or start a nightly. GitHub (and GitHub Enterprise) only for
-now; the server side sits behind a provider so GitLab and others can follow.
+A destination beside Pull Requests and Issues that shows CI runs with live steps, starts
+workflows, reads the log of a failed step, and tells the user when main, a nightly or a
+release fails. Will asked for it so he can stop opening github.com to follow a run or
+start a nightly. It began with GitHub Actions. GitLab, Azure DevOps, Bitbucket, Gitea,
+Forgejo and Codeberg came after, each behind the same provider interface.
 
 ## What the user can do
 
-1. See runs from every GitHub project on every connected computer, newest first, with
-   what is running at the top. Tabs: All, Pull requests, Main and releases. A project
-   filter when there is more than one repository.
-2. Open a run: each job, its current step, timers, and the failed step's log.
-3. Cancel a run, re-run failed jobs, re-run all jobs, open it on GitHub.
-4. Run a workflow: every workflow with a `workflow_dispatch` trigger, with a form made
-   from its own inputs (choice, boolean, string, number, environment) and a branch.
-   Afterwards the new run opens.
+1. See what changed in every project on every connected computer, one row per
+   change: a pull request keeps one row from its first check through the merge queue to
+   main. What runs now is at the top with a bar of its jobs and the time it probably has
+   left. The rest is listed by day. A failed row says which workflow stopped at which step.
+   Tabs: All, Pull requests, Main and releases. A project filter when there is more than
+   one repository.
+   Between the two, one line per workflow says how main and the releases are doing, with
+   its latest runs as bars, as tall as each one took. Pointing at a bar tells about that run.
+2. Open a run: each job, its current step, timers, when each job ran within the run, and
+   the failed step's log. The change's other runs are one press away above the title.
+3. Cancel a run, re-run failed jobs, re-run all jobs (what the host allows, see Hosts), open
+   it on the host.
+4. Run a workflow: everything the host lets people start by hand, with a form made
+   from its own inputs (choice, boolean, string, number, environment) and a branch or tag,
+   picked from the ones the repository has.
+   Afterwards the new run opens. A workflow somebody started by hand before has a Run
+   button on its line. It opens the same form and picks the list option its title names,
+   so the stable line starts at "stable". It never starts anything by itself.
 5. Hand a failed job to an agent: a draft in a new thread with the run, the step and
    the end of the log, quoted as untrusted text. Nothing is sent.
 6. Open a failed check inside a pull request and read the same steps and log there.
@@ -38,6 +48,64 @@ now; the server side sits behind a provider so GitLab and others can follow.
   nothing. The page then says it started and shows the list: guessing the newest run could
   open, and offer to cancel, someone else's.
 - One GraphQL read returns every workflow file, the default branch and the environments.
+- GraphQL finds branches and tags by any part of their name, in either case. It sorts tags
+  by date, but branches only by name.
+
+## Hosts
+
+| Host                     | Runs                     | Through     | Attempts                          | Run buttons                       |
+| ------------------------ | ------------------------ | ----------- | --------------------------------- | --------------------------------- |
+| GitHub                   | Actions runs             | `gh`        | counted                           | cancel, re-run failed, re-run all |
+| GitLab                   | pipelines                | `glab`      | same id, not counted              | cancel, re-run failed             |
+| Azure DevOps             | builds of the repository | `az`        | same id, not counted              | cancel, re-run failed             |
+| Bitbucket                | pipelines                | saved token | counted (`run_number`)            | cancel                            |
+| Gitea, Forgejo, Codeberg | Actions runs             | saved token | counted where the version says so | what the version has              |
+
+Every host answers in the shapes the page had for GitHub, so older clients keep working:
+
+- **Events** carry GitHub's names whichever the host: a GitLab `merge_request_event` is
+  `pull_request`, a pipeline from the web page is `workflow_dispatch`. The grouping, the
+  workflow lines and the alert rules read them, on the server and on clients of any version.
+- **Ids** are numbers of up to 20 digits. Where a host has a UUID (Bitbucket steps, Azure
+  jobs) or a file or pipeline name (Gitea workflows, Bitbucket pipelines) instead, the id is a
+  64-bit number made from it, and the provider finds the thing again by reading its list.
+- **Kinds** (`main`, `release`, ...) follow the same rules for every host.
+- `CiAccess.runActions` names the run buttons a host has. Absent means all three.
+- `CiJob.hasLog` marks a job that lists no steps but has a log (GitLab, Bitbucket), so it opens on the
+  whole log.
+- `PullRequestCheck.ci` names the run and job behind a check, for hosts whose check address
+  doesn't. The pull request panel uses it to show steps and logs.
+
+A host that starts a finished run again under the same id may say so only with a new end time
+(`CiRun.endedAt`, set by every host but GitHub). So kept jobs and logs are keyed by that time
+too, and a recorded failure is judged again when the same run and attempt comes back with the
+other verdict.
+
+A GitLab or Bitbucket pipeline that reached a manual step waits for as long as nobody presses it.
+`CiRun.passedSoFar` says that everything before that step passed, so the alert rules take it
+for a pass. If it goes on and fails, its new end time makes it a new failure.
+
+What each host doesn't tell:
+
+- **GitLab** lists no steps and doesn't say what a pipeline is called unless `workflow:name`
+  is set. Its form offers the variables that have a description.
+- **Azure DevOps** needs Build scope in a token. With one, it doesn't say what the user may
+  do, so the buttons show and a refusal comes from Azure.
+- **Bitbucket** lists no steps, and can start only the pipelines under `custom`. Its allowance
+  is 1,000 requests an hour, so the page's own limits are a fifth of those below.
+- **Gitea** has run lists for other apps from 1.25, re-runs from 1.26, one workflow's runs
+  from 1.27 and cancel from 28. Before 1.26.2 it gives every step the job's status, so which
+  ones ran is worked out from their times. **Forgejo** has runs from 15, jobs and cancel from
+  16, and steps, one step's log and re-run all from 17. Neither names a workflow in its
+  API, so names and forms come from the workflow files.
+- Their checks on a pull request link to a run by its number in the repository and not by its
+  id. The server looks the ids up by commit, and the page finds the job by its name.
+
+A client that knows only GitHub would draw every host as GitHub, so it doesn't send
+`allHosts`, and the server then leaves the others out.
+
+A host that can't filter its list by creation time returns the newest runs first, and the
+provider stops at the time asked for.
 
 ## Server
 
@@ -45,15 +113,17 @@ now; the server side sits behind a provider so GitLab and others can follow.
 
 - `CiProvider.ts`: the interface a host implements and `CiProviderError`.
 - `GitHubCiProvider.ts`: everything through `GitHubCli.execute`. JSON reads use `--jq`; the
-  job log is plain text and takes its own path.
-- `gitHubCi.ts`: decoding, run kinds, workflow file parsing. `ciLog.ts`: the log of a step.
-- `CiService.ts`: resolves a project to its GitHub remote (as PullRequestService does),
+  job log is plain text and takes its own path. `gitHubCi.ts` turns the answers into the
+  page's shapes. Every other host has the same pair of files.
+- `ciShared.ts`: run kinds, workflow file parsing, error texts. `ciLog.ts`: the log of a step.
+- `CiService.ts`: resolves a project to its remote (as PullRequestService does),
   short shared caches, and the calls behind the RPCs.
 - `CiFailureAlerts.ts`, `CiFailureStore.ts`, `ciFailureRules.ts`: failures, below.
 
-RPCs: `ci.repositories`, `ci.runs`, `ci.run`, `ci.jobLog`, `ci.workflows`, `ci.dispatch`,
-`ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`. Capability `ci` on the environment
-descriptor, so clients skip older servers.
+RPCs: `ci.repositories`, `ci.runs`, `ci.run`, `ci.jobLog`, `ci.workflows`, `ci.refs`,
+`ci.dispatch`, `ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`. Capability `ci` on
+the environment descriptor, so clients skip older servers. A server from before `ci.refs`
+refuses that one call, and the form then takes a typed branch.
 
 Which repository a call reaches:
 
@@ -76,6 +146,14 @@ takes one jobs read for each live run and each of the newest failed ones. Jobs a
 once the whole run is finished. Before that a job list can still grow, also when every job
 in it is done.
 
+`ci.runs` with a `workflowId` is one workflow's history, without steps. It reads the default
+branch, and when that has no second page it also reads without a branch, because a release by
+tag is on none. An older server ignores the field and answers with every workflow's runs, so
+the client filters them.
+
+GitHub cuts a run's title at 72 characters. When the commit's own title continues it, that one
+is used, because the pull request's number is at its end.
+
 A log longer than 2 MB is read from its end by an explicit byte range, so a noisy install
 step cannot push the failure out of what we read. When the step asked for is before that
 part, the page says so and links to GitHub.
@@ -92,13 +170,25 @@ is recorded about it is deleted. The user's switch stays.
 
 ## Requests (GitHub allows 5,000 an hour, shared with `gh`)
 
+The numbers below are GitHub's. Another host's are the same share of its own allowance
+(`ciRequestBudget.ts`), or GitHub's where it has none.
+
 - The page reads each repository on its own: every 10 s while one of its runs is live, 60 s
   otherwise, nothing while the window is hidden. Both stretch with the number of
   repositories, and a repository without a recent run is read every 5 minutes.
-- An open live run is read every 6 s.
+- An open live run is read every 6 s. On a phone the list behind it is read too, but only its
+  own repository's, for the change's other runs.
+- The workflow lines need more than the list has. The All tab reads each repository's list of
+  main and releases every 5 minutes, and the page reads the history of the workflows on show
+  (usually 4 or 5, never more than 12 at a time, one or two requests each) every 15 minutes, or every 2
+  while one of its runs goes on. The lists bring in what is new. The Pull
+  requests tab reads neither.
+- The form to run a workflow reads the first 100 branches and the 30 newest tags (one
+  request), and again when the list opens more than 10 seconds later. When the repository has
+  more, each pause in typing is one request. Otherwise the list is searched on the page.
 - The server counts every CI request over the last hour, per host, and keeps answers longer
-  as the count grows (8 s, then 30 s above 1,000, then 90 s above 2,000), whatever clients
-  ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a
+  as the count grows (8 s, then 30 s above 1,000, 90 s above 2,000, 5 minutes above 3,000 and
+  15 minutes above 3,750), whatever clients ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a
   rate limit it stops asking for 5 minutes and says so.
 - Failure watching: usually 2 requests per watched repository every 3 minutes, only while a
   phone is registered or a client is connected. One look can add a read for each counted run
@@ -128,11 +218,14 @@ is recorded about it is deleted. The user's switch stays.
   restart the watcher lists the runs created since then (at most 24 hours and 1,000 runs).
   Three things are not in that list and are read apart: runs that had not ended at the last
   look (the 50 newest are remembered), failures still open, and older runs that failed since.
-  GitHub's list of failures supplies the last kind. Before one of those counts, its workflow's
+  The host's list of failures supplies the last kind. When that list is full, a second one
+  holds only release failures, on hosts that can ask for them. Before one of those counts, its workflow's
   newer runs are read when a pass may have been missed. The first look at a repository does
   the same and only records what is already broken.
 - Not seen: an older run that was started again and timed out, when no look saw it running.
-  GitHub's list of failures leaves timeouts out.
+  GitHub's list of failures leaves timeouts out. On Bitbucket and Azure DevOps, which can't
+  list release failures alone, an old release that goes on and fails is also missed once 100
+  newer failures came after it.
 - Kept in SQLite, and written before anything is sent. A failure's row says whether the
   phone alert is still owed and to which phones, so a restart neither loses nor repeats it.
   A send that fails is tried again on the next looks, for two hours after the failure. A
@@ -154,13 +247,32 @@ is recorded about it is deleted. The user's switch stays.
   side, detail over the list on a phone, as Pull Requests does.
 - Files under `apps/web/src/components/ci/`. `CiJobs` (jobs, steps, log) is shared with the
   pull request panel.
-- Quiet passing runs fold into one line: under a minute, not started by hand, and either not
-  about code (an issue, a comment, a schedule) or much shorter than that workflow usually
-  takes, which means it had nothing to do.
+- Runs belong to one change (`ciChanges.logic.ts`) when they share a commit or a pull request
+  number. GitHub drops the number from a pull request's own runs once it is merged, and never
+  gives it for a fork's. Those checks go to what landed next from their branch, found by its
+  title or by the branch a merge commit names, or else stay together by branch and title.
+  A branch counts with its owner, because two forks can both call theirs `patch-1`. When two
+  branches fit what landed, neither is joined: two rows are better than a failure on the wrong
+  one. A release tag is a row of its own, and so is what a person, a clock or an issue
+  started: it only borrows main's newest commit.
+- A row counts the newest run of each workflow at each stage, by when the run was made, so
+  starting an old one again does not make it the newest. What a newer run replaced is behind
+  "N earlier runs" in the detail, and does not count as seen for the failure dot.
+- Workflow lines (`ciOverview.logic.ts`) are split by title, without version numbers and
+  dates, because Desktop Release does both the nightly and the stable release. A workflow with
+  more than three titles is one line. Scheduled runs that only look whether there is something
+  to do get none, nor does a workflow that last ran over 30 days ago. Four are shown, broken
+  ones first; the rest are behind "N more".
+- The time left is the middle one of the last nine passing runs of the same kind. With fewer
+  than three, or once a run takes longer than that, nothing is said.
+- Quick passing runs fold into one line: under a minute and not about code (an issue, a
+  comment, a label, a schedule).
+- Only a running dot moves, with a slow glow. Bars and rows stay still. A run that has not
+  started is the same dot as an empty ring.
 - Timers count from the server's reading, so a wrong clock on the phone does not show.
 - The page and the alert code load lazily: main sits near the 920,000 B startup budget.
 
 ## Not in this version
 
-GitLab, Bitbucket, Azure DevOps and Gitea pipelines; artifacts; approving a deployment
-(the run says it waits, with a link); live log output.
+Artifacts; approving a deployment or a manual step (the run says it waits, with a link); live
+log output.

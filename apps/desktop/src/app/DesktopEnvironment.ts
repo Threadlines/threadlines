@@ -62,6 +62,7 @@ export interface DesktopEnvironmentShape {
   readonly stateDir: string;
   readonly desktopSettingsPath: string;
   readonly clientSettingsPath: string;
+  readonly launchScriptsPath: string;
   readonly savedEnvironmentRegistryPath: string;
   readonly relayPairingSessionPath: string;
   readonly serverSettingsPath: string;
@@ -72,6 +73,7 @@ export interface DesktopEnvironmentShape {
   readonly backendCwd: string;
   readonly preloadPath: string;
   readonly startupStatusPreloadPath: string;
+  readonly scriptWatcherPath: string;
   readonly appUpdateYmlPath: string;
   readonly devServerUrl: Option.Option<URL>;
   readonly devRemoteThreadlinesServerEntryPath: Option.Option<string>;
@@ -238,6 +240,7 @@ const makeDesktopEnvironment = Effect.fn("desktop.environment.make")(function* (
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
     clientSettingsPath: path.join(stateDir, "client-settings.json"),
+    launchScriptsPath: path.join(stateDir, "launch-scripts.json"),
     savedEnvironmentRegistryPath: path.join(stateDir, "saved-environments.json"),
     relayPairingSessionPath: path.join(stateDir, "relay-pairing-session.json"),
     serverSettingsPath: path.join(stateDir, "settings.json"),
@@ -253,6 +256,7 @@ const makeDesktopEnvironment = Effect.fn("desktop.environment.make")(function* (
         }),
     preloadPath: path.join(input.dirname, "preload.cjs"),
     startupStatusPreloadPath: path.join(input.dirname, "startupStatusPreload.cjs"),
+    scriptWatcherPath: path.join(input.dirname, "scriptWatcher.cjs"),
     appUpdateYmlPath: input.isPackaged
       ? path.join(resourcesPath, "app-update.yml")
       : path.join(input.appPath, "dev-app-update.yml"),

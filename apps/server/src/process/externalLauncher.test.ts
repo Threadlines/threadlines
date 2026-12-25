@@ -11,16 +11,17 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { quoteForCmd } from "../cliSpawn.ts";
 import {
   isCommandAvailable,
   launchBrowser,
   launchEditorProcess,
-  quoteWindowsShellArg,
   resolveAvailableEditors,
   resolveBrowserLaunch,
   resolveEditorLaunch,
@@ -865,7 +866,7 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
     Effect.gen(function* () {
       let spawnedCommand: ChildProcess.StandardCommand | undefined;
       let didUnref = false;
-      const expectedArgs = ["-e", "process.exit(0)"];
+      const expectedArgs = ["-e", "process.exit(0)", 'a"&b%PATH%.ts'];
 
       const spawnerLayer = Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {
         spawn: (command) =>
@@ -894,7 +895,7 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
       assert.equal(
         spawnedCommand.command,
         isWin32
-          ? [process.execPath, ...expectedArgs].map((word) => `"${word}"`).join(" ")
+          ? `${quoteForCmd(process.execPath)} "-e" "process.exit(0)" "a""&b%%cd:~,%PATH%%cd:~,%.ts"`
           : process.execPath,
       );
       assert.deepEqual(spawnedCommand.args.map(String), isWin32 ? [] : expectedArgs);
@@ -911,6 +912,30 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
       );
       assert.equal(didUnref, true);
     }),
+  );
+
+  // Real cmd.exe: the batch file writes down the command line that started it.
+  it.effect.skipIf(process.platform !== "win32")(
+    "keeps the exclamation marks in a path, whatever cmd.exe's delayed expansion is set to",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-editor-launch-" });
+        const editor = path.join(dir, "editor.cmd");
+        const output = path.join(dir, "output.txt");
+        yield* fs.writeFileString(editor, `@>"%~dp0output.txt" echo %CMDCMDLINE%\r\n`);
+
+        yield* launchEditorProcess({ command: editor, args: ["C:\\my !PATH! app\\a.ts"] });
+
+        const commandLine = yield* fs.readFileString(output).pipe(
+          Effect.filterOrFail((text) => text.endsWith("\n")),
+          Effect.retry({ times: 200, schedule: Schedule.spaced("50 millis") }),
+          TestClock.withLive,
+        );
+        const expected = ` /d /v:off /s /c ""${editor}" "C:\\my !PATH! app\\a.ts""`;
+        assert.equal(commandLine.trimEnd().slice(-expected.length), expected);
+      }).pipe(Effect.provide(Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {}))),
   );
 
   it.effect("starts the fallback only when an attached launch fails", () =>
@@ -978,9 +1003,9 @@ it.layer(NodeServices.layer)("launchEditorProcess", (it) => {
   );
 
   it("quotes Windows shell args so a trailing backslash cannot escape the quote", () => {
-    assert.equal(quoteWindowsShellArg("C:\\work space\\a.ts"), '"C:\\work space\\a.ts"');
-    assert.equal(quoteWindowsShellArg("C:\\"), '"C:\\\\"');
-    assert.equal(quoteWindowsShellArg("\\\\server\\share\\"), '"\\\\server\\share\\\\"');
+    assert.equal(quoteForCmd("C:\\work space\\a.ts"), '"C:\\work space\\a.ts"');
+    assert.equal(quoteForCmd("C:\\"), '"C:\\\\"');
+    assert.equal(quoteForCmd("\\\\server\\share\\"), '"\\\\server\\share\\\\"');
   });
 
   it.effect("does not wrap args, use a shell, or hide the window when a launch opts out", () =>

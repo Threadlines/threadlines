@@ -22,6 +22,8 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import * as NodePath from "node:path";
 
 export interface ReadOnlyShellCommand {
+  /** The folder it goes to before anything else (`cd /the/project && ls`), if any. */
+  readonly folder: string | null;
   /** Every word that could name a file or folder, as written. */
   readonly paths: ReadonlyArray<string>;
   /** Of those, the ones whose contents could be printed. */
@@ -40,14 +42,21 @@ const PLAIN_CHARACTER = /[A-Za-z0-9_@%+=:,./-]/;
 const HARMLESS_REDIRECT = /(?:[12]?>[ \t]*\/dev\/null|2>&1)(?=[ \t;|&\n]|$)/y;
 const SEPARATOR = /&&|\|\||[|;\n]/y;
 
+interface SimpleCommands {
+  readonly commands: ReadonlyArray<ReadonlyArray<string>>;
+  /** What stands between each command and the next. */
+  readonly separators: ReadonlyArray<string>;
+}
+
 /**
  * The simple commands of a command line, as words, or null when it uses
  * anything beyond plain words, quotes, pipes and `&&`, `||`, `;`: variables,
  * substitutions, wildcards, redirects to files, background jobs, comments.
  */
-function parseSimpleCommands(source: string): ReadonlyArray<ReadonlyArray<string>> | null {
+function parseSimpleCommands(source: string): SimpleCommands | null {
   const text = source.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
   const commands: Array<Array<string>> = [[]];
+  const separators: Array<string> = [];
   let index = 0;
   while (index < text.length) {
     if (text[index] === " " || text[index] === "\t") {
@@ -64,6 +73,7 @@ function parseSimpleCommands(source: string): ReadonlyArray<ReadonlyArray<string
     const separator = SEPARATOR.exec(text);
     if (separator) {
       commands.push([]);
+      separators.push(separator[0]);
       index += separator[0].length;
       continue;
     }
@@ -72,7 +82,19 @@ function parseSimpleCommands(source: string): ReadonlyArray<ReadonlyArray<string
     commands.at(-1)!.push(word.value);
     index = word.end;
   }
-  return commands.every((words) => words.length > 0) ? commands : null;
+  return commands.every((words) => words.length > 0) ? { commands, separators } : null;
+}
+
+/**
+ * The folder a command line goes to first, or null when it asks for anything
+ * else of `cd`. The path is absolute, because `CDPATH` can send a relative one
+ * elsewhere. And `&&` follows: after a pipe, or a `cd` that failed, the rest
+ * would run in the folder it started in.
+ */
+function readFirstFolder({ commands, separators }: SimpleCommands): string | null {
+  const [program, folder, ...more] = commands[0]!;
+  if (program !== "cd" || more.length > 0 || separators[0] !== "&&") return null;
+  return folder?.startsWith("/") ? folder : null;
 }
 
 function readWord(
@@ -241,7 +263,7 @@ function parseArguments(args: ReadonlyArray<string>, options: Options): ParsedAr
   return { operands, values: given.map((option) => option.value), options: given };
 }
 
-type Uses = Omit<ReadOnlyShellCommand, "usesGit" | "usesRipgrep"> &
+type Uses = Omit<ReadOnlyShellCommand, "folder" | "usesGit" | "usesRipgrep"> &
   Partial<Pick<ReadOnlyShellCommand, "usesGit" | "usesRipgrep">>;
 type Reader = (args: ReadonlyArray<string>) => Uses | null;
 
@@ -574,14 +596,16 @@ const COMMANDS = new Map<string, Reader>([
 
 /** What a command that only looks around touches, or null when the user should be asked. */
 export function parseReadOnlyShellCommand(command: string): ReadOnlyShellCommand | null {
-  const commands = parseSimpleCommands(command);
-  if (commands === null) return null;
+  const parsed = parseSimpleCommands(command);
+  if (parsed === null) return null;
+  const folder = readFirstFolder(parsed);
   const paths: Array<string> = [];
   const contents: Array<string> = [];
   const searches: Array<string> = [];
   let usesGit = false;
   let usesRipgrep = false;
-  for (const [program, ...args] of commands) {
+  // Any other `cd` isn't on the list, so it asks.
+  for (const [program, ...args] of parsed.commands.slice(folder === null ? 0 : 1)) {
     const uses = COMMANDS.get(program!)?.(args) ?? null;
     if (uses === null) return null;
     paths.push(...uses.paths);
@@ -590,7 +614,7 @@ export function parseReadOnlyShellCommand(command: string): ReadOnlyShellCommand
     usesGit ||= uses.usesGit === true;
     usesRipgrep ||= uses.usesRipgrep === true;
   }
-  return { paths, reads: contents, searches, usesGit, usesRipgrep };
+  return { folder, paths, reads: contents, searches, usesGit, usesRipgrep };
 }
 
 function isInside(root: string, path: string): boolean {
@@ -660,15 +684,23 @@ async function gitKeepsToItself(root: string): Promise<boolean> {
 export async function resolveReadOnlyShellPaths(input: {
   /** The project folder, links already followed. */
   readonly root: string;
-  /** The folder the command runs in. */
+  /** The folder the command starts in. */
   readonly cwd: string;
+  /** The folder it goes to first; the rest runs there. Only the project folder will do. */
+  readonly folder: string | null;
   readonly words: ReadonlyArray<string>;
   readonly usesGit: boolean;
 }): Promise<ReadonlyMap<string, ReadonlyArray<string>> | null> {
   const resolved = new Map<string, ReadonlyArray<string>>();
   try {
-    const cwd = await realpath(input.cwd);
+    let cwd = await realpath(input.cwd);
     if (!isInside(input.root, cwd)) return null;
+    if (input.folder !== null) {
+      // The shell and the file system disagree on `..` after a link.
+      if (input.folder.split("/").includes("..")) return null;
+      cwd = await realpath(input.folder);
+      if (cwd !== input.root) return null;
+    }
     if (input.usesGit) {
       if (cwd !== input.root || !(await gitKeepsToItself(cwd))) return null;
     }

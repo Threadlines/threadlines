@@ -738,6 +738,7 @@ describe("Azure DevOps policy evaluations, PR statuses, and merge gate derivatio
         description: null,
         url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=401",
         required: true,
+        ci: { runId: "401", jobId: null },
       },
       {
         id: "policy:11",
@@ -746,6 +747,7 @@ describe("Azure DevOps policy evaluations, PR statuses, and merge gate derivatio
         description: null,
         url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=402",
         required: false,
+        ci: { runId: "402", jobId: null },
       },
       {
         id: "policy:12",
@@ -762,6 +764,7 @@ describe("Azure DevOps policy evaluations, PR statuses, and merge gate derivatio
         description: "Build expired",
         url: "https://dev.azure.com/acme/My%20Platform/_build/results?buildId=403",
         required: true,
+        ci: { runId: "403", jobId: null },
       },
       {
         id: "policy:20",

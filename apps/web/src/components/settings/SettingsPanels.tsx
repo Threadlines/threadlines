@@ -102,6 +102,7 @@ import {
 import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
+import { restartsWhen, useWaitingRestart } from "../desktop/waitingRestart";
 import {
   recordGitHubStarEvent,
   THREADLINES_GITHUB_URL,
@@ -139,6 +140,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { browserStorageQueryKey } from "./BrowserStorage";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
+import { LaunchScriptsSection } from "./LaunchScriptsSection";
 import {
   BROWSER_PAGE_SIZE_PRESETS,
   RESPONSIVE_PAGE_SIZE_ID,
@@ -332,6 +334,7 @@ function DesktopVersionRow() {
     disabled: updateButtonDisabled,
     run: runUpdateAction,
   } = useDesktopUpdateAction();
+  const waiting = useWaitingRestart();
 
   const buttonTooltip = updateState ? getDesktopUpdateButtonTooltip(updateState) : null;
 
@@ -345,9 +348,11 @@ function DesktopVersionRow() {
     actionLabel[updateAction] ?? statusLabel[updateState?.status ?? ""] ?? "Check for Updates";
   const description = (
     <>
-      {updateAction === "download" || updateAction === "install"
-        ? "Update available."
-        : "Current version of the application."}{" "}
+      {updateAction === "install" && waiting
+        ? `Restarts to update ${restartsWhen(waiting)}.`
+        : updateAction === "download" || updateAction === "install"
+          ? "Update available."
+          : "Current version of the application."}{" "}
       <WhatsNewLink />
     </>
   );
@@ -1426,6 +1431,10 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
           </ShownPlace>
           {isPhoneSurface ? <UsageAnalyticsRow /> : null}
         </SettingsSection>
+
+        <ShownPlace place="general.launchScripts">
+          <LaunchScriptsSection />
+        </ShownPlace>
 
         {/* A phone has no privacy rows here, so the section is only "About". */}
         <SettingsSection place="general.about" title={isPhoneSurface ? "About" : undefined}>

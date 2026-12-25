@@ -21,6 +21,7 @@ describe("composer prompt recall", () => {
         message("a child's report", { fromThread: {} as never }),
         message("a side question", { sideTurnId: "side" as never }),
         message("an invite", { requestKind: "invite" }),
+        message("Threadlines restarted while you were working", { trigger: "serverRestart" }),
         message("   "),
         message("third"),
       ]),

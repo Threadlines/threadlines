@@ -143,6 +143,7 @@ import {
   MonitorDownIcon,
   NotebookPenIcon,
   RefreshCwIcon,
+  RotateCwIcon,
   ReplyIcon,
   PencilIcon,
   SplitIcon,
@@ -213,6 +214,7 @@ import {
   resolveAssistantMessageCopyState,
   foldsAgentMessage,
   movedInBroughtLine,
+  restartLine,
   scheduledRunMessageId,
   shouldCollapseUserMessage,
   stretchDurationMs,
@@ -1548,7 +1550,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           hasAuthorLine =
             agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
         }
-      } else if ((row.kind === "work" || row.kind === "progress") && row.agentLine?.heads) {
+      } else if (
+        (row.kind === "work" || row.kind === "progress" || row.kind === "review-group") &&
+        row.agentLine?.heads
+      ) {
         hasAuthorLine =
           row.agentLine.agent !== null ||
           resolveAgentLabel(row.agentLine.agent, row.agentLine.turnId, row.agentLine.asWritten) !==
@@ -3174,6 +3179,8 @@ function MessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "messag
       ) : null;
     case "after-move":
       return <AfterMoveMessageTimelineRow row={row} />;
+    case "restart":
+      return <RestartTimelineRow row={row} />;
     case "user":
       return <UserTimelineRow row={row} />;
     case "invite":
@@ -3310,6 +3317,94 @@ function MovedInTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "moved-
               {sentence}
             </p>
           ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Where Threadlines restarted under the agent: a quiet rule across the
+ * conversation that says when the work was picked back up, or why it wasn't.
+ * It opens to the message Threadlines sent the agent, and keeps as the reader
+ * left it (agentMessageFolds.ts). Find and a jump from search open it too.
+ */
+function RestartTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const ctx = use(TimelineRowCtx);
+  const { message } = row;
+  const opened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
+  const failed = ctx.failedTurnRetry?.messageId === message.id;
+  return (
+    <div className="mx-auto max-w-4xl px-1" data-restart-line="">
+      <div className="flex min-w-0 items-center gap-3">
+        <button
+          type="button"
+          aria-expanded={opened}
+          data-scroll-anchor-ignore
+          // All of the message is counted (chatFindRows): a match in it opens it.
+          data-chat-find-folded={opened ? undefined : ""}
+          className="relative flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-sm text-xs leading-[18px] text-muted-foreground transition-colors outline-none focus-ring hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-3"
+          onClick={() => setAgentMessageOpened(ctx.routeThreadKey, row.id, !opened)}
+        >
+          <span aria-hidden="true" className="h-px min-w-6 flex-1 bg-border" />
+          {/* The icons sit in the text, so they stay beside it when a phone wraps it. */}
+          <span className="min-w-0 text-center text-balance">
+            <RotateCwIcon aria-hidden="true" className="mr-1.5 inline size-3.5 align-[-2.5px]" />
+            <span data-chat-find-ignore="">
+              {restartLine(
+                message,
+                formatShortTimestamp(message.createdAt, ctx.timestampFormat),
+                failed,
+              )}
+            </span>
+            <ChevronRightIcon
+              aria-hidden="true"
+              className={cn(
+                "ml-1.5 inline size-3 align-[-2px] transition-transform",
+                opened && "rotate-90",
+              )}
+            />
+          </span>
+          <span aria-hidden="true" className="h-px min-w-6 flex-1 bg-border" />
+        </button>
+        {failed ? <RetryUserMessageButton /> : null}
+      </div>
+      {opened ? (
+        <div className="mt-2" data-restart-message="">
+          <ChatCaption>
+            <span className="min-w-0 truncate">
+              {message.notSent ? "Not sent to the agent" : "Message to the agent"}
+            </span>
+            <CaptionSeparator />
+            <span className="shrink-0">
+              {formatDateAndTime(message.createdAt, ctx.timestampFormat)}
+            </span>
+          </ChatCaption>
+          <div className="border-l border-border pl-3">
+            <div data-chat-find-body="">
+              <ChatMarkdown
+                text={message.text}
+                cwd={ctx.markdownCwd}
+                environmentId={ctx.activeThreadEnvironmentId}
+                skills={ctx.skills}
+                searchHighlightQuery={
+                  ctx.activeSearchTargetMessageId === message.id ? ctx.searchTargetQuery : undefined
+                }
+                className="text-muted-foreground"
+              />
+            </div>
+            <div className="mt-1.5 -ml-1.5 flex items-center gap-1.5">
+              <MessageCopyButton
+                text={message.text}
+                ariaLabel="Copy message"
+                className="text-muted-foreground hover:text-foreground"
+              />
+              <ContinueInNewThreadButton messageId={message.id} />
+              {typeof row.revertTurnCount === "number" ? (
+                <RevertUserMessageButton messageId={message.id} />
+              ) : null}
+            </div>
+          </div>
         </div>
       ) : null}
     </div>
@@ -3602,11 +3697,13 @@ function MessageSentFromGlyph({ sentFrom }: { sentFrom: MessageSentFrom | undefi
   );
 }
 
-/** Why Threadlines sent a message the user didn't type (OrchestrationMessage.trigger). */
-const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
+/**
+ * Why Threadlines sent a message the user didn't type (OrchestrationMessage.trigger).
+ * A restart's has a line of its own instead (RestartTimelineRow).
+ */
+const MESSAGE_TRIGGER_LABELS: Record<Exclude<MessageTrigger, "serverRestart">, string> = {
   usageLimitReset: "Sent at reset",
   accountSwitch: "Sent on switching accounts",
-  serverRestart: "Sent after a restart",
   verificationRetry: "Automatic verification retry",
 };
 
@@ -3626,10 +3723,9 @@ function MessageTriggerLabel({ message }: { message: ChatMessage }) {
       primary.automaticSwitchFromModel === undefined
         ? "Automatic account switch"
         : "Automatic switch to a backup";
-    const restarted = trigger === "serverRestart" ? " after restart" : "";
-    return <span>{`${switched}${restarted}`} ·</span>;
+    return <span>{switched} ·</span>;
   }
-  if (trigger === undefined) return null;
+  if (trigger === undefined || trigger === "serverRestart") return null;
   return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
 }
 
@@ -5678,12 +5774,96 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
       <CaptionAgentName agent={agent} />
     </Fragment>
   ));
+  const toggle = () => setAgentMessageOpened(routeThreadKey, row.id, !open);
+  // An agent writes the reviewer a long brief. It is a step in the agent's
+  // line, and the brief waits inside. What you wrote yourself stays in view.
+  if (question.fromAgent) {
+    const input = question.reviewInput;
+    const about = [
+      input?.title,
+      input && input.basis.files > 0
+        ? `${input.basis.files} ${input.basis.files === 1 ? "file" : "files"}`
+        : null,
+    ].filter((part) => part != null);
+    return (
+      <div data-review-group="" className="px-1 pt-1 text-[13px] leading-5 text-muted-foreground">
+        {row.agentLine?.heads ? (
+          <AgentAuthorLine
+            agent={row.agentLine.agent}
+            turnId={row.agentLine.turnId}
+            asWritten={row.agentLine.asWritten}
+          />
+        ) : null}
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={toggle}
+          className="block w-full cursor-pointer text-left transition-colors hover:text-foreground"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate">
+              Asked{" "}
+              {agents.length === 1 ? (
+                <>{names} for a review</>
+              ) : (
+                <>
+                  <span className="review-names">{names}</span>
+                  <span className="review-count hidden">
+                    {agents.map((agent, index) =>
+                      agent.entry ? (
+                        <RoomAgentIcon
+                          key={row.members[index]!.view.sideTurnId}
+                          entry={agent.entry}
+                          className="mr-1 inline-flex size-3 align-[-2px]"
+                          iconClassName="size-3"
+                        />
+                      ) : null,
+                    )}
+                    <CaptionName>{agents.length} agents</CaptionName>
+                  </span>{" "}
+                  for reviews
+                </>
+              )}
+            </span>
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 shrink-0 text-muted-foreground", open && "rotate-90")}
+            />
+          </span>
+          {about.length > 0 && (
+            <span className="flex min-w-0 text-xs leading-[18px]" data-review-about="">
+              <span className="min-w-0 truncate">{about[0]}</span>
+              {about.length > 1 && <span className="shrink-0 whitespace-pre"> · {about[1]}</span>}
+            </span>
+          )}
+        </button>
+        {open ? (
+          <>
+            <p
+              className="mt-2 whitespace-pre-wrap wrap-anywhere"
+              data-chat-find-body=""
+              data-transcript-message-body="true"
+            >
+              {question.text}
+            </p>
+            <div className="mt-1.5">
+              <RoomReviewTag
+                request={question}
+                timestampFormat={timestampFormat}
+                label="What the reviewer got"
+              />
+            </div>
+          </>
+        ) : (
+          // Find counts the brief, and opens the row for a match in it.
+          <span hidden data-chat-find-folded="" />
+        )}
+      </div>
+    );
+  }
   return (
-    <div
-      data-review-group=""
-      className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
-    >
-      <ChatCaption className={cn("mb-0 flex-nowrap", !question.fromAgent && "justify-end")}>
+    <div data-review-group="" className="px-1 pt-1 text-right text-muted-foreground">
+      <ChatCaption className="mb-0 flex-nowrap justify-end">
         <span className="min-w-0 truncate">to {names}</span>
         <CaptionSeparator />
         <RoomReviewTag
@@ -5695,16 +5875,13 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setAgentMessageOpened(routeThreadKey, row.id, !open)}
-        className={cn(
-          "block w-full cursor-pointer text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground",
-          question.fromAgent ? "text-left" : "text-right",
-          !open && "line-clamp-2",
-        )}
+        onClick={toggle}
+        className="block w-full cursor-pointer text-right text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground"
         data-chat-find-body=""
         data-transcript-message-body="true"
       >
-        {question.text}
+        {/* Not on the button: Safari doesn't cut a button's own text to lines. */}
+        <span className={cn("block", !open && "line-clamp-2")}>{question.text}</span>
       </button>
       {!open && <span hidden data-chat-find-folded="" />}
     </div>

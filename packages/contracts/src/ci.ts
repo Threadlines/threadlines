@@ -9,7 +9,10 @@ import {
 } from "./baseSchemas.ts";
 import { SourceControlProviderKind } from "./sourceControl.ts";
 
-/** A host's numeric id for a run, a job or a workflow, kept as text because it goes into paths. */
+/**
+ * A run, a job or a workflow, kept as text because it goes into paths. The host's own
+ * number, or one the server makes from its UUID or name where the host has no number.
+ */
 export const CiId = Schema.String.check(Schema.isPattern(/^[0-9]{1,20}$/));
 export type CiId = typeof CiId.Type;
 
@@ -26,6 +29,13 @@ export const CiRepositoryRef = Schema.Struct({
   host: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type CiRepositoryRef = typeof CiRepositoryRef.Type;
+
+/** What a client says about itself when it asks which repositories there are. */
+export const CiClientInput = Schema.Struct({
+  /** It knows hosts other than GitHub. Absent from older ones, which are told of GitHub only. */
+  allHosts: Schema.optionalKey(Schema.Boolean),
+});
+export type CiClientInput = typeof CiClientInput.Type;
 
 /** One repository this server's projects push to, listed once however many projects share it. */
 export const CiRepository = Schema.Struct({
@@ -79,7 +89,7 @@ export type CiActor = typeof CiActor.Type;
 
 export const CiRun = Schema.Struct({
   id: CiId,
-  /** Counts up each time the run is re-run. */
+  /** Counts up each time the run is re-run. Stays at 1 on hosts that don't count, such as GitLab. */
   attempt: PositiveInt,
   number: PositiveInt,
   title: TrimmedNonEmptyString,
@@ -87,11 +97,16 @@ export const CiRun = Schema.Struct({
   workflowName: TrimmedNonEmptyString,
   /** The workflow's file in the repository; null for runs the host makes up itself. */
   workflowPath: Schema.NullOr(TrimmedNonEmptyString),
-  /** The host's own name for what started it: `push`, `schedule`, `workflow_dispatch`. */
+  /** What started it, by GitHub's name whichever the host: `push`, `schedule`, `workflow_dispatch`. */
   event: TrimmedNonEmptyString,
   kind: CiRunKind,
   status: CiStatus,
   branch: Schema.NullOr(TrimmedNonEmptyString),
+  /**
+   * The repository the branch is in: a fork's own name for its pull request.
+   * Absent from older servers, and once a fork is deleted.
+   */
+  headRepository: Schema.optionalKey(TrimmedNonEmptyString),
   commitSha: TrimmedNonEmptyString,
   actor: Schema.NullOr(CiActor),
   /** The pull request it ran for, including one in the merge queue. */
@@ -100,6 +115,16 @@ export const CiRun = Schema.Struct({
   /** When this attempt started. */
   startedAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  /**
+   * When it ended, on a host that may start a run again without counting the
+   * attempt (all but GitHub): a later end is then another attempt.
+   */
+  endedAt: Schema.optionalKey(IsoDateTime),
+  /**
+   * Only on a `waiting` run, and true when all of it that could run has passed
+   * and the rest is a step that someone starts by hand, or never does.
+   */
+  passedSoFar: Schema.optionalKey(Schema.Boolean),
   url: TrimmedNonEmptyString,
   /**
    * How far a live run is. The host lists a job once the jobs it needs are
@@ -111,6 +136,9 @@ export const CiRun = Schema.Struct({
       total: NonNegativeInt,
       /** The step in progress, while exactly one job is running. */
       step: Schema.NullOr(TrimmedNonEmptyString),
+      /** How many of `done` failed, and how many jobs run now. Absent from older servers. */
+      failed: Schema.optionalKey(NonNegativeInt),
+      running: Schema.optionalKey(NonNegativeInt),
     }),
   ),
   /** The first failed job and its step. Absent when nothing failed or the jobs were not read. */
@@ -129,10 +157,18 @@ export type CiRunsFilter = typeof CiRunsFilter.Type;
 export const CiRunsInput = Schema.Struct({
   ...CiRepositoryRef.fields,
   filter: CiRunsFilter,
+  /**
+   * Only this workflow's runs, without `progress` and `failure`. An older server
+   * doesn't know it and answers with every workflow's.
+   */
+  workflowId: Schema.optionalKey(CiId),
   /** Starts at 1. */
   page: Schema.optionalKey(PositiveInt),
 });
 export type CiRunsInput = typeof CiRunsInput.Type;
+
+export const CiRunAction = Schema.Literals(["cancel", "rerun-failed", "rerun-all"]);
+export type CiRunAction = typeof CiRunAction.Type;
 
 /** What the signed-in account may do. The host still decides on every call. */
 export const CiAccess = Schema.Struct({
@@ -140,6 +176,8 @@ export const CiAccess = Schema.Struct({
   canWrite: Schema.Boolean,
   canAdminister: Schema.Boolean,
   defaultBranch: TrimmedNonEmptyString,
+  /** What the host can do to a run. Absent when it can do all of it, and from older servers. */
+  runActions: Schema.optionalKey(Schema.Array(CiRunAction)),
 });
 export type CiAccess = typeof CiAccess.Type;
 
@@ -171,6 +209,8 @@ export const CiJob = Schema.Struct({
   steps: Schema.Array(CiStep),
   /** What the host says about a job that failed before any step could run. */
   message: Schema.optionalKey(TrimmedNonEmptyString),
+  /** It lists no steps, but its whole log can be read. */
+  hasLog: Schema.optionalKey(Schema.Boolean),
 });
 export type CiJob = typeof CiJob.Type;
 
@@ -257,6 +297,23 @@ export const CiWorkflowsResult = Schema.Struct({
 });
 export type CiWorkflowsResult = typeof CiWorkflowsResult.Type;
 
+export const CiRefsInput = Schema.Struct({
+  ...CiRepositoryRef.fields,
+  /** Part of a name, to find the ones a long list leaves out. */
+  query: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(255))),
+});
+export type CiRefsInput = typeof CiRefsInput.Type;
+
+/** What a workflow can be started on. */
+export const CiRefsResult = Schema.Struct({
+  /** By last commit, newest first. A name that is exactly the query leads, here and in `tags`. */
+  branches: Schema.Array(TrimmedNonEmptyString),
+  tags: Schema.Array(TrimmedNonEmptyString),
+  /** The repository has more that match than these. */
+  hasMore: Schema.Boolean,
+});
+export type CiRefsResult = typeof CiRefsResult.Type;
+
 /** Starts a workflow on the project's own remote; any other repository is refused. */
 export const CiDispatchInput = Schema.Struct({
   ...CiRepositoryRef.fields,
@@ -268,13 +325,10 @@ export const CiDispatchInput = Schema.Struct({
 export type CiDispatchInput = typeof CiDispatchInput.Type;
 
 export const CiDispatchResult = Schema.Struct({
-  /** Null when the host started it without saying which run it is (older GitHub Enterprise). */
+  /** Null when the host started it without saying which run it is. */
   runId: Schema.NullOr(CiId),
 });
 export type CiDispatchResult = typeof CiDispatchResult.Type;
-
-export const CiRunAction = Schema.Literals(["cancel", "rerun-failed", "rerun-all"]);
-export type CiRunAction = typeof CiRunAction.Type;
 
 export const CiRunActionInput = Schema.Struct({
   ...CiRepositoryRef.fields,

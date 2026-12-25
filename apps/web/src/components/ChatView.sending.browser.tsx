@@ -29,7 +29,9 @@ import {
 } from "./chat/sendRetry";
 import { applySettingsUpdated } from "../rpc/serverState";
 import { useRoomRecipientStore } from "../rooms";
+import { isTerminalFocused } from "../lib/terminalFocus";
 import { useTerminalStateStore } from "../terminalStateStore";
+import { requestSetupTerminalReveal } from "./ChatView.logic";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
@@ -194,6 +196,70 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             request.data === "bun install\r",
         ),
       ).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens a new worktree's setup terminal only when the script fails, without taking the keyboard", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("setup-terminal"),
+        targetText: "Ship it",
+      }),
+    });
+    const appendSetupActivity = (sequence: number, kind: string, payload: object) =>
+      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+        kind: "event",
+        event: {
+          sequence: fixture.snapshot.snapshotSequence + sequence,
+          eventId: EventId.make(`evt-setup-${sequence}`),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: NOW_ISO,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.activity-appended",
+          payload: {
+            threadId: THREAD_ID,
+            activity: {
+              id: EventId.make(`activity-setup-${sequence}`),
+              kind,
+              tone: "info",
+              summary: `Setup step ${sequence}`,
+              payload: { terminalId: "default", ...payload },
+              turnId: null,
+              createdAt: new Date().toISOString(),
+            },
+          },
+        },
+      });
+    const drawer = () => document.querySelector(".thread-terminal-drawer .xterm");
+
+    try {
+      const editor = await waitForComposerEditor();
+      await waitForThreadDetailSubscription(THREAD_ID);
+      requestSetupTerminalReveal(THREAD_KEY, NOW_ISO);
+      await page.getByTestId("composer-editor").click();
+
+      appendSetupActivity(1, "setup-script.started", { tracked: true });
+      await expect.element(page.getByText("Setup step 1")).toBeInTheDocument();
+      expect(drawer()).toBeNull();
+
+      appendSetupActivity(2, "setup-script.failed", { tracked: true, exitCode: 1 });
+      await vi.waitFor(() => expect(drawer()).not.toBeNull(), { timeout: 8_000, interval: 16 });
+      await vi.waitFor(() =>
+        expect(wsRequests.some((request) => request._tag === WS_METHODS.terminalOpen)).toBe(true),
+      );
+      await nextFrames(5);
+      expect(editor.contains(document.activeElement)).toBe(true);
+
+      // Going to its tab puts the keyboard in it, as with any other.
+      await page.getByRole("tab", { name: /Terminal 1/ }).click();
+      await vi.waitFor(() => expect(isTerminalFocused()).toBe(true));
     } finally {
       await mounted.cleanup();
     }

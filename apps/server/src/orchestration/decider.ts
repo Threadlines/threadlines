@@ -15,6 +15,8 @@ import {
   type OrchestrationSessionUsageLimit,
   type OrchestrationThread,
   type OutsideTurnOrigin,
+  type OwedReportKey,
+  type RestartedTurn,
   SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
   type SideTurnId,
   type SourceProposedPlanReference,
@@ -199,7 +201,9 @@ import { NOT_THE_LINKS_THREAD, stillLinksThread, turnLiftsMoveFence } from "./li
 import { decideThreadActionReview, expireThreadActionReview } from "./threadActionDecisions.ts";
 import { projectEvent } from "./projector.ts";
 import { checkoutSelectedEvents, leavesLentWorktree, movesCheckout } from "./threadCheckout.ts";
+import { decideChildOrderSet, decideThreadPlace } from "./threadPlacementDecisions.ts";
 import { canReplaceThreadTitle } from "./threadTitle.ts";
+import { familyWorkStopped } from "./threadMoveCarry.ts";
 import {
   decideHistorySeedDelivered,
   decideNativeSessionFallBack,
@@ -236,8 +240,9 @@ import {
 } from "@threadlines/shared/goalWaitPause";
 import {
   isAutomaticContinue,
+  startingTurnId,
   latestTurnStartFor,
-  RESTART_CONTINUE_MESSAGE,
+  restartContinueMessage,
   restartContinueVerdict,
   triggerHere,
   turnStartingMessage,
@@ -1117,7 +1122,12 @@ function continueStillStarting(
   ) {
     return null;
   }
-  const started = turnStartingMessage(thread, session);
+  // A request from another thread is written when it joins the queue: it started nothing yet.
+  const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  const started = turnStartingMessage(
+    { ...thread, messages: thread.messages.filter((message) => !queued.has(message.id)) },
+    session,
+  );
   return started !== undefined && isAutomaticContinue(started) && started.notSent !== true
     ? started.id
     : null;
@@ -1633,6 +1643,40 @@ function heldRequestsOf(
 }
 
 /**
+ * The parent's requests a child's turn, cut off by a restart, was answering:
+ * the one the request recorded, or, before a turn is recorded, the one its
+ * message started. None while the parent's own move holds its family's work.
+ */
+function requestsRestartCutOff(
+  readModel: OrchestrationReadModel,
+  child: OrchestrationThread,
+  cut: RestartedTurn,
+): {
+  readonly parent: OrchestrationThread;
+  readonly held: OrchestrationThread["childRequests"]["open"];
+} | null {
+  if (
+    !isAttachedChild(child) ||
+    child.parentThreadId === null ||
+    (child.remoteOrigin ?? null) !== null
+  ) {
+    return null;
+  }
+  const parent = readModel.threads.find((entry) => entry.id === child.parentThreadId);
+  if (parent === undefined || familyWorkStopped(parent)) return null;
+  const held = parent.childRequests.open.filter(
+    (request) =>
+      request.childThreadId === child.id &&
+      request.remote === undefined &&
+      request.status === "running" &&
+      (request.answeringTurnId !== undefined
+        ? request.answeringTurnId === cut.turnId
+        : cut.messageId !== null && request.childMessageId === cut.messageId),
+  );
+  return held.length === 0 ? null : { parent, held };
+}
+
+/**
  * The parent's `awaiting_background` requests held by a child's verification
  * retry chain: matching the failed verification run's `turnId` so a
  * `verificationRetry` turn rebinds them instead of settling them early.
@@ -1971,6 +2015,19 @@ export function turnBeingStopped(thread: OrchestrationThread): TurnId | undefine
 }
 
 /**
+ * The turn a Stop is recorded for (OrchestrationSession.stopRequestedTurnId).
+ * A continue still on its way has none yet and is named by its message, so a
+ * restart right after can't bring it back.
+ */
+function turnToKeepStopped(thread: OrchestrationThread): TurnId | undefined {
+  const starting =
+    thread.session !== null && thread.session.activeTurnId === null
+      ? continueStillStarting(thread, sessionSlotParticipantId(thread.session))
+      : null;
+  return starting !== null ? startingTurnId(starting) : turnBeingStopped(thread);
+}
+
+/**
  * The persisted user message that `thread.turn.retry` or `thread.turn.resend`
  * targets. Shared with `OrchestrationEngine` so retry recovery can look up the
  * message's original `thread.turn-start-requested` event.
@@ -2158,7 +2215,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // One pointer: naming a new lead replaces the old one in this event.
       const occurredAt = yield* nowIso;
-      return {
+      const leadEvent: PlannedOrchestrationEvent = {
         ...withEventBase({
           aggregateKind: "project",
           aggregateId: command.projectId,
@@ -2172,6 +2229,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: occurredAt,
         },
       };
+      const lead = readModel.threads.find((thread) => thread.id === command.threadId);
+      if (lead === undefined || (lead.placedUnderThreadId ?? null) === null) return leadEvent;
+      // A lead stands at the top of the list, so it leaves the thread it was under.
+      return [
+        leadEvent,
+        {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: lead.id,
+            occurredAt,
+            commandId: command.commandId,
+          }),
+          type: "thread.placed",
+          payload: { threadId: lead.id, underThreadId: null, at: occurredAt },
+        },
+      ];
     }
 
     case "project.delete": {
@@ -3561,6 +3634,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               },
             ]
           : [];
+      const restart =
+        command.fromPreviousProcess === true
+          ? { tellCaller: command.continueAfterRestart === true }
+          : undefined;
       // An agent's ask or review settles with its answer, in the same step.
       const settleRequest = settleAgentRequestForSideTurn(
         thread,
@@ -3570,7 +3647,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         eventBase,
         command.createdAt,
         error,
-        command.fromPreviousProcess === true,
+        restart,
       );
       // An invite the user accepted while this answer ran starts its review now.
       const nextInvite = startQueuedInvite(
@@ -3578,7 +3655,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.sideTurnId,
         eventBase,
         command.createdAt,
-        command.fromPreviousProcess === true,
+        restart,
       );
       return [
         ...closeAnswer,
@@ -4147,6 +4224,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command,
           childEventBase(command, command.createdAt),
         ),
+      );
+    }
+
+    case "thread.place":
+    case "thread.child-order.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const baseFor = childEventBase(command, command.createdAt);
+      return yield* planChildThreadDecision(
+        command.type,
+        command.type === "thread.place"
+          ? decideThreadPlace(readModel, thread, command, baseFor)
+          : decideChildOrderSet(thread, command, baseFor),
       );
     }
 
@@ -4799,7 +4892,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             threadId: command.threadId,
             // Its turn running: steered into it. Still starting: nothing to
             // steer yet, so it waits in the queue, marked to overtake it.
-            turnId: targetThread.session.activeTurnId ?? TurnId.make(`starting:${overtaken}`),
+            turnId: targetThread.session.activeTurnId ?? startingTurnId(overtaken),
             message: command.message,
             delivery: "steer",
             ...(command.modelSelection !== undefined
@@ -5106,10 +5199,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.trigger === "verificationRetry"
           ? pendingVerificationRetryRun(targetThread.verification)
           : undefined;
+      const restartHeld =
+        command.continuesTurn !== undefined && participantId === null
+          ? requestsRestartCutOff(readModel, targetThread, command.continuesTurn)
+          : null;
+      // The turn this one takes over from: its report is this one's to make.
+      const replacedOwed: OwedReportKey | null =
+        retryVerificationRun?.turnId != null
+          ? { turnId: retryVerificationRun.turnId }
+          : command.continuesTurn === undefined
+            ? null
+            : command.continuesTurn.turnId !== null
+              ? { turnId: command.continuesTurn.turnId }
+              : command.continuesTurn.messageId !== null
+                ? { messageId: command.continuesTurn.messageId }
+                : null;
       const replacedOwedReportEvents: ReadonlyArray<PlannedOrchestrationEvent> =
-        retryVerificationRun?.turnId != null &&
+        replacedOwed !== null &&
         (targetThread.childRequests.owedReports ?? []).some((entry) =>
-          isOwedReport(entry, { turnId: retryVerificationRun.turnId! }),
+          isOwedReport(entry, replacedOwed),
         )
           ? [
               {
@@ -5122,21 +5230,24 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 type: "thread.child-report-dropped",
                 payload: {
                   threadId: command.threadId,
-                  owed: { turnId: retryVerificationRun.turnId },
-                  turnId: retryVerificationRun.turnId,
+                  owed: replacedOwed,
+                  turnId: "turnId" in replacedOwed ? replacedOwed.turnId : null,
                   createdAt: command.createdAt,
                 },
               },
             ]
           : [];
-      const verificationReboundEvents: ReadonlyArray<PlannedOrchestrationEvent> =
-        verificationHeld === null
+      // Moved onto this turn, which answers them now.
+      const reboundRequestEvents = (
+        found: Pick<NonNullable<typeof restartHeld>, "parent" | "held"> | null,
+      ): ReadonlyArray<PlannedOrchestrationEvent> =>
+        found === null
           ? []
-          : verificationHeld.held.map((request) => ({
-              ...childEventBase(command, command.createdAt)(verificationHeld.parent.id),
+          : found.held.map((request) => ({
+              ...childEventBase(command, command.createdAt)(found.parent.id),
               type: "thread.child-request-updated" as const,
               payload: {
-                threadId: verificationHeld.parent.id,
+                threadId: found.parent.id,
                 requestId: request.requestId,
                 status: "running" as const,
                 childMessageId: command.message.messageId,
@@ -5155,7 +5266,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           answersRequest:
             (command.trigger === "usageLimitReset" &&
               heldRequestsOf(readModel, targetThread) !== null) ||
-            verificationHeld !== null,
+            verificationHeld !== null ||
+            restartHeld !== null,
         },
       );
       const turnStartRequestedEvent: Omit<OrchestrationEvent, "sequence"> = {
@@ -5300,8 +5412,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // A parent's request still waiting on this child's background work
         // settles with its answer so far, whatever starts this turn (rule 4),
         // unless a verification retry turn is rebinding it instead.
+        ...reboundRequestEvents(restartHeld),
         ...(verificationHeld !== null
-          ? verificationReboundEvents
+          ? reboundRequestEvents(verificationHeld)
           : settleWaitingAnswer(
               readModel,
               targetThread,
@@ -6526,7 +6639,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // leaves it, never resumed when the waits Stop ends are over.
         ...goalTakenByUser(thread, command),
       ];
-      const stopsTurnId = command.turnId ?? turnBeingStopped(thread);
+      const stopsTurnId = command.turnId ?? turnToKeepStopped(thread);
       const interruptEvent: PlannedOrchestrationEvent = {
         ...base(),
         type: "thread.turn-interrupt-requested",
@@ -6968,7 +7081,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // leaves it, never resumed when the waits Stop ends are over.
         ...goalTakenByUser(thread, command),
       ];
-      const stopsTurnId = turnBeingStopped(thread);
+      const stopsTurnId = turnToKeepStopped(thread);
       const stopEvent: PlannedOrchestrationEvent = {
         ...base(),
         type: "thread.session-stop-requested",
@@ -7677,7 +7790,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           request.status === "running" &&
           request.childMessageId === command.messageId,
       );
-      if (parent === undefined || bound.length === 0) return unsent;
+      // A restart's own message is settled by the reactor, which says why.
+      if (parent === undefined || bound.length === 0 || message.trigger === "serverRestart") {
+        return unsent;
+      }
       const ended = yield* decideCommandSequence({
         readModel,
         commands: bound.map((request): OrchestrationCommand => ({
@@ -7892,8 +8008,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      const cut: RestartedTurn = {
+        turnId: command.turnId,
+        messageId:
+          command.turnMessageAssumed === true && command.turnId !== null
+            ? null
+            : (command.turnMessageId ?? null),
+      };
       const verdict = restartContinueVerdict(thread, {
         turnStarted: command.turnId !== null,
+        turnId: command.turnId,
+        answersOpenRequest:
+          command.participantId === null &&
+          thread.goal?.status !== "usageLimited" &&
+          requestsRestartCutOff(readModel, thread, cut) !== null,
+        ...(command.chainEpoch !== undefined ? { chainEpoch: command.chainEpoch } : {}),
         participantId: command.participantId,
         waitingOnUser: command.waitingOnUser,
         settingOn: command.continueAfterRestart,
@@ -7946,9 +8075,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             message: {
               messageId: command.messageId,
               role: "user",
-              text: RESTART_CONTINUE_MESSAGE,
+              text: restartContinueMessage(command.stoppedWork),
               attachments: [],
             },
+            continuesTurn: cut,
             ...(verdict.participantId !== null ? { participantId: verdict.participantId } : {}),
             runtimeMode: thread.runtimeMode,
             interactionMode: thread.interactionMode,
@@ -8328,6 +8458,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           turnId: command.sideTurnId !== undefined ? null : (command.turnId ?? null),
           streaming: false,
           completesTurn: command.sideTurnId !== undefined ? false : command.completesTurn,
+          ...(command.headline !== undefined ? { headline: command.headline } : {}),
           createdAt: command.createdAt,
           updatedAt: command.createdAt,
         },

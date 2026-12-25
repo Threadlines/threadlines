@@ -206,7 +206,7 @@ import * as JiraApi from "./issue/JiraApi.ts";
 import * as CiFailureAlerts from "./ci/CiFailureAlerts.ts";
 import * as CiRequestBudget from "./ci/ciRequestBudget.ts";
 import * as CiService from "./ci/CiService.ts";
-import * as GitHubCiProvider from "./ci/GitHubCiProvider.ts";
+import * as CiProviderRegistry from "./ci/CiProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -247,7 +247,7 @@ import { OrchestrationLayerLive } from "./orchestration/runtimeLayer.ts";
 import { ThreadSearchLive } from "./orchestration/Layers/ThreadSearch.ts";
 import { UsageServiceLive } from "./usage/UsageService.ts";
 import {
-  clearPersistedServerRuntimeState,
+  clearOwnPersistedServerRuntimeState,
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
 } from "./serverRuntimeState.ts";
@@ -703,7 +703,19 @@ const IssueServiceLayerLive = IssueService.layer.pipe(
 );
 
 const CiServiceLayerLive = CiService.layer.pipe(
-  Layer.provide(GitHubCiProvider.layer.pipe(Layer.provide(GitHubCli.layer))),
+  Layer.provide(
+    CiProviderRegistry.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          AzureDevOpsCli.layer,
+          BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+          GiteaApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+          GitHubCli.layer,
+          GitLabCli.layer,
+        ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
+      ),
+    ),
+  ),
   Layer.provide(CiRequestBudget.layer),
 );
 
@@ -1180,7 +1192,7 @@ export const makeServerLayer = Layer.unwrap(
           // (including ephemeral ports) so they keep reporting live activity after restart.
           yield* (yield* DeviceService.DeviceService).bindActivityPort(address.port);
         }),
-        () => clearPersistedServerRuntimeState(config.serverRuntimeStatePath),
+        () => clearOwnPersistedServerRuntimeState(config.serverRuntimeStatePath),
       ),
     );
     // Relay device pipes connect back to this server's own /ws, so the relay
@@ -1276,32 +1288,49 @@ export const makeServerLayer = Layer.unwrap(
 );
 
 /**
- * On Windows, `child.kill("SIGTERM")` terminates a child immediately via
- * `TerminateProcess`, bypassing every Effect scope finalizer (pausing active
- * goals, saving terminal tabs & killing child trees, SQLite `PRAGMA optimize;`
- * + WAL close, removing `server-runtime.json`). When Desktop launches the
- * server on Windows with `THREADLINES_SHUTDOWN_ON_STDIN_EOF=1`, closing the
- * parent's stdin pipe (either on clean stop or if Desktop crashes) resolves
- * this effect so `Effect.scoped` runs all finalizers cleanly before exit.
+ * The desktop also reads this server's output. Once it is gone every write
+ * fails, and unhandled that ends the process at the next line it logs, so
+ * partway through its finalizers.
  */
-const waitForWindowsParentShutdown: Effect.Effect<void> = Effect.callback<void>((resume) => {
+const ignoreLostOutput = Effect.sync(() => {
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
+});
+
+/**
+ * Resolves when stdin ends, which for a server the desktop started means the
+ * desktop is gone or asks it to stop. `Effect.scoped` then runs every
+ * finalizer (pausing active goals, stopping agents, saving terminal tabs,
+ * closing the database, removing `server-runtime.json`).
+ *
+ * - After a desktop crash nothing else would stop this server: it would keep
+ *   its agents running with no window, and the next launch would start a second
+ *   server on the same data folder.
+ * - On Windows it is also the clean stop: `child.kill("SIGTERM")` ends a
+ *   process there at once, without its finalizers.
+ */
+const waitForStdinEnd: Effect.Effect<void> = Effect.callback<void>((resume) => {
   const onEnd = () => resume(Effect.void);
   process.stdin.once("end", onEnd);
   process.stdin.once("close", onEnd);
+  process.stdin.once("error", onEnd);
   process.stdin.resume();
   return Effect.sync(() => {
     process.stdin.off("end", onEnd);
     process.stdin.off("close", onEnd);
+    process.stdin.off("error", onEnd);
   });
 });
 
 // Important: Only `ServerConfig` should be provided by the CLI layer!!! Don't let other requirements leak into the launch layer.
 export const runServer = Effect.scoped(
-  Layer.build(makeServerLayer).pipe(
-    Effect.andThen(
-      process.platform === "win32" && process.env.THREADLINES_SHUTDOWN_ON_STDIN_EOF === "1"
-        ? waitForWindowsParentShutdown
-        : Effect.never,
-    ),
-  ),
+  Effect.gen(function* () {
+    const { stopOnStdinEnd } = yield* ServerConfig;
+    const serve = Layer.build(makeServerLayer).pipe(Effect.andThen(Effect.never));
+    if (!stopOnStdinEnd) return yield* serve;
+    yield* ignoreLostOutput;
+    // From the start: a server still starting when the desktop dies must not go
+    // on to take over from the one the next launch starts.
+    return yield* Effect.raceFirst(serve, waitForStdinEnd);
+  }),
 );

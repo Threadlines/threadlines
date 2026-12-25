@@ -1446,9 +1446,12 @@ describe("OpenCodeAdapter", () => {
       yield* send("agent.updated", {});
       expect(yield* ask({ command: "ls -la", description: "List files" })).toBe("ran");
       expect(yield* ask({ command: "git status --short" })).toBe("ran");
+      // Agents often name the project folder first. OpenCode's ask leaves that out.
+      expect(yield* ask({ command: `cd ${cwd} && git status` }, ["git status"])).toBe("ran");
 
       expect(yield* ask({ command: "npm install" })).toBe("asked");
       yield* next((event) => event.type === "request.opened");
+      expect(yield* ask({ command: "cd / && ls" }, ["ls"])).toBe("asked");
       // OpenCode's ask leaves the export out; the call has it.
       expect(yield* ask({ command: "export PATH=.; ls" }, ["ls"])).toBe("asked");
       // The user's own rules still ask, for a command and for a file.

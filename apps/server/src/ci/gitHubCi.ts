@@ -2,21 +2,19 @@
 import type {
   CiAccess,
   CiJob,
+  CiRefsResult,
   CiRun,
-  CiRunKind,
   CiStatus,
   CiStep,
-  CiWorkflowInput,
-  CiWorkflowInputType,
 } from "@threadlines/contracts";
-import { fromYaml } from "@threadlines/shared/schemaYaml";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+
+import { firstText, runKind } from "./ciShared.ts";
 
 const NullableString = Schema.NullOr(Schema.String);
 
 /** The part of a run we use. The whole object is over 13 KB, this is under 600 bytes. */
-export const RUN_JQ = `{id, run_attempt, run_number, display_title, name, workflow_id, path, event, status, conclusion, head_branch, head_sha, commit: ((.head_commit.message // "") | split("\\n")[0]), actor: ((.triggering_actor // .actor) | if . then {login, avatar_url} else null end), pull_request: (.pull_requests[0].number // null), created_at, run_started_at, updated_at, html_url}`;
+export const RUN_JQ = `{id, run_attempt, run_number, display_title, name, workflow_id, path, event, status, conclusion, head_branch, head_repository: (.head_repository.full_name // null), head_sha, commit: ((.head_commit.message // "") | split("\\n")[0]), actor: ((.triggering_actor // .actor) | if . then {login, avatar_url} else null end), pull_request: (.pull_requests[0].number // null), created_at, run_started_at, updated_at, html_url}`;
 
 const RawRun = Schema.Struct({
   id: Schema.Int,
@@ -30,6 +28,7 @@ const RawRun = Schema.Struct({
   status: NullableString,
   conclusion: NullableString,
   head_branch: NullableString,
+  head_repository: Schema.optional(NullableString),
   head_sha: Schema.String,
   commit: Schema.optional(NullableString),
   actor: Schema.NullOr(Schema.Struct({ login: Schema.String, avatar_url: NullableString })),
@@ -142,6 +141,81 @@ export const RawWorkflowFilesJson = Schema.fromJsonString(
   }),
 );
 
+/**
+ * GitHub sorts tags by date and branches only by name, so the branches' dates
+ * are read too. A name given in full is looked up by itself: a search for `v1`
+ * can fill its page with `v1.30` and the like.
+ */
+export const REFS_QUERY = `query($owner: String!, $name: String!, $query: String!, $branch: String!, $tag: String!) {
+  repository(owner: $owner, name: $name) {
+    branch: ref(qualifiedName: $branch) { name }
+    tag: ref(qualifiedName: $tag) { name }
+    branches: refs(refPrefix: "refs/heads/", query: $query, first: 100) {
+      nodes { name target { ... on Commit { committedDate } } }
+      pageInfo { hasNextPage }
+    }
+    tags: refs(
+      refPrefix: "refs/tags/", query: $query, first: 30
+      orderBy: { field: TAG_COMMIT_DATE, direction: DESC }
+    ) {
+      nodes { name }
+      pageInfo { hasNextPage }
+    }
+  }
+}`;
+
+const RawRef = Schema.optional(Schema.NullOr(Schema.Struct({ name: Schema.String })));
+
+const RawRefs = Schema.NullOr(
+  Schema.Struct({
+    nodes: Schema.NullOr(
+      Schema.Array(
+        Schema.NullOr(
+          Schema.Struct({
+            name: Schema.String,
+            target: Schema.optional(
+              Schema.NullOr(Schema.Struct({ committedDate: Schema.optional(NullableString) })),
+            ),
+          }),
+        ),
+      ),
+    ),
+    pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
+  }),
+);
+
+export const RawRefsJson = Schema.fromJsonString(
+  Schema.Struct({
+    data: Schema.Struct({
+      repository: Schema.NullOr(
+        Schema.Struct({ branch: RawRef, tag: RawRef, branches: RawRefs, tags: RawRefs }),
+      ),
+    }),
+  }),
+);
+
+export function toRefs({ data: { repository } }: typeof RawRefsJson.Type): CiRefsResult {
+  const branches = (repository?.branches?.nodes ?? [])
+    .flatMap((node) =>
+      // The merge queue's own, gone within minutes.
+      node === null || node.name.startsWith("gh-readonly-queue/")
+        ? []
+        : [{ name: node.name, committedAt: node.target?.committedDate ?? "" }],
+    )
+    .toSorted((left, right) => right.committedAt.localeCompare(left.committedAt));
+  const tags = (repository?.tags?.nodes ?? []).flatMap((node) => node ?? []);
+  const names = (exact: typeof RawRef.Type, found: ReadonlyArray<{ readonly name: string }>) => [
+    ...new Set([...(exact ? [exact] : []), ...found].map(({ name }) => name)),
+  ];
+  return {
+    branches: names(repository?.branch, branches),
+    tags: names(repository?.tag, tags),
+    hasMore:
+      repository?.branches?.pageInfo.hasNextPage === true ||
+      repository?.tags?.pageInfo.hasNextPage === true,
+  };
+}
+
 export const RawDispatchJson = Schema.fromJsonString(
   Schema.Struct({ workflow_run_id: Schema.optional(Schema.NullOr(Schema.Int)) }),
 );
@@ -181,29 +255,16 @@ export function toStatus(status: string | null, conclusion: string | null): CiSt
   }
 }
 
-/** `v1.2.3`, `1.2`, `desktop-v2.0.0-beta.1`: how release tags and branches are named. */
-const VERSION_NAME = /(?:^|[/@_-])v?\d+\.\d+(?:\.\d+)?(?:[-+.][0-9A-Za-z.-]+)?$/u;
-const RELEASE_BRANCH = /^(?:releases?|hotfix(?:es)?)[/-]/iu;
-const PULL_REQUEST_EVENTS = new Set([
-  "pull_request",
-  "pull_request_target",
-  "pull_request_review",
-  "pull_request_review_comment",
-]);
 const QUEUE_BRANCH = /^gh-readonly-queue\/.*\/pr-(\d+)-[0-9a-f]+$/u;
 
-export function runKind(event: string, branch: string | null, defaultBranch: string): CiRunKind {
-  if (event === "merge_group" || branch?.startsWith("gh-readonly-queue/")) return "merge-queue";
-  if (PULL_REQUEST_EVENTS.has(event)) return "pull-request";
-  if (event === "release") return "release";
-  if (branch === null) return "other";
-  if (branch === defaultBranch) return "main";
-  return RELEASE_BRANCH.test(branch) || VERSION_NAME.test(branch) ? "release" : "other";
+/** GitHub cuts a push's long title, and the pull request's number goes with the end of it. */
+function isCutShort({ event, display_title: title, commit }: RawRun): boolean {
+  return (
+    event === "push" &&
+    title?.endsWith("…") === true &&
+    commit?.startsWith(title.slice(0, -1)) === true
+  );
 }
-
-const firstText = (...values: ReadonlyArray<string | null | undefined>): string =>
-  values.find((value) => value !== null && value !== undefined && value.trim() !== "")?.trim() ??
-  "Untitled";
 
 export function toRun(
   raw: RawRun,
@@ -223,7 +284,7 @@ export function toRun(
     number: Math.max(1, raw.run_number),
     // A merge queue run is titled after its workflow; its commit names the pull request.
     title:
-      kind === "merge-queue"
+      kind === "merge-queue" || isCutShort(raw)
         ? firstText(raw.commit, raw.display_title, raw.name)
         : firstText(raw.display_title, raw.name),
     workflowId,
@@ -234,6 +295,7 @@ export function toRun(
     kind,
     status: toStatus(raw.status, raw.conclusion),
     branch,
+    ...(raw.head_repository?.trim() ? { headRepository: raw.head_repository.trim() } : {}),
     commitSha: raw.head_sha,
     actor:
       raw.actor === null || raw.actor.login.trim() === ""
@@ -271,71 +333,4 @@ export function toJob(raw: RawJob): CiJob {
           ],
     ),
   };
-}
-
-const decodeYaml = Schema.decodeUnknownOption(fromYaml(Schema.Unknown));
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const scalarText = (value: unknown): string =>
-  typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-    ? String(value)
-    : "";
-
-const INPUT_TYPES: ReadonlySet<string> = new Set<CiWorkflowInputType>([
-  "string",
-  "number",
-  "boolean",
-  "choice",
-  "environment",
-]);
-
-/**
- * The inputs of a workflow's `workflow_dispatch` trigger, in file order; null
- * when it can't be started by hand or the file doesn't parse.
- */
-export function parseDispatchInputs(
-  file: string,
-  environments: ReadonlyArray<string>,
-): ReadonlyArray<CiWorkflowInput> | null {
-  const workflow = Option.getOrNull(decodeYaml(file));
-  if (!isRecord(workflow)) return null;
-  const triggers = workflow["on"];
-  if (triggers === "workflow_dispatch") return [];
-  if (Array.isArray(triggers)) return triggers.includes("workflow_dispatch") ? [] : null;
-  if (!isRecord(triggers) || !("workflow_dispatch" in triggers)) return null;
-  const dispatch = triggers["workflow_dispatch"];
-  const inputs = isRecord(dispatch) ? dispatch["inputs"] : null;
-  if (!isRecord(inputs)) return [];
-  return Object.entries(inputs).flatMap(([name, value]): ReadonlyArray<CiWorkflowInput> => {
-    if (name.trim() === "") return [];
-    const input = isRecord(value) ? value : {};
-    const declared = scalarText(input["type"]);
-    const type = (INPUT_TYPES.has(declared) ? declared : "string") as CiWorkflowInputType;
-    const options =
-      type === "environment"
-        ? environments
-        : type === "choice" && Array.isArray(input["options"])
-          ? input["options"].map(scalarText)
-          : [];
-    const description = scalarText(input["description"]).trim();
-    const declaredDefault = scalarText(input["default"]);
-    return [
-      {
-        name: name.trim(),
-        description: description === "" ? null : description,
-        type,
-        required: input["required"] === true || input["required"] === "true",
-        defaultValue:
-          type === "boolean"
-            ? String(declaredDefault === "true")
-            : // GitHub preselects the first option of a choice that names no default.
-              type === "choice" && declaredDefault === ""
-              ? (options[0] ?? "")
-              : declaredDefault,
-        options,
-      },
-    ];
-  });
 }

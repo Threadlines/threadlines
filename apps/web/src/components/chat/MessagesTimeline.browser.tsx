@@ -874,6 +874,7 @@ describe("MessagesTimeline", () => {
           requestKind: "review",
           reviewInput: {
             batchId: CommandId.make("batch"),
+            title: "Retry fix",
             basis: { kind: "uncommitted", files: 2, capturedAt: at(-38), truncated: false },
             diff: "+try {",
           },
@@ -994,7 +995,10 @@ describe("MessagesTimeline", () => {
     };
     const screen = await renderTimeline(timeline(0));
     try {
-      await expect.element(page.getByText(request)).toBeVisible();
+      // The brief waits inside the step. The row says what it is about.
+      const asked = () => document.querySelector("[data-review-group] button")!;
+      expect(asked().textContent).toContain("Retry fix · 2 files");
+      expect(page.getByText(request).elements()).toHaveLength(0);
       expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(0);
       await screen.rerender(timeline(1, { queued: true }));
       await expect.element(page.getByText("queued for Opus 5.5")).toBeVisible();
@@ -1009,11 +1013,8 @@ describe("MessagesTimeline", () => {
         document.querySelector<HTMLButtonElement>(
           '[data-timeline-row-id="review-arrival:side2"] button',
         )!;
-      expect(
-        document
-          .querySelector("[data-review-group] button[data-chat-find-body]")
-          ?.getAttribute("aria-expanded"),
-      ).toBe("true");
+      expect(asked().getAttribute("aria-expanded")).toBe("true");
+      await expect.element(page.getByText(request)).toBeVisible();
       expect(result().getAttribute("aria-expanded")).toBe("false");
       for (const searchFor of ["a2", "rep1"]) {
         await screen.rerender(timeline(3, { searchFor }));
@@ -1441,14 +1442,24 @@ describe("MessagesTimeline", () => {
       }
     });
 
-    it("folds an agent's answered side question to its first line", async () => {
+    it("folds an agent's answered side question to its first line, marked done", async () => {
       await waitForProductionStyles();
       const screen = await renderTimeline(
-        timeline([sideView({ fromAgent: true, state: "answered", answer: ANSWER })]),
+        timeline([
+          sideView({ fromAgent: true, state: "answered", answer: ANSWER }),
+          sideView({ id: "side-live", fromAgent: true, state: "answering" }),
+        ]),
       );
       try {
         await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
-        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(row()!.textContent).toContain("Answered · The lock is released in finally.");
+        // The same agent is still on another question: only that row's dots move.
+        const marks = (id?: string) => [
+          row(id)!.querySelectorAll("[data-side-mark]").length,
+          row(id)!.querySelectorAll(".working-dots").length,
+        ];
+        expect(marks()).toEqual([1, 0]);
+        expect(marks("side-live")).toEqual([0, 1]);
         expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
         row()!.click();
         await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
@@ -2326,7 +2337,6 @@ describe("MessagesTimeline", () => {
         {...buildProps()}
         timelineEntries={[
           row("switch", { trigger: "accountSwitch", agentModels: { primary } }),
-          row("restart-switch", { trigger: "serverRestart", agentModels: { primary } }),
           row("backup", {
             trigger: "accountSwitch",
             agentModels: {
@@ -2339,7 +2349,6 @@ describe("MessagesTimeline", () => {
               },
             },
           }),
-          row("restart", { trigger: "serverRestart" }),
           row("reset", { trigger: "usageLimitReset" }),
           row("manual", { trigger: "accountSwitch" }),
           row("skipped", { trigger: "accountSwitch", agentModels: { primary }, notSent: true }),
@@ -2354,16 +2363,86 @@ describe("MessagesTimeline", () => {
     try {
       const label = (id: string) =>
         document.querySelector(`[data-message-id="${id}"]`)?.textContent;
-      expect(label("restart-switch")).toContain("Automatic account switch after restart");
       expect(label("backup")).toContain("Automatic switch to a backup");
-      expect(label("restart")).toContain("Sent after a restart");
       expect(label("switch")).toContain("Automatic account switch");
-      expect(label("switch")).not.toContain("after restart");
       expect(label("reset")).toContain("Sent at reset");
       expect(label("manual")).toContain("Sent on switching accounts");
       expect(label("skipped")).toContain("Not sent: you wrote first");
       expect(label("refused")).toContain("Automatic switch skipped");
       expect(label("refused")).not.toContain("you wrote first");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("shows a restart as one line that opens to what the agent was sent", async () => {
+    const primary = {
+      modelSelection: { instanceId: ProviderInstanceId.make("alternate"), model: "gpt-5" },
+      nameIndex: 1,
+      automaticSwitchFrom: ProviderInstanceId.make("original"),
+    };
+    const row = (id: string, metadata: Partial<ChatMessage>) => {
+      const entry = buildUserTimelineEntry("Threadlines restarted. Check, then continue.", id);
+      return {
+        ...entry,
+        message: { ...entry.message, trigger: "serverRestart" as const, ...metadata },
+      };
+    };
+    const onRetry = vi.fn();
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        failedTurnRetry={{ messageId: MessageId.make("failed"), isRetrying: false, onRetry }}
+        timelineEntries={[
+          row("resumed", {}),
+          row("switched", { agentModels: { primary } }),
+          row("backup", {
+            agentModels: {
+              primary: {
+                ...primary,
+                automaticSwitchFromModel: {
+                  instanceId: ProviderInstanceId.make("original"),
+                  model: "claude",
+                },
+              },
+            },
+          }),
+          row("skipped", { notSent: true }),
+          row("refused", {
+            agentModels: { primary: { ...primary, resetAfterSwitch: "2026-01-02T00:00:00.000Z" } },
+            notSent: true,
+          }),
+          row("failed", {}),
+        ]}
+      />,
+    );
+    try {
+      const drawn = (id: string) =>
+        document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      expect(drawn("resumed").textContent).toMatch(/^Threadlines restarted, picked back up at /);
+      expect(drawn("switched").textContent).toContain("picked back up on another account at ");
+      expect(drawn("backup").textContent).toContain("picked back up on a backup at ");
+      expect(drawn("skipped").textContent).toContain("not picked back up because you wrote first");
+      expect(drawn("refused").textContent).toContain("account switch skipped, nothing sent");
+      expect(drawn("failed").textContent).toMatch(/^Threadlines restarted, tried to pick back up/);
+      expect(document.body.textContent).not.toContain("Check, then continue.");
+
+      // Only the line opened shows its message, and it closes again.
+      const line = drawn("resumed").querySelector("button")!;
+      line.click();
+      await vi.waitFor(() =>
+        expect(drawn("resumed").textContent).toContain("Check, then continue."),
+      );
+      expect(line.getAttribute("aria-expanded")).toBe("true");
+      expect(drawn("switched").textContent).not.toContain("Check, then continue.");
+      line.click();
+      await vi.waitFor(() =>
+        expect(drawn("resumed").textContent).not.toContain("Check, then continue."),
+      );
+
+      // One whose turn failed offers Retry without being opened.
+      await page.getByRole("button", { name: "Retry this message" }).click();
+      expect(onRetry).toHaveBeenCalledOnce();
     } finally {
       await screen.unmount();
     }
@@ -3679,7 +3758,6 @@ describe("MessagesTimeline", () => {
           "Opus 5.5 to Gemini 4 Neon · wants a review",
           "Antigravity · API key · billed per use · the request",
           "Sent GPT-6.3-Astra's answer to Opus 5.5",
-          "to GPT-6.3-Astra and Gemini 4 Neon · independent review",
         ]);
         // No arrows, and nothing in a caption in the typewriter font.
         expect(captions.some((caption) => caption.textContent?.includes("→"))).toBe(false);
@@ -3694,9 +3772,9 @@ describe("MessagesTimeline", () => {
           [
             ...document.querySelectorAll(`[data-chat-caption] [data-chat-caption-agent="${name}"]`),
           ].map((agent) => agent.childElementCount === 2);
-        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true, true]);
+        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true]);
         expect(marked("Opus 5.5")).toEqual([true, true, true]);
-        expect(marked("Gemini 4 Neon")).toEqual([false, false]);
+        expect(marked("Gemini 4 Neon")).toEqual([false]);
       } finally {
         await screen.unmount();
       }

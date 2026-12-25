@@ -679,13 +679,17 @@ describe("room_review", () => {
         agent: REVIEWER,
         wait: true,
         request: "Check the retry logic.",
+        title: "  Retry logic\nand locks ",
       });
 
       const [submit] = submits(room.dispatched);
       expect(submit).toMatchObject({
         kind: "review",
         message: { text: "Check the retry logic." },
-        reviewInput: { basis: { kind: "uncommitted", base: HEAD, files: 2, truncated: false } },
+        reviewInput: {
+          title: "Retry logic and locks",
+          basis: { kind: "uncommitted", base: HEAD, files: 2, truncated: false },
+        },
       });
       expect(submit!.reviewInput!.diff).toContain("+two");
       expect(result).toMatchObject({ outcome: "answered", answer: "One defect: a.ts:1." });
@@ -846,6 +850,7 @@ describe("room_review of several agents", () => {
         agents: ["Opus 5.5", "Sol"],
         wait: true,
         request: "Check the retry logic.",
+        title: "Retry logic",
       });
 
       const sent = submits(room.dispatched);
@@ -856,6 +861,7 @@ describe("room_review of several agents", () => {
       expect(sent[0]!.batchId).toBeDefined();
       expect(sent[1]!.batchId).toBe(sent[0]!.batchId);
       expect(sent[0]!.reviewInput?.batchId).toBe(sent[0]!.batchId);
+      expect(sent[0]!.reviewInput?.title).toBe("Retry logic");
       expect(sent[1]!.reviewInput).toEqual(sent[0]!.reviewInput);
       expect(result.outcome).toBe("answered");
       expect(result.reviews?.map((review) => [review.agent?.key, review.answer])).toEqual([

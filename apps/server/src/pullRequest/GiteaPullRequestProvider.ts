@@ -1,4 +1,5 @@
 import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -6,6 +7,7 @@ import type * as Schema from "effect/Schema";
 import type {
   PullRequestActivity,
   PullRequestCapabilities,
+  PullRequestCheck,
   PullRequestReaction,
 } from "@threadlines/contracts";
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
@@ -37,10 +39,12 @@ import {
   decodeGiteaReviewCommentsJson,
   decodeGiteaReviewerCandidatesJson,
   decodeGiteaReviewsJson,
+  decodeGiteaRunPagesJson,
   decodeGiteaSingleIssueCommentJson,
   decodeGiteaViewerJson,
   deriveGiteaChecksState,
   doesGiteaCommentBelongToPullRequest,
+  giteaRunPage,
   mergeGiteaRawChecks,
   parseGiteaNextLinkHeader,
   parseGiteaTotalCountHeader,
@@ -69,6 +73,9 @@ const MAX_PAGE_SIZE = 50;
 const MAX_LIST_PAGES = 10;
 const MAX_LOOKUP_PAGES = 10;
 const MAX_STATUS_PAGES = 10;
+const MAX_RUN_IDS = 500;
+/** How long until a run the host didn't list is looked for again. */
+const RUN_ID_RETRY_MS = 60_000;
 const MAX_COMMENT_PAGES = 20;
 const MAX_REVIEW_PAGES = 10;
 const MAX_COMMIT_PAGES = 10;
@@ -232,6 +239,8 @@ function extractOptionalHtmlUrl(rawBody: string): string | null {
 
 export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
   const gitea = yield* GiteaApi;
+  /** A run's id by its host and page. Null, for one the host didn't list, holds until its time. */
+  const runIds = new Map<string, { readonly runId: string | null; readonly until: number }>();
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
 
   const shouldStripAiCoAuthorTrailersOnMerge: Effect.Effect<boolean> = Option.match(
@@ -429,7 +438,7 @@ export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
           subject: "commit status",
           host: input.host,
           path: currentPath,
-          decode: decodeGiteaCombinedStatusJson,
+          decode: (raw) => decodeGiteaCombinedStatusJson(raw, input.host),
         });
         pages.push(page.data.checks);
         rawCount += page.data.checks.length;
@@ -448,6 +457,55 @@ export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
         truncated: nextPath !== null,
       };
     });
+
+  /** Which run each check is of, so its jobs can be read in place. */
+  const withRuns = (input: {
+    readonly host: string;
+    readonly repoPath: string;
+    readonly headSha: string;
+    readonly checks: ReadonlyArray<PullRequestCheck>;
+  }) =>
+    Effect.gen(function* () {
+      const { host, checks } = input;
+      const keyOf = (check: PullRequestCheck) => {
+        const page = giteaRunPage(check.url);
+        return page !== null && check.url?.startsWith(`https://${host}/`) ? `${host}${page}` : null;
+      };
+      const keys = new Set(checks.flatMap((check) => keyOf(check) ?? []));
+      const now = yield* Clock.currentTimeMillis;
+      if ([...keys].some((key) => (runIds.get(key)?.until ?? 0) <= now)) {
+        const answer = yield* gitea
+          .request({
+            host,
+            method: "GET",
+            path: `${input.repoPath}/actions/runs?head_sha=${encodeURIComponent(input.headSha)}&limit=${MAX_PAGE_SIZE}`,
+          })
+          .pipe(
+            Effect.map(({ body }) => body),
+            // An older server has no list of runs.
+            Effect.catch((error) =>
+              error.status === 404 ? Effect.succeed('{"workflow_runs":[]}') : Effect.fail(error),
+            ),
+          );
+        const found = yield* Effect.fromResult(decodeGiteaRunPagesJson(answer));
+        for (const key of keys) {
+          const runId = found.get(key.slice(host.length)) ?? runIds.get(key)?.runId ?? null;
+          runIds.delete(key);
+          runIds.set(key, {
+            runId,
+            until: runId === null ? now + RUN_ID_RETRY_MS : Number.POSITIVE_INFINITY,
+          });
+        }
+        for (const oldest of runIds.keys()) {
+          if (runIds.size <= MAX_RUN_IDS) break;
+          runIds.delete(oldest);
+        }
+      }
+      return checks.map((check): PullRequestCheck => {
+        const runId = runIds.get(keyOf(check) ?? "")?.runId ?? null;
+        return runId === null ? check : { ...check, ci: { runId, jobId: null } };
+      });
+    }).pipe(Effect.orElseSucceed(() => input.checks));
 
   const readAllReviewCommentsForPullRequest = (input: {
     readonly operation: string;
@@ -740,8 +798,9 @@ export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
         Effect.gen(function* () {
           const row = yield* readPullRequest("detail", { host, repoPath }, input.number);
 
+          const { headSha } = row;
           const checksEffect =
-            row.headSha === undefined
+            headSha === undefined
               ? Effect.succeed({
                   checks: [] as ReturnType<typeof mergeGiteaRawChecks>,
                   truncated: false,
@@ -750,8 +809,13 @@ export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
                   operation: "detail",
                   host,
                   repoPath,
-                  headSha: row.headSha,
+                  headSha,
                 }).pipe(
+                  Effect.flatMap((result) =>
+                    withRuns({ host, repoPath, headSha, checks: result.checks }).pipe(
+                      Effect.map((checks) => ({ ...result, checks })),
+                    ),
+                  ),
                   input.fresh === true
                     ? Effect.flatMap((result) =>
                         result.truncated

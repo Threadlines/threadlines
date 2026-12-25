@@ -1347,6 +1347,17 @@ describe("other steps", () => {
       routine: true,
       liveLabel: "Checking the changes",
     });
+    // Its code search reads as one, and `?.` in it is no file pattern.
+    for (const [search, liveLabel] of [
+      ["room_diff: view=grep search=makeRoomGit path=apps/server", "Searching for makeRoomGit"],
+      ['room_diff {"search":"user?.name","view":"grep"}', "Searching for name"],
+    ] as const) {
+      expect(room(`threadlines_room · ${search}`), search).toMatchObject({
+        routine: true,
+        tallies: [{ tally: "search" }],
+        liveLabel,
+      });
+    }
     expect(room("threadlines_room.app_guide: query=link my pc")).toMatchObject({
       routine: true,
       label: "Looked it up in the Threadlines guide",

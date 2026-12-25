@@ -19,6 +19,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Skeleton } from "../ui/skeleton";
 import type { CiRepositoryEntry, CiSource } from "./ci.logic";
+import { CiRefPicker } from "./CiRefPicker";
 import { CiSignIn } from "./CiSignIn";
 import { CI_CHEVRON_CLASS, CI_FOLD_CLASS, CI_TIME_CLASS, CiAge } from "./ciPresentation";
 import {
@@ -26,7 +27,7 @@ import {
   ciFormErrors,
   ciInputLabel,
   ciStartConfirmation,
-  initialCiFormValues,
+  ciFormValuesLike,
   isCiSelectInput,
   splitCiWorkflows,
   type CiFormValues,
@@ -34,6 +35,16 @@ import {
 
 /** A second press this soon after the first is the same press: a double tap, or a held key. */
 const SAME_PRESS_MS = 600;
+const NEVER_RAN: ReadonlyMap<string, string> = new Map();
+
+/** How to make something here startable. */
+const HOW_TO_ADD: Partial<Record<CiRepositoryEntry["provider"], string>> = {
+  github: " Add a workflow_dispatch trigger to a workflow file.",
+  gitea: " Add a workflow_dispatch trigger to a workflow file.",
+  gitlab: " Add a .gitlab-ci.yml file.",
+  bitbucket: " Add a custom pipeline to bitbucket-pipelines.yml.",
+  "azure-devops": " Create or enable a pipeline in Azure DevOps.",
+};
 
 interface CiStart {
   readonly workflow: CiWorkflow;
@@ -41,19 +52,28 @@ interface CiStart {
   readonly inputs: Record<string, string>;
 }
 
+export interface CiStartWith {
+  readonly repositoryKey: string;
+  readonly workflowId: string;
+  readonly title: string;
+}
+
 /** The workflows a repository lets people start, each opening on a form of its own inputs. */
 export function CiWorkflowsPanel({
   repositories,
   repositoryLabels,
   initialRepositoryKey,
+  startWith,
   lastRunAt,
   onStarted,
 }: {
   readonly repositories: readonly CiRepositoryEntry[];
   readonly repositoryLabels: ReadonlyMap<string, string>;
   readonly initialRepositoryKey: string | null;
-  /** When each workflow last ran, by its id, as far as the page has read. */
-  readonly lastRunAt: ReadonlyMap<string, string>;
+  /** The run to start another one like: its workflow's form is open from the start. */
+  readonly startWith: CiStartWith | null;
+  /** When each workflow last ran as far as the page has read, by repository and then by its id. */
+  readonly lastRunAt: ReadonlyMap<string, ReadonlyMap<string, string>>;
   /** `runId` is null when the host did not say which run it became. */
   readonly onStarted: (input: {
     readonly repository: CiRepositoryEntry;
@@ -96,7 +116,8 @@ export function CiWorkflowsPanel({
         <RepositoryWorkflows
           key={repository.key}
           repository={repository}
-          lastRunAt={lastRunAt}
+          startWith={startWith?.repositoryKey === repository.key ? startWith : null}
+          lastRunAt={lastRunAt.get(repository.key) ?? NEVER_RAN}
           onStarted={onStarted}
         />
       ) : null}
@@ -106,10 +127,12 @@ export function CiWorkflowsPanel({
 
 function RepositoryWorkflows({
   repository,
+  startWith,
   lastRunAt,
   onStarted,
-}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "lastRunAt" | "onStarted"> & {
+}: Pick<Parameters<typeof CiWorkflowsPanel>[0], "startWith" | "onStarted"> & {
   readonly repository: CiRepositoryEntry;
+  readonly lastRunAt: ReadonlyMap<string, string>;
 }) {
   const queryClient = useQueryClient();
   const workflows = useQuery(ciWorkflowsQueryOptions(repository));
@@ -127,7 +150,9 @@ function RepositoryWorkflows({
     );
   }
   if (workflows.data === undefined) {
-    if (isCiSignInError(workflows.error)) return <CiSignIn error={workflows.error} />;
+    if (isCiSignInError(workflows.error)) {
+      return <CiSignIn error={workflows.error} provider={repository.provider} />;
+    }
     return (
       <Empty>
         <EmptyHeader>
@@ -146,7 +171,7 @@ function RepositoryWorkflows({
     return (
       <p className="py-3 text-sm text-muted-foreground">
         {access.canWrite
-          ? "No workflow here can run manually. Add a workflow_dispatch trigger to a workflow file."
+          ? `No workflow here can run manually.${HOW_TO_ADD[repository.provider] ?? ""}`
           : "You need write access to this repository to start its workflows."}
       </p>
     );
@@ -170,6 +195,7 @@ function RepositoryWorkflows({
       workflows={workflows.data.workflows}
       source={source}
       defaultBranch={access.defaultBranch}
+      startWith={startWith}
       lastRunAt={lastRunAt}
       startingId={dispatch.isPending ? dispatch.variables.dispatch.workflowId : null}
       failure={
@@ -190,6 +216,7 @@ function WorkflowList({
   workflows,
   source,
   defaultBranch,
+  startWith,
   lastRunAt,
   startingId,
   failure,
@@ -199,6 +226,7 @@ function WorkflowList({
   readonly workflows: readonly CiWorkflow[];
   readonly source: CiSource;
   readonly defaultBranch: string;
+  readonly startWith: CiStartWith | null;
   readonly lastRunAt: ReadonlyMap<string, string>;
   readonly startingId: string | null;
   readonly failure: { readonly workflowId: string; readonly error: unknown } | null;
@@ -207,8 +235,11 @@ function WorkflowList({
 }) {
   // Sorted once: a run that starts meanwhile must not move the rows under the pointer.
   const [{ listed, more }] = useState(() => splitCiWorkflows(workflows, lastRunAt));
-  const [openId, setOpenId] = useState<string | null>(listed.length === 1 ? listed[0]!.id : null);
-  const [showsMore, setShowsMore] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(
+    workflows.find((workflow) => workflow.id === startWith?.workflowId)?.id ??
+      (listed.length === 1 ? listed[0]!.id : null),
+  );
+  const [showsMore, setShowsMore] = useState(more.some((workflow) => workflow.id === openId));
   const renderWorkflow = (workflow: CiWorkflow) => {
     const open = openId === workflow.id;
     const ranAt = lastRunAt.get(workflow.id);
@@ -239,6 +270,8 @@ function WorkflowList({
         {open ? (
           <WorkflowForm
             workflow={workflow}
+            title={workflow.id === startWith?.workflowId ? startWith.title : null}
+            source={source}
             defaultBranch={defaultBranch}
             isStarting={startingId === workflow.id}
             error={failure?.workflowId === workflow.id ? failure.error : null}
@@ -279,6 +312,8 @@ function WorkflowList({
 
 function WorkflowForm({
   workflow,
+  title,
+  source,
   defaultBranch,
   isStarting,
   error,
@@ -286,20 +321,22 @@ function WorkflowForm({
   onEdit,
 }: {
   readonly workflow: CiWorkflow;
+  /** An earlier run's, when this starts another one like it. */
+  readonly title: string | null;
+  readonly source: CiSource;
   readonly defaultBranch: string;
   readonly isStarting: boolean;
   readonly error: unknown;
   readonly onStart: (start: CiStart) => void;
   readonly onEdit: () => void;
 }) {
-  const [values, setValues] = useState<CiFormValues>(() => initialCiFormValues(workflow));
-  const [branch, setBranch] = useState(defaultBranch);
+  const [values, setValues] = useState<CiFormValues>(() => ciFormValuesLike(workflow, title));
+  const [ref, setRef] = useState(defaultBranch);
   const [showsErrors, setShowsErrors] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const pressedAt = useRef(Number.NEGATIVE_INFINITY);
   const form = useRef<HTMLFormElement>(null);
 
-  const ref = branch.trim();
   const errors = ciFormErrors(workflow, values);
   const confirmation = ciStartConfirmation(workflow, values);
   const change = (apply: () => void) => {
@@ -313,7 +350,7 @@ function WorkflowForm({
     const isSamePress = now - pressedAt.current < SAME_PRESS_MS;
     pressedAt.current = now;
     if (isSamePress || isStarting) return;
-    if (ref === "" || Object.keys(errors).length > 0) {
+    if (Object.keys(errors).length > 0) {
       setShowsErrors(true);
       // The marks are drawn by then.
       requestAnimationFrame(() =>
@@ -350,15 +387,12 @@ function WorkflowForm({
       ))}
       <Field className="w-full max-w-xs gap-1.5">
         <FieldLabel>Branch or tag</FieldLabel>
-        <Input
-          value={branch}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          aria-invalid={(showsErrors && ref === "") || undefined}
-          onChange={(event) => change(() => setBranch(event.target.value))}
+        <CiRefPicker
+          source={source}
+          defaultBranch={defaultBranch}
+          value={ref}
+          onChange={(next) => change(() => setRef(next))}
         />
-        {showsErrors && ref === "" ? <FieldNote isError>Fill this in.</FieldNote> : null}
       </Field>
       {isConfirming && confirmation !== null ? (
         <p role="alert" className="text-xs wrap-anywhere text-warning-foreground">
@@ -384,9 +418,7 @@ function WorkflowForm({
             ? "Starting…"
             : isConfirming && confirmation !== null
               ? confirmation.button
-              : ref === ""
-                ? "Run"
-                : `Run on ${ref}`}
+              : `Run on ${ref}`}
         </span>
       </Button>
     </form>

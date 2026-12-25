@@ -214,9 +214,7 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
   // ---- an agent comes forward on hover or keyboard focus, and the window's message box shows it
   let active: number | null = null;
   // On both sides of the window's swipe.
-  const composerChips = wrap.querySelectorAll<HTMLElement>(
-    ".hw-composer .hw-chip:not(.hw-chip-more)",
-  );
+  const composerChips = wrap.querySelectorAll<HTMLElement>(".hw-composer .hw-chip-agent");
   const composerHold = composerChips[0]?.innerHTML ?? "";
   const placeholders = wrap.querySelectorAll<HTMLElement>(
     '.hw-composer .hw-for[data-for="default"] .hw-placeholder',

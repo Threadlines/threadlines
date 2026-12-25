@@ -768,7 +768,7 @@ export function threadMoveRefusal(
 
 /**
  * Commands a moving or moved thread still takes: filing it away (archive,
- * unarchive, delete, pin), the server's own bookkeeping that can't change
+ * unarchive, delete, pin, its place in the sidebar), the server's own bookkeeping that can't change
  * what moves (a settings change the user already accepted finishing), and
  * the move's own steps. Everything else is refused
  * (`threadMoveGuardRefusal`). A move under way runs on whether the thread
@@ -781,6 +781,8 @@ const FROZEN_THREAD_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Se
   "thread.delete",
   "thread.pin",
   "thread.unpin",
+  "thread.place",
+  "thread.child-order.set",
   "thread.done-override.set",
   "thread.seen.set",
   "thread.session.set",

@@ -1,4 +1,6 @@
 import {
+  type MessageId,
+  type OrchestrationAgentRequest,
   type OrchestrationSideTurn,
   type OrchestrationThreadActivity,
   type RoomAgentRef,
@@ -6,12 +8,21 @@ import {
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
-import { reviewToolFailure } from "@threadlines/shared/sideTurns";
+import {
+  answerHeadline,
+  plainMarkdownLine,
+  reviewToolFailure,
+} from "@threadlines/shared/sideTurns";
 
 import type { RoomAgentNames } from "../../rooms";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
-import { activityStepFromWorkLogEntry, liveActivityLabel, liveThoughtText } from "./activitySteps";
+import {
+  activityStepFromWorkLogEntry,
+  liveActivityLabel,
+  liveThoughtText,
+  threadlinesRoomToolOf,
+} from "./activitySteps";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 export interface SideAnswerView {
@@ -202,22 +213,47 @@ export function sideStatus(view: SideAnswerView): string | null {
           : null;
 }
 
-/** One line of Markdown as plain words. */
-const plainLine = (line: string) =>
-  line
-    .replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
-    .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
-    .trim();
+/** What the answer came to, or its first words when that wasn't kept. */
+const sideHeadline = (view: SideAnswerView) =>
+  view.answer?.headline ?? answerHeadline(view.answer?.text ?? "");
 
 export function sideResult(view: SideAnswerView) {
-  const text = plainLine(view.answer?.text.trim().split("\n", 1)[0] ?? "");
-  return [sideStatus(view), text].filter(Boolean).join(" · ") || "Ended";
+  return [sideStatus(view), sideHeadline(view)].filter(Boolean).join(" · ") || "Ended";
+}
+
+/**
+ * The words of a finished exchange's row: how it ended, then what it came to.
+ * A clean answer names its ending too. One from before headlines were kept
+ * shows its first words, which are often the plan the agent opened with
+ * ("I'll compare the two") and on their own read as work still going on.
+ */
+export function sideEnding(view: SideAnswerView): { status: string; text: string } {
+  const clean =
+    view.state !== "answered" ? "Ended" : view.kind === "review" ? "Reviewed" : "Answered";
+  return { status: sideStatus(view) ?? clean, text: sideHeadline(view) };
+}
+
+/** How far back in a reply still being written to look for its newest words. */
+const LIVE_WORDS_MAX = 1000;
+
+/** The sentences a reply still being written ends on, a list for each line. */
+function newestSentences(text: string): string[][] {
+  // Cutting a long text can split a word, so the first piece goes.
+  const recent =
+    text.length > LIVE_WORDS_MAX ? text.slice(-LIVE_WORDS_MAX).replace(/^\S*\s+/u, "") : text;
+  return (
+    recent
+      .split("\n")
+      // A table's row reads as noise on one line.
+      .filter((line) => !line.trimStart().startsWith("|"))
+      .map(plainMarkdownLine)
+      .filter((line) => /[\p{L}\d]/u.test(line))
+      .map((line) => line.split(/(?<=[.!?])\s+/))
+  );
 }
 
 /** Fewer characters than this and the sentence before comes along. */
 const LIVE_WORDS_MIN = 40;
-/** How far back to look for one. */
-const LIVE_WORDS_MAX = 1000;
 
 /**
  * The newest words of a reply still being written, from the start of a
@@ -225,19 +261,92 @@ const LIVE_WORDS_MAX = 1000;
  * has only just begun brings the one before it.
  */
 export function sideLiveWords(text: string): string {
-  // Cutting a long text can split a word, so the first piece goes.
-  const recent =
-    text.length > LIVE_WORDS_MAX ? text.slice(-LIVE_WORDS_MAX).replace(/^\S*\s+/u, "") : text;
-  const sentences = recent
-    .split("\n")
-    .map(plainLine)
-    .filter((line) => /[\p{L}\d]/u.test(line))
-    .flatMap((line) => line.split(/(?<=[.!?])\s+/));
+  const sentences = newestSentences(text).flat();
   let words = "";
   while (sentences.length > 0 && words.length < LIVE_WORDS_MIN) {
     words = [sentences.pop(), words].filter(Boolean).join(" ");
   }
   return words;
+}
+
+/** Three lines on a phone. */
+const LIVE_NOTE_MAX = 126;
+
+/**
+ * The last thing a reviewer finished saying while it works ("I found a case
+ * where a stopped request can still get a headline."): whole sentences from
+ * the end of one line, as many as fit. A sentence still being typed waits for
+ * its end. Empty until there is one.
+ */
+export function sideLiveNote(text: string): string {
+  const lines = newestSentences(text);
+  const last = lines.at(-1);
+  if (last && !/[.!?:…][)"'”’]*$/u.test(last.at(-1)!)) last.pop();
+  const sentences = lines.findLast((line) => line.length > 0) ?? [];
+  let note = sentences.pop() ?? "";
+  while (sentences.length > 0) {
+    const longer = `${sentences.pop()} ${note}`;
+    if (longer.length > LIVE_NOTE_MAX) break;
+    note = longer;
+  }
+  return note;
+}
+
+/**
+ * The side answer a running `room_ask` or `room_review` call waits on: one
+ * an agent asked for, of the call's kind, still being written, whose call
+ * has not stopped waiting for it. For a batch the first active member
+ * identifies the group. Detached calls deliver a message instead.
+ */
+export function sideAnswerAwaitedBy(
+  call: WorkLogEntry,
+  sideAnswers: ReadonlyArray<SideAnswerView> | undefined,
+  openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest> | undefined,
+): SideAnswerView | null {
+  const tool = threadlinesRoomToolOf(call);
+  if (tool !== "room_ask" && tool !== "room_review") {
+    return null;
+  }
+  const kind = tool === "room_review" ? "review" : "ask";
+  return (
+    sideAnswers?.find(
+      (view) =>
+        view.askedBy !== null &&
+        view.kind === kind &&
+        sideLive(view) &&
+        openAgentRequestByMessageId?.get(view.question.id)?.replyAsMessage !== true,
+    ) ?? null
+  );
+}
+
+/**
+ * Whether a finished `room_review` step only repeats a request in the chat,
+ * which says who was asked and what for. The call's result names the request
+ * it sent; one with no names to go by sent the request that went out while it
+ * ran. A call that failed, or that a reviewer turned down, keeps its step.
+ */
+export function repeatsReviewRequest(
+  entry: WorkLogEntry,
+  plans: ReadonlyArray<SideExchangePlan>,
+): boolean {
+  if (entry.completedAt === undefined || threadlinesRoomToolOf(entry) !== "room_review") {
+    return false;
+  }
+  const start = timeOf(entry.createdAt);
+  const end = timeOf(entry.completedAt);
+  const sent = [...(entry.toolResult ?? "").matchAll(/"requestId"\s*:\s*"([^"]+)"/gu)].map(
+    (match) => match[1],
+  );
+  return (
+    plans.some(
+      (plan) =>
+        plan.reviewGroup !== undefined &&
+        plan.view.askedBy !== null &&
+        (sent.length > 0
+          ? sent.includes(plan.view.question.requestId)
+          : plan.askedAtMs >= start && plan.askedAtMs <= end),
+    ) && activityStepFromWorkLogEntry(entry)?.tone === "neutral"
+  );
 }
 
 /** "3 reviews", "2 reviews, 1 question": what is running above the composer. */

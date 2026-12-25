@@ -18,8 +18,8 @@
     "secret_request",
     "show_page"
   ],
-  "upFrontToolDefinitionBytes": 10558,
-  "onDemandToolDefinitionBytes": 29037,
+  "upFrontToolDefinitionBytes": 10652,
+  "onDemandToolDefinitionBytes": 29172,
   "deviceToolDefinitionBytes": 4990,
   "computerUpFrontTools": [
     "chrome_connect",

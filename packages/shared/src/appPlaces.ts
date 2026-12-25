@@ -379,6 +379,25 @@ export const TIMESTAMP_FORMAT_LABELS: Readonly<Record<TimestampFormat, string>> 
   "24-hour": "24-hour",
 };
 
+/** Which thread list a device shows. Saved as the `enableYourTurnSidebar` switch it began as. */
+export type SidebarLayout = "list" | "yourTurn";
+
+export const sidebarLayoutOf = (
+  settings: Pick<ClientSettings, "enableYourTurnSidebar">,
+): SidebarLayout => (settings.enableYourTurnSidebar ? "yourTurn" : "list");
+
+export const sidebarLayoutPatch = (
+  layout: SidebarLayout,
+): Pick<ClientSettings, "enableYourTurnSidebar"> => ({
+  enableYourTurnSidebar: layout === "yourTurn",
+});
+
+/** "Sidebar layout", as its menu words each choice. */
+export const SIDEBAR_LAYOUT_LABELS: Readonly<Record<SidebarLayout, string>> = {
+  list: "One list",
+  yourTurn: "Your turn first",
+};
+
 /** "General chats", as its menu words each choice. */
 export const GENERAL_CHATS_PLACEMENT_LABELS: Readonly<Record<GeneralChatsPlacement, string>> = {
   page: "Own page",
@@ -778,6 +797,19 @@ const SECTIONS = [
     parent: "settings.general",
     title: "This computer",
     about: "Keeping this computer awake, running in the background, and where new projects start.",
+  },
+  {
+    id: "general.launchScripts",
+    kind: "section",
+    parent: "settings.general",
+    title: "Scripts at launch",
+    about:
+      "The user's own commands on this computer, started when the desktop app opens and stopped when it quits, each with whether it runs, finished or failed.",
+    keywords: ["startup", "autostart", "commands", "run on start", "background"],
+    scope: "desktop",
+    appliesWhen: "desktop",
+    // It runs any command, outside every thread's access rules.
+    widensAgents: true,
   },
   {
     id: "general.about",
@@ -2182,7 +2214,7 @@ const ROWS = [
     parent: "threads.keepingGoing",
     title: "Continue after a restart",
     about:
-      "When Threadlines quits, updates or crashes while an agent works on something you asked for, the agent picks it back up when Threadlines starts again.",
+      "When Threadlines quits, updates or crashes, agents pick your work back up on the next start. This includes threads an agent started.",
     keywords: ["restart", "quit", "update", "crash", "resume", "interrupted"],
     value: onOff((settings) => settings.continueAfterRestart),
     widensAgents: true,
@@ -2312,12 +2344,18 @@ const ROWS = [
     id: "threads.yourTurnSidebar",
     kind: "row",
     parent: "threads.sidebar",
-    title: "New sidebar",
+    title: "Sidebar layout",
     about:
-      "Experimental. Sorts threads into Your turn, Working and Idle, so the ones waiting on you come first. Turn it off any time to switch back.",
-    keywords: ["experimental", "your turn", "inbox", "thread list", "redesign", "idle"],
+      "Show threads in one list, or in three sections: Your turn (waiting on you), Working and Idle.",
+    keywords: ["new sidebar", "your turn first", "inbox", "thread list", "working", "idle"],
     scope: "device",
-    edit: editableDeviceSwitch("enableYourTurnSidebar"),
+    edit: {
+      lands: "device",
+      control: { kind: "choice", options: SIDEBAR_LAYOUT_LABELS },
+      leaves: ["enableYourTurnSidebar"],
+      read: sidebarLayoutOf,
+      patch: (value) => sidebarLayoutPatch(value as SidebarLayout),
+    },
   },
   {
     id: "threads.generalChats",

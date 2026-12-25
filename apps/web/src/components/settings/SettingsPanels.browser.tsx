@@ -4926,6 +4926,10 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   const mountWith = async (
     settings: Partial<ServerConfig["settings"]>,
     Panel: typeof ThreadsSettingsPanel = ThreadsSettingsPanel,
+    device: {
+      readonly saved?: typeof DEFAULT_CLIENT_SETTINGS;
+      readonly updateClientSettings?: (patch: object) => Promise<object>;
+    } = {},
     providers = [codexWithAstra()],
   ) => {
     const updateSettings = vi
@@ -4933,8 +4937,8 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       .mockResolvedValue(DEFAULT_SERVER_SETTINGS);
     window.nativeApi = {
       persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
+        getClientSettings: vi.fn().mockResolvedValue(device.saved ?? null),
+        updateClientSettings: device.updateClientSettings ?? vi.fn(async (patch: object) => patch),
         subscribeClientSettings: () => () => undefined,
       },
       server: { updateSettings },
@@ -5160,7 +5164,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       note: "Threads skip this account until Muse Code says it has a subscription.",
     },
   ])("says threads skip a backup that $why", async ({ login, note }) => {
-    await mountWith({ usageSwitchBackups: [astra] }, undefined, [
+    await mountWith({ usageSwitchBackups: [astra] }, undefined, undefined, [
       { ...codexWithAstra(), ...login },
     ]);
 
@@ -5168,7 +5172,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   });
 
   it("offers no backup to add while the only provider is turned off", async () => {
-    await mountWith({}, undefined, [{ ...codexWithAstra(), enabled: false }]);
+    await mountWith({}, undefined, undefined, [{ ...codexWithAstra(), enabled: false }]);
 
     await expect
       .element(page.getByText("No other providers. Threads stay on their own."))
@@ -5177,7 +5181,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   });
 
   it("offers no community agent as a backup", async () => {
-    await mountWith({}, undefined, [
+    await mountWith({}, undefined, undefined, [
       {
         ...codexWithAstra(),
         instanceId: ProviderInstanceId.make("acp_quill"),
@@ -5243,6 +5247,29 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     expect(getComputedStyle(childDescription).color).toBe(
       getComputedStyle(parentDescription).color,
     );
+  });
+
+  it("switches this device's sidebar layout, keeps one it chose before, and resets it", async () => {
+    const updateClientSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_CLIENT_SETTINGS,
+      ...patch,
+    }));
+    await mountWith({}, ThreadsSettingsPanel, {
+      saved: { ...DEFAULT_CLIENT_SETTINGS, enableYourTurnSidebar: true },
+      updateClientSettings,
+    });
+    const layout = page.getByRole("combobox", { name: "Sidebar layout" });
+    // Saved while it was the "New sidebar" switch.
+    await expect.element(layout).toHaveTextContent("Your turn first");
+
+    await page.getByRole("button", { name: /sidebar layout/ }).click();
+    await expect.element(layout).toHaveTextContent("One list");
+    expect(updateClientSettings).toHaveBeenLastCalledWith({ enableYourTurnSidebar: false });
+
+    await layout.click();
+    await page.getByRole("option", { name: /^Your turn first/ }).click();
+    await expect.element(layout).toHaveTextContent("Your turn first");
+    expect(updateClientSettings).toHaveBeenLastCalledWith({ enableYourTurnSidebar: true });
   });
 
   it("changes and resets default mode and access level", async () => {

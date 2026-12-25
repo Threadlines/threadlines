@@ -454,9 +454,9 @@ export const AGENTS: readonly Agent[] = [
       "Antigravity is Google's agent-first IDE, and its agent also runs on its own. Threadlines installs and runs that agent for you, so Gemini models sit next to Claude Code and Codex.",
     summary: "Gemini models, a one-click install and four ways to sign in.",
     screenshot: {
-      file: "onboarding",
-      alt: "Threadlines setup asking which agents you use, with Antigravity among the built-in agents",
-      caption: "Setup lists every agent. Pick Antigravity and Threadlines installs it.",
+      file: "picker-antigravity",
+      alt: "The model picker on the Antigravity tab, showing Gemini models and a tab for each agent",
+      caption: "Pick any Antigravity model, or switch tabs to another agent.",
     },
     features: [
       {

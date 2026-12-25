@@ -18,7 +18,9 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { useServerProviders } from "../../rpc/serverState";
 import {
-  formatSubagentDisplayName,
+  formatSubagentKind,
+  formatSubagentListName,
+  formatSubagentTaskName,
   isActiveSubagentStatus,
   type SubagentProgressItem,
   type WorkLogEntry,
@@ -146,7 +148,10 @@ export function SubagentInspector({
   const [transcriptInstruction, setTranscriptInstruction] = useState<string | null>(null);
   const [goalExpanded, setGoalExpanded] = useState(false);
   const providers = useServerProviders();
-  const displayName = formatSubagentDisplayName(item);
+  const displayName = formatSubagentListName(item);
+  // A title that is the whole task leaves nothing under it to say again.
+  const titleIsTask = displayName === formatSubagentTaskName(item.objective);
+  const kind = formatSubagentKind(item);
   const active = isActiveSubagentStatus(item.status);
   const nowMs = useRelativeTimeTick(active ? 1_000 : 60_000);
   const transcriptAgentId = item.transcriptAgentId ?? item.agentThreadId;
@@ -194,7 +199,7 @@ export function SubagentInspector({
   const status = STATUS_WORD[item.status];
 
   const goalFooter =
-    goal && !goalShownInTranscript ? (
+    goal && !titleIsTask && !goalShownInTranscript ? (
       <div>
         <span className="block text-[11px] leading-[14px] text-muted-foreground select-none">
           Goal
@@ -247,8 +252,8 @@ export function SubagentInspector({
       </div>
 
       <div className="shrink-0 px-3 pt-0.5 pb-2.5" data-subagent-inspector-identity="true">
-        <div className="flex min-w-0 items-center gap-[7px]">
-          <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
+        <div className="flex min-w-0 items-start gap-[7px]">
+          <span className="mt-[3px] flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
             {agentProvider !== null || threadProviderInstanceId || threadProviderKind ? (
               <AgentProviderGlyph
                 agentProvider={agentProvider}
@@ -260,7 +265,7 @@ export function SubagentInspector({
               <BotIcon className="size-3.5" aria-hidden="true" />
             )}
           </span>
-          <h2 className="min-w-0 truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">
+          <h2 className="line-clamp-3 min-w-0 text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">
             {displayName}
           </h2>
         </div>
@@ -276,6 +281,7 @@ export function SubagentInspector({
           </span>
           {modelLabel ? ` · ${modelLabel}` : null}
           {item.reasoningEffort ? ` · ${item.reasoningEffort}` : null}
+          {kind ? ` · ${kind}` : null}
           {item.isBackgrounded ? " · background" : null}
         </p>
         {parent ? (
@@ -303,7 +309,7 @@ export function SubagentInspector({
         agentIds={transcriptAgentId === null ? [] : [transcriptAgentId]}
         follow={active}
         cwd={cwd}
-        objective={goal}
+        objective={titleIsTask ? null : goal}
         fallbackBody={item.liveBody}
         liveStep={active ? formatLiveAgentStep(item) : null}
         liveState={item.status === "waiting" ? "waiting" : "running"}
@@ -319,7 +325,6 @@ export function SubagentInspector({
           environmentId={environmentId}
           threadId={threadId}
           agentId={transcriptAgentId}
-          agentName={displayName}
         />
       ) : footer === "parentOnly" || footer === "claude" ? (
         <div
@@ -559,12 +564,10 @@ function SubagentInputComposer({
   environmentId,
   threadId,
   agentId,
-  agentName,
 }: {
   environmentId: EnvironmentId;
   threadId: ThreadId;
   agentId: string;
-  agentName: string;
 }) {
   const draftKey = subagentDraftKey(environmentId, threadId, agentId);
   const text = useSyncExternalStore(subscribeSubagentDrafts, () => getSubagentDraft(draftKey));
@@ -612,7 +615,7 @@ function SubagentInputComposer({
               void submit();
             }
           }}
-          placeholder={`Message ${agentName}`}
+          placeholder="Message this agent"
           rows={1}
           value={text}
         />

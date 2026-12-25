@@ -628,7 +628,12 @@ export default function ProjectScriptsControl({
                 />
               </div>
               <label className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm">
-                <span>Run automatically on worktree creation</span>
+                <div className="space-y-0.5">
+                  <div>Run automatically on worktree creation</div>
+                  <p className="text-xs text-muted-foreground">
+                    Runs in the background. The terminal opens if it fails.
+                  </p>
+                </div>
                 <Switch
                   checked={runOnWorktreeCreate}
                   onCheckedChange={(checked) => setRunOnWorktreeCreate(Boolean(checked))}

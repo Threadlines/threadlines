@@ -107,8 +107,29 @@ export const CHECK_ANSWER_PROMPT =
 
 type ThreadForSteps = Pick<
   SidebarThreadSummary,
-  "latestTurn" | "latestUserMessageAt" | "session" | "parentThreadId" | "scheduledRun"
+  | "latestTurn"
+  | "latestUserMessageAt"
+  | "session"
+  | "participants"
+  | "parentThreadId"
+  | "scheduledRun"
 >;
+
+/**
+ * Whether an added agent finished the last turn. The thread is already the
+ * agent's while it starts, and stays so when it fails to: the last turn is then
+ * still the one before. A failed start leaves its error; a turn clears it.
+ */
+function addedAgentAnswered({ latestTurn, participants, session }: ThreadForSteps): boolean {
+  const agent = participants?.find(({ id }) => id === session?.participantId);
+  return (
+    agent !== undefined &&
+    session?.orchestrationStatus !== "starting" &&
+    session?.lastError === undefined &&
+    latestTurn?.state === "completed" &&
+    latestTurn.requestedAt >= agent.joinedAt
+  );
+}
 
 /** The steps the threads show are done. The phone's comes from the computer's devices. */
 export function stepsDoneByThreads(
@@ -123,10 +144,7 @@ export function stepsDoneByThreads(
   const steps: GettingStartedStep[] = [];
   const answered = own.filter((thread) => thread.latestTurn?.state === "completed");
   if (answered.length > 0) steps.push("answer");
-  // An agent that only joined has checked nothing yet: it has to finish a turn.
-  if (answered.some((thread) => thread.session?.participantId !== undefined)) {
-    steps.push("second_agent");
-  }
+  if (answered.some(addedAgentAnswered)) steps.push("second_agent");
   if (own.length > 1) steps.push("another_thread");
   return steps;
 }

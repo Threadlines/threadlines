@@ -121,6 +121,8 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.seen.set",
   "thread.pin",
   "thread.unpin",
+  "thread.place",
+  "thread.child-order.set",
   "thread.meta.update",
   "thread.runtime-mode.set",
   "thread.interaction-mode.set",

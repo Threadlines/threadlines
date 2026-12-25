@@ -382,7 +382,6 @@ describe("ProviderSessionReaper", () => {
           isProjectPhoneAlertsMuted: () => Effect.succeed(false),
           listProjectShells: () => Effect.die("unused"),
           getProjectShellById: () => Effect.die("unused"),
-          getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),
           getThreadCheckpointContext: () => Effect.die("unused"),
           getFullThreadDiffContext: () => Effect.die("unused"),
           listThreadDiffStatBaselines: () => Effect.die("unused"),

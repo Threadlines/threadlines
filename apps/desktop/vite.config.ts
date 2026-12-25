@@ -18,6 +18,11 @@ function resolveBundledTelemetryConfig(env: NodeJS.ProcessEnv = process.env): {
 
 const bundledTelemetryConfig = resolveBundledTelemetryConfig();
 
+// The workspace's own packages are TypeScript sources, so they go into the bundle.
+const bundleWorkspacePackages = {
+  alwaysBundle: (id: string) => id.startsWith("@threadlines/"),
+};
+
 const shared = {
   format: "cjs" as const,
   outDir: "dist-electron",
@@ -36,9 +41,7 @@ export default defineConfig({
         __THREADLINES_BUNDLED_POSTHOG_KEY__: JSON.stringify(bundledTelemetryConfig.posthogKey),
         __THREADLINES_BUNDLED_POSTHOG_HOST__: JSON.stringify(bundledTelemetryConfig.posthogHost),
       },
-      deps: {
-        alwaysBundle: (id) => id.startsWith("@threadlines/"),
-      },
+      deps: bundleWorkspacePackages,
     },
     {
       ...shared,
@@ -47,6 +50,11 @@ export default defineConfig({
     {
       ...shared,
       entry: ["src/startupStatusPreload.ts"],
+    },
+    {
+      ...shared,
+      entry: ["src/launchScripts/scriptWatcher.ts"],
+      deps: bundleWorkspacePackages,
     },
   ],
 });

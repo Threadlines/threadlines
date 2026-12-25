@@ -16,7 +16,7 @@ const CHANGE_REQUEST_PROVIDER_KINDS = [
   "gitea",
 ] as const satisfies ReadonlyArray<SourceControlProviderKind>;
 
-type ChangeRequestProviderKind = (typeof CHANGE_REQUEST_PROVIDER_KINDS)[number];
+export type ChangeRequestProviderKind = (typeof CHANGE_REQUEST_PROVIDER_KINDS)[number];
 
 /** A recorded provider, but only as one of the hosts with change requests. */
 export function toChangeRequestProviderKind(
@@ -242,6 +242,16 @@ export function getChangeRequestTerminologyForKind(
     shortLabel: presentation.shortName,
     singular: presentation.longName,
   };
+}
+
+/** What a host is called on screen: its product's name, or a self-hosted Gitea's own address. */
+export function sourceControlHostLabel(
+  kind: SourceControlProviderKind,
+  host: string | null | undefined,
+): string {
+  return kind === "gitea"
+    ? giteaHostOpenLabel(host)
+    : resolveChangeRequestPresentationForKind(kind).providerName;
 }
 
 function parseRemoteHost(remoteUrl: string): string | null {

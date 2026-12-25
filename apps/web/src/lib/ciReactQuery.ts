@@ -2,6 +2,7 @@ import {
   CI_LOG_MAX_LINES,
   type CiDispatchInput,
   type CiDispatchResult,
+  type CiJob,
   type CiRun,
   type CiRunAction,
   type CiRunDetail,
@@ -49,8 +50,16 @@ const RATE_LIMIT_WAIT_MS = 5 * 60_000;
 /** Up to this many repositories are each read at the full pace. */
 const FULL_PACE_REPOSITORIES = 4;
 const READ_STALE_TIME_MS = 5_000;
+/** The workflows' lines come from a second, wider list. The first one keeps them current. */
+const OVERVIEW_INTERVAL_MS = 5 * 60_000;
+/** Runs that are over seldom change, and new ones arrive with the lists. */
+const HISTORY_INTERVAL_MS = 15 * 60_000;
+/** A run that goes on may be too old for the lists, when someone started it again. */
+const HISTORY_LIVE_INTERVAL_MS = 2 * 60_000;
 /** How many lines of a step's log are asked for at once. */
 const LOG_LINES = Math.min(200, CI_LOG_MAX_LINES);
+/** Short, so a branch pushed just now is there when the list opens. */
+const REFS_STALE_TIME_MS = 10_000;
 
 export type CiErrorReason = CiServiceError["reason"];
 
@@ -111,9 +120,32 @@ export const ciQueryKeys = {
     ["ci", "runs", repositoryKey, filter, pages] as const,
   repositoryRuns: (repositoryKey: string) => ["ci", "runs", repositoryKey] as const,
   run: (repositoryKey: string, runId: string) => ["ci", "run", repositoryKey, runId] as const,
-  log: (source: CiSource, runId: string, jobId: string, stepNumber: number | null) =>
-    ["ci", "log", ciSourceKey(source), source.environmentId, runId, jobId, stepNumber] as const,
+  /**
+   * By when the job ended too: some hosts run a job again under its old id. Older
+   * Forgejo servers don't say when that was, so the run's own times stand in.
+   */
+  log: (
+    source: CiSource,
+    run: Pick<CiRun, "id" | "startedAt" | "endedAt">,
+    job: Pick<CiJob, "id" | "completedAt">,
+    stepNumber: number | null,
+  ) =>
+    [
+      "ci",
+      "log",
+      ciSourceKey(source),
+      source.environmentId,
+      run.id,
+      job.id,
+      job.completedAt ?? run.endedAt ?? run.startedAt,
+      stepNumber,
+    ] as const,
   workflows: (repositoryKey: string) => ["ci", "workflows", repositoryKey] as const,
+  refs: (source: CiSource, query: string) =>
+    ["ci", "refs", ciSourceKey(source), source.environmentId, query] as const,
+  histories: (repositoryKey: string) => ["ci", "history", repositoryKey] as const,
+  history: (repositoryKey: string, workflowId: string) =>
+    [...ciQueryKeys.histories(repositoryKey), workflowId] as const,
 };
 
 /** The connected computers whose servers have the CI page, this one first. */
@@ -184,7 +216,7 @@ export function useCiRepositories(): CiRepositoriesSnapshot {
 /** An answer, and the computer it came from: what the user does next goes to the same one. */
 export type CiAnswer<Result> = Result & { readonly source: CiSource };
 
-/** Asks the computers in turn, moving on only from one that has no `gh` or is signed out of it. */
+/** Asks the computers in turn, moving on only from one that lacks the host's tool or is signed out of it. */
 export async function readFromCiSources<Result>(
   sources: readonly CiSource[],
   read: (source: CiSource) => Promise<Result>,
@@ -260,9 +292,11 @@ export function ciRunsQueryOptions(input: {
   readonly pages: number;
   readonly repositoryCount: number;
   readonly enabled: boolean;
+  /** Read for the workflows' lines, beside a list that is read at the full pace. */
+  readonly isOverview?: boolean;
   readonly queryClient: QueryClient;
 }) {
-  const { repository, filter, pages } = input;
+  const { repository, filter, pages, isOverview = false } = input;
   const cached = (of: CiRunsFilter, pageCount: number) =>
     input.queryClient.getQueryData<CiRunsAnswer>(ciQueryKeys.runs(repository.key, of, pageCount));
   return queryOptions({
@@ -271,7 +305,7 @@ export function ciRunsQueryOptions(input: {
       readFromCiSources(repository.sources, (source) => readRunPages(source, filter, pages)),
     enabled: input.enabled,
     retry: false,
-    staleTime: READ_STALE_TIME_MS,
+    staleTime: isOverview ? OVERVIEW_INTERVAL_MS : READ_STALE_TIME_MS,
     // What is known already stays up: the shorter list while an older page
     // loads, and the All tab's own rows on the way to another tab.
     placeholderData: () => {
@@ -282,12 +316,46 @@ export function ciRunsQueryOptions(input: {
     },
     refetchOnWindowFocus: mayAskAgain,
     refetchInterval: (query) =>
-      ciRunsRefetchInterval({
-        data: query.state.data,
-        error: query.state.error,
-        repositoryCount: input.repositoryCount,
-        pages,
+      Math.max(
+        isOverview ? OVERVIEW_INTERVAL_MS : 0,
+        ciRunsRefetchInterval({
+          data: query.state.data,
+          error: query.state.error,
+          repositoryCount: input.repositoryCount,
+          pages,
+        }),
+      ),
+    refetchIntervalInBackground: false,
+  });
+}
+
+/** One workflow's latest runs on main and in releases, further back than the lists go. */
+export function ciWorkflowHistoryQueryOptions(input: {
+  readonly repository: CiRepositoryEntry;
+  readonly workflowId: string;
+}) {
+  const { repository, workflowId } = input;
+  return queryOptions({
+    queryKey: ciQueryKeys.history(repository.key, workflowId),
+    queryFn: () =>
+      readFromCiSources(repository.sources, async (source) => {
+        const answer = await ensureEnvironmentApi(source.environmentId).ci.runs({
+          ...source.repository,
+          filter: "main",
+          workflowId,
+        });
+        // An older server answers with every workflow's runs.
+        return { ...answer, runs: answer.runs.filter((run) => run.workflowId === workflowId) };
       }),
+    retry: false,
+    staleTime: HISTORY_INTERVAL_MS,
+    // Kept as long as it is good, also while another tab is open.
+    gcTime: HISTORY_INTERVAL_MS,
+    refetchOnWindowFocus: false,
+    refetchInterval: ({ state }) =>
+      !state.error && state.data?.runs.some((run) => isCiLive(run.status))
+        ? HISTORY_LIVE_INTERVAL_MS
+        : HISTORY_INTERVAL_MS,
     refetchIntervalInBackground: false,
   });
 }
@@ -347,19 +415,19 @@ export function ciRunQueryOptions(input: {
 
 export function ciJobLogQueryOptions(input: {
   readonly source: CiSource;
-  readonly runId: string;
-  readonly jobId: string;
+  readonly run: Pick<CiRun, "id" | "startedAt" | "endedAt">;
+  readonly job: Pick<CiJob, "id" | "completedAt">;
   /** Null reads the whole job. */
   readonly stepNumber: number | null;
 }) {
-  const { source, runId, jobId, stepNumber } = input;
+  const { source, run, job, stepNumber } = input;
   return queryOptions({
-    queryKey: ciQueryKeys.log(source, runId, jobId, stepNumber),
+    queryKey: ciQueryKeys.log(source, run, job, stepNumber),
     queryFn: () =>
       ensureEnvironmentApi(source.environmentId).ci.jobLog({
         ...source.repository,
-        runId,
-        jobId,
+        runId: run.id,
+        jobId: job.id,
         ...(stepNumber === null ? {} : { stepNumber }),
         lines: LOG_LINES,
       }),
@@ -382,6 +450,21 @@ export function ciWorkflowsQueryOptions(repository: CiRepositoryEntry) {
       ),
     retry: false,
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Branches and tags with `query` in their name; an empty one lists the first of each. */
+export function ciRefsQueryOptions(source: CiSource, query: string) {
+  return queryOptions({
+    queryKey: ciQueryKeys.refs(source, query),
+    queryFn: () =>
+      ensureEnvironmentApi(source.environmentId).ci.refs({
+        ...source.repository,
+        ...(query === "" ? {} : { query }),
+      }),
+    retry: false,
+    staleTime: REFS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
 }
@@ -425,6 +508,9 @@ export function ciRunActionMutationOptions(input: {
       });
       void input.queryClient.invalidateQueries({
         queryKey: ciQueryKeys.repositoryRuns(input.repositoryKey),
+      });
+      void input.queryClient.invalidateQueries({
+        queryKey: ciQueryKeys.histories(input.repositoryKey),
       });
     },
   });

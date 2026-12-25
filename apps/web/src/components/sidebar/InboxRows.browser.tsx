@@ -50,6 +50,7 @@ import {
   type ComputerLinksClient,
 } from "../../environments/links/computerLinks";
 import {
+  buildInboxSections,
   resolveRemoteFamilyChildren,
   resolveInboxThreadStatus,
   resolveThreadStatusPill,
@@ -63,8 +64,16 @@ import {
   InboxRemoteDoneRow,
   InboxThreadRow,
   type InboxThreadRowProps,
+  ONLY_CHILD_PLACE,
 } from "./InboxRows";
-import { InboxLiveList, InboxReorderGroup, InboxReorderRow } from "./InboxLiveList";
+import {
+  inboxDragRowProps,
+  InboxLiveList,
+  InboxReorderGroup,
+  type InboxThreadDrag,
+  preloadInboxListDrags,
+  useInboxRowDrag,
+} from "./InboxLiveList";
 import { usePendingLinkRequests } from "./linkedComputers";
 import { ThreadHoverCardProvider } from "./ThreadHoverCard";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
@@ -716,6 +725,7 @@ describe("child thread families in the inbox", () => {
           />
           <InboxChildRow
             {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
             thread={{ ...child, id: ThreadId.make("thread-wrapped-child") }}
             status={null}
             isDone
@@ -727,6 +737,7 @@ describe("child thread families in the inbox", () => {
           />
           <InboxChildRow
             {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
             thread={{ ...child, id: ThreadId.make("thread-jump-child") }}
             status={status("Working")}
             isDone={false}
@@ -798,6 +809,7 @@ describe("child thread families in the inbox", () => {
           />
           <InboxChildRow
             {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
             thread={child}
             status={{ label: "Completed", colorClass: "", dotClass: "", pulse: false }}
             isDone
@@ -896,6 +908,7 @@ describe("child thread families in the inbox", () => {
           />
           <InboxChildRow
             {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
             thread={remoteChild}
             status={status("Working")}
             isDone={false}
@@ -908,6 +921,7 @@ describe("child thread families in the inbox", () => {
           />
           <InboxChildRow
             {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
             thread={localChild}
             status={status("Working")}
             isDone={false}
@@ -918,8 +932,8 @@ describe("child thread families in the inbox", () => {
             reopenThread={() => undefined}
             computerLabel="Mac mini"
           />
-          <InboxRemoteChildRow child={waitingStart!} />
-          <InboxRemoteChildRow child={settingUp!} />
+          <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={waitingStart!} />
+          <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={settingUp!} />
         </ul>
       </ThreadHoverCardProvider>,
     );
@@ -988,8 +1002,8 @@ describe("child thread families in the inbox", () => {
     const setDone = vi.fn();
     render(
       <ul>
-        <InboxRemoteChildRow child={quiet} onSetDone={setDone} />
-        <InboxRemoteChildRow child={busy} onSetDone={setDone} />
+        <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={quiet} onSetDone={setDone} />
+        <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={busy} onSetDone={setDone} />
         <InboxRemoteDoneRow
           child={wrapped}
           startedByTitle="Ship the 0.6 release"
@@ -1312,7 +1326,7 @@ describe("InboxThreadRow background wait", () => {
       clock: /^2m/,
     },
   ])(
-    "says $says under Working in the experimental sidebar",
+    "says $says under Working in the Your turn list",
     async ({ says, thread, startedWorkSince, clock }) => {
       renderRow(null, [], thread, false, {
         turn: "working",
@@ -1493,107 +1507,251 @@ describe("InboxThreadRow starting provider glyph", () => {
   });
 });
 
-describe("dragging rows in the inbox's custom order", () => {
-  const KEYS = ["first", "second", "third"];
-  const pointer = (type: string, clientY: number, init: PointerEventInit = {}) =>
+describe("dragging threads in the inbox", () => {
+  type Overrides = Partial<InboxThreadDrag> & {
+    readonly refusalOf?: (underKey: string) => string | null;
+  };
+  const pointer = (type: string, at: { x: number; y: number }, init: PointerEventInit = {}) =>
     new PointerEvent(type, {
       bubbles: true,
       cancelable: true,
       button: 0,
       pointerType: "mouse",
-      clientY,
+      clientX: at.x,
+      clientY: at.y,
       ...init,
     });
-  const rowOf = (key: string) => document.querySelector<HTMLElement>(`[data-row="${key}"]`)!;
+  const rowOf = (key: string) =>
+    document.querySelector<HTMLElement>(`[data-inbox-row-key="${key}"]`)!;
+  const middleOf = (element: Element, down = 0.5) => {
+    const box = element.getBoundingClientRect();
+    return { x: box.left + 20, y: box.top + box.height * down };
+  };
+  const drag = (key: string, to: { x: number; y: number }, init: PointerEventInit = {}) => {
+    rowOf(key).dispatchEvent(pointer("pointerdown", middleOf(rowOf(key)), init));
+    window.dispatchEvent(pointer("pointermove", to));
+  };
 
-  async function renderList() {
-    const onMove = vi.fn();
-    const onOpen = vi.fn();
-    const mounted = await render(
-      <div className="w-64">
-        <InboxLiveList
-          reorder={{ peersOf: () => KEYS, onMove }}
-          groupReorder={null}
-          layoutKey="stable"
-        >
-          {KEYS.map((key) => (
-            <InboxReorderRow key={key} threadKey={key}>
-              <li data-inbox-live-row="plain">
-                <div data-row={key} className="h-10" onClick={() => onOpen(key)}>
-                  <button type="button" data-button={key}>
-                    {key}
-                  </button>
-                </div>
-              </li>
-              <li data-inbox-child-row="local" data-child={key} className="h-6" />
-            </InboxReorderRow>
-          ))}
-        </InboxLiveList>
-      </div>,
+  function Row({
+    id,
+    child,
+    onOpen,
+  }: {
+    id: string;
+    child?: boolean;
+    onOpen: (id: string) => void;
+  }) {
+    const state = useInboxRowDrag(id);
+    return (
+      <li
+        {...(child ? { "data-inbox-child-row": "local" } : { "data-inbox-live-row": "plain" })}
+        {...inboxDragRowProps(id, state)}
+        className={child ? "h-6" : "h-10"}
+        onClick={() => onOpen(id)}
+      >
+        <button type="button" data-button={id}>
+          {id}
+        </button>
+      </li>
     );
-    return { mounted, onMove, onOpen };
   }
 
-  it("moves a row, its children going with it, and swallows the click the drag ends on", async () => {
-    const { mounted, onMove, onOpen } = await renderList();
+  const rowsWith = (child: boolean) =>
+    buildInboxSections({
+      entries: (child ? ["first", "child", "second"] : ["first", "second"]).map((id) => ({
+        threadKey: id,
+        thread: { id: ThreadId.make(id), createdAt: "2026-12-01T00:00:00.000Z", title: id },
+        status: null,
+        isDone: false,
+        settledAt: "2026-12-01T00:00:00.000Z",
+        seenAt: undefined,
+        deliveredAt: null,
+        wrappedByUser: false,
+      })),
+      parentKeyOf: () => null,
+      placedParentKeyOf: (entry) => (entry.threadKey === "child" ? "first" : null),
+      inScope: () => true,
+      isFamilyOpen: () => true,
+      activeThreadKey: null,
+      heldOpenKey: null,
+      now: "2026-12-01T12:00:00.000Z",
+      sortLive: (heads) => [...heads],
+      sortDone: (heads) => [...heads],
+    }).live;
+
+  /** "first" with "child" under it, then "second", in the custom order. */
+  const ui = (
+    { refusalOf = () => null, ...overrides }: Overrides,
+    onOpen: (id: string) => void,
+    shown: { readonly layoutKey: string; readonly child: boolean } = {
+      layoutKey: "stable",
+      child: true,
+    },
+  ) => (
+    <div data-inbox-list-frame className="relative h-80 w-64">
+      <InboxLiveList
+        threadDrag={{
+          canDrag: () => true,
+          titleOf: (key) => `Thread ${key}`,
+          isUnderAnother: (key) => key === "child",
+          rulesOf: () => ({ rows: rowsWith(shown.child), peers: ["first", "second"], refusalOf }),
+          onDrop: () => undefined,
+          ...overrides,
+        }}
+        groupReorder={null}
+        layoutKey={shown.layoutKey}
+      >
+        <Row id="first" onOpen={onOpen} />
+        {shown.child ? <Row id="child" child onOpen={onOpen} /> : null}
+        <Row id="second" onOpen={onOpen} />
+      </InboxLiveList>
+    </div>
+  );
+  async function renderList(overrides: Overrides = {}) {
+    await preloadInboxListDrags();
+    const onDrop = vi.fn();
+    const onOpen = vi.fn();
+    const mounted = await render(ui({ onDrop, ...overrides }, onOpen));
+    return { mounted, onDrop, onOpen };
+  }
+
+  it("drops a thread on another one or between its threads, and swallows the click it ends on", async () => {
+    const { mounted, onDrop, onOpen } = await renderList();
     try {
-      const row = rowOf("first");
-      const top = row.getBoundingClientRect().top + 5;
-      row.dispatchEvent(pointer("pointerdown", top));
-      window.dispatchEvent(pointer("pointermove", top + 200));
-      await expect
-        .poll(() => row.closest("[data-inbox-reorder-row]")?.getAttribute("data-dragging"))
-        .toBe("true");
-      window.dispatchEvent(pointer("pointerup", top + 200));
-      row.click();
+      drag("second", middleOf(rowOf("first")));
+      await expect.element(page.getByTestId("inbox-drag-label")).toHaveTextContent("Thread second");
+      expect(rowOf("second").dataset.dragging).toBe("true");
+      expect(rowOf("first").dataset.dropTarget).toBe("true");
+      // Nothing under it to take out.
+      expect(page.getByTestId("inbox-drop-out").query()).toBeNull();
+
+      // On to the upper half of the thread under it: a line there, no target.
+      window.dispatchEvent(pointer("pointermove", middleOf(rowOf("child"), 0.2)));
+      await expect.poll(() => rowOf("first").dataset.dropTarget).toBeUndefined();
+      const line = page.getByTestId("inbox-drop-line").element().getBoundingClientRect();
+      expect(line.top + line.height / 2).toBeCloseTo(rowOf("child").getBoundingClientRect().top, 0);
+
+      window.dispatchEvent(pointer("pointerup", middleOf(rowOf("child"), 0.2)));
+      rowOf("second").click();
       expect(onOpen).not.toHaveBeenCalled();
-      await expect.poll(() => onMove.mock.calls).toEqual([["first", 2]]);
+      expect(onDrop.mock.calls).toEqual([
+        [
+          "second",
+          {
+            kind: "under",
+            underKey: "first",
+            beforeKey: "child",
+            line: { rowKey: "child", edge: "top" },
+          },
+        ],
+      ]);
+      await expect.poll(() => document.querySelector('[data-dragging="true"]')).toBeNull();
     } finally {
       await mounted.unmount();
     }
   });
 
-  it("leaves a press on a control, a child row, a finger or a selecting click alone", async () => {
-    const { mounted, onMove } = await renderList();
+  it("offers a thread under another one a way out, and a parent takes its threads along", async () => {
+    const { mounted, onDrop } = await renderList();
     try {
-      const top = rowOf("first").getBoundingClientRect().top + 5;
+      drag("child", middleOf(rowOf("second")));
+      const out = page.getByTestId("inbox-drop-out");
+      await expect.element(out).toHaveTextContent("Drop here to make it its own thread");
+      window.dispatchEvent(pointer("pointermove", middleOf(out.element())));
+      window.dispatchEvent(pointer("pointerup", middleOf(out.element())));
+      expect(onDrop.mock.calls).toEqual([["child", { kind: "out" }]]);
+      await expect.element(out).not.toBeInTheDocument();
+
+      drag("first", middleOf(rowOf("second")));
+      await expect.poll(() => rowOf("child").dataset.dragging).toBe("true");
+      window.dispatchEvent(pointer("pointercancel", middleOf(rowOf("second"))));
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("drops below the last row, and follows the rows when they change under a still pointer", async () => {
+    const { mounted, onDrop, onOpen } = await renderList();
+    try {
+      const last = rowOf("second").getBoundingClientRect();
+      drag("first", { x: last.left + 20, y: last.bottom + 30 });
+      const line = page.getByTestId("inbox-drop-line");
+      await expect.element(line).toBeInTheDocument();
+      const box = line.element().getBoundingClientRect();
+      expect(box.top + box.height / 2).toBeCloseTo(last.bottom, 0);
+      window.dispatchEvent(pointer("pointerup", { x: last.left + 20, y: last.bottom + 30 }));
+      expect(onDrop.mock.calls).toEqual([
+        ["first", expect.objectContaining({ kind: "reorder", toIndex: 1 })],
+      ]);
+      await expect.poll(() => document.querySelector('[data-dragging="true"]')).toBeNull();
+
+      // Held still over "second" while a row above it goes: it is past "second" now.
+      const over = middleOf(rowOf("second"));
+      drag("first", over);
+      await expect.poll(() => rowOf("second").dataset.dropTarget).toBe("true");
+      await mounted.rerender(ui({ onDrop }, onOpen, { layoutKey: "changed", child: false }));
+      await expect.poll(() => rowOf("second").dataset.dropTarget).toBeUndefined();
+      window.dispatchEvent(pointer("pointercancel", over));
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("says why a thread can't go there, and letting go does nothing", async () => {
+    const { mounted, onDrop } = await renderList({
+      refusalOf: () => "That thread is already under another one.",
+    });
+    try {
+      drag("second", middleOf(rowOf("first")));
+      await expect
+        .element(page.getByTestId("inbox-drag-label"))
+        .toMatchTextContent("That thread is already under another one.");
+      window.dispatchEvent(pointer("pointerup", middleOf(rowOf("first"))));
+      await expect.element(page.getByTestId("inbox-drag-label")).not.toBeInTheDocument();
+      expect(onDrop).not.toHaveBeenCalled();
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("leaves a press on a control, a finger, a selecting click or a thread that can't move alone", async () => {
+    const { mounted, onDrop } = await renderList({ canDrag: (key) => key !== "second" });
+    try {
+      const to = middleOf(rowOf("child"));
       const presses: [Element, PointerEventInit][] = [
         [document.querySelector('[data-button="first"]')!, {}],
-        [document.querySelector('[data-child="first"]')!, {}],
         [rowOf("first"), { pointerType: "touch" }],
         [rowOf("first"), { metaKey: true }],
         [rowOf("first"), { shiftKey: true }],
+        [rowOf("second"), {}],
       ];
       for (const [target, init] of presses) {
-        target.dispatchEvent(pointer("pointerdown", top, init));
-        window.dispatchEvent(pointer("pointermove", top + 200));
+        target.dispatchEvent(pointer("pointerdown", middleOf(target), init));
+        window.dispatchEvent(pointer("pointermove", to));
         expect(document.querySelector('[data-dragging="true"]')).toBeNull();
-        window.dispatchEvent(pointer("pointerup", top + 200));
+        window.dispatchEvent(pointer("pointerup", to));
       }
-      expect(onMove).not.toHaveBeenCalled();
+      expect(onDrop).not.toHaveBeenCalled();
     } finally {
       await mounted.unmount();
     }
   });
 
-  it("puts the row back on Escape, and the next click works", async () => {
-    const { mounted, onMove, onOpen } = await renderList();
+  it("lets go of the thread on Escape, and the next click works", async () => {
+    const { mounted, onDrop, onOpen } = await renderList();
     try {
-      const row = rowOf("first");
-      const top = row.getBoundingClientRect().top + 5;
-      row.dispatchEvent(pointer("pointerdown", top));
-      window.dispatchEvent(pointer("pointermove", top + 200));
-      await expect.poll(() => document.querySelector('[data-dragging="true"]')).not.toBeNull();
+      const to = middleOf(rowOf("first"));
+      drag("second", to);
+      await expect.poll(() => rowOf("second").dataset.dragging).toBe("true");
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      await expect.poll(() => document.querySelector('[data-dragging="true"]')).toBeNull();
-      window.dispatchEvent(pointer("pointerup", top + 200));
-      row.click();
+      await expect.poll(() => rowOf("second").dataset.dragging).toBeUndefined();
+      window.dispatchEvent(pointer("pointerup", to));
+      rowOf("second").click();
       expect(onOpen).not.toHaveBeenCalled();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      row.click();
+      rowOf("second").click();
       expect(onOpen).toHaveBeenCalledTimes(1);
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(onMove).not.toHaveBeenCalled();
+      expect(onDrop).not.toHaveBeenCalled();
     } finally {
       await mounted.unmount();
     }
@@ -1612,11 +1770,12 @@ describe("dragging a group's header", () => {
     });
 
   async function renderGroups() {
+    await preloadInboxListDrags();
     const onMove = vi.fn();
     const onToggle = vi.fn();
     const mounted = await render(
       <div className="w-64">
-        <InboxLiveList reorder={null} groupReorder={{ onMove }} layoutKey="stable">
+        <InboxLiveList threadDrag={null} groupReorder={{ onMove }} layoutKey="stable">
           {GROUPS.map((key) => (
             <InboxReorderGroup key={key} groupKey={key}>
               <li data-inbox-group-header>

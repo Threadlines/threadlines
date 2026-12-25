@@ -21,6 +21,7 @@ import {
   type ReactNode,
   useLayoutEffect,
   useState,
+  type ComponentProps,
 } from "react";
 import { flushSync } from "react-dom";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
@@ -3367,7 +3368,12 @@ const riseAgents = new Map(
   ]),
 );
 // Two reviews asked by the main agent, or two side questions you asked.
-function reviewViews(count: number, kind: "review" | "ask" = "review"): SideAnswerView[] {
+// `said` is what each has written so far while it works.
+function reviewViews(
+  count: number,
+  kind: "review" | "ask" = "review",
+  said: ReadonlyArray<string> = [],
+): SideAnswerView[] {
   return [1, 2].map((i) => {
     const id = SideTurnId.make("test-" + i);
     const participantId = ThreadParticipantId.make("agent" + i);
@@ -3409,7 +3415,14 @@ function reviewViews(count: number, kind: "review" | "ask" = "review"): SideAnsw
           sideTurnId: id,
           participantId,
         }
-      : null;
+      : said[i - 1]
+        ? {
+            ...chatMessage("answer-" + i, "assistant", said[i - 1]!, 88),
+            streaming: true,
+            sideTurnId: id,
+            participantId,
+          }
+        : null;
     return {
       sideTurnId: id,
       participantId,
@@ -3452,14 +3465,18 @@ function RiseList({
   count,
   stop,
   kind = "review",
+  said,
+  waiting = false,
 }: {
   count: number;
   stop: (id: SideTurnId) => void;
   kind?: "review" | "ask";
+  said?: ReadonlyArray<string>;
+  waiting?: boolean;
 }) {
   const [props] = useState(buildProps);
   const [atEnd, setAtEnd] = useState(true);
-  const views = reviewViews(count, kind);
+  const views = reviewViews(count, kind, said);
   const { column, pending, visible, changed, unseen, setFollowing } = useSideRise(
     "test",
     views,
@@ -3500,6 +3517,7 @@ function RiseList({
             names={null}
             stop={stop}
             visible={visible}
+            waiting={waiting}
             changed={changed}
           />
         )}
@@ -3526,7 +3544,9 @@ describe("side arrivals on the real list", () => {
   async function start(count = 0, kind: "review" | "ask" = "review") {
     await waitForProductionStyles();
     const stop = vi.fn();
-    const renderList = (n: number) => <RiseList count={n} stop={stop} kind={kind} />;
+    const renderList = (n: number, props: Partial<ComponentProps<typeof RiseList>> = {}) => (
+      <RiseList count={n} stop={stop} kind={kind} {...props} />
+    );
     const screen = await renderTimeline(renderList(count));
     const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
     await leaveBox();
@@ -3535,6 +3555,8 @@ describe("side arrivals on the real list", () => {
       stop,
       list,
       finish: (n: number) => screen.rerender(renderList(n)),
+      show: (n: number, props: Partial<ComponentProps<typeof RiseList>>) =>
+        screen.rerender(renderList(n, props)),
       close: () => screen.unmount(),
     };
   }
@@ -3593,12 +3615,35 @@ describe("side arrivals on the real list", () => {
       expect(height).toBeLessThan(40);
       await test.finish(1);
       // Its result takes the line before it leaves for the chat.
-      expect(line()?.textContent).toContain("Astra: A delayed timer fires twice.");
+      expect(line()?.textContent).toContain("Astra: Reviewed · A delayed timer fires twice.");
       await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
       await waitForRiseToFinish();
       expect(line()).toBeNull();
       expect(box()?.querySelector(".side-name")?.textContent).toBe("Neon");
       expect(box()!.getBoundingClientRect().height).toBe(height);
+    } finally {
+      await test.close();
+    }
+  });
+  it("keeps the end of the chat in view as the box opens and closes", async () => {
+    const test = await start();
+    const gap = () => test.list.scrollHeight - test.list.scrollTop - test.list.clientHeight;
+    try {
+      const folded = box()!.getBoundingClientRect().height;
+      const said = ["The timer is set twice.", ""];
+      await test.show(0, { said, waiting: true });
+      await vi.waitFor(() =>
+        expect(box()!.getBoundingClientRect().height).toBeGreaterThan(folded + 30),
+      );
+      await waitForListToSettle(test.list);
+      expect(gap()).toBeLessThanOrEqual(1);
+      await test.show(2, { waiting: false });
+      await vi.waitFor(() => expect(document.querySelectorAll(arrival)).toHaveLength(2), {
+        timeout: 5000,
+      });
+      await waitForRiseToFinish();
+      expect(box()).toBeNull();
+      expect(gap()).toBeLessThanOrEqual(1);
     } finally {
       await test.close();
     }
@@ -3626,7 +3671,11 @@ describe("side arrivals on the real list", () => {
   });
   describe("with another review starting", () => {
     const stop = vi.fn();
-    const renderBox = (count: number, kinds: ReadonlyArray<SideAnswerView> = reviewViews(0)) => (
+    const renderBox = (
+      count: number,
+      kinds: ReadonlyArray<SideAnswerView> = reviewViews(0),
+      waiting = false,
+    ) => (
       <div className="flex flex-col justify-end" style={{ width: 700, height: 300 }}>
         <SideBox
           views={kinds.slice(0, count)}
@@ -3635,6 +3684,7 @@ describe("side arrivals on the real list", () => {
           names={null}
           timestampFormat="24-hour"
           stop={stop}
+          waiting={waiting}
           changed={vi.fn()}
         />
         <button type="button">Elsewhere</button>
@@ -3704,12 +3754,51 @@ describe("side arrivals on the real list", () => {
         await screen.unmount();
       }
     });
+    it("shows what a reviewer last said while the chat waits on it", async () => {
+      const said = ["The timer is set twice. Now I'll read the cle", "The names match."];
+      const live = reviewViews(0, "review", said);
+      const peek = () => box()!.querySelector<HTMLElement>("[data-side-peek][data-open]");
+      const tail = () => getComputedStyle(box()!.querySelector(".side-words")!).display;
+      const screen = await renderTimeline(renderBox(1, live, true));
+      try {
+        await userEvent.hover(page.getByRole("button", { name: "Elsewhere" }));
+        await vi.waitFor(() => expect(peek()?.textContent).toBe("The timer is set twice.Thinking"));
+        expect(tail()).toBe("none");
+        // The agent went back to work. The box folds once no pointer is on it.
+        await userEvent.hover(box()!);
+        await screen.rerender(renderBox(1, live, false));
+        expect(peek()).not.toBeNull();
+        await userEvent.hover(page.getByRole("button", { name: "Elsewhere" }));
+        await vi.waitFor(() => expect(peek()).toBeNull());
+        expect(tail()).not.toBe("none");
+        await vi.waitFor(() => expect(box()!.getBoundingClientRect().height).toBeLessThan(40));
+        // A stopped one says so.
+        await screen.rerender(renderBox(1, [{ ...live[0]!, state: "stopping" }], true));
+        await vi.waitFor(() => expect(peek()?.textContent).toMatch(/Stopping$/u));
+        // Two share the one row, and the note says whose it is.
+        await screen.rerender(renderBox(2, live, true));
+        await vi.waitFor(() => expect(peek()?.textContent).toMatch(/^Astra The timer/u));
+        await vi.waitFor(() => expect(peek()?.textContent).toMatch(/^Neon The names match/u), 4000);
+        // A result shows even though its agent is already back at work.
+        await screen.rerender(renderBox(1, reviewViews(1), false));
+        expect(peek()?.textContent).toBe(
+          "Reviewed · A delayed timer fires twice.Handing it to Opus",
+        );
+        // Opened, the row has all of it.
+        await userEvent.click(seat().querySelector("button")!);
+        expect(box()!.querySelector("[data-side-peek]")).toBeNull();
+      } finally {
+        await screen.unmount();
+      }
+    });
     it("shows your own answer before a review that waits for its caller", async () => {
       const [review] = reviewViews(2);
       const [, answer] = reviewViews(2, "ask");
       const screen = await renderTimeline(renderBox(2, [review!, answer!]));
       try {
-        expect(line()?.textContent).toMatch(/^1 review, 1 questionNeon: The cleanup looks good/u);
+        expect(line()?.textContent).toMatch(
+          /^1 review, 1 questionNeon: Answered · The cleanup looks good/u,
+        );
       } finally {
         await screen.unmount();
       }
@@ -4221,7 +4310,7 @@ describe("side arrivals on the real list", () => {
       const seat = box()!.querySelector<HTMLButtonElement>("[data-side-seat] button")!;
       expect(seat.getAttribute("aria-expanded")).toBe("true");
       seat.click();
-      await page.getByText("Check the timeout for races.").first().click();
+      await page.getByRole("button", { name: /^Asked Astra and Neon for reviews/u }).click();
       await vi.waitFor(() => expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1));
     } finally {
       await test.close();

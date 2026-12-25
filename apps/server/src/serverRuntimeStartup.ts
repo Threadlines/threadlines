@@ -1,13 +1,4 @@
-import {
-  ACP_REGISTRY_DRIVER_KIND,
-  CommandId,
-  DEFAULT_MODEL,
-  DEFAULT_PROVIDER_INTERACTION_MODE,
-  type ModelSelection,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
-} from "@threadlines/contracts";
+import { ACP_REGISTRY_DRIVER_KIND, CommandId, ProjectId } from "@threadlines/contracts";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -290,11 +281,6 @@ export const launchStartupHeartbeat = recordStartupHeartbeat.pipe(
   Effect.asVoid,
 );
 
-export const getAutoBootstrapDefaultModelSelection = (): ModelSelection => ({
-  instanceId: ProviderInstanceId.make("codex"),
-  model: DEFAULT_MODEL,
-});
-
 export const resolveWelcomeBase = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
   const segments = serverConfig.cwd.split(/[/\\]/).filter(Boolean);
@@ -306,78 +292,37 @@ export const resolveWelcomeBase = Effect.gen(function* () {
   } as const;
 });
 
+/**
+ * The project of the folder the server was started in, made when it is missing.
+ * Only the project: the app opens a new chat in it, which becomes a thread with
+ * its first message.
+ */
 export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
   const projectionReadModelQuery = yield* ProjectionSnapshotQuery;
   const orchestrationEngine = yield* OrchestrationEngineService;
   const path = yield* Path.Path;
 
-  let bootstrapProjectId: ProjectId | undefined;
-  let bootstrapThreadId: ThreadId | undefined;
+  if (!serverConfig.autoBootstrapProjectFromCwd) return {};
 
-  if (serverConfig.autoBootstrapProjectFromCwd) {
-    yield* Effect.gen(function* () {
-      const existingProject = yield* projectionReadModelQuery.getActiveProjectByWorkspaceRoot(
-        serverConfig.cwd,
-      );
-      let nextProjectId: ProjectId;
-      let nextProjectDefaultModelSelection: ModelSelection | null;
+  const existingProject = yield* projectionReadModelQuery.getActiveProjectByWorkspaceRoot(
+    serverConfig.cwd,
+  );
+  if (Option.isSome(existingProject)) return { bootstrapProjectId: existingProject.value.id };
 
-      if (Option.isNone(existingProject)) {
-        const createdAt = DateTime.formatIso(yield* DateTime.now);
-        nextProjectId = ProjectId.make(crypto.randomUUID());
-        const bootstrapProjectTitle = path.basename(serverConfig.cwd) || "project";
-        // Leave new projects unpinned so UI-created threads can follow the
-        // active provider instance's live `isDefault` model. The startup
-        // thread below still needs a concrete model before provider snapshots
-        // are available, so it uses the canonical offline fallback.
-        nextProjectDefaultModelSelection = null;
-        yield* orchestrationEngine.dispatch({
-          type: "project.create",
-          commandId: CommandId.make(crypto.randomUUID()),
-          projectId: nextProjectId,
-          title: bootstrapProjectTitle,
-          workspaceRoot: serverConfig.cwd,
-          defaultModelSelection: nextProjectDefaultModelSelection,
-          createdAt,
-        });
-      } else {
-        nextProjectId = existingProject.value.id;
-        nextProjectDefaultModelSelection = existingProject.value.defaultModelSelection;
-      }
-
-      const existingThreadId =
-        yield* projectionReadModelQuery.getFirstActiveThreadIdByProjectId(nextProjectId);
-      if (Option.isNone(existingThreadId)) {
-        const createdAt = DateTime.formatIso(yield* DateTime.now);
-        const createdThreadId = ThreadId.make(crypto.randomUUID());
-        yield* orchestrationEngine.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make(crypto.randomUUID()),
-          threadId: createdThreadId,
-          projectId: nextProjectId,
-          title: "New thread",
-          modelSelection:
-            nextProjectDefaultModelSelection ?? getAutoBootstrapDefaultModelSelection(),
-          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt,
-        });
-        bootstrapProjectId = nextProjectId;
-        bootstrapThreadId = createdThreadId;
-      } else {
-        bootstrapProjectId = nextProjectId;
-        bootstrapThreadId = existingThreadId.value;
-      }
-    });
-  }
-
-  return {
-    ...(bootstrapProjectId ? { bootstrapProjectId } : {}),
-    ...(bootstrapThreadId ? { bootstrapThreadId } : {}),
-  } as const;
+  const bootstrapProjectId = ProjectId.make(crypto.randomUUID());
+  yield* orchestrationEngine.dispatch({
+    type: "project.create",
+    commandId: CommandId.make(crypto.randomUUID()),
+    projectId: bootstrapProjectId,
+    title: path.basename(serverConfig.cwd) || "project",
+    workspaceRoot: serverConfig.cwd,
+    // Unpinned, so new threads follow the active provider instance's live
+    // `isDefault` model.
+    defaultModelSelection: null,
+    createdAt: DateTime.formatIso(yield* DateTime.now),
+  });
+  return { bootstrapProjectId };
 });
 
 const resolveStartupBrowserTarget = Effect.gen(function* () {
@@ -606,11 +551,20 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
 
     const welcomeBase = yield* resolveWelcomeBase;
     const environment = yield* serverEnvironment.getDescriptor;
-    yield* Effect.logDebug("startup phase: preparing welcome payload");
+    // Before the welcome, so the app never decides what to open without it.
+    const bootstrapTargets = yield* runStartupPhase(
+      "welcome.autobootstrap",
+      resolveAutoBootstrapWelcomeTargets.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("startup auto-bootstrap failed", { cause }).pipe(Effect.as({})),
+        ),
+      ),
+    );
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
       cwd: welcomeBase.cwd,
       projectName: welcomeBase.projectName,
+      ...bootstrapTargets,
     });
     yield* runStartupPhase(
       "welcome.publish",
@@ -620,46 +574,10 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
         payload: {
           environment,
           ...welcomeBase,
+          ...bootstrapTargets,
         },
       }),
     );
-
-    if (serverConfig.autoBootstrapProjectFromCwd) {
-      yield* Effect.forkScoped(
-        runStartupPhase(
-          "welcome.autobootstrap",
-          Effect.gen(function* () {
-            const bootstrapTargets = yield* resolveAutoBootstrapWelcomeTargets;
-            if (!bootstrapTargets.bootstrapProjectId && !bootstrapTargets.bootstrapThreadId) {
-              return;
-            }
-
-            yield* Effect.logDebug("startup phase: publishing bootstrapped welcome event", {
-              environmentId: environment.environmentId,
-              cwd: welcomeBase.cwd,
-              projectName: welcomeBase.projectName,
-              bootstrapProjectId: bootstrapTargets.bootstrapProjectId,
-              bootstrapThreadId: bootstrapTargets.bootstrapThreadId,
-            });
-            yield* lifecycleEvents.publish({
-              version: 1,
-              type: "welcome",
-              payload: {
-                environment,
-                ...welcomeBase,
-                ...bootstrapTargets,
-              },
-            });
-          }).pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("startup auto-bootstrap welcome failed", {
-                cause,
-              }),
-            ),
-          ),
-        ),
-      );
-    }
   }).pipe(
     Effect.annotateSpans({
       "server.mode": serverConfig.mode,

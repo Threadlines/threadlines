@@ -1,3 +1,4 @@
+import type { ThreadId } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -50,7 +51,8 @@ describe("OrchestrationReactor", () => {
             warmUp: () => Effect.void,
             warmUpStandby: () => Effect.void,
             prepareWorktree: () => Effect.void,
-            continueTurnsCutByRestart: Effect.void,
+            threadsCutByRestart: Effect.succeed(new Set<ThreadId>()),
+            continueTurnsCutByRestart: () => Effect.void,
           }),
         ),
         Layer.provideMerge(
@@ -59,6 +61,7 @@ describe("OrchestrationReactor", () => {
               started.push("child-thread-reactor");
               return Effect.void;
             },
+            cutTurnDealtWith: () => Effect.void,
             drain: Effect.void,
           }),
         ),

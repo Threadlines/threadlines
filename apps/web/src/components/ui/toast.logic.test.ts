@@ -252,6 +252,10 @@ describe("describeFailureReason", () => {
   it("drops the error type in front of the words", () => {
     assert.equal(describeFailureReason("TypeError: Failed to fetch"), "Failed to fetch");
     assert.equal(
+      describeFailureReason("Error invoking remote method 'desktop:save': FileError: Disk full"),
+      "Disk full",
+    );
+    assert.equal(
       describeFailureReason("fatal: not a git repository"),
       "fatal: not a git repository",
     );

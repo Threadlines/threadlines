@@ -26,15 +26,19 @@ export class IdleJob {
 
   readonly viewer: Viewer;
   readonly target: FleetIdleTarget;
+  /** Busy terminals don't hold the restart up. */
+  readonly stopTerminals: boolean;
   private readonly now: () => number;
   constructor(
     viewer: Viewer,
     target: FleetIdleTarget,
     hours: Schedule["hours"],
     now: () => number,
+    stopTerminals = false,
   ) {
     this.viewer = { sessionId: viewer.sessionId, role: viewer.role };
     this.target = target;
+    this.stopTerminals = stopTerminals;
     this.now = now;
     this.expiresAt = now() + hours * 3_600_000;
   }
@@ -93,6 +97,7 @@ export class IdleJob {
       target: this.target,
       expiresAt: this.expiresAt,
       ...(this.waitingFor && this.pending ? { waitingFor: this.waitingFor } : {}),
+      ...(this.stopTerminals ? { stopTerminals: true } : {}),
       phase: this.phase,
       canCancel:
         this.pending && (viewer.role === "owner" || viewer.sessionId === this.viewer.sessionId),
@@ -124,7 +129,7 @@ export class IdleUpdates {
         message: "An update is already scheduled on this computer.",
         refused: true,
       });
-    this.job = new IdleJob(viewer, command.target, command.hours, this.now);
+    this.job = new IdleJob(viewer, command.target, command.hours, this.now, command.stopTerminals);
     this.poll = (job) =>
       poll(job).pipe(Effect.catchCause(() => Effect.sync(() => job.finish("failed"))));
     return null;

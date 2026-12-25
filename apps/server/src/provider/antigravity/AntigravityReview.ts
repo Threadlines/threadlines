@@ -116,6 +116,23 @@ async function resolveReviewPath(file: string): Promise<string | undefined> {
   return resolved + file.slice(prefix.length);
 }
 
+/** A setting that can't name a file: a number, a flag, a plain word, or a set of those. */
+const isPlainSetting = (value: unknown): boolean =>
+  typeof value === "object" && value !== null
+    ? Object.values(value).every(isPlainSetting)
+    : typeof value === "number" ||
+      typeof value === "boolean" ||
+      (typeof value === "string" && /^\w+$/.test(value));
+
+/**
+ * What a read may say besides its path. Numbers pick a part of the file:
+ * StartLine, EndLine, and the ByteOffset a file over 46 KB is paged with. The
+ * media options say how closely to look at a picture or a clip.
+ */
+const isReadSetting = ([key, value]: readonly [string, unknown]) =>
+  typeof value === "number" ||
+  ((key === "ImageOptions" || key === "VideoOptions") && isPlainSetting(value));
+
 /**
  * Antigravity ends the whole review on one refusal, with no answer. So a read
  * the sandbox governs is let through: outside `readable` it comes back as an
@@ -143,9 +160,7 @@ function allowReviewRead(
     !("Path" in input) ||
     typeof input.Path !== "string" ||
     !isAbsolute(input.Path) ||
-    // The rest only picks a part of the file: StartLine, EndLine, and the
-    // ByteOffset a file over 46 KB is paged with.
-    Object.entries(input).some(([key, value]) => key !== "Path" && typeof value !== "number") ||
+    Object.entries(input).some((entry) => entry[0] !== "Path" && !isReadSetting(entry)) ||
     call.content?.some((part) => part.type === "diff" || part.type === "terminal")
   )
     return Effect.succeed(false);

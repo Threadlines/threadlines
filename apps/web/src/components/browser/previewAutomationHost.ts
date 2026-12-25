@@ -1096,8 +1096,10 @@ async function dispatch(
       return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     case "evaluate":
       // Wrapped, because an expression that returns an array or a number is a
-      // perfectly good answer and used to fail validation *after* running.
-      return { result: await call(bridge.previewEvaluate, input) };
+      // perfectly good answer and used to fail validation *after* running. One
+      // that returns nothing (`button.click()`) answers null: undefined can't
+      // be sent.
+      return { result: (await call(bridge.previewEvaluate, input)) ?? null };
     case "recordingStart":
     case "recordingStop": {
       if (webContentsId === null || !target.tabId) throw new Error("Open a tab before recording.");
@@ -1404,6 +1406,28 @@ function describe(cause: unknown): string {
 }
 
 /**
+ * Sends an answer to the agent. One that can't be sent, because it holds
+ * something JSON can't, is replaced by the reason: the action has already run,
+ * and silence would have the agent wait out its deadline and run it again.
+ */
+export async function sendPreviewAnswer(
+  respond: (response: PreviewAutomationResponse) => Promise<void>,
+  response: PreviewAutomationResponse,
+): Promise<void> {
+  try {
+    await respond(response);
+  } catch {
+    // When this fails too the connection is gone, and the broker has already
+    // failed the request for the agent.
+    await respond({
+      requestId: response.requestId,
+      error:
+        "The browser did this, but its answer could not be sent back. Check the page before trying again. A script has to return plain JSON.",
+    }).catch(() => undefined);
+  }
+}
+
+/**
  * Makes this client the browser for one environment's threads, for as long as
  * the returned call has not been made.
  *
@@ -1515,11 +1539,10 @@ export function connectEnvironmentBrowserHost(input: {
         }))
         .then((response) => {
           inFlight.delete(request.requestId);
-          return response === null ? undefined : api.previewAutomation.respond(response);
-        })
-        // An answer that cannot be delivered means the connection is gone,
-        // and the broker has already failed the request for the agent.
-        .catch(() => undefined);
+          return response === null
+            ? undefined
+            : sendPreviewAnswer(api.previewAutomation.respond, response);
+        });
     };
   };
   const threadRefOf = (request: PreviewAutomationRequest, fallback: ThreadId | null) => {

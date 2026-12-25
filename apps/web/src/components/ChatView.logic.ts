@@ -2430,10 +2430,11 @@ export function buildExpiredTerminalContextToastCopy(
 }
 
 /**
- * New worktrees whose setup script this device asked to bring forward when it
- * starts, by scoped thread key, with when it asked. Kept outside ChatView: a
- * first send's thread arrives together with its first turn, which promotes
- * the draft and mounts a new ChatView before the script has started.
+ * New worktrees this device made, by scoped thread key, with when it asked:
+ * their setup script's terminal comes forward if the script fails. Kept
+ * outside ChatView: a first send's thread arrives together with its first
+ * turn, which promotes the draft and mounts a new ChatView before the script
+ * has started.
  */
 const setupTerminalRevealsByThreadKey = new Map<string, string>();
 
@@ -2442,9 +2443,11 @@ export function requestSetupTerminalReveal(threadKey: string, since: string): vo
 }
 
 /**
- * The terminal to bring forward for a reveal this device asked for, once the
- * thread's setup script started; null while it hasn't. A script that was
- * skipped or failed to start ends the wait with nothing to show.
+ * The terminal to bring forward for a reveal this device asked for: the one
+ * whose setup script failed. Null while the script runs, and for good once it
+ * worked, was skipped, never started, or was stopped (its tab was closed). A
+ * script whose end the server can't report (an unsupported shell, an older
+ * server) comes forward when it starts, since a failure would go unseen.
  */
 export function settleSetupTerminalReveal(
   threadKey: string,
@@ -2459,20 +2462,22 @@ export function settleSetupTerminalReveal(
   const settled = activities.findLast(
     (activity) =>
       (activity.kind === "setup-script.started" ||
+        activity.kind === "setup-script.finished" ||
         activity.kind === "setup-script.skipped" ||
         activity.kind === "setup-script.failed") &&
       activity.createdAt >= since,
   );
   if (settled === undefined) return null;
+  const payload = (settled.payload ?? {}) as {
+    readonly terminalId?: unknown;
+    readonly tracked?: unknown;
+    readonly exitCode?: unknown;
+  };
+  const started = settled.kind === "setup-script.started";
+  if (started && payload.tracked === true) return null;
   setupTerminalRevealsByThreadKey.delete(threadKey);
-  const payload = settled.payload;
-  return settled.kind !== "setup-script.skipped" &&
-    typeof payload === "object" &&
-    payload !== null &&
-    "terminalId" in payload &&
-    typeof payload.terminalId === "string"
-    ? payload.terminalId
-    : null;
+  const failed = settled.kind === "setup-script.failed" && typeof payload.exitCode === "number";
+  return (started || failed) && typeof payload.terminalId === "string" ? payload.terminalId : null;
 }
 
 export function threadHasStarted(thread: Thread | null | undefined): boolean {

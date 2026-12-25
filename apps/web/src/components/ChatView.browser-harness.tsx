@@ -674,7 +674,6 @@ function buildFixture(snapshot: OrchestrationReadModel): TestFixture {
       cwd: "/repo/project",
       projectName: "Project",
       bootstrapProjectId: PROJECT_ID,
-      bootstrapThreadId: THREAD_ID,
     },
   };
 }
@@ -920,6 +919,8 @@ function toShellThread(thread: OrchestrationReadModel["threads"][number]) {
     parentThreadId: thread.parentThreadId,
     parentTurnId: thread.parentTurnId,
     attachedToParent: thread.attachedToParent,
+    ...(thread.placedUnderThreadId ? { placedUnderThreadId: thread.placedUnderThreadId } : {}),
+    ...(thread.childOrder ? { childOrder: thread.childOrder } : {}),
     handedBackAt: thread.handedBackAt,
     handedBackTurnId: thread.handedBackTurnId,
     latestUserMessageAt:

@@ -4,9 +4,9 @@ import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
 import { GitHubCli, GitHubCliError, type GitHubCliShape } from "../sourceControl/GitHubCli.ts";
-import { CiProvider } from "./CiProvider.ts";
+import { CiProviderRegistry, fromProviders } from "./CiProvider.ts";
 import { CiRequests, makeCiRequestBudget } from "./ciRequestBudget.ts";
-import { layer, splitLogResponse } from "./GitHubCiProvider.ts";
+import { make, splitLogResponse } from "./GitHubCiProvider.ts";
 
 const REPOSITORY = { cwd: "/work/app", host: "github.com", repository: "acme/app" };
 const ACCESS = { canWrite: true, canAdminister: true, defaultBranch: "main" };
@@ -40,12 +40,28 @@ function fakeGitHub(answer: (call: Call) => string | GitHubCliError) {
             stderrTruncated: false,
           });
     });
-  const provide = layer.pipe(
+  const provide = Layer.effect(
+    CiProviderRegistry,
+    Effect.map(make(), (provider) => fromProviders([provider])),
+  ).pipe(
     Layer.provide(Layer.succeed(GitHubCli, { execute } as unknown as GitHubCliShape)),
     Layer.provide(Layer.succeed(CiRequests, makeCiRequestBudget())),
   );
   return { calls, provide };
 }
+
+const logOf = (id: string) => ({
+  runId: "1",
+  job: {
+    id,
+    name: "Build",
+    status: "failure" as const,
+    startedAt: null,
+    completedAt: null,
+    url: null,
+    steps: [],
+  },
+});
 
 const failed = (stderr: string) =>
   new GitHubCliError({
@@ -87,7 +103,7 @@ describe("GitHubCiProvider", () => {
       path.includes("/actions/workflows")
         ? WORKFLOWS
         : JSON.stringify({
-            total: 4,
+            total: 5,
             runs: [
               run({}),
               run({
@@ -106,20 +122,34 @@ describe("GitHubCiProvider", () => {
                 status: "in_progress",
                 conclusion: null,
               }),
-              run({ id: 4, event: "pull_request", head_branch: "fix/x", pull_request: 12 }),
+              run({
+                id: 4,
+                event: "pull_request",
+                head_branch: "fix/x",
+                head_repository: "ada/app",
+                pull_request: 12,
+              }),
+              // GitHub cuts a long commit title, and the number goes with its end.
+              run({
+                id: 5,
+                event: "push",
+                display_title: "feat(onboarding): next steps after the first…",
+                commit: "feat(onboarding): next steps after the first answer (#1678)",
+              }),
             ],
           }),
     );
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
+      const provider = (yield* CiProviderRegistry).get("github")!;
       const { runs } = yield* provider.listRuns(REPOSITORY, ACCESS, { page: 1, perPage: 100 });
       expect(
-        runs.map(({ kind, status, title, workflowName, pullRequestNumber }) => ({
+        runs.map(({ kind, status, title, workflowName, pullRequestNumber, headRepository }) => ({
           kind,
           status,
           title,
           workflowName,
           pullRequestNumber,
+          headRepository,
         })),
       ).toEqual([
         {
@@ -137,7 +167,14 @@ describe("GitHubCiProvider", () => {
           pullRequestNumber: 1666,
         },
         expect.objectContaining({ kind: "release", status: "running" }),
-        expect.objectContaining({ kind: "pull-request", pullRequestNumber: 12 }),
+        expect.objectContaining({
+          kind: "pull-request",
+          pullRequestNumber: 12,
+          headRepository: "ada/app",
+        }),
+        expect.objectContaining({
+          title: "feat(onboarding): next steps after the first answer (#1678)",
+        }),
       ]);
     }).pipe(Effect.provide(github.provide));
   });
@@ -188,7 +225,7 @@ on:
         : WORKFLOWS,
     );
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
+      const provider = (yield* CiProviderRegistry).get("github")!;
       expect(yield* provider.listWorkflows(REPOSITORY, ACCESS)).toEqual([
         {
           id: "7",
@@ -233,6 +270,47 @@ on:
     }).pipe(Effect.provide(github.provide));
   });
 
+  it.effect("lists branches by their last commit, and a name given in full first", () => {
+    const branch = (name: string, committedDate: string) => ({ name, target: { committedDate } });
+    const github = fakeGitHub(() =>
+      JSON.stringify({
+        data: {
+          repository: {
+            branch: null,
+            tag: { name: "v1" },
+            branches: {
+              nodes: [
+                branch("feat/a", "2026-12-01T09:00:00Z"),
+                branch("gh-readonly-queue/main/pr-1-abc", "2026-12-23T09:00:00Z"),
+                branch("main", "2026-12-22T09:00:00Z"),
+              ],
+              pageInfo: { hasNextPage: false },
+            },
+            tags: {
+              nodes: [{ name: "v1.30" }, { name: "v1.29" }],
+              pageInfo: { hasNextPage: true },
+            },
+          },
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const provider = (yield* CiProviderRegistry).get("github")!;
+      expect(yield* provider.listRefs(REPOSITORY, "v1")).toEqual({
+        branches: ["main", "feat/a"],
+        tags: ["v1", "v1.30", "v1.29"],
+        hasMore: true,
+      });
+      expect(JSON.parse(github.calls[0]?.stdin ?? "").variables).toEqual({
+        owner: "acme",
+        name: "app",
+        query: "v1",
+        branch: "refs/heads/v1",
+        tag: "refs/tags/v1",
+      });
+    }).pipe(Effect.provide(github.provide));
+  });
+
   it.effect(
     "starts a workflow once, and again only when an older server refused the option",
     () => {
@@ -242,7 +320,7 @@ on:
           : "",
       );
       return Effect.gen(function* () {
-        const provider = yield* CiProvider;
+        const provider = (yield* CiProviderRegistry).get("github")!;
         const input = { workflowId: "7", ref: "main", inputs: { channel: "nightly" } };
         expect(yield* provider.dispatch(REPOSITORY, input)).toBeNull();
         expect(github.calls.map((call) => JSON.parse(call.stdin ?? ""))).toEqual([
@@ -263,7 +341,7 @@ on:
         }),
     );
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
+      const provider = (yield* CiProviderRegistry).get("github")!;
       const error = yield* provider
         .dispatch(REPOSITORY, { workflowId: "7", ref: "main", inputs: {} })
         .pipe(Effect.flip);
@@ -283,18 +361,20 @@ on:
       wrapped("VcsProcessSpawnError", `VCS process failed to spawn in ${command}`),
       failed("gh api x exited with code 1."),
       failed("failed to read /Users/ada/.config/gh/hosts.yml: token gho_secret"),
+      failed("read tcp 10.0.0.2:51234->140.82.112.6:443: i/o timeout"),
       failed("error connecting to api.github.com\ncheck your internet connection"),
     ];
     const github = fakeGitHub(() => answers.shift()!);
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
-      const read = provider.runAction(REPOSITORY, "1", "cancel").pipe(
+      const provider = (yield* CiProviderRegistry).get("github")!;
+      const cancel = provider.runAction(REPOSITORY, "1", "cancel").pipe(
         Effect.flip,
         Effect.map(({ detail }) => detail),
       );
-      const stopped = "The GitHub CLI stopped before GitHub answered. Try again.";
-      for (let index = 0; index < 4; index += 1) expect(yield* read).toBe(stopped);
-      expect(yield* read).toBe(
+      const stopped =
+        "The GitHub CLI stopped before GitHub answered, so this may have worked. Check the run before trying again.";
+      for (let index = 0; index < 5; index += 1) expect(yield* cancel).toBe(stopped);
+      expect(yield* cancel).toBe(
         "This computer can't reach GitHub. Check its connection and try again.",
       );
     }).pipe(Effect.provide(github.provide));
@@ -303,7 +383,7 @@ on:
   it.effect("never asks about a path that leaves the repository", () => {
     const github = fakeGitHub(() => "");
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
+      const provider = (yield* CiProviderRegistry).get("github")!;
       for (const repository of [
         "acme/..",
         "acme/app/../../user",
@@ -316,7 +396,7 @@ on:
           .pipe(Effect.flip);
         expect(error.reason).toBe("not-found");
       }
-      const error = yield* provider.jobLog(REPOSITORY, "1/../2").pipe(Effect.flip);
+      const error = yield* provider.jobLog(REPOSITORY, logOf("1/../2")).pipe(Effect.flip);
       expect(error.reason).toBe("not-found");
       expect(github.calls).toEqual([]);
     }).pipe(Effect.provide(github.provide));
@@ -333,8 +413,8 @@ on:
           : failed("gh: unexpected range (HTTP 416)"),
     );
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
-      expect(yield* provider.jobLog(REPOSITORY, "158470788154")).toEqual({
+      const provider = (yield* CiProviderRegistry).get("github")!;
+      expect(yield* provider.jobLog(REPOSITORY, logOf("158470788154"))).toEqual({
         text: "the failure",
         truncated: true,
       });
@@ -348,9 +428,9 @@ on:
         : "HTTP/2.0 200 OK\r\n\r\nhello",
     );
     return Effect.gen(function* () {
-      const provider = yield* CiProvider;
-      expect((yield* provider.jobLog(REPOSITORY, "1")).text).toBe("hello");
-      yield* provider.jobLog(REPOSITORY, "2");
+      const provider = (yield* CiProviderRegistry).get("github")!;
+      expect((yield* provider.jobLog(REPOSITORY, logOf("1"))).text).toBe("hello");
+      yield* provider.jobLog(REPOSITORY, logOf("2"));
       // Remembered, so the second log costs one call.
       expect(github.calls).toHaveLength(3);
     }).pipe(Effect.provide(github.provide));
@@ -367,8 +447,8 @@ on:
       ];
       const github = fakeGitHub(() => answers.shift()!);
       return Effect.gen(function* () {
-        const provider = yield* CiProvider;
-        const read = provider.jobLog(REPOSITORY, "1").pipe(Effect.flip);
+        const provider = (yield* CiProviderRegistry).get("github")!;
+        const read = provider.jobLog(REPOSITORY, logOf("1")).pipe(Effect.flip);
         expect((yield* read).reason).toBe("log-not-ready");
         expect((yield* read).reason).toBe("unauthenticated");
         expect((yield* read).reason).toBe("rate-limited");

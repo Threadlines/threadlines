@@ -1,11 +1,13 @@
 import { EMPTY_CHILD_REQUEST_STATE, type ScopedThreadRef } from "@threadlines/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { childAttachRefusal } from "@threadlines/shared/childThreads";
+import { PLACEMENT_REFUSALS } from "@threadlines/shared/threadPlacement";
 import { useCallback, useMemo } from "react";
 
 import { attachedParentKeyOf } from "../components/Sidebar.logic";
 import { confirmThreadDeleteWithChildren } from "../components/ThreadDeleteDialog";
 import { openThreadMoveDialog } from "../components/ThreadMoveDialog";
+import { openThreadPlaceDialog } from "../components/ThreadPlaceDialog";
 import { openThreadRenameDialog } from "../components/ThreadRenameDialog";
 import {
   countThreadsToStop,
@@ -35,6 +37,12 @@ import {
 import type { SidebarThreadSummary } from "../types";
 import { useSettings } from "./useSettings";
 import { readLeadMenuState, setProjectLead } from "../leadChat";
+import {
+  environmentSupportsThreadPlacement,
+  hasThreadsPlacedUnder,
+  placeableRefusal,
+  placedUnderIn,
+} from "../threadPlacement";
 import { deletableChildThreadIds, useThreadActions } from "./useThreadActions";
 
 /** The thread a menu is for, and what only its surface knows. */
@@ -97,6 +105,16 @@ export function useThreadMenu() {
           ) ?? null)
         : null;
     const attachedChild = thread.attachedToParent === true && thread.parentThreadId != null;
+    const state = useStore.getState();
+    const placedUnder = placedUnderIn(state, thread);
+    // Offered while something the user can change stands in the way; a lead, a
+    // general chat or one another computer started never goes under a thread.
+    const placeRefusal = placeableRefusal(state, thread);
+    const putUnder =
+      environmentSupportsThreadPlacement(thread.environmentId) &&
+      (placeRefusal === null || placeRefusal === PLACEMENT_REFUSALS.hasThreads)
+        ? { refusal: placeRefusal }
+        : null;
     // Put back is offered while the parent is still around to take it; the
     // rules that can refuse it are the server's, read here first so the menu
     // says why.
@@ -104,23 +122,26 @@ export function useThreadMenu() {
       !attachedChild && parent !== null && parent.archivedAt === null
         ? {
             parentTitle: parent.title,
-            refusal: childAttachRefusal(
-              {
-                parentThreadId: thread.parentThreadId ?? null,
-                childRequests:
-                  selectThreadByRef(useStore.getState(), target.threadRef)?.childRequests ??
-                  EMPTY_CHILD_REQUEST_STATE,
-              },
-              {
-                parentThreadId: parent.parentThreadId ?? null,
-                attachedToParent: parent.attachedToParent ?? false,
-                archivedAt: parent.archivedAt,
-                deletedAt: null,
-              },
-              children.length > 0 ||
-                (thread.awaitedChildThreadCount ?? 0) > 0 ||
-                thread.pendingChildApproval === true,
-            ),
+            isThere: placedUnder === parent.id,
+            refusal: hasThreadsPlacedUnder(state, thread)
+              ? PLACEMENT_REFUSALS.hasThreads
+              : childAttachRefusal(
+                  {
+                    parentThreadId: thread.parentThreadId ?? null,
+                    childRequests:
+                      selectThreadByRef(useStore.getState(), target.threadRef)?.childRequests ??
+                      EMPTY_CHILD_REQUEST_STATE,
+                  },
+                  {
+                    parentThreadId: parent.parentThreadId ?? null,
+                    attachedToParent: parent.attachedToParent ?? false,
+                    archivedAt: parent.archivedAt,
+                    deletedAt: null,
+                  },
+                  children.length > 0 ||
+                    (thread.awaitedChildThreadCount ?? 0) > 0 ||
+                    thread.pendingChildApproval === true,
+                ),
           }
         : null;
     const full = selectThreadByRef(useStore.getState(), target.threadRef);
@@ -128,6 +149,8 @@ export function useThreadMenu() {
       pinned: thread.pinnedAt !== null,
       inbox: target.inbox ?? null,
       attachedChild,
+      placed: placedUnder !== null,
+      putUnder,
       putBack,
       stopCount,
       moveOffered: readThreadMoveOffered(thread),
@@ -185,8 +208,20 @@ export function useThreadMenu() {
             errorToast("Couldn't stop its threads", error);
           }
           return;
+        case "put-under":
+          openThreadPlaceDialog(threadRef, thread.title);
+          return;
         case "separate":
         case "attach": {
+          if (action === "separate" && thread.attachedToParent !== true) {
+            try {
+              const { moveThreadUnder } = await import("../threadPlacementMoves");
+              await moveThreadUnder({ threadRef, under: null });
+            } catch (error) {
+              errorToast("Couldn't make it its own thread", error);
+            }
+            return;
+          }
           const api = readEnvironmentApi(threadRef.environmentId);
           if (!api) return;
           try {
@@ -199,9 +234,11 @@ export function useThreadMenu() {
             });
           } catch (error) {
             errorToast(
-              action === "attach"
-                ? "Couldn't put the thread back"
-                : "Couldn't make it its own thread",
+              action === "separate"
+                ? "Couldn't make it its own thread"
+                : placedUnderIn(useStore.getState(), thread) === thread.parentThreadId
+                  ? "Couldn't reconnect the thread"
+                  : "Couldn't put the thread back",
               error,
             );
           }

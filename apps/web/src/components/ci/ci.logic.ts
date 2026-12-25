@@ -9,6 +9,7 @@ import type {
   CiStep,
   EnvironmentId,
 } from "@threadlines/contracts";
+import { sourceControlHostLabel } from "@threadlines/shared/sourceControl";
 
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { ciRepositoryKey } from "./ciRoute.logic";
@@ -16,12 +17,25 @@ import { ciRepositoryKey } from "./ciRoute.logic";
 /** One computer's way to a repository. */
 export interface CiSource {
   readonly environmentId: EnvironmentId;
+  readonly provider: CiRepository["provider"];
   readonly repository: CiRepositoryRef;
 }
+
+/** What the text calls the host: "GitHub", "GitLab", "Codeberg". */
+export const ciHostName = ({
+  provider,
+  repository,
+}: Pick<CiSource, "provider" | "repository">): string =>
+  sourceControlHostLabel(provider, repository.host);
+
+/** Where to look when a run stopped before its first job. */
+export const ciRunSetup = (provider: CiRepository["provider"]): string =>
+  provider === "github" || provider === "gitea" ? "the workflow file" : "the pipeline's setup";
 
 /** A repository on the page, once however many computers have it. */
 export interface CiRepositoryEntry {
   readonly key: string;
+  readonly provider: CiRepository["provider"];
   readonly host: string;
   readonly repository: string;
   /** The computers that have it, in the order they are asked. */
@@ -36,10 +50,10 @@ export function mergeCiRepositories(
 ): CiRepositoryEntry[] {
   const byKey = new Map<string, CiRepositoryEntry & { readonly sources: CiSource[] }>();
   for (const { environmentId, repositories } of computers) {
-    for (const { projectId, host, repository } of repositories) {
+    for (const { projectId, provider, host, repository } of repositories) {
       const key = ciRepositoryKey({ host, repository });
-      const entry = byKey.get(key) ?? { key, host, repository, sources: [] };
-      entry.sources.push({ environmentId, repository: { projectId, host, repository } });
+      const entry = byKey.get(key) ?? { key, provider, host, repository, sources: [] };
+      entry.sources.push({ environmentId, provider, repository: { projectId, host, repository } });
       byKey.set(key, entry);
     }
   }
@@ -98,57 +112,15 @@ export interface CiRunRow {
   readonly run: CiRun;
 }
 
-export interface CiRunGroups {
-  readonly running: readonly CiRunRow[];
-  readonly finished: readonly CiRunRow[];
-  /** Quick passing runs that did no real work, shown as one line. */
-  readonly background: readonly CiRunRow[];
-}
-
-const BACKGROUND_RUN_MAX_MS = 60_000;
-/** A run that took this many times less than its workflow can take skipped the work. */
-const SKIPPED_WORK_RATIO = 3;
-/** Runs that check or ship code. The rest mind labels, sizes and schedules. */
-const CODE_EVENTS: ReadonlySet<string> = new Set([
-  "push",
-  "pull_request",
-  "merge_group",
-  "release",
-]);
-
-function backgroundRunTest(rows: readonly CiRunRow[]): (row: CiRunRow) => boolean {
-  const took = ({ run }: CiRunRow) => Date.parse(run.updatedAt) - Date.parse(run.startedAt);
-  const workflowOf = (row: CiRunRow) => `${row.repositoryKey}#${row.run.workflowId}`;
-  const longest = new Map<string, number>();
+/** Lists overlap: each run once, by its newest answer, or by the last of two that are as new. */
+export function newestCiRows(rows: readonly CiRunRow[]): CiRunRow[] {
+  const byRun = new Map<string, CiRunRow>();
   for (const row of rows) {
-    if (row.run.status !== "success") continue;
-    const workflow = workflowOf(row);
-    longest.set(workflow, Math.max(longest.get(workflow) ?? 0, took(row)));
+    const key = `${row.repositoryKey}/${row.run.id}`;
+    const known = byRun.get(key);
+    if (!known || known.run.updatedAt <= row.run.updatedAt) byRun.set(key, row);
   }
-  return (row) => {
-    const { status, event } = row.run;
-    if (status !== "success" || event === "workflow_dispatch") return false;
-    if (took(row) >= BACKGROUND_RUN_MAX_MS) return false;
-    // A project whose checks are always this quick still wants to see them.
-    return (
-      !CODE_EVENTS.has(event) ||
-      took(row) * SKIPPED_WORK_RATIO <= (longest.get(workflowOf(row)) ?? 0)
-    );
-  };
-}
-
-export function groupCiRuns(rows: readonly CiRunRow[]): CiRunGroups {
-  const newestBy = (field: "startedAt" | "updatedAt") => (left: CiRunRow, right: CiRunRow) =>
-    Date.parse(right.run[field]) - Date.parse(left.run[field]);
-  const running = rows.filter(({ run }) => isCiLive(run.status)).toSorted(newestBy("startedAt"));
-  const done = rows.filter(({ run }) => !isCiLive(run.status)).toSorted(newestBy("updatedAt"));
-  const isBackground = backgroundRunTest(done);
-  const background = done.filter(isBackground);
-  // Alone on the page they are what there is to see.
-  if (running.length === 0 && background.length === done.length) {
-    return { running, finished: done, background: [] };
-  }
-  return { running, finished: done.filter((row) => !isBackground(row)), background };
+  return [...byRun.values()];
 }
 
 /**
@@ -170,26 +142,11 @@ function ciProgressText(progress: {
 
 export const CI_WAITING_TEXT = "Waiting for approval or another run";
 
-/** The one bold line under a row's title, or null when the glyph says it all. */
-export function ciRunStatusLine(run: CiRun): string | null {
-  switch (run.status) {
-    case "queued":
-      return "Queued";
-    case "waiting":
-      return CI_WAITING_TEXT;
-    case "running":
-      return run.progress ? ciProgressText(run.progress) : "Running";
-    case "failure":
-      return run.failure ? (run.failure.step ?? run.failure.job) : "Failed";
-    case "timed-out":
-      return run.failure ? `Timed out: ${run.failure.step ?? run.failure.job}` : "Timed out";
-    case "cancelled":
-    case "skipped":
-      return CI_STATUS_WORDS[run.status];
-    case "success":
-    case "neutral":
-      return null;
-  }
+/** What a run that is not over is doing, or waits for. */
+export function ciLiveText(run: Pick<CiRun, "status" | "progress">): string {
+  if (run.status === "waiting") return CI_WAITING_TEXT;
+  if (run.status === "queued") return CI_STATUS_WORDS.queued;
+  return run.progress ? ciProgressText(run.progress) : CI_STATUS_WORDS.running;
 }
 
 /** What it ran on: the pull request, else the branch, else the commit. */
@@ -269,8 +226,53 @@ export function splitCiJobs({ run, jobs }: Pick<CiRunDetail, "run" | "jobs">): {
   };
 }
 
+/** The job a check is of on Gitea and Forgejo, which name it "workflow / job (event)" and give no id. */
+export function ciJobOfCheck(jobs: readonly CiJob[], checkName: string): CiJob | undefined {
+  const name = checkName.replace(/ \([a-z_]+\)$/u, "");
+  const named = jobs.filter((job) => name.endsWith(` / ${job.name}`));
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/** Whether a job without steps has something to read: all it printed. Hosts keep that until it is over. */
+export const hasCiJobLog = (job: Pick<CiJob, "status" | "message" | "hasLog">): boolean =>
+  !isCiLive(job.status) &&
+  (job.hasLog === true || (isCiFailed(job.status) && job.message === undefined));
+
 export function ciFailedStep(job: Pick<CiJob, "steps">): CiStep | null {
   return job.steps.find((step) => isCiFailed(step.status)) ?? null;
+}
+
+/** Where a job stands in its run, as shares of the run's length. */
+export interface CiJobSpan {
+  readonly start: number;
+  readonly length: number;
+}
+
+/**
+ * When each job ran, from the first one's start to the last one's end, or to
+ * `now` while any still runs. Null with fewer than two to compare.
+ */
+export function ciJobSpans(
+  jobs: readonly Pick<CiJob, "id" | "status" | "startedAt" | "completedAt">[],
+  now: string,
+): ReadonlyMap<string, CiJobSpan> | null {
+  const ran = jobs.flatMap(({ id, status, startedAt, completedAt }) => {
+    const end = status === "running" ? now : completedAt;
+    // A skipped job has times too, though it never ran.
+    if (startedAt === null || end === null || status === "skipped") return [];
+    const start = Date.parse(startedAt);
+    return [{ id, start, end: Math.max(start, Date.parse(end)) }];
+  });
+  if (ran.length < 2) return null;
+  const from = Math.min(...ran.map(({ start }) => start));
+  const length = Math.max(...ran.map(({ end }) => end)) - from;
+  if (length <= 0) return null;
+  return new Map(
+    ran.map(({ id, start, end }) => [
+      id,
+      { start: (start - from) / length, length: (end - start) / length },
+    ]),
+  );
 }
 
 /** The line under a job's name, or null. */

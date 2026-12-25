@@ -60,6 +60,7 @@ import {
   isSourceControlProjectOverrideFieldSet,
 } from "@threadlines/shared/serverSettings";
 import { validateServerWorktreesDirectory } from "./vcs/worktreeRoots.ts";
+import { watchConfigFile } from "./watchConfigFile.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
 
@@ -1129,8 +1130,6 @@ const makeServerSettings = Effect.gen(function* () {
 
   const startWatcher = Effect.gen(function* () {
     const settingsDir = pathService.dirname(settingsPath);
-    const settingsFile = pathService.basename(settingsPath);
-    const settingsPathResolved = pathService.resolve(settingsPath);
 
     yield* fs.makeDirectory(settingsDir, { recursive: true }).pipe(
       Effect.mapError(
@@ -1145,32 +1144,12 @@ const makeServerSettings = Effect.gen(function* () {
 
     const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
 
-    const samePath = (left: string, right: string): boolean =>
-      process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-
-    // Debounce watch events so the file is fully written before we read it.
-    // Editors emit multiple events per save (truncate, write, rename) and
-    // `fs.watch` can fire before the content has been flushed to disk.
-    const watchLoop = Effect.gen(function* () {
-      while (true) {
-        const debouncedSettingsEvents = fs.watch(settingsDir).pipe(
-          Stream.filter((event) => {
-            return (
-              samePath(event.path, settingsFile) ||
-              samePath(event.path, settingsPath) ||
-              samePath(pathService.resolve(settingsDir, event.path), settingsPathResolved)
-            );
-          }),
-          Stream.debounce(Duration.millis(100)),
-        );
-        yield* Stream.runForEach(debouncedSettingsEvents, () => revalidateAndEmitSafely).pipe(
-          Effect.ignoreCause({ log: true }),
-        );
-        yield* Effect.sleep(Duration.seconds(1));
-      }
-    });
-
-    yield* watchLoop.pipe(Effect.forkIn(watcherScope), Effect.asVoid);
+    yield* watchConfigFile(settingsPath, revalidateAndEmitSafely).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, pathService),
+      Effect.forkIn(watcherScope),
+      Effect.asVoid,
+    );
   });
 
   /** One settings write; callers hold `writeSemaphore`. `onWritten` runs the moment the file lands. */

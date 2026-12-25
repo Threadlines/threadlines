@@ -40,7 +40,9 @@ import {
   formatBackgroundWaitWord,
   isLatestTurnSettled,
   isWholeBase64,
+  formatSubagentListName,
 } from "./session-logic";
+import type { ChatMessage } from "./types";
 
 function makeActivity(overrides: {
   id?: string;
@@ -265,6 +267,31 @@ describe("deriveWorkLogEntries subagent operations", () => {
       expect.objectContaining({ id: "native-agent-started", subagentOperation: "delegation" }),
       expect.objectContaining({ id: "empty-wait", subagentOperation: "coordination" }),
     ]);
+  });
+});
+
+describe("formatSubagentListName", () => {
+  it.each([
+    [
+      "Review the last commit on this branch (run `git show HEAD`). It is a feature.\nReport bugs.",
+      "Review the last commit on this branch",
+    ],
+    // The job, however short, rather than the longer rule after it.
+    ["Fix tests.\nDo not edit production files.", "Fix tests"],
+    ["# Task\n\nContext:\nGoal: fix the login button. Then stop.", "Goal: fix the login button"],
+    [
+      "Review one commit on branch feat/faster-startup-for-everyone of a desktop chat app\nReport bugs.",
+      "Review one commit on branch feat/faster-startup-for-everyone of a desktop chat…",
+    ],
+    // How an older Codex run was launched is not its job.
+    ["codex exec -m gpt-5.6-sol < /tmp/prompt.txt", "Codex"],
+    [
+      'cat > /tmp/p.txt <<EOF\nReview it.\nEOF\ntimeout 900 codex exec "$(cat /tmp/p.txt)"',
+      "Codex",
+    ],
+    ["Check what codex exec reports", "Check what codex exec reports"],
+  ])("names an agent asked %j", (objective, name) => {
+    expect(formatSubagentListName({ label: "Codex", role: "codex", objective })).toBe(name);
   });
 });
 
@@ -5000,6 +5027,66 @@ describe("deriveWorkLogEntries", () => {
 });
 
 describe("deriveTimelineEntries", () => {
+  it("leaves out Claude Code's own warning about a restart, and keeps one no restart explains", () => {
+    const lost = (id: string, eventSequence: number, turnId?: string) =>
+      makeActivity({
+        id,
+        ...(turnId !== undefined ? { turnId } : {}),
+        eventSequence,
+        kind: "runtime.warning",
+        summary: "Runtime warning",
+        tone: "info",
+        payload: {
+          message:
+            "Code that Claude ran failed with this error: Lost: Claude Code exited before this finished",
+          provider: "claudeAgent",
+          warningKind: "claude-informational",
+        },
+      });
+    const asked = (id: string, eventSequence: number, extra: Partial<ChatMessage> = {}) => ({
+      id: MessageId.make(id),
+      role: "user" as const,
+      text: id,
+      createdAt: "2026-02-23T00:00:00.000Z",
+      streaming: false,
+      eventSequence,
+      ...extra,
+    });
+    const restart = { trigger: "serverRestart" as const };
+    const entries = deriveTimelineEntries(
+      [
+        asked("own", 1),
+        asked("restart", 3, restart),
+        asked("room-agent", 3.5, { fromAgent: { participantId: null } }),
+        asked("hand-off", 4.2, { fromAgent: { participantId: null } }),
+        asked("later", 5),
+        asked("restart-overtaken", 7, { ...restart, notSent: true }),
+        asked("wrote-first", 8),
+      ],
+      [],
+      deriveWorkLogEntries([
+        lost("w2", 2, "before"),
+        lost("w4", 4, "restarted"),
+        // Nobody wrote since, but this turn is not the one the restart started.
+        lost("w4-later", 4.5, "handed-off"),
+        lost("w6", 6, "later"),
+        lost("w9", 9, "wrote-first"),
+      ]),
+    );
+    expect(entries.map((entry) => entry.id)).toEqual([
+      "own",
+      "w2",
+      "restart",
+      "room-agent",
+      "hand-off",
+      "w4-later",
+      "later",
+      "w6",
+      "restart-overtaken",
+      "wrote-first",
+    ]);
+  });
+
   it("shows a workflow as its run, where the call that launched it was", () => {
     const work = deriveWorkLogEntries([
       makeActivity({

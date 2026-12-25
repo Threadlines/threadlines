@@ -1843,8 +1843,8 @@ const CiRpcLayer = WsCiRpcGroup.toLayer(
     const alerts = yield* CiFailureAlerts;
     const aggregate = { "rpc.aggregate": "ci" };
     return WsCiRpcGroup.of({
-      [WS_METHODS.ciRepositories]: () =>
-        observeRpcEffect(WS_METHODS.ciRepositories, ci.repositories, aggregate),
+      [WS_METHODS.ciRepositories]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRepositories, ci.repositories(input), aggregate),
       [WS_METHODS.ciRuns]: (input) =>
         observeRpcEffect(WS_METHODS.ciRuns, ci.runs(input), aggregate),
       [WS_METHODS.ciRun]: (input) => observeRpcEffect(WS_METHODS.ciRun, ci.run(input), aggregate),
@@ -1852,12 +1852,14 @@ const CiRpcLayer = WsCiRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.ciJobLog, ci.jobLog(input), aggregate),
       [WS_METHODS.ciWorkflows]: (input) =>
         observeRpcEffect(WS_METHODS.ciWorkflows, ci.workflows(input), aggregate),
+      [WS_METHODS.ciRefs]: (input) =>
+        observeRpcEffect(WS_METHODS.ciRefs, ci.refs(input), aggregate),
       [WS_METHODS.ciDispatch]: (input) =>
         observeRpcEffect(WS_METHODS.ciDispatch, ci.dispatch(input), aggregate),
       [WS_METHODS.ciRunAction]: (input) =>
         observeRpcEffect(WS_METHODS.ciRunAction, ci.runAction(input), aggregate),
-      [WS_METHODS.ciSubscribeAlerts]: () =>
-        observeRpcStream(WS_METHODS.ciSubscribeAlerts, alerts.snapshots, aggregate),
+      [WS_METHODS.ciSubscribeAlerts]: (input) =>
+        observeRpcStream(WS_METHODS.ciSubscribeAlerts, alerts.snapshots(input), aggregate),
       [WS_METHODS.ciUpdateAlerts]: (input) =>
         observeRpcEffect(WS_METHODS.ciUpdateAlerts, alerts.updateAlerts(input), aggregate),
     });

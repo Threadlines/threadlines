@@ -45,8 +45,9 @@ and recover agent work without reconstructing context across tools.
   including their live state and stop controls.
 - **Durable sessions, any agent.** Resume work after restarts and switch a
   thread to another agent without losing the conversation or working tree.
-- **Set up in minutes.** A first-run checklist installs the agent CLIs with one
-  click and signs you in without leaving the app.
+- **Set up in minutes.** The start screen finds the agents already on your
+  computer. If no agent is ready, install one with one click or sign in without
+  leaving the app.
 - **Your phone is a client.** Pair it with a QR code and check on running
   threads from anywhere, against the desktop app or a self-hosted server. It
   alerts you when an agent needs you, finishes or fails, and a swipe pins a
@@ -62,9 +63,9 @@ and recover agent work without reconstructing context across tools.
 
 ## Screenshots
 
-| See every computer                                                                                                                        | Every project in one sidebar                                                                                                                                     | Pick your agents                                                                                                                        |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| ![Fleet: a MacBook Pro and a Windows PC, the agents at work on each, and their threads](apps/marketing/public/Screenshots/app/fleet.webp) | ![The sidebar with threads from four projects, one running on a Windows PC under the thread that started it](apps/marketing/public/Screenshots/app/sidebar.webp) | ![Threadlines setup asking which agents you use, with eight agents to pick from](apps/marketing/public/Screenshots/app/onboarding.webp) |
+| See every computer                                                                                                                        | Every project in one sidebar                                                                                                                                     | Pick a project and start                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ![Fleet: a MacBook Pro and a Windows PC, the agents at work on each, and their threads](apps/marketing/public/Screenshots/app/fleet.webp) | ![The sidebar with threads from four projects, one running on a Windows PC under the thread that started it](apps/marketing/public/Screenshots/app/sidebar.webp) | ![The Threadlines start screen with eight agents ready, a project picked and three suggested first messages](apps/marketing/public/Screenshots/app/onboarding.webp) |
 
 ## Installation
 

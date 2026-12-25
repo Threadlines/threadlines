@@ -18,6 +18,7 @@ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+import * as DesktopLaunchScripts from "../launchScripts/DesktopLaunchScripts.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -199,6 +200,7 @@ const startup = Effect.gen(function* () {
   const background = yield* DesktopBackground.DesktopBackground;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const threadLinks = yield* DesktopThreadLinks.DesktopThreadLinks;
+  const launchScripts = yield* DesktopLaunchScripts.DesktopLaunchScripts;
 
   // Probe the login shell in parallel with Electron initialization and backend
   // port discovery; joined in startBackend before spawning the server process.
@@ -249,6 +251,7 @@ const startup = Effect.gen(function* () {
   // A link that launched the app waited for the window; it opens its thread
   // once the page's app shell listens.
   yield* threadLinks.start;
+  if (!(yield* Ref.get(state.quitting))) yield* launchScripts.start;
 }).pipe(Effect.withSpan("desktop.startup"));
 
 const scopedProgram = Effect.scoped(
@@ -259,9 +262,12 @@ const scopedProgram = Effect.scoped(
 
     const shutdown = yield* DesktopLifecycle.DesktopShutdown;
     const backendManager = yield* DesktopBackendManager.DesktopBackendManager;
+    const launchScripts = yield* DesktopLaunchScripts.DesktopLaunchScripts;
 
     yield* Effect.addFinalizer(() =>
-      backendManager.stop().pipe(Effect.ensuring(shutdown.markComplete)),
+      Effect.all([backendManager.stop(), launchScripts.stop], { concurrency: "unbounded" }).pipe(
+        Effect.ensuring(shutdown.markComplete),
+      ),
     );
 
     yield* startup;

@@ -437,7 +437,6 @@ function makeSnapshotQuery(input: {
         input.projectReads.push(projectId);
         return Option.fromUndefinedOr(input.projects.find((project) => project.id === projectId));
       }),
-    getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
     getThreadCheckpointContext: () => Effect.succeed(Option.none()),
     getFullThreadDiffContext: () => Effect.succeed(Option.none()),
     listThreadDiffStatBaselines: () => Effect.succeed([]),

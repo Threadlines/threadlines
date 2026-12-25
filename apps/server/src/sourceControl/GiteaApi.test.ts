@@ -796,3 +796,33 @@ it.effect("reports accurately when closing an unrecognized draft PR fails", () =
     }
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("reads the end of a log, also from a host that won't cut it", () => {
+  const { execute, layer } = makeLayer({
+    secretStore: seedSecretHosts([{ host: "codeberg.org", token: "tok-secret" }]),
+    response: (request) => {
+      if (request.url.endsWith("/whole")) return new Response("0123456789");
+      if (request.url.endsWith("/refuses")) {
+        return request.headers["range"] === undefined
+          ? new Response("0123456789")
+          : new Response("invalid syntax", { status: 416 });
+      }
+      return new Response("the end", {
+        status: 206,
+        headers: { "content-range": "bytes 93-99/100" },
+      });
+    },
+  });
+  return Effect.gen(function* () {
+    const api = yield* GiteaApi.GiteaApi;
+    const read = (path: string) =>
+      api
+        .request({ host: "codeberg.org", method: "GET", path, lastBytes: 7 })
+        .pipe(Effect.map(({ body, truncated }) => ({ body, truncated })));
+
+    assert.deepStrictEqual(yield* read("/log"), { body: "the end", truncated: true });
+    assert.strictEqual(execute.mock.calls[0]?.[0].headers["range"], "bytes=-7");
+    assert.deepStrictEqual(yield* read("/whole"), { body: "3456789", truncated: true });
+    assert.deepStrictEqual(yield* read("/refuses"), { body: "3456789", truncated: true });
+  }).pipe(Effect.provide(layer));
+});

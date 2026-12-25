@@ -512,6 +512,7 @@ export const resolveServerConfig = (
       windowsForegroundControl: bootstrap?.windowsForegroundControl,
       desktopControlToken,
       storageMeasureHelperPath: bootstrap?.storageMeasureHelperPath,
+      stopOnStdinEnd: bootstrap?.stopOnStdinEnd,
       shellEnvironmentPrepared,
       autoBootstrapProjectFromCwd,
       logWebSocketEvents,

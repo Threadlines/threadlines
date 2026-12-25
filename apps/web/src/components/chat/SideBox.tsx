@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { SideTurnId } from "@threadlines/contracts";
 import type { TimestampFormat } from "@threadlines/contracts/settings";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 import { roomAgentKey, type RoomAgentLabel, type RoomAgentNames } from "../../rooms";
@@ -13,9 +13,11 @@ import { RoomReviewTag } from "./RoomReviewTag";
 import { WorkingAnchorDots } from "./WorkingAnchorDots";
 import {
   sideLive,
+  sideLiveNote,
   sideAnswerLiveWork,
   sideCount,
   sideEndedAt,
+  sideEnding,
   sideLiveWords,
   sideResult,
   type SideAnswerView,
@@ -37,26 +39,56 @@ interface RowProps {
   slim?: boolean;
 }
 
-/** What it is doing now, or how it ended. */
-function sideTitle(view: SideAnswerView, names: RoomAgentNames | null, tail?: string) {
-  if (view.state === "stopping") return "Stopping";
-  if (!sideLive(view)) return tail ?? sideResult(view);
+/** The mark before a row's words: moving dots while the agent works, then a
+ *  check for an answer or a cross for any other end. The check stays neutral.
+ *  It says the agent is done, not that a review passed. */
+function SideMark({ view }: { view: SideAnswerView }) {
+  if (view.state === "stopping") return null;
+  if (view.state === "answering")
+    return <WorkingAnchorDots state="working" className="shrink-0 text-primary-graph" />;
+  const Icon = view.state === "answered" ? CheckIcon : XIcon;
   return (
-    sideAnswerLiveWork(view, names).step ||
-    sideLiveWords(view.answer?.text ?? "") ||
-    (view.steps.length ? "Thinking" : "Starting")
+    <Icon
+      aria-hidden
+      className={cn("size-3.5 shrink-0", !sideFailed(view) && "text-foreground")}
+      data-side-mark={view.state}
+    />
   );
 }
 
-function sideTone(view: SideAnswerView, tail?: string) {
-  if (sideLive(view) || (tail !== undefined && view.state === "answered"))
-    return "text-muted-foreground";
+/** What it is doing now, or how it ended. */
+function SideWords({
+  view,
+  names,
+  tail,
+}: {
+  view: SideAnswerView;
+  names: RoomAgentNames | null;
+  tail?: string | undefined;
+}) {
+  if (view.state === "stopping") return "Stopping";
+  if (sideLive(view))
+    return (
+      sideAnswerLiveWork(view, names).step ||
+      sideLiveWords(view.answer?.text ?? "") ||
+      (view.steps.length ? "Thinking" : "Starting")
+    );
+  if (tail !== undefined) return tail;
+  const { status, text } = sideEnding(view);
   return (
-    view.state === "failed" &&
-    (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
-    "text-destructive-foreground"
+    <>
+      <span className={cn(!sideFailed(view) && "text-foreground")}>{status}</span>
+      {text && ` · ${text}`}
+    </>
   );
 }
+
+function sideFailed(view: SideAnswerView) {
+  return view.state === "failed" && (view.outcome ?? view.question.requestOutcome) !== "timeout";
+}
+
+const sideTone = (view: SideAnswerView) =>
+  sideFailed(view) ? "text-destructive-foreground" : "text-muted-foreground";
 
 function SideClock({ view, className }: { view: SideAnswerView; className?: string }) {
   return (
@@ -163,10 +195,15 @@ export function SideRow({
             </span>
           )}
         </span>
-        <span className={cn("side-tail flex min-w-0 items-center gap-1.5", sideTone(view, tail))}>
-          {view.state === "answering" && <WorkingAnchorDots state="working" className="shrink-0" />}
-          <span data-chat-find-body={!stop && !view.answer ? "" : undefined} className="truncate">
-            <bdi>{sideTitle(view, names, tail)}</bdi>
+        <span className={cn("side-tail flex min-w-0 items-center gap-1.5", sideTone(view))}>
+          <SideMark view={view} />
+          <span
+            data-chat-find-body={!stop && !view.answer ? "" : undefined}
+            className="side-words truncate"
+          >
+            <bdi>
+              <SideWords view={view} names={names} tail={tail} />
+            </bdi>
           </span>
           {note && (
             <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">
@@ -282,6 +319,139 @@ function SideDetails({
   );
 }
 
+/** The next to leave for the chat is the one to read: the first in, but your own
+ *  answers ahead of a review, which waits for its caller to finish writing. */
+function nextToLeave(views: readonly SideAnswerView[]): SideAnswerView | undefined {
+  return views
+    .filter((view) => !sideLive(view))
+    .toSorted(
+      (a, b) =>
+        Number(a.askedBy !== null) - Number(b.askedBy !== null) ||
+        Date.parse(sideEndedAt(a)) - Date.parse(sideEndedAt(b)),
+    )[0];
+}
+
+/** A note stays at least this long, so it can be read before the next. */
+const NOTE_MS = 2500;
+
+/**
+ * The reviewer's note to show: the newest one finished, held long enough to
+ * read. With several reviewers, the one that has waited longest since its last
+ * turn, and has said something new, goes next.
+ */
+function useReviewerNote(views: readonly SideAnswerView[], held: boolean) {
+  const [shown, setShown] = useState<{ id: SideTurnId; text: string } | null>(null);
+  const since = useRef(0);
+  const heard = useRef(new Map<SideTurnId, string>());
+  const notes = views.flatMap((view) => {
+    const text =
+      view.kind === "review" && sideLive(view) ? sideLiveNote(view.answer?.text ?? "") : "";
+    return text ? [{ id: view.sideTurnId, text }] : [];
+  });
+  // The one on show may have finished, and its note went with it.
+  const current = notes.find((note) => note.id === shown?.id) ? shown : null;
+  const key = JSON.stringify(notes);
+  useEffect(() => {
+    if (held) return;
+    // In the order they last had a turn; -1 for one that never had.
+    const turns = [...heard.current.keys()];
+    const next = (JSON.parse(key) as typeof notes)
+      .filter((note) => heard.current.get(note.id) !== note.text)
+      .toSorted((a, b) => turns.indexOf(a.id) - turns.indexOf(b.id))[0];
+    if (!next) return;
+    const timer = setTimeout(
+      () => {
+        since.current = performance.now();
+        heard.current.delete(next.id);
+        heard.current.set(next.id, next.text);
+        setShown(next);
+      },
+      current ? Math.max(0, since.current + NOTE_MS - performance.now()) : 0,
+    );
+    return () => clearTimeout(timer);
+  }, [key, held, current]);
+  const note = current ?? notes[0];
+  const view = note && views.find((entry) => entry.sideTurnId === note.id);
+  return view ? { view, text: note.text } : null;
+}
+
+/**
+ * What a reviewer last said and the step it is on, or what a finished review
+ * came to, under the box's one row. It opens while the chat has nothing else
+ * going on (see index.css for the phone's keyboard).
+ */
+function SidePeek({
+  view,
+  text,
+  open,
+  several,
+  left,
+  agents,
+  names,
+  onClick,
+}: {
+  view: SideAnswerView;
+  /** Its note, while it works. */
+  text: string;
+  open: boolean;
+  /** It shares the row with others, so the note says whose it is. */
+  several: boolean;
+  /** How many others are still at it. */
+  left: number;
+  agents: Agents;
+  names: RoomAgentNames | null;
+  onClick: () => void;
+}) {
+  const body = useRef<HTMLSpanElement>(null);
+  // A shorter note keeps the height, or the chat above would move with each.
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (el) el.style.minHeight = `${el.offsetHeight}px`;
+  });
+  const agent = agents?.get(roomAgentKey(view.participantId));
+  const live = sideLive(view);
+  const step = live
+    ? view.state === "stopping"
+      ? "Stopping"
+      : sideAnswerLiveWork(view, names).step || "Thinking"
+    : left > 0
+      ? `${left} still working`
+      : view.state === "answered" && view.askedBy
+        ? `Handing it to ${sideAsker(view, agents)}`
+        : null;
+  return (
+    <div className="side-peek" data-side-peek="" data-open={open ? "" : undefined} inert={!open}>
+      {/* The row above is the control. This only gives it a bigger target. */}
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={onClick}
+        className="block min-h-0 w-full cursor-pointer overflow-hidden text-left text-[13px] leading-[19px]"
+      >
+        <span ref={body} className={cn("block pb-1.5", !several && "pl-[22px]")}>
+          <span
+            key={`${view.sideTurnId}${live ? text : view.state}`}
+            className={cn("side-note line-clamp-3 wrap-anywhere", !live && sideTone(view))}
+          >
+            {several && (
+              <>
+                {agent?.entry && (
+                  <RoomAgentIcon entry={agent.entry} className="mr-1 inline-flex align-[-2px]" />
+                )}
+                <span className="font-semibold text-foreground">
+                  {agent?.name ?? "Former agent"}
+                </span>{" "}
+              </>
+            )}
+            {live ? text : <SideWords view={view} names={names} />}
+          </span>
+          {step && <span className="block truncate text-xs text-muted-foreground">{step}</span>}
+        </span>
+      </button>
+    </div>
+  );
+}
+
 /** How long the one line stays on a reviewer before it moves to the next. */
 const LINE_TURN_MS = 4000;
 /** The count says how many there are; more marks than this crowd it out. */
@@ -316,16 +486,7 @@ function SideLine({
     const timer = setInterval(() => setTurn((n) => n + 1), LINE_TURN_MS);
     return () => clearInterval(timer);
   }, [turning]);
-  // The next to leave for the chat is the one to read: the first in, but your
-  // own answers ahead of a review, which waits for its caller to finish writing.
-  const ended = views
-    .filter((view) => !sideLive(view))
-    .toSorted(
-      (a, b) =>
-        Number(a.askedBy !== null) - Number(b.askedBy !== null) ||
-        Date.parse(sideEndedAt(a)) - Date.parse(sideEndedAt(b)),
-    );
-  const shown = ended[0] ?? live[turn % live.length]!;
+  const shown = nextToLeave(views) ?? live[turn % live.length]!;
   // The clock is the longest wait of the ones still running.
   const longest = live.toSorted(
     (a, b) => Date.parse(a.question.createdAt) - Date.parse(b.question.createdAt),
@@ -357,15 +518,13 @@ function SideLine({
       >
         {!unfolded && (
           <>
-            {shown.state === "answering" && (
-              <WorkingAnchorDots state="working" className="shrink-0" />
-            )}
-            <span className="truncate">
+            <SideMark view={shown} />
+            <span className="side-words truncate">
               <bdi>
                 <span className="side-who">
                   {agents?.get(roomAgentKey(shown.participantId))?.name ?? "Former agent"}:{" "}
                 </span>
-                {sideTitle(shown, names)}
+                <SideWords view={shown} names={names} />
               </bdi>
             </span>
           </>
@@ -387,6 +546,7 @@ export function SideBox({
   names,
   timestampFormat,
   stop,
+  waiting,
   changed,
 }: {
   views: readonly SideAnswerView[];
@@ -395,6 +555,8 @@ export function SideBox({
   names: RoomAgentNames | null;
   timestampFormat: TimestampFormat;
   stop: (id: SideTurnId) => void;
+  /** Nothing else goes on in the chat: its agent is idle, or waits on a review. */
+  waiting: boolean;
   changed: () => void;
 }) {
   const [open, setOpen] = useState<ReadonlySet<SideTurnId>>(new Set());
@@ -418,6 +580,30 @@ export function SideBox({
     setListOpen(several && keyboard);
   }
   const unfolded = !several || listOpen || shown.some((view) => open.has(view.sideTurnId));
+  // A pointer the box opened under has not moved, but it is still on the box.
+  const [under, setUnder] = useState(false);
+  const note = useReviewerNote(shown, pointedAt !== null || !waiting);
+  const leaving = nextToLeave(shown);
+  const peek = leaving ? { view: leaving, text: "" } : note;
+  // The agent goes back to work as its review comes in, so a result keeps the
+  // box as it was until it leaves for the chat. So does a pointer on it.
+  const [wasPeeking, setWasPeeking] = useState(false);
+  const peeking =
+    peek !== null && (leaving || pointedAt ? wasPeeking : waiting || (under && wasPeeking));
+  if (peeking !== wasPeeking) setWasPeeking(peeking);
+  const toggleRow = (view: SideAnswerView) => {
+    const next = new Set(open);
+    if (!next.delete(view.sideTurnId)) next.add(view.sideTurnId);
+    // Closing the last open row leaves the list as it was.
+    if (several) setListOpen(true);
+    setOpen(next);
+    changed();
+  };
+  const toggleList = () => {
+    setListOpen(!unfolded);
+    if (unfolded) setOpen(new Set());
+    changed();
+  };
   const row = (view: SideAnswerView) => (
     <SideRow
       slim
@@ -426,27 +612,27 @@ export function SideBox({
       names={names}
       stop={stop}
       open={open.has(view.sideTurnId)}
-      toggle={() => {
-        const next = new Set(open);
-        if (!next.delete(view.sideTurnId)) next.add(view.sideTurnId);
-        // Closing the last open row leaves the list as it was.
-        if (several) setListOpen(true);
-        setOpen(next);
-        changed();
-      }}
+      toggle={() => toggleRow(view)}
     />
   );
+  // An open row or list says all this and more.
+  const peekable = peek !== null && (several ? !unfolded : !open.has(shown[0]!.sideTurnId));
   return (
     <div
       data-side-box=""
+      data-peek={peekable && peeking ? "" : undefined}
       className="mx-auto flex w-[calc(100%-1.5rem)] flex-col overflow-y-auto overscroll-contain rounded-t-xl border border-b-0 border-border bg-card"
-      onPointerEnter={changed}
+      onPointerEnter={() => {
+        setUnder(true);
+        changed();
+      }}
       // A move, not an enter: the box also opens under a pointer at rest.
       onPointerMove={() => {
         if (!pointedAt) setPointedAt(new Set(shown.map((view) => view.sideTurnId)));
       }}
       onPointerLeave={() => {
         setPointedAt(null);
+        setUnder(false);
         changed();
       }}
       onFocus={(event) => {
@@ -467,11 +653,7 @@ export function SideBox({
               names={names}
               unfolded={unfolded}
               held={pointedAt !== null}
-              toggle={() => {
-                setListOpen(!unfolded);
-                if (unfolded) setOpen(new Set());
-                changed();
-              }}
+              toggle={toggleList}
             />
             {/* A result leaves the line as its own row. It waits here, out of
                 sight, so the rise has a row to lift off. */}
@@ -505,6 +687,18 @@ export function SideBox({
               )}
             </div>
           ))}
+        {peekable && (
+          <SidePeek
+            view={peek.view}
+            text={peek.text}
+            open={peeking}
+            several={several}
+            left={leaving ? shown.filter(sideLive).length : 0}
+            agents={agents}
+            names={names}
+            onClick={several ? toggleList : () => toggleRow(shown[0]!)}
+          />
+        )}
       </div>
     </div>
   );

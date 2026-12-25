@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -4262,6 +4265,55 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
           }),
         ]),
       );
+    }),
+  );
+
+  it.effect("keeps the new pull request's text private, and removes it when cancelled", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(repoDir);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/cancelled-pr"]);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      fs.writeFileSync(path.join(repoDir, "cancelled.txt"), "cancelled\n");
+      yield* runGit(repoDir, ["add", "cancelled.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "Cancelled PR"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/cancelled-pr"]);
+
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          // @effect-diagnostics-next-line preferSchemaOverJson:off
+          prListSequence: [JSON.stringify([])],
+        },
+      });
+      const bodyFiles = () =>
+        fs
+          .readdirSync(os.tmpdir())
+          .filter((name) => name.startsWith(`threadlines-pr-body-${process.pid}-`))
+          .map((name) => path.join(os.tmpdir(), name));
+      const creating = yield* Deferred.make<void>();
+      const fiber = yield* runStackedAction(
+        manager,
+        { cwd: repoDir, action: "create_pr" },
+        {
+          actionId: "action-cancelled-pr",
+          progressReporter: {
+            publish: (event) =>
+              event.kind === "phase_started" && event.label === "Creating pull request..."
+                ? Deferred.succeed(creating, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.void,
+          },
+        },
+      ).pipe(Effect.forkChild);
+
+      yield* Deferred.await(creating);
+      const written = bodyFiles();
+      expect(written.length).toBe(1);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(written[0]!).mode & 0o777).toBe(0o600);
+      }
+      yield* Fiber.interrupt(fiber);
+      expect(bodyFiles()).toEqual([]);
     }),
   );
 
