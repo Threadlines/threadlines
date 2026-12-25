@@ -1,11 +1,16 @@
 /** Choose where a chat goes once its own provider has no account left: the user's ordered backups. */
 import {
+  type MessageAgentModel,
   type ModelSelection,
+  type OrchestrationMessage,
   type ProviderInstanceId,
+  type RefusedMove,
   type RuntimeMode,
   type ServerProvider,
+  type TurnId,
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
+import { roomAgentKey } from "./threadParticipants.ts";
 import {
   availableModel,
   hasConfiguredUsageCaps,
@@ -120,9 +125,14 @@ export function planUnknown({ driver, auth }: ServerProvider): boolean {
   return driver === "muse" && auth.type === "metaAccount" && auth.subscriptionActive === undefined;
 }
 
-/** Whether a move to this login could cost the user more than their plans do. */
-function mayBill(provider: ServerProvider): boolean {
-  return billedPerUse(provider) || planUnknown(provider);
+/** Whether the provider says it charges for each use of this model, such as a paid OpenCode Zen one. */
+export function modelBilledPerUse({ models }: ServerProvider, model: string): boolean {
+  return models.some(({ slug, billedPerUse: billed }) => slug === model && billed === true);
+}
+
+/** Whether a move to this login and model could cost the user more than their plans do. */
+function mayBill(provider: ServerProvider, model: string): boolean {
+  return billedPerUse(provider) || planUnknown(provider) || modelBilledPerUse(provider, model);
 }
 
 /** The backup as it can run now, on the listed login or on one its pool prefers. */
@@ -146,13 +156,15 @@ function withRoom(
     });
     if (selected.kind !== "selected") return null;
     const chosen = onlyProvider(providers, selected.instanceId);
-    return chosen && !mayBill(chosen) ? { ...backup, instanceId: selected.instanceId } : null;
+    return chosen && !mayBill(chosen, backup.model)
+      ? { ...backup, instanceId: selected.instanceId }
+      : null;
   }
   const target = onlyProvider(providers, backup.instanceId);
   if (
     !target ||
     excluded.includes(backup.instanceId) ||
-    mayBill(target) ||
+    mayBill(target, backup.model) ||
     mayShareCap(target, accounts, providers)
   ) {
     return null;
@@ -199,6 +211,45 @@ export function listedBackup(
             onlyProvider(providers, backup.instanceId),
             onlyProvider(providers, target.instanceId),
           ))),
+  );
+}
+
+/** The message with its move to a backup still unfinished, when `refused` names it. */
+export function withRefusedMove<Message extends Pick<OrchestrationMessage, "id" | "agentModels">>(
+  message: Message,
+  refused: RefusedMove,
+): Message {
+  const stamp = message.agentModels?.[roomAgentKey(null)];
+  const turns = stamp?.automaticSwitchRefusedTurns ?? [];
+  if (
+    refused.messageId !== message.id ||
+    !stamp?.automaticSwitchFromModel ||
+    turns.includes(refused.turnId)
+  ) {
+    return message;
+  }
+  // Added to the turn the move followed, which stays the latest if this one was never recorded.
+  return {
+    ...message,
+    agentModels: {
+      ...message.agentModels,
+      [roomAgentKey(null)]: {
+        ...stamp,
+        automaticSwitchRefusedTurns: [...turns, refused.turnId],
+      },
+    },
+  };
+}
+
+/** Whether the chat's latest turn came after its move to a backup and holds a message. */
+export function turnSinceSwitch(
+  move: Pick<MessageAgentModel, "automaticSwitchAfterTurn" | "automaticSwitchRefusedTurns">,
+  latestTurn: { readonly turnId: TurnId } | null | undefined,
+): boolean {
+  return (
+    latestTurn != null &&
+    latestTurn.turnId !== move.automaticSwitchAfterTurn &&
+    !move.automaticSwitchRefusedTurns?.includes(latestTurn.turnId)
   );
 }
 

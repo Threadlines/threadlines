@@ -8,6 +8,7 @@ import { applyPullRequestDismissed } from "@threadlines/shared/pullRequestDismis
 import { sameAwaitedBackgroundTasks } from "@threadlines/shared/awaitedBackgroundTasks";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
+import { withRefusedMove } from "@threadlines/shared/usageBackupSelection";
 import type {
   EnvironmentId,
   OrchestrationAgentRequestState,
@@ -3721,7 +3722,7 @@ function applyEnvironmentOrchestrationEvent(
 
     case "thread.session-set":
       return updateThreadState(state, event.payload.threadId, (thread) => {
-        const startedBy = event.payload.turnStartedBy;
+        const { refusedMove, turnStartedBy: startedBy } = event.payload;
         const namedStart = startedBy !== undefined && "messageId" in startedBy ? startedBy : null;
         const providerStart = startedBy !== undefined && "provider" in startedBy;
         const latestTurn: Thread["latestTurn"] =
@@ -3791,6 +3792,9 @@ function applyEnvironmentOrchestrationEvent(
           session: mapSessionUpdate(event.payload.session, thread.session),
           error: sessionNoticeError(event.payload.session),
           latestTurn,
+          ...(refusedMove !== undefined
+            ? { messages: thread.messages.map((entry) => withRefusedMove(entry, refusedMove)) }
+            : {}),
           updatedAt: event.occurredAt,
         };
       });

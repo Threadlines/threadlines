@@ -117,6 +117,7 @@ import {
   routeUsageSelection,
   routeUsageSend,
   standingHandoff,
+  turnBeforeBackup,
   type UnsentHandoff,
   unsentHandoff,
   waitingPick,
@@ -6159,6 +6160,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             detail: "Only the user's message that overtook a continue is steered from the queue.",
           });
         }
+        // It waits again under this pick and these modes if it misses the turn.
+        const picked = yield* waitingPick(targetThread, queued);
         return [
           unqueuedEvent,
           {
@@ -6179,6 +6182,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
               overtakes: queued.overtakes,
+              ...(picked !== undefined ? { modelSelection: picked } : {}),
+              ...(queued.automaticSwitchFromModel !== undefined
+                ? { automaticSwitchFromModel: queued.automaticSwitchFromModel }
+                : {}),
+              runtimeMode: queued.runtimeMode,
+              interactionMode: queued.interactionMode,
               createdAt: queued.createdAt,
             },
           },
@@ -7204,6 +7213,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ...(command.turnStartedBy !== undefined
               ? { turnStartedBy: command.turnStartedBy }
               : {}),
+            ...(command.refusedMove !== undefined ? { refusedMove: command.refusedMove } : {}),
             session: thread.session,
           },
         } as const;
@@ -7358,6 +7368,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const switchAvailable =
         command.usageLimit !== undefined &&
         (yield* nextUsageAccount(thread, command.session)) !== null;
+      const refusedMove =
+        command.refusedMove ?? turnBeforeBackup(thread, command.session.providerInstanceId);
       const sessionSetEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -7371,6 +7383,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           threadId: command.threadId,
           ...(owedReport !== undefined ? { owedReport } : {}),
           ...(command.turnStartedBy !== undefined ? { turnStartedBy: command.turnStartedBy } : {}),
+          ...(refusedMove !== undefined ? { refusedMove } : {}),
           ...(owedReportBinds !== null ? { owedReportBinds } : {}),
           session: withArmedContinueAtReset(
             readModel,
@@ -8163,7 +8176,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         const moved = yield* planChildThreadDecision(command.type, movedResume);
         return [...unmarked, ...(Array.isArray(moved) ? moved : [moved])];
       }
-      yield* checkGoalStart(goalThread, command.type);
+      yield* checkGoalStart(goalThread, command);
       return [
         ...unmarked,
         {
@@ -8237,9 +8250,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (step === null) {
         return [];
       }
+      // Past a wait, a goal goes on only where the user could resume it. Otherwise it stays
+      // paused, and is theirs to resume.
+      const staysPaused =
+        step.send === "active" &&
+        (yield* checkGoalStart(thread, { type: command.type, status: step.send }).pipe(
+          Effect.as(false),
+          Effect.orElseSucceed(() => true),
+        ));
       return [
-        ...goalWithWaitMark(thread, step.mark, command),
-        ...(step.send === null
+        ...goalWithWaitMark(thread, staysPaused ? null : step.mark, command),
+        ...(step.send === null || staysPaused
           ? []
           : [
               {

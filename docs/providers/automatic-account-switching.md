@@ -72,9 +72,11 @@ attached files. Older messages that don't fit are left out.
 - **Caps still hold.** A backup you also chose under **Switch accounts automatically** keeps
   its caps, and the account in its group that resets first is used.
 - **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
-  unless a reading says it is out. Accounts it knows are billed per use are never picked, and
-  neither is a Meta account in Muse Code until Muse shows that it has a subscription. It can't
-  tell this for every provider: check that an OpenCode model is one you want used.
+  unless a reading says it is out.
+- **Nothing billed per use.** Accounts and models Threadlines knows are billed per use are never
+  picked. That includes OpenCode Zen models with a price. A Meta account in Muse Code is skipped
+  until Muse shows that it has a subscription. Threadlines can't tell how OpenCode's other
+  models are billed, so check that you want one used before you add it.
 - **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
   added as backups.
 - **It stays there.** Messages already waiting for the account the thread leaves, or for one it

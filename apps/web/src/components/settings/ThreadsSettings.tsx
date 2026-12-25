@@ -27,7 +27,11 @@ import {
   agentThreadsMode,
   agentThreadsShareWorktrees,
 } from "@threadlines/shared/serverSettings";
-import { billedPerUse, planUnknown } from "@threadlines/shared/usageBackupSelection";
+import {
+  billedPerUse,
+  modelBilledPerUse,
+  planUnknown,
+} from "@threadlines/shared/usageBackupSelection";
 import * as Equal from "effect/Equal";
 import { useState } from "react";
 
@@ -442,7 +446,9 @@ export function UsageSwitchBackupsRow() {
                   ? "This account is billed per use, so threads skip it."
                   : logins.some(planUnknown)
                     ? "Threads skip this account until Muse Code says it has a subscription."
-                    : null;
+                    : logins.some((login) => modelBilledPerUse(login, backup.model))
+                      ? "This model is billed per use, so threads skip it."
+                      : null;
                 const unusable =
                   unusableDefaultNote(
                     serverProviders,

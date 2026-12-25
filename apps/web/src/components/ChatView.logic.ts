@@ -39,6 +39,7 @@ import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
+import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import type { DesktopCapturedScreenshot } from "@threadlines/contracts";
 import { getModelPickerProviderAvailability } from "./chat/modelPickerEmptyState";
 import { isProviderUsageLimitErrorMessage } from "./ProviderRateLimitResetCredit";
@@ -2066,7 +2067,7 @@ export function settledSession(
   const unused =
     stamp &&
     session?.providerInstanceId === stamp.modelSelection.instanceId &&
-    thread.latestTurn?.turnId === stamp.automaticSwitchAfterTurn;
+    !turnSinceSwitch(stamp, thread.latestTurn);
   return unused ? null : session;
 }
 

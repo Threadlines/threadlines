@@ -1,6 +1,8 @@
 import {
+  MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
+  TurnId,
   type ModelSelection,
   type ServerProvider,
   type UsageSwitchAccount,
@@ -8,7 +10,12 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { usageExhausted } from "./usageAccountSelection.ts";
-import { selectUsageBackup, usageBackupReady } from "./usageBackupSelection.ts";
+import {
+  selectUsageBackup,
+  turnSinceSwitch,
+  usageBackupReady,
+  withRefusedMove,
+} from "./usageBackupSelection.ts";
 
 const NOW = "2026-07-09T00:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
@@ -144,6 +151,19 @@ const tokenBesideFullLogin = login("claude", "claudeAgent", 100, {
 /** Codex signed in through Google Cloud, which names no account and reports no usage. */
 const onGoogleCloud = login("codex", "codex", null, {
   auth: { status: "authenticated", type: "gcp" },
+});
+
+/** OpenCode with a Zen model that has a price. */
+const paidZen = login("zen", "opencode", null, {
+  models: [
+    {
+      slug: MODELS.opencode!,
+      name: "Paid Zen model",
+      isCustom: false,
+      capabilities: null,
+      billedPerUse: true,
+    },
+  ],
 });
 
 const base = {
@@ -382,6 +402,20 @@ describe("selectUsageBackup", () => {
       expected: CARBON,
     },
     {
+      name: "never moves to a paid OpenCode Zen model",
+      change: { backups: [pick("zen", "opencode"), CARBON], providers: having(paidZen) },
+      expected: CARBON,
+    },
+    {
+      name: "never moves to a paid OpenCode Zen model on an included login either",
+      change: {
+        accounts: [...base.accounts, { instanceId: id("zen") }],
+        backups: [pick("zen", "opencode"), CARBON],
+        providers: having(paidZen),
+      },
+      expected: CARBON,
+    },
+    {
       name: "passes over a backup without the chat's access mode",
       change: {
         providers: having(login("codex", "codex", 40, { supportedRuntimeModes: ["auto"] })),
@@ -584,5 +618,75 @@ describe("usageExhausted", () => {
         nowMs: NOW_MS,
       }),
     ).toBe(expected);
+  });
+});
+
+describe("withRefusedMove", () => {
+  const messageId = MessageId.make("moved");
+  const turnId = TurnId.make("refused-prompt");
+  const toBackup = {
+    modelSelection: pick("codex", "codex"),
+    automaticSwitchFromModel: pick("claude", "claudeAgent"),
+    nameIndex: 1,
+  };
+  const moved = { id: messageId, agentModels: { primary: toBackup } };
+  const refusal = { messageId, turnId };
+  const earlier = TurnId.make("refused-earlier");
+  /** The message once the backup refused it in `turns`. */
+  const refusedIn = (...turns: TurnId[]) => ({
+    id: messageId,
+    agentModels: { primary: { ...toBackup, automaticSwitchRefusedTurns: turns } },
+  });
+
+  it.each([
+    { name: "the first refusal", message: moved, expected: refusedIn(turnId) },
+    {
+      name: "one after a Retry",
+      message: refusedIn(earlier),
+      expected: refusedIn(earlier, turnId),
+    },
+  ])("notes the turn of $name", ({ message, expected }) => {
+    expect(withRefusedMove(message, refusal)).toEqual(expected);
+  });
+
+  // Each row: the refusal, or the message it names, when nothing changes.
+  it.each([
+    {
+      name: "another message's refusal",
+      refused: { ...refusal, messageId: MessageId.make("other") },
+    },
+    {
+      name: "a message that moved nothing",
+      message: {
+        id: messageId,
+        agentModels: { primary: { modelSelection: pick("codex", "codex"), nameIndex: 1 } },
+      },
+    },
+    { name: "a refusal it already holds", message: refusedIn(turnId) },
+  ])("leaves $name alone", ({ message = moved, refused = refusal }) => {
+    expect(withRefusedMove(message, refused)).toBe(message);
+  });
+});
+
+describe("turnSinceSwitch", () => {
+  const before = { turnId: TurnId.make("before") };
+  const refused = { turnId: TurnId.make("refused") };
+  const move = {
+    automaticSwitchAfterTurn: before.turnId,
+    automaticSwitchRefusedTurns: [refused.turnId],
+  };
+
+  it.each([
+    { name: "no turn yet", latestTurn: null, expected: false },
+    // Stop can end a refused turn before the chat records it.
+    { name: "the turn the move followed", latestTurn: before, expected: false },
+    { name: "a turn whose message was refused", latestTurn: refused, expected: false },
+    {
+      name: "a turn that took the message",
+      latestTurn: { turnId: TurnId.make("took") },
+      expected: true,
+    },
+  ])("says whether the backup has the chat: $name", ({ latestTurn, expected }) => {
+    expect(turnSinceSwitch(move, latestTurn)).toBe(expected);
   });
 });

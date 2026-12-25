@@ -120,10 +120,19 @@ export interface OpenCodeModelMetaInput {
   };
 }
 
-/** Compact context window and per-M pricing line, plus a "Free" chip for free Zen models. */
+/** Whether Zen charges for this model, at any prompt length. */
+function isPaidZen({ providerID, cost }: OpenCodeModelMetaInput): boolean {
+  return (
+    providerID === OPENCODE_ZEN_PROVIDER &&
+    (cost ?? []).some((tier) => tier.input > 0 || tier.output > 0)
+  );
+}
+
+/** Compact context window and per-M pricing line, plus whether a Zen model is free or paid. */
 export function openCodeModelMeta(model: OpenCodeModelMetaInput): {
   readonly metaLabel?: string;
   readonly promoLabel?: string;
+  readonly billedPerUse?: true;
 } {
   const baseCost = (model.cost ?? []).find((tier) => tier.tier === undefined) ?? model.cost?.[0];
   const hasPricing =
@@ -149,6 +158,7 @@ export function openCodeModelMeta(model: OpenCodeModelMetaInput): {
   return {
     ...(parts.length > 0 ? { metaLabel: parts.join(" · ") } : {}),
     ...(isFreeZen ? { promoLabel: "Free" } : {}),
+    ...(isPaidZen(model) ? { billedPerUse: true } : {}),
   };
 }
 
@@ -514,11 +524,7 @@ export const loadOpenCodeCatalog = (
       connectedProviders: [
         ...new Set(
           activeModels
-            .filter(
-              (model) =>
-                model.providerID !== OPENCODE_ZEN_PROVIDER ||
-                (model.cost ?? []).some((tier) => tier.input > 0 || tier.output > 0),
-            )
+            .filter((model) => model.providerID !== OPENCODE_ZEN_PROVIDER || isPaidZen(model))
             .map((model) => providerNames.get(model.providerID) ?? model.providerID),
         ),
       ].toSorted((left, right) => left.localeCompare(right)),

@@ -167,6 +167,13 @@ function isShellOnlyCommand(
     if (thread === undefined) {
       return false;
     }
+    // A session that changes accounts can be a move to a backup, which only the messages show.
+    if (
+      thread.session?.providerInstanceId != null &&
+      thread.session.providerInstanceId !== command.session.providerInstanceId
+    ) {
+      return false;
+    }
     if (
       (thread.session?.continueAtReset ?? null) !== null ||
       (thread.session?.lastErrorUsageLimit?.pendingSwitch ?? null) !== null

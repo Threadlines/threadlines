@@ -300,6 +300,26 @@ export function isAutomaticContinue(
   );
 }
 
+/**
+ * The continues whose turn `start` begins: its own, and for a restart the one it cut off, with
+ * any restarts in between. A message that overtook one of these goes ahead of `start`, or into
+ * its turn.
+ */
+export function continuesTakenOver(
+  thread: OrchestrationThread,
+  start: OrchestrationMessage,
+): ReadonlySet<MessageId> {
+  const earlier = turnStartsBefore(thread, start);
+  const takenOver = new Set<MessageId>();
+  let continued: OrchestrationMessage | undefined = start;
+  while (continued !== undefined && isAutomaticContinue(continued)) {
+    takenOver.add(continued.id);
+    // Only a restart picks up the turn before it. Any other continue stands for itself.
+    continued = triggerHere(continued) === "serverRestart" ? earlier.pop() : undefined;
+  }
+  return takenOver;
+}
+
 export type RestartContinueVerdict =
   | { readonly kind: "continue"; readonly participantId: ThreadParticipantId | null }
   | { readonly kind: "note"; readonly detail: string }
@@ -307,17 +327,27 @@ export type RestartContinueVerdict =
 
 /**
  * What a restart continue picks back up: the newest message that started a
- * turn before it and is not a restart continue itself. Messages still in the
- * queue started nothing.
+ * turn before it and is not a restart continue itself.
  */
 export function restartedMessage(
   thread: OrchestrationThread,
   startedBy: OrchestrationMessage,
 ): OrchestrationMessage | undefined {
   if (triggerHere(startedBy) !== "serverRestart") return startedBy;
+  return turnStartsBefore(thread, startedBy).findLast(
+    (message) => triggerHere(message) !== "serverRestart",
+  );
+}
+
+/** The messages that started a turn of the same agent before `start`, oldest first. */
+function turnStartsBefore(
+  thread: OrchestrationThread,
+  start: OrchestrationMessage,
+): OrchestrationMessage[] {
+  // Messages still in the queue started nothing.
   const queued = queuedMessageIds(thread);
-  const before = thread.messages.findIndex((message) => message.id === startedBy.id);
-  return thread.messages.slice(0, before).findLast(
+  const before = thread.messages.findIndex((message) => message.id === start.id);
+  return thread.messages.slice(0, before).filter(
     (message) =>
       message.role === "user" &&
       !isTurnAside(message) &&
@@ -325,8 +355,7 @@ export function restartedMessage(
       !queued.has(message.id) &&
       message.notSent !== true &&
       message.requestOutcome !== "cancelled" &&
-      (message.participantId ?? null) === (startedBy.participantId ?? null) &&
-      triggerHere(message) !== "serverRestart",
+      (message.participantId ?? null) === (start.participantId ?? null),
   );
 }
 

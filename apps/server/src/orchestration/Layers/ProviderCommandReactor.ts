@@ -47,6 +47,7 @@ import {
   type OutsideAgentRef,
   type OutsideTurnOrigin,
   type LeadPassCeiling,
+  type RefusedMove,
   type RuntimeMode,
   type ServerProvider,
   ThreadAccessRaiseDeferredActivityKind,
@@ -206,6 +207,7 @@ import {
 } from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import {
+  continuesTakenOver,
   isAutomaticContinue,
   latestTurnStartFor,
   triggerHere,
@@ -216,6 +218,7 @@ import {
   attemptedLogins,
   awaitingUsageProbe,
   STARTUP_PROBE_GRACE_NS,
+  unusedBackup,
   usageBinding,
   type UsageRoute,
 } from "../usageRouting.ts";
@@ -1082,11 +1085,15 @@ const make = Effect.gen(function* () {
   const steeringAgentMessages = new Set<MessageId>();
   /**
    * The turn each thread's provider last took from this process (its send
-   * returned). Only into such a turn is an agent's reply or a report steered,
-   * so it lands behind the turn's own message, never ahead of it: a provider
-   * can report its turn running before it has queued that message.
+   * returned), and the continues it stands for (`continuesTakenOver`). Only
+   * into such a turn is an agent's reply or a report steered, so it lands
+   * behind the turn's own message, never ahead of it: a provider can report its
+   * turn running before it has queued that message.
    */
-  const providerTakenTurns = new Map<ThreadId, TurnId>();
+  const providerTakenTurns = new Map<
+    ThreadId,
+    { readonly turnId: TurnId; readonly takenOver: ReadonlySet<MessageId> }
+  >();
 
   /**
    * Threads whose queued checkout switch is currently deferred because the
@@ -1502,6 +1509,7 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
+    readonly refusedMove?: RefusedMove;
     readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
     readonly peerDelivery?: "failed" | "retried";
@@ -1512,6 +1520,7 @@ const make = Effect.gen(function* () {
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.refusedMove !== undefined ? { refusedMove: input.refusedMove } : {}),
       ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
       ...(input.sourceProposedPlan !== undefined
@@ -1525,6 +1534,27 @@ const make = Effect.gen(function* () {
           : { ...input.session, lastError: secretScrubber.scrubText(input.session.lastError).text },
       createdAt: input.createdAt,
     });
+
+  /** Keeps a move to a backup unfinished after the backup refused the prompt of `turnId`. */
+  const noteRefusedMove = (
+    before: Pick<OrchestrationThread, "id" | "latestTurn">,
+    turnId: TurnId,
+  ) =>
+    Effect.gen(function* () {
+      const thread = yield* resolveThreadWithHistory(before.id);
+      if (!thread?.session) return;
+      // The refused turn may be the latest one by now, which would read as the backup taking the
+      // move.
+      const move = unusedBackup({ ...thread, latestTurn: before.latestTurn });
+      if (!move) return;
+      yield* setThreadSession({
+        threadId: before.id,
+        session: thread.session,
+        keepCurrentSession: true,
+        refusedMove: { messageId: move.message.id, turnId },
+        createdAt: yield* nowIso,
+      });
+    }).pipe(Effect.ignoreCause({ log: true }));
 
   /**
    * Says on the thread's session that the agent's program is starting, while
@@ -5279,6 +5309,14 @@ const make = Effect.gen(function* () {
     }
 
     const trigger = triggerHere(message);
+    // Only a message that waited since before this start can have overtaken an older continue.
+    const waitedBefore = (thread.queuedFollowUps ?? []).some(
+      ({ overtakes }) => overtakes !== undefined && overtakes !== message.id,
+    );
+    const takenOver = continuesTakenOver(
+      waitedBefore ? ((yield* resolveThreadWithHistory(thread.id)) ?? thread) : thread,
+      message,
+    );
     // Retries and resends have a new provider message ID and use the
     // agent's current settings. Only the original click uses its stamp.
     const roomBackup =
@@ -5698,13 +5736,7 @@ const make = Effect.gen(function* () {
       const waitingMessage = resolveThreadTurnStartGuard(event.payload.threadId).pipe(
         Effect.map((latest) =>
           (latest?.queuedFollowUps ?? []).find(
-            (queued) =>
-              queued.overtakes === event.payload.messageId ||
-              // Written over the continue of a restart that a second one cut short:
-              // this one takes that one's place, so the user's still goes first.
-              (trigger === "serverRestart" &&
-                queued.overtakes !== undefined &&
-                (queued.participantId ?? null) === (event.payload.participantId ?? null)),
+            ({ overtakes }) => overtakes !== undefined && takenOver.has(overtakes),
           ),
         ),
       );
@@ -6591,7 +6623,15 @@ const make = Effect.gen(function* () {
             Effect.tap((turn) =>
               turn.undelivered === true && message.fromOutside !== undefined
                 ? Effect.void
-                : Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
+                : Effect.sync(() =>
+                    providerTakenTurns.set(event.payload.threadId, {
+                      turnId: turn.turnId,
+                      takenOver,
+                    }),
+                  ),
+            ),
+            Effect.tap((turn) =>
+              turn.undelivered === true ? noteRefusedMove(thread, turn.turnId) : Effect.void,
             ),
             Effect.flatMap((turn) =>
               turn.undelivered === true && message.fromOutside !== undefined
@@ -7544,6 +7584,9 @@ const make = Effect.gen(function* () {
     if (!result.dispatched) {
       yield* checkpointHandover.dropPreTurn(threadId);
       return;
+    }
+    if (result.undelivered === true && result.turnId !== undefined) {
+      yield* noteRefusedMove(history, result.turnId);
     }
     if (
       result.undelivered !== true &&
@@ -9046,7 +9089,7 @@ const make = Effect.gen(function* () {
       session === null ||
       turnId === null ||
       turnId === undefined ||
-      providerTakenTurns.get(threadId) !== turnId ||
+      providerTakenTurns.get(threadId)?.turnId !== turnId ||
       (queued.participantId ?? null) !== sessionSlotParticipantId(session) ||
       queueHeldByStop.has(threadId) ||
       steeringAgentMessages.has(messageId)
@@ -9171,18 +9214,19 @@ const make = Effect.gen(function* () {
    * reached the agent (OrchestrationQueuedFollowUp.overtakes): it goes into the
    * turn the continue started, like a message typed while it ran, once the
    * provider has taken that turn and it runs. One that misses the turn waits
-   * in the queue and goes after it.
+   * in the queue and goes later as a turn of its own, on its own pick.
    */
   const steerOvertakingFollowUps = Effect.fnUntraced(function* (threadId: ThreadId) {
     const thread = yield* resolveThread(threadId);
     const session = thread?.session ?? null;
     const turnId = session?.status === "running" ? session.activeTurnId : null;
+    const taken = providerTakenTurns.get(threadId);
     if (
       thread === undefined ||
       session === null ||
       turnId === null ||
       turnId === undefined ||
-      providerTakenTurns.get(threadId) !== turnId ||
+      taken?.turnId !== turnId ||
       queueHeldByStop.has(threadId)
     ) {
       return;
@@ -9190,6 +9234,7 @@ const make = Effect.gen(function* () {
     const overtaking = (thread.queuedFollowUps ?? []).filter(
       (queued) =>
         queued.overtakes !== undefined &&
+        taken.takenOver.has(queued.overtakes) &&
         !isAgentOrigin(queued) &&
         (queued.participantId ?? null) === sessionSlotParticipantId(session),
     );

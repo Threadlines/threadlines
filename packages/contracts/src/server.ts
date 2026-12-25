@@ -438,6 +438,8 @@ export const ServerProviderModel = Schema.Struct({
   metaLabel: Schema.optional(TrimmedNonEmptyString),
   /** Promotional pricing chip from the provider's catalog, e.g. "Free". */
   promoLabel: Schema.optional(TrimmedNonEmptyString),
+  /** The provider charges for each use of this model, whatever the account's plan. */
+  billedPerUse: Schema.optionalKey(Schema.Literal(true)),
   availabilityMessage: Schema.optional(TrimmedNonEmptyString),
   upgrade: Schema.optional(TrimmedNonEmptyString),
   upgradeInfo: Schema.optional(ModelUpgradeInfo),

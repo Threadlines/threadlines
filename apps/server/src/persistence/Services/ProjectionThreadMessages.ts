@@ -72,7 +72,8 @@ export const ProjectionThreadMessage = Schema.Struct({
   imported: Schema.optional(Schema.Literal(true)),
   /**
    * See OrchestrationMessage.agentModels. Written by the write that creates
-   * the row; a later write only fills it in when it is empty.
+   * the row; a later write only fills it in when it is empty. `replaceAgentModels`
+   * is the exception.
    */
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
   /** See OrchestrationMessage.composer. Written with the message and kept. */
@@ -107,6 +108,13 @@ export const GetProjectionThreadMessageInput = Schema.Struct({
 });
 export type GetProjectionThreadMessageInput = typeof GetProjectionThreadMessageInput.Type;
 
+export const ReplaceProjectionThreadMessageAgentModelsInput = Schema.Struct({
+  messageId: MessageId,
+  agentModels: Schema.Record(Schema.String, MessageAgentModel),
+});
+export type ReplaceProjectionThreadMessageAgentModelsInput =
+  typeof ReplaceProjectionThreadMessageAgentModelsInput.Type;
+
 export const DeleteProjectionThreadMessagesInput = Schema.Struct({
   threadId: ThreadId,
 });
@@ -132,6 +140,13 @@ export interface ProjectionThreadMessageRepositoryShape {
    */
   readonly appendStreamedText: (
     message: ProjectionThreadMessage,
+  ) => Effect.Effect<void, ProjectionRepositoryError>;
+
+  /**
+   * Overwrite a message's model stamps, which `upsert` keeps as first written.
+   */
+  readonly replaceAgentModels: (
+    input: ReplaceProjectionThreadMessageAgentModelsInput,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
 
   /**

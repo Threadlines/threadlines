@@ -34,6 +34,7 @@ import { deleteThreadMediaForThread, reindexMessageMedia } from "../threadMedia.
 import {
   GetProjectionThreadMessageInput,
   ProjectionThreadMessageRepository,
+  ReplaceProjectionThreadMessageAgentModelsInput,
   type ProjectionThreadMessageRepositoryShape,
   DeleteProjectionThreadMessagesInput,
   ListProjectionThreadMessagesInput,
@@ -231,7 +232,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           request_error = COALESCE(excluded.request_error, projection_thread_messages.request_error),
           review_input = COALESCE(excluded.review_input, projection_thread_messages.review_input),
           invite = COALESCE(excluded.invite, projection_thread_messages.invite),
-          -- The model stamps belong to the write that created the message.
+          -- The model stamps belong to the write that created the message (see replaceAgentModels).
           agent_models = COALESCE(projection_thread_messages.agent_models, excluded.agent_models),
           composer = COALESCE(projection_thread_messages.composer, excluded.composer),
           pasted_ranges = COALESCE(projection_thread_messages.pasted_ranges, excluded.pasted_ranges),
@@ -261,6 +262,16 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
   const appendProjectionThreadMessageText = SqlSchema.void({
     Request: ProjectionThreadMessage,
     execute: (row) => writeProjectionThreadMessageRow(row, true),
+  });
+
+  const replaceProjectionThreadMessageAgentModels = SqlSchema.void({
+    Request: ReplaceProjectionThreadMessageAgentModelsInput,
+    execute: ({ messageId, agentModels }) =>
+      sql`
+        UPDATE projection_thread_messages
+        SET agent_models = ${JSON.stringify(agentModels)}
+        WHERE message_id = ${messageId}
+      `,
   });
 
   const getProjectionThreadMessageRow = SqlSchema.findOneOption({
@@ -397,6 +408,15 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       ),
     );
 
+  const replaceAgentModels: ProjectionThreadMessageRepositoryShape["replaceAgentModels"] = (
+    input,
+  ) =>
+    replaceProjectionThreadMessageAgentModels(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlError("ProjectionThreadMessageRepository.replaceAgentModels:query"),
+      ),
+    );
+
   const getByMessageId: ProjectionThreadMessageRepositoryShape["getByMessageId"] = (input) =>
     getProjectionThreadMessageRow(input).pipe(
       Effect.mapError(
@@ -434,6 +454,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
   return {
     upsert,
     appendStreamedText,
+    replaceAgentModels,
     getByMessageId,
     listByThreadId,
     getLatestUserWrittenAt,

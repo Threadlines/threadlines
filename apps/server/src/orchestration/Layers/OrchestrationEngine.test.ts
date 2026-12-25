@@ -3031,6 +3031,25 @@ describe("OrchestrationEngine", () => {
         }),
       ],
       [
+        "a session changes accounts",
+        (createdAt) => ({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-ls-session-moved"),
+          threadId: ThreadId.make("thread-ls"),
+          session: {
+            threadId: ThreadId.make("thread-ls"),
+            status: "ready",
+            providerName: "claudeAgent",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      ],
+      [
         "a saved pick names sentWith",
         () => ({
           type: "thread.meta.update",

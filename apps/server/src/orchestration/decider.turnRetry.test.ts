@@ -34,7 +34,12 @@ import { childDeliveryForTurnEnd, isHeldByContinueAtReset } from "./childThreadD
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
 import { turnMessageOrigin } from "./turnOrigin.ts";
-import { UsageRouting, type UsageRoutingSnapshot, type UsageRoutingState } from "./usageRouting.ts";
+import {
+  unusedBackup,
+  UsageRouting,
+  type UsageRoutingSnapshot,
+  type UsageRoutingState,
+} from "./usageRouting.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
 const threadId = ThreadId.make("thread-retry");
@@ -1902,6 +1907,45 @@ describe("decider continue at reset", () => {
         expect(startOf(events)).not.toHaveProperty("usageBinding");
       });
 
+      /** The backup opened a turn, then refused the prompt it was for. */
+      const refusedPrompt = async () => {
+        const failed = started(
+          await sendMoves(),
+          { status: "error", lastError: "OpenCode did not accept the message" },
+          { latestTurn: { ...taken, state: "error" } },
+        );
+        const { readModel } = await run(failed, {
+          type: "thread.session.set",
+          commandId: CommandId.make("prompt-refused"),
+          threadId,
+          session: failed.threads[0]!.session!,
+          refusedMove: { messageId: movedBySend.message.messageId, turnId: taken.turnId },
+          keepCurrentSession: true,
+          createdAt: "2026-01-01T00:00:07.000Z",
+        });
+        return readModel;
+      };
+
+      it.each(lostBackups)(
+        "refuses Retry after a refused prompt once the backup $change",
+        async ({ snapshot }) => {
+          const failed = await refusedPrompt();
+
+          await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
+        },
+      );
+
+      it("goes on with the move when the user retries a refused prompt", async () => {
+        const failed = await refusedPrompt();
+
+        const { events } = await run(failed, retry, withBackup());
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+      });
+
       /** The user's next message, picked for the account the chat left. */
       const next = {
         ...send,
@@ -1999,6 +2043,88 @@ describe("decider continue at reset", () => {
         const sent = run(chat, command, { ...withBackup(), backups: [] });
 
         await expect(sent).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      /** The backup's session coming up, as it does before a prompt goes out. */
+      const backupUp = (session: OrchestrationSession) =>
+        ({
+          type: "thread.session.set",
+          commandId: CommandId.make("backup-up"),
+          threadId,
+          session: { ...session, providerName: "codex", providerInstanceId: codex },
+          createdAt: "2026-01-01T00:00:08.000Z",
+        }) as const;
+
+      it("checks the backup again for Retry when its start failed after a goal elsewhere", async () => {
+        const elsewhere = started(
+          await sendMoves(),
+          { status: "error", lastError: "Overloaded", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+        const { readModel } = await run(elsewhere, backupUp(elsewhere.threads[0]!.session!));
+
+        const retried = run(readModel, retry, { ...withBackup(), backups: [] });
+
+        await expect(retried).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      const pickedLater = {
+        id: MessageId.make("picked-later"),
+        agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+      };
+      // Each row: the chat before the backup's session comes up, and the message whose move is
+      // still unfinished then.
+      it.each([
+        {
+          start: "for the message that moved the chat",
+          session: { providerInstanceId: primary },
+          thread: {},
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "once the first account finished work of its own",
+          session: { providerInstanceId: primary },
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "after a goal ran on a third account",
+          session: { providerInstanceId: alternate },
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "for a later pick, never having been up",
+          session: { providerInstanceId: primary },
+          thread: {},
+          later: [pickedLater],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "for a later pick, after a turn on the first account",
+          session: { providerInstanceId: primary },
+          thread: { latestTurn: taken },
+          later: [pickedLater],
+          unfinished: undefined,
+        },
+        {
+          start: "again, once it has the chat",
+          session: {},
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: undefined,
+        },
+      ])("knows whether a move is unfinished when the backup starts $start", async (row) => {
+        const chat = started(await sendMoves(), row.session, row.thread).threads[0]!;
+        const later = row.later.map((message) => ({ ...chat.messages.at(-1)!, ...message }));
+        const before = makeReadModel({ ...chat, messages: [...chat.messages, ...later] });
+
+        const { readModel } = await run(before, backupUp(chat.session!));
+
+        expect(unusedBackup(readModel.threads[0]!)?.message.id).toBe(row.unfinished);
       });
 
       it("leaves the chat's pick alone on Stop after a goal ran elsewhere", async () => {
@@ -2229,6 +2355,63 @@ describe("decider continue at reset", () => {
         const goalSet = run(failed, setGoal, { ...withBackup(), backups: [] });
 
         await expect(goalSet).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      const refusedGoal = async () =>
+        started(await sendMoves(), refusedStart, { goal: goal("paused") });
+
+      it("checks the backup again when a goal it refused is resumed", async () => {
+        const { objective: _, ...resumeGoal } = setGoal;
+
+        const resumed = run(await refusedGoal(), resumeGoal, { ...withBackup(), backups: [] });
+
+        await expect(resumed).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      // Each row: the goal once the wait it was paused for ends.
+      it.each([
+        {
+          outcome: "resumes a goal after a wait while its backup is listed",
+          snapshot: withBackup(),
+          waitPause: "resuming",
+          asked: ["thread.goal-state-set", "thread.goal-set-requested"],
+        },
+        {
+          outcome: "leaves a goal paused after a wait once its backup is off the list",
+          snapshot: { ...withBackup(), backups: [] },
+          waitPause: undefined,
+          asked: ["thread.goal-state-set"],
+        },
+      ])("$outcome", async ({ snapshot, waitPause, asked }) => {
+        const waited = started(await sendMoves(), refusedStart, {
+          goal: { ...goal("paused")!, waitPause: "paused" },
+        });
+
+        const { events, readModel } = await run(
+          waited,
+          {
+            type: "thread.goal.wait.sync",
+            commandId: CommandId.make("wait-ends"),
+            threadId,
+            scheduleAnswerWaiting: false,
+            createdAt: "2026-01-01T00:00:09.000Z",
+          },
+          snapshot,
+        );
+
+        expect(events.map(({ type }) => type)).toEqual(asked);
+        expect(readModel.threads[0]?.goal?.waitPause).toBe(waitPause);
+      });
+
+      it("edits a paused goal without the backup", async () => {
+        const { status: _, ...editGoal } = setGoal;
+
+        const { events } = await run(await refusedGoal(), editGoal, {
+          ...withBackup(),
+          backups: [],
+        });
+
+        expect(events.at(-1)).toMatchObject({ type: "thread.goal-set-requested" });
       });
 
       // Each row: a goal the check of an unfinished move has no say in.
@@ -2808,6 +2991,56 @@ describe("decider continue at reset", () => {
         usageBinding: { sourceInstanceId: primary, handoff: true },
       });
     });
+
+    it.each<{ readonly backups: string; readonly atReset: UsageRoutingState }>([
+      {
+        backups: "are still listed",
+        atReset: { ...withBackup(), accounts: routing().accounts },
+      },
+      { backups: "went with the whole setting", atReset: null },
+    ])(
+      "continues at the reset after a restart cut off a move no backup could finish, when backups $backups",
+      async ({ atReset }) => {
+        const armed = await run(existing, limitHit(true), withBackup());
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const preparing = await run(armed.readModel, attempt, withBackup());
+        const bound = makeReadModel({
+          ...preparing.readModel.threads[0]!,
+          session: { ...preparing.session!, providerInstanceId: codex },
+        });
+        const { restoreReset, ...skip } = refuseSwitch(threadId, attempt.messageId);
+        const rearmed = await run(bound, {
+          ...skip,
+          restoreReset: { ...restoreReset, rearmSwitch: "only" },
+        });
+        const lastErrorAt = rearmed.session!.lastErrorAt!;
+        const noRoom = { ...withBackup(), backups: [] };
+        const ended = await run(
+          rearmed.readModel,
+          fire(lastErrorAt, "2026-01-01T00:00:20.000Z"),
+          noRoom,
+        );
+        const waiting = await run(
+          ended.readModel,
+          {
+            type: "thread.continue-at-reset.set",
+            commandId: CommandId.make("wait-for-reset"),
+            threadId,
+            lastErrorAt,
+            enabled: true,
+            createdAt: "2026-01-01T00:00:25.000Z",
+          },
+          noRoom,
+        );
+
+        const due = fire(lastErrorAt, "2026-01-01T07:00:00.000Z");
+        const { events } = await run(waiting.readModel, due, atReset);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: original });
+        // The backup's session holds nothing of the chat, so this starts from a recap.
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      },
+    );
 
     it("leaves a chat with background work where it is", async () => {
       const working = makeReadModel(
@@ -4287,6 +4520,43 @@ describe("decider continue at reset", () => {
     const late = await run(running, userSend("2026-01-01T05:01:40.000Z"));
     expect(late.events.map((event) => event.type)).toContain("thread.follow-up-submitted");
     expect(late.events.map((event) => event.type)).not.toContain("thread.turn-start-requested");
+  });
+
+  it("steers an overtaking message with the pick and modes it waits under", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true));
+    const continued = await run(
+      armed.readModel,
+      fire(armed.session?.lastErrorAt ?? "", "2026-01-01T05:01:30.000Z"),
+    );
+    const waitsUnder = {
+      modelSelection: { instanceId: ProviderInstanceId.make("codex_other"), model: "gpt-6-astra" },
+      runtimeMode: "approval-required",
+      interactionMode: "plan",
+    } as const;
+    const messageId = MessageId.make("overtaking");
+    const waiting = await run(continued.readModel, {
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-overtaking"),
+      threadId,
+      message: { messageId, role: "user", text: "fix the tests", attachments: [] },
+      ...waitsUnder,
+      composer: "typed",
+      createdAt: "2026-01-01T05:01:31.000Z",
+    });
+
+    const { events } = await run(waiting.readModel, {
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make("cmd-steer-picked"),
+      threadId,
+      messageId,
+      steerIntoTurnId: TurnId.make("turn-continue"),
+      createdAt: "2026-01-01T05:01:33.000Z",
+    });
+
+    // One that misses the turn is queued again from this event alone.
+    expect(
+      events.find((event) => event.type === "thread.follow-up-submitted")?.payload,
+    ).toMatchObject(waitsUnder);
   });
 
   it("keeps a continued thread going after its next limit, without the setting", async () => {

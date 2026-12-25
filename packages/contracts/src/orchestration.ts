@@ -642,6 +642,8 @@ export const MessageAgentModel = Schema.Struct({
   automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /** The chat's latest turn at that switch. A newer one means the backup took the message. */
   automaticSwitchAfterTurn: Schema.optionalKey(TurnId),
+  /** Newer turns that hold none of it. See RefusedMove. */
+  automaticSwitchRefusedTurns: Schema.optionalKey(Schema.Array(TurnId)),
   /** The user also chose to retry at reset. An unsent switch can still wait for it. */
   resetAfterSwitch: Schema.optionalKey(IsoDateTime),
   /** An added agent's handle at the time. Its number survives a model switch. */
@@ -3589,6 +3591,14 @@ export const TurnStartedBy = Schema.Union([
 ]);
 export type TurnStartedBy = typeof TurnStartedBy.Type;
 
+/**
+ * A turn that holds none of a move to a backup, which `messageId` made. The backup opened it and
+ * refused its prompt, which can be another one, such as a goal's. Or another account ran it
+ * before the session went to the backup.
+ */
+export const RefusedMove = Schema.Struct({ messageId: MessageId, turnId: TurnId });
+export type RefusedMove = typeof RefusedMove.Type;
+
 /** Which owed report: the one keyed by the message that starts its turn, or by the turn. */
 export const OwedReportKey = Schema.Union([
   Schema.Struct({ messageId: MessageId }),
@@ -5626,6 +5636,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   continueAfterUsageLimits: Schema.optional(Schema.Boolean),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** See RefusedMove. */
+  refusedMove: Schema.optionalKey(RefusedMove),
   /** Server only. Save a room backup on acceptance if this is still the agent's account. */
   roomSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /**
@@ -5637,8 +5649,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   requireCurrentSession: Schema.optional(Schema.Boolean),
   /**
    * When true, keep the thread's live session untouched and only apply
-   * `turnStartedBy` binding (used when a turn already ended or the session
-   * moved on before `sendTurn` acknowledged it).
+   * `refusedMove` and `turnStartedBy` binding (used when a turn already ended
+   * or the session moved on before `sendTurn` acknowledged it).
    */
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
   /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
@@ -8340,6 +8352,8 @@ export const ThreadSessionSetPayload = Schema.Struct({
   owedReport: Schema.optional(OwedChildReport),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** See RefusedMove. */
+  refusedMove: Schema.optionalKey(RefusedMove),
   /**
    * The message a turn took owed the parent a report: its entry, keyed by
    * the message until now, is keyed by that turn from here on

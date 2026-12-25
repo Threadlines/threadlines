@@ -898,6 +898,19 @@ describe("a move to a backup that Stop called off", () => {
     }),
     modelSelection,
   });
+  const onBackup = {
+    turnId: TurnId.make("on-backup"),
+    state: "completed" as const,
+    requestedAt: "2026-12-22T00:00:01.000Z",
+    startedAt: null,
+    completedAt: null,
+  };
+  const refused: ChatMessage = {
+    ...moved,
+    agentModels: {
+      primary: { ...moved.agentModels!.primary!, automaticSwitchRefusedTurns: [onBackup.turnId] },
+    },
+  };
   const firstsOther = { ...first, instanceId: ProviderInstanceId.make("first-other") };
   const backupsOther = { ...backup, instanceId: ProviderInstanceId.make("backup-other") };
 
@@ -910,18 +923,17 @@ describe("a move to a backup that Stop called off", () => {
     },
     {
       state: "went through before a goal saved another pick",
-      thread: chat([asked, moved], firstsOther, {
-        turnId: TurnId.make("on-backup"),
-        state: "completed",
-        requestedAt: "2026-12-22T00:00:01.000Z",
-        startedAt: null,
-        completedAt: null,
-      }),
+      thread: chat([asked, moved], firstsOther, onBackup),
       runsOn: backup.instanceId,
     },
     {
       state: "was called off before another request arrived",
       thread: chat([asked, moved, request]),
+      runsOn: undefined,
+    },
+    {
+      state: "was called off after the backup refused its message",
+      thread: chat([asked, refused], first, onBackup),
       runsOn: undefined,
     },
     { state: "stands", thread: chat([asked, moved], backup), runsOn: backup.instanceId },

@@ -1,5 +1,6 @@
 import { liveSideTurns, withSideTurns } from "@threadlines/shared/sideTurns";
 import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
+import { withRefusedMove } from "@threadlines/shared/usageBackupSelection";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import type {
   OrchestrationEvent,
@@ -345,6 +346,7 @@ function updateThread(
 /**
  * A message's model stamps come from the write that created it: a later write
  * only fills them in when it has none. The SQL projection keeps the same rule.
+ * Only a turn that holds none of a move to a backup changes one (withRefusedMove).
  */
 function keptAgentModels(
   existing: Pick<OrchestrationMessage, "agentModels">,
@@ -1983,7 +1985,7 @@ export function projectEvent(
             ? added
             : childRequestStateOn.owedBound(added, binds.messageId, binds.turnId);
         });
-        const startedBy = payload.turnStartedBy;
+        const { refusedMove, turnStartedBy: startedBy } = payload;
         const namedStart = startedBy !== undefined && "messageId" in startedBy ? startedBy : null;
         const providerStart = startedBy !== undefined && "provider" in startedBy;
         const clearProviderInitiated = (
@@ -2041,6 +2043,9 @@ export function projectEvent(
           threads: updateThread(withOwed.threads, payload.threadId, {
             session,
             latestTurn,
+            ...(refusedMove !== undefined
+              ? { messages: thread.messages.map((entry) => withRefusedMove(entry, refusedMove)) }
+              : {}),
             updatedAt: event.occurredAt,
           }),
         };

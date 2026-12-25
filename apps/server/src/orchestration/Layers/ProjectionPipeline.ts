@@ -56,6 +56,7 @@ import {
   nextThreadMoveState,
 } from "@threadlines/shared/threadMoveProjection";
 import { withQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import { withRefusedMove } from "@threadlines/shared/usageBackupSelection";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionPendingApprovalRepository } from "../../persistence/Services/ProjectionPendingApprovals.ts";
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
@@ -1769,6 +1770,28 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 ...message.value,
                 requestOutcome: marked.requestOutcome,
                 ...(marked.notSent === true ? { notSent: true as const } : {}),
+              });
+            }
+          }
+          return;
+        }
+
+        // It can name a turn that holds none of a move to a backup (see RefusedMove).
+        case "thread.session-set": {
+          const { refusedMove } = event.payload;
+          if (refusedMove === undefined) {
+            return;
+          }
+          const message = yield* projectionThreadMessageRepository.getByMessageId({
+            messageId: refusedMove.messageId,
+          });
+          if (Option.isSome(message)) {
+            const { messageId: id, agentModels: saved } = message.value;
+            const { agentModels } = withRefusedMove({ id, agentModels: saved }, refusedMove);
+            if (agentModels !== undefined && agentModels !== saved) {
+              yield* projectionThreadMessageRepository.replaceAgentModels({
+                messageId: id,
+                agentModels,
               });
             }
           }

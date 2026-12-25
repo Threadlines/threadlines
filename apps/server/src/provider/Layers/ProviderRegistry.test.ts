@@ -4356,6 +4356,42 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           }),
       );
 
+      const priced = (input: number, output: number, tier?: string) => ({
+        input,
+        output,
+        ...(tier ? { tier } : {}),
+      });
+      // Each row: a model, and whether each use of it is charged to the OpenCode account.
+      for (const { model, providerID, cost, billed } of [
+        {
+          model: "a paid Zen model",
+          providerID: "opencode",
+          cost: [priced(0.5, 2)],
+          billed: true,
+        },
+        {
+          model: "a Zen model that is free only for short prompts",
+          providerID: "opencode",
+          cost: [priced(0, 0), priced(0, 4, "long")],
+          billed: true,
+        },
+        { model: "a free Zen model", providerID: "opencode", cost: [priced(0, 0)], billed: false },
+        {
+          model: "another provider's model",
+          providerID: "anthropic",
+          cost: [priced(3, 15)],
+          billed: false,
+        },
+      ]) {
+        it.effect(`says whether ${model} is billed per use`, () =>
+          Effect.sync(() => {
+            const meta = openCodeModelMeta({ providerID, cost });
+
+            assert.strictEqual(meta.billedPerUse, billed ? true : undefined);
+          }),
+        );
+      }
+
       it.effect("maps OpenCode Go windows and Console budgets onto accountUsage", () =>
         Effect.sync(() => {
           const checkedAt = "2026-05-01T12:00:00.000Z";
