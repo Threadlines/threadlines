@@ -5,7 +5,13 @@ import {
   type EnvironmentApi,
   EnvironmentId,
   type LocalApi,
+  type ResolvedKeybindingsConfig,
 } from "@threadlines/contracts";
+import {
+  DEFAULT_KEYBINDINGS,
+  DEFAULT_RESOLVED_KEYBINDINGS,
+  compileResolvedKeybindingsConfig,
+} from "@threadlines/shared/keybindings";
 import {
   RouterProvider,
   createMemoryHistory,
@@ -28,7 +34,8 @@ import { __resetLocalApiForTests } from "../../localApi";
 import { updateSettings } from "../../hooks/useSettings";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { resetServerStateForTests } from "../../rpc/serverState";
-import { ComposerDictationControl } from "./ComposerDictationControl";
+import { isMacPlatform } from "../../lib/utils";
+import { ComposerDictationControl, useDictationGestures } from "./ComposerDictationControl";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-dictation-control");
@@ -79,6 +86,8 @@ function installEnvironmentApi(status: DictationStatus) {
   } as unknown as EnvironmentApi);
 }
 
+const calls = { start: vi.fn(), stop: vi.fn(), cancel: vi.fn() };
+
 /** Stands in for `useDictation`, which `ChatComposer` owns in the real app. */
 function useFakeDictation(): DictationControl {
   const [status, setStatus] = useState<DictationControl["status"]>("idle");
@@ -86,22 +95,47 @@ function useFakeDictation(): DictationControl {
     status,
     elapsedMs: 7_000,
     error: null,
-    start: () => setStatus("recording"),
-    stop: () => setStatus("transcribing"),
-    cancel: () => setStatus("idle"),
+    start: () => {
+      calls.start();
+      setStatus("recording");
+    },
+    stop: () => {
+      calls.stop();
+      setStatus("transcribing");
+    },
+    cancel: () => {
+      calls.cancel();
+      setStatus("idle");
+    },
     clearError: () => undefined,
   };
 }
 
-function Harness({ disabled = false, mobile = false }: { disabled?: boolean; mobile?: boolean }) {
+function Harness({
+  disabled = false,
+  mobile = false,
+  keybindings = DEFAULT_RESOLVED_KEYBINDINGS,
+}: {
+  disabled?: boolean;
+  mobile?: boolean;
+  keybindings?: ResolvedKeybindingsConfig;
+}) {
   const dictation = useFakeDictation();
+  const gestures = useDictationGestures({
+    environmentId: ENVIRONMENT_ID,
+    disabled,
+    dictation,
+    keybindings,
+    terminalOpen: false,
+    modelPickerOpen: false,
+  });
   return (
     <ComposerDictationControl
       environmentId={ENVIRONMENT_ID}
-      disabled={disabled}
       disabledReason={disabled ? "Answer the question first" : null}
       isMobileViewport={mobile}
       dictation={dictation}
+      gestures={gestures}
     />
   );
 }
@@ -126,6 +160,9 @@ describe("ComposerDictationControl", () => {
     resetAppAtomRegistryForTests();
     __resetDictationStatusForTests();
     downloadModel.mockClear();
+    calls.start.mockClear();
+    calls.stop.mockClear();
+    calls.cancel.mockClear();
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
@@ -240,5 +277,191 @@ describe("ComposerDictationControl", () => {
       .element(page.getByRole("button", { name: "Dictation options" }), { timeout: 5_000 })
       .toBeDisabled();
     await mounted.unmount();
+  });
+
+  describe("composer.dictate shortcut", () => {
+    const MOD = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+    let now = 0;
+
+    beforeEach(() => {
+      now = 1_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    function key(
+      type: "keydown" | "keyup",
+      pressed: string,
+      options: { shift?: boolean; repeat?: boolean } = {},
+    ) {
+      const event = new KeyboardEvent(type, {
+        key: pressed,
+        code: pressed.length === 1 ? `Key${pressed.toUpperCase()}` : `${pressed}Left`,
+        metaKey: MOD === "Meta",
+        ctrlKey: MOD === "Control",
+        shiftKey: options.shift ?? true,
+        repeat: options.repeat ?? false,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      return event;
+    }
+
+    async function renderReady(props: Parameters<typeof Harness>[0] = {}) {
+      installEnvironmentApi(makeStatus("ready"));
+      const mounted = await renderInApp(<Harness {...props} />);
+      await expect
+        .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+        .toBeVisible();
+      return mounted;
+    }
+
+    const recording = () =>
+      expect
+        .element(page.getByRole("button", { name: "Stop recording" }), { timeout: 5_000 })
+        .toBeVisible();
+
+    it("records while the keys are held and transcribes when the letter comes up", async () => {
+      const mounted = await renderReady();
+
+      expect(key("keydown", "D").defaultPrevented).toBe(true);
+      await recording();
+      now += 1_000;
+      key("keyup", "D");
+
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await mounted.unmount();
+    });
+
+    it("ends the hold when only a modifier comes up, as macOS reports it", async () => {
+      const mounted = await renderReady();
+
+      key("keydown", "D");
+      await recording();
+      now += 1_000;
+      key("keyup", "Shift", { shift: false });
+
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      // The letter still being down must not reach anything else.
+      expect(key("keydown", "d", { shift: false, repeat: true }).defaultPrevented).toBe(true);
+      await mounted.unmount();
+    });
+
+    it("claims key repeats without starting again", async () => {
+      const mounted = await renderReady();
+
+      key("keydown", "D");
+      await recording();
+      expect(key("keydown", "D", { repeat: true }).defaultPrevented).toBe(true);
+
+      expect(calls.start).toHaveBeenCalledTimes(1);
+      expect(calls.stop).not.toHaveBeenCalled();
+      await mounted.unmount();
+    });
+
+    it("drops a short tap and says how to use it", async () => {
+      const mounted = await renderReady();
+
+      key("keydown", "D");
+      await recording();
+      now += 100;
+      key("keyup", "D");
+
+      expect(calls.cancel).toHaveBeenCalledTimes(1);
+      expect(calls.stop).not.toHaveBeenCalled();
+      await expect.element(page.getByText(/while you talk/), { timeout: 5_000 }).toBeVisible();
+      await mounted.unmount();
+    });
+
+    it("transcribes what was said when the window loses focus", async () => {
+      const mounted = await renderReady();
+
+      key("keydown", "D");
+      await recording();
+      now += 1_000;
+      window.dispatchEvent(new FocusEvent("blur"));
+
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await mounted.unmount();
+    });
+
+    it("does nothing when blocked, yet still ends a hold that became blocked", async () => {
+      const blockedMount = await (async () => {
+        installEnvironmentApi(makeStatus("ready"));
+        return renderInApp(<Harness disabled />);
+      })();
+      await expect
+        .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+        .toBeDisabled();
+      expect(key("keydown", "D").defaultPrevented).toBe(true);
+      expect(calls.start).not.toHaveBeenCalled();
+      await blockedMount.unmount();
+
+      function BlocksMidHold() {
+        const [disabled, setDisabled] = useState(false);
+        return (
+          <>
+            <button type="button" onClick={() => setDisabled(true)}>
+              Block
+            </button>
+            <Harness disabled={disabled} />
+          </>
+        );
+      }
+      const mounted = await renderInApp(<BlocksMidHold />);
+      await expect
+        .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+        .toBeEnabled();
+      key("keydown", "D");
+      await recording();
+      await page.getByRole("button", { name: "Block" }).click();
+      now += 1_000;
+      key("keyup", "D");
+
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await mounted.unmount();
+    });
+
+    it("starts on one press and stops on the next when hold-to-record is off", async () => {
+      updateSettings({ dictationHoldToRecord: false });
+      try {
+        const mounted = await renderReady();
+
+        key("keydown", "D");
+        key("keyup", "D");
+        await recording();
+        expect(calls.stop).not.toHaveBeenCalled();
+        key("keydown", "D");
+
+        expect(calls.stop).toHaveBeenCalledTimes(1);
+        await mounted.unmount();
+      } finally {
+        updateSettings({ dictationHoldToRecord: true });
+      }
+    });
+
+    it("holds on a changed shortcut too", async () => {
+      const mounted = await renderReady({
+        keybindings: compileResolvedKeybindingsConfig([
+          ...DEFAULT_KEYBINDINGS.filter(
+            (rule) => rule.command !== "composer.dictate" && rule.command !== "diff.toggle",
+          ),
+          { key: "mod+shift+y", command: "diff.toggle" },
+          { key: "mod+d", command: "composer.dictate" },
+        ]),
+      });
+
+      key("keydown", "d", { shift: false });
+      await recording();
+      now += 1_000;
+      key("keyup", "d", { shift: false });
+
+      expect(calls.stop).toHaveBeenCalledTimes(1);
+      await mounted.unmount();
+    });
   });
 });

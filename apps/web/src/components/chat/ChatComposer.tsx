@@ -309,7 +309,7 @@ import { scopeThreadRef } from "@threadlines/client-runtime";
 import { searchProviderSkills } from "../../providerSkillSearch";
 import { resolveComposerReferences } from "../../providerSkillReferences";
 import { useIsPhoneViewport } from "../../hooks/useMediaQuery";
-import { ComposerDictationControl } from "./ComposerDictationControl";
+import { ComposerDictationControl, useDictationGestures } from "./ComposerDictationControl";
 import { useDictation } from "../../dictation/useDictation";
 import { selectSidebarThreadSummaryByRef, useStore } from "../../store";
 import { readLeadProjectName } from "../../leadChat";
@@ -2932,6 +2932,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   const dictation = useDictation({ environmentId, onText: insertDictatedText });
+  const dictationGestures = useDictationGestures({
+    environmentId,
+    disabled: dictationDisabledReason !== null,
+    dictation,
+    keybindings,
+    terminalOpen,
+    modelPickerOpen: isComposerModelPickerOpen,
+  });
   const dictationNotice: ComposerNotice | null = dictation.error
     ? {
         id: "dictation",
@@ -5069,10 +5077,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     <ComposerDictationControl
                       environmentId={environmentId}
-                      disabled={dictationDisabledReason !== null}
                       disabledReason={dictationDisabledReason}
                       isMobileViewport={isMobileViewport}
                       dictation={dictation}
+                      gestures={dictationGestures}
                     />
 
                     {!isMobileViewport && contextMeter}

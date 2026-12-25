@@ -83,7 +83,14 @@ export function useDictation(input: {
   readonly environmentId: EnvironmentId | null | undefined;
   readonly onText: (text: string) => void;
 }): DictationControl {
-  const [status, setStatus] = useState<DictationRecordingStatus>("idle");
+  const [status, setStatusState] = useState<DictationRecordingStatus>("idle");
+  // What start and stop go by. A caller holding one from an earlier render, as a
+  // key release can, would otherwise see "idle" and leave the mic recording.
+  const statusRef = useRef<DictationRecordingStatus>("idle");
+  const setStatus = useCallback((next: DictationRecordingStatus) => {
+    statusRef.current = next;
+    setStatusState(next);
+  }, []);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
@@ -108,7 +115,7 @@ export function useDictation(input: {
   const clearError = useCallback(() => setError(null), []);
 
   const start = useCallback(() => {
-    if (status !== "idle" || !input.environmentId) {
+    if (statusRef.current !== "idle" || !input.environmentId) {
       return;
     }
     const api = readEnvironmentApi(input.environmentId);
@@ -161,17 +168,17 @@ export function useDictation(input: {
         setElapsedMs(0);
         setError(describeMicrophoneError(cause));
       });
-  }, [input.environmentId, releaseCapture, status]);
+  }, [input.environmentId, releaseCapture, setStatus]);
 
   const cancel = useCallback(() => {
     releaseCapture();
     chunksRef.current = [];
     setStatus("idle");
     setElapsedMs(0);
-  }, [releaseCapture]);
+  }, [releaseCapture, setStatus]);
 
   const stop = useCallback(() => {
-    if (status !== "recording") {
+    if (statusRef.current !== "recording") {
       return;
     }
     releaseCapture();
@@ -222,7 +229,7 @@ export function useDictation(input: {
         setStatus("idle");
         setError(describeDictationErrorCode(readDictationErrorCode(cause)));
       });
-  }, [input.environmentId, onText, releaseCapture, status]);
+  }, [input.environmentId, onText, releaseCapture, setStatus]);
 
   useEffect(() => releaseCapture, [releaseCapture]);
 
