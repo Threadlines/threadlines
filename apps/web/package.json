@@ -13,6 +13,13 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
+    "@capacitor-mlkit/barcode-scanning": "8.2.2",
+    "@capacitor/app": "9.0.2",
+    "@capacitor/core": "9.1.0",
+    "@capacitor/haptics": "9.0.0",
+    "@capacitor/keyboard": "9.0.0",
+    "@capacitor/local-notifications": "9.0.0",
+    "@capacitor/splash-screen": "9.0.2",
     "@effect/atom-react": "catalog:",
     "@fontsource-variable/cascadia-mono": "^5.3.1",
     "@fontsource-variable/schibsted-grotesk": "^5.3.1",

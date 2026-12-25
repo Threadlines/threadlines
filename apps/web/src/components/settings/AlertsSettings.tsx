@@ -10,6 +10,8 @@ import {
   useOutsideAgentsSnapshot,
   useOutsideAgentsSync,
 } from "../../environments/outsideAgents/outsideAgents";
+import { NativeAlertsSettingsSlot } from "../../native/nativeComponents";
+import { IS_NATIVE_SHELL } from "../../native/platform";
 import { PushAlertsSettingsSection } from "../../pushAlerts/PushAlertsSettings";
 import { AssistantAlertsSection } from "../outsideAgents/AssistantAlertsSection";
 import { SettingsPageContainer, SettingsPageHeader } from "./settingsLayout";
@@ -41,7 +43,8 @@ export function AlertsSettingsPanel({ surface = "full" }: { surface?: SettingsSu
     <SettingsSurfaceContext.Provider value={surface}>
       <SettingsPageContainer>
         <SettingsPageHeader section="/settings/alerts" />
-        <PushAlertsSettingsSection />
+        {/* The Android app alerts through the system, not the browser's push. */}
+        {IS_NATIVE_SHELL ? <NativeAlertsSettingsSlot /> : <PushAlertsSettingsSection />}
         <ShownPlace place="connections.assistantAlerts">
           <WebAddressAlerts />
         </ShownPlace>

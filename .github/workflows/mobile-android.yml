@@ -1,0 +1,93 @@
+name: Android app
+
+# Builds the Android app (apps/mobile): the Threadlines web UI bundled in a
+# native shell. Every run keeps the APK as a workflow artifact.
+#
+# Signing: add these repository secrets to sign builds with your own key
+# (keep the same key for every release, or Android refuses the update):
+#   ANDROID_KEYSTORE_BASE64   base64 of the .jks file
+#   ANDROID_KEYSTORE_PASSWORD
+#   ANDROID_KEY_ALIAS
+#   ANDROID_KEY_PASSWORD
+# Without them the workflow builds the debug variant, which installs fine but
+# can't be updated by a signed build later.
+
+on:
+  pull_request:
+    paths:
+      - "apps/mobile/**"
+      - "apps/web/src/native/**"
+      - ".github/workflows/mobile-android.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/mobile/**"
+      - "apps/web/src/native/**"
+      - ".github/workflows/mobile-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+        with:
+          node-version: "24"
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Installs platform-tools; Gradle downloads the SDK platform and build
+      # tools it needs itself.
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+
+      - name: App version
+        id: version
+        run: echo "app_version=$(node -p "require('./apps/mobile/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Signing key
+        if: env.HAS_SIGNING_KEY == 'true'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: apps/mobile
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: node scripts/build-apk.mjs ${{ env.HAS_SIGNING_KEY == 'true' && 'release' || 'debug' }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: threadlines-mobile-${{ steps.version.outputs.app_version }}
+          path: apps/mobile/dist/*.apk
+          if-no-files-found: error

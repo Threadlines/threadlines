@@ -17,6 +17,7 @@ const SRC = fileURLToPath(new URL("../../", import.meta.url));
 /** Settings rows and sections that write their own title, and why they are not places. */
 const UNPLACED: ReadonlyArray<readonly [file: string, title: string, why: string]> = [
   ["components/settings/DiagnosticsSettings.tsx", "*", "Diagnostics readings, not settings"],
+  ["native/NativeAlertsSettings.tsx", "*", "the Android app's own alerts, outside the catalog"],
   ["components/scheduled/ScheduledTaskForm.tsx", "*", "a scheduled task's form, not settings"],
   ["components/scheduled/ScheduledTaskDetail.tsx", "*", "a scheduled task's details, not settings"],
   ["components/scheduled/EventTaskPanels.tsx", "*", "an event task's panels, not settings"],

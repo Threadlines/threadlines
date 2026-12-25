@@ -24,6 +24,8 @@ import { connectComputer } from "./disconnectComputer";
 import { openConnectComputerDialog } from "./settings/connections/JoinComputerDialog";
 import { CONNECTIONS_SETTINGS_SECTION_PATH } from "./settings/settingsPaths";
 import { Button } from "./ui/button";
+import { NativePairingActionsSlot } from "../native/nativeComponents";
+import { IS_NATIVE_SHELL } from "../native/platform";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset, SidebarOpenTrigger } from "./ui/sidebar";
 
@@ -380,6 +382,21 @@ const PAIRING_STEPS = [
   },
 ] as const;
 
+/** The same steps in the Android app, where the scanner is the button below. */
+const NATIVE_PAIRING_STEPS = [
+  PAIRING_STEPS[0],
+  PAIRING_STEPS[1],
+  {
+    id: "scan",
+    body: (
+      <>
+        Tap <span className="font-medium text-foreground">Scan QR code</span> below and point it at
+        the code
+      </>
+    ),
+  },
+] as const;
+
 /**
  * What a phone that has never paired sees.
  *
@@ -395,11 +412,15 @@ function HostedStaticPhoneOnboardingState() {
       icon={<SmartphoneIcon className="size-5" />}
       title="Pair with your computer"
       description={`${APP_BASE_NAME} runs on your computer; this phone connects to it.`}
-      body={<PairingStepList steps={PAIRING_STEPS} />}
+      body={<PairingStepList steps={IS_NATIVE_SHELL ? NATIVE_PAIRING_STEPS : PAIRING_STEPS} />}
       action={
-        <Button size="sm" render={<Link to={CONNECTIONS_SETTINGS_SECTION_PATH} />}>
-          I have a setup link
-        </Button>
+        IS_NATIVE_SHELL ? (
+          <NativePairingActionsSlot />
+        ) : (
+          <Button size="sm" render={<Link to={CONNECTIONS_SETTINGS_SECTION_PATH} />}>
+            I have a setup link
+          </Button>
+        )
       }
     />
   );
