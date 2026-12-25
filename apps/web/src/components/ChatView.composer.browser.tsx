@@ -26,6 +26,7 @@ import {
 } from "../lib/attachmentBlobStore";
 import { PROMPT_STASH_STORAGE_KEY, usePromptStashStore } from "../promptStashStore";
 import { useRoomRecipientStore } from "../rooms";
+import { pictureDragProps } from "../lib/pictureDrag";
 import { isMacPlatform } from "../lib/utils";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { chooseTheme, readThemeState } from "../theme/themeStore";
@@ -2834,10 +2835,13 @@ describe("ChatView (full app): composer", () => {
     try {
       await waitForServerConfigToApply();
       const carried = new DataTransfer();
-      carried.setData(
-        "application/x-threadlines-picture",
-        JSON.stringify({ src: "/slow-picture", name: "slow.png" }),
+      const source = document.createElement("img");
+      source.addEventListener("dragstart", (event) =>
+        pictureDragProps({ src: "/slow-picture", name: "slow.png" }).onDragStart(
+          event as unknown as React.DragEvent<HTMLImageElement>,
+        ),
       );
+      source.dispatchEvent(new DragEvent("dragstart", { dataTransfer: carried }));
       const editor = await waitForComposerEditor();
       editor.dispatchEvent(
         new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: carried }),

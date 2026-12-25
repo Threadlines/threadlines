@@ -1,12 +1,21 @@
 /**
  * Dragging a picture out of Threadlines or between its threads. The browser's
  * own image drag carries it, so a folder, another app or another window takes
- * it like any picture. Alongside goes where it came from and its name, which
- * is what Threadlines itself reads when it lands.
+ * it like any picture. Alongside goes an id, by which Threadlines itself finds
+ * where the picture is and its name when it lands.
  */
 import { dataUrlToBlob } from "./pictureBytes";
+import { randomUUID } from "./utils";
 
+/**
+ * Its data is only the id. A web page can make up a drag of this type, and
+ * must not get to choose an address for the app to load.
+ */
 const PICTURE_DRAG_TYPE = "application/x-threadlines-picture";
+/** The picture being dragged, where every window of the app can read it. */
+const DRAGGED_PICTURE_KEY = "threadlines:dragged-picture";
+/** The same for this window, should storage be full. */
+let draggedHere: string | null = null;
 /** Long enough for another window to read a picture dropped on it. */
 const DRAGGED_COPY_LIFETIME_MS = 60_000;
 
@@ -39,7 +48,15 @@ export function pictureDragProps(picture: DraggedPicture) {
       // An inline picture can be megabytes of text; the drag carries an address instead.
       const inline = picture.src.startsWith("data:") ? dataUrlToBlob(picture.src) : null;
       const src = inline === null ? picture.src : URL.createObjectURL(inline);
-      event.dataTransfer.setData(PICTURE_DRAG_TYPE, JSON.stringify({ ...picture, src }));
+      const id = randomUUID();
+      const dragged = JSON.stringify({ ...picture, src, id });
+      event.dataTransfer.setData(PICTURE_DRAG_TYPE, id);
+      draggedHere = dragged;
+      try {
+        localStorage.setItem(DRAGGED_PICTURE_KEY, dragged);
+      } catch {
+        // Full: another window gets the browser's own copy of the picture.
+      }
       // Let go over nothing that takes it, a browser would open the picture in
       // place of the app.
       const keepPage = (over: DragEvent) => {
@@ -54,9 +71,12 @@ export function pictureDragProps(picture: DraggedPicture) {
         () => {
           window.removeEventListener("dragover", keepPage);
           window.removeEventListener("drop", keepPage);
-          if (inline !== null) {
-            window.setTimeout(() => URL.revokeObjectURL(src), DRAGGED_COPY_LIFETIME_MS);
-          }
+          window.setTimeout(() => {
+            if (inline !== null) URL.revokeObjectURL(src);
+            if (localStorage.getItem(DRAGGED_PICTURE_KEY) === dragged) {
+              localStorage.removeItem(DRAGGED_PICTURE_KEY);
+            }
+          }, DRAGGED_COPY_LIFETIME_MS);
         },
         { once: true },
       );
@@ -64,18 +84,25 @@ export function pictureDragProps(picture: DraggedPicture) {
   };
 }
 
+/** The picture a window of the app is dragging under this id, or null. */
+function draggedPicture(id: string): DraggedPicture | null {
+  for (const read of [() => draggedHere, () => localStorage.getItem(DRAGGED_PICTURE_KEY)]) {
+    try {
+      const dragged = JSON.parse(read() ?? "null") as (DraggedPicture & { id: string }) | null;
+      if (dragged?.id === id) return dragged;
+    } catch {
+      // Storage can't be read: the files the drop brought are all there is.
+    }
+  }
+  return null;
+}
+
 /** Reads a drop. Call it in the drop event itself: the browser empties it afterwards. */
 export function readDroppedFiles(transfer: DataTransfer): DroppedFiles {
-  const files = Array.from(transfer.files);
-  try {
-    const picture = JSON.parse(transfer.getData(PICTURE_DRAG_TYPE)) as Partial<DraggedPicture>;
-    if (typeof picture?.src === "string" && typeof picture.name === "string") {
-      return { files, picture: picture as DraggedPicture };
-    }
-  } catch {
-    // Files from outside, with no picture of ours.
-  }
-  return { files, picture: null };
+  return {
+    files: Array.from(transfer.files),
+    picture: draggedPicture(transfer.getData(PICTURE_DRAG_TYPE)),
+  };
 }
 
 const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
