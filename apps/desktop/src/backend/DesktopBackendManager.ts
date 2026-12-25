@@ -415,15 +415,11 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   BackendProcessRunRequirements
 > {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const bootstrapJson = yield* encodeBootstrapJson(options.bootstrap).pipe(
-    Effect.mapError((cause) => new BackendProcessBootstrapEncodeError({ cause })),
-  );
+  const bootstrapJson = yield* encodeBootstrapJson({
+    ...options.bootstrap,
+    stopOnStdinEnd: true,
+  }).pipe(Effect.mapError((cause) => new BackendProcessBootstrapEncodeError({ cause })));
   const onOutput = options.onOutput ?? (() => Effect.void);
-  const useWindowsGracefulStdin =
-    process.platform === "win32" && options.gracefulShutdown !== undefined;
-  const spawnEnv = useWindowsGracefulStdin
-    ? { ...options.env, THREADLINES_SHUTDOWN_ON_STDIN_EOF: "1" }
-    : options.env;
   const command = ChildProcess.make(
     options.executablePath,
     // --base-dir repeats the bootstrap's home where the server's launcher can
@@ -432,20 +428,20 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     [options.entryPath, "--bootstrap-fd", "3", "--base-dir", options.bootstrap.threadlinesHome],
     hideWindowsConsole({
       cwd: options.cwd,
-      env: spawnEnv,
+      env: options.env,
       extendEnv: true,
       // In Electron main, process.execPath points to the Electron binary.
       // Run the child in Node mode so this backend process does not become a GUI app instance.
-      // On Windows, keep stdin piped until gracefulShutdown completes so EOF
-      // triggers clean server finalization instead of immediate TerminateProcess.
-      stdin: useWindowsGracefulStdin
-        ? {
-            stream: Stream.fromEffect(Deferred.await(options.gracefulShutdown!)).pipe(
-              Stream.flatMap(() => Stream.empty),
-            ),
-            endOnDone: true,
-          }
-        : "ignore",
+      // Nothing is ever written to stdin. It stays open for as long as this
+      // process lives, and the backend stops when it ends (stopOnStdinEnd), so
+      // a crash here can't leave a backend running. On Windows closeRun also
+      // ends it, for a clean stop instead of an immediate TerminateProcess.
+      stdin: {
+        stream: Stream.fromEffect(
+          options.gracefulShutdown ? Deferred.await(options.gracefulShutdown) : Effect.never,
+        ).pipe(Stream.flatMap(() => Stream.empty)),
+        endOnDone: true,
+      },
       stdout: options.captureOutput ? "pipe" : "inherit",
       stderr: options.captureOutput ? "pipe" : "inherit",
       killSignal: "SIGTERM",
@@ -463,7 +459,7 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     .spawn(command)
     .pipe(Effect.mapError((cause) => new BackendProcessSpawnError({ cause })));
 
-  if (useWindowsGracefulStdin && handle.stdin !== Sink.drain) {
+  if (options.gracefulShutdown !== undefined && handle.stdin !== Sink.drain) {
     yield* options.onGracefulShutdownSupported?.() ?? Effect.void;
   }
 

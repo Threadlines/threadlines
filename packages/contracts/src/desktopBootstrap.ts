@@ -28,6 +28,13 @@ export const DesktopBackendBootstrap = Schema.Struct({
    */
   shellEnvironmentPrepared: Schema.optional(Schema.Boolean),
   /**
+   * The desktop holds the other end of this backend's stdin for as long as it
+   * runs, so the backend stops when stdin ends: the desktop quit or crashed.
+   * Here and not in the environment, which every agent and terminal the
+   * backend starts inherits, and with it any server they start.
+   */
+  stopOnStdinEnd: Schema.optional(Schema.Boolean),
+  /**
    * Loopback URL (`http://127.0.0.1:<port>`) and per-launch bearer secret for
    * this desktop instance's local computer-use and real-Chrome control bridge.
    * Passed exclusively to the local backend spawned by this desktop app.

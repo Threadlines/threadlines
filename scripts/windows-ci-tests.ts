@@ -69,6 +69,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/secrets/ownerOnlyFolder.test.ts",
   "src/secrets/secretDestinations.test.ts",
   "src/sourceControl/SourceControlDiscovery.test.ts",
+  "src/stopOnStdinEnd.test.ts",
   "src/storage/folderClearing.test.ts",
   "src/storage/storageJobs.test.ts",
   "src/storage/StorageMeasureLive.test.ts",
