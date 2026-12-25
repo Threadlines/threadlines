@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { describe, expect, it } from "vite-plus/test";
 
 import { planCliSpawn, type CliSpawnFileSystem } from "./cliSpawn.ts";
@@ -134,6 +135,12 @@ describe("planCliSpawn", () => {
     expect(plan(oddFolder, ["a=b,c"], { [oddFolder]: "@echo off" }).command).toBe(
       `"${oddFolder}" "a=b,c"`,
     );
+    // Needs `/v:off` where delayed expansion is on, so a second cmd.exe runs the line. It
+    // reads: "C:\\...\\az.cmd" "Fix %TL_BANG:~-1%TOKEN%TL_BANG:~-1%"
+    expect(plan("az", ["Fix !TOKEN!"], { [`${NPM}\\az.cmd`]: "@echo off" }).command).toBe(
+      `set "TL_BANG=^!"&"${resolveWindowsSystemExecutable("cmd.exe")}" /d /v:off /s /c ` +
+        `^"${NPM}\\az.cmd "Fix %%cd:~,%TL_BANG:~-1%%cd:~,%TOKEN%%cd:~,%TL_BANG:~-1%%cd:~,%"^"`,
+    );
   });
 
   // Real cmd.exe, a real batch file and a real program behind it.
@@ -142,18 +149,6 @@ describe("planCliSpawn", () => {
     () => {
       const root = mkdtempSync(join(tmpdir(), "threadlines-cmd-args-"));
       try {
-        const folder = join(root, "100% of %TOKEN% & more");
-        mkdirSync(folder);
-        writeFileSync(
-          join(folder, "print.cjs"),
-          "console.log(JSON.stringify(process.argv.slice(2)))",
-        );
-        const batchFile = join(folder, "tool.cmd");
-        // The parentheses are the Azure CLI's own: cmd.exe reads the whole block first.
-        writeFileSync(
-          batchFile,
-          `@IF EXIST "%~dp0print.cjs" (\r\n  "${process.execPath}" "%~dp0print.cjs" %*\r\n)\r\n`,
-        );
         const args = [
           "plain",
           "a=b,c",
@@ -161,7 +156,7 @@ describe("planCliSpawn", () => {
           "two words",
           'main"&echo ran&"',
           'x" & echo ran & rem "',
-          "a|b>c<d^e(f)g!h!",
+          "a|b>c<d^e(f)g",
           ")&echo ran",
           "%TOKEN%",
           "100%",
@@ -175,14 +170,54 @@ describe("planCliSpawn", () => {
           "caf\u00e9 \u2713",
           "last",
         ];
+        const withExclamationMarks = [
+          "!TOKEN!",
+          "Fix it!",
+          "a^b!c^^d^!",
+          '"!TOKEN!"&echo ran&"',
+          "100%!%TOKEN%!",
+          "!TOKEN:~0,2!",
+          "!!",
+          ...args,
+        ];
         const env = { ...process.env, TOKEN: "leaked" };
-        const launch = planCliSpawn(batchFile, [...args, "one\r\ntwo\nthree", "end"], env);
-        expect(launch.options).toEqual({ shell: true });
-        const result = spawnSync(launch.command, { ...launch.options, env, encoding: "utf8" });
-        expect({ stderr: result.stderr, args: JSON.parse(result.stdout) }).toEqual({
-          stderr: "",
-          args: [...args, "one two three", "end"],
-        });
+        for (const [folderName, given] of [
+          ["100% of %TOKEN% & more", args],
+          ["100% of !TOKEN! & more", withExclamationMarks],
+        ] as const) {
+          const folder = join(root, folderName);
+          mkdirSync(folder);
+          writeFileSync(
+            join(folder, "print.cjs"),
+            "console.log(JSON.stringify(process.argv.slice(2)))",
+          );
+          const batchFile = join(folder, "tool.cmd");
+          // The parentheses are the Azure CLI's own: cmd.exe reads the whole block first.
+          writeFileSync(
+            batchFile,
+            `@IF EXIST "%~dp0print.cjs" (\r\n  "${process.execPath}" "%~dp0print.cjs" %*\r\n)\r\n`,
+          );
+          const launch = planCliSpawn(batchFile, [...given, "one\r\ntwo\nthree", "end"], env);
+          expect(launch.options).toEqual({ shell: true });
+          // What Node runs for `shell: true`, with delayed expansion off and on. The switch
+          // stands in for the setting in the registry.
+          for (const delayedExpansion of ["/v:off", "/v:on"]) {
+            const result = spawnSync(
+              process.env.ComSpec ?? "cmd.exe",
+              ["/d", delayedExpansion, "/s", "/c", `"${launch.command}"`],
+              { env, encoding: "utf8", windowsVerbatimArguments: true },
+            );
+            expect({
+              delayedExpansion,
+              stderr: result.stderr,
+              args: JSON.parse(result.stdout),
+            }).toEqual({
+              delayedExpansion,
+              stderr: "",
+              args: [...given, "one two three", "end"],
+            });
+          }
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

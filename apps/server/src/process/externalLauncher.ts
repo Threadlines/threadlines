@@ -18,6 +18,7 @@ import {
   isCommandAvailable,
   makeCommandPathResolver,
   resolveCommandPath,
+  resolveWindowsSystemExecutable,
   type CommandPathResolver,
 } from "@threadlines/shared/shell";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
@@ -649,9 +650,13 @@ const runAttached = Effect.fn("externalLauncher.runAttached")(function* (
  * (see {@link EditorLaunch.verbatimArgs}). Effect's process options have no
  * way to ask Node for that, so this launch goes to Node directly.
  */
-function launchVerbatim(launch: EditorLaunch): Effect.Effect<void, ExternalLauncherError> {
+function launchVerbatim(
+  launch: EditorLaunch,
+  env: NodeJS.ProcessEnv = process.env,
+): Effect.Effect<void, ExternalLauncherError> {
   return Effect.callback<void, ExternalLauncherError>((resume) => {
     const child = spawn(launch.command, launch.args, {
+      env,
       detached: true,
       shell: false,
       stdio: "ignore",
@@ -695,10 +700,26 @@ export const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProce
   // file in the working folder, and with the user's own environment, so the
   // terminals inside it find programs as they would outside Threadlines.
   const command = isWin32 ? resolvedCommand : launch.command;
+  const words = [command, ...launch.args].map((word) =>
+    isWin32 && shell ? quoteForCmd(word) : word,
+  );
+  if (isWin32 && shell && words.some((word) => word.includes("!"))) {
+    // `/v:off` keeps each `!` where someone turned on cmd.exe's delayed expansion. The
+    // second cmd.exe that planCliSpawn uses for that would open a console window here,
+    // because a detached launch has no console to share with it.
+    return yield* launchVerbatim(
+      {
+        command: resolveWindowsSystemExecutable("cmd.exe"),
+        args: ["/d", "/v:off", "/s", "/c", `"${words.join(" ")}"`],
+        ...(launch.windowsHide !== undefined ? { windowsHide: launch.windowsHide } : {}),
+      },
+      withUsualCommandLookup(process.env),
+    );
+  }
   yield* launchAndUnref(
     {
-      command: isWin32 && shell ? quoteForCmd(command) : command,
-      args: isWin32 && shell ? launch.args.map(quoteForCmd) : [...launch.args],
+      command: words[0]!,
+      args: words.slice(1),
       options: {
         detached: true,
         shell,
