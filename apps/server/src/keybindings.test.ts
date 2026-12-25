@@ -301,7 +301,8 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         for (const defaultRule of DEFAULT_KEYBINDINGS) {
           assert.isTrue(byCommand.has(defaultRule.command), `expected ${defaultRule.command}`);
         }
-        assert.isTrue(byCommand.has("script.run-tests.run"));
+        assert.equal(byCommand.get("composer.dictate")?.key, "mod+shift+d");
+        assert.equal(byCommand.get("script.run-tests.run")?.key, "mod+shift+r");
       }).pipe(Effect.provide(makeKeybindingsLayer())),
   );
 

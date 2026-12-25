@@ -32,6 +32,7 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   { key: "mod+f", command: "chat.find", when: "!terminalFocus" },
   { key: "mod+shift+m", command: "modelPicker.toggle", when: "!terminalFocus" },
   { key: "mod+s", command: "composer.stash", when: "!terminalFocus" },
+  { key: "mod+shift+d", command: "composer.dictate", when: "!terminalFocus" },
   { key: "mod+o", command: "editor.openFavorite" },
   // Ctrl+B belongs to the shell (and tmux) while a terminal has focus.
   { key: "mod+b", command: "sidebar.toggle", when: "!terminalFocus" },

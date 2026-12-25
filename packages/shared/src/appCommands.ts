@@ -510,6 +510,12 @@ export const APP_COMMANDS = {
     group: "thread",
     keywords: ["stash", "save draft", "put aside", "later"],
   },
+  "composer.dictate": {
+    title: "Dictate",
+    about: "Talk instead of typing your message",
+    group: "thread",
+    keywords: ["dictate", "dictation", "voice", "microphone", "speech", "talk"],
+  },
   "composer.planMode": {
     title: "Switch to plan mode",
     about: "The agent plans before it changes anything",

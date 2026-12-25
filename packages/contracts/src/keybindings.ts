@@ -59,6 +59,7 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "chat.newLocal",
   "chat.find",
   "composer.stash",
+  "composer.dictate",
   "editor.openFavorite",
   "sidebar.toggle",
   "navigate.fleet",
