@@ -2,6 +2,7 @@ import * as Duration from "effect/Duration";
 
 import { planCliSpawn } from "../cliSpawn.ts";
 import { ROOM_TOOL_CALL_TIMEOUT } from "../mcp/roomToolTimeouts.ts";
+import { agentZshFolder } from "./agentZsh.ts";
 
 /**
  * Shared argv for spawning `codex app-server`.
@@ -134,6 +135,8 @@ function codexRoomServerArgs(room: CodexRoomServer): ReadonlyArray<string> {
  * one: it is this runtime's credential, and it says what it may reach.
  */
 export function codexAppServerArgs(servers?: {
+  /** What the app server starts with. */
+  readonly environment?: NodeJS.ProcessEnv;
   readonly browser?: { readonly url: string; readonly serverName: string };
   readonly room?: CodexRoomServer;
   readonly pages?: { readonly url: string; readonly serverName: string };
@@ -143,6 +146,7 @@ export function codexAppServerArgs(servers?: {
 }): ReadonlyArray<string> {
   return [
     ...CODEX_APP_SERVER_ARGS,
+    ...codexShellArgs(servers?.environment),
     ...(servers?.browser !== undefined
       ? [
           ...httpMcpServerArgs(servers.browser.serverName, servers.browser.url),
@@ -206,14 +210,29 @@ function codexPagesServerArgs(pages: {
  * diff, nothing else.
  */
 export function codexSideAnswerAppServerArgs(input: {
+  /** What the app server starts with. */
+  readonly environment?: NodeJS.ProcessEnv;
   readonly kind: "ask" | "review";
   readonly room?: CodexRoomServer & { readonly tools: ReadonlyArray<string> };
 }): ReadonlyArray<string> {
   return [
     ...CODEX_SIDE_ANSWER_APP_SERVER_ARGS,
+    ...codexShellArgs(input.environment),
     ...(input.kind === "review" ? ["-c", "project_doc_max_bytes=0"] : []),
     ...(input.room !== undefined ? codexRoomServerArgs(input.room) : []),
   ];
+}
+
+/**
+ * Codex loads a saved copy of the user's shell before each command, and that
+ * copy can set `ZDOTDIR` back to the user's own folder. Codex restores the
+ * variables its settings name after loading it, so this names ours.
+ */
+function codexShellArgs(environment: NodeJS.ProcessEnv | undefined): ReadonlyArray<string> {
+  const folder = environment && agentZshFolder(environment);
+  return folder === undefined
+    ? []
+    : ["-c", `shell_environment_policy.set.ZDOTDIR=${JSON.stringify(folder)}`];
 }
 
 /**

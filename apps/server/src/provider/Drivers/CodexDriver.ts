@@ -84,7 +84,7 @@ import {
   mergeProviderInstanceEnvironment,
   readEnvVar,
   refreshProviderInstanceEnvironment,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -584,7 +584,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       const continuationIdentity = codexContinuationIdentity(homeLayout, shadowHome);
       const sqliteHomePath = codexSqliteHomePath(homeLayout, shadowHome);
       const baseEnvironment = () =>
-        withNonInteractiveAgentGitEnv(withCodexSqliteHome(process.env, sqliteHomePath));
+        withAgentShellDefaults(withCodexSqliteHome(process.env, sqliteHomePath));
       const processEnv = mergeProviderInstanceEnvironment(environment, baseEnvironment());
       const stampIdentity = withInstanceIdentity({
         instanceId,

@@ -66,7 +66,7 @@ import { holdLaunchGate, makeLaunchGate } from "../managedRuntime/LaunchGate.ts"
 import {
   mergeProviderInstanceEnvironment,
   providerInstanceEnvironmentKey,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   type AntigravityRuntime,
@@ -175,7 +175,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       const fileSystem = yield* FileSystem.FileSystem;
       const mergedEnvironment = mergeProviderInstanceEnvironment(
         input.environment,
-        withNonInteractiveAgentGitEnv(),
+        withAgentShellDefaults(),
       );
       let currentBinaryPath = input.config.binaryPath.trim();
       let checkedCustomBinary: { readonly tag: string; readonly supported: boolean } | undefined;

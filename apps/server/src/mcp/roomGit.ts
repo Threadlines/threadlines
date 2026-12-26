@@ -48,7 +48,8 @@ const GIT_TIMEOUT_MS = 20_000;
 const GIT_MAX_OUTPUT_BYTES = 512 * 1024;
 const REVISION_MAX_LENGTH = 256;
 const PATH_MAX_LENGTH = 1_024;
-const SEARCH_MAX_LENGTH = 256;
+/** Room for a pattern of a few dozen names: agents look for many callers at once. */
+const SEARCH_MAX_LENGTH = 2_000;
 
 /**
  * Every command runs with these: no fsmonitor hook, no untracked cache writes,
@@ -118,6 +119,21 @@ function plausibleRevision(input: string): string | RoomGitError {
   return trimmed;
 }
 
+/** `a..b` or `a...b`, as git reads them: a missing side is HEAD. No revision has `..` in it. */
+function revisionRange(input: string | undefined) {
+  const parts = /^(.*?)(\.{2,3})(.*)$/s.exec(input?.trim() ?? "");
+  if (parts === null) return undefined;
+  const [, from = "", dots = "", to = ""] = parts;
+  return { from: from || "HEAD", dots, to: to || "HEAD" };
+}
+
+/** `rev:path`, a file or folder as it was at a revision. */
+function fileAtRevision(input: string | undefined) {
+  // A colon in braces is a time, as in `HEAD@{2026-12-20 10:00}`.
+  const parts = /^((?:[^:{]|\{[^}]*\})+):(.*)$/s.exec(input?.trim() ?? "");
+  return parts === null ? undefined : { revision: parts[1]!, path: parts[2]! };
+}
+
 /** Whether search text is safe to hand to `git log` or `git grep`. */
 function plausibleSearch(input: string): string | RoomGitError {
   if (
@@ -167,7 +183,10 @@ const clipOutput = (text: string, limit: number) =>
 export interface RoomDiffInput {
   readonly cwd: string;
   readonly view: RoomDiffView;
-  /** `diff`, `diff_stat`, `log`: from this revision to HEAD. `show`, `blame`: the revision. */
+  /**
+   * `diff`, `diff_stat`, `log`: from this revision to HEAD, or a range (`a..b`, `a...b`).
+   * `show`, `blame`: the revision; for `show` also `rev:path`.
+   */
   readonly base?: string | undefined;
   readonly path?: string | undefined;
   /**
@@ -262,6 +281,14 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
       return commit;
     });
 
+  /** Both ends of a range as commit ids, joined the way the agent wrote it. */
+  const resolveRange = (cwd: string, range: NonNullable<ReturnType<typeof revisionRange>>) =>
+    Effect.gen(function* () {
+      const base = yield* resolveCommit(cwd, range.from);
+      const head = yield* resolveCommit(cwd, range.to);
+      return { base, head, revisions: `${base}${range.dots}${head}` };
+    });
+
   const pathArgs = (path: string | undefined) =>
     Effect.gen(function* () {
       if (path === undefined) {
@@ -332,6 +359,19 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
             ]),
           );
         case "show": {
+          const file = fileAtRevision(input.base);
+          if (file !== undefined) {
+            const commit = yield* resolveCommit(input.cwd, file.revision);
+            const relative = /^\.?\/?$/.test(file.path) ? "" : repoRelativePath(file.path);
+            if (relative instanceof RoomGitError) {
+              return yield* Effect.fail(relative);
+            }
+            return clipped(
+              // `./`: relative to the checkout's folder, as every other path here is.
+              yield* run(input.cwd, "show", ["show", ...NO_CONVERSION, `${commit}:./${relative}`]),
+              { head: commit },
+            );
+          }
           const commit = yield* resolveCommit(input.cwd, input.base ?? "HEAD");
           return clipped(
             yield* run(input.cwd, "show", [
@@ -436,9 +476,13 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
           }
           const searchArgs =
             search !== undefined ? [input.regex === true ? `-G${search}` : `-S${search}`] : [];
-          const base =
-            input.base !== undefined ? yield* resolveCommit(input.cwd, input.base) : undefined;
-          const head = base !== undefined ? yield* resolveCommit(input.cwd, "HEAD") : undefined;
+          const range =
+            input.base !== undefined
+              ? yield* resolveRange(
+                  input.cwd,
+                  revisionRange(input.base) ?? { from: input.base, dots: "..", to: "HEAD" },
+                )
+              : undefined;
           return clipped(
             yield* run(input.cwd, "log", [
               "log",
@@ -448,25 +492,26 @@ export function makeRoomGit(git: Pick<GitVcsDriverShape, "execute" | "workingTre
               "--date=iso-strict",
               "--format=%H %ad %an%n    %s",
               ...searchArgs,
-              ...(base !== undefined && head !== undefined ? [`${base}..${head}`] : []),
+              ...(range !== undefined ? [range.revisions] : []),
               ...paths,
             ]),
-            base !== undefined && head !== undefined ? { base, head } : undefined,
+            range !== undefined ? { base: range.base, head: range.head } : undefined,
           );
         }
         case "diff":
         case "diff_stat": {
           const stat = input.view === "diff_stat" ? ["--stat=200"] : ["--patch"];
           if (input.base !== undefined) {
-            const base = yield* resolveCommit(input.cwd, input.base);
-            const head = yield* resolveCommit(input.cwd, "HEAD");
+            const { base, head, revisions } = yield* resolveRange(
+              input.cwd,
+              revisionRange(input.base) ?? { from: input.base, dots: "..", to: "HEAD" },
+            );
             return clipped(
               yield* run(input.cwd, input.view, [
                 "diff",
                 ...NO_CONVERSION,
                 ...stat,
-                base,
-                head,
+                revisions,
                 ...paths,
               ]),
               { base, head },

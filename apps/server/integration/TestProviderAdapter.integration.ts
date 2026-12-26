@@ -32,6 +32,8 @@ export interface TestTurnResponse {
   readonly mutateWorkspace?: (input: {
     readonly cwd: string;
     readonly turnCount: number;
+    /** What the agent was sent, notes in front included. */
+    readonly sent: string;
   }) => Effect.Effect<void, never>;
 }
 
@@ -349,7 +351,11 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
         }
 
         if (response.mutateWorkspace && state.session.cwd) {
-          yield* response.mutateWorkspace({ cwd: state.session.cwd!, turnCount });
+          yield* response.mutateWorkspace({
+            cwd: state.session.cwd!,
+            turnCount,
+            sent: input.input ?? "",
+          });
         }
 
         const userItem = {

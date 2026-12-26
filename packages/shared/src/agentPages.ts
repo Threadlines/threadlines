@@ -462,7 +462,7 @@ export const AGENT_PAGE_LAYOUT_GUIDE = [
   "The look is dense and flat: structure from type and spacing, quiet fills to group things, thin borders only where needed, shadows only on floating controls. Body text 13-14px, small headings, no hero sizes.",
   "If a box needs its own background (a mock of a specific screen, a demo stage that stands apart), give it at least 16px of padding and var(--radius) corners.",
   "Give charts fixed pixel heights rather than heights that scale with width.",
-  "Let content set the page's height. Viewport height units (vh, dvh, svh, lvh, vb, vmax) are rejected, and never use height:100% on html or body: the frame grows to fit the page.",
+  "Let content set the page's height, and never use height:100% on html or body: the frame grows to fit the page. An app's own vh heights are drawn for an 800px tall window.",
 ].join(" ");
 
 /** What a page can and cannot load, for the agent. */
@@ -474,20 +474,30 @@ export const AGENT_PAGE_NETWORK_GUIDE = [
 
 /**
  * Compact core rules placed directly in `show_page`'s description so agents
- * avoid black backgrounds, missing theme tokens, and runaway viewport heights
- * even before calling `preview_page({ guide: true })`.
+ * avoid black backgrounds and missing theme tokens even before calling `preview_page({ guide: true })`.
  */
 export const AGENT_PAGE_INLINE_RULES =
-  "HTML sits directly on the thread background (no outer card, background, border, or side padding; 8px html gutter is added). Use theme vars (--background, --foreground, --muted, --muted-foreground, --card, --border, --primary, --chart-1..6, --radius, --font-sans, --font-mono), never fixed dark backgrounds or vh/dvh/vmax units. Fluid widths (~832px desktop, ~300px phone).";
+  "HTML sits directly on the thread background (no outer card, background, border, or side padding; 8px html gutter is added). Use theme vars (--background, --foreground, --muted, --muted-foreground, --card, --border, --primary, --chart-1..6, --radius, --font-sans, --font-mono), never fixed dark backgrounds. Fluid widths (~832px desktop, ~300px phone).";
 
 // ---------------------------------------------------------------------------
-// HTML viewport-height unit check
+// Heights that follow the viewport
 
-// Check stylesheets, style attributes, and scripts (which may write either); skip comments whole.
+/**
+ * The window an app's `100vh` is drawn for. A page's frame grows to fit the
+ * page, so a height that follows the frame would make it grow again and again.
+ */
+export const AGENT_PAGE_WINDOW_HEIGHT = 800;
+
+// Change stylesheets, style attributes, and scripts (which may write either); skip comments whole.
 // Linear scanners consume unclosed comments, tags, or quotes through EOF without backtracking.
 const HTML_COMMENT_END = /--!?>/g;
-const HTML_SCRIPT_CLOSE = /<\/script\s*>/gi;
-const HTML_STYLE_CLOSE = /<\/style\s*>/gi;
+/** Elements whose content is text up to their closing tag, whatever tags it seems to have. */
+const HTML_TEXT_CLOSE: Readonly<Record<string, RegExp>> = {
+  script: /<\/script\s*>/gi,
+  style: /<\/style\s*>/gi,
+  textarea: /<\/textarea\s*>/gi,
+  title: /<\/title\s*>/gi,
+};
 const TAG_STYLE =
   /\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*))|=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)/gi;
 const SCRIPT_STYLE =
@@ -496,6 +506,7 @@ const SCRIPT_STYLE =
 // Lookbehind skips base64 runs and class identifiers such as `.h-100vh`.
 const VIEWPORT_HEIGHT_UNIT =
   /(?<![\w.+/\\-])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[sld]?v(?:h|b|max)(?![\w-])/i;
+const VIEWPORT_HEIGHT_UNITS = new RegExp(VIEWPORT_HEIGHT_UNIT.source, "gi");
 // In CSS, skip escapes, unquoted url(), comments, and strings (such as `content:"100vh"`).
 const CSS_VIEWPORT_HEIGHT_UNIT = new RegExp(
   String.raw`\\[\s\S]|url\((?!\s*["'])[^)]*\)?|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*'?|(${VIEWPORT_HEIGHT_UNIT.source})`,
@@ -537,33 +548,54 @@ function findHtmlTagEnd(html: string, start: number): number {
   return html.length;
 }
 
-const findViewportHeightInCss = (css: string): string | undefined => {
-  for (const [, found] of css.matchAll(CSS_VIEWPORT_HEIGHT_UNIT)) {
-    if (found !== undefined) return found;
-  }
-  return undefined;
-};
+/** `50vh` as pixels of the window; `vmax` as `vw`, the longer side of a wide one. */
+const settledLength = (length: string): string =>
+  /max$/i.test(length)
+    ? length.replace(/[sld]?vmax$/i, "vw")
+    : `${Math.round(Number.parseFloat(length) * AGENT_PAGE_WINDOW_HEIGHT) / 100}px`;
 
-const findViewportHeightInSource = (source: string, pattern: RegExp): string | undefined => {
-  for (const [, ...captures] of source.matchAll(pattern)) {
-    for (const css of captures) {
-      const found = css === undefined ? undefined : VIEWPORT_HEIGHT_UNIT.exec(css)?.[0];
-      if (found !== undefined) return found;
-    }
-  }
-  return undefined;
-};
+const settleCss = (css: string): string =>
+  css.replace(CSS_VIEWPORT_HEIGHT_UNIT, (whole, length: string | undefined) =>
+    length === undefined ? whole : settledLength(length),
+  );
+
+/** Changes only what `pattern` captured; a match without a capture is skipped text. */
+const settleSource = (source: string, pattern: RegExp, settle: (css: string) => string): string =>
+  source.replace(pattern, (whole: string, ...found: ReadonlyArray<unknown>) => {
+    const css = found.slice(0, -2).find((capture) => typeof capture === "string") as
+      | string
+      | undefined;
+    if (css === undefined) return whole;
+    // Every pattern ends with its capture and what closes it.
+    const start = whole.lastIndexOf(css);
+    return whole.slice(0, start) + settle(css) + whole.slice(start + css.length);
+  });
 
 /**
- * Returns the first viewport-height CSS length (`100vh`, `50dvh`, `100vmax`,
- * etc.) found in an HTML page's stylesheets, inline style attributes, or
- * script-authored style blocks, or undefined when none is present.
+ * CSS inside a script's strings. Their quotes aren't the CSS's own, so nothing
+ * is skipped: a height that still followed the frame would be worse.
  */
-export function findViewportHeightUnit(html: string): string | undefined {
+const settleScriptCss = (css: string): string => css.replace(VIEWPORT_HEIGHT_UNITS, settledLength);
+
+/**
+ * An HTML page with its viewport heights (`100vh`, `50dvh`, `100vmax`) set to
+ * fixed ones, in its stylesheets, inline styles and the styles its scripts
+ * write. Everything else, prose about `100vh` included, stays as written.
+ */
+export function settleViewportHeights(html: string): string {
+  let settled = "";
+  let copied = 0;
+  const change = (start: number, end: number, settle: (part: string) => string) => {
+    const part = html.slice(start, end);
+    const changed = settle(part);
+    if (changed === part) return;
+    settled += html.slice(copied, start) + changed;
+    copied = end;
+  };
   let index = 0;
   while (index < html.length) {
     const lt = html.indexOf("<", index);
-    if (lt === -1) return undefined;
+    if (lt === -1) break;
     if (html.startsWith("<!--", lt)) {
       index = findHtmlCommentEnd(html, lt);
       continue;
@@ -580,27 +612,26 @@ export function findViewportHeightUnit(html: string): string | undefined {
     }
     const tagName = html.slice(lt + 1, nameEnd).toLowerCase();
     const tagEnd = findHtmlTagEnd(html, nameEnd);
-    const tagAttrs = html.slice(nameEnd, tagEnd);
-    const inTag = findViewportHeightInSource(tagAttrs, TAG_STYLE);
-    if (inTag !== undefined) return inTag;
+    change(nameEnd, tagEnd, (attributes) => settleSource(attributes, TAG_STYLE, settleCss));
     const bodyStart = tagEnd < html.length ? tagEnd + 1 : html.length;
-    if (tagName === "script" || tagName === "style") {
-      const closePattern = tagName === "script" ? HTML_SCRIPT_CLOSE : HTML_STYLE_CLOSE;
+    const closePattern = Object.hasOwn(HTML_TEXT_CLOSE, tagName)
+      ? HTML_TEXT_CLOSE[tagName]
+      : undefined;
+    if (closePattern !== undefined) {
       closePattern.lastIndex = bodyStart;
       const closeMatch = closePattern.exec(html);
       const bodyEnd = closeMatch ? closeMatch.index : html.length;
-      const body = html.slice(bodyStart, bodyEnd);
-      const found =
-        tagName === "script"
-          ? findViewportHeightInSource(body, SCRIPT_STYLE)
-          : findViewportHeightInCss(body);
-      if (found !== undefined) return found;
+      if (tagName === "script") {
+        change(bodyStart, bodyEnd, (body) => settleSource(body, SCRIPT_STYLE, settleScriptCss));
+      } else if (tagName === "style") {
+        change(bodyStart, bodyEnd, settleCss);
+      }
       index = closeMatch ? closeMatch.index + closeMatch[0].length : html.length;
       continue;
     }
     index = bodyStart;
   }
-  return undefined;
+  return settled + html.slice(copied);
 }
 
 /** Full authoring guide returned by `preview_page({ guide: true })`. */

@@ -173,6 +173,7 @@ import { ProviderRegistryLive } from "./provider/Layers/ProviderRegistry.ts";
 import { OutsideWorkLookupLive } from "./orchestration/Layers/OutsideWorkLookupLive.ts";
 import { AgentGitGuardLookupLive } from "./orchestration/Layers/AgentGitGuardLookupLive.ts";
 import { agentGitGuardRouteLayer } from "./provider/agentGitGuardRoute.ts";
+import { agentZsh } from "./provider/agentZsh.ts";
 import { ServerSettingsLive } from "./serverSettings.ts";
 import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "./project/Layers/RepositoryIdentityResolver.ts";
@@ -1158,6 +1159,8 @@ export const makeServerLayer = Layer.unwrap(
     yield* compactDatabaseAtStart(config);
 
     fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
+    // Before the providers are built: each works out its environment once.
+    yield* agentZsh.provide(config.stateDir);
 
     const httpListeningLayer = Layer.effectDiscard(
       Effect.gen(function* () {

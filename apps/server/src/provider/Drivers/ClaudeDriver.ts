@@ -85,7 +85,7 @@ import { readProviderStatusCache, resolveProviderStatusCachePath } from "../prov
 import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import { enrichProviderSnapshotWithVersionAdvisory } from "../providerMaintenance.ts";
 import { throwawayClaudeSpawnViolation } from "../claudeThrowawayIsolation.ts";
@@ -427,8 +427,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       const eventLoggers = yield* ProviderEventLoggers;
       const serverConfig = yield* ServerConfig;
       const serverSettings = yield* ServerSettingsService;
-      const baseEnvironment = () =>
-        withNonInteractiveAgentGitEnv(claudeInstanceBaseEnvironment(config));
+      const baseEnvironment = () => withAgentShellDefaults(claudeInstanceBaseEnvironment(config));
       const processEnv = mergeProviderInstanceEnvironment(environment, baseEnvironment());
       const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
         driverKind: DRIVER_KIND,
