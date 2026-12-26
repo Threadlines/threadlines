@@ -742,15 +742,13 @@ function lexShell(text: string, dialect: ShellDialect): LexResult {
 
     if (char === "\n") {
       // A newline right after `|` continues the pipeline onto the next line.
-      if (
-        !(
-          lastEndedWithPipe &&
-          !inWord &&
-          words.length === 0 &&
-          redirects.length === 0 &&
-          pendingRedirect === null
-        )
-      ) {
+      if (!(
+        lastEndedWithPipe &&
+        !inWord &&
+        words.length === 0 &&
+        redirects.length === 0 &&
+        pendingRedirect === null
+      )) {
         finishCommand("list");
       }
       index += 1;
