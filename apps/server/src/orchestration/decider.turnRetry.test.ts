@@ -17,6 +17,7 @@ import {
   ThreadMoveRequestId,
   ThreadParticipantId,
   TurnId,
+  VerificationRunId,
   type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationQueuedFollowUp,
@@ -1277,6 +1278,9 @@ describe("decider continue at reset", () => {
           : provider,
       ),
     };
+    const waitingPicture = waiting("waiting", original, { attachments: [picture] });
+    /** As a steer that missed its turn waits. */
+    const { modelSelection: _own, ...waitingWithoutPick } = waitingPicture;
 
     describe("whose model takes no pictures", () => {
       const { messages } = makeThread();
@@ -1302,14 +1306,8 @@ describe("decider continue at reset", () => {
             }),
           ),
         );
-      const holdingWaiting = (modelSelection: ModelSelection) =>
-        makeReadModel(
-          typed(
-            makeThread({
-              queuedFollowUps: [waiting("waiting", modelSelection, { attachments: [picture] })],
-            }),
-          ),
-        );
+      const holding = (queued: OrchestrationQueuedFollowUp) =>
+        makeReadModel(typed(makeThread({ queuedFollowUps: [queued] })));
 
       it("takes no send with a picture", async () => {
         const message = { ...send.message, attachments: [picture] };
@@ -1319,14 +1317,21 @@ describe("decider continue at reset", () => {
         await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
       });
 
-      it("takes no send while a picture waits to go along", async () => {
-        const sent = run(holdingWaiting(original), send, wordsOnly);
+      it.each([
+        { waits: "for the account the chat leaves", queued: waitingPicture },
+        { waits: "with no pick of its own", queued: waitingWithoutPick },
+      ])("takes no send while a picture waits $waits", async ({ queued }) => {
+        const sent = run(holding(queued), send, wordsOnly);
 
         await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
       });
 
       it("takes a send while a picture waits for another provider", async () => {
-        const { events } = await run(holdingWaiting(opencode), send, wordsOnly);
+        const { events } = await run(
+          holding({ ...waitingPicture, modelSelection: opencode }),
+          send,
+          wordsOnly,
+        );
 
         expect(startOf(events)).toMatchObject({ modelSelection: backup });
       });
@@ -1356,24 +1361,61 @@ describe("decider continue at reset", () => {
         expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
       });
 
+      const report = {
+        fromThread: {
+          threadId: ThreadId.make("child"),
+          requestId: ChildRequestId.make("request"),
+          kind: "report" as const,
+        },
+      };
+      /** A turn Threadlines starts by itself. */
+      const { composer: _composer, ...unasked } = send;
+
+      it("takes no continue of a picture's turn while a child thread's report waits", async () => {
+        const [chat] = chatWith(withPicture, report).threads;
+        const queuedFollowUps = [waiting("later-0", original, report)];
+
+        const continued = run(
+          makeReadModel({ ...chat!, queuedFollowUps }),
+          { ...unasked, trigger: "serverRestart" },
+          wordsOnly,
+        );
+
+        await expect(continued).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      const failedCheck = {
+        runId: VerificationRunId.make("check"),
+        turnId: null,
+        rootTurnId: null,
+        scriptId: "test",
+        scriptName: "Test",
+        command: "npm test",
+        trigger: "auto" as const,
+        status: "failed" as const,
+        attempt: 0,
+        maxRetries: 1,
+        startedAt: now,
+        willRetry: true,
+        retryMessageId: send.message.messageId,
+      };
+
       it.each([
         { turn: "a check's retry", start: { trigger: "verificationRetry" as const } },
         {
-          turn: "a child thread's report",
-          start: {
-            fromThread: {
-              threadId: ThreadId.make("child"),
-              requestId: ChildRequestId.make("request"),
-              kind: "report" as const,
-            },
-          },
+          turn: "another thread's request",
+          start: { fromThread: { ...report.fromThread, kind: "request" as const } },
         },
-      ])("takes $turn at the limit, though an earlier message had a picture", async ({ start }) => {
-        const chat = chatWith(withPicture, start);
+      ])("takes $turn, though an earlier message had a picture", async ({ start }) => {
+        const [thread] = chatWith(withPicture).threads;
+        const chat = makeReadModel({
+          ...thread!,
+          verification: { paused: false, runs: [failedCheck] },
+        });
 
-        const { session } = await run(chat, limitHit(false), wordsOnly);
+        const { events } = await run(chat, { ...unasked, ...start }, wordsOnly);
 
-        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
       });
     });
 
@@ -2001,14 +2043,30 @@ describe("decider continue at reset", () => {
         await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
       });
 
-      it("refuses Retry of a picture once the backup's model takes none", async () => {
-        const message = { ...movedBySend.message, attachments: [picture] };
-        const moved = await run(existing, { ...movedBySend, message }, withBackup());
+      it.each([
+        { came: "with the message", attachments: [picture], queuedFollowUps: [] },
+        {
+          came: "with a message that waits for the account the chat left",
+          attachments: [],
+          queuedFollowUps: [waitingPicture],
+        },
+        {
+          came: "with a waiting message that has no pick",
+          attachments: [],
+          queuedFollowUps: [waitingWithoutPick],
+        },
+      ])(
+        "refuses Retry once the backup's model takes no pictures and one came $came",
+        async ({ attachments, queuedFollowUps }) => {
+          const message = { ...movedBySend.message, attachments };
+          const chat = makeReadModel(typed(makeThread({ queuedFollowUps })));
+          const moved = await run(chat, { ...movedBySend, message }, withBackup());
 
-        const retried = run(started(moved, refusedStart), retry, wordsOnly);
+          const retried = run(started(moved, refusedStart), retry, wordsOnly);
 
-        await expect(retried).rejects.toThrow("backup");
-      });
+          await expect(retried).rejects.toThrow("backup");
+        },
+      );
 
       it("asks for a fresh reading when Retry finds a capped backup's reading old", async () => {
         const failed = started(await sendMoves(), refusedStart);
@@ -2133,6 +2191,19 @@ describe("decider continue at reset", () => {
           automaticSwitchFrom: primary,
           automaticSwitchFromModel: original,
         });
+      });
+
+      it("goes on with new words after a picture its model no longer takes", async () => {
+        const message = { ...movedBySend.message, attachments: [picture] };
+        const moved = await run(existing, { ...movedBySend, message }, withBackup());
+
+        const sent = await run(
+          started(moved, refusedStart),
+          { ...next, modelSelection: backup },
+          wordsOnly,
+        );
+
+        expect(startOf(sent.events)).toMatchObject({ modelSelection: backup });
       });
 
       it.each([

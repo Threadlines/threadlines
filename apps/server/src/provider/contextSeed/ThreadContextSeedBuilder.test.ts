@@ -205,7 +205,17 @@ describe("hasRecap", () => {
       parts: { activities: [{ ...step, kind: "setup-script.finished", tone: "info" }] },
       expected: false,
     },
+    {
+      holds: "a step the recap leaves out",
+      parts: { activities: [{ ...step, summary: "Run manage_task" }] },
+      expected: false,
+    },
     { holds: "a plan awaiting a decision", parts: { proposedPlans: [plan] }, expected: true },
+    {
+      holds: "a plan already dismissed",
+      parts: { proposedPlans: [{ ...plan, dismissedAt: createdAt }] },
+      expected: false,
+    },
   ])("is $expected for a chat with $holds", ({ parts, expected }) => {
     expect(hasRecap(chat(parts), "current")).toBe(expected);
   });

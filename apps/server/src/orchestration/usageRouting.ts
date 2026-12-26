@@ -419,7 +419,7 @@ export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
         ...snapshot,
         current: leaves.instanceId,
         runtimeMode: thread.runtimeMode,
-        withPicture: answersPicture(thread, start),
+        withPicture: movesPicture(thread, start, returnWaiting(thread, backup.instanceId)),
       },
       backup,
     )
@@ -503,8 +503,13 @@ function hasPicture({ attachments = [] }: Pick<OrchestrationMessage, "attachment
   return attachments.some(({ type }) => type === "image");
 }
 
+/** A turn about to start, from its command or from the message it is for. */
+type AskedTurn = Pick<TurnStart, "trigger"> & {
+  readonly message: Pick<OrchestrationMessage, "attachments">;
+};
+
 /** Whether the turn to answer came with a picture: the one `start` asks for, or else the chat's latest. */
-export function answersPicture(thread: OrchestrationThread, start?: TurnStart): boolean {
+function answersPicture(thread: OrchestrationThread, start?: AskedTurn): boolean {
   if (start && !continuesEarlierTurn(start)) return hasPicture(start.message);
   const sent = thread.messages.filter(
     (message) =>
@@ -519,6 +524,22 @@ export function answersPicture(thread: OrchestrationThread, start?: TurnStart): 
     (message) => !isTurnAside(message) && !continuesEarlierTurn(message),
   );
   return sent.slice(Math.max(opening, 0)).some(hasPicture);
+}
+
+/** Whether a move takes a picture to the backup: in its message, or in a waiting one that goes `along`. */
+export function movesPicture(
+  thread: OrchestrationThread,
+  start: AskedTurn | undefined,
+  along: readonly OrchestrationQueuedFollowUp[],
+): boolean {
+  // An agent's message goes out on the chat's model, and so does a steer that missed its turn.
+  const onChatsModel = (thread.queuedFollowUps ?? []).filter(
+    (queued) =>
+      queued.participantId == null &&
+      queued.scheduledTaskId === undefined &&
+      (queued.modelSelection === undefined || isAgentOrigin(queued)),
+  );
+  return answersPicture(thread, start) || [...along, ...onChatsModel].some(hasPicture);
 }
 
 function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boolean {
@@ -842,11 +863,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
             ...snapshot,
             current: selection.instanceId,
             runtimeMode: subject.runtimeMode,
-            withPicture:
-              answersPicture(thread, start) ||
-              pickedWaiting(thread).some(
-                (queued) => hasPicture(queued) && goesAlong(snapshot, selection.instanceId, queued),
+            withPicture: movesPicture(
+              thread,
+              start,
+              pickedWaiting(thread).filter((queued) =>
+                goesAlong(snapshot, selection.instanceId, queued),
               ),
+            ),
             ...(used ? { excluded: used } : {}),
           })
         : null;

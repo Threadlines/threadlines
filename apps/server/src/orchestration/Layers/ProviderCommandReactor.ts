@@ -216,9 +216,10 @@ import {
 } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
 import {
-  answersPicture,
   attemptedLogins,
   awaitingUsageProbe,
+  movesPicture,
+  returnWaiting,
   STARTUP_PROBE_GRACE_NS,
   unusedBackup,
   usageBinding,
@@ -5222,7 +5223,7 @@ const make = Effect.gen(function* () {
     binding: UsageRoute["binding"],
     selection: ModelSelection | undefined,
     runtimeMode: RuntimeMode,
-    thread: OrchestrationThread,
+    withPicture: boolean,
   ) {
     if (!binding || !selection || Option.isNone(providerRegistry)) return false;
     const sourceId = binding.sourceInstanceId;
@@ -5241,7 +5242,7 @@ const make = Effect.gen(function* () {
             providers,
             current: sourceId,
             runtimeMode,
-            withPicture: answersPicture(thread),
+            withPicture,
             nowMs: yield* Clock.currentTimeMillis,
           },
           selection,
@@ -6528,7 +6529,11 @@ const make = Effect.gen(function* () {
             event.payload.usageBinding,
             turnRequest.modelSelection,
             preparedTurn.sendTurnRequest.runtimeMode,
-            thread,
+            movesPicture(
+              thread,
+              { trigger: message.trigger, message },
+              returnWaiting(thread, turnRequest.modelSelection?.instanceId),
+            ),
           ))
         ) {
           yield* checkpointHandover.dropPreTurn(event.payload.threadId);

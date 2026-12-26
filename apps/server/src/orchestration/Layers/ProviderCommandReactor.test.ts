@@ -6081,10 +6081,10 @@ describe("ProviderCommandReactor", () => {
         await harness.drain();
       };
       /** Leaves the chat on its own account with nothing running. */
-      const settle = (harness: Harness) =>
+      const settle = (harness: Harness, after = "the first turn") =>
         dispatch(harness, {
           type: "thread.session.set",
-          commandId: CommandId.make("settled"),
+          commandId: CommandId.make(`settled after ${after}`),
           threadId,
           session: {
             threadId,
@@ -6192,25 +6192,83 @@ describe("ProviderCommandReactor", () => {
         expect((await projectedSession(harness))?.lastError).toContain("recap");
       });
 
-      it("keeps a picture from a backup whose model stops taking them during startup", async () => {
-        const providers = [reading(primary, 100), backupReading()];
+      const wordsOnlyBackup = () => {
+        const provider = backupReading();
+        const capabilities = { inputModalities: ["text" as const] };
+        return { ...provider, models: [{ ...provider.models[0]!, capabilities }] };
+      };
+      /** The chat's account runs out after `before`, and the backup's model takes no pictures once it starts. */
+      const outAfter = async (before: (harness: Harness) => Promise<unknown>) => {
+        const providers = [reading(primary), backupReading()];
         const harness = await createHarness({
           serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
           getProviders: () => providers,
         });
+        await before(harness);
+        providers[0] = reading(primary, 100);
+        harness.startSession.mockClear();
+        harness.sendTurn.mockClear();
         const start = harness.startSession.getMockImplementation()!;
         harness.startSession.mockImplementationOnce((key, input) => {
-          const [model] = providers[1]!.models;
-          const capabilities = { inputModalities: ["text" as const] };
-          providers[1] = { ...providers[1]!, models: [{ ...model!, capabilities }] };
+          providers[1] = wordsOnlyBackup();
           return start(key, input);
         });
-
+        return harness;
+      };
+      const pictureTurn = async (harness: Harness) => {
         await sendPicture(harness);
+        await settle(harness, "the picture");
+      };
 
-        expect(harness.startSession).toHaveBeenCalledOnce();
-        expect(harness.sendTurn).not.toHaveBeenCalled();
-        expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+      it.each<{
+        readonly sends: string;
+        readonly before: (harness: Harness) => Promise<unknown>;
+        readonly send: (harness: Harness) => Promise<unknown>;
+      }>([
+        { sends: "a picture", before: async () => {}, send: sendPicture },
+        {
+          sends: "a continue of a picture's turn",
+          before: pictureTurn,
+          send: (harness) =>
+            startTurn(harness, "Continue where you left off.", { trigger: "serverRestart" }),
+        },
+      ])(
+        "keeps $sends from a backup whose model stops taking them during startup",
+        async ({ before, send }) => {
+          const harness = await outAfter(before);
+
+          await send(harness);
+          await harness.drain();
+
+          expect(harness.startSession).toHaveBeenCalledOnce();
+          expect(harness.sendTurn).not.toHaveBeenCalled();
+          expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+        },
+      );
+
+      it("sends waiting words that a picture went ahead of", async () => {
+        const words = asMessageId("user-message-waiting words");
+        const harness = await outAfter(async (chat) => {
+          // The chat lists the words first, as it does for an agent's message that waited.
+          await startTurn(chat, "waiting words");
+          await chat.drain();
+          await settle(chat);
+          await pictureTurn(chat);
+        });
+
+        await dispatch(harness, {
+          type: "thread.turn.start",
+          commandId: CommandId.make("send-the-waiting-words"),
+          threadId,
+          message: { messageId: words, role: "user", text: "waiting words", attachments: [] },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        });
+        await harness.drain();
+
+        expect(harness.sendTurn).toHaveBeenCalledOnce();
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
       });
     });
 
