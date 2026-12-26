@@ -266,58 +266,58 @@ export const readWorktreeOriginMarker = (
     }
   });
 
+/** Admin directories read at once; each is a few small files. */
+const WORKTREE_ADMIN_READ_CONCURRENCY = 32;
+
+async function readWorktreeAdminEntry(adminDir: string): Promise<ManagedWorktreeAdminEntry | null> {
+  let gitdirContent: string;
+  try {
+    gitdirContent = (await NodeFs.readFile(NodePath.join(adminDir, "gitdir"), "utf8")).trim();
+  } catch {
+    return null;
+  }
+  if (!gitdirContent) {
+    return null;
+  }
+  const dotGitPath = NodePath.isAbsolute(gitdirContent)
+    ? gitdirContent
+    : NodePath.resolve(adminDir, gitdirContent);
+  const worktreePath = NodePath.dirname(dotGitPath);
+  const [realWorktreePath, origin] = await Promise.all([
+    NodeFs.realpath(worktreePath).catch(() => worktreePath),
+    NodeFs.readFile(NodePath.join(adminDir, WORKTREE_ORIGIN_FILENAME), "utf8").then(
+      parseWorktreeOriginMarker,
+      () => null,
+    ),
+  ]);
+  return { worktreePath, realWorktreePath, adminDir, origin };
+}
+
 /**
  * Scan `<gitCommonDir>/worktrees/<name>` once to map every registered linked
  * worktree (including folders deleted out of band) to its per-worktree admin
  * directory and optional `threadlines-origin.json` marker.
+ *
+ * Reads many at once: every file read waits for a turn of the event loop, so on
+ * a busy server a few hundred worktrees one after another took 20 seconds.
  */
 export const loadWorktreeAdminEntries = (
   gitCommonDir: string,
-): Effect.Effect<ReadonlyArray<ManagedWorktreeAdminEntry>> =>
-  Effect.promise(async () => {
-    const worktreesAdminRoot = NodePath.join(gitCommonDir, "worktrees");
-    let dirEntries: Array<string>;
-    try {
-      dirEntries = await NodeFs.readdir(worktreesAdminRoot);
-    } catch {
-      return [];
-    }
-    const results: ManagedWorktreeAdminEntry[] = [];
-    for (const name of dirEntries) {
-      const adminDir = NodePath.join(worktreesAdminRoot, name);
-      let gitdirContent: string;
-      try {
-        gitdirContent = (await NodeFs.readFile(NodePath.join(adminDir, "gitdir"), "utf8")).trim();
-      } catch {
-        continue;
-      }
-      if (!gitdirContent) {
-        continue;
-      }
-      const dotGitPath = NodePath.isAbsolute(gitdirContent)
-        ? gitdirContent
-        : NodePath.resolve(adminDir, gitdirContent);
-      const worktreePath = NodePath.dirname(dotGitPath);
-      const realWorktreePath = await NodeFs.realpath(worktreePath).catch(() => worktreePath);
-      let origin: WorktreeOriginMarker | null = null;
-      try {
-        const rawOrigin = await NodeFs.readFile(
-          NodePath.join(adminDir, WORKTREE_ORIGIN_FILENAME),
-          "utf8",
-        );
-        origin = parseWorktreeOriginMarker(rawOrigin);
-      } catch {
-        origin = null;
-      }
-      results.push({
-        worktreePath,
-        realWorktreePath,
-        adminDir,
-        origin,
-      });
-    }
-    return results;
-  });
+): Effect.Effect<ReadonlyArray<ManagedWorktreeAdminEntry>> => {
+  const worktreesAdminRoot = NodePath.join(gitCommonDir, "worktrees");
+  return Effect.promise(() =>
+    NodeFs.readdir(worktreesAdminRoot).catch((): Array<string> => []),
+  ).pipe(
+    Effect.flatMap(
+      Effect.forEach(
+        (name) =>
+          Effect.promise(() => readWorktreeAdminEntry(NodePath.join(worktreesAdminRoot, name))),
+        { concurrency: WORKTREE_ADMIN_READ_CONCURRENCY },
+      ),
+    ),
+    Effect.map((entries) => entries.filter((entry) => entry !== null)),
+  );
+};
 
 export function findWorktreeAdminEntry(
   entries: ReadonlyArray<ManagedWorktreeAdminEntry>,
