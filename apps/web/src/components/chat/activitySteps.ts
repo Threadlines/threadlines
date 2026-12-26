@@ -535,7 +535,11 @@ const BROWSER_TOOL_PHRASES: Readonly<Record<string, Phrase>> = {
  * when the provider passed its arguments along. Asks, reviews and hand-offs
  * stay in view; looking around the room folds into the tallies.
  */
-function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
+function roomToolDraft(
+  tool: string,
+  agent: string | null,
+  call: ResolvedMcpCall,
+): StepDraft | null {
   const who = agent ?? "another agent";
   const notable = (wording: Phrase, icon: ActivityIcon = "agent"): StepDraft => ({
     routine: false,
@@ -551,6 +555,13 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
     liveLabel: wording.live,
   });
   switch (tool) {
+    case "pr_watch":
+      return notable(
+        textArgument(call, "until") === "cancel"
+          ? phrase("Stopped watching a pull request", "Stopping a pull request watch")
+          : phrase("Watched a pull request", "Watching a pull request"),
+        "clock",
+      );
     case "room_ask":
       return notable(phrase(`Asked ${who}`, `Asking ${who}`));
     case "room_review":
@@ -980,7 +991,7 @@ export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
  *  `{"agent":"GPT-6-Astra 2",…}`). */
 function textArgument(
   call: Pick<ResolvedMcpCall, "args" | "structuredArgs">,
-  key: "agent" | "search" | "view",
+  key: "agent" | "search" | "view" | "until",
 ): string | null {
   const structured = isRecord(call.structuredArgs) ? call.structuredArgs[key] : undefined;
   if (typeof structured === "string") {
@@ -1235,7 +1246,7 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
         detail: { call: callText },
       };
     }
-    const room = roomToolDraft(tool, roomToolAgent(call, options.roomAgentNames));
+    const room = roomToolDraft(tool, roomToolAgent(call, options.roomAgentNames), call);
     if (room) {
       return {
         ...room,

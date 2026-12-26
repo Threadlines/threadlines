@@ -2768,6 +2768,7 @@ const make = Effect.gen(function* () {
         // Threadlines': without them, the chat here would show it as the user's.
         ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
         ...(message.afterMove === true ? { afterMove: true as const } : {}),
+        ...(message.pullRequestWatch === true ? { pullRequestWatch: true as const } : {}),
         // Never reached the agent there: no history here may carry it either.
         ...(message.notSent === true ? { notSent: true as const } : {}),
         // A room's (remapped below): who it was to or from, and its request.

@@ -1658,6 +1658,8 @@ export const OrchestrationMessage = Schema.Struct({
    * closed list older clients decode; an older client shows it as the user's.
    */
   afterMove: Schema.optional(Schema.Literal(true)),
+  /** Threadlines sent this result to the agent. Older clients decode a closed list of triggers. */
+  pullRequestWatch: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -4890,6 +4892,18 @@ export const ThreadTurnStartCommand = Schema.Struct({
   sentFrom: Schema.optional(MessageSentFrom),
   /** See MessageTrigger. A client can only name `accountSwitch`. */
   trigger: Schema.optional(MessageTrigger),
+  /** Server only. The turn consumes this watch in the same transaction as its message. */
+  pullRequestWatchId: Schema.optional(TrimmedNonEmptyString),
+  /** Server only. An auto-fix turn also answers a watch for the same failure. */
+  pullRequestFailure: Schema.optional(
+    Schema.Struct({
+      number: PositiveInt,
+      headSha: TrimmedNonEmptyString,
+      checks: Schema.Boolean,
+      required: Schema.Boolean,
+      queueExitId: Schema.NullOr(Schema.String),
+    }),
+  ),
   /** Server only, with the `serverRestart` trigger: the turn this one picks back up. */
   continuesTurn: Schema.optional(RestartedTurn),
   /** Server only: a scheduled or event task's run sent it (see ThreadTurnStartRequestedPayload). */
@@ -6919,6 +6933,7 @@ export const ThreadImportMessage = Schema.Struct({
    * the message as the user's.
    */
   afterMove: Schema.optional(Schema.Literal(true)),
+  pullRequestWatch: Schema.optional(Schema.Literal(true)),
   /** It never reached the agent there (OrchestrationMessage.notSent). */
   notSent: Schema.optional(Schema.Literal(true)),
   /**
@@ -8154,6 +8169,7 @@ export const ThreadMessageSentPayload = Schema.Struct({
   requestError: Schema.optional(TrimmedNonEmptyString),
   /** See OrchestrationMessage.afterMove. */
   afterMove: Schema.optional(Schema.Literal(true)),
+  pullRequestWatch: Schema.optional(Schema.Literal(true)),
   /** Missing means legacy behavior for events written before assistant
    * segments carried an explicit turn-settlement decision. */
   completesTurn: Schema.optional(Schema.Boolean),

@@ -50,6 +50,7 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
+import { cancelWatchesForEvent, claimPullRequestWatch } from "../pullRequestWatchStore.ts";
 import { decideOrchestrationCommand, findRetryTargetMessage } from "../decider.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
 import { checkoutOf } from "../threadMoveDecisions.ts";
@@ -822,10 +823,23 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               const committedEvents: OrchestrationEvent[] = [];
               let nextCommandReadModel = commandReadModel;
 
+              const command = envelope.command;
+              if (
+                command.type === "thread.turn.start" &&
+                (command.pullRequestWatchId || command.pullRequestFailure)
+              ) {
+                yield* claimPullRequestWatch(
+                  sql,
+                  command,
+                  commandReadModel.threads.find((t) => t.id === command.threadId),
+                );
+              }
               for (const nextEvent of eventBases) {
                 const savedEvent = yield* eventStore.append(nextEvent);
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 yield* projectionPipeline.projectEvent(savedEvent);
+                const cancellation = cancelWatchesForEvent(sql, savedEvent, command);
+                if (cancellation) yield* cancellation;
                 committedEvents.push(savedEvent);
               }
 

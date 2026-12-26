@@ -156,6 +156,7 @@ import {
 } from "./orchestration/Errors.ts";
 import { firstSendWorktreeBranch } from "./orchestration/childRequestIds.ts";
 import { choiceActivityId } from "./orchestration/userInput.ts";
+import { PullRequestAutomationWatcher } from "./orchestration/Services/PullRequestAutomationWatcher.ts";
 import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
@@ -1158,6 +1159,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
             ...options?.layers?.sourceControlRepositoryService,
           }),
+          Layer.mock(PullRequestAutomationWatcher)({}),
           Layer.mock(PullRequestService)({ ...options?.layers?.pullRequests }),
           Layer.mock(CheckReceipts)({}),
           Layer.mock(WorktreePorts)({}),

@@ -104,6 +104,9 @@ import { SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { makeAlertAssistantsToolHandler } from "./alertAssistantsToolHandlers.ts";
 import { AlertAssistantsToolkit } from "./alertAssistantsTools.ts";
 import { makeProjectNoteToolHandlers } from "./projectNoteToolHandlers.ts";
+import { makePullRequestWatchHandler, PullRequestWatchToolkit } from "./pullRequestWatchTools.ts";
+import { PullRequestAutomationWatcher } from "../orchestration/Services/PullRequestAutomationWatcher.ts";
+import { readThreadState } from "../orchestration/threadState.ts";
 import { ProjectNoteToolkit } from "./projectNoteTools.ts";
 import { AssistantAlerts } from "../assistants/AssistantAlerts.ts";
 import { makeScheduleToolHandlers } from "./scheduleToolHandlers.ts";
@@ -123,6 +126,7 @@ export const RoomEndpointToolkit = Toolkit.merge(
   SecretRequestToolkit,
   AlertAssistantsToolkit,
   ProjectNoteToolkit,
+  PullRequestWatchToolkit,
 );
 
 type RoomEndpointToolName = keyof typeof RoomEndpointToolkit.tools;
@@ -183,6 +187,7 @@ const ROOM_TOOL_REACH = {
   // Leaves a note other threads may read: refused while outside work limits
   // the caller.
   project_note_write: "changes",
+  pr_watch: "changes",
 } as const satisfies Record<
   Exclude<RoomEndpointToolName, typeof GUIDE_TOOL_NAME>,
   "own" | "project" | "changes"
@@ -204,6 +209,7 @@ export function roomInstructionsFor(
 ): string {
   const groups: Array<string> = [];
   if (listed.has(GUIDE_TOOL_NAME)) groups.push("app guide");
+  if (listed.has("pr_watch")) groups.push("GitHub PR watches (pr_watch)");
   if (listed.has(CHOICE_TOOL_NAME)) groups.push("choice and typed-answer questions");
   if (listed.has(SETTINGS_CHANGE_TOOL_NAME)) groups.push("settings changes");
   if (listed.has(SECRET_REQUEST_TOOL_NAME)) groups.push("secret requests");
@@ -313,6 +319,7 @@ const makeRoomListingResolver = Effect.gen(function* () {
     const upFront = new Set<string>();
     const deferred = new Set<string>();
     for (const tool of scope.roomTools) {
+      if (tool === "pr_watch" && (isGeneralChat || scope.toolDirectory !== undefined)) continue;
       // A shared directory cannot identify the chat that would receive a user decision.
       if (
         scope.toolDirectory !== undefined &&
@@ -455,6 +462,12 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const requests = makeRoomRequestRegistry(yield* Effect.scope);
     const readThread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
+    const watchPullRequest = makePullRequestWatchHandler({
+      watcher: yield* PullRequestAutomationWatcher,
+      readThread: (id) =>
+        readThreadState(snapshots, id).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
+      isLive: (scope) => mcpSessionRegistry.isLive(scope.sessionKey, scope.generation),
+    });
     const askChoice = makeChoiceToolHandler({
       readThread,
       readTurnActivities: (threadId, turnId) =>
@@ -923,6 +936,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       secret_request: (input) =>
         own("secret_request", (scope) => unlessWatched(input, () => secretRequest(scope, input))),
       alert_assistants: () => changes("alert_assistants", undefined, alertAssistants),
+      pr_watch: (input) => changes("pr_watch", input, (scope) => watchPullRequest(scope, input)),
       project_note_read: (input) =>
         projectRead(
           "project_note_read",

@@ -175,6 +175,7 @@ import Migration0147 from "./Migrations/147_RestartContinues.ts";
 import Migration0148 from "./Migrations/148_CiFailureRunEnd.ts";
 import Migration0149 from "./Migrations/149_ProjectionThreadPlacement.ts";
 import Migration0150 from "./Migrations/150_ProjectionThreadMessageRemovedPictures.ts";
+import Migration0151 from "./Migrations/151_PullRequestWatches.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -337,6 +338,7 @@ export const migrationEntries = [
   [148, "CiFailureRunEnd", Migration0148],
   [149, "ProjectionThreadPlacement", Migration0149],
   [150, "ProjectionThreadMessageRemovedPictures", Migration0150],
+  [151, "PullRequestWatches", Migration0151],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

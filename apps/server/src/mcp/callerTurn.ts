@@ -11,19 +11,20 @@ import * as Schedule from "effect/Schedule";
 
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 
-export type LatchedCallerTurn =
+type CallerState = Pick<OrchestrationThread, "session" | "deletedAt">;
+export type LatchedCallerTurn<T extends CallerState = OrchestrationThread> =
   | { readonly gone: true }
   | { readonly notYours: true }
-  | { readonly thread: OrchestrationThread; readonly turnId: TurnId };
+  | { readonly thread: T; readonly turnId: TurnId };
 
 /** How long a call waits for its own turn to be recorded (a provider can report a call first). */
 const TURN_WAIT = Duration.seconds(3);
 
-export function latchCallerTurn(
-  readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>,
+export function latchCallerTurn<T extends CallerState>(
+  readThread: (threadId: ThreadId) => Effect.Effect<T | undefined>,
   scope: Pick<McpInvocationScope, "threadId" | "participantId">,
-): Effect.Effect<LatchedCallerTurn> {
-  const attempt: Effect.Effect<LatchedCallerTurn, "no-turn"> = Effect.gen(function* () {
+): Effect.Effect<LatchedCallerTurn<T>> {
+  const attempt: Effect.Effect<LatchedCallerTurn<T>, "no-turn"> = Effect.gen(function* () {
     const thread = yield* readThread(scope.threadId);
     if (thread === undefined || thread.deletedAt !== null) {
       return { gone: true as const };
@@ -38,7 +39,7 @@ export function latchCallerTurn(
   return attempt.pipe(
     Effect.retry(Schedule.spaced(Duration.millis(250))),
     Effect.timeoutOption(TURN_WAIT),
-    Effect.map(Option.getOrElse((): LatchedCallerTurn => ({ notYours: true as const }))),
-    Effect.orElseSucceed((): LatchedCallerTurn => ({ notYours: true as const })),
+    Effect.map(Option.getOrElse((): LatchedCallerTurn<T> => ({ notYours: true as const }))),
+    Effect.orElseSucceed((): LatchedCallerTurn<T> => ({ notYours: true as const })),
   );
 }
