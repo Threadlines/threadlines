@@ -431,7 +431,7 @@ interface EnsureSessionOptions {
    * A `handoff` goes to a backup the user listed, which starts from a recap.
    */
   readonly automaticSwitch?: "first" | "resume" | "handoff";
-  /** The chat has earlier messages, and nobody is there to notice a recap without them. */
+  /** The message counts on the chat before it, so it never goes to an account without a recap. */
   readonly recapRequired?: boolean;
   /** A manual room backup must still share history when both instances are resolved. */
   readonly roomAccountSwitch?: boolean;
@@ -741,8 +741,7 @@ export const MOVED_CONTEXT_UNSENT_WORDS =
   "Couldn't give the agent this conversation, so the message wasn't sent.";
 
 /** Shown when a move to a backup stops for want of the recap that tells it about the chat. */
-const BACKUP_RECAP_UNBUILT_WORDS =
-  "Couldn't build a recap of this thread for the backup. Retry to try again.";
+const RECAP_UNBUILT_WORDS = "Couldn't build a recap of this thread. Retry to try again.";
 
 export function providerErrorLabel(value: string | undefined): string {
   const normalized = value?.trim();
@@ -2942,7 +2941,7 @@ const make = Effect.gen(function* () {
         return yield* new ProviderAdapterRequestError({
           provider: preferredProvider,
           method: "thread.turn.start",
-          detail: BACKUP_RECAP_UNBUILT_WORDS,
+          detail: RECAP_UNBUILT_WORDS,
         });
       }
       yield* Effect.logInfo("provider command reactor seeded handoff", {
@@ -3869,12 +3868,18 @@ const make = Effect.gen(function* () {
           participantId: input.participantId,
           thread,
         }));
+    // "Continue where you left off." says nothing by itself, so an account needs the chat or a
+    // recap of it first.
+    const continues =
+      storedMessage?.trigger !== undefined && storedMessage.trigger !== "verificationRetry";
+    const recapRequired = (input.usageHandoff || continues) && !turnThread.first;
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
         : input.usageHandoff
-          ? { automaticSwitch: "handoff", recapRequired: !turnThread.first }
+          ? { automaticSwitch: "handoff" }
           : {}),
+      recapRequired,
       roomAccountSwitch: input.roomAccountSwitch,
       participantId: input.participantId,
       // Ordinary Send reuses the freshly read thread; a fork's first turn
@@ -4160,11 +4165,10 @@ const make = Effect.gen(function* () {
         detail: MOVED_CONTEXT_UNSENT_WORDS,
       });
     }
-    // A backup knows the chat only from its recap. One that lost its session since the move
-    // is owed that recap here, and gets no message without it either.
+    // An account that knew the chat only from a recap can lose its session before the message.
+    // It is owed that recap here, and gets no message without it either.
     if (
-      input.usageHandoff &&
-      !turnThread.first &&
+      recapRequired &&
       !roomPaysHistory &&
       owedCandidate !== undefined &&
       owedCandidate.carriedBy === undefined &&
@@ -4173,7 +4177,7 @@ const make = Effect.gen(function* () {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(activeSession?.provider),
         method: "thread.turn.start",
-        detail: BACKUP_RECAP_UNBUILT_WORDS,
+        detail: RECAP_UNBUILT_WORDS,
       });
     }
     const owedSeed = movedSeedEmpty ? undefined : owedCandidate;

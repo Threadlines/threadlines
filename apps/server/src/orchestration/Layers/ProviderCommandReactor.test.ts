@@ -297,7 +297,7 @@ describe("ProviderCommandReactor", () => {
     /** Runs before each of the reactor's reads of a thread (it may hold the read). */
     readonly beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
     /** The seed builder finds no conversation to give while this says so. */
-    readonly seedUnavailable?: () => boolean;
+    readonly seedUnavailable?: () => boolean | "empty";
     /** Earlier attachments returned by the test seed builder. */
     readonly seedAttachments?: ReadonlyArray<ChatAttachment>;
     /** Simulate an adapter that could not attach the room/guide MCP endpoint. */
@@ -817,15 +817,19 @@ describe("ProviderCommandReactor", () => {
         Layer.succeed(ThreadContextSeedBuilder, {
           build: (seedInput) => {
             seedBuildInputs.push(seedInput);
-            if (input?.seedUnavailable?.() === true) return Effect.succeed(Option.none());
+            const unavailable = input?.seedUnavailable?.() ?? false;
+            if (unavailable === true) return Effect.succeed(Option.none());
             return Effect.succeed(
               Option.some({
                 version: 1,
                 fromProvider: seedInput.fromProvider,
-                entries: [
-                  { kind: "message", role: "user", text: "prior context" },
-                  { kind: "message", role: "assistant", text: "prior reply" },
-                ],
+                entries:
+                  unavailable === "empty"
+                    ? []
+                    : [
+                        { kind: "message", role: "user", text: "prior context" },
+                        { kind: "message", role: "assistant", text: "prior reply" },
+                      ],
                 ...(input?.seedAttachments !== undefined && input.seedAttachments.length > 0
                   ? { attachments: input.seedAttachments }
                   : {}),
@@ -1579,6 +1583,7 @@ describe("ProviderCommandReactor", () => {
     extra?: {
       readonly modelSelection?: ModelSelection;
       readonly composer?: "typed";
+      readonly trigger?: "usageLimitReset" | "serverRestart";
       readonly createdAt?: string;
     },
   ) =>
@@ -1595,6 +1600,7 @@ describe("ProviderCommandReactor", () => {
         },
         ...(extra?.modelSelection !== undefined ? { modelSelection: extra.modelSelection } : {}),
         ...(extra?.composer !== undefined ? { composer: extra.composer } : {}),
+        ...(extra?.trigger !== undefined ? { trigger: extra.trigger } : {}),
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         runtimeMode: "approval-required",
         createdAt: extra?.createdAt ?? "2026-01-01T00:00:00.000Z",
@@ -5743,10 +5749,12 @@ describe("ProviderCommandReactor", () => {
       spare,
       backups,
       bound,
+      seedUnavailable = () => false,
     }: {
       readonly spare: ServerProvider;
       readonly backups: readonly ModelSelection[];
       readonly bound?: ProviderInstanceId;
+      readonly seedUnavailable?: () => boolean | "empty";
     }) => {
       const providers = [reading(primary, 25), spare];
       const threadId = ThreadId.make("thread-cut-switch");
@@ -5754,6 +5762,7 @@ describe("ProviderCommandReactor", () => {
       const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
       const harness = await createHarness({
         serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: backups },
+        seedUnavailable,
         getProviders: () => providers,
         beforeStart: (engine) =>
           Effect.gen(function* () {
@@ -5867,11 +5876,13 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection).toEqual(createModelSelection(primary, alternate.model));
     });
 
-    it("continues at the reset after a restart cut off a move no backup could finish", async () => {
+    /** Waits for the reset after a restart cut off a move that no backup could finish. */
+    const waitAfterCutMove = async (seedUnavailable: () => boolean | "empty" = () => false) => {
       const { harness, providers, threadId, chat } = await restartedDuringSwitch({
         spare: backupReading(),
         backups: [backup],
         bound: backup.instanceId,
+        seedUnavailable,
       });
       const createdAt = new Date().toISOString();
       const { lastErrorAt } = (await chat())!.session!;
@@ -5899,15 +5910,141 @@ describe("ProviderCommandReactor", () => {
           createdAt,
         }),
       );
+      const reachReset = async () => {
+        await continueNow("continue-at-reset");
+        await harness.drain();
+      };
+      return { harness, providers, threadId, chat, reachReset };
+    };
+
+    it("continues at the reset after a restart cut off a move no backup could finish", async () => {
+      const { harness, providers, reachReset } = await waitAfterCutMove();
       providers[0] = reading(primary);
 
-      await continueNow("continue-at-reset");
-      await harness.drain();
+      await reachReset();
 
       expect(harness.sendTurn).toHaveBeenCalledOnce();
       expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
         modelSelection: createModelSelection(primary, alternate.model),
       });
+      expect(harness.seedBuildInputs).toHaveLength(1);
+    });
+
+    it.each([
+      { target: "the account the chat left", logins: [reading(primary)] },
+      {
+        target: "another account with its history",
+        logins: [reading(primary, 100), reading(alternate.instanceId)],
+      },
+    ])("sends no continue to $target without a recap of the chat", async ({ logins }) => {
+      const { harness, providers, chat, reachReset } = await waitAfterCutMove(() => "empty");
+      providers.splice(0, 1, ...logins);
+
+      await reachReset();
+
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await chat())?.session?.lastError).toContain("recap");
+    });
+
+    it("sends no continue on Retry without the recap a lost session held", async () => {
+      let seedUnavailable: boolean | "empty" = false;
+      const { harness, providers, threadId, chat, reachReset } = await waitAfterCutMove(
+        () => seedUnavailable,
+      );
+      // The account fills up between its start and the message.
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) => {
+        providers[0] = reading(primary, 100);
+        return start(key, input);
+      });
+      providers[0] = reading(primary);
+      await reachReset();
+      expect((await chat())?.session?.lastError).toContain("no longer eligible");
+      providers[0] = reading(primary);
+      harness.runtimeSessions.length = 0;
+      nextStart(harness, { resumeFailed: true });
+      seedUnavailable = "empty";
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.retry",
+          commandId: CommandId.make("retry-continue"),
+          threadId,
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await chat())?.session?.lastError).toContain("recap");
+    });
+
+    /** A chat that hit its limit and is now set to another provider, where no recap can be built. */
+    const changedProvider = async (room = false) => {
+      const harness = await createHarness({ seedUnavailable: () => true });
+      const threadId = ThreadId.make("thread-1");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      if (room) {
+        await dispatch({
+          type: "thread.participant.add",
+          commandId: CommandId.make("add-to-room"),
+          threadId,
+          participant: {
+            id: ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e"),
+            handle: "Codex 2",
+            modelSelection: createModelSelection(primary, alternate.model),
+          },
+          createdAt,
+        });
+      }
+      await startTurn(harness, "before-limit");
+      await harness.drain();
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("limit-before-change"),
+        threadId,
+        session: {
+          ...(await projectedSession(harness))!,
+          status: "error",
+          activeTurnId: null,
+          lastError: "Weekly limit",
+        },
+        usageLimit: { window: "weekly", resetsAt: null },
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("pick-another-provider"),
+        threadId,
+        modelSelection: backup,
+      });
+      harness.sendTurn.mockClear();
+      return harness;
+    };
+
+    it.each([
+      { chat: "a room at the reset", trigger: "usageLimitReset", room: true },
+      { chat: "a chat after a restart", trigger: "serverRestart", room: false },
+    ] as const)("sends $chat no continue without a recap", async ({ trigger, room }) => {
+      const harness = await changedProvider(room);
+
+      await startTurn(harness, "Continue where you left off.", { trigger });
+      await harness.drain();
+
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await projectedSession(harness))?.lastError).toContain("recap");
+    });
+
+    it("still sends the user's own words when no recap can be built", async () => {
+      const harness = await changedProvider();
+
+      await startTurn(harness, "Start over", { composer: "typed" });
+      await harness.drain();
+
+      expect(harness.sendTurn).toHaveBeenCalledOnce();
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
     });
 
     it("aborts a preparing automatic switch on Cancel or Stop-and-move-now after alternate binds, while Move-when-done lets turns finish", async () => {
@@ -6788,8 +6925,11 @@ describe("ProviderCommandReactor", () => {
       expect(other.sendTurn.mock.calls.length).toBe(1);
     });
 
-    it("a moved thread whose conversation can't be built doesn't send without it", async () => {
-      let seedUnavailable = true;
+    it.each([
+      { recap: "no recap", unavailable: true },
+      { recap: "an empty recap", unavailable: "empty" as const },
+    ])("a moved thread that gets $recap doesn't send without it", async ({ unavailable }) => {
+      let seedUnavailable: boolean | "empty" = unavailable;
       const harness = await createHarness({ seedUnavailable: () => seedUnavailable });
       const send = await importMoved(harness, false);
       await send("1", "first here");
