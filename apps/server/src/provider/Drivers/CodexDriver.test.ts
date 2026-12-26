@@ -8,11 +8,15 @@ import {
 } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { ChildProcessSpawner } from "effect/process";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -291,6 +295,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   const { id, method } = JSON.parse(line);
   if (id === undefined || !method) return;
   fs.appendFileSync(path.join(__dirname, "requests.log"), method + "\\n");
+  if (method === "skills/list" && signIn.holdRefresh) {
+    fs.writeFileSync(path.join(__dirname, "refresh-pending"), "");
+    return;
+  }
   const answer = answers[method]
     ? { result: answers[method] }
     : { error: { code: -32601, message: "not in the stand-in" } };
@@ -317,8 +325,11 @@ describe("CodexDriver usage resets", () => {
           : `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
       );
       yield* fs.chmod(binaryPath, 0o755);
-      const signInAs = (userId: string | null, workspaceId: string) =>
-        fs.writeFileString(path.join(dir, "sign-in.json"), JSON.stringify({ userId, workspaceId }));
+      const signInAs = (userId: string | null, workspaceId: string, holdRefresh = false) =>
+        fs.writeFileString(
+          path.join(dir, "sign-in.json"),
+          JSON.stringify({ userId, workspaceId, holdRefresh }),
+        );
       const resetsUsed = fs
         .readFileString(path.join(dir, "requests.log"))
         .pipe(
@@ -326,6 +337,12 @@ describe("CodexDriver usage resets", () => {
         );
 
       yield* signInAs("user-a", "personal");
+      const providerScope = yield* Scope.fork(yield* Effect.scope);
+      const children: ChildProcessSpawner.ChildProcessHandle[] = [];
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const trackedSpawner = ChildProcessSpawner.make((command) =>
+        spawner.spawn(command).pipe(Effect.tap((child) => Effect.sync(() => children.push(child)))),
+      );
       const instance = yield* CodexDriver.create({
         instanceId: ProviderInstanceId.make("codex"),
         displayName: "Codex",
@@ -333,7 +350,10 @@ describe("CodexDriver usage resets", () => {
         environment: [],
         enabled: true,
         config: decodeCodexSettings({ binaryPath, homePath: path.join(dir, "home") }),
-      });
+      }).pipe(
+        Scope.provide(providerScope),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, trackedSpawner),
+      );
       /** The account the resets on show belong to, once it isn't `previous` any more. */
       const shownAccount = (previous?: string) =>
         Effect.gen(function* () {
@@ -378,12 +398,25 @@ describe("CodexDriver usage resets", () => {
       const unnamed = yield* useReset(undefined, "older-client").pipe(Effect.flip);
       assert.include(unnamed.message, "different account");
       assert.equal(yield* shownAccount(last), first);
+      // Leave the retry's account refresh pending while the next reset succeeds.
+      yield* signInAs("user-a", "personal", true);
       const retried = yield* useReset(undefined, "older-client").pipe(Effect.flip);
       assert.include(retried.message, "different account");
       assert.equal(yield* resetsUsed, 0);
 
       assert.deepStrictEqual(yield* useReset(first), { outcome: "reset" });
       assert.equal(yield* resetsUsed, 1);
+
+      yield* fs
+        .exists(path.join(dir, "refresh-pending"))
+        .pipe(
+          Effect.repeat({ until: Boolean, schedule: Schedule.spaced("20 millis") }),
+          Effect.timeout("20 seconds"),
+        );
+      yield* Scope.close(providerScope, Exit.void);
+      const running = yield* Effect.filter(children, (child) => child.isRunning);
+      yield* Effect.forEach(running, (child) => child.kill().pipe(Effect.ignore));
+      assert.lengthOf(running, 0, "closing the provider stops the pending refresh");
     }).pipe(
       Effect.scoped,
       Effect.provide(

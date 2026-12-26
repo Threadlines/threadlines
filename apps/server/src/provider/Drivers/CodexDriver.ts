@@ -564,6 +564,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
   defaultConfig: (): CodexSettings => decodeCodexSettings({}),
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
+      const instanceScope = yield* Effect.scope;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -952,9 +953,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
             }).pipe(
               Effect.scoped,
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-              // Opening the resets again should show the new account's.
+              // Refresh the account after this request ends, while the provider is still open.
               Effect.tapErrorTag("CodexAccountChangedError", () =>
-                Effect.forkDetach(snapshot.refresh.pipe(Effect.ignore)),
+                snapshot.refresh.pipe(Effect.ignore, Effect.forkIn(instanceScope)),
               ),
             ),
         },
