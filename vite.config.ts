@@ -2,7 +2,7 @@ import "vite-plus/test/config";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite-plus";
 
-export default defineConfig({
+export const baseConfig = defineConfig({
   resolve: {
     alias: [
       {
@@ -122,6 +122,27 @@ export default defineConfig({
     options: {
       typeAware: false,
       typeCheck: false,
+    },
+  },
+});
+
+// The React compiler spends most of a lint run on these two components.
+// Give each its own cache entry so edits elsewhere can reuse the result.
+const chatView = "apps/web/src/components/ChatView.tsx";
+const chatComposer = "apps/web/src/components/chat/ChatComposer.tsx";
+const lint = "vp lint --report-unused-disable-directives";
+
+export default defineConfig({
+  ...baseConfig,
+  run: {
+    tasks: {
+      "lint:chat-view": `${lint} ${chatView}`,
+      "lint:chat-composer": `${lint} ${chatComposer}`,
+      "lint:other-web": `${lint} apps/web --ignore-pattern=${chatView} --ignore-pattern=${chatComposer}`,
+      "lint:all": {
+        dependsOn: ["lint:chat-view", "lint:chat-composer", "lint:other-web"],
+        command: `${lint} --ignore-pattern=apps/web`,
+      },
     },
   },
 });

@@ -8,7 +8,7 @@ import {
   SERVER_DIST_DIR,
 } from "../../scripts/lib/server-bundles.ts";
 import { createWeightedShardSequencer, shardTimingsConfig } from "../../scripts/lib/test-shards.ts";
-import baseConfig from "../../vite.config.ts";
+import { baseConfig } from "../../vite.config.ts";
 import shardWeights from "./vitest.shard-weights.json" with { type: "json" };
 
 const bundledPackagePrefixes = [
