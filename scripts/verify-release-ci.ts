@@ -40,7 +40,7 @@ export const DEFAULT_REQUIRED_CHECKS = [
   "Windows Test (desktop)",
   "Windows Test (packages)",
   "Windows Test (git)",
-  ...Array.from({ length: 9 }, (_, i) => `Browser Test (${i + 1}/9)`),
+  ...Array.from({ length: 10 }, (_, i) => `Browser Test (${i + 1}/10)`),
   "Release Smoke",
 ];
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 15 * 60;

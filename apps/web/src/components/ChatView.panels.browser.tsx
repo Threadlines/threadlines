@@ -55,6 +55,10 @@ import {
   registerChatViewSuiteHooks,
 } from "./ChatView.browser-harness";
 
+// Load the draft route's lazy panel during module collection. On a cold CI
+// shard, Vite can spend the entire assertion timeout transforming its imports.
+import "./source-control/SourceControlPanel";
+
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
   // to be missing; these suites never exercise a deleted checkout.
