@@ -14,20 +14,24 @@ function owner(request: PreviewAutomationRequest) {
 }
 
 async function draw(canvas: HTMLCanvasElement, jpeg: string) {
-  const image = new Image();
-  image.src = "data:image/jpeg;base64," + jpeg;
-  await image.decode();
+  const binary = atob(jpeg);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  // Not an <img>: its decode() can wait on this page's own drawing, which stops
+  // behind the lock screen while the recorded tab goes on.
+  const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
   if (!canvas.width) {
-    canvas.width = Math.ceil(image.naturalWidth / 2) * 2;
-    canvas.height = Math.ceil(image.naturalHeight / 2) * 2;
+    canvas.width = Math.ceil(image.width / 2) * 2;
+    canvas.height = Math.ceil(image.height / 2) * 2;
   }
   const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) throw new Error("Could not draw the recording.");
-  const scale = Math.min(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
-  const w = image.naturalWidth * scale;
-  const h = image.naturalHeight * scale;
+  const scale = Math.min(canvas.width / image.width, canvas.height / image.height);
+  const w = image.width * scale;
+  const h = image.height * scale;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(image, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+  image.close();
 }
 
 function capture(

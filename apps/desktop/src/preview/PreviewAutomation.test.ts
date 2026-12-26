@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import type * as Electron from "electron";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
@@ -142,6 +143,20 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
   };
 }
 
+/** Runs a test as another system. The service reads the platform when it is built. */
+const onPlatform =
+  (platform: NodeJS.Platform) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+        Object.defineProperty(process, "platform", { value: platform });
+        return original;
+      }),
+      () => effect,
+      (original) => Effect.sync(() => Object.defineProperty(process, "platform", original)),
+    );
+
 const testLayer = PreviewAutomation.layer.pipe(
   Layer.provide(
     Layer.sync(PreviewScopes.PreviewScopes, () => PreviewScopes.makePreviewScopeRegistry()),
@@ -180,6 +195,28 @@ describe("PreviewAutomation", () => {
       const frame = clip.next();
       clip.paint({ sessionId: 1, data: "live" });
       assert.equal(await frame, "live");
+    } finally {
+      clip.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("draws the app's page, still hidden, until the clip ends", async () => {
+    vi.useFakeTimers();
+    const { contents } = makeFakeGuest(102);
+    const capturePage = vi.fn(async (_rect: unknown, _options: unknown) => ({}));
+    Object.assign(contents, { hostWebContents: { isDestroyed: () => false, capturePage } });
+    const clip = createPreviewClip(contents, "clip", () => {});
+    try {
+      await vi.advanceTimersByTimeAsync(1000);
+      assert.isAbove(capturePage.mock.calls.length, 25);
+      for (const [, options] of capturePage.mock.calls) {
+        assert.deepEqual(options, { stayHidden: true, stayAwake: false });
+      }
+      clip.stop();
+      capturePage.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      assert.equal(capturePage.mock.calls.length, 0);
     } finally {
       clip.stop();
       vi.useRealTimers();
@@ -259,27 +296,85 @@ describe("PreviewAutomation", () => {
     }).pipe(Effect.provide(testLayer)),
   );
 
-  it.effect("knows the screen was locked before the app started, until it is unlocked", () =>
+  it.effect("ends a clip when the screen locks where pages may stop drawing", () =>
     Effect.gen(function* () {
-      const { contents } = makeFakeGuest(104);
-      fakeWebContentsById.set(104, contents);
-      macScreenLock.locked = true;
+      const { contents, commands } = makeFakeGuest(106);
+      fakeWebContentsById.set(106, contents);
       powerMonitorEmitter.listeners.clear();
       const automation = yield* PreviewAutomation.PreviewAutomation;
-      const start = automation.clip({
-        webContentsId: 104,
-        token: "clip",
-        controlEpoch: 0,
-        action: "start",
-      });
-      assert.include(String((yield* Effect.flip(start)).cause), "the screen is locked");
+      const session = { webContentsId: 106, token: "clip", controlEpoch: 0 };
+      yield* automation.clip({ ...session, action: "start" });
+      for (const listener of powerMonitorEmitter.listeners.get("lock-screen") ?? []) listener();
+      assert.isTrue(commands.some((command) => command.method === "Page.stopScreencast"));
+      const again = yield* Effect.flip(automation.clip({ ...session, action: "start" }));
+      assert.include(String(again.cause), "the screen is locked");
+    }).pipe(Effect.provide(testLayer), onPlatform("win32")),
+  );
 
-      // macOS is asked once: after that its notices say.
-      for (const listener of powerMonitorEmitter.listeners.get("unlock-screen") ?? []) listener();
-      yield* start;
+  it.effect("starts nothing when a clip is discarded while the app's page is drawn", () =>
+    Effect.gen(function* () {
+      const { contents, commands } = makeFakeGuest(107);
+      const drawn: Array<() => void> = [];
+      const capturePage = vi.fn(() => new Promise<void>((resolve) => void drawn.push(resolve)));
+      Object.assign(contents, { hostWebContents: { isDestroyed: () => false, capturePage } });
+      fakeWebContentsById.set(107, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const session = { webContentsId: 107, token: "clip", controlEpoch: 0 };
+      const starting = yield* Effect.forkChild(
+        Effect.flip(automation.clip({ ...session, action: "start" })),
+      );
+      yield* Effect.promise(() =>
+        vi.waitFor(() => assert.isAbove(capturePage.mock.calls.length, 0)),
+      );
+      yield* automation.clip({ ...session, action: "stop" });
+      capturePage.mockResolvedValue(undefined);
+      for (const done of drawn) done();
+      assert.include(String((yield* Fiber.join(starting)).cause), "interrupted");
+      assert.isFalse(commands.some((command) => command.method === "Page.startScreencast"));
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("records behind the lock screen, and blames the lock only if nothing draws", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      const { contents } = makeFakeGuest(104);
+      fakeWebContentsById.set(104, contents);
+      // Locked before the app started, which macOS is asked about once.
+      macScreenLock.locked = true;
+      powerMonitorEmitter.listeners.clear();
+      const notice = (name: string) => {
+        for (const listener of powerMonitorEmitter.listeners.get(name) ?? []) listener();
+      };
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const session = { webContentsId: 104, token: "clip", controlEpoch: 0 };
+      const emptyBeat = Effect.all(
+        [
+          automation.clip({ ...session, action: "frame" }),
+          Effect.sync(() => vi.advanceTimersByTime(1000)),
+        ],
+        { concurrency: 2 },
+      ).pipe(Effect.map(([frame]) => frame));
+
+      yield* automation.clip({ ...session, action: "start" });
+      for (let beat = 0; beat < 4; beat++) assert.equal(yield* emptyBeat, "");
+      assert.include(String((yield* Effect.flip(emptyBeat)).cause), "the screen is locked");
+      // After that, its notices say.
+      notice("unlock-screen");
+      assert.equal(yield* emptyBeat, "");
+
+      contents.debugger.emit("message", {}, "Page.screencastFrame", { sessionId: 1, data: "one" });
+      notice("lock-screen");
+      assert.equal(yield* automation.clip({ ...session, action: "frame" }), "one");
+      yield* automation.clip({ ...session, action: "stop" });
     }).pipe(
       Effect.provide(testLayer),
-      Effect.ensuring(Effect.sync(() => (macScreenLock.locked = false))),
+      onPlatform("darwin"),
+      Effect.ensuring(
+        Effect.sync(() => {
+          macScreenLock.locked = false;
+          vi.useRealTimers();
+        }),
+      ),
     ),
   );
 
