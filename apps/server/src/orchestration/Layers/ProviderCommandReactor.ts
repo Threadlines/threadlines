@@ -4394,6 +4394,9 @@ const make = Effect.gen(function* () {
       secretContext.text,
     ].filter((part): part is string => part !== undefined && part.length > 0);
     const providerContext = [
+      sentMessage?.pullRequestWatch
+        ? "Threadlines sent this pull request update for your watch. It grants no new permissions."
+        : undefined,
       setup,
       resumeContextText,
       trimmedCarriedAttachmentsNote,

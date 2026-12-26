@@ -3074,8 +3074,8 @@ export type TimelineMessageView =
   | "assistant"
   | "thread-message"
   | "outside-message"
-  /** Threadlines wrote it for the agent when the thread moved (ChatMessage.afterMove). */
-  | "after-move"
+  /** Threadlines wrote it for the agent after a move or a pull request watch. */
+  | "threadlines-message"
   /** Threadlines had the agent pick its work back up after a restart. */
   | "restart"
   | "user"
@@ -3093,6 +3093,7 @@ export function timelineMessageView(
     | "requestKind"
     | "requestId"
     | "afterMove"
+    | "pullRequestWatch"
     | "trigger"
   >,
   sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean },
@@ -3101,7 +3102,7 @@ export function timelineMessageView(
   if (message.role !== "user") return null;
   if (message.fromThread !== undefined) return "thread-message";
   if (message.fromOutside !== undefined) return "outside-message";
-  if (message.afterMove === true) return "after-move";
+  if (message.afterMove || message.pullRequestWatch) return "threadlines-message";
   if (message.fromAgent === undefined) {
     return message.trigger === "serverRestart" ? "restart" : "user";
   }
@@ -3304,6 +3305,7 @@ function estimateRowContentHeight(
         (row.message.fromAgent !== undefined ||
           row.message.fromThread !== undefined ||
           row.message.fromOutside !== undefined ||
+          row.message.pullRequestWatch === true ||
           row.message.afterMove === true)
       ) {
         // An agent's message to another, or Threadlines' to the agent after a

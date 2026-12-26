@@ -24,6 +24,7 @@ export const startsExchange = (
   message: Pick<
     ChatMessage,
     | "questionReply"
+    | "pullRequestWatch"
     | "role"
     | "fromAgent"
     | "fromThread"
@@ -36,7 +37,9 @@ export const startsExchange = (
 ) =>
   (isUserWrittenMessage(message) && !answersWaitingAgent(message)) ||
   (message.role === "user" &&
-    (message.fromThread !== undefined || message.fromOutside !== undefined) &&
+    (message.pullRequestWatch === true ||
+      message.fromThread !== undefined ||
+      message.fromOutside !== undefined) &&
     !isTurnAside(message));
 
 /** Whether the agent's rows above a message end there: it starts an exchange,

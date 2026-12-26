@@ -103,6 +103,7 @@ export type RoomSuggestionMessage = Pick<
   | "fromThread"
   | "fromOutside"
   | "afterMove"
+  | "pullRequestWatch"
   | "trigger"
   | "requestKind"
   | "requestOutcome"
@@ -113,13 +114,20 @@ export type RoomSuggestionMessage = Pick<
 function isPersonSuggestionMessage(
   message: Pick<
     RoomSuggestionMessage,
-    "fromAgent" | "fromThread" | "fromOutside" | "afterMove" | "trigger" | "requestKind"
+    | "fromAgent"
+    | "fromThread"
+    | "fromOutside"
+    | "afterMove"
+    | "pullRequestWatch"
+    | "trigger"
+    | "requestKind"
   >,
 ): boolean {
   return (
     message.fromAgent === undefined &&
     message.fromThread === undefined &&
     message.fromOutside === undefined &&
+    message.pullRequestWatch !== true &&
     message.afterMove !== true &&
     message.trigger === undefined &&
     message.requestKind === undefined

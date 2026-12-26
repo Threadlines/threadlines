@@ -468,6 +468,7 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.removedPictures ? { removedPictures: message.removedPictures } : {}),
     ...(message.imported ? { imported: true as const } : {}),
     ...(message.afterMove ? { afterMove: true as const } : {}),
+    ...(message.pullRequestWatch ? { pullRequestWatch: true as const } : {}),
   };
 }
 
@@ -2518,6 +2519,9 @@ function upsertThreadMessage(
     ...(existingMessage.afterMove === true || message.afterMove === true
       ? { afterMove: true as const }
       : {}),
+    ...(existingMessage.pullRequestWatch === true || message.pullRequestWatch === true
+      ? { pullRequestWatch: true as const }
+      : {}),
     // The write that created the message stamps it; an optimistic copy has
     // none, so the server's first write fills it in.
     ...(existingMessage.agentModels === undefined && message.agentModels !== undefined
@@ -3620,6 +3624,7 @@ function applyEnvironmentOrchestrationEvent(
           ...(event.payload.imported ? { imported: true } : {}),
           ...(event.payload.notSent === true ? { notSent: true as const } : {}),
           ...(event.payload.afterMove ? { afterMove: true } : {}),
+          ...(event.payload.pullRequestWatch ? { pullRequestWatch: true } : {}),
           turnId: event.payload.turnId,
           streaming: event.payload.streaming,
           createdAt: event.payload.createdAt,

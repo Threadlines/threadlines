@@ -1559,6 +1559,22 @@ describe("other steps", () => {
         entry({
           itemType: "mcp_tool_call",
           executionState: "running",
+          mcpCall: {
+            server: "threadlines_room",
+            tool: "tool_call",
+            arguments: { tool: "pr_watch", arguments: { number: 42, until: "cancel" } },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      label: "Stopped watching a pull request",
+      liveLabel: "Stopping a pull request watch",
+    });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
           mcpCall: { server: "threadlines_device", tool: "device_open" },
         }),
       ),

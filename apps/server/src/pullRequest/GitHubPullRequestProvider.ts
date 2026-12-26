@@ -1333,7 +1333,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
                 readBaseState(validated, row),
                 row.state === "open"
                   ? readBranchRules(validated, new Set([row.baseBranch])).pipe(
-                      Effect.map((rules) => rules.get(row.baseBranch) ?? EMPTY_BRANCH_RULES),
+                      Effect.map((rules) => rules.get(row.baseBranch)),
                     )
                   : Effect.succeed(EMPTY_BRANCH_RULES),
                 Clock.currentTimeMillis,
@@ -1342,7 +1342,8 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
                 concurrency: 3,
               },
             ).pipe(
-              Effect.map(([base, rules, now]) => {
+              Effect.map(([base, readRules, now]) => {
+                const rules = readRules ?? EMPTY_BRANCH_RULES;
                 const { checks, checksState } = applyRequiredStatusChecks({
                   state: row.state,
                   checks: row.checks,
@@ -1352,6 +1353,11 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
                 const mergeQueueStatus = detailQueueStatus(base.mergeQueue, row, checks, now);
                 return {
                   ...restRow,
+                  gitHubObservation: {
+                    rulesKnown: readRules !== undefined && !readRules.missingRef,
+                    queueKnown: base.mergeQueue !== undefined && base.queueUnsettled !== true,
+                    queueExitId: base.queueExitId ?? null,
+                  },
                   checks,
                   ...(checksState === undefined ? {} : { checksState }),
                   baseComparison: toBaseComparison(base.behindBy),
