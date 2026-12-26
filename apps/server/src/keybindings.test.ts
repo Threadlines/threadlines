@@ -316,6 +316,8 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       const { keybindingsConfigPath } = yield* ServerConfig;
       yield* writeKeybindingsConfig(keybindingsConfigPath, [
         { key: "mod+j", command: "script.custom-action.run" },
+        // The default for this one has a `when`, which would win over a rule without.
+        { key: "cmd+shift+d", command: "script.dev.run" },
       ]);
 
       yield* Effect.gen(function* () {
@@ -326,6 +328,9 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
       assert.isFalse(persisted.some((entry) => entry.command === "terminal.toggle"));
       assert.isTrue(persisted.some((entry) => entry.command === "script.custom-action.run"));
+      assert.isFalse(persisted.some((entry) => entry.command === "composer.dictate"));
+      // A default that shares a shortcut with another default still arrives.
+      assert.isTrue(persisted.some((entry) => entry.command === "modelPicker.jump.1"));
 
       assert.isTrue(
         messages.some((message) =>

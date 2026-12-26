@@ -20,6 +20,7 @@ import {
   KeybindingValue,
   KeybindingWhen,
   ResolvedKeybindingsConfig,
+  ResolvedKeybindingsConfigLenient,
 } from "./keybindings.ts";
 import { EditorId } from "./editor.ts";
 import { ModelCapabilities, ModelUpgradeInfo } from "./model.ts";
@@ -1056,6 +1057,8 @@ export const ServerConfig = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   keybindingsConfigPath: TrimmedNonEmptyString,
   keybindings: ResolvedKeybindingsConfig,
+  /** Sent when `keybindings` leaves rules out for older apps: the whole list, in order. */
+  allKeybindings: Schema.optionalKey(ResolvedKeybindingsConfigLenient),
   issues: ServerConfigIssues,
   providers: ServerProviders,
   availableEditors: Schema.Array(EditorId),
@@ -1090,6 +1093,7 @@ export type ServerRemoveKeybindingInput = typeof ServerRemoveKeybindingInput.Typ
 
 export const ServerUpsertKeybindingResult = Schema.Struct({
   keybindings: ResolvedKeybindingsConfig,
+  allKeybindings: Schema.optionalKey(ResolvedKeybindingsConfigLenient),
   issues: ServerConfigIssues,
 });
 export type ServerUpsertKeybindingResult = typeof ServerUpsertKeybindingResult.Type;
@@ -1106,6 +1110,7 @@ export type ServerConfigUpdatedPayload = typeof ServerConfigUpdatedPayload.Type;
 
 export const ServerConfigKeybindingsUpdatedPayload = Schema.Struct({
   keybindings: ResolvedKeybindingsConfig,
+  allKeybindings: Schema.optionalKey(ResolvedKeybindingsConfigLenient),
   issues: ServerConfigIssues,
 });
 export type ServerConfigKeybindingsUpdatedPayload =

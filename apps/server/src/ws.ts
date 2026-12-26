@@ -120,7 +120,7 @@ import {
   IMAGE_MIME_TYPE_BY_EXTENSION,
   PLAYABLE_MEDIA_MIME_TYPE_BY_EXTENSION,
 } from "./imageMime.ts";
-import { Keybindings } from "./keybindings.ts";
+import { Keybindings, keybindingsForClients } from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestration/Normalizer.ts";
 import {
@@ -2353,7 +2353,7 @@ const makeCoreRpcLayer = (
           ...(fleetUpdates.supported ? { fleetUpdateProtocol: 1 as const } : {}),
           cwd: config.cwd,
           keybindingsConfigPath: config.keybindingsConfigPath,
-          keybindings: keybindingsConfig.keybindings,
+          ...keybindingsForClients(keybindingsConfig.keybindings),
           issues: keybindingsConfig.issues,
           providers,
           availableEditors: ExternalLauncher.resolveAvailableEditors(
@@ -2384,7 +2384,7 @@ const makeCoreRpcLayer = (
             version: 1 as const,
             type: "keybindingsUpdated" as const,
             payload: {
-              keybindings: event.keybindings,
+              ...keybindingsForClients(event.keybindings),
               issues: event.issues,
             },
           })),
@@ -3350,7 +3350,7 @@ const makeCoreRpcLayer = (
             WS_METHODS.serverUpsertKeybinding,
             Effect.gen(function* () {
               const keybindingsConfig = yield* keybindings.upsertKeybindingRule(rule);
-              return { keybindings: keybindingsConfig, issues: [] };
+              return { ...keybindingsForClients(keybindingsConfig), issues: [] };
             }),
             { "rpc.aggregate": "server" },
           ),
@@ -3359,7 +3359,7 @@ const makeCoreRpcLayer = (
             WS_METHODS.serverRemoveKeybinding,
             Effect.gen(function* () {
               const keybindingsConfig = yield* keybindings.removeKeybindingRule(rule);
-              return { keybindings: keybindingsConfig, issues: [] };
+              return { ...keybindingsForClients(keybindingsConfig), issues: [] };
             }),
             { "rpc.aggregate": "server" },
           ),

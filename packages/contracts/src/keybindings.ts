@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import { TrimmedString } from "./baseSchemas.ts";
 
 export const MAX_KEYBINDING_VALUE_LENGTH = 64;
@@ -70,6 +71,15 @@ export const STATIC_KEYBINDING_COMMANDS = [
   ...MODEL_PICKER_KEYBINDING_COMMANDS,
   ...THREAD_KEYBINDING_COMMANDS,
 ] as const;
+
+/**
+ * Commands added since 0.15.2. Apps up to that version refuse a computer's whole
+ * config over one command they don't know, so a rule for these goes out only in
+ * `allKeybindings`, which they ignore. Every new command belongs here.
+ */
+export const NEWER_KEYBINDING_COMMANDS: ReadonlySet<string> = new Set<
+  (typeof STATIC_KEYBINDING_COMMANDS)[number]
+>(["composer.dictate"]);
 
 export const SCRIPT_RUN_COMMAND_PATTERN = Schema.TemplateLiteral([
   Schema.Literal("script."),
@@ -157,6 +167,22 @@ export const ResolvedKeybindingsConfig = Schema.Array(ResolvedKeybindingRule).ch
   Schema.isMaxLength(MAX_KEYBINDINGS_COUNT),
 );
 export type ResolvedKeybindingsConfig = typeof ResolvedKeybindingsConfig.Type;
+
+const isResolvedKeybindingRule = Schema.is(ResolvedKeybindingRule);
+
+/** The rules this app knows. One a newer computer added is left out, never the whole list. */
+export const ResolvedKeybindingsConfigLenient = Schema.Array(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    ResolvedKeybindingsConfig,
+    SchemaTransformation.transform({
+      decode: (rules: ReadonlyArray<unknown>) =>
+        rules.filter(isResolvedKeybindingRule) as ReadonlyArray<
+          typeof ResolvedKeybindingRule.Encoded
+        >,
+      encode: (rules) => rules as ReadonlyArray<unknown>,
+    }),
+  ),
+);
 
 export class KeybindingsConfigError extends Schema.TaggedError<KeybindingsConfigError>()(
   "KeybindingsConfigParseError",
