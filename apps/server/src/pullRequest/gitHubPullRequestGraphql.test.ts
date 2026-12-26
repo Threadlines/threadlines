@@ -190,7 +190,7 @@ describe("decodeGitHubDetailBaseStateJson", () => {
         isInMergeQueue: false,
         mergeQueueEntry: null,
       }),
-      { behindBy: 0, mergeQueue: { position: null } },
+      { behindBy: 0, queueUnsettled: true, mergeQueue: { position: null } },
     );
   });
 
@@ -231,6 +231,7 @@ describe("decodeGitHubDetailBaseStateJson", () => {
       baseState({ ...outOfQueue, timelineItems: { nodes: [removed("failed_checks")] } }),
       {
         behindBy: null,
+        queueExitId: "RFMQE_1",
         mergeQueue: {
           position: null,
           removal: {
@@ -250,11 +251,18 @@ describe("decodeGitHubDetailBaseStateJson", () => {
     );
   });
 
+  it("reports a manual queue exit without creating an auto-fix failure", () => {
+    assert.deepStrictEqual(
+      baseState({ ...outOfQueue, timelineItems: { nodes: [removed("manual")] } }),
+      { behindBy: null, queueExitId: "RFMQE_1", mergeQueue: { position: null } },
+    );
+  });
+
   it("reports no removal once it merged, or joined the queue again", () => {
     // Every merge ends with a removal of its own, whose reason is `merged`.
     assert.deepStrictEqual(
       baseState({ ...outOfQueue, timelineItems: { nodes: [removed("merged")] } }),
-      { behindBy: null, mergeQueue: { position: null } },
+      { behindBy: null, queueUnsettled: true, mergeQueue: { position: null } },
     );
     assert.deepStrictEqual(
       baseState({

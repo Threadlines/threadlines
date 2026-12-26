@@ -297,6 +297,27 @@ function buildTurnSubagent(
 }
 
 describe("MessagesTimeline", () => {
+  it("shows a pull request update from Threadlines without a user bubble", async () => {
+    const entry = buildUserTimelineEntry("Checks passed for PR #42 at a123456.");
+    const screen = await renderTimeline(
+      <div style={{ width: 320 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          timelineEntries={[{ ...entry, message: { ...entry.message, pullRequestWatch: true } }]}
+        />
+      </div>,
+    );
+    try {
+      await waitForProductionStyles();
+      await expect.element(page.getByText("pull request update")).toBeVisible();
+      await expect.element(page.getByText("Threadlines")).toBeVisible();
+      await expect.element(page.getByText("Checks passed for PR #42")).toBeVisible();
+      expect(document.querySelector("[data-user-message-footer]")).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("dates both messages after waking on a new day", async () => {
     const sent = new Date(MESSAGE_CREATED_AT);
     const clock = vi.spyOn(Date, "now").mockReturnValue(sent.getTime() + 60_000);

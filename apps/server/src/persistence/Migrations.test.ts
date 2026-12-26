@@ -144,6 +144,7 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
           AND from_agent IS NULL
           AND from_thread IS NULL
           AND from_outside IS NULL
+          AND pull_request_watch IS NULL
         ORDER BY created_at DESC
         LIMIT 1
       `;

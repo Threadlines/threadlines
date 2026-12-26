@@ -3425,8 +3425,8 @@ function MessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "messag
       return row.message.fromOutside !== undefined ? (
         <OutsideAgentMessageTimelineRow row={row} origin={row.message.fromOutside} />
       ) : null;
-    case "after-move":
-      return <AfterMoveMessageTimelineRow row={row} />;
+    case "threadlines-message":
+      return <ThreadlinesMessageTimelineRow row={row} />;
     case "restart":
       return <RestartTimelineRow row={row} />;
     case "user":
@@ -4722,13 +4722,15 @@ function MessageNotSentNote() {
 }
 
 /**
- * What Threadlines wrote for the agent when the thread moved here, or when
- * its move didn't happen (ChatMessage.afterMove):
- * a goal to carry on with, check-backs to set again. Folded like the
+ * What Threadlines wrote for the agent about a move or a pull request. Folded like the
  * messages agents send each other, under Threadlines' name, never read as
  * the user's.
  */
-function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+function ThreadlinesMessageTimelineRow({
+  row,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+}) {
   const ctx = use(TimelineRowCtx);
   const { message } = row;
   // Written for this thread's agent, which reads its paths in this checkout.
@@ -4736,13 +4738,16 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   return (
     <div
       className="group min-w-0 px-1 py-0.5"
-      data-after-move-message={message.id}
+      data-after-move-message={message.afterMove ? message.id : undefined}
+      data-pull-request-watch={message.pullRequestWatch ? message.id : undefined}
       title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <CaptionName className="min-w-0 truncate">Threadlines</CaptionName>
         <CaptionSeparator />
-        <span className="min-w-0 truncate">to the agent, about the move</span>
+        <span className="min-w-0 truncate">
+          {message.pullRequestWatch ? "pull request update" : "to the agent, about the move"}
+        </span>
         {message.text.length > 0 && !fold.folded ? (
           <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton

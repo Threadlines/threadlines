@@ -2,7 +2,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 
-import { decodeGitHubPullRequestListJson } from "./gitHubPullRequestList.ts";
+import { decodeGitHubPullRequestListJson, normalizeCheckStatus } from "./gitHubPullRequestList.ts";
 
 const baseRow = {
   number: 1,
@@ -47,6 +47,12 @@ describe("decodeGitHubPullRequestListJson", () => {
         [4, "closed"],
       ],
     );
+  });
+
+  it("waits for a verdict on completed checks with stale or missing conclusions", () => {
+    for (const conclusion of ["STALE", null, "UNRECOGNIZED"]) {
+      assert.equal(normalizeCheckStatus({ status: "COMPLETED", conclusion }), "pending");
+    }
   });
 
   it("collapses the status check rollup into one word", () => {

@@ -330,8 +330,10 @@ export const withUnqueuedAgentMessage = <
  * user's activity (inbox order, "last message from you").
  */
 export const isUserWrittenMessage = (message: {
+  readonly pullRequestWatch?: true | undefined;
   readonly role: string;
   readonly fromAgent?: unknown;
   readonly fromThread?: unknown;
   readonly fromOutside?: unknown;
-}): boolean => message.role === "user" && !isAgentOrigin(message);
+}): boolean =>
+  message.role === "user" && message.pullRequestWatch !== true && !isAgentOrigin(message);

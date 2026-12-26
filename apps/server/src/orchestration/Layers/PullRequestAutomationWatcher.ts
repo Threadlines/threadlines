@@ -70,6 +70,8 @@ import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import { makePullRequestWatches } from "./PullRequestWatches.ts";
 import * as Schema from "effect/Schema";
 
 import { forkPullRequestBranchPrefix, GitManager } from "../../git/GitManager.ts";
@@ -642,6 +644,39 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     // take it again before a waiter wakes.
     const noLookAskedFor = yield* Latch.make(true);
 
+    // The look permit protects this set. A branch switch can refer to a
+    // different PR, and a switch at its turn limit no longer owns failures.
+    const fixingThisLook = new Set<string>();
+    const watches = makePullRequestWatches({
+      sql: yield* SqlClient.SqlClient,
+      snapshots: projectionSnapshotQuery,
+      engine: orchestrationEngine,
+      pullRequests: pullRequestService,
+      gate: actionGate,
+      autoFixPending: (id, detail, failure): Effect.Effect<boolean> =>
+        lookSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            const outcome = yield* lookAt(id);
+            if (outcome === "started" || outcome === "busy" || outcome === "background")
+              return true;
+            const key = pairKey(id, detail.number);
+            if (!fixingThisLook.has(key)) return false;
+            // A busy checkout or an unreadable conversation leaves the failure
+            // for auto-fix to report. Only deliver it ourselves if it was already
+            // in the baseline, for example when arming after a restart.
+            const baseline = (yield* Ref.get(baselinesRef)).get(key);
+            if (!baseline || baseline.headSha !== detail.headSha) return true;
+            if (failure === "queueFailed")
+              return baseline.queueRemovalId !== detail.mergeQueue?.removal?.id;
+            return detail.checks.some(
+              (check) =>
+                check.status === "failure" &&
+                !baseline.failingCheckNames.has(checkBaselineKey(check)),
+            );
+          }),
+        ),
+    });
+
     /** A read that must not take the sweep down with it. */
     const attempt = <A, E>(operation: string, threadId: ThreadId, effect: Effect.Effect<A, E>) =>
       effect.pipe(
@@ -712,6 +747,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         if (detail === null) {
           return "unread";
         }
+        watches.remember(reference, detail);
         if (!isMeant(detail)) {
           yield* Effect.logWarning("pull-request.auto-fix.other-repository", {
             threadId,
@@ -737,6 +773,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       readonly pastes: ReadonlyArray<string>;
       /** What the message is about, for the log: `merge-queue-and-checks` and so on. */
       readonly trigger: string;
+      readonly failure: {
+        readonly headSha: string;
+        readonly checks: boolean;
+        readonly required: boolean;
+        readonly queueExitId: string | null;
+      } | null;
     }) =>
       Effect.gen(function* () {
         const createdAt = yield* nowIso;
@@ -752,6 +794,9 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               text: input.text,
               attachments: [],
             },
+            ...(input.failure
+              ? { pullRequestFailure: { number: input.number, ...input.failure } }
+              : {}),
             ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
             modelSelection: input.thread.modelSelection,
             runtimeMode: input.thread.runtimeMode,
@@ -1237,6 +1282,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
       }
       const autoFix = fixOn && !autoFixCapped;
+      if (autoFix) fixingThisLook.add(key);
       const autoMerge = mergeSwitchOf(thread, number, holders);
       const pendingRequeue = (yield* Ref.get(requeuesRef)).get(key);
       if (!autoFix && autoMerge === null && pendingRequeue === undefined) {
@@ -1530,6 +1576,17 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
                 number,
                 text,
                 pastes: pullRequestAutoFixPastes(promptInput),
+                failure:
+                  headSha && (newQueueRemoval || newlyFailing.length > 0)
+                    ? {
+                        headSha,
+                        checks: newlyFailing.length > 0,
+                        required: detail.checks.some(
+                          (check) => check.required && check.status === "failure",
+                        ),
+                        queueExitId: newQueueRemoval?.id ?? null,
+                      }
+                    : null,
                 trigger: [
                   newQueueRemoval === null ? null : "merge-queue",
                   newlyFailing.length === 0 ? null : "checks",
@@ -1972,6 +2029,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         readonly projects: Map<ProjectId, SweepProject | null>;
       },
     ) {
+      fixingThisLook.clear();
       let project = sweep ? yield* projectForLook(threadId, sweep.projectId, sweep.projects) : null;
       if (sweep && project === null) return null;
       const thread = yield* attempt(
@@ -2175,7 +2233,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     const sweep = sweepSemaphore.withPermits(1)(
       Clock.currentTimeMillis.pipe(
         Effect.flatMap((now) => Ref.set(lastFullSweepAtRef, now)),
-        Effect.andThen(runSweep("all")),
+        Effect.andThen(watches.withWatches(true, runSweep("all"))),
       ),
     );
 
@@ -2184,7 +2242,9 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
      * look, and only those, so the host is not asked about every armed pull
      * request at this pace.
      */
-    const sweepInMotion = sweepSemaphore.withPermits(1)(runSweep("in-motion"));
+    const sweepInMotion = sweepSemaphore.withPermits(1)(
+      watches.withWatches(false, runSweep("in-motion")),
+    );
 
     /**
      * One beat of the watcher's own pace: every armed thread once an
@@ -2341,7 +2401,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         });
       });
 
-    return { start, sweepNow } satisfies PullRequestAutomationWatcherShape;
+    return { start, sweepNow, watch: watches.watch } satisfies PullRequestAutomationWatcherShape;
   });
 
 export const makePullRequestAutomationWatcherLive = (

@@ -337,6 +337,7 @@ export function exportThreadHistory(
       ...(message.sentFrom !== undefined ? { sentFrom: message.sentFrom } : {}),
       ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
       ...(message.afterMove === true ? { afterMove: true as const } : {}),
+      ...(message.pullRequestWatch === true ? { pullRequestWatch: true as const } : {}),
       ...(message.notSent === true || queuedIds.has(message.id) ? { notSent: true as const } : {}),
       ...(options.room === true ? roomFieldsOf(message) : {}),
       ...threadAuthorOf(message, options.familyThreadIds),

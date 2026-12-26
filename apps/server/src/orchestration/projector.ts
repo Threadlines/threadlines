@@ -1630,6 +1630,7 @@ export function projectEvent(
               : {}),
             ...(payload.requestError !== undefined ? { requestError: payload.requestError } : {}),
             ...(payload.afterMove === true ? { afterMove: true as const } : {}),
+            ...(payload.pullRequestWatch === true ? { pullRequestWatch: true as const } : {}),
             ...(payload.requestCeiling !== undefined
               ? { requestCeiling: payload.requestCeiling }
               : {}),
@@ -1687,6 +1688,9 @@ export function projectEvent(
               : {}),
             ...(entry.afterMove === true || message.afterMove === true
               ? { afterMove: true as const }
+              : {}),
+            ...(entry.pullRequestWatch === true || message.pullRequestWatch === true
+              ? { pullRequestWatch: true as const }
               : {}),
             ...(entry.requestCeiling === undefined && message.requestCeiling !== undefined
               ? { requestCeiling: message.requestCeiling }

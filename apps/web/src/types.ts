@@ -170,6 +170,7 @@ export interface ChatMessage {
    * quiet system-written row, never as the user's.
    */
   afterMove?: true | undefined;
+  pullRequestWatch?: true | undefined;
   turnId?: TurnId | null;
   createdAt: string;
   completedAt?: string | undefined;

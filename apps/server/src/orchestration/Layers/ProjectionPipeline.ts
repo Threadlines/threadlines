@@ -1977,6 +1977,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               ? { requestError: event.payload.requestError }
               : {}),
             ...(event.payload.afterMove === true ? { afterMove: true as const } : {}),
+            ...(event.payload.pullRequestWatch === true ? { pullRequestWatch: true as const } : {}),
             ...(event.payload.requestCeiling !== undefined
               ? { requestCeiling: event.payload.requestCeiling }
               : {}),

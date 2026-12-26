@@ -55,6 +55,7 @@ import {
   type ThreadActionGateShape,
 } from "../../moves/ThreadActionGate.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { makePullRequestAutomationWatcherLive } from "./PullRequestAutomationWatcher.ts";
 
 const NOW_ISO = "2026-05-04T10:00:00.000Z";
@@ -667,6 +668,7 @@ describe("PullRequestAutomationWatcher", () => {
       Layer.provideMerge(Layer.succeed(PullRequestService, pullRequestService)),
       Layer.provideMerge(Layer.succeed(ThreadActionGate, input.gate ?? makeThreadActionGate())),
       Layer.provideMerge(ServerSettingsService.layerTest(input.settings)),
+      Layer.provide(SqlitePersistenceMemory),
     );
     runtime = ManagedRuntime.make(layer);
     const watcher = await runtime.runPromise(Effect.service(PullRequestAutomationWatcher));

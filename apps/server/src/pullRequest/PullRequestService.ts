@@ -164,7 +164,7 @@ export interface PullRequestServiceShape {
   ) => Effect.Effect<PullRequestLookupResult, PullRequestServiceError>;
   readonly detail: (
     input: PullRequestDetailInput,
-  ) => Effect.Effect<PullRequestDetail, PullRequestServiceError>;
+  ) => Effect.Effect<ObservedPullRequestDetail, PullRequestServiceError>;
   readonly activity: (
     input: PullRequestActivityInput,
   ) => Effect.Effect<PullRequestActivity, PullRequestServiceError>;
@@ -551,6 +551,9 @@ function withWriteAccess(
     : { ...entry, viewerCanWrite: access === "allowed", viewerWriteAccess: access };
 }
 
+export type ObservedPullRequestDetail = PullRequestDetail &
+  Pick<ProviderChangeRequestDetail, "gitHubObservation">;
+
 function toDetail(input: {
   readonly target: PullRequestTarget;
   readonly row: ProviderChangeRequestDetail;
@@ -559,7 +562,7 @@ function toDetail(input: {
   readonly capabilities: PullRequestCapabilities;
   /** When the read began; see `PullRequestDetail.observedAt`. */
   readonly observedAt?: string;
-}): PullRequestDetail {
+}): ObservedPullRequestDetail {
   const { project } = input.target;
   const { row } = input;
   const matchesViewer = viewerMatcher(input.viewer);
@@ -601,6 +604,7 @@ function toDetail(input: {
     checks: row.checks,
     ...(row.checksState === undefined ? {} : { checksState: row.checksState }),
     ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
+    ...(row.gitHubObservation === undefined ? {} : { gitHubObservation: row.gitHubObservation }),
     ...(row.mergeQueue === undefined ? {} : { mergeQueue: row.mergeQueue }),
     viewer: {
       canWrite: input.repository.writeAccess === "allowed",

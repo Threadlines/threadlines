@@ -50,13 +50,18 @@ const THREADLINES_AUTHOR = "Threadlines";
  * the user's choice, so its continue stays theirs.
  */
 export function threadlinesAuthor(
-  message: Pick<OrchestrationMessage, "role" | "afterMove" | "trigger" | "agentModels">,
+  message: Pick<
+    OrchestrationMessage,
+    "role" | "afterMove" | "pullRequestWatch" | "trigger" | "agentModels"
+  >,
 ): string | undefined {
   if (message.role !== "user") return undefined;
   const byHand =
     message.trigger === "accountSwitch" &&
     message.agentModels?.primary?.automaticSwitchFrom === undefined;
-  return message.afterMove === true || (message.trigger !== undefined && !byHand)
+  return message.pullRequestWatch === true ||
+    message.afterMove === true ||
+    (message.trigger !== undefined && !byHand)
     ? THREADLINES_AUTHOR
     : undefined;
 }
@@ -73,7 +78,14 @@ export function threadlinesAuthor(
 export function transcriptAuthor(
   message: Pick<
     OrchestrationMessage,
-    "role" | "fromOutside" | "fromThread" | "fromAgent" | "afterMove" | "trigger" | "agentModels"
+    | "role"
+    | "fromOutside"
+    | "fromThread"
+    | "fromAgent"
+    | "afterMove"
+    | "pullRequestWatch"
+    | "trigger"
+    | "agentModels"
   >,
 ): string | undefined {
   if (message.role !== "user") {
@@ -122,6 +134,7 @@ export function messageAuthor(
     | "fromThread"
     | "fromOutside"
     | "afterMove"
+    | "pullRequestWatch"
     | "trigger"
     | "agentModels"
   >,

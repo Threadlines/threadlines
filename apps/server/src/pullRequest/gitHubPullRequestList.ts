@@ -315,7 +315,8 @@ export function normalizeCheckStatus(
   const status = (nonEmptyText(check.status) ?? "").toUpperCase();
   const completed =
     status.length > 0 ? status === "COMPLETED" : PASSING_CHECK_CONCLUSIONS.has(conclusion);
-  if (!completed) {
+  // A completed check can be STALE or have no conclusion. Neither is a pass.
+  if (!completed || !PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
     return "pending";
   }
 

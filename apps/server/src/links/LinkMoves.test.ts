@@ -591,6 +591,7 @@ describe("LinkMoves", () => {
             wrote("about-the-last-move", { afterMove: true }),
             wrote(commandOutputMessageId("run-there", "send-1")),
             wrote(secretAnswerMessageId("request-there")),
+            wrote("watch-finished", { pullRequestWatch: true }),
           ],
         },
       });
@@ -599,13 +600,18 @@ describe("LinkMoves", () => {
       const command = dispatched.find((entry) => entry.type === "thread.import");
       assert(command?.type === "thread.import");
       assert.deepEqual(
-        command.messages.map(({ trigger, afterMove }) => ({ trigger, afterMove })),
+        command.messages.map(({ trigger, afterMove, pullRequestWatch }) => ({
+          trigger,
+          afterMove,
+          pullRequestWatch,
+        })),
         [
-          { trigger: undefined, afterMove: undefined },
-          { trigger: "usageLimitReset", afterMove: undefined },
-          { trigger: undefined, afterMove: true },
-          { trigger: undefined, afterMove: undefined },
-          { trigger: undefined, afterMove: undefined },
+          { trigger: undefined, afterMove: undefined, pullRequestWatch: undefined },
+          { trigger: "usageLimitReset", afterMove: undefined, pullRequestWatch: undefined },
+          { trigger: undefined, afterMove: true, pullRequestWatch: undefined },
+          { trigger: undefined, afterMove: undefined, pullRequestWatch: undefined },
+          { trigger: undefined, afterMove: undefined, pullRequestWatch: undefined },
+          { trigger: undefined, afterMove: undefined, pullRequestWatch: true },
         ],
       );
       // A command's output and a saved key are told by their id, which keeps
@@ -615,11 +621,11 @@ describe("LinkMoves", () => {
       const requests = ids.map(secretRequestIdOfAnswerMessage);
       assert.deepEqual(
         runs.map((run) => run !== null),
-        [false, false, false, true, false],
+        [false, false, false, true, false, false],
       );
       assert.deepEqual(
         requests.map((request) => request !== null),
-        [false, false, false, false, true],
+        [false, false, false, false, true, false],
       );
       assert.notInclude(runs, "run-there");
       assert.notInclude(requests, "request-there");

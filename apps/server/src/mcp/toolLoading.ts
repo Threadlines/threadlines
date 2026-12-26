@@ -114,6 +114,7 @@ export function buildOnDemandToolInstructions(input: {
   const actions = named(["thread_request_action", "thread_archived"]);
   const alert = named(["alert_assistants"]);
   const choice = named(["ask_choice"]);
+  const watch = named(["pr_watch"]);
   const computerBrowser = input.computerCapabilities?.browser ?? true;
   const computerNative = input.computerCapabilities?.nativeApps ?? true;
   const computerHint =
@@ -131,6 +132,7 @@ export function buildOnDemandToolInstructions(input: {
               `- The rest of native app control (\`${input.computerPrefix}*\`): clicking, typing, key presses, scrolling, dragging, screenshots, and app window actions.`,
             ];
   const lines = [
+    ...(watch ? [`- Resume on GitHub PR checks or merge results without polling (${watch}).`] : []),
     ...(choice
       ? [`- Ask a choice or typed-answer question while you keep working (${choice}).`]
       : []),
