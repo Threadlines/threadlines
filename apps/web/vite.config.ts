@@ -197,6 +197,8 @@ export default defineConfig({
                   "!src/**/__screenshots__/**",
                   "!.vitest/**",
                 ],
+                // Reuse the verdict without restoring old preview screenshots.
+                output: [],
                 untrackedEnv: ["THREADLINES_TEST_WORKERS"],
               },
       },

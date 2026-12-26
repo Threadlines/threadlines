@@ -14,7 +14,7 @@
     "smoke-test": "node scripts/smoke-test.mjs",
     "smoke-test:browser": "node scripts/browser-smoke.mjs",
     "start": "node scripts/start-electron.mjs",
-    "test": "node ./node_modules/vite-plus/bin/vp test run --passWithNoTests",
+    "test": "vp exec vp test run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "vendor:playwright": "node ../../scripts/extract-playwright-injected.ts"
   },
