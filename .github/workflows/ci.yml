@@ -232,6 +232,7 @@ jobs:
             scope: web
             command: vp exec vp run --filter @threadlines/web typecheck
           - name: Typecheck Server
+            scope: server
             command: vp exec vp run --filter @threadlines/server typecheck
           - name: Typecheck Packages
             command: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' --filter '!@threadlines/server' typecheck
