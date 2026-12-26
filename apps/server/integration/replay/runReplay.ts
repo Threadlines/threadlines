@@ -137,6 +137,7 @@ export const runReplayScenario = (input: {
     let recorder: Recorder | null = null;
     const harness = yield* makeOrchestrationIntegrationHarness({
       provider: ProviderDriverKind.make(input.provider),
+      reuseEmptyDatabase: input.mode.kind === "replay",
       serverSettings: REPLAY_SERVER_SETTINGS,
       ...(input.secretScrubber !== undefined ? { secretScrubber: input.secretScrubber } : {}),
       realAdapter: (paths) =>

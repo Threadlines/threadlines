@@ -281,6 +281,8 @@ interface MakeOrchestrationIntegrationHarnessOptions {
    * earlier harness's `rootDir`, or one a test filled. Absent: a new folder.
    */
   readonly rootDir?: string;
+  /** Start a new test folder with a private copy of the empty, migrated database. */
+  readonly reuseEmptyDatabase?: boolean;
   /** Worktrees and branches are made by git itself, and `bootstrap` is there to ask for them. */
   readonly realGit?: boolean;
   /** Terminals run real shells, and deleting a thread cleans up after it. */
@@ -309,6 +311,9 @@ const realCodexAdapter: RealProviderAdapter = {
     return yield* makeCodexAdapter(codexSettings);
   }).pipe(Effect.orDie),
 };
+
+// Each test file migrates one empty database. Only its bytes survive between cases.
+let emptyDatabase: Uint8Array | undefined;
 
 export const makeOrchestrationIntegrationHarness = (
   options?: MakeOrchestrationIntegrationHarnessOptions,
@@ -359,6 +364,18 @@ export const makeOrchestrationIntegrationHarness = (
           Effect.map(ServerConfig, (base) => ({ ...base, ...options.serverConfigPatch })),
         ).pipe(Layer.provide(ServerConfig.layerTest(workspaceDir, rootDir)))
       : ServerConfig.layerTest(workspaceDir, rootDir);
+    if (options?.reuseEmptyDatabase && options.rootDir === undefined && !options.realCodex) {
+      if (emptyDatabase) {
+        yield* fileSystem.writeFile(dbPath, emptyDatabase, { flag: "wx" });
+      } else {
+        // Close the last connection so SQLite checkpoints the WAL before we
+        // read the file. No application service has written to it yet.
+        yield* Layer.build(
+          makeSqlitePersistenceLive(dbPath, { backgroundWalCheckpoint: false }),
+        ).pipe(Effect.scoped);
+        emptyDatabase = yield* fileSystem.readFile(dbPath);
+      }
+    }
     const persistenceLayer = makeSqlitePersistenceLive(dbPath);
     const orchestrationLayer = OrchestrationEngineLive.pipe(
       Layer.provide(OrchestrationProjectionPipelineLive),
