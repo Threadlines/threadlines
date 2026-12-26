@@ -2,11 +2,20 @@ name: Docker Image
 
 run-name: Docker image ${{ inputs.version }}
 
-# npm-package.yml starts this after each stable npm publish. It can't listen
-# for the GitHub release: release.yml publishes the release with GITHUB_TOKEN,
-# and GitHub doesn't start workflows from that token's release events (only
-# workflow_dispatch and repository_dispatch are exempt).
+# Stable publishes call this workflow in the same run so both jobs use
+# the same tested tarball. Manual rebuilds fetch the version from npm.
 on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      tag_latest:
+        required: true
+        type: boolean
+      use_published_tarball:
+        required: true
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -54,7 +63,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag_latest=$tag_latest" >> "$GITHUB_OUTPUT"
 
+      - name: Download the tarball accepted by npm
+        if: ${{ inputs.use_published_tarball }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-server-tarball
+          path: ${{ runner.temp }}/npm-tarball
+
+      - name: Check the package and version before building
+        if: ${{ inputs.use_published_tarball }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/npm-tarball/threadlines-server-$VERSION.tgz"
+          tar -xOzf "$tarball" package/package.json |
+            jq -e --arg version "$VERSION" '.name == "@threadlines/server" and .version == $version'
+          cp "$tarball" docker/server.tgz
+
       - name: Wait for the npm package
+        if: ${{ !inputs.use_published_tarball }}
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         # The npm registry can take a while to serve a version it just
@@ -100,6 +128,7 @@ jobs:
           tags: threadlines-smoke:candidate
           build-args: |
             THREADLINES_VERSION=${{ steps.meta.outputs.version }}
+            USE_PUBLISHED_TARBALL=${{ inputs.use_published_tarball || false }}
 
       - name: Boot smoke
         # A broken image must never publish: it has to come up, answer HTTP,
@@ -160,3 +189,4 @@ jobs:
             ${{ steps.meta.outputs.tag_latest == 'true' && format('{0}:latest', env.IMAGE) || '' }}
           build-args: |
             THREADLINES_VERSION=${{ steps.meta.outputs.version }}
+            USE_PUBLISHED_TARBALL=${{ inputs.use_published_tarball || false }}

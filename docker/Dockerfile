@@ -16,7 +16,13 @@ ARG THREADLINES_VERSION=latest
 # with a toolchain and only the result ships.
 FROM node:22-bookworm AS build
 ARG THREADLINES_VERSION
-RUN npm install -g --prefix /opt/threadlines "@threadlines/server@${THREADLINES_VERSION}"
+ARG USE_PUBLISHED_TARBALL=false
+RUN --mount=type=bind,target=/context \
+    if [ "$USE_PUBLISHED_TARBALL" = true ]; then \
+      npm install -g --prefix /opt/threadlines /context/server.tgz; \
+    else \
+      npm install -g --prefix /opt/threadlines "@threadlines/server@${THREADLINES_VERSION}"; \
+    fi
 
 FROM node:22-bookworm-slim
 
