@@ -7,7 +7,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "test": "vp exec vp test run --config ../../vite.config.ts",
+    "test": "node ./node_modules/vite-plus/bin/vp test run --config ../../vite.config.ts",
     "typecheck": "astro check"
   },
   "dependencies": {
