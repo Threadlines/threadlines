@@ -170,6 +170,11 @@ export const ServerProviderAuth = Schema.Struct({
    * other. Never shown.
    */
   accountId: Schema.optional(TrimmedNonEmptyString),
+  /**
+   * Whether the account pays for a plan, for a provider that says so (Muse).
+   * Without one, every request is billed. Unset when it isn't known.
+   */
+  subscriptionActive: Schema.optional(Schema.Boolean),
   capabilities: Schema.optional(ServerProviderAuthCapabilities),
   signInEnds: Schema.optional(ServerProviderSignInEnds),
   supportsChatgptAccountSwitching: Schema.optional(Schema.Boolean),
@@ -433,6 +438,8 @@ export const ServerProviderModel = Schema.Struct({
   metaLabel: Schema.optional(TrimmedNonEmptyString),
   /** Promotional pricing chip from the provider's catalog, e.g. "Free". */
   promoLabel: Schema.optional(TrimmedNonEmptyString),
+  /** The provider charges for each use of this model, or may, whatever the account's plan. */
+  billedPerUse: Schema.optionalKey(Schema.Literal(true)),
   availabilityMessage: Schema.optional(TrimmedNonEmptyString),
   upgrade: Schema.optional(TrimmedNonEmptyString),
   upgradeInfo: Schema.optional(ModelUpgradeInfo),

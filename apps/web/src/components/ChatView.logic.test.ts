@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  type ModelSelection,
   OutsideAgentConnectionId,
   type OrchestrationThreadActivity,
   ProjectId,
@@ -65,6 +66,9 @@ import {
   requestSetupTerminalReveal,
   settleSetupTerminalReveal,
   goalSavesModelPick,
+  automaticSwitchForDraft,
+  followAutomaticSwitches,
+  settledSession,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
@@ -664,6 +668,378 @@ describe("deriveProviderAuthReconnectPrompt", () => {
         threadError: "Sandbox setup failed",
       }),
     ).toBeNull();
+  });
+});
+
+describe("automaticSwitchForDraft", () => {
+  const login = (id: string) => ProviderInstanceId.make(id);
+  /** A sent message: its account, and the one an automatic switch took it from. */
+  const sent = (id: string, instance: string, from?: string): ChatMessage => ({
+    id: MessageId.make(id),
+    role: "user",
+    text: "",
+    turnId: null,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    streaming: false,
+    agentModels: {
+      primary: {
+        modelSelection: { instanceId: login(instance), model: "m" },
+        nameIndex: 1,
+        ...(from === undefined ? {} : { automaticSwitchFrom: login(from) }),
+      },
+    },
+  });
+  /** A sent message that moved to a listed backup. */
+  const handoff = (id: string, instance: string, from: string): ChatMessage => {
+    const message = sent(id, instance, from);
+    const stamp = message.agentModels!.primary!;
+    const automaticSwitchFromModel = { instanceId: login(from), model: "m" };
+    return { ...message, agentModels: { primary: { ...stamp, automaticSwitchFromModel } } };
+  };
+  const twoMoves = [sent("1", "a"), sent("2", "b", "a"), handoff("3", "c", "b")];
+  /** A handoff from `a` to `b` that the user cancelled before it was sent. */
+  const cancelled: ChatMessage = { ...handoff("2", "b", "a"), notSent: true };
+
+  it.each<{
+    readonly name: string;
+    readonly messages: ChatMessage[];
+    readonly draft: string | null;
+    /** The draft's model, when it isn't the one the messages ran on. */
+    readonly model?: string;
+    /** The last message this view already followed. */
+    readonly followed?: string;
+    readonly follows: string | undefined;
+  }>([
+    { name: "one move away from its account", messages: twoMoves, draft: "b", follows: "c" },
+    { name: "a move and then a handoff", messages: twoMoves, draft: "a", follows: "c" },
+    {
+      name: "two moves between accounts, when it left the first by hand",
+      messages: [sent("1", "a"), sent("2", "b", "a"), sent("3", "c", "b")],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "a restart after a move between accounts, when it was picked by hand",
+      messages: [
+        sent("1", "a"),
+        sent("2", "b", "a"),
+        { ...sent("3", "b"), trigger: "serverRestart" },
+      ],
+      draft: "a",
+      follows: undefined,
+    },
+    { name: "a draft already there", messages: twoMoves, draft: "c", follows: undefined },
+    { name: "a draft on another account", messages: twoMoves, draft: "d", follows: undefined },
+    { name: "a draft with no pick", messages: twoMoves, draft: null, follows: undefined },
+    {
+      name: "a move before the user's own later message",
+      messages: [...twoMoves, sent("4", "c")],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "a move that was never sent",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "moves made on the computer the chat came from",
+      messages: twoMoves.map((message) => ({ ...message, imported: true as const })),
+      draft: "b",
+      follows: undefined,
+    },
+    {
+      name: "a restart that followed the move",
+      messages: [...twoMoves, { ...sent("4", "c"), trigger: "serverRestart" }],
+      draft: "a",
+      follows: "c",
+    },
+    {
+      name: "a reset that followed the move",
+      messages: [...twoMoves, { ...sent("4", "c"), trigger: "usageLimitReset" }],
+      draft: "a",
+      follows: "c",
+    },
+    {
+      name: "the user picked again since the last move it followed",
+      messages: twoMoves,
+      draft: "a",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a handoff it followed was cancelled",
+      messages: [sent("1", "a"), cancelled],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "the first switch in a chat that moved here was cancelled",
+      messages: [{ ...sent("1", "a"), imported: true }, cancelled],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "a move between accounts it followed was cancelled",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "a move to an account the user had picked with another model was cancelled",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "b",
+      model: "other",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a handoff was cancelled after the user changed the backup's model",
+      messages: [sent("1", "a"), cancelled],
+      draft: "b",
+      model: "other",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a move between accounts was cancelled and the chat then went to a backup",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }, handoff("3", "c", "a")],
+      draft: "b",
+      followed: "2",
+      follows: "c",
+    },
+    {
+      name: "a cancelled handoff that was sent again",
+      messages: [sent("1", "a"), cancelled, handoff("3", "b", "a")],
+      draft: "b",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a cancelled handoff that then went to another backup",
+      messages: [sent("1", "a"), cancelled, handoff("3", "c", "a")],
+      draft: "b",
+      followed: "2",
+      follows: "c",
+    },
+    {
+      name: "a handoff was cancelled and the user picked another account",
+      messages: [sent("1", "a"), cancelled],
+      draft: "d",
+      followed: "2",
+      follows: undefined,
+    },
+  ])("settles a draft after $name", ({ messages, draft, model = "m", followed, follows }) => {
+    const moved = automaticSwitchForDraft(
+      messages,
+      draft === null ? null : { instanceId: login(draft), model },
+      followed as MessageId | undefined,
+    );
+
+    expect(moved?.instanceId).toBe(follows);
+  });
+});
+
+describe("a move to a backup that Stop called off", () => {
+  const first = { instanceId: ProviderInstanceId.make("first"), model: "m" };
+  const backup = { instanceId: ProviderInstanceId.make("backup"), model: "n" };
+  const asked: ChatMessage = {
+    id: MessageId.make("asked"),
+    role: "user",
+    text: "",
+    turnId: null,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    streaming: false,
+    agentModels: { primary: { modelSelection: first, nameIndex: 1 } },
+  };
+  const moved: ChatMessage = {
+    ...asked,
+    id: MessageId.make("moved"),
+    agentModels: {
+      primary: {
+        modelSelection: backup,
+        nameIndex: 1,
+        automaticSwitchFrom: first.instanceId,
+        automaticSwitchFromModel: first,
+      },
+    },
+  };
+  const request: ChatMessage = { ...asked, id: MessageId.make("request"), agentModels: {} };
+  /** A child's report that waits for its turn. It carries the pick the chat had when it came. */
+  const report: ChatMessage = {
+    ...asked,
+    id: MessageId.make("report"),
+    agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+  };
+  const queuedFollowUps = [
+    { messageId: report.id, text: "", attachments: [], queuedAt: report.createdAt },
+  ] as unknown as NonNullable<Thread["queuedFollowUps"]>;
+  /** The chat after `messages`, with its session still on the backup. */
+  const chat = (
+    messages: ChatMessage[],
+    modelSelection = first,
+    latestTurn?: NonNullable<Parameters<typeof makeThread>[0]>["latestTurn"],
+  ): Thread => ({
+    ...makeThread({
+      messages,
+      latestTurn: latestTurn ?? null,
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: backup.instanceId,
+        status: "ready",
+        orchestrationStatus: "stopped",
+        createdAt: "2026-12-22T00:00:00.000Z",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      },
+    }),
+    modelSelection,
+  });
+  const onBackup = {
+    turnId: TurnId.make("on-backup"),
+    state: "completed" as const,
+    requestedAt: "2026-12-22T00:00:01.000Z",
+    startedAt: null,
+    completedAt: null,
+  };
+  const refused: ChatMessage = {
+    ...moved,
+    agentModels: {
+      primary: { ...moved.agentModels!.primary!, automaticSwitchRefusedTurns: [onBackup.turnId] },
+    },
+  };
+  const firstsOther = { ...first, instanceId: ProviderInstanceId.make("first-other") };
+  const backupsOther = { ...backup, instanceId: ProviderInstanceId.make("backup-other") };
+
+  it.each([
+    { state: "was called off", thread: chat([asked, moved]), runsOn: undefined },
+    {
+      state: "was called off, and Retry went to the first provider's other account",
+      thread: chat([asked, moved], firstsOther),
+      runsOn: undefined,
+    },
+    {
+      state: "went through before a goal saved another pick",
+      thread: chat([asked, moved], firstsOther, onBackup),
+      runsOn: backup.instanceId,
+    },
+    {
+      state: "was called off before another request arrived",
+      thread: chat([asked, moved, request]),
+      runsOn: undefined,
+    },
+    {
+      state: "was called off after the backup refused its message",
+      thread: chat([asked, refused], first, onBackup),
+      runsOn: undefined,
+    },
+    { state: "stands", thread: chat([asked, moved], backup), runsOn: backup.instanceId },
+    {
+      state: "came with the chat from another computer",
+      thread: chat([asked, { ...moved, imported: true }]),
+      runsOn: backup.instanceId,
+    },
+  ])(
+    "counts the backup's session as the chat's own only while the move stands: it $state",
+    (row) => {
+      expect(settledSession(row.thread)?.providerInstanceId).toBe(row.runsOn);
+    },
+  );
+
+  it("leaves the model picker with the first account's agent", () => {
+    const claude = ProviderDriverKind.make("claudeAgent");
+
+    const locked = deriveLockedProvider({
+      thread: chat([asked, moved]),
+      selectedProvider: claude,
+      threadProvider: claude,
+    });
+
+    expect(locked).toBe(claude);
+  });
+
+  // Each row: the chat as it is now, and what its draft on `draft` had followed until then.
+  it.each<{
+    readonly name: string;
+    readonly thread: Thread;
+    readonly draft: ModelSelection;
+    readonly latestId: MessageId;
+    readonly calledOffId?: MessageId;
+    readonly goesTo: ModelSelection | undefined;
+  }>([
+    {
+      name: "back from a move in a chat with earlier messages",
+      thread: chat([asked, moved]),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move that opened the chat",
+      thread: chat([moved]),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move that another chat's request followed before Stop",
+      thread: chat([asked, moved, request]),
+      draft: backup,
+      latestId: request.id,
+      goesTo: first,
+    },
+    {
+      name: "back from a move with a child's report waiting behind it",
+      thread: { ...chat([asked, moved, report]), queuedFollowUps },
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "nowhere when Retry goes to the first provider's other account",
+      thread: chat([asked, moved], firstsOther),
+      draft: first,
+      latestId: asked.id,
+      calledOffId: moved.id,
+      goesTo: undefined,
+    },
+    {
+      name: "to the backup provider's other account when Retry goes there",
+      thread: chat([asked, moved], backupsOther),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: backupsOther,
+    },
+    {
+      name: "nowhere when the user has picked another account since",
+      thread: chat([asked, moved]),
+      draft: firstsOther,
+      latestId: moved.id,
+      goesTo: undefined,
+    },
+    {
+      name: "to the backup when the move stands",
+      thread: chat([asked, moved], backup),
+      draft: first,
+      latestId: asked.id,
+      goesTo: backup,
+    },
+  ])("sends the draft $name", ({ thread, draft, latestId, calledOffId, goesTo }) => {
+    const followed = followAutomaticSwitches(thread, draft, { latestId, calledOffId });
+
+    expect(followed?.moved).toEqual(goesTo);
+  });
+
+  it.each([
+    { saved: "back when it had followed the move", draft: backup, goesTo: first },
+    { saved: "nowhere when it holds another pick", draft: firstsOther, goesTo: undefined },
+  ])("sends a saved draft $saved, the first time the chat is opened", ({ draft, goesTo }) => {
+    const followed = followAutomaticSwitches(chat([asked, moved]), draft, undefined);
+
+    expect(followed?.moved).toEqual(goesTo);
   });
 });
 

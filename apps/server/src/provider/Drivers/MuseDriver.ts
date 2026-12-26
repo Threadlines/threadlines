@@ -135,6 +135,17 @@ function clearNoUsageYetNotice(auth: ServerProvider["auth"]): ServerProvider["au
   return hasOtherCaps ? { ...restAuth, capabilities: otherCaps } : restAuth;
 }
 
+/** Live usage proves a plan, but only for the account it names: a running host can lag a new sign-in. */
+export function withLivePlanUsage(
+  auth: ServerProvider["auth"],
+  reportedAccountKey: string | undefined,
+): ServerProvider["auth"] {
+  const cleared = clearNoUsageYetNotice(auth);
+  return reportedAccountKey !== undefined && reportedAccountKey === museAccountIdentityKey(auth)
+    ? { ...cleared, subscriptionActive: true }
+    : cleared;
+}
+
 /**
  * Reconciles live `usage/changed` updates and probe results for Muse Code:
  * - Never carries subscription usage across sign-out or Meta account changes.
@@ -362,7 +373,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
             applied = true;
             return {
               ...current,
-              auth: clearNoUsageYetNotice(current.auth),
+              auth: withLivePlanUsage(current.auth, eventAccountKey),
               accountUsage,
             };
           });
@@ -381,7 +392,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 ...cachedProbe,
                 snapshot: {
                   ...cachedProbe.snapshot,
-                  auth: clearNoUsageYetNotice(cachedProbe.snapshot.auth),
+                  auth: withLivePlanUsage(cachedProbe.snapshot.auth, eventAccountKey),
                   accountUsage,
                 },
                 checkedAtMs: yield* Clock.currentTimeMillis,
@@ -559,9 +570,8 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
                 checkedAtMs: nowMs,
                 mayHaveSubscriptionUsage:
                   checked.accountUsage !== undefined ||
-                  (checked.auth.status === "authenticated" &&
-                    checked.auth.type !== "apiKey" &&
-                    lastSubscriptionActive !== false),
+                  // A plan can start at any time, and changes no file here.
+                  (checked.auth.status === "authenticated" && checked.auth.type !== "apiKey"),
                 earliestResetMs: earliestUsageResetMs(checked.accountUsage),
               }
             : undefined;

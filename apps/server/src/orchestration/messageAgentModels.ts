@@ -22,6 +22,7 @@ import type {
   OrchestrationThread,
   ProviderInstanceId,
   ThreadParticipantId,
+  TurnId,
 } from "@threadlines/contracts";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { numberedRoomHandle, roomAgentKey } from "@threadlines/shared/threadParticipants";
@@ -103,6 +104,19 @@ export function assistantMessageModel(
     : sentAgentModel(thread, author);
 }
 
+/** What an automatic switch moved away from, or undefined when the message made none. */
+export function automaticSwitchSource(
+  stamp: MessageAgentModel | undefined,
+): ModelSelection | undefined {
+  if (!stamp?.automaticSwitchFrom) return undefined;
+  return (
+    stamp.automaticSwitchFromModel ?? {
+      ...stamp.modelSelection,
+      instanceId: stamp.automaticSwitchFrom,
+    }
+  );
+}
+
 /**
  * Keep the handle's number when an agent changes models. The fallback for
  * older handles counts agents on that model in join order, including guests
@@ -114,6 +128,8 @@ export function messageAgentModels(
     readonly participantId: ThreadParticipantId | null;
     readonly modelSelection: ModelSelection;
     readonly automaticSwitchFrom?: ProviderInstanceId;
+    readonly automaticSwitchFromModel?: ModelSelection;
+    readonly automaticSwitchAfterTurn?: TurnId;
     readonly resetAfterSwitch?: string;
   }>,
 ): Record<string, MessageAgentModel> {
@@ -140,6 +156,12 @@ export function messageAgentModels(
     stamps[roomAgentKey(agent.participantId)] = {
       modelSelection: agent.modelSelection,
       ...(agent.automaticSwitchFrom ? { automaticSwitchFrom: agent.automaticSwitchFrom } : {}),
+      ...(agent.automaticSwitchFromModel
+        ? { automaticSwitchFromModel: agent.automaticSwitchFromModel }
+        : {}),
+      ...(agent.automaticSwitchAfterTurn
+        ? { automaticSwitchAfterTurn: agent.automaticSwitchAfterTurn }
+        : {}),
       ...(agent.resetAfterSwitch ? { resetAfterSwitch: agent.resetAfterSwitch } : {}),
       ...(handle !== undefined ? { handle } : {}),
       nameIndex: sameModel + 1,

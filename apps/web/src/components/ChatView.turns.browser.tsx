@@ -1805,6 +1805,89 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("offers the first account's other logins once Stop ends a move to a backup", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-stopped-move"),
+      targetText: "continue this work",
+      sessionStatus: "stopped",
+    });
+    const thread = snapshot.threads[0]!;
+    const first = thread.modelSelection;
+    const backup = { instanceId: ProviderInstanceId.make("backup"), model: "claude-fable-5" };
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture(next) {
+        const account = {
+          ...next.serverConfig.providers[0]!,
+          continuation: { groupKey: "first" },
+        };
+        const spare = {
+          ...account,
+          instanceId: backup.instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Backup",
+          continuation: { groupKey: "backup" },
+          models: [
+            {
+              slug: backup.model,
+              name: backup.model,
+              isCustom: false,
+              capabilities: createModelCapabilities({ optionDescriptors: [] }),
+            },
+          ],
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("alternate"), displayName: "Team" },
+            spare,
+            { ...spare, instanceId: ProviderInstanceId.make("backup-2"), displayName: "Spare" },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: [
+          {
+            ...thread,
+            messages: [
+              {
+                ...thread.messages.find(({ role }) => role === "user")!,
+                agentModels: {
+                  primary: {
+                    modelSelection: backup,
+                    nameIndex: 1,
+                    automaticSwitchFrom: first.instanceId,
+                    automaticSwitchFromModel: first,
+                    ...(thread.latestTurn
+                      ? { automaticSwitchAfterTurn: thread.latestTurn.turnId }
+                      : {}),
+                  },
+                },
+              },
+            ],
+            session: {
+              ...thread.session!,
+              providerInstanceId: backup.instanceId,
+              lastError: "You've hit your weekly limit",
+              lastErrorAt: NOW_ISO,
+              lastErrorUsageLimit: { window: "weekly", resetsAt: isoAt(3_600) },
+            },
+          },
+        ],
+      },
+    });
+    try {
+      await expect.element(page.getByRole("button", { name: /Use .*Team/ })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: /Spare/ })).not.toBeInTheDocument();
+      // The notice speaks of the account that hit the limit, not of the backup that never ran.
+      await expect.element(page.getByText(/Codex.*weekly limit/)).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   const limitedAgentId = ThreadParticipantId.make("c44e73b1-ef58-4fbe-91fc-b65130a50cc2");
   const limitedModel = createModelSelection(ProviderInstanceId.make("codex-room"), "gpt-5", [
     { id: "reasoningEffort", value: "persistent" },

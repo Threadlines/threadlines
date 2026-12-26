@@ -61,6 +61,7 @@ import {
   withPrimaryCapabilities,
   setDraftThreadWithoutWorktree,
   createSnapshotWithPendingUserInput,
+  createSnapshotWithPlanFollowUpPrompt,
   waitForLayout,
   waitForElement,
   waitForURL,
@@ -437,6 +438,72 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       await mounted.cleanup();
     }
   });
+
+  it.each([
+    {
+      name: "a typed message",
+      prompt: "Ship it",
+      snapshot: () =>
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("earlier-message"),
+          targetText: "Earlier message",
+        }),
+      sendButton: waitForSendButton,
+    },
+    {
+      name: "a plan's Implement",
+      prompt: "",
+      snapshot: () => createSnapshotWithPlanFollowUpPrompt(),
+      sendButton: () => waitForButtonByText("Implement"),
+    },
+  ])(
+    "names the message a changed model went out with when it saves the pick after $name",
+    async ({ prompt, snapshot, sendButton }) => {
+      const codex = ProviderInstanceId.make("codex");
+      const base = snapshot();
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: withCodexModels,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            modelSelection: createModelSelection(codex, "gpt-5.6-sol"),
+          })),
+        },
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+            : undefined,
+      });
+      const sent = (type: string) =>
+        wsRequests.find(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand && request.type === type,
+        );
+      try {
+        const pick = createModelSelection(codex, "gpt-6-astra");
+        useComposerDraftStore.getState().setModelSelection(THREAD_REF, pick);
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, prompt);
+
+        (await sendButton()).click();
+        await vi.waitFor(() => expect(sent("thread.meta.update")).toBeDefined(), {
+          timeout: 8_000,
+          interval: 16,
+        });
+
+        const { message } = sent("thread.turn.start") as unknown as {
+          message: { messageId: string };
+        };
+        expect(sent("thread.meta.update")).toMatchObject({
+          modelSelection: pick,
+          sentWith: message.messageId,
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("starts a new thread as a room from the model picker when the computer has Rooms on", async () => {
     setDraftThreadWithoutWorktree();
@@ -933,6 +1000,112 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             },
           }),
         );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  // Each row: what the message box had picked before the chat moved to its backup.
+  it.each([
+    { box: "no pick", drafted: null },
+    { box: "the first account picked", drafted: "codex" },
+  ])(
+    "sends to the first account once a move is called off, with $box",
+    async ({ box, drafted }) => {
+      const first = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6-sol");
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const backup = createModelSelection(ProviderInstanceId.make("backup"), "claude-fable-5");
+      const base = createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("moved"),
+        targetText: "Earlier message",
+      });
+      const thread = base.threads[0]!;
+      const moved = {
+        ...thread.messages.find(({ role }) => role === "user")!,
+        id: MessageId.make(`moved-with-${box}`),
+        agentModels: {
+          primary: {
+            modelSelection: backup,
+            nameIndex: 1,
+            automaticSwitchFrom: first.instanceId,
+            automaticSwitchFromModel: first,
+            ...(thread.latestTurn ? { automaticSwitchAfterTurn: thread.latestTurn.turnId } : {}),
+          },
+        },
+      };
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, drafted ? first : null);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: (next) => {
+          withCodexModels(next);
+          const [codex] = next.serverConfig.providers;
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [
+              codex!,
+              {
+                ...codex!,
+                instanceId: backup.instanceId,
+                driver: claude,
+                displayName: "Backup",
+                models: [{ ...codex!.models[0]!, slug: backup.model, name: backup.model }],
+              },
+            ],
+          };
+        },
+        snapshot: {
+          ...base,
+          threads: [
+            {
+              ...thread,
+              messages: [moved],
+              modelSelection: backup,
+              session: {
+                ...thread.session!,
+                providerName: claude,
+                providerInstanceId: backup.instanceId,
+              },
+            },
+          ],
+        },
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 2 }
+            : undefined,
+      });
+      try {
+        const picker = await waitForElement(
+          findComposerProviderModelPicker,
+          "Unable to find the composer's model picker.",
+        );
+        await vi.waitFor(() => expect(picker.textContent).toContain(backup.model));
+
+        // What Stop does on the server while the backup is starting.
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: fixture.snapshot.snapshotSequence + 1,
+            eventId: EventId.make("evt-move-called-off"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: NOW_ISO,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.meta-updated",
+            payload: { threadId: THREAD_ID, modelSelection: first, updatedAt: NOW_ISO },
+          },
+        });
+        await page.getByTestId("composer-editor").fill("Go on");
+        await userEvent.keyboard("{Enter}");
+
+        await vi.waitFor(() => {
+          expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+            modelSelection: first,
+          });
+        });
       } finally {
         await mounted.cleanup();
       }

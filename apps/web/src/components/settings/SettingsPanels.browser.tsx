@@ -1,6 +1,7 @@
 import "../../index.css";
 
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   type AcpRegistryCatalog,
   type AcpRegistryCatalogAgent,
   type AssistantAlertTarget,
@@ -4969,6 +4970,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       readonly saved?: typeof DEFAULT_CLIENT_SETTINGS;
       readonly updateClientSettings?: (patch: object) => Promise<object>;
     } = {},
+    providers = [codexWithAstra()],
   ) => {
     const updateSettings = vi
       .fn<LocalApi["server"]["updateSettings"]>()
@@ -4983,7 +4985,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     } as unknown as LocalApi;
     setServerConfigSnapshot({
       ...createBaseServerConfig(),
-      providers: [codexWithAstra()],
+      providers,
       settings: { ...DEFAULT_SERVER_SETTINGS, ...settings },
     });
     mounted = await renderWithTestRouter(
@@ -5165,6 +5167,95 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect
       .element(page.getByText("No other agents. New threads start with one agent."))
       .toBeInTheDocument();
+  });
+
+  it("lists the backups in order, moves one up and removes one", async () => {
+    const away = { instanceId: ProviderInstanceId.make("away"), model: "carbon" };
+    const updateSettings = await mountWith({ usageSwitchBackups: [away, astra] });
+
+    await expect
+      .element(page.getByText("This provider isn't set up here. Threads skip it until it's back."))
+      .toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Move backup 1 up" })).toBeDisabled();
+
+    await page.getByRole("button", { name: "Move backup 2 up" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ usageSwitchBackups: [astra, away] });
+    });
+
+    await page.getByRole("button", { name: "Remove backup 1" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenLastCalledWith({ usageSwitchBackups: [away] });
+    });
+  });
+
+  it.each([
+    {
+      why: "is billed per use",
+      login: { auth: { status: "authenticated" as const, type: "apiKey" } },
+      note: "This account is billed per use, so threads skip it.",
+    },
+    {
+      why: "may lack a subscription",
+      login: {
+        driver: ProviderDriverKind.make("muse"),
+        auth: { status: "authenticated" as const, type: "metaAccount" },
+      },
+      note: "Threads skip this account until Muse Code says it has a subscription.",
+    },
+    {
+      why: "is on a model that may be billed per use",
+      login: {
+        models: codexWithAstra().models.map((model) => ({ ...model, billedPerUse: true as const })),
+      },
+      note: "This model may be billed per use, so threads skip it.",
+    },
+  ])("says threads skip a backup that $why", async ({ login, note }) => {
+    await mountWith({ usageSwitchBackups: [astra] }, undefined, undefined, [
+      { ...codexWithAstra(), ...login },
+    ]);
+
+    await expect.element(page.getByText(note)).toBeInTheDocument();
+  });
+
+  it("offers no backup to add while the only provider is turned off", async () => {
+    await mountWith({}, undefined, undefined, [{ ...codexWithAstra(), enabled: false }]);
+
+    await expect
+      .element(page.getByText("No other providers. Threads stay on their own."))
+      .toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Add backup" })).not.toBeInTheDocument();
+  });
+
+  it("offers no community agent as a backup", async () => {
+    await mountWith({}, undefined, undefined, [
+      {
+        ...codexWithAstra(),
+        instanceId: ProviderInstanceId.make("acp_quill"),
+        driver: ACP_REGISTRY_DRIVER_KIND,
+        auth: { status: "unknown" },
+      },
+    ]);
+
+    await expect
+      .element(page.getByText("No other providers. Threads stay on their own."))
+      .toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Add backup" })).not.toBeInTheDocument();
+  });
+
+  it("adds a backup from an account that isn't listed yet", async () => {
+    const updateSettings = await mountWith({});
+
+    await expect
+      .element(page.getByText("No other providers. Threads stay on their own."))
+      .toBeInTheDocument();
+    await page.getByRole("button", { name: "Add backup" }).click();
+    await page.getByRole("option", { name: /GPT-6 Astra/ }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ usageSwitchBackups: [astra] });
+    });
+    // The only account is listed now, so there is nothing left to add.
+    await expect.element(page.getByRole("button", { name: "Add backup" })).not.toBeInTheDocument();
   });
 
   it("holds the room back while Rooms is off", async () => {

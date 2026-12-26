@@ -638,6 +638,12 @@ export const MessageAgentModel = Schema.Struct({
   modelSelection: ModelSelection,
   /** The account whose failed or interrupted turn this automatic switch continues. */
   automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
+  /** The pick a switch to a backup left. A switch between accounts keeps its model. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
+  /** The chat's latest turn at that switch. A newer one means the backup took the message. */
+  automaticSwitchAfterTurn: Schema.optionalKey(TurnId),
+  /** Newer turns that hold none of it. See RefusedMove. */
+  automaticSwitchRefusedTurns: Schema.optionalKey(Schema.Array(TurnId)),
   /** The user also chose to retry at reset. An unsent switch can still wait for it. */
   resetAfterSwitch: Schema.optionalKey(IsoDateTime),
   /** An added agent's handle at the time. Its number survives a model switch. */
@@ -1503,7 +1509,8 @@ export type MessageComposer = typeof MessageComposer.Type;
  * limit stopped the thread's agent: `usageLimitReset`, the server sent it once
  * the limit reset. `accountSwitch` moves the thread to another account of
  * the same agent, either from the limit notice or automatically (marked
- * `automaticSwitchFrom` on the primary model). Older clients understand both triggers.
+ * `automaticSwitchFrom` on the primary model), or automatically to a backup the
+ * user listed (also `automaticSwitchFromModel`). Older clients understand both triggers.
  * `serverRestart`: the server restarted while the agent worked, and sent it at
  * startup so the agent picks its turn back up (RESTART_CONTINUE_MESSAGE).
  * Absent on every other message.
@@ -2981,6 +2988,8 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
   attachments: Schema.Array(ChatAttachment),
   skills: Schema.optional(ChatSkillReferenceList),
   modelSelection: Schema.optional(ModelSelection),
+  /** The user's own pick, kept while a switch to a backup has this message wait for the backup. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /** In a room, the agent the message is for. Absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   /**
@@ -3587,6 +3596,14 @@ export const TurnStartedBy = Schema.Union([
   Schema.Struct({ provider: Schema.Literal(true) }),
 ]);
 export type TurnStartedBy = typeof TurnStartedBy.Type;
+
+/**
+ * A turn that holds none of a move to a backup, which `messageId` made. The backup opened it and
+ * refused its prompt, which can be another one, such as a goal's. Or another account ran it
+ * before the session went to the backup.
+ */
+export const RefusedMove = Schema.Struct({ messageId: MessageId, turnId: TurnId });
+export type RefusedMove = typeof RefusedMove.Type;
 
 /** Which owed report: the one keyed by the message that starts its turn, or by the turn. */
 export const OwedReportKey = Schema.Union([
@@ -4723,6 +4740,8 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   threadId: ThreadId,
   title: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
+  /** The message the pick went out with. If it moved to a backup, the thread keeps the backup. */
+  sentWith: Schema.optional(MessageId),
   branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
@@ -4897,6 +4916,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
   }),
   delivery: Schema.optional(FollowUpDelivery),
   modelSelection: Schema.optional(ModelSelection),
+  /** Server only: see OrchestrationQueuedFollowUp.automaticSwitchFromModel. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /**
    * In a room, the agent the message is for. A message for an agent that is
    * not the one working can not steer; it waits in the queue for it.
@@ -5644,6 +5665,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   continueAfterUsageLimits: Schema.optional(Schema.Boolean),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** See RefusedMove. */
+  refusedMove: Schema.optionalKey(RefusedMove),
   /** Server only. Save a room backup on acceptance if this is still the agent's account. */
   roomSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /**
@@ -5655,8 +5678,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   requireCurrentSession: Schema.optional(Schema.Boolean),
   /**
    * When true, keep the thread's live session untouched and only apply
-   * `turnStartedBy` binding (used when a turn already ended or the session
-   * moved on before `sendTurn` acknowledged it).
+   * `refusedMove` and `turnStartedBy` binding (used when a turn already ended
+   * or the session moved on before `sendTurn` acknowledged it).
    */
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
   /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
@@ -8139,13 +8162,15 @@ export const ThreadMessageSentPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
-  /** An automatic account choice never authorizes sending a recap. */
+  /** An automatic choice between accounts never authorizes sending a recap. */
   requireSharedHistory: Schema.optionalKey(Schema.Literal(true)),
   /** Both logins and their shared history must still match when dispatching the turn. */
   usageBinding: Schema.optionalKey(
     Schema.Struct({
       sourceInstanceId: ProviderInstanceId,
       fingerprint: TrimmedNonEmptyString,
+      /** The target is a listed backup, which starts from a recap instead of the history. */
+      handoff: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   providerMessageId: Schema.optional(MessageId),
@@ -8241,6 +8266,8 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
    */
   fromQueue: Schema.optional(Schema.Literal(true)),
   modelSelection: Schema.optional(ModelSelection),
+  /** See OrchestrationQueuedFollowUp.automaticSwitchFromModel. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   runtimeMode: Schema.optional(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
   createdAt: IsoDateTime,
@@ -8363,6 +8390,8 @@ export const ThreadSessionSetPayload = Schema.Struct({
   owedReport: Schema.optional(OwedChildReport),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** See RefusedMove. */
+  refusedMove: Schema.optionalKey(RefusedMove),
   /**
    * The message a turn took owed the parent a report: its entry, keyed by
    * the message until now, is keyed by that turn from here on

@@ -490,6 +490,14 @@ const decodeServerSettingsExit = Schema.decodeUnknownExit(ServerSettings);
 const blockedUsageBySnapshot = new WeakMap<ServerSettings, readonly ProviderInstanceId[] | null>();
 // Snapshots built from defaults because settings.json itself could not be parsed.
 const unparseableFallbackSnapshots = new WeakSet<ServerSettings>();
+/** Which switching lists to drop from a file that failed, keeping the account caps if possible. */
+const UNREADABLE_USAGE_LISTS: ReadonlyArray<
+  ReadonlyArray<"usageSwitchAccounts" | "usageSwitchBackups">
+> = [
+  ["usageSwitchBackups"],
+  ["usageSwitchAccounts"],
+  ["usageSwitchAccounts", "usageSwitchBackups"],
+];
 const decodeUsageSwitchIds = Schema.decodeUnknownExit(
   Schema.Array(Schema.Struct({ instanceId: ProviderInstanceId })),
 );
@@ -512,7 +520,10 @@ function possiblyCappedAccounts(raw: string): readonly ProviderInstanceId[] | nu
 
 /** Invalid settings block the named accounts, or all accounts if their IDs are unknown. */
 export type UsageSwitchConfiguration =
-  | { readonly accounts: readonly UsageSwitchAccount[] }
+  | {
+      readonly accounts: readonly UsageSwitchAccount[];
+      readonly backups: readonly ModelSelection[];
+    }
   | { readonly blocked: readonly ProviderInstanceId[] | null };
 
 /** Read routing constraints without resolving provider secrets. */
@@ -522,15 +533,11 @@ export const readUsageSwitchConfiguration = (
   settings.readStored.pipe(
     Effect.map((stored) => {
       const blocked = blockedUsageBySnapshot.get(stored);
-      return blocked === undefined ? { accounts: stored.usageSwitchAccounts } : { blocked };
+      return blocked === undefined
+        ? { accounts: stored.usageSwitchAccounts, backups: stored.usageSwitchBackups }
+        : { blocked };
     }),
     Effect.orElseSucceed(() => ({ blocked: null })),
-  );
-
-/** Readers that require a complete, validated account list must skip invalid settings. */
-export const readUsageSwitchAccounts = (settings: ServerSettingsShape) =>
-  readUsageSwitchConfiguration(settings).pipe(
-    Effect.map((configuration) => ("accounts" in configuration ? configuration.accounts : null)),
   );
 
 type LegacyProviderSettings = ServerSettings["providers"][keyof ServerSettings["providers"]];
@@ -787,15 +794,21 @@ const makeServerSettings = Effect.gen(function* () {
     if (decoded._tag === "Failure") {
       const blocked = possiblyCappedAccounts(raw);
       const document = parseSettingsDocument(raw);
-      // If only usageSwitchAccounts is malformed, salvage all other valid settings
-      // so repairing the account list in Settings never wipes unrelated preferences.
-      if (isJsonRecord(document) && document.usageSwitchAccounts !== undefined) {
-        const salvaged = decodeServerSettingsExit({ ...document, usageSwitchAccounts: [] });
+      // If only the switching lists are malformed, salvage all other valid settings
+      // so repairing a list in Settings never wipes unrelated preferences.
+      for (const invalid of UNREADABLE_USAGE_LISTS) {
+        if (!isJsonRecord(document) || invalid.some((field) => document[field] === undefined)) {
+          continue;
+        }
+        const salvaged = decodeServerSettingsExit({
+          ...document,
+          ...Object.fromEntries(invalid.map((field) => [field, []])),
+        });
         if (salvaged._tag === "Success") {
           const cleaned = withoutClaudeTokens(salvaged.value);
           yield* Effect.logWarning(
-            "failed to parse usageSwitchAccounts in settings.json; preserving other settings",
-            { path: settingsPath, invalidField: "usageSwitchAccounts" },
+            `failed to parse ${invalid.join(" and ")} in settings.json; preserving other settings`,
+            { path: settingsPath, invalidField: invalid.join(", ") },
           );
           const preserved = {
             ...cleaned.settings,
@@ -805,7 +818,8 @@ const makeServerSettings = Effect.gen(function* () {
                 ? cleaned.settings.usageAnalyticsEnabled
                 : false,
           };
-          if (blocked === null || blocked.length > 0) {
+          // Losing the backups only keeps chats on their provider. Losing the caps blocks.
+          if (invalid.includes("usageSwitchAccounts") && (blocked === null || blocked.length > 0)) {
             blockedUsageBySnapshot.set(preserved, blocked);
           }
           return preserved;

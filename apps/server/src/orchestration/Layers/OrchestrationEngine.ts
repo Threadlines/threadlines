@@ -146,6 +146,10 @@ function isShellOnlyCommand(
   command: OrchestrationCommand,
   readModel: OrchestrationReadModel,
 ): boolean {
+  // A pick saved after a send depends on what became of that message.
+  if (command.type === "thread.meta.update" && command.sentWith !== undefined) {
+    return false;
+  }
   if (SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
     return true;
   }
@@ -161,6 +165,13 @@ function isShellOnlyCommand(
     }
     const thread = readModel.threads.find((entry) => entry.id === command.threadId);
     if (thread === undefined) {
+      return false;
+    }
+    // A session that changes accounts can be a move to a backup, which only the messages show.
+    if (
+      thread.session?.providerInstanceId != null &&
+      thread.session.providerInstanceId !== command.session.providerInstanceId
+    ) {
       return false;
     }
     if (
@@ -361,9 +372,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
-    const { accounts } = config;
+    const { accounts, backups } = config;
     // A room backup still needs its shared history checked before we save the choice.
-    if (accounts.length === 0 && !isRoomAccountSwitch(command)) return null;
+    if (accounts.length === 0 && backups.length === 0 && !isRoomAccountSwitch(command)) return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;
@@ -376,7 +387,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         { concurrency: "unbounded", discard: true },
       ).pipe(Effect.forkIn(engineScope), Effect.asVoid);
     });
-    return { accounts, providers, nowMs, onStaleUsage };
+    return { accounts, backups, providers, nowMs, onStaleUsage };
   });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

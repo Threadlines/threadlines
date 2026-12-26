@@ -6,7 +6,7 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { reconcileMuseSnapshotAccountUsage } from "../Drivers/MuseDriver.ts";
+import { reconcileMuseSnapshotAccountUsage, withLivePlanUsage } from "../Drivers/MuseDriver.ts";
 import { MuseHostError, type MuseHost } from "../muse/MuseHost.ts";
 import {
   museAccountUsage,
@@ -135,6 +135,49 @@ describe("Muse Code provider snapshot", () => {
         refreshErrorKind: undefined,
       }),
     ).toBeUndefined();
+  });
+
+  const planUsage = { tier: "high", window: { usedPercent: 18, windowDurationMins: 300 } };
+
+  it.each([true, false])("says whether the Meta account pays for a plan (%s)", (active) => {
+    const auth = museAuth(
+      { state: "accountLogin", label: "me@example.com" },
+      { subscriptionActive: active },
+    );
+
+    expect(auth).toEqual({
+      status: "authenticated",
+      type: "metaAccount",
+      label: "Meta account",
+      email: "me@example.com",
+      subscriptionActive: active,
+    });
+  });
+
+  it.each([
+    { said: undefined, usage: {}, plan: true },
+    { said: undefined, usage: undefined, plan: undefined },
+    { said: false, usage: {}, plan: false },
+  ])("takes usage as a plan only when Muse says nothing itself ($said)", (row) => {
+    const usage = row.usage && museAccountUsage(planUsage, "2026-10-15T12:00:00.000Z");
+
+    const auth = museAuth(
+      { state: "accountLogin", label: "me@example.com" },
+      { subscriptionActive: row.said, accountUsage: usage },
+    );
+
+    expect(auth.subscriptionActive).toBe(row.plan);
+  });
+
+  it.each([
+    { login: "the account the check named", label: "me@example.com", plan: true },
+    { login: "an account Muse gives no email for", label: undefined, plan: false },
+  ])("live usage of one account shows a plan on $login: $plan", ({ label, plan }) => {
+    const checked = museAuth({ state: "accountLogin", label }, { subscriptionActive: false });
+
+    const auth = withLivePlanUsage(checked, "metaAccount:me@example.com");
+
+    expect(auth.subscriptionActive).toBe(plan);
   });
 
   it("prefers usage/refresh on experimental hosts and falls back to usage/read on older or rate-limited hosts", async () => {

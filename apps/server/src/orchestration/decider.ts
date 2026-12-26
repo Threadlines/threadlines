@@ -4,6 +4,7 @@ import {
   EventId,
   LEAD_PASS_NOT_RUN_ACTIVITY_KIND,
   MessageId,
+  type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationContinueAtReset,
   type OrchestrationEvent,
@@ -55,11 +56,13 @@ import {
   isRoomThread,
   isValidParticipantId,
   resolveMainParticipantId,
+  roomAgentKey,
   sessionSlotParticipantId,
 } from "@threadlines/shared/threadParticipants";
 import {
   assistantMessageModel,
   currentAgentModel,
+  automaticSwitchSource,
   messageAgentModels,
   sentAgentModel,
 } from "./messageAgentModels.ts";
@@ -106,10 +109,20 @@ import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import {
+  checkGoalStart,
   isRoomAccountSwitch,
   nextUsageAccount,
+  pickBehindBackup,
+  preparingHandoff,
+  returnWaiting,
+  routeHandoffRetry,
   routeUsageSelection,
   routeUsageSend,
+  standingHandoff,
+  turnBeforeBackup,
+  type UnsentHandoff,
+  unsentHandoff,
+  waitingPick,
 } from "./usageRouting.ts";
 import {
   type AgentRequestDecision,
@@ -1123,6 +1136,15 @@ function continueStillStarting(
     : null;
 }
 
+/** The pick this message left for a backup on another provider, if it moved the chat to one. */
+function leftForBackup(
+  thread: OrchestrationThread,
+  messageId: MessageId | undefined,
+): ModelSelection | undefined {
+  const message = thread.messages.findLast((entry) => entry.id === messageId);
+  return message?.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
+}
+
 /** Even a solo thread needs Stop to invalidate a switch that is still being prepared. */
 function preparingAccountSwitch(thread: OrchestrationThread): boolean {
   const session = thread.session;
@@ -1395,6 +1417,7 @@ function decideFollowUpSubmit(
           occurredAt: command.createdAt,
           commandId: command.commandId,
         });
+      const ownPick = command.automaticSwitchFromModel ?? pickBehindBackup(targetThread, command);
       return withLeadingEvents(
         [
           ...resetAgentRequestsForUser(targetThread, userBase, command.createdAt),
@@ -1416,6 +1439,7 @@ function decideFollowUpSubmit(
               ...(command.modelSelection !== undefined
                 ? { modelSelection: command.modelSelection }
                 : {}),
+              ...(ownPick !== undefined ? { automaticSwitchFromModel: ownPick } : {}),
               ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
               ...(command.composer !== undefined ? { composer: command.composer } : {}),
               ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
@@ -1791,6 +1815,128 @@ const decideWaitEndOnStop = Effect.fn("decideWaitEndOnStop")(function* (
   ];
 });
 
+/** Requeues waiting messages for other accounts. The one being sent is still queued, and goes. */
+function redirectWaiting(
+  thread: OrchestrationThread,
+  redirected: readonly OrchestrationQueuedFollowUp[],
+  base: () => ReturnType<typeof withEventBase>,
+  sending?: MessageId,
+): PlannedOrchestrationEvent[] {
+  return redirected
+    .filter((queued) => queued.messageId !== sending)
+    .map((followUp) => ({
+      ...base(),
+      type: "thread.follow-up-queued" as const,
+      payload: { threadId: thread.id, redirected: true as const, followUp },
+    }));
+}
+
+/** Gives the chat back the pick an automatic switch left, with the messages waiting for `backup`. */
+function returnToPick(
+  thread: OrchestrationThread,
+  pick: ModelSelection,
+  backup: ModelSelection | undefined,
+  base: () => ReturnType<typeof withEventBase>,
+  createdAt: string,
+  sending?: MessageId,
+): PlannedOrchestrationEvent[] {
+  return [
+    // A message waiting for a cancelled backup would still take the chat there.
+    ...redirectWaiting(thread, returnWaiting(thread, backup?.instanceId), base, sending),
+    {
+      ...base(),
+      type: "thread.sent-model-recorded",
+      payload: { threadId: thread.id, agentKey: "primary", modelSelection: pick, createdAt },
+    },
+    {
+      ...base(),
+      type: "thread.meta-updated",
+      payload: { threadId: thread.id, modelSelection: pick, updatedAt: createdAt },
+    },
+  ];
+}
+
+/** Ends the start of a switch whose message will not be sent, which nothing else would settle. */
+function endPreparedStart(
+  threadId: ThreadId,
+  session: OrchestrationSession,
+  base: () => ReturnType<typeof withEventBase>,
+  createdAt: string,
+): PlannedOrchestrationEvent[] {
+  return [
+    { ...base(), type: "thread.session-stop-requested", payload: { threadId, createdAt } },
+    {
+      ...base(),
+      type: "thread.session-set",
+      payload: {
+        threadId,
+        session: {
+          ...clearPendingSwitch(session),
+          status: "ready",
+          activeTurnId: null,
+          continueAtReset: null,
+          updatedAt: createdAt,
+        },
+      },
+    },
+  ];
+}
+
+/** Calls off a move to a backup. A message the user wrote stays theirs to retry. */
+function undoHandoff(
+  thread: OrchestrationThread,
+  { message, leaves, backup }: UnsentHandoff,
+  base: () => ReturnType<typeof withEventBase>,
+  createdAt: string,
+): PlannedOrchestrationEvent[] {
+  const returned = returnToPick(thread, leaves, backup, base, createdAt);
+  if (!thread.session || !isAutomaticContinue(message)) return returned;
+  return [
+    {
+      ...base(),
+      type: "thread.continue-at-reset-skipped",
+      payload: { threadId: thread.id, messageId: message.id, skippedAt: createdAt },
+    },
+    ...returned,
+    ...endPreparedStart(thread.id, thread.session, base, createdAt),
+  ];
+}
+
+/** Ends a move the backup hasn't taken, for work that can't go on with it. */
+function endUntakenMove(
+  thread: OrchestrationThread,
+  base: () => ReturnType<typeof withEventBase>,
+  createdAt: string,
+  sending?: MessageId,
+): PlannedOrchestrationEvent[] {
+  const move = standingHandoff(thread);
+  if (!move) return [];
+  // An account picked since the move, as for a goal, stays.
+  const pick =
+    thread.modelSelection.instanceId === move.backup.instanceId
+      ? move.leaves
+      : thread.modelSelection;
+  return returnToPick(thread, pick, move.backup, base, createdAt, sending);
+}
+
+/** Ends an unfinished move before an agent joins, since rooms don't move to backups. */
+const endMoveForRoom = Effect.fn("endMoveForRoom")(function* (
+  thread: OrchestrationThread,
+  command: { readonly type: string; readonly createdAt: string },
+  base: () => ReturnType<typeof withEventBase>,
+): Effect.fn.Return<PlannedOrchestrationEvent[], OrchestrationCommandInvariantError> {
+  const move = standingHandoff(thread);
+  // Its message is on the way there, and only Stop can take that back.
+  if (move && !move.wentElsewhere && thread.session?.status === "starting") {
+    return yield* new OrchestrationCommandInvariantError({
+      commandType: command.type,
+      detail:
+        "This thread is moving to a backup. Wait for it to start, or press Stop, before adding an agent.",
+    });
+  }
+  return endUntakenMove(thread, base, command.createdAt);
+});
+
 const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation")(function* (
   readModel: OrchestrationReadModel,
   thread: OrchestrationThread,
@@ -1806,7 +1952,8 @@ const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation
     command.type === "thread.move.set-mode" ||
     command.type === "thread.move.start" ||
     command.mode === "stop-now";
-  const preparing = stopsWork && preparingAccountSwitch(thread);
+  const handoff = stopsWork ? preparingHandoff(thread) : undefined;
+  const preparing = stopsWork && (handoff !== undefined || preparingAccountSwitch(thread));
   if (!thread.session?.lastErrorUsageLimit?.pendingSwitch && !preparing) return events;
   const base = () =>
     withEventBase({
@@ -1824,7 +1971,9 @@ const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation
         keepHold: true,
       }),
     );
-    if (startMsg && startMsg.notSent !== true) {
+    if (handoff) {
+      prepCancel.push(...undoHandoff(thread, handoff, base, command.createdAt));
+    } else if (startMsg && startMsg.notSent !== true) {
       prepCancel.push({
         ...base(),
         type: "thread.continue-at-reset-skipped",
@@ -3164,26 +3313,31 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `An agent called ${command.participant.handle} is already in this thread.`,
         });
       }
-      return {
-        ...withEventBase({
+      const base = () =>
+        withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
           occurredAt: command.createdAt,
           commandId: command.commandId,
-        }),
-        type: "thread.participant-added",
-        payload: {
-          threadId: command.threadId,
-          participant: {
-            id: command.participant.id,
-            handle: command.participant.handle,
-            modelSelection: command.participant.modelSelection,
-            joinedAt: command.createdAt,
-            leftAt: null,
+        });
+      return [
+        ...(yield* endMoveForRoom(thread, command, base)),
+        {
+          ...base(),
+          type: "thread.participant-added",
+          payload: {
+            threadId: command.threadId,
+            participant: {
+              id: command.participant.id,
+              handle: command.participant.handle,
+              modelSelection: command.participant.modelSelection,
+              joinedAt: command.createdAt,
+              leftAt: null,
+            },
+            updatedAt: command.createdAt,
           },
-          updatedAt: command.createdAt,
         },
-      };
+      ];
     }
 
     case "thread.review.start": {
@@ -3546,7 +3700,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           occurredAt: command.createdAt,
           commandId: command.commandId,
         });
-      return yield* planAgentRequestDecision(
+      const events = yield* planAgentRequestDecision(
         command.type,
         command.type === "thread.agent-request.submit"
           ? decideAgentRequestSubmit(thread, command, base)
@@ -3558,6 +3712,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 ? decideAgentInviteRespond(thread, command, base)
                 : decideAgentRequestSettle(thread, command, base),
       );
+      const joins = events.some(
+        ({ type, payload }) =>
+          type === "thread.participant-updated" && "joined" in payload && payload.joined === true,
+      );
+      return joins ? [...(yield* endMoveForRoom(thread, command, base)), ...events] : events;
     }
 
     // Never reached the agent after the queue let it go (the provider
@@ -4520,6 +4679,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : normalizeWorktreePath(command.worktreePath, project.workspaceRoot);
       const occurredAt = yield* nowIso;
       const checkoutChanged = worktreePath !== undefined && movesCheckout(thread, worktreePath);
+      // A composer saves its pick after the send, which may have moved the thread by then.
+      // A send still waiting behind a switch counts as moved. If it goes out itself instead,
+      // its own start saves the pick.
+      const waiting = thread.queuedFollowUps?.find((entry) => entry.messageId === command.sentWith);
+      const left = leftForBackup(thread, waiting?.overtakes ?? command.sentWith);
+      const keepsBackup =
+        left !== undefined && left.instanceId === command.modelSelection?.instanceId;
       const metaUpdatedEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4531,7 +4697,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           ...(command.title !== undefined ? { title: command.title } : {}),
-          ...(command.modelSelection !== undefined
+          ...(command.modelSelection !== undefined && !keepsBackup
             ? { modelSelection: command.modelSelection }
             : {}),
           ...(command.branch !== undefined ? { branch: command.branch } : {}),
@@ -4862,11 +5028,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // and delivery. Persist a switch as such so older servers don't grant
       // consent to retry at reset on the next failure. Proactive pre-send
       // switches on existing threads also record where they moved from so the
-      // transcript shows why the account changed.
+      // transcript shows why the account changed. So does a new thread that
+      // starts on a backup: its agent is not the one the user picked.
       const automaticSwitchFrom =
         usageRoute?.switched &&
         (command.trigger === "usageLimitReset" ||
           command.trigger === "serverRestart" ||
+          usageRoute.leaves !== undefined ||
           targetThread.messages.length > 0)
           ? usageRoute.binding?.sourceInstanceId
           : undefined;
@@ -4924,6 +5092,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     participantId,
                     modelSelection: messageModel,
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
+                    ...(usageRoute?.leaves ? { automaticSwitchFromModel: usageRoute.leaves } : {}),
+                    ...(usageRoute?.leaves && targetThread.latestTurn
+                      ? { automaticSwitchAfterTurn: targetThread.latestTurn.turnId }
+                      : {}),
                     ...(wait && wait.accountSwitch !== "only"
                       ? { resetAfterSwitch: wait.resetsAt }
                       : {}),
@@ -4951,8 +5123,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
           ? command.modelSelection
           : undefined;
+      // While this message waited behind a move to a backup, its pick was not saved, or was undone.
+      const savedModelSelection =
+        routedModelSelection ??
+        (participantId === null && leftForBackup(targetThread, drained?.overtakes)
+          ? command.modelSelection
+          : undefined);
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =
-        nextTitle !== undefined || routedModelSelection !== undefined
+        nextTitle !== undefined || savedModelSelection !== undefined
           ? {
               ...withEventBase({
                 aggregateKind: "thread",
@@ -4965,8 +5143,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               payload: {
                 threadId: command.threadId,
                 ...(nextTitle !== undefined ? { title: nextTitle } : {}),
-                ...(routedModelSelection !== undefined
-                  ? { modelSelection: routedModelSelection }
+                ...(savedModelSelection !== undefined
+                  ? { modelSelection: savedModelSelection }
                   : {}),
                 updatedAt: command.createdAt,
               },
@@ -5139,10 +5317,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           messageId: command.message.messageId,
           ...(usageRoute?.binding ? { usageBinding: usageRoute.binding } : {}),
           // An automatic retry can find the target already prepared by a
-          // failed switch. Never pay a pending history debt with a recap.
-          ...(usageRoute?.switched ||
-          (usageRoute?.binding &&
-            (command.trigger === "usageLimitReset" || command.trigger === "serverRestart"))
+          // failed switch. Never pay a pending history debt with a recap,
+          // except on a backup the user listed: that one starts from a recap, and
+          // so does the account a called-off move to one gives the chat back to.
+          ...(!usageRoute?.binding?.handoff &&
+          !usageRoute?.fromRecap &&
+          (usageRoute?.switched ||
+            (usageRoute?.binding &&
+              (command.trigger === "usageLimitReset" || command.trigger === "serverRestart")))
             ? { requireSharedHistory: true as const }
             : {}),
           // The message carries a room backup until the provider accepts the turn.
@@ -5272,6 +5454,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               childEventBase(command, command.createdAt),
               command.createdAt,
             )),
+        // A turn elsewhere, or a scheduled run on its task's own account, leaves the backup for good.
+        ...(command.scheduledTaskId !== undefined ||
+        messageModel.instanceId !== standingHandoff(targetThread)?.backup.instanceId
+          ? endUntakenMove(targetThread, turnBase, command.createdAt, command.message.messageId)
+          : []),
+        ...redirectWaiting(
+          targetThread,
+          usageRoute?.redirected ?? [],
+          turnBase,
+          command.message.messageId,
+        ),
         userMessageEvent,
         ...(titleSeedEvent ? [titleSeedEvent] : []),
         ...(handsOverSlot
@@ -5516,8 +5709,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "The agent that ran this turn is no longer in the thread.",
         });
       }
-      const retryRoute =
-        retryParticipantId === null
+      // A move to a backup that never got there is checked again, not only sent again.
+      // Another agent's message only went along with the move, so it doesn't hold it.
+      const unsent = unsentHandoff(targetThread);
+      const retriesMove =
+        unsent !== undefined &&
+        (unsent.message.id === lastUserMessage.id || isAgentOrigin(lastUserMessage)) &&
+        sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
+      const retryRoute = retriesMove
+        ? yield* routeHandoffRetry(targetThread, unsent, command.type)
+        : retryParticipantId === null
           ? yield* routeUsageSelection(
               targetThread,
               sentAgentModel(targetThread, null),
@@ -5779,6 +5980,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               "Wait for the current agent to finish before sending a message to another agent.",
           });
         }
+        // It waits again under this pick if it misses the turn.
+        const picked = yield* waitingPick(targetThread, queued);
         const sendBase = () =>
           withEventBase({
             aggregateKind: "thread",
@@ -5816,8 +6019,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
               ...(queued.overtakes !== undefined ? { overtakes: queued.overtakes } : {}),
               fromQueue: true as const,
-              ...(queued.modelSelection !== undefined
-                ? { modelSelection: queued.modelSelection }
+              ...(picked !== undefined ? { modelSelection: picked } : {}),
+              ...(queued.automaticSwitchFromModel !== undefined
+                ? { automaticSwitchFromModel: queued.automaticSwitchFromModel }
                 : {}),
               runtimeMode: queued.runtimeMode,
               interactionMode: queued.interactionMode,
@@ -5995,6 +6199,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             detail: "Only the user's message that overtook a continue is steered from the queue.",
           });
         }
+        // It waits again under this pick and these modes if it misses the turn.
+        const picked = yield* waitingPick(targetThread, queued);
         return [
           unqueuedEvent,
           {
@@ -6015,6 +6221,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
               overtakes: queued.overtakes,
+              ...(picked !== undefined ? { modelSelection: picked } : {}),
+              ...(queued.automaticSwitchFromModel !== undefined
+                ? { automaticSwitchFromModel: queued.automaticSwitchFromModel }
+                : {}),
+              runtimeMode: queued.runtimeMode,
+              interactionMode: queued.interactionMode,
               createdAt: queued.createdAt,
             },
           },
@@ -6246,7 +6458,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         (fallbackParticipantId !== null && !scheduledQueued);
       const effectiveModelSelection = useCurrentModel
         ? currentAgentModel(targetThread, fallbackParticipantId)
-        : queued.modelSelection;
+        : yield* waitingPick(targetThread, queued);
       const turnEvents = yield* decideCommandSequence({
         readModel,
         // A room's hand-off or reply drains while a move waits: its turn too.
@@ -6459,12 +6671,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         thread.childRequests.open.length > 0 ||
         attachedChildrenOf(readModel, thread.id).length > 0 ||
         isAttachedChild(thread);
-      const stoppingSwitch = !inFamily && preparingAccountSwitch(thread);
+      const handoff = preparingHandoff(thread);
+      const stoppingSwitch = !inFamily && (handoff !== undefined || preparingAccountSwitch(thread));
       const chainStop = [
         ...decideAgentChainStop(thread, base, command.createdAt, {
           holdsFamily: inFamily || stoppingSwitch,
           keepHold: stoppingSwitch,
         }),
+        ...(handoff ? undoHandoff(thread, handoff, base, command.createdAt) : []),
         ...childStopEvents(readModel, thread, command, command.createdAt),
         ...verificationCancelEvents(thread, base, command.createdAt),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
@@ -6888,7 +7102,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         thread.childRequests.open.length > 0 ||
         attachedChildrenOf(readModel, thread.id).length > 0 ||
         isAttachedChild(thread);
-      const stoppingSwitch = !inFamily && preparingAccountSwitch(thread);
+      const handoff = preparingHandoff(thread);
+      const stoppingSwitch = !inFamily && (handoff !== undefined || preparingAccountSwitch(thread));
       const chainStop = [
         ...decideAgentChainStop(thread, base, command.createdAt, {
           holdsFamily:
@@ -6898,6 +7113,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               (thread.stopsWithParent === true || thread.session?.status === "starting")),
           keepHold: command.cause !== undefined || stoppingSwitch,
         }),
+        ...(handoff ? undoHandoff(thread, handoff, base, command.createdAt) : []),
         ...childStopEvents(readModel, thread, command, command.createdAt),
         ...expirePeerMessages(
           thread,
@@ -7036,6 +7252,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ...(command.turnStartedBy !== undefined
               ? { turnStartedBy: command.turnStartedBy }
               : {}),
+            ...(command.refusedMove !== undefined ? { refusedMove: command.refusedMove } : {}),
             session: thread.session,
           },
         } as const;
@@ -7190,6 +7407,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const switchAvailable =
         command.usageLimit !== undefined &&
         (yield* nextUsageAccount(thread, command.session)) !== null;
+      const refusedMove =
+        command.refusedMove ?? turnBeforeBackup(thread, command.session.providerInstanceId);
       const sessionSetEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -7203,6 +7422,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           threadId: command.threadId,
           ...(owedReport !== undefined ? { owedReport } : {}),
           ...(command.turnStartedBy !== undefined ? { turnStartedBy: command.turnStartedBy } : {}),
+          ...(refusedMove !== undefined ? { refusedMove } : {}),
           ...(owedReportBinds !== null ? { owedReportBinds } : {}),
           session: withArmedContinueAtReset(
             readModel,
@@ -7385,6 +7605,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (cancellingPreparedSwitch) {
         const startMsg = turnStartingMessage(thread, session);
         const stamp = startMsg?.agentModels?.primary;
+        const restoredSelection = automaticSwitchSource(stamp);
         cancelPreparedEvents.push(
           ...decideAgentChainStop(thread, base, command.createdAt, {
             holdsFamily: true,
@@ -7402,53 +7623,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             },
           });
         }
-        if (stamp?.automaticSwitchFrom) {
-          const restoredSelection = {
-            ...stamp.modelSelection,
-            instanceId: stamp.automaticSwitchFrom,
-          };
+        if (restoredSelection) {
+          const backup = stamp?.automaticSwitchFromModel ? stamp.modelSelection : undefined;
           cancelPreparedEvents.push(
-            {
-              ...base(),
-              type: "thread.sent-model-recorded",
-              payload: {
-                threadId: command.threadId,
-                agentKey: "primary",
-                modelSelection: restoredSelection,
-                createdAt: command.createdAt,
-              },
-            },
-            {
-              ...base(),
-              type: "thread.meta-updated",
-              payload: {
-                threadId: command.threadId,
-                modelSelection: restoredSelection,
-                updatedAt: command.createdAt,
-              },
-            },
+            ...returnToPick(thread, restoredSelection, backup, base, command.createdAt),
           );
         }
         cancelPreparedEvents.push(
-          {
-            ...base(),
-            type: "thread.session-stop-requested",
-            payload: { threadId: command.threadId, createdAt: command.createdAt },
-          },
-          {
-            ...base(),
-            type: "thread.session-set",
-            payload: {
-              threadId: command.threadId,
-              session: {
-                ...clearPendingSwitch(session),
-                status: "ready",
-                activeTurnId: null,
-                continueAtReset: null,
-                updatedAt: command.createdAt,
-              },
-            },
-          },
+          ...endPreparedStart(command.threadId, session, base, command.createdAt),
         );
       }
       // Turned off while it waited (or while preparing): the request it held won't be answered.
@@ -7526,6 +7708,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (command.restoreReset) {
         const session = thread.session;
         const stamp = message.agentModels?.primary;
+        const restoredSelection = automaticSwitchSource(stamp);
         const rearmSwitch = command.restoreReset.rearmSwitch;
         const resetsAt =
           stamp?.resetAfterSwitch ??
@@ -7533,13 +7716,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         const resetPassed =
           resetsAt !== undefined && Date.parse(resetsAt) <= Date.parse(command.createdAt);
         // Only the reactor can report a failure known to precede dispatch.
-        // Do not revive a cancelled wait or retry an ambiguous send.
+        // Do not revive a cancelled wait or retry an ambiguous send. A handoff
+        // to a backup may have closed the old conversation, so waiting to
+        // reopen it could never succeed: that failure shows with its Retry.
+        // The backup does not depend on that reset either, so a restart after
+        // it still tries the backup again.
+        const toBackup = stamp?.automaticSwitchFromModel !== undefined;
+        const lapsed = resetPassed && !toBackup;
         if (
           message.trigger !== "accountSwitch" ||
-          !stamp?.automaticSwitchFrom ||
+          !stamp ||
+          !restoredSelection ||
+          (!rearmSwitch && toBackup) ||
           !resetsAt ||
           (!rearmSwitch && resetPassed) ||
-          (rearmSwitch === "only" && resetPassed) ||
+          (rearmSwitch === "only" && lapsed) ||
           !session ||
           !preparingAccountSwitch(thread) ||
           turnStartingMessage(thread, session)?.id !== command.messageId ||
@@ -7566,15 +7757,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             occurredAt: command.createdAt,
             commandId: command.commandId,
           });
-        const restoredSelection = {
-          ...stamp.modelSelection,
-          instanceId: stamp.automaticSwitchFrom,
-        };
-        const shouldRearmSwitch = rearmSwitch !== undefined && !resetPassed;
+        const shouldRearmSwitch = rearmSwitch !== undefined && !lapsed;
         const restoredLimit: OrchestrationSessionUsageLimit = {
           window: session.lastErrorUsageLimit?.window ?? "other",
           resetsAt,
-          retryInstanceId: stamp.automaticSwitchFrom,
+          retryInstanceId: restoredSelection.instanceId,
           ...(shouldRearmSwitch ? { pendingSwitch: rearmSwitch } : {}),
         };
         return [
@@ -7625,6 +7812,23 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         ];
       }
+      // The move to a backup that wrote this message ends with it, unless a newer message made its own.
+      const handoff = preparingHandoff(thread);
+      const unsent =
+        handoff?.message.id === command.messageId
+          ? undoHandoff(
+              thread,
+              handoff,
+              () =>
+                withEventBase({
+                  aggregateKind: "thread",
+                  aggregateId: thread.id,
+                  occurredAt: command.createdAt,
+                  commandId: command.commandId,
+                }),
+              command.createdAt,
+            )
+          : [skipped];
       // A request bound to that continue will never get its answer from it:
       // the user took over before it could continue.
       const parent =
@@ -7640,7 +7844,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       );
       // A restart's own message is settled by the reactor, which says why.
       if (parent === undefined || bound.length === 0 || message.trigger === "serverRestart") {
-        return skipped;
+        return unsent;
       }
       const ended = yield* decideCommandSequence({
         readModel,
@@ -7655,7 +7859,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           createdAt: command.createdAt,
         })),
       });
-      return [skipped, ...ended];
+      return [...unsent, ...ended];
     }
 
     // One decision checks the wait and starts the turn, so a message the user
@@ -8011,6 +8215,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         const moved = yield* planChildThreadDecision(command.type, movedResume);
         return [...unmarked, ...(Array.isArray(moved) ? moved : [moved])];
       }
+      yield* checkGoalStart(goalThread, command);
       return [
         ...unmarked,
         {
@@ -8084,9 +8289,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (step === null) {
         return [];
       }
+      // Past a wait, a goal goes on only where the user could resume it. Otherwise it stays
+      // paused, and is theirs to resume.
+      const staysPaused =
+        step.send === "active" &&
+        (yield* checkGoalStart(thread, { type: command.type, status: step.send }).pipe(
+          Effect.as(false),
+          Effect.orElseSucceed(() => true),
+        ));
       return [
-        ...goalWithWaitMark(thread, step.mark, command),
-        ...(step.send === null
+        ...goalWithWaitMark(thread, staysPaused ? null : step.mark, command),
+        ...(step.send === null || staysPaused
           ? []
           : [
               {
@@ -9044,7 +9257,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             command.keptTurnIds !== undefined && !command.keptTurnIds.includes(request.turnId),
         ),
       ];
-      return cancelled.length === 0 ? revertedEvent : [...cancelled, revertedEvent];
+      // The message that made an unfinished move goes with the revert.
+      const moveEnded = endUntakenMove(
+        thread,
+        () => childEventBase(command, command.createdAt)(thread.id),
+        command.createdAt,
+      );
+      const before = [...moveEnded, ...cancelled];
+      return before.length === 0 ? revertedEvent : [...before, revertedEvent];
     }
 
     case "thread.workflow-run.record": {

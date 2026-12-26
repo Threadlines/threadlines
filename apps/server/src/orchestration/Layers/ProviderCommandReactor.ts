@@ -47,7 +47,9 @@ import {
   type OutsideAgentRef,
   type OutsideTurnOrigin,
   type LeadPassCeiling,
+  type RefusedMove,
   type RuntimeMode,
+  type ServerProvider,
   ThreadAccessRaiseDeferredActivityKind,
   type ThreadAccessRaiseDeferredPayload,
   type ThreadContextSeed,
@@ -95,7 +97,8 @@ import { secretRequestNotesFor } from "@threadlines/shared/secretRequestState";
 import { secretRequestNote } from "@threadlines/shared/secretRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
+import { selectUsageAccount, usageExhausted } from "@threadlines/shared/usageAccountSelection";
+import { usageBackupReady, usagePool } from "@threadlines/shared/usageBackupSelection";
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
 import {
@@ -204,13 +207,24 @@ import {
 } from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import {
+  continuesEarlierTurn,
+  continuesTakenOver,
   isAutomaticContinue,
   latestTurnStartFor,
   triggerHere,
   workStoppedByShutdown,
 } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
-import { awaitingUsageProbe, STARTUP_PROBE_GRACE_NS, usageBinding } from "../usageRouting.ts";
+import {
+  attemptedLogins,
+  awaitingUsageProbe,
+  movesPicture,
+  returnWaiting,
+  STARTUP_PROBE_GRACE_NS,
+  unusedBackup,
+  usageBinding,
+  type UsageRoute,
+} from "../usageRouting.ts";
 
 import { pauseActiveThreadGoalForStop } from "../threadGoalLifecycle.ts";
 import { canReplaceThreadTitle } from "../threadTitle.ts";
@@ -240,7 +254,10 @@ import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
-import { ThreadContextSeedBuilder } from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
+import {
+  hasRecap,
+  ThreadContextSeedBuilder,
+} from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadSubagentRepositoryLive } from "../../persistence/Layers/ProjectionThreadSubagents.ts";
@@ -269,7 +286,7 @@ import {
 } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import {
-  readUsageSwitchAccounts,
+  readUsageSwitchConfiguration,
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
@@ -416,8 +433,13 @@ interface SessionLaunch {
 
 interface EnsureSessionOptions {
   readonly modelSelection?: ModelSelection;
-  /** Only the first message can start without a native conversation to reopen. */
-  readonly automaticSwitch?: "first" | "resume";
+  /**
+   * Only the first message can start without a native conversation to reopen.
+   * A `handoff` goes to a backup the user listed, which starts from a recap.
+   */
+  readonly automaticSwitch?: "first" | "resume" | "handoff";
+  /** The message counts on the chat before it, so it never goes to an account without a recap. */
+  readonly recapRequired?: boolean;
   /** A manual room backup must still share history when both instances are resolved. */
   readonly roomAccountSwitch?: boolean;
   readonly excludeContextSeedMessageId?: MessageId;
@@ -709,6 +731,12 @@ const moveDrainHead = (
     ? (thread.queuedFollowUps ?? []).find((entry) => drainsWhileMoveWaits(thread, entry))
     : undefined;
 
+/** The queued message that may go out now, also while a move to another computer waits. */
+const nextToSend = (
+  thread: Pick<OrchestrationThread, "pendingMove" | "move" | "queuedFollowUps" | "parentThreadId">,
+): OrchestrationQueuedFollowUp | undefined =>
+  queueWaitsForMove(thread) ? moveDrainHead(thread) : nextQueuedFollowUp(thread);
+
 const decodeFellBackPayload = Schema.decodeUnknownOption(ThreadNativeSessionFellBackPayload);
 
 /** A carried session fell back, and its refused message couldn't go again on its own. */
@@ -718,6 +746,9 @@ export const NATIVE_SESSION_RESEND_REFUSED_WORDS =
 /** A moved thread's send that couldn't carry the conversation it owes, so it wasn't sent. */
 export const MOVED_CONTEXT_UNSENT_WORDS =
   "Couldn't give the agent this conversation, so the message wasn't sent.";
+
+/** Shown when a move to a backup stops for want of the recap that tells it about the chat. */
+const RECAP_UNBUILT_WORDS = "Couldn't build a recap of this thread. Retry to try again.";
 
 export function providerErrorLabel(value: string | undefined): string {
   const normalized = value?.trim();
@@ -1060,11 +1091,15 @@ const make = Effect.gen(function* () {
   const steeringAgentMessages = new Set<MessageId>();
   /**
    * The turn each thread's provider last took from this process (its send
-   * returned). Only into such a turn is an agent's reply or a report steered,
-   * so it lands behind the turn's own message, never ahead of it: a provider
-   * can report its turn running before it has queued that message.
+   * returned), and the continues it stands for (`continuesTakenOver`). Only
+   * into such a turn is an agent's reply or a report steered, so it lands
+   * behind the turn's own message, never ahead of it: a provider can report its
+   * turn running before it has queued that message.
    */
-  const providerTakenTurns = new Map<ThreadId, TurnId>();
+  const providerTakenTurns = new Map<
+    ThreadId,
+    { readonly turnId: TurnId; readonly takenOver: ReadonlySet<MessageId> }
+  >();
 
   /**
    * Threads whose queued checkout switch is currently deferred because the
@@ -1480,6 +1515,7 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
+    readonly refusedMove?: RefusedMove;
     readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
     readonly peerDelivery?: "failed" | "retried";
@@ -1490,6 +1526,7 @@ const make = Effect.gen(function* () {
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.refusedMove !== undefined ? { refusedMove: input.refusedMove } : {}),
       ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
       ...(input.sourceProposedPlan !== undefined
@@ -1503,6 +1540,27 @@ const make = Effect.gen(function* () {
           : { ...input.session, lastError: secretScrubber.scrubText(input.session.lastError).text },
       createdAt: input.createdAt,
     });
+
+  /** Keeps a move to a backup unfinished after the backup refused the prompt of `turnId`. */
+  const noteRefusedMove = (
+    before: Pick<OrchestrationThread, "id" | "latestTurn">,
+    turnId: TurnId,
+  ) =>
+    Effect.gen(function* () {
+      const thread = yield* resolveThreadWithHistory(before.id);
+      if (!thread?.session) return;
+      // The refused turn may be the latest one by now, which would read as the backup taking the
+      // move.
+      const move = unusedBackup({ ...thread, latestTurn: before.latestTurn });
+      if (!move) return;
+      yield* setThreadSession({
+        threadId: before.id,
+        session: thread.session,
+        keepCurrentSession: true,
+        refusedMove: { messageId: move.message.id, turnId },
+        createdAt: yield* nowIso,
+      });
+    }).pipe(Effect.ignoreCause({ log: true }));
 
   /**
    * Says on the thread's session that the agent's program is starting, while
@@ -2442,7 +2500,10 @@ const make = Effect.gen(function* () {
       participantId !== null &&
       requestedModelSelection !== undefined;
     if (
-      (options?.roomAccountSwitch || returningFromBackup || goalSwitchesAccount) &&
+      (options?.roomAccountSwitch ||
+        returningFromBackup ||
+        goalSwitchesAccount ||
+        options?.automaticSwitch === "handoff") &&
       instanceSwitchRequested &&
       (turnInFlight ||
         hasBackgroundWork(projectedSession, "any") ||
@@ -2473,7 +2534,7 @@ const make = Effect.gen(function* () {
       currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState);
     const requireResume = options?.automaticSwitch === "resume";
     if (
-      (options?.automaticSwitch && isSeededHandoff) ||
+      (options?.automaticSwitch && options.automaticSwitch !== "handoff" && isSeededHandoff) ||
       ((requireResume || options?.roomAccountSwitch) && !sharesResumeState)
     ) {
       return yield* new ProviderAdapterRequestError({
@@ -2883,6 +2944,13 @@ const make = Effect.gen(function* () {
           ...(participantId !== null ? { forParticipantId: participantId } : {}),
         })
         .pipe(Effect.map(Option.getOrUndefined));
+      if (options?.recapRequired && !contextSeed?.entries.length) {
+        return yield* new ProviderAdapterRequestError({
+          provider: preferredProvider,
+          method: "thread.turn.start",
+          detail: RECAP_UNBUILT_WORDS,
+        });
+      }
       yield* Effect.logInfo("provider command reactor seeded handoff", {
         threadId,
         reason:
@@ -3652,6 +3720,8 @@ const make = Effect.gen(function* () {
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly requireSharedHistory?: boolean;
+    /** Usage moved the thread to a listed backup, which starts from a recap. */
+    readonly usageHandoff: boolean;
     readonly roomAccountSwitch: boolean;
     readonly messageId: MessageId;
     readonly providerMessageId?: MessageId;
@@ -3688,7 +3758,10 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         messageId: input.messageId,
         participantId: input.participantId,
-        wholeHistory: input.requireSharedHistory === true || input.fromOutside !== undefined,
+        wholeHistory:
+          input.requireSharedHistory === true ||
+          input.usageHandoff ||
+          input.fromOutside !== undefined,
       }));
     // Its history may hold only what this prompt needs (`wholeHistory`).
     const thread = turnThread?.thread;
@@ -3805,10 +3878,19 @@ const make = Effect.gen(function* () {
           participantId: input.participantId,
           thread,
         }));
+    // "Continue where you left off." says nothing by itself, so an account needs the chat or a
+    // recap of it first. A backup gets any other message without one only when there is nothing
+    // to tell, as in a chat whose one picture was removed.
+    const recapRequired =
+      (storedMessage !== undefined && continuesEarlierTurn(storedMessage) && !turnThread.first) ||
+      (input.usageHandoff && hasRecap(thread, input.messageId));
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
-        : {}),
+        : input.usageHandoff
+          ? { automaticSwitch: "handoff" }
+          : {}),
+      recapRequired,
       roomAccountSwitch: input.roomAccountSwitch,
       participantId: input.participantId,
       // Ordinary Send reuses the freshly read thread; a fork's first turn
@@ -4092,6 +4174,21 @@ const make = Effect.gen(function* () {
         provider: providerErrorLabel(activeSession?.provider),
         method: "thread.turn.start",
         detail: MOVED_CONTEXT_UNSENT_WORDS,
+      });
+    }
+    // An account that knew the chat only from a recap can lose its session before the message.
+    // It is owed that recap here, and gets no message without it either.
+    if (
+      recapRequired &&
+      !roomPaysHistory &&
+      owedCandidate !== undefined &&
+      owedCandidate.carriedBy === undefined &&
+      !builtSeed?.entries.length
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: providerErrorLabel(activeSession?.provider),
+        method: "thread.turn.start",
+        detail: RECAP_UNBUILT_WORDS,
       });
     }
     const owedSeed = movedSeedEmpty ? undefined : owedCandidate;
@@ -5123,15 +5220,37 @@ const make = Effect.gen(function* () {
 
   /** Recheck the prepared account after startup and checkpointing, without rerouting. */
   const canSendOnPreparedAccount = Effect.fnUntraced(function* (
-    binding: ReturnType<typeof usageBinding> | undefined,
+    binding: UsageRoute["binding"],
     selection: ModelSelection | undefined,
     runtimeMode: RuntimeMode,
+    withPicture: boolean,
   ) {
     if (!binding || !selection || Option.isNone(providerRegistry)) return false;
     const sourceId = binding.sourceInstanceId;
-    const accounts = yield* readUsageSwitchAccounts(serverSettingsService);
-    if (!accounts?.some((account) => account.instanceId === sourceId)) return false;
+    const config = yield* readUsageSwitchConfiguration(serverSettingsService);
+    if ("blocked" in config) return false;
+    const { accounts, backups } = config;
     const providers = yield* providerRegistry.value.getProviders;
+    if (binding.handoff) {
+      return (
+        binding.fingerprint ===
+          usageBinding(providers, sourceId, selection.instanceId).fingerprint &&
+        usageBackupReady(
+          {
+            accounts,
+            backups,
+            providers,
+            current: sourceId,
+            runtimeMode,
+            withPicture,
+            nowMs: yield* Clock.currentTimeMillis,
+          },
+          selection,
+        )
+      );
+    }
+    const pool = usagePool({ accounts, backups }, sourceId, selection.instanceId);
+    if (!pool.some((account) => account.instanceId === sourceId)) return false;
     const sources = providers.filter((provider) => provider.instanceId === sourceId);
     const source = sources[0];
     const target = providers.find((provider) => provider.instanceId === selection.instanceId);
@@ -5145,13 +5264,16 @@ const make = Effect.gen(function* () {
       return false;
     }
     const checked = selectUsageAccount({
-      accounts,
+      accounts: pool,
       providers,
       selection,
       runtimeMode,
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,
-      sourceInstanceId: sourceId,
+      // A return to a login that is only a backup needs no more proof of its usage than before it left.
+      sourceInstanceId: accounts.some((account) => account.instanceId === selection.instanceId)
+        ? sourceId
+        : selection.instanceId,
     });
     return checked.kind === "selected" && checked.instanceId === selection.instanceId;
   });
@@ -5182,7 +5304,9 @@ const make = Effect.gen(function* () {
       messageId: event.payload.messageId,
       participantId: event.payload.participantId ?? null,
       wholeHistory:
-        event.payload.requireSharedHistory === true || event.payload.fromOutside !== undefined,
+        event.payload.requireSharedHistory === true ||
+        event.payload.usageBinding?.handoff === true ||
+        event.payload.fromOutside !== undefined,
     });
     const turnThread = yield* readTurnThread;
     if (!turnThread) {
@@ -5204,6 +5328,14 @@ const make = Effect.gen(function* () {
     }
 
     const trigger = triggerHere(message);
+    // Only a message that waited since before this start can have overtaken an older continue.
+    const waitedBefore = (thread.queuedFollowUps ?? []).some(
+      ({ overtakes }) => overtakes !== undefined && overtakes !== message.id,
+    );
+    const takenOver = continuesTakenOver(
+      waitedBefore ? ((yield* resolveThreadWithHistory(thread.id)) ?? thread) : thread,
+      message,
+    );
     // Retries and resends have a new provider message ID and use the
     // agent's current settings. Only the original click uses its stamp.
     const roomBackup =
@@ -5620,16 +5752,14 @@ const make = Effect.gen(function* () {
       if (!isAutomaticContinue(message)) {
         return false;
       }
-      const latest = yield* resolveThreadTurnStartGuard(event.payload.threadId);
-      const overtaking = (latest?.queuedFollowUps ?? []).find(
-        (queued) =>
-          queued.overtakes === event.payload.messageId ||
-          // Written over the continue of a restart that a second one cut short:
-          // this one takes that one's place, so the user's still goes first.
-          (trigger === "serverRestart" &&
-            queued.overtakes !== undefined &&
-            (queued.participantId ?? null) === (event.payload.participantId ?? null)),
+      const waitingMessage = resolveThreadTurnStartGuard(event.payload.threadId).pipe(
+        Effect.map((latest) =>
+          (latest?.queuedFollowUps ?? []).find(
+            ({ overtakes }) => overtakes !== undefined && takenOver.has(overtakes),
+          ),
+        ),
       );
+      const overtaking = yield* waitingMessage;
       if (overtaking === undefined) {
         return false;
       }
@@ -5662,7 +5792,12 @@ const make = Effect.gen(function* () {
           ),
         );
       if (!sent) {
-        return yield* stoppedSinceRequested;
+        if (yield* stoppedSinceRequested) return true;
+        // A backup never takes a message meant for another account. Its move is called off
+        // instead, and the message waits for that account.
+        const callsOff =
+          event.payload.usageBinding?.handoff === true && (yield* waitingMessage) !== undefined;
+        if (!callsOff) return false;
       }
       yield* orchestrationEngine
         .dispatch({
@@ -5822,6 +5957,7 @@ const make = Effect.gen(function* () {
                   : {}),
                 messageText: message.text,
                 requireSharedHistory: event.payload.requireSharedHistory === true,
+                usageHandoff: event.payload.usageBinding?.handoff === true,
                 roomAccountSwitch: roomBackup !== undefined,
                 ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
                 ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
@@ -6393,6 +6529,11 @@ const make = Effect.gen(function* () {
             event.payload.usageBinding,
             turnRequest.modelSelection,
             preparedTurn.sendTurnRequest.runtimeMode,
+            movesPicture(
+              thread,
+              { trigger: message.trigger, message },
+              returnWaiting(thread, turnRequest.modelSelection?.instanceId),
+            ),
           ))
         ) {
           yield* checkpointHandover.dropPreTurn(event.payload.threadId);
@@ -6506,7 +6647,15 @@ const make = Effect.gen(function* () {
             Effect.tap((turn) =>
               turn.undelivered === true && message.fromOutside !== undefined
                 ? Effect.void
-                : Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
+                : Effect.sync(() =>
+                    providerTakenTurns.set(event.payload.threadId, {
+                      turnId: turn.turnId,
+                      takenOver,
+                    }),
+                  ),
+            ),
+            Effect.tap((turn) =>
+              turn.undelivered === true ? noteRefusedMove(thread, turn.turnId) : Effect.void,
             ),
             Effect.flatMap((turn) =>
               turn.undelivered === true && message.fromOutside !== undefined
@@ -6615,6 +6764,9 @@ const make = Effect.gen(function* () {
           participantId: event.payload.participantId ?? null,
           ...(event.payload.modelSelection !== undefined
             ? { modelSelection: event.payload.modelSelection }
+            : {}),
+          ...(event.payload.automaticSwitchFromModel !== undefined
+            ? { automaticSwitchFromModel: event.payload.automaticSwitchFromModel }
             : {}),
           ...(event.payload.runtimeMode !== undefined
             ? { runtimeMode: event.payload.runtimeMode }
@@ -7456,6 +7608,9 @@ const make = Effect.gen(function* () {
     if (!result.dispatched) {
       yield* checkpointHandover.dropPreTurn(threadId);
       return;
+    }
+    if (result.undelivered === true && result.turnId !== undefined) {
+      yield* noteRefusedMove(history, result.turnId);
     }
     if (
       result.undelivered !== true &&
@@ -8958,7 +9113,7 @@ const make = Effect.gen(function* () {
       session === null ||
       turnId === null ||
       turnId === undefined ||
-      providerTakenTurns.get(threadId) !== turnId ||
+      providerTakenTurns.get(threadId)?.turnId !== turnId ||
       (queued.participantId ?? null) !== sessionSlotParticipantId(session) ||
       queueHeldByStop.has(threadId) ||
       steeringAgentMessages.has(messageId)
@@ -9083,18 +9238,19 @@ const make = Effect.gen(function* () {
    * reached the agent (OrchestrationQueuedFollowUp.overtakes): it goes into the
    * turn the continue started, like a message typed while it ran, once the
    * provider has taken that turn and it runs. One that misses the turn waits
-   * in the queue and goes after it.
+   * in the queue and goes later as a turn of its own, on its own pick.
    */
   const steerOvertakingFollowUps = Effect.fnUntraced(function* (threadId: ThreadId) {
     const thread = yield* resolveThread(threadId);
     const session = thread?.session ?? null;
     const turnId = session?.status === "running" ? session.activeTurnId : null;
+    const taken = providerTakenTurns.get(threadId);
     if (
       thread === undefined ||
       session === null ||
       turnId === null ||
       turnId === undefined ||
-      providerTakenTurns.get(threadId) !== turnId ||
+      taken?.turnId !== turnId ||
       queueHeldByStop.has(threadId)
     ) {
       return;
@@ -9102,6 +9258,7 @@ const make = Effect.gen(function* () {
     const overtaking = (thread.queuedFollowUps ?? []).filter(
       (queued) =>
         queued.overtakes !== undefined &&
+        taken.takenOver.has(queued.overtakes) &&
         !isAgentOrigin(queued) &&
         (queued.participantId ?? null) === sessionSlotParticipantId(session),
     );
@@ -9841,11 +9998,7 @@ const make = Effect.gen(function* () {
     if (turnFinished && thread !== undefined && !waitsForMove) {
       yield* giveGoalAfterMove(thread, event.occurredAt);
     }
-    const next = thread
-      ? waitsForMove
-        ? moveDrainHead(thread)
-        : nextQueuedFollowUp(thread)
-      : undefined;
+    const next = thread ? nextToSend(thread) : undefined;
     if (!thread || !next) {
       return;
     }
@@ -11463,9 +11616,33 @@ const make = Effect.gen(function* () {
       }
       const scope = reactorScope;
       const registry = Option.getOrUndefined(providerRegistry);
-      const accounts =
-        settingOn && registry ? yield* readUsageSwitchAccounts(serverSettingsService) : null;
-      const initial = accounts?.length && registry ? yield* registry.getProviders : [];
+      const config =
+        settingOn && registry
+          ? yield* readUsageSwitchConfiguration(serverSettingsService)
+          : undefined;
+      const lists = config && "accounts" in config ? config : { accounts: [], backups: [] };
+      const initial = lists.accounts.length && registry ? yield* registry.getProviders : [];
+      /** Backups hold a turn back only once its own accounts have no room. */
+      const awaitingProbe = Effect.fnUntraced(function* (
+        instanceId: ProviderInstanceId,
+        cutThread: OrchestrationThread | undefined,
+        providers: readonly ServerProvider[],
+      ) {
+        const { accounts, backups } = lists;
+        // Without the thread, nothing says that its accounts are out.
+        if (cutThread === undefined) return awaitingUsageProbe(instanceId, accounts, providers);
+        const selection = sentAgentModel(cutThread, null);
+        const used = attemptedLogins({ providers: [] }, cutThread, selection.instanceId);
+        const out = usageExhausted({
+          accounts,
+          providers,
+          selection,
+          runtimeMode: cutThread.runtimeMode,
+          nowMs: yield* Clock.currentTimeMillis,
+          ...(used ? { excluded: used } : {}),
+        });
+        return awaitingUsageProbe(instanceId, accounts, providers, out ? backups : []);
+      });
       for (const { record, leftOver } of cut) {
         const { threadId, turnId, participantId, source } = record;
         const notStopped = () =>
@@ -11477,14 +11654,20 @@ const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => Option.none()));
         // Probes run independently of startup. Only an enrolled turn with
         // a pending reading waits, outside the command queue and its workers.
-        const pendingSource =
-          source &&
-          scope &&
-          registry &&
+        const mayWait =
+          source !== undefined &&
+          scope !== undefined &&
+          initial.length > 0 &&
           participantId === null &&
           turnId !== null &&
-          !record.waitingOnUser &&
-          awaitingUsageProbe(source.instanceId, accounts, initial)
+          !record.waitingOnUser;
+        const cutThread = mayWait
+          ? yield* resolveThreadWithAllMessages(threadId).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : undefined;
+        const pendingSource =
+          mayWait && (yield* awaitingProbe(source.instanceId, cutThread, initial))
             ? initial.find((provider) => provider.instanceId === source.instanceId)
             : undefined;
         const recover = (again: boolean) =>
@@ -11499,7 +11682,7 @@ const make = Effect.gen(function* () {
                     yield* Effect.sleep("1 second");
                   } while (
                     notStopped() &&
-                    awaitingUsageProbe(id, accounts, yield* registry.getProviders)
+                    (yield* awaitingProbe(id, cutThread, yield* registry.getProviders))
                   );
                 }).pipe(Effect.timeoutOption(Duration.nanos(STARTUP_PROBE_GRACE_NS)));
               }
@@ -11987,7 +12170,7 @@ const make = Effect.gen(function* () {
       if (usageBlockedQueueThreads.size === 0) return;
       for (const threadId of Array.from(usageBlockedQueueThreads)) {
         const thread = yield* resolveThread(threadId);
-        const next = thread ? nextQueuedFollowUp(thread) : undefined;
+        const next = thread ? nextToSend(thread) : undefined;
         const session = thread?.session ?? null;
         if (!thread || !next) {
           usageBlockedQueueThreads.delete(threadId);

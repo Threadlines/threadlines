@@ -169,6 +169,7 @@ describe("ContinueAtResetSweeper", () => {
       readonly switchAccount?: UsageSwitchMode;
       readonly resetDue?: boolean;
       readonly enrolled?: readonly ProviderInstanceId[];
+      readonly backups?: readonly ProviderInstanceId[];
       readonly postponeOnFire?: boolean;
     },
   ) {
@@ -241,6 +242,10 @@ describe("ContinueAtResetSweeper", () => {
           usageSwitchAccounts: (options?.enrolled ?? [INSTANCE_ID, PEER_ID]).map((instanceId) => ({
             instanceId,
           })),
+          usageSwitchBackups: (options?.backups ?? []).map((instanceId) => ({
+            instanceId,
+            model: "backup-model",
+          })),
         }),
       ),
       Layer.provide(
@@ -298,15 +303,16 @@ describe("ContinueAtResetSweeper", () => {
     return { readings, dispatched, sweep, read, peers, reported, sessionReads };
   }
 
-  it.each(["scheduled", "early", "switch fallback"])(
+  it.each(["scheduled", "early", "switch fallback", "backup's"])(
     "does not report a continuation when a %s attempt leaves the same failure waiting",
     async (kind) => {
       const early = kind === "early";
       const { dispatched, sweep, read, reported, sessionReads } = await createHarness(
         claude({ modelUsedPercent: early ? 100 : 1, readAgoMs: HOUR_MS }),
         {
-          resetDue: kind === "scheduled",
+          resetDue: kind === "scheduled" || kind === "backup's",
           ...(kind === "switch fallback" ? { switchAccount: "orReset" as const } : {}),
+          ...(kind === "backup's" ? { enrolled: [PEER_ID], backups: [INSTANCE_ID] } : {}),
           postponeOnFire: true,
         },
       );
@@ -396,6 +402,53 @@ describe("ContinueAtResetSweeper", () => {
     peers[0] = { ...claude({ modelUsedPercent: 1, readAgoMs: 0 }), instanceId: PEER_ID };
     expect(await sweep()).toBe(1);
     expect(dispatched).toMatchObject([{ type: "thread.continue-at-reset.fire" }]);
+  });
+
+  it.each([
+    { wait: { switchAccount: "only" }, name: "holds a due switch", continued: 0 },
+    { wait: { resetDue: true }, name: "does not hold a due reset", continued: 1 },
+  ] as const)("$name while a listed backup is still probing", async ({ wait, continued }) => {
+    const { sweep, peers } = await createHarness(claude({ modelUsedPercent: 1, readAgoMs: 0 }), {
+      ...wait,
+      enrolled: [INSTANCE_ID],
+      backups: [PEER_ID],
+    });
+    peers.push({ ...probing(PEER_ID), continuation: { groupKey: "other-history" } });
+
+    expect(await sweep()).toBe(continued);
+  });
+
+  const LISTED = ProviderInstanceId.make("listed-backup");
+  const elsewhere = { groupKey: "other-history" };
+  it.each([
+    {
+      name: "an included peer of a chat on a backup",
+      enrolled: [PEER_ID],
+      backups: [INSTANCE_ID],
+      others: [probing(PEER_ID)],
+    },
+    {
+      name: "an included login that shares a listed backup's history",
+      enrolled: [INSTANCE_ID, PEER_ID, LISTED],
+      backups: [LISTED],
+      others: [
+        {
+          ...claude({ modelUsedPercent: 1, readAgoMs: 0 }),
+          instanceId: LISTED,
+          continuation: elsewhere,
+        },
+        { ...probing(PEER_ID), continuation: elsewhere },
+      ],
+    },
+  ])("holds a due switch while $name is still probing", async ({ enrolled, backups, others }) => {
+    const { sweep, peers } = await createHarness(claude({ modelUsedPercent: 1, readAgoMs: 0 }), {
+      switchAccount: "only",
+      enrolled,
+      backups,
+    });
+    peers.push(...others);
+
+    expect(await sweep()).toBe(0);
   });
 
   it("bounds the wait for a stuck probe before deciding the reset fallback", async () => {

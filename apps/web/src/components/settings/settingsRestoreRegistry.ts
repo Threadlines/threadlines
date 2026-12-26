@@ -157,6 +157,12 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
     changed: ({ settings }) => settings.usageSwitchAccounts.length > 0,
     patch: { usageSwitchAccounts: DEFAULT_UNIFIED_SETTINGS.usageSwitchAccounts },
   },
+  {
+    home: "threads.usageSwitchBackups",
+    label: placeById("threads.usageSwitchBackups").title,
+    changed: ({ settings }) => settings.usageSwitchBackups.length > 0,
+    patch: { usageSwitchBackups: DEFAULT_UNIFIED_SETTINGS.usageSwitchBackups },
+  },
   plain(
     "threads.continueAfterUsageLimits",
     "continueAfterUsageLimits",

@@ -3337,9 +3337,11 @@ export function restartLine(
       : "Threadlines restarted, not picked back up because you wrote first";
   }
   if (failed) return "Threadlines restarted, tried to pick back up";
-  return primary?.automaticSwitchFrom !== undefined
-    ? `Threadlines restarted, picked back up on another account at ${time}`
-    : `Threadlines restarted, picked back up at ${time}`;
+  if (primary?.automaticSwitchFrom === undefined) {
+    return `Threadlines restarted, picked back up at ${time}`;
+  }
+  const where = primary.automaticSwitchFromModel === undefined ? "another account" : "a backup";
+  return `Threadlines restarted, picked back up on ${where} at ${time}`;
 }
 
 /**

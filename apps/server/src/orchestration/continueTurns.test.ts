@@ -18,6 +18,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  continuesTakenOver,
   RESTART_CONTINUE_MESSAGE,
   restartContinueMessage,
   restartContinueVerdict,
@@ -571,6 +572,50 @@ describe("restartContinueVerdict", () => {
         turnMessageId: cancelledReply.id,
       }).kind,
     ).toBe("note");
+  });
+});
+
+describe("continuesTakenOver", () => {
+  const typed = userMessage("typed", minutesAgo(30), { composer: "typed" });
+  const atReset = userMessage("at-reset", minutesAgo(20), { trigger: "usageLimitReset" });
+  const secondReset = userMessage("second-reset", minutesAgo(15), { trigger: "usageLimitReset" });
+  const restarted = userMessage("restarted", minutesAgo(10), { trigger: "serverRestart" });
+  const secondRestart = userMessage("second-restart", minutesAgo(5), { trigger: "serverRestart" });
+
+  // Each row: the messages in order, the last of which starts the turn.
+  it.each([
+    {
+      name: "a restart's own and the continue it cut off",
+      messages: [typed, atReset, restarted],
+      expected: ["restarted", "at-reset"],
+    },
+    {
+      name: "the continue that several restarts cut off, and each of theirs",
+      messages: [typed, atReset, restarted, secondRestart],
+      expected: ["second-restart", "restarted", "at-reset"],
+    },
+    {
+      name: "only the last of two continues at a reset for a restart",
+      messages: [typed, atReset, secondReset, restarted],
+      expected: ["restarted", "second-reset"],
+    },
+    {
+      name: "a restart's own, once another message ran since the older one",
+      messages: [atReset, typed, restarted],
+      expected: ["restarted"],
+    },
+    {
+      name: "a restart's own, when the older one was called off",
+      messages: [typed, { ...atReset, notSent: true as const }, restarted],
+      expected: ["restarted"],
+    },
+    {
+      name: "only its own for a continue at the reset",
+      messages: [typed, restarted, atReset],
+      expected: ["at-reset"],
+    },
+  ])("names $name", ({ messages, expected }) => {
+    expect([...continuesTakenOver(cutThread(messages), messages.at(-1)!)]).toEqual(expected);
   });
 });
 

@@ -4388,4 +4388,50 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     );
     expect(threadsOf(lateBound)[0]?.latestTurn?.providerInitiated).toBeUndefined();
   });
+
+  it("keeps a move to a backup unfinished when the backup refused its prompt", () => {
+    const turnId = TurnId.make("refused-prompt");
+    const primary = {
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+      automaticSwitchFromModel: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      },
+      nameIndex: 1,
+    };
+    const thread = makeThread({
+      messages: [
+        {
+          id: MessageId.make("moved"),
+          role: "user",
+          text: "Go on.",
+          createdAt: "2026-02-27T00:00:00.000Z",
+          streaming: false,
+          agentModels: { primary },
+        },
+      ],
+    });
+
+    const next = applyOrchestrationEvent(
+      makeState(thread),
+      makeEvent("thread.session-set", {
+        threadId: thread.id,
+        refusedMove: { messageId: MessageId.make("moved"), turnId },
+        session: {
+          threadId: thread.id,
+          status: "error",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: "Codex did not accept the message",
+          updatedAt: "2026-02-27T00:00:03.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+
+    expect(threadsOf(next)[0]?.messages[0]?.agentModels).toEqual({
+      primary: { ...primary, automaticSwitchRefusedTurns: [turnId] },
+    });
+  });
 });

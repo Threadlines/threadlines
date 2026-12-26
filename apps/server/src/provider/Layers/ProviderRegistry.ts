@@ -426,9 +426,10 @@ export const mergeProviderSnapshot = (
     nextProvider.auth.capabilities?.usage === undefined;
   const preserveCapabilities =
     (preserveChatAuth && previousChat !== undefined) || preserveUsageCapability;
+  const nextAuth = withKnownPlan(previousProvider.auth, nextProvider.auth);
   const auth = preserveCapabilities
     ? {
-        ...nextProvider.auth,
+        ...nextAuth,
         ...(preserveChatFailure ? { status: "unauthenticated" as const } : {}),
         capabilities: {
           ...nextProvider.auth.capabilities,
@@ -436,7 +437,7 @@ export const mergeProviderSnapshot = (
           ...(preserveUsageCapability ? { usage: previousUsage } : {}),
         },
       }
-    : nextProvider.auth;
+    : nextAuth;
 
   return {
     ...nextProvider,
@@ -452,6 +453,20 @@ export const mergeProviderSnapshot = (
         }
       : {}),
   };
+};
+
+/** Keeps whether an account has a plan through a check that couldn't tell but names the same account. */
+const withKnownPlan = (
+  previous: ServerProvider["auth"],
+  next: ServerProvider["auth"],
+): ServerProvider["auth"] => {
+  const [before, now] = [previous, next].map(({ email }) => email?.trim().toLowerCase());
+  return before &&
+    before === now &&
+    next.subscriptionActive === undefined &&
+    previous.subscriptionActive !== undefined
+    ? { ...next, subscriptionActive: previous.subscriptionActive }
+    : next;
 };
 
 const shouldPreservePreviousAccountUsage = (

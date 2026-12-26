@@ -7,15 +7,20 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  OutsideAgentConnectionId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   ThreadMoveId,
   ThreadMoveRequestId,
   ThreadParticipantId,
   TurnId,
+  VerificationRunId,
+  type ModelSelection,
   type OrchestrationCommand,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationReadModel,
   type OrchestrationSession,
   type OrchestrationThread,
@@ -30,7 +35,12 @@ import { childDeliveryForTurnEnd, isHeldByContinueAtReset } from "./childThreadD
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
 import { turnMessageOrigin } from "./turnOrigin.ts";
-import { UsageRouting, type UsageRoutingSnapshot, type UsageRoutingState } from "./usageRouting.ts";
+import {
+  unusedBackup,
+  UsageRouting,
+  type UsageRoutingSnapshot,
+  type UsageRoutingState,
+} from "./usageRouting.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
 const threadId = ThreadId.make("thread-retry");
@@ -701,6 +711,7 @@ const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
       { instanceId: primary },
       { instanceId: alternate, capPercent: 90, modelCaps: { Fable: 90 } },
     ],
+    backups: [],
     providers: [primary, alternate].map((instanceId) => {
       const usedPercent = instanceId === primary ? 40 : used;
       const weekly = {
@@ -734,6 +745,35 @@ const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
         skills: [],
       };
     }),
+  };
+};
+
+/** `routing` with an included Codex login at 40% of its week, which is also the listed backup. */
+const pooled = (capPercent: number): UsageRoutingSnapshot => {
+  const snapshot = routing();
+  const login = snapshot.providers[0]!;
+  const { secondary } = login.accountUsage!.limits[0]!;
+  const instanceId = ProviderInstanceId.make("codex");
+  return {
+    ...snapshot,
+    accounts: [...snapshot.accounts, { instanceId, capPercent }],
+    backups: [{ instanceId, model: "gpt-5.5" }],
+    providers: [
+      ...snapshot.providers,
+      {
+        ...login,
+        accountUsage: {
+          source: "codex-rate-limits",
+          checkedAt: now,
+          limits: [secondary ? { secondary } : {}],
+        },
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        continuation: { groupKey: "codex-home" },
+        auth: { status: "authenticated", email: "codex@example.invalid" },
+        models: [{ slug: "gpt-5.5", name: "GPT-5.5", isCustom: false, capabilities: null }],
+      },
+    ],
   };
 };
 
@@ -1045,6 +1085,2250 @@ describe("decider continue at reset", () => {
     expect(
       firstSend.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
     ).toBeUndefined();
+  });
+
+  describe("a listed backup on another provider", () => {
+    const codex = ProviderInstanceId.make("codex");
+    const original = makeThread().modelSelection;
+    const backup = { instanceId: codex, model: "gpt-5.5" };
+    const cap = { instanceId: primary, capPercent: 40 };
+    /** Codex has room and reports no usage. `used` decides whether the second Claude login has. */
+    const withBackup = (used = 90): UsageRoutingSnapshot => {
+      const snapshot = routing(used);
+      const { accountUsage: _usage, ...login } = snapshot.providers[0]!;
+      return {
+        ...snapshot,
+        accounts: [cap, snapshot.accounts[1]!],
+        backups: [backup],
+        providers: [
+          ...snapshot.providers,
+          {
+            ...login,
+            instanceId: codex,
+            driver: ProviderDriverKind.make("codex"),
+            continuation: { groupKey: "codex-home" },
+            auth: { status: "authenticated", email: "codex@example.invalid" },
+            models: [{ slug: "gpt-5.5", name: "GPT-5.5", isCustom: false, capabilities: null }],
+          },
+        ],
+      };
+    };
+    const startOf = (events: ReadonlyArray<{ type: string; payload: unknown }>) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+    const existing = makeReadModel(typed(makeThread()));
+    /** Every reading is an hour old, and every window still has its reset ahead. */
+    const aged = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      nowMs: snapshot.nowMs + 3_600_000,
+    });
+    /** The chat's own login is only a backup. */
+    const onlyBackups = (snapshot = withBackup()): UsageRoutingSnapshot => ({
+      ...snapshot,
+      accounts: [],
+      backups: [original, backup],
+    });
+    /** The other Claude login is still starting, so what it has left is unknown. */
+    const starting = (snapshot = withBackup()): UsageRoutingSnapshot => ({
+      ...snapshot,
+      providers: snapshot.providers.map((provider) =>
+        provider.instanceId === alternate
+          ? { ...provider, status: "warning", statusReason: "provider_probe_pending" }
+          : provider,
+      ),
+    });
+    const goal = (
+      status: "active" | "paused" | "blocked" | "complete",
+    ): OrchestrationThread["goal"] => ({
+      threadId,
+      objective: "Finish the tests",
+      status,
+      tokenBudget: null,
+      tokensUsed: 10,
+      timeUsedSeconds: 2,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    it("takes a send once every account of the chat's provider is at its cap", async () => {
+      const { events, readModel } = await run(existing, send, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+      expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+        modelSelection: backup,
+        automaticSwitchFrom: primary,
+        automaticSwitchFromModel: original,
+      });
+    });
+
+    it("waits while another account of the chat's provider has room", async () => {
+      const { events } = await run(existing, send, withBackup(89));
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, instanceId: alternate },
+        requireSharedHistory: true,
+      });
+    });
+
+    const opencode = { instanceId: ProviderInstanceId.make("opencode"), model: "big-pickle" };
+    const unlisted = { ...original, instanceId: ProviderInstanceId.make("claude-unlisted") };
+    const waiting = (
+      id: string,
+      modelSelection: ModelSelection,
+      from: Partial<OrchestrationQueuedFollowUp> = {},
+    ): OrchestrationQueuedFollowUp => ({
+      messageId: MessageId.make(id),
+      text: "and then this",
+      attachments: [],
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt: now,
+      ...from,
+    });
+    const queueOf = (readModel: OrchestrationReadModel) =>
+      readModel.threads[0]?.queuedFollowUps?.map(({ messageId, modelSelection }) => ({
+        messageId,
+        modelSelection,
+      }));
+
+    // Each row waits behind the message that moves the chat to the backup.
+    it.each([
+      { waits: "for the account it leaves", picked: original, goesTo: backup },
+      {
+        waits: "for another included account with the same history",
+        picked: { ...original, instanceId: alternate },
+        goesTo: backup,
+      },
+      {
+        waits: "for an account that isn't included",
+        picked: unlisted,
+        goesTo: unlisted,
+      },
+      { waits: "for another provider", picked: opencode, goesTo: opencode },
+      {
+        waits: "from a scheduled run",
+        picked: original,
+        from: { scheduledTaskId: ScheduledTaskId.make("nightly") },
+        goesTo: original,
+      },
+    ])("moves the chat with a message waiting $waits", async ({ picked, from, goesTo }) => {
+      const queued = makeReadModel(
+        typed(
+          makeThread({
+            queuedFollowUps: [waiting("first", original), waiting("second", picked, from)],
+          }),
+        ),
+      );
+      const snapshot = withBackup();
+      const providers = [
+        ...snapshot.providers,
+        { ...snapshot.providers[1]!, instanceId: unlisted.instanceId },
+      ];
+
+      const { readModel } = await run(
+        queued,
+        {
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make("drain-first"),
+          threadId,
+          messageId: MessageId.make("first"),
+          createdAt: "2026-01-01T00:00:08.000Z",
+        },
+        { ...snapshot, providers },
+      );
+
+      expect(queueOf(readModel)).toEqual([{ messageId: "second", modelSelection: goesTo }]);
+    });
+
+    it("marks a waiting message as redirected, so a paused queue stays paused", async () => {
+      const queued = makeReadModel(
+        typed(makeThread({ queuedFollowUps: [waiting("waiting", original)] })),
+      );
+
+      const { events } = await run(queued, send, withBackup());
+
+      expect(events.filter(({ type }) => type === "thread.follow-up-queued")).toMatchObject([
+        { payload: { redirected: true, followUp: { messageId: "waiting" } } },
+      ]);
+    });
+
+    const picture = {
+      type: "image",
+      id: "picture",
+      name: "image.png",
+      mimeType: "image/png",
+      sizeBytes: 256,
+    } as const;
+    /** The backup, on a model that says it takes no pictures. */
+    const wordsOnly: UsageRoutingSnapshot = {
+      ...withBackup(),
+      providers: withBackup().providers.map((provider) =>
+        provider.instanceId === codex
+          ? {
+              ...provider,
+              models: provider.models.map((model) => ({
+                ...model,
+                capabilities: { inputModalities: ["text"] },
+              })),
+            }
+          : provider,
+      ),
+    };
+    const waitingPicture = waiting("waiting", original, { attachments: [picture] });
+    /** As a steer that missed its turn waits. */
+    const { modelSelection: _own, ...waitingWithoutPick } = waitingPicture;
+
+    describe("whose model takes no pictures", () => {
+      const { messages } = makeThread();
+      const withPicture = messages.map((message) =>
+        message.role === "user" ? { ...message, attachments: [picture] } : message,
+      );
+      /** The chat, whose latest message is the user's first one with `change`. */
+      const chatWith = (
+        earlier: typeof messages,
+        ...changes: readonly Partial<OrchestrationThread["messages"][number]>[]
+      ) =>
+        makeReadModel(
+          typed(
+            makeThread({
+              messages: [
+                ...earlier,
+                ...changes.map((change, index) => ({
+                  ...messages[0]!,
+                  id: MessageId.make(`later-${index}`),
+                  ...change,
+                })),
+              ],
+            }),
+          ),
+        );
+      const holding = (queued: OrchestrationQueuedFollowUp) =>
+        makeReadModel(typed(makeThread({ queuedFollowUps: [queued] })));
+
+      it("takes no send with a picture", async () => {
+        const message = { ...send.message, attachments: [picture] };
+
+        const sent = run(existing, { ...send, message }, wordsOnly);
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it.each([
+        { waits: "for the account the chat leaves", queued: waitingPicture },
+        { waits: "with no pick of its own", queued: waitingWithoutPick },
+      ])("takes no send while a picture waits $waits", async ({ queued }) => {
+        const sent = run(holding(queued), send, wordsOnly);
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("takes a send while a picture waits for another provider", async () => {
+        const { events } = await run(
+          holding({ ...waitingPicture, modelSelection: opencode }),
+          send,
+          wordsOnly,
+        );
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+
+      it("takes new words after a picture", async () => {
+        const { events } = await run(chatWith(withPicture), send, wordsOnly);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+
+      it.each([
+        { came: "with the message", chat: chatWith(withPicture) },
+        {
+          came: "into its turn",
+          chat: chatWith(messages, {
+            turnId: TurnId.make("turn-failed"),
+            attachments: [picture],
+          }),
+        },
+        {
+          came: "before a continue",
+          chat: chatWith(withPicture, { trigger: "usageLimitReset" }),
+        },
+      ])("takes no message at the limit when a picture came $came", async ({ chat }) => {
+        const { session } = await run(chat, limitHit(false), wordsOnly);
+
+        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      });
+
+      const report = {
+        fromThread: {
+          threadId: ThreadId.make("child"),
+          requestId: ChildRequestId.make("request"),
+          kind: "report" as const,
+        },
+      };
+      /** A turn Threadlines starts by itself. */
+      const { composer: _composer, ...unasked } = send;
+
+      it("takes no continue of a picture's turn while a child thread's report waits", async () => {
+        const [chat] = chatWith(withPicture, report).threads;
+        const queuedFollowUps = [waiting("later-0", original, report)];
+
+        const continued = run(
+          makeReadModel({ ...chat!, queuedFollowUps }),
+          { ...unasked, trigger: "serverRestart" },
+          wordsOnly,
+        );
+
+        await expect(continued).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      const failedCheck = {
+        runId: VerificationRunId.make("check"),
+        turnId: null,
+        rootTurnId: null,
+        scriptId: "test",
+        scriptName: "Test",
+        command: "npm test",
+        trigger: "auto" as const,
+        status: "failed" as const,
+        attempt: 0,
+        maxRetries: 1,
+        startedAt: now,
+        willRetry: true,
+        retryMessageId: send.message.messageId,
+      };
+
+      it.each([
+        { turn: "a check's retry", start: { trigger: "verificationRetry" as const } },
+        {
+          turn: "another thread's request",
+          start: { fromThread: { ...report.fromThread, kind: "request" as const } },
+        },
+      ])("takes $turn, though an earlier message had a picture", async ({ start }) => {
+        const [thread] = chatWith(withPicture).threads;
+        const chat = makeReadModel({
+          ...thread!,
+          verification: { paused: false, runs: [failedCheck] },
+        });
+
+        const { events } = await run(chat, { ...unasked, ...start }, wordsOnly);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+    });
+
+    it("gives waiting messages their account back when the user cancels the move", async () => {
+      const queued = makeReadModel(
+        typed(
+          makeThread({
+            queuedFollowUps: [waiting("same", original), waiting("other", opencode)],
+          }),
+        ),
+      );
+      const limited = await run(queued, limitHit(true));
+      const { lastErrorAt } = fire(limited.session!.lastErrorAt!, now);
+      const due = fire(lastErrorAt, "2026-01-01T05:01:00.000Z");
+      const preparing = await run(limited.readModel, due, withBackup());
+
+      const cancelled = await run(preparing.readModel, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-with-queue"),
+        threadId,
+        enabled: false,
+        lastErrorAt,
+        createdAt: "2026-01-01T05:01:01.000Z",
+      });
+
+      expect([queueOf(preparing.readModel), queueOf(cancelled.readModel)]).toEqual([
+        [
+          { messageId: "same", modelSelection: backup },
+          { messageId: "other", modelSelection: opencode },
+        ],
+        [
+          { messageId: "same", modelSelection: original },
+          { messageId: "other", modelSelection: opencode },
+        ],
+      ]);
+    });
+
+    it("starts a new chat on the backup and records the pick it left", async () => {
+      const empty = makeReadModel(typed(makeThread({ messages: [] })));
+
+      const { readModel } = await run(empty, send, withBackup());
+
+      expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+        modelSelection: backup,
+        automaticSwitchFromModel: original,
+      });
+    });
+
+    it("continues a turn a limit stopped", async () => {
+      const armed = await run(existing, limitHit(false), withBackup());
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events, readModel } = await run(armed.readModel, attempt, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+      expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      expect(readModel.threads[0]?.messages.at(-1)).toMatchObject({
+        trigger: "accountSwitch",
+        text: "Continue where you left off.",
+        agentModels: { primary: { automaticSwitchFromModel: original } },
+      });
+    });
+
+    it("asks for a retry while an old reading could hide room", async () => {
+      const sent = run(existing, send, aged(withBackup(50)));
+
+      await expect(sent).rejects.toThrow("fresh usage reading");
+    });
+
+    it("asks for a retry while another account of the chat's provider is still starting", async () => {
+      const sent = run(existing, send, starting());
+
+      await expect(sent).rejects.toThrow("Retry in a moment");
+    });
+
+    it.each([
+      { hidden: "an old reading", snapshot: aged(withBackup(50)) },
+      { hidden: "an account that is still starting", snapshot: starting() },
+    ])("goes on after a limit without waiting for $hidden", async ({ snapshot }) => {
+      const armed = await run(existing, limitHit(false), snapshot);
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events } = await run(armed.readModel, attempt, snapshot);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: backup });
+    });
+
+    it("leaves a send alone when the chat's spent login is only a backup", async () => {
+      const snapshot = onlyBackups();
+      const [spent, ...others] = snapshot.providers;
+      const refused = { ...spent!.accountUsage!, ordinaryUsageAllowed: false };
+
+      const { events } = await run(existing, send, {
+        ...snapshot,
+        providers: [{ ...spent!, accountUsage: refused }, ...others],
+      });
+
+      expect(startOf(events)).not.toHaveProperty("usageBinding");
+    });
+
+    it("moves a chat off a backup to an included account that shares its history", async () => {
+      const snapshot = { ...onlyBackups(withBackup(50)), accounts: [{ instanceId: alternate }] };
+      const armed = await run(existing, limitHit(false), snapshot);
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events } = await run(armed.readModel, attempt, snapshot);
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, instanceId: alternate },
+        requireSharedHistory: true,
+      });
+      expect(startOf(events)).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    /** A chat whose first message records the login it went to. */
+    const stamped = makeReadModel(
+      makeThread({
+        messages: typed(makeThread()).messages.map((message) => ({
+          ...message,
+          agentModels: { primary: { modelSelection: original, nameIndex: 1 } },
+        })),
+      }),
+    );
+
+    /** The same chat, whose messages came with it from another computer. */
+    const movedHere = makeReadModel({
+      ...makeThread(),
+      session: null,
+      messages: makeThread().messages.map((message) => ({
+        ...message,
+        imported: true as const,
+        sentFrom: { kind: "computer" as const, place: "here" as const },
+      })),
+    });
+
+    it.each([
+      ["a chat", stamped],
+      ["a chat that moved here", movedHere],
+    ])("never gives %s a second entry for a login its chain used", async (_name, chat) => {
+      const twin = ProviderInstanceId.make("claude-twin");
+      const { providers, ...rest } = routing(50);
+      const snapshot: UsageRoutingSnapshot = {
+        ...rest,
+        accounts: [{ instanceId: alternate }, { instanceId: twin }],
+        backups: [original],
+        providers: [...providers, { ...providers[0]!, instanceId: twin }],
+      };
+      const armed = await run(chat, limitHit(false), snapshot);
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const moved = await run(armed.readModel, attempt, snapshot);
+      const again = limitHit(false, "2026-01-01T00:00:08.000Z");
+
+      const { session } = await run(
+        moved.readModel,
+        { ...again, session: { ...again.session, providerInstanceId: alternate } },
+        snapshot,
+      );
+
+      expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    });
+
+    // Where the session sat when the app closed. A switch still starting leaves it on the old account.
+    it.each([
+      ["the account it moved to", alternate],
+      ["the account it left", primary],
+    ])(
+      "continues on the backup after a restart on %s, when only a used login has room",
+      async (_where, providerInstanceId) => {
+        const armed = await run(stamped, limitHit(false), routing());
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const switched = await run(armed.readModel, attempt, routing());
+        const thread = switched.readModel.threads[0]!;
+        const cut = makeReadModel({
+          ...thread,
+          session: { ...thread.session!, status: "interrupted", providerInstanceId },
+        });
+
+        const { events } = await run(cut, restart, {
+          ...withBackup(90),
+          accounts: routing().accounts,
+        });
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      },
+    );
+
+    describe("a chat whose session is on another account than its pick", () => {
+      const elsewhere = makeReadModel({
+        ...typed(makeThread()),
+        session: {
+          ...failedSession,
+          status: "ready",
+          lastError: null,
+          providerInstanceId: alternate,
+        },
+      });
+
+      const signedOut = {
+        ...withBackup(),
+        providers: withBackup().providers.map((provider) =>
+          provider.instanceId === alternate
+            ? { ...provider, auth: { ...provider.auth, status: "unauthenticated" as const } }
+            : provider,
+        ),
+      };
+
+      it.each([
+        ["at its cap", withBackup()],
+        ["signed out", signedOut],
+      ])("records the pick as the account a send left, with the other %s", async (_name, usage) => {
+        const { readModel } = await run(elsewhere, { ...send, modelSelection: original }, usage);
+
+        expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+          modelSelection: backup,
+          automaticSwitchFrom: primary,
+          automaticSwitchFromModel: original,
+        });
+      });
+
+      it("refuses a send while the session's account is still starting", async () => {
+        const sent = run(elsewhere, { ...send, modelSelection: original }, starting());
+
+        await expect(sent).rejects.toThrow("still starting");
+      });
+
+      it("refuses a send while the session's account isn't listed", async () => {
+        const sent = run(
+          elsewhere,
+          { ...send, modelSelection: original },
+          { ...withBackup(), accounts: [cap] },
+        );
+
+        await expect(sent).rejects.toThrow("usage cap");
+      });
+    });
+
+    describe("the pick the composer saves after a send", () => {
+      const save = {
+        type: "thread.meta.update",
+        commandId: CommandId.make("save-pick"),
+        threadId,
+        modelSelection: original,
+      } as const;
+      const sentWith = send.message.messageId;
+      const onAnotherModel = makeReadModel(
+        typed(makeThread({ modelSelection: { ...original, model: "claude-opus-4-6" } })),
+      );
+
+      it.each([
+        ["keeps the backup the send moved to", withBackup(), { ...save, sentWith }, backup],
+        [
+          "saves the pick when the send only changed accounts",
+          withBackup(89),
+          { ...save, sentWith },
+          original,
+        ],
+        ["saves a pick made apart from a send", withBackup(), save, original],
+      ])("%s", async (_name, snapshot, command, expected) => {
+        const sent = await run(onAnotherModel, { ...send, modelSelection: original }, snapshot);
+
+        const { readModel } = await run(sent.readModel, command);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(expected);
+      });
+
+      /** A send that waits behind an automatic switch still starting. */
+      const waitBehindSwitch = async (
+        modelSelection: ModelSelection,
+        snapshot: UsageRoutingSnapshot,
+      ) => {
+        const armed = await run(existing, limitHit(true), snapshot);
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const moving = await run(armed.readModel, attempt, snapshot);
+        return run(moving.readModel, { ...send, modelSelection });
+      };
+      /** The waiting send goes out as its own turn, in place of the switch. */
+      const goesOut = {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("send-waiting"),
+        threadId,
+        messageId: sentWith,
+        createdAt: "2026-01-01T00:00:06.000Z",
+      } as const;
+      const withRoomAgain = { ...withBackup(), accounts: routing().accounts };
+
+      const onAnotherBackupModel = { ...backup, model: "gpt-5.4" };
+
+      it.each([
+        ["keeps the backup over the account it left", original, backup],
+        ["saves another provider", opencode, opencode],
+        ["saves another model on the backup", onAnotherBackupModel, onAnotherBackupModel],
+      ])("%s when the send waits behind the switch", async (_name, picked, expected) => {
+        const waiting = await waitBehindSwitch(picked, withBackup());
+
+        const { readModel } = await run(waiting.readModel, {
+          ...save,
+          modelSelection: picked,
+          sentWith,
+        });
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(expected);
+      });
+
+      it("saves the account the switch left once the waiting send goes out on it", async () => {
+        const waiting = await waitBehindSwitch(original, withBackup());
+        const saved = await run(waiting.readModel, { ...save, sentWith });
+
+        const { readModel } = await run(saved.readModel, goesOut, withRoomAgain);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      });
+
+      it("leaves a later pick alone when the switch only changed accounts", async () => {
+        const waiting = await waitBehindSwitch(original, withBackup(89));
+        const saved = await run(waiting.readModel, { ...save, modelSelection: opencode });
+
+        const { readModel } = await run(saved.readModel, goesOut, withRoomAgain);
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(opencode);
+      });
+    });
+
+    it("never goes back to a login this chain already used once a wait is due", async () => {
+      const armed = await run(stamped, limitHit(false), onlyBackups());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const moved = await run(armed.readModel, attempt, onlyBackups());
+      const again = limitHit(true, "2026-01-01T00:00:08.000Z");
+      const waiting = await run(moved.readModel, {
+        ...again,
+        session: { ...again.session, providerName: "codex", providerInstanceId: codex },
+      });
+
+      const due = fire(waiting.session!.lastErrorAt!, "2026-01-01T05:01:00.000Z");
+      const { events } = await run(waiting.readModel, due, {
+        ...pooled(40),
+        backups: [original, backup],
+        accounts: [{ instanceId: codex, capPercent: 40 }],
+      });
+
+      expect(events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
+    });
+
+    it.each(["paused", "blocked"] as const)(
+      "keeps a send with a %s goal on the chat's own provider",
+      async (status) => {
+        const withGoal = makeReadModel(typed(makeThread({ goal: goal(status) })));
+
+        await expect(run(withGoal, send, withBackup())).rejects.toThrow("usage cap");
+      },
+    );
+
+    it.each([
+      { status: "paused", pendingSwitch: undefined },
+      { status: "complete", pendingSwitch: "only" },
+    ] as const)("answers a limit on a chat with a $status goal", async (scenario) => {
+      const withGoal = makeReadModel(typed(makeThread({ goal: goal(scenario.status) })));
+
+      const { session } = await run(withGoal, limitHit(false), withBackup());
+
+      expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe(scenario.pendingSwitch);
+    });
+
+    it("takes a wait whose reset passed while the caps still hold", async () => {
+      const waiting = await run(existing, limitHit(true));
+
+      const due = fire(waiting.session!.lastErrorAt!, "2026-01-01T05:01:00.000Z");
+      const { events } = await run(waiting.readModel, due, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { handoff: true },
+      });
+    });
+
+    it("gives the chat back its whole pick when the user cancels the move", async () => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const { lastErrorAt } = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const attempt = fire(lastErrorAt, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+
+      const cancelled = await run(preparing.readModel, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-handoff"),
+        threadId,
+        enabled: false,
+        lastErrorAt,
+        createdAt: "2026-01-01T00:00:06.000Z",
+      });
+
+      expect(cancelled.readModel.threads[0]?.modelSelection).toEqual(original);
+      expect(cancelled.readModel.threads[0]?.sentModels?.primary).toEqual(original);
+    });
+
+    describe("a move the backup has not taken up", () => {
+      const stops = ["thread.turn.interrupt", "thread.session.stop"] as const;
+      const stop = (type: (typeof stops)[number]) =>
+        ({
+          type,
+          commandId: CommandId.make("stop-move"),
+          threadId,
+          createdAt: "2026-01-01T00:00:07.000Z",
+        }) as const;
+      const computerMove = (mode: "stop-now" | "when-done") =>
+        ({
+          type: "thread.move.queue",
+          commandId: CommandId.make("move-computer"),
+          threadId,
+          requestId: ThreadMoveRequestId.make("move-computer"),
+          target: { environmentId: EnvironmentId.make("laptop"), label: "Laptop" },
+          agent: original,
+          mode,
+          requestedBy: { kind: "user" },
+          createdAt: "2026-01-01T00:00:07.000Z",
+        }) as const;
+      const movedBySend = { ...send, createdAt: "2026-01-01T00:00:05.000Z" };
+      const sendMoves = (thread: Partial<OrchestrationThread> = {}) =>
+        run(makeReadModel(typed(makeThread(thread))), movedBySend, withBackup());
+      const limitMoves = async () => {
+        const armed = await run(existing, limitHit(true), withBackup());
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        return run(armed.readModel, attempt, withBackup());
+      };
+      /** The backup's session is up. By default the message has not reached it. */
+      const started = (
+        { readModel }: { readonly readModel: OrchestrationReadModel },
+        session: Partial<OrchestrationSession> = {},
+        thread: Partial<OrchestrationThread> = {},
+      ) => {
+        const moved = readModel.threads[0]!;
+        return makeReadModel({
+          ...moved,
+          ...thread,
+          session: {
+            ...moved.session!,
+            providerName: "codex",
+            providerInstanceId: codex,
+            ...session,
+          },
+        });
+      };
+      const taken = {
+        ...makeThread().latestTurn!,
+        turnId: TurnId.make("turn-on-backup"),
+        requestedAt: "2026-01-01T00:00:06.000Z",
+      };
+
+      it.each(stops)("ends on %s, after a limit", async (type) => {
+        const moved = started(await limitMoves());
+
+        const { readModel } = await run(moved, stop(type));
+
+        const thread = readModel.threads[0]!;
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, original]);
+        expect(thread.messages.at(-1)).toMatchObject({ trigger: "accountSwitch", notSent: true });
+      });
+
+      it.each(stops)("ends on %s, after a send, and keeps the message to retry", async (type) => {
+        const moved = started(await sendMoves({ queuedFollowUps: [waiting("next", original)] }));
+
+        const { readModel } = await run(moved, stop(type));
+
+        const thread = readModel.threads[0]!;
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, original]);
+        expect(queueOf(readModel)).toEqual([{ messageId: "next", modelSelection: original }]);
+        expect(thread.agentRequests.chainEpoch).toBe(
+          moved.threads[0]!.agentRequests.chainEpoch + 1,
+        );
+        expect(thread.messages.at(-1)?.notSent).toBeUndefined();
+      });
+
+      it("ends when the user stops it to move the chat to another computer", async () => {
+        const moved = started(await sendMoves());
+
+        const { readModel } = await run(moved, computerMove("stop-now"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      });
+
+      it.each([
+        {
+          state: "is answering",
+          session: { status: "running", activeTurnId: taken.turnId },
+          thread: { latestTurn: taken },
+        },
+        {
+          state: "has answered",
+          session: { status: "ready" },
+          thread: { latestTurn: taken },
+        },
+        {
+          // The message carries the phone's time, and the turn this computer's.
+          state: "has answered a phone whose clock runs ahead",
+          session: { status: "ready" },
+          thread: { latestTurn: { ...taken, requestedAt: "2026-01-01T00:00:04.000Z" } },
+          reply: makeThread().messages[1]!,
+        },
+      ] as const)("is over once the backup $state, so Stop leaves the chat there", async (row) => {
+        const sent = await sendMoves();
+        const messages = [...sent.readModel.threads[0]!.messages, row.reply ?? []].flat();
+        const answered = started(sent, row.session, { ...row.thread, messages });
+
+        const { readModel } = await run(answered, stop("thread.turn.interrupt"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(backup);
+      });
+
+      const [asked, answer] = makeThread().messages;
+      it.each<{
+        readonly move: string;
+        readonly sentAt?: string;
+        readonly later?: OrchestrationThread["messages"];
+      }>([
+        {
+          // The turn before it left no text to tell it by.
+          move: "sent by a phone whose clock runs behind",
+          sentAt: "2025-12-31T23:59:00.000Z",
+        },
+        {
+          // A parent's request shows in the chat before its turn.
+          move: "whose message came in while the first account was answering",
+          later: [
+            {
+              ...answer!,
+              id: MessageId.make("answer-to-the-message-before"),
+              agentModels: { primary: { modelSelection: original, nameIndex: 1 } },
+            },
+          ],
+        },
+        {
+          move: "followed by a cancelled request",
+          later: [
+            { ...asked!, id: MessageId.make("cancelled-request"), requestOutcome: "cancelled" },
+          ],
+        },
+      ])("ends on Stop for a move $move", async ({ sentAt, later = [] }) => {
+        const sent = await run(
+          existing,
+          { ...movedBySend, createdAt: sentAt ?? movedBySend.createdAt },
+          withBackup(),
+        );
+        const messages = [...sent.readModel.threads[0]!.messages, ...later];
+
+        const { readModel } = await run(
+          started(sent, {}, { messages }),
+          stop("thread.turn.interrupt"),
+        );
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      });
+
+      it("can go to the backup again when the message it gave back hits a limit", async () => {
+        const stopped = await run(started(await sendMoves()), stop("thread.turn.interrupt"));
+
+        const { session } = await run(
+          stopped.readModel,
+          limitHit(true, "2026-01-01T00:00:09.000Z"),
+          withBackup(),
+        );
+
+        expect(session?.lastErrorUsageLimit).toMatchObject({ pendingSwitch: "orReset" });
+      });
+
+      const retry = { ...retryCommand, createdAt: "2026-01-01T00:00:08.000Z" };
+      const refusedStart = {
+        status: "ready",
+        lastError: "This account is no longer eligible. Check Usage or choose another account.",
+      } as const;
+      /** The backup as Retry finds it, after `change`. */
+      const changedBackup = (change: Partial<UsageRoutingSnapshot["providers"][number]>) => ({
+        ...withBackup(),
+        providers: withBackup().providers.map((provider) =>
+          provider.instanceId === codex ? { ...provider, ...change } : provider,
+        ),
+      });
+      const backupUsing = (usedPercent: number) =>
+        changedBackup({
+          accountUsage: {
+            source: "codex-rate-limits",
+            checkedAt: now,
+            limits: [
+              {
+                secondary: {
+                  windowDurationMins: 10_080,
+                  usedPercent,
+                  remainingPercent: 100 - usedPercent,
+                  resetsAt: Date.parse(now) + 86_400_000,
+                },
+              },
+            ],
+          },
+        });
+
+      it("goes on when the user presses Retry", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const { events } = await run(failed, retry, withBackup());
+
+        expect(startOf(events)).toMatchObject({
+          messageId: movedBySend.message.messageId,
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+      });
+
+      // Each row: what became of the backup before the message reached it.
+      const lostBackups: ReadonlyArray<{
+        readonly change: string;
+        readonly snapshot: UsageRoutingState;
+      }> = [
+        { change: "is off the list", snapshot: { ...withBackup(), backups: [] } },
+        {
+          change: "bills per use",
+          snapshot: changedBackup({ auth: { status: "authenticated", type: "apiKey" } }),
+        },
+        { change: "is out of usage", snapshot: backupUsing(100) },
+        { change: "went with the whole setting", snapshot: null },
+        { change: "can't be checked", snapshot: { blocked: null } },
+      ];
+      it.each(lostBackups)("refuses Retry once the backup $change", async ({ snapshot }) => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
+      });
+
+      it.each([
+        { came: "with the message", attachments: [picture], queuedFollowUps: [] },
+        {
+          came: "with a message that waits for the account the chat left",
+          attachments: [],
+          queuedFollowUps: [waitingPicture],
+        },
+        {
+          came: "with a waiting message that has no pick",
+          attachments: [],
+          queuedFollowUps: [waitingWithoutPick],
+        },
+      ])(
+        "refuses Retry once the backup's model takes no pictures and one came $came",
+        async ({ attachments, queuedFollowUps }) => {
+          const message = { ...movedBySend.message, attachments };
+          const chat = makeReadModel(typed(makeThread({ queuedFollowUps })));
+          const moved = await run(chat, { ...movedBySend, message }, withBackup());
+
+          const retried = run(started(moved, refusedStart), retry, wordsOnly);
+
+          await expect(retried).rejects.toThrow("backup");
+        },
+      );
+
+      it("asks for a fresh reading when Retry finds a capped backup's reading old", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+        const asked: string[] = [];
+        const snapshot = {
+          ...aged(backupUsing(20)),
+          accounts: [...withBackup().accounts, { instanceId: codex, capPercent: 90 }],
+          onStaleUsage: Effect.sync(() => void asked.push("reading")),
+        };
+
+        const retried = run(failed, retry, snapshot);
+
+        await expect(retried).rejects.toThrow("retry in a moment");
+        expect(asked).toEqual(["reading"]);
+      });
+
+      it("is over once the backup took the message, so Retry stays there unchecked", async () => {
+        const failed = started(
+          await sendMoves(),
+          { status: "error", lastError: "Overloaded" },
+          { latestTurn: taken },
+        );
+
+        const { events } = await run(failed, retry, withBackup());
+
+        expect(startOf(events)).toMatchObject({ messageId: movedBySend.message.messageId });
+        expect(startOf(events)).not.toHaveProperty("usageBinding");
+      });
+
+      /** The backup opened a turn, then refused the prompt it was for. */
+      const refusedPrompt = async () => {
+        const failed = started(
+          await sendMoves(),
+          { status: "error", lastError: "OpenCode did not accept the message" },
+          { latestTurn: { ...taken, state: "error" } },
+        );
+        const { readModel } = await run(failed, {
+          type: "thread.session.set",
+          commandId: CommandId.make("prompt-refused"),
+          threadId,
+          session: failed.threads[0]!.session!,
+          refusedMove: { messageId: movedBySend.message.messageId, turnId: taken.turnId },
+          keepCurrentSession: true,
+          createdAt: "2026-01-01T00:00:07.000Z",
+        });
+        return readModel;
+      };
+
+      it.each(lostBackups)(
+        "refuses Retry after a refused prompt once the backup $change",
+        async ({ snapshot }) => {
+          const failed = await refusedPrompt();
+
+          await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
+        },
+      );
+
+      it("goes on with the move when the user retries a refused prompt", async () => {
+        const failed = await refusedPrompt();
+
+        const { events } = await run(failed, retry, withBackup());
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+      });
+
+      /** The user's next message, picked for the account the chat left. */
+      const next = {
+        ...send,
+        commandId: CommandId.make("send-next"),
+        message: { ...send.message, messageId: MessageId.make("message-next") },
+        modelSelection: original,
+        createdAt: "2026-01-01T00:00:08.000Z",
+      };
+
+      it("waits for a fresh reading for a message sent after the move failed", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const sent = run(failed, next, aged(withBackup(50)));
+
+        await expect(sent).rejects.toThrow("fresh usage reading");
+      });
+
+      /** The next message as the message box sends it once it shows the backup, with its defaults. */
+      const nextOnBackup = {
+        ...next,
+        modelSelection: { ...backup, options: [{ id: "reasoningEffort", value: "medium" }] },
+      };
+      const effort = {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select" as const,
+        options: [{ id: "medium", label: "Medium", isDefault: true }],
+      };
+      const model = withBackup().providers.at(-1)!.models[0]!;
+      const backupWithEffort = changedBackup({
+        models: [{ ...model, capabilities: { optionDescriptors: [effort] } }],
+      });
+
+      it.each(lostBackups)(
+        "refuses a new message still set to the backup once it $change",
+        async ({ snapshot }) => {
+          const failed = started(await sendMoves(), refusedStart);
+
+          await expect(run(failed, nextOnBackup, snapshot)).rejects.toThrow("backup");
+        },
+      );
+
+      it("goes on with a new message still set to the backup", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const { events, readModel } = await run(failed, nextOnBackup, backupWithEffort);
+
+        expect(startOf(events)).toMatchObject({
+          messageId: next.message.messageId,
+          modelSelection: nextOnBackup.modelSelection,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+        expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+          automaticSwitchFrom: primary,
+          automaticSwitchFromModel: original,
+        });
+      });
+
+      it("goes on with new words after a picture its model no longer takes", async () => {
+        const message = { ...movedBySend.message, attachments: [picture] };
+        const moved = await run(existing, { ...movedBySend, message }, withBackup());
+
+        const sent = await run(
+          started(moved, refusedStart),
+          { ...next, modelSelection: backup },
+          wordsOnly,
+        );
+
+        expect(startOf(sent.events)).toMatchObject({ modelSelection: backup });
+      });
+
+      it.each([
+        { pick: "another model there", session: refusedStart, thread: {}, model: "gpt-5.4" },
+        {
+          pick: "the backup once it has the chat",
+          session: { status: "ready" } as const,
+          thread: { latestTurn: taken },
+          model: backup.model,
+        },
+        {
+          // A goal binds the chat to its account without a message of its own.
+          pick: "the backup after a goal ran on a third account",
+          session: { status: "ready", providerInstanceId: alternate } as const,
+          thread: { latestTurn: taken },
+          model: backup.model,
+        },
+      ])("leaves $pick to the user", async (row) => {
+        const chat = started(await sendMoves(), row.session, row.thread);
+        const picked = { ...next, modelSelection: { ...backup, model: row.model } };
+
+        const { events } = await run(chat, picked, { ...withBackup(), backups: [] });
+
+        expect(startOf(events)).toMatchObject({ modelSelection: picked.modelSelection });
+        expect(startOf(events)).not.toHaveProperty("usageBinding");
+      });
+
+      const { modelSelection: _pick, ...nextWithoutPick } = next;
+      it.each([
+        { sends: "Retry", command: retry },
+        { sends: "a message with no pick of its own", command: nextWithoutPick },
+      ])("checks the backup again for $sends after a goal ran elsewhere", async ({ command }) => {
+        const chat = started(
+          await sendMoves(),
+          { status: "error", lastError: "Overloaded", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+
+        const sent = run(chat, command, { ...withBackup(), backups: [] });
+
+        await expect(sent).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      /** The backup's session coming up, as it does before a prompt goes out. */
+      const backupUp = (session: OrchestrationSession) =>
+        ({
+          type: "thread.session.set",
+          commandId: CommandId.make("backup-up"),
+          threadId,
+          session: { ...session, providerName: "codex", providerInstanceId: codex },
+          createdAt: "2026-01-01T00:00:08.000Z",
+        }) as const;
+
+      it("checks the backup again for Retry when its start failed after a goal elsewhere", async () => {
+        const elsewhere = started(
+          await sendMoves(),
+          { status: "error", lastError: "Overloaded", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+        const { readModel } = await run(elsewhere, backupUp(elsewhere.threads[0]!.session!));
+
+        const retried = run(readModel, retry, { ...withBackup(), backups: [] });
+
+        await expect(retried).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      const pickedLater = {
+        id: MessageId.make("picked-later"),
+        agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+      };
+      // Each row: the chat before the backup's session comes up, and the message whose move is
+      // still unfinished then.
+      it.each([
+        {
+          start: "for the message that moved the chat",
+          session: { providerInstanceId: primary },
+          thread: {},
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "once the first account finished work of its own",
+          session: { providerInstanceId: primary },
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "after a goal ran on a third account",
+          session: { providerInstanceId: alternate },
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "for a later pick, never having been up",
+          session: { providerInstanceId: primary },
+          thread: {},
+          later: [pickedLater],
+          unfinished: send.message.messageId,
+        },
+        {
+          start: "for a later pick, after a turn on the first account",
+          session: { providerInstanceId: primary },
+          thread: { latestTurn: taken },
+          later: [pickedLater],
+          unfinished: undefined,
+        },
+        {
+          start: "again, once it has the chat",
+          session: {},
+          thread: { latestTurn: taken },
+          later: [],
+          unfinished: undefined,
+        },
+      ])("knows whether a move is unfinished when the backup starts $start", async (row) => {
+        const chat = started(await sendMoves(), row.session, row.thread).threads[0]!;
+        const later = row.later.map((message) => ({ ...chat.messages.at(-1)!, ...message }));
+        const before = makeReadModel({ ...chat, messages: [...chat.messages, ...later] });
+
+        const { readModel } = await run(before, backupUp(chat.session!));
+
+        expect(unusedBackup(readModel.threads[0]!)?.message.id).toBe(row.unfinished);
+      });
+
+      it("leaves the chat's pick alone on Stop after a goal ran elsewhere", async () => {
+        const chat = started(
+          await sendMoves(),
+          { status: "ready", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+
+        const { readModel } = await run(chat, stop("thread.turn.interrupt"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(backup);
+      });
+
+      /** An account that shares the backup's history and has room, while the backup is full. */
+      const sister = { ...backup, instanceId: ProviderInstanceId.make("codex-sister") };
+      const full = backupUsing(100);
+      const withSister = {
+        ...full,
+        accounts: [...full.accounts, { instanceId: codex }, { instanceId: sister.instanceId }],
+        providers: [
+          ...full.providers,
+          {
+            ...withBackup().providers.at(-1)!,
+            instanceId: sister.instanceId,
+            auth: { status: "authenticated" as const, email: "sister@example.invalid" },
+          },
+        ],
+      };
+      const nextOnSister = { ...next, modelSelection: sister };
+
+      it("starts afresh on an account the user picks that shares the backup's history", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const { events } = await run(failed, nextOnSister, withSister);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: sister });
+        // The backup's session holds nothing of the chat to share.
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      });
+
+      it("starts afresh there again on Retry when that account couldn't start", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+        const failedAgain = started(await run(failed, nextOnSister, withSister), refusedStart);
+
+        const { events } = await run(failedAgain, retry, withSister);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: sister });
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      });
+
+      /** A message the user leaves for later while the chat works. */
+      const queuedOnBackup = {
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("queue-next"),
+        threadId,
+        turnId: taken.turnId,
+        message: next.message,
+        delivery: "queue",
+        modelSelection: backup,
+        createdAt: next.createdAt,
+      } as const;
+      const sendOvertaking = {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("send-overtaking"),
+        threadId,
+        messageId: next.message.messageId,
+        createdAt: "2026-01-01T00:00:09.000Z",
+      } as const;
+
+      it("keeps the pick the chat left for a message queued while the box shows the backup", async () => {
+        const starting = started(await limitMoves());
+
+        const { readModel } = await run(starting, nextOnBackup);
+
+        expect(readModel.threads[0]?.queuedFollowUps).toMatchObject([
+          { modelSelection: nextOnBackup.modelSelection, automaticSwitchFromModel: original },
+        ]);
+      });
+
+      it.each([
+        {
+          message: "a scheduled run",
+          change: { scheduledTaskId: ScheduledTaskId.make("nightly") },
+        },
+        {
+          message: "a message for another of its models",
+          change: { modelSelection: { ...backup, model: "gpt-5.5-mini" } },
+        },
+      ])("keeps the pick of $message that waits for the backup", async ({ change }) => {
+        const starting = started(await limitMoves());
+
+        const { readModel } = await run(starting, { ...queuedOnBackup, ...change });
+
+        const [queued] = readModel.threads[0]?.queuedFollowUps ?? [];
+        expect(queued).toMatchObject({ modelSelection: backup, ...change });
+        expect(queued).not.toHaveProperty("automaticSwitchFromModel");
+      });
+
+      it("takes a message for the backup as the user's own pick after a goal ran elsewhere", async () => {
+        const elsewhere = started(
+          await sendMoves(),
+          { status: "running", activeTurnId: taken.turnId, providerInstanceId: alternate },
+          { latestTurn: taken, modelSelection: sibling },
+        );
+
+        const { readModel } = await run(elsewhere, queuedOnBackup);
+
+        const [queued] = readModel.threads[0]?.queuedFollowUps ?? [];
+        expect(queued?.modelSelection).toEqual(backup);
+        expect(queued).not.toHaveProperty("automaticSwitchFromModel");
+      });
+
+      it("gives way to a message sent before the backup's turn starts", async () => {
+        const behind = await run(started(await limitMoves()), next);
+
+        const { events, readModel } = await run(behind.readModel, sendOvertaking, withBackup());
+
+        expect(startOf(events)).toMatchObject({
+          messageId: next.message.messageId,
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+        expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+          automaticSwitchFromModel: original,
+        });
+      });
+
+      const sibling = { ...original, instanceId: alternate };
+      it.each([
+        { other: "has room", snapshot: withBackup(50), goesTo: sibling },
+        { other: "has an old reading", snapshot: aged(withBackup(50)), goesTo: backup },
+        { other: "is still starting", snapshot: starting(withBackup(50)), goesTo: backup },
+      ])("sends that message on when the provider's other account $other", async (row) => {
+        const behind = await run(started(await limitMoves()), next);
+
+        const { events, readModel } = await run(behind.readModel, sendOvertaking, row.snapshot);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: row.goesTo });
+        expect(readModel.threads[0]?.modelSelection).toEqual(row.goesTo);
+      });
+
+      const guest = {
+        id: ThreadParticipantId.make("11111111-2222-4333-8444-555555555555"),
+        handle: "Fable 2",
+        modelSelection: original,
+        joinedAt: now,
+        leftAt: null,
+      };
+      /** The moved chat once its backup answered and an added agent on the first account took over. */
+      const guestTookOver = (
+        moved: { readonly readModel: OrchestrationReadModel },
+        session: Partial<OrchestrationSession>,
+      ) => {
+        const answer = {
+          ...makeThread().messages[0]!,
+          id: MessageId.make("answer"),
+          role: "assistant" as const,
+        };
+        const guestSession = { providerInstanceId: primary, participantId: guest.id, ...session };
+        return started(moved, guestSession, {
+          latestTurn: taken,
+          participants: [guest],
+          messages: [...moved.readModel.threads[0]!.messages, answer],
+        });
+      };
+
+      const addAgent = {
+        type: "thread.participant.add",
+        commandId: CommandId.make("add-agent"),
+        threadId,
+        participant: { id: guest.id, handle: guest.handle, modelSelection: original },
+        createdAt: "2026-01-01T00:00:08.000Z",
+      } as const;
+      const onThird = { ...original, instanceId: alternate };
+
+      // Each row: what the chat did after the move, and the account it is on once an agent joins.
+      it.each([
+        {
+          chat: "the move failed",
+          session: refusedStart,
+          thread: {},
+          staysOn: original,
+        },
+        {
+          chat: "a goal ran on a third account",
+          session: { status: "ready", providerInstanceId: alternate } as const,
+          thread: { latestTurn: taken, modelSelection: onThird },
+          staysOn: onThird,
+        },
+        {
+          chat: "the backup answered",
+          session: { status: "ready" } as const,
+          thread: { latestTurn: taken },
+          staysOn: backup,
+        },
+      ])("puts the chat on the right account for a room after $chat", async (row) => {
+        const chat = started(await sendMoves(), row.session, row.thread);
+
+        const { readModel } = await run(chat, addAgent);
+
+        const thread = readModel.threads[0]!;
+        expect(thread.participants).toHaveLength(1);
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([
+          row.staysOn,
+          row.staysOn,
+        ]);
+      });
+
+      it("adds no agent while the backup starts", async () => {
+        const starts = started(await sendMoves());
+
+        await expect(run(starts, addAgent)).rejects.toThrow("Wait for it to start, or press Stop");
+      });
+
+      const setGoal = {
+        type: "thread.goal.set",
+        commandId: CommandId.make("set-goal"),
+        threadId,
+        objective: "Finish the tests",
+        status: "active",
+        createdAt: "2026-01-01T00:00:08.000Z",
+      } as const;
+
+      it("checks the backup again for a new goal after a failed move", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const goalSet = run(failed, setGoal, { ...withBackup(), backups: [] });
+
+        await expect(goalSet).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      const refusedGoal = async () =>
+        started(await sendMoves(), refusedStart, { goal: goal("paused") });
+
+      it.each([
+        { chat: "is still set to the backup", modelSelection: backup },
+        { chat: "is set to another account by then", modelSelection: original },
+      ])("checks the backup again when a goal it holds resumes and the chat $chat", async (row) => {
+        const { objective: _, ...resumeGoal } = setGoal;
+        const chat = started(
+          await sendMoves(),
+          { ...refusedStart, providerInstanceId: codex },
+          { goal: goal("paused"), modelSelection: row.modelSelection },
+        );
+
+        const resumed = run(chat, resumeGoal, { ...withBackup(), backups: [] });
+
+        await expect(resumed).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      // Each row: the goal once the wait it was paused for ends.
+      it.each([
+        {
+          outcome: "resumes a goal after a wait while its backup is listed",
+          snapshot: withBackup(),
+          waitPause: "resuming",
+          asked: ["thread.goal-state-set", "thread.goal-set-requested"],
+        },
+        {
+          outcome: "leaves a goal paused after a wait once its backup is off the list",
+          snapshot: { ...withBackup(), backups: [] },
+          waitPause: undefined,
+          asked: ["thread.goal-state-set"],
+        },
+      ])("$outcome", async ({ snapshot, waitPause, asked }) => {
+        const waited = started(await sendMoves(), refusedStart, {
+          goal: { ...goal("paused")!, waitPause: "paused" },
+        });
+
+        const { events, readModel } = await run(
+          waited,
+          {
+            type: "thread.goal.wait.sync",
+            commandId: CommandId.make("wait-ends"),
+            threadId,
+            scheduleAnswerWaiting: false,
+            createdAt: "2026-01-01T00:00:09.000Z",
+          },
+          snapshot,
+        );
+
+        expect(events.map(({ type }) => type)).toEqual(asked);
+        expect(readModel.threads[0]?.goal?.waitPause).toBe(waitPause);
+      });
+
+      it("edits a paused goal without the backup", async () => {
+        const { status: _, ...editGoal } = setGoal;
+
+        const { events } = await run(await refusedGoal(), editGoal, {
+          ...withBackup(),
+          backups: [],
+        });
+
+        expect(events.at(-1)).toMatchObject({ type: "thread.goal-set-requested" });
+      });
+
+      // Each row: a goal the check of an unfinished move has no say in.
+      it.each([
+        {
+          goalOn: "a backup that still has room",
+          thread: {},
+          snapshot: withBackup(),
+        },
+        {
+          goalOn: "an account picked since the move",
+          thread: { modelSelection: onThird },
+          snapshot: { ...withBackup(), backups: [] },
+        },
+        {
+          goalOn: "a backup that took the chat",
+          thread: { latestTurn: taken },
+          snapshot: { ...withBackup(), backups: [] },
+        },
+      ])("sets a goal on $goalOn", async ({ thread, snapshot }) => {
+        const chat = started(await sendMoves(), refusedStart, thread);
+
+        const { events } = await run(chat, setGoal, snapshot);
+
+        expect(events.at(-1)).toMatchObject({ type: "thread.goal-set-requested" });
+      });
+
+      it("leaves the chat on the backup on Stop while an added agent starts", async () => {
+        const chat = guestTookOver(await sendMoves(), { status: "starting" });
+
+        const { readModel } = await run(chat, stop("thread.turn.interrupt"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(backup);
+      });
+
+      describe("with a message waiting", () => {
+        const sendWaiting = { ...sendOvertaking, messageId: MessageId.make("waiting") };
+        const moveTakes = (picked: ModelSelection) =>
+          sendMoves({ queuedFollowUps: [waiting("waiting", picked)] });
+        const onSibling = {
+          status: "ready",
+          providerInstanceId: alternate,
+          lastError: null,
+        } as const;
+
+        const onBackup = async () =>
+          started(await moveTakes(original), { status: "ready" }, { latestTurn: taken });
+
+        // Each row: what the chat did after the move took the message along and failed.
+        it.each([
+          {
+            chat: "went on with a message to another account",
+            after: async () => {
+              const failed = started(await moveTakes(original), refusedStart);
+              const sent = await run(failed, { ...next, modelSelection: sibling }, withBackup(50));
+              return started(sent, onSibling, { latestTurn: taken });
+            },
+            goesTo: sibling,
+          },
+          {
+            chat: "ran a goal on another account",
+            after: async () => started(await moveTakes(original), onSibling, { latestTurn: taken }),
+            goesTo: sibling,
+          },
+          {
+            chat: "is between turns of a goal on another account",
+            after: async () =>
+              started(await moveTakes(original), onSibling, {
+                latestTurn: taken,
+                goal: goal("active"),
+              }),
+            goesTo: original,
+          },
+        ])("sends it from the user's own pick once the chat $chat", async ({ after, goesTo }) => {
+          const { events } = await run(await after(), sendWaiting, withBackup(50));
+
+          expect(startOf(events)).toMatchObject({ modelSelection: goesTo });
+        });
+
+        it.each([
+          { chat: "is on the backup", after: onBackup, snapshot: withBackup(50), goesTo: backup },
+          {
+            chat: "is on the backup, while an added agent holds the session",
+            after: async () =>
+              guestTookOver(await moveTakes(original), { status: "ready", lastError: null }),
+            snapshot: withBackup(50),
+            goesTo: backup,
+          },
+          {
+            chat: "went on to another account with the backup's history",
+            after: async () => {
+              const sent = await run(await onBackup(), nextOnSister, withSister);
+              const session = { status: "ready", providerInstanceId: sister.instanceId } as const;
+              return started(sent, session, {
+                latestTurn: { ...taken, turnId: TurnId.make("turn-on-sister") },
+              });
+            },
+            snapshot: withSister,
+            goesTo: sister,
+          },
+        ])("keeps it with the chat that $chat", async ({ after, snapshot, goesTo }) => {
+          const { events } = await run(await after(), sendWaiting, snapshot);
+
+          expect(startOf(events)).toMatchObject({ modelSelection: goesTo });
+        });
+
+        it("checks the backup before it goes on with the failed move", async () => {
+          const failed = started(await moveTakes(original), refusedStart);
+
+          const sent = run(failed, sendWaiting, { ...withBackup(), backups: [] });
+
+          await expect(sent).rejects.toThrow("This backup can no longer take the message");
+        });
+
+        it("gives it back the user's whole pick when an added agent ends the move", async () => {
+          const picked = { ...sibling, model: "claude-haiku-4-5" };
+          const failed = started(await moveTakes(picked), refusedStart);
+
+          const { readModel } = await run(failed, addAgent);
+
+          expect(queueOf(readModel)).toEqual([{ messageId: "waiting", modelSelection: picked }]);
+        });
+
+        it("leaves it on the backup when the user picked that by hand", async () => {
+          const chat = started(await moveTakes(backup), onSibling, { latestTurn: taken });
+
+          const { events } = await run(chat, sendWaiting, { ...withBackup(), backups: [] });
+
+          expect(startOf(events)).toMatchObject({ modelSelection: backup });
+          expect(startOf(events)).not.toHaveProperty("usageBinding");
+        });
+
+        it("sends it now under the user's own pick while another account answers", async () => {
+          const chat = started(
+            await moveTakes(original),
+            { ...onSibling, status: "running", activeTurnId: taken.turnId },
+            { latestTurn: taken },
+          );
+
+          const { events } = await run(chat, { ...sendWaiting, type: "thread.follow-up.send-now" });
+
+          expect(events.at(-1)).toMatchObject({
+            type: "thread.follow-up-submitted",
+            payload: { modelSelection: original },
+          });
+        });
+
+        it("keeps the user's own pick when it is sent now into the backup's turn", async () => {
+          const chat = started(
+            await moveTakes(original),
+            { status: "running", activeTurnId: taken.turnId },
+            { latestTurn: taken },
+          );
+
+          const { events } = await run(chat, { ...sendWaiting, type: "thread.follow-up.send-now" });
+
+          expect(events.at(-1)).toMatchObject({
+            type: "thread.follow-up-submitted",
+            payload: { modelSelection: backup, automaticSwitchFromModel: original },
+          });
+        });
+
+        it.each([
+          { account: "the chat's account", picked: { ...original, model: "claude-haiku-4-5" } },
+          {
+            account: "another account of its provider",
+            picked: { ...sibling, model: "claude-haiku-4-5" },
+          },
+          { account: "the backup, picked by hand", picked: backup },
+        ])("gives it back the user's whole pick on Stop, when that is $account", async (row) => {
+          const moved = started(await moveTakes(row.picked));
+
+          const { readModel } = await run(moved, stop("thread.turn.interrupt"));
+
+          expect(queueOf(readModel)).toEqual([
+            { messageId: "waiting", modelSelection: row.picked },
+          ]);
+        });
+      });
+
+      const report = {
+        ...nextWithoutPick,
+        modelSelection: backup,
+        fromThread: {
+          threadId: ThreadId.make("child"),
+          requestId: ChildRequestId.make("request"),
+          kind: "report" as const,
+        },
+      };
+      const outside = {
+        ...nextWithoutPick,
+        fromOutside: {
+          connectionId: OutsideAgentConnectionId.make("connection"),
+          name: "Outside agent",
+          access: "work" as const,
+          maxRuntimeMode: "full-access" as const,
+        },
+      };
+      const agentMessages = [
+        { sender: "a child thread", command: report },
+        { sender: "an agent outside Threadlines", command: outside },
+      ];
+      /** The failed move's chat, once another thread's report was recorded there. */
+      const reportedTo = async () => {
+        const moved = await sendMoves();
+        const recorded = {
+          ...makeThread().messages[0]!,
+          id: report.message.messageId,
+          fromThread: report.fromThread,
+          agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+        };
+        const messages = [...moved.readModel.threads[0]!.messages, recorded];
+        return started(moved, refusedStart, { messages });
+      };
+
+      it.each(agentMessages)(
+        "checks the backup before a message from $sender goes there",
+        async ({ command }) => {
+          const failed = started(await sendMoves(), refusedStart);
+
+          const sent = run(failed, command, { ...withBackup(), backups: [] });
+
+          await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+        },
+      );
+
+      it.each(agentMessages)("goes on with a message from $sender", async ({ command }) => {
+        const failed = started(await sendMoves(), refusedStart);
+
+        const { events } = await run(failed, command, withBackup());
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: primary, handoff: true },
+        });
+      });
+
+      it("checks the backup for a report while a move to another computer waits", async () => {
+        const reported = waiting("report", backup, {
+          fromThread: { ...report.fromThread, deliveryEpoch: 0, neverMade: true },
+        });
+        const failed = started(await sendMoves(), refusedStart);
+        const leaving = await run(failed, computerMove("when-done"), withBackup());
+        const withReport = makeReadModel({
+          ...leaving.readModel.threads[0]!,
+          queuedFollowUps: [reported],
+        });
+        const goesOut = { ...sendOvertaking, messageId: reported.messageId };
+
+        const sent = run(withReport, goesOut, { ...withBackup(), backups: [] });
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("gives the chat back its account when a scheduled run starts after the move failed", async () => {
+        const moved = await sendMoves({ queuedFollowUps: [waiting("next", original)] });
+        const failed = started(moved, refusedStart);
+        const nightly = {
+          ...nextWithoutPick,
+          modelSelection: sibling,
+          scheduledTaskId: ScheduledTaskId.make("nightly"),
+        };
+
+        const { readModel } = await run(failed, nightly, withBackup());
+
+        const thread = readModel.threads[0]!;
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, sibling]);
+        expect(queueOf(readModel)).toEqual([{ messageId: "next", modelSelection: original }]);
+      });
+
+      it("gives the chat back its account when a waiting message goes out on another one", async () => {
+        const moved = await sendMoves({ queuedFollowUps: [waiting("own-pick", opencode)] });
+        const failed = started(moved, refusedStart);
+        const sendNow = { ...sendOvertaking, messageId: MessageId.make("own-pick") };
+
+        const { readModel } = await run(failed, sendNow, withBackup());
+
+        const thread = readModel.threads[0]!;
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, opencode]);
+      });
+
+      it("sends a message that waited for the backup only once when it goes elsewhere", async () => {
+        const moved = await sendMoves({ queuedFollowUps: [waiting("next", original)] });
+        // A goal ran on a third account, so the message goes back to its own pick.
+        const chat = started(
+          moved,
+          { status: "ready", providerInstanceId: alternate, lastError: null },
+          { latestTurn: taken, modelSelection: sibling },
+        );
+        const sendNow = { ...sendOvertaking, messageId: MessageId.make("next") };
+
+        const { events, readModel } = await run(chat, sendNow, withBackup(50));
+
+        expect(startOf(events)).toMatchObject({ modelSelection: sibling });
+        expect(queueOf(readModel)).toEqual([]);
+      });
+
+      it("leaves a message picked for the backup by hand after a goal ran elsewhere", async () => {
+        const queuedFollowUps = [waiting("own-pick", opencode), waiting("by-hand", backup)];
+        const chat = started(
+          await sendMoves(),
+          { status: "ready", providerInstanceId: alternate, lastError: null },
+          { latestTurn: taken, modelSelection: sibling, queuedFollowUps },
+        );
+        const sendNow = { ...sendOvertaking, messageId: MessageId.make("own-pick") };
+
+        const { readModel } = await run(chat, sendNow, withBackup());
+
+        expect(queueOf(readModel)).toEqual([{ messageId: "by-hand", modelSelection: backup }]);
+      });
+
+      it("gives the chat back its account when a revert removes the message that moved it", async () => {
+        const failed = started(
+          await sendMoves({ queuedFollowUps: [waiting("next", original)] }),
+          refusedStart,
+        );
+
+        const { readModel } = await run(failed, {
+          type: "thread.revert.complete",
+          commandId: CommandId.make("reverted"),
+          threadId,
+          turnCount: 1,
+          createdAt: "2026-01-01T00:00:09.000Z",
+        });
+
+        const thread = readModel.threads[0]!;
+        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, original]);
+        expect(queueOf(readModel)).toEqual([{ messageId: "next", modelSelection: original }]);
+      });
+
+      it("checks the backup again on Retry when a report couldn't start there either", async () => {
+        const failed = started(await run(await reportedTo(), report, withBackup()), refusedStart);
+
+        const retried = run(failed, retry, { ...withBackup(), backups: [] });
+
+        await expect(retried).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      it("checks the backup after an outside agent's message couldn't start there", async () => {
+        const failed = started(await sendMoves(), refusedStart);
+        const failedAgain = started(await run(failed, outside, withBackup()), refusedStart);
+        const chat = failedAgain.threads[0]!;
+        const unsent = makeReadModel({
+          ...chat,
+          messages: chat.messages.map((message) =>
+            message === chat.messages.at(-1) ? { ...message, notSent: true } : message,
+          ),
+        });
+        const toBackup = { ...next, modelSelection: backup };
+
+        const sent = run(unsent, toBackup, { ...withBackup(), backups: [] });
+
+        await expect(sent).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      it("keeps an outside agent's message on the account a goal took the chat to", async () => {
+        const chat = started(
+          await sendMoves(),
+          { status: "ready", providerInstanceId: alternate, lastError: null },
+          { latestTurn: taken, modelSelection: sibling },
+        );
+
+        const { events, readModel } = await run(chat, outside, withBackup(50));
+
+        expect(startOf(events)).not.toHaveProperty("usageBinding");
+        expect(readModel.threads[0]?.modelSelection).toEqual(sibling);
+      });
+
+      it("retries a parent's later request without the older move's check", async () => {
+        const moved = await sendMoves();
+        const request = {
+          ...makeThread().messages[0]!,
+          id: MessageId.make("request"),
+          fromThread: { ...report.fromThread, kind: "request" as const },
+          agentModels: { primary: { modelSelection: backup, nameIndex: 1 } },
+        };
+        const messages = [...moved.readModel.threads[0]!.messages, request];
+        const failed = started(
+          moved,
+          { status: "error", lastError: "Overloaded", providerInstanceId: sister.instanceId },
+          { latestTurn: taken, messages },
+        );
+
+        const { events } = await run(failed, retry, { ...withBackup(), backups: [] });
+
+        expect(startOf(events)).toMatchObject({ messageId: "request" });
+      });
+
+      it("ends on Stop while a report starts the backup", async () => {
+        const starts = started(await run(await reportedTo(), report, withBackup()));
+
+        const { readModel } = await run(starts, stop("thread.turn.interrupt"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      });
+
+      const third = { ...original, instanceId: ProviderInstanceId.make("third") };
+      const fourth = { ...original, instanceId: ProviderInstanceId.make("fourth") };
+      /** Two more included logins, which share their history only with each other. */
+      const withOthers = (
+        thirdUsed: number,
+        fourthUsed: number,
+        change: Partial<UsageRoutingSnapshot> = {},
+      ): UsageRoutingSnapshot => {
+        const snapshot = { ...withBackup(), ...change };
+        const login = ({ instanceId }: ModelSelection, used: number) => ({
+          ...routing(used).providers[1]!,
+          instanceId,
+          continuation: { groupKey: "others" },
+          auth: { status: "authenticated" as const, email: instanceId + "@example.invalid" },
+        });
+        return {
+          ...snapshot,
+          accounts: [
+            ...snapshot.accounts,
+            { instanceId: third.instanceId },
+            { instanceId: fourth.instanceId },
+          ],
+          providers: [...snapshot.providers, login(third, thirdUsed), login(fourth, fourthUsed)],
+        };
+      };
+      /** A chat on the backup, which is full, with a message an earlier move took along. */
+      const carried = waiting("waiting", backup, { automaticSwitchFromModel: original });
+      const onFullBackup = makeReadModel(
+        typed(
+          makeThread({
+            modelSelection: backup,
+            sentModels: { primary: backup },
+            queuedFollowUps: [carried],
+          }),
+        ),
+      );
+      const thirdNext = withOthers(10, 100, {
+        ...full,
+        accounts: [...full.accounts, { instanceId: codex }],
+        backups: [backup, third],
+      });
+
+      it("keeps the user's own pick for a waiting message through a second backup", async () => {
+        const { readModel } = await run(onFullBackup, movedBySend, thirdNext);
+
+        expect(readModel.threads[0]?.queuedFollowUps).toEqual([
+          { ...carried, modelSelection: third },
+        ]);
+      });
+
+      it("gives that message back the user's own pick when the user stops the second move", async () => {
+        const moved = await run(onFullBackup, movedBySend, thirdNext);
+
+        const { readModel } = await run(
+          started(moved, { providerInstanceId: third.instanceId }),
+          stop("thread.turn.interrupt"),
+        );
+
+        expect(readModel.threads[0]?.queuedFollowUps).toEqual([waiting("waiting", original)]);
+      });
+
+      const nextOnThird = { ...next, modelSelection: third };
+
+      it.each([
+        { backupIs: "is up", session: {} },
+        {
+          backupIs: "couldn't start",
+          session: { providerName: "claudeAgent", providerInstanceId: primary },
+        },
+      ])(
+        "keeps a message for an unrelated account waiting for room when the backup $backupIs",
+        async ({ session }) => {
+          const behind = await run(started(await limitMoves(), session), nextOnThird);
+
+          const sent = run(behind.readModel, sendOvertaking, withOthers(100, 10));
+
+          await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+        },
+      );
+
+      it("sends that message on once its account has room, with no backup listed any more", async () => {
+        const behind = await run(started(await limitMoves()), nextOnThird);
+        const pool = [...withBackup().accounts, { instanceId: codex }];
+        const snapshot = withOthers(10, 100, { accounts: pool, backups: [] });
+
+        const { events } = await run(behind.readModel, sendOvertaking, snapshot);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: third });
+      });
+
+      it("gives the chat that message's pick, though calling the move off had undone it", async () => {
+        const behind = await run(started(await limitMoves()), nextOnThird);
+        const calledOff = await run(behind.readModel, {
+          type: "thread.continue-at-reset.skip",
+          commandId: CommandId.make("call-off-move"),
+          threadId,
+          messageId: MessageId.make("message-continue-2026-01-01T00:00:05.000Z"),
+          createdAt: "2026-01-01T00:00:08.500Z",
+        });
+
+        const { readModel } = await run(calledOff.readModel, sendOvertaking, withOthers(10, 100));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(third);
+      });
+
+      const cancel = {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-move"),
+        threadId,
+        enabled: false,
+        lastErrorAt: "2026-01-01T00:00:04.000Z",
+        createdAt: "2026-01-01T00:00:07.000Z",
+      } as const;
+      const roomAgain = { ...withBackup(), accounts: routing(10).accounts };
+      it.each([
+        {
+          after: "Stop, with no room left",
+          end: stop("thread.turn.interrupt"),
+          snapshot: withBackup(),
+          goesTo: backup,
+        },
+        {
+          after: "Stop, once the account it left has room",
+          end: stop("thread.turn.interrupt"),
+          snapshot: roomAgain,
+          goesTo: original,
+        },
+        {
+          after: "Cancel, once the account it left has room",
+          end: cancel,
+          snapshot: roomAgain,
+          goesTo: original,
+        },
+      ])("sends the next message where it can go after $after", async (row) => {
+        const ended = await run(started(await limitMoves()), row.end);
+        const settled = started(ended, { status: "ready" });
+        // Without a pick of its own, the message follows the chat's.
+        const { modelSelection: _pick, ...unpicked } = next;
+
+        const { events } = await run(settled, unpicked, row.snapshot);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: row.goesTo });
+      });
+    });
+
+    it("never waits to reopen the conversation a failed move may have closed", async () => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+
+      const refusal = refuseSwitch(threadId, attempt.messageId);
+
+      await expect(run(preparing.readModel, refusal)).rejects.toThrow("cannot return");
+    });
+
+    it.each([
+      { when: "before", at: "2026-01-01T00:00:15.000Z" },
+      { when: "after", at: "2026-01-01T06:00:00.000Z" },
+    ])("tries the backup again after a restart $when the old reset", async ({ at }) => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+      // The new provider was already bound, so the old conversation is closed.
+      const bound = makeReadModel({
+        ...preparing.readModel.threads[0]!,
+        session: { ...preparing.session!, providerInstanceId: codex },
+      });
+      const { restoreReset, ...skip } = refuseSwitch(threadId, attempt.messageId);
+      const rearmed = await run(bound, {
+        ...skip,
+        createdAt: at,
+        restoreReset: { ...restoreReset, rearmSwitch: "only" },
+      });
+
+      const again = fire(rearmed.session!.lastErrorAt!, "2026-01-01T06:00:05.000Z");
+      const { events } = await run(rearmed.readModel, again, withBackup());
+
+      expect(rearmed.readModel.threads[0]?.modelSelection).toEqual(original);
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+    });
+
+    it.each<{ readonly backups: string; readonly atReset: UsageRoutingState }>([
+      {
+        backups: "are still listed",
+        atReset: { ...withBackup(), accounts: routing().accounts },
+      },
+      { backups: "went with the whole setting", atReset: null },
+    ])(
+      "continues at the reset after a restart cut off a move no backup could finish, when backups $backups",
+      async ({ atReset }) => {
+        const armed = await run(existing, limitHit(true), withBackup());
+        const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+        const preparing = await run(armed.readModel, attempt, withBackup());
+        const bound = makeReadModel({
+          ...preparing.readModel.threads[0]!,
+          session: { ...preparing.session!, providerInstanceId: codex },
+        });
+        const { restoreReset, ...skip } = refuseSwitch(threadId, attempt.messageId);
+        const rearmed = await run(bound, {
+          ...skip,
+          restoreReset: { ...restoreReset, rearmSwitch: "only" },
+        });
+        const lastErrorAt = rearmed.session!.lastErrorAt!;
+        const noRoom = { ...withBackup(), backups: [] };
+        const ended = await run(
+          rearmed.readModel,
+          fire(lastErrorAt, "2026-01-01T00:00:20.000Z"),
+          noRoom,
+        );
+        const waiting = await run(
+          ended.readModel,
+          {
+            type: "thread.continue-at-reset.set",
+            commandId: CommandId.make("wait-for-reset"),
+            threadId,
+            lastErrorAt,
+            enabled: true,
+            createdAt: "2026-01-01T00:00:25.000Z",
+          },
+          noRoom,
+        );
+
+        const due = fire(lastErrorAt, "2026-01-01T07:00:00.000Z");
+        const { events } = await run(waiting.readModel, due, atReset);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: original });
+        // The backup's session holds nothing of the chat, so this starts from a recap.
+        expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      },
+    );
+
+    it("leaves a chat with background work where it is", async () => {
+      const working = makeReadModel(
+        makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
+      );
+
+      await expect(run(working, send, withBackup())).rejects.toThrow("cannot change accounts yet");
+    });
+
+    it("never takes a Retry the user pressed", async () => {
+      const failed = makeReadModel(makeThread());
+      const retry = {
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-at-cap"),
+        threadId,
+        createdAt: now,
+      } as const;
+
+      await expect(run(failed, retry, withBackup())).rejects.toThrow("usage cap");
+    });
+
+    it("leaves a scheduled run on its own account", async () => {
+      const { events } = await run(
+        existing,
+        { ...send, scheduledTaskId: ScheduledTaskId.make("nightly") },
+        withBackup(),
+      );
+
+      expect(startOf(events)).not.toHaveProperty("usageBinding");
+    });
+  });
+
+  describe("a pick on another provider in the same pool", () => {
+    const pick = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
+    const onClaude = makeReadModel(makeThread({ session: failedSession }));
+
+    it("goes to exactly that account, as the user's own handoff", async () => {
+      const { events } = await run(onClaude, { ...send, modelSelection: pick }, pooled(90));
+
+      const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+      expect(start).toMatchObject({
+        modelSelection: pick,
+        usageBinding: { sourceInstanceId: pick.instanceId },
+      });
+      expect(start).not.toHaveProperty("requireSharedHistory");
+      expect(start).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    it.each(["thread.turn.retry", "thread.turn.resend"] as const)(
+      "goes to the same account on %s after a move there failed to start",
+      async (type) => {
+        // The session keeps its old login until the new provider has started.
+        const failed = makeReadModel(
+          makeThread({ session: failedSession, sentModels: { primary: pick } }),
+        );
+        const again = { ...retryCommand, type, messageId: MessageId.make("message-user-2") };
+
+        const { events } = await run(failed, again, pooled(90));
+
+        expect(
+          events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+        ).toMatchObject({ modelSelection: pick });
+      },
+    );
+
+    it("is refused, as it was before backups, when none is listed", async () => {
+      const unlisted = { ...pooled(90), backups: [] };
+
+      const sent = run(onClaude, { ...send, modelSelection: pick }, unlisted);
+
+      await expect(sent).rejects.toThrow("same history");
+    });
+
+    it("is refused when that account is at its cap", async () => {
+      const capped = run(onClaude, { ...send, modelSelection: pick }, pooled(40));
+
+      await expect(capped).rejects.toThrow("usage cap");
+    });
   });
 
   it("refuses an enrolled send with no eligible account while leaving a manual send unchanged", async () => {
@@ -2110,6 +4394,39 @@ describe("decider continue at reset", () => {
     }
   });
 
+  it("returns to a login that is only a backup once its limit has reset", async () => {
+    const lists = {
+      accounts: [{ instanceId: alternate, capPercent: 90 }],
+      backups: [makeThread().modelSelection],
+    };
+    const before = makeReadModel(typed(makeThread()));
+    const armed = await run(before, limitHit(true), { ...routing(), ...lists });
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, { ...routing(), ...lists });
+    const prepared = makeReadModel({
+      ...switched.readModel.threads[0]!,
+      session: {
+        ...switched.session!,
+        status: "ready",
+        providerInstanceId: alternate,
+        lastError: null,
+      },
+    });
+    const refusal = refuseSwitch(threadId, attempt.messageId);
+    const restored = await run(prepared, refusal);
+
+    const due = fire(refusal.createdAt, "2026-01-01T05:01:00.000Z");
+    const { events } = await run(restored.readModel, due, { ...routing(90), ...lists });
+
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: makeThread().modelSelection,
+      requireSharedHistory: true,
+      usageBinding: { sourceInstanceId: alternate },
+    });
+  });
+
   it("move commands cancel both pending and preparing automatic switches", async () => {
     const common = {
       threadId,
@@ -2413,6 +4730,43 @@ describe("decider continue at reset", () => {
     const late = await run(running, userSend("2026-01-01T05:01:40.000Z"));
     expect(late.events.map((event) => event.type)).toContain("thread.follow-up-submitted");
     expect(late.events.map((event) => event.type)).not.toContain("thread.turn-start-requested");
+  });
+
+  it("steers an overtaking message with the pick and modes it waits under", async () => {
+    const armed = await run(makeReadModel(typed(makeThread())), limitHit(true));
+    const continued = await run(
+      armed.readModel,
+      fire(armed.session?.lastErrorAt ?? "", "2026-01-01T05:01:30.000Z"),
+    );
+    const waitsUnder = {
+      modelSelection: { instanceId: ProviderInstanceId.make("codex_other"), model: "gpt-6-astra" },
+      runtimeMode: "approval-required",
+      interactionMode: "plan",
+    } as const;
+    const messageId = MessageId.make("overtaking");
+    const waiting = await run(continued.readModel, {
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-overtaking"),
+      threadId,
+      message: { messageId, role: "user", text: "fix the tests", attachments: [] },
+      ...waitsUnder,
+      composer: "typed",
+      createdAt: "2026-01-01T05:01:31.000Z",
+    });
+
+    const { events } = await run(waiting.readModel, {
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make("cmd-steer-picked"),
+      threadId,
+      messageId,
+      steerIntoTurnId: TurnId.make("turn-continue"),
+      createdAt: "2026-01-01T05:01:33.000Z",
+    });
+
+    // One that misses the turn is queued again from this event alone.
+    expect(
+      events.find((event) => event.type === "thread.follow-up-submitted")?.payload,
+    ).toMatchObject(waitsUnder);
   });
 
   it("keeps a continued thread going after its next limit, without the setting", async () => {

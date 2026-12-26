@@ -132,7 +132,6 @@ import {
   hasRoomHistory,
   isRoom,
   isRoomWaitChosen,
-  ownAgentSession,
   resolveRoomDelivery,
   resolveRoomRecipient,
   resolveRoomSend,
@@ -450,9 +449,9 @@ import {
 import type { FilePreviewRequest } from "./chat/FilePreviewDialog";
 import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 
-// Track the last automatic-switch message synced into each thread's composer
-// draft so revisiting a thread never overwrites a deliberate account pick.
-const syncedAutoSwitchByThread = new Map<string, MessageId>();
+// Track what each thread's composer draft last followed, so an automatic
+// switch never overwrites an account picked since then.
+const syncedAutoSwitchByThread = new Map<string, FollowedSwitches>();
 const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
 
 const LazyPullRequestThreadDialog = lazy(() =>
@@ -533,6 +532,7 @@ import {
   PullRequestDialogState,
   buildModelHandoffConfirmCopy,
   classifyModelSwitch,
+  settledSession,
   threadHasStarted,
   cloneComposerAttachmentForRetry,
   deriveLockedProvider,
@@ -573,6 +573,8 @@ import {
   existingWorktreeCreateFields,
   firstWorkNeedsWorktree,
   goalSavesModelPick,
+  followAutomaticSwitches,
+  type FollowedSwitches,
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
@@ -723,6 +725,8 @@ function sameComposerThread(kept: Thread | undefined, next: Thread | undefined):
     if (key === "messages" || key === "updatedAt") continue;
     if (!Object.is(keptRecord[key], nextRecord[key])) return false;
   }
+  // The messages say whether a move to a backup was called off, and so whose session this is.
+  if (settledSession(kept) !== settledSession(next)) return false;
   const invite = next.agentRequests ? awaitingInvite(next.agentRequests) : undefined;
   if (invite !== undefined) {
     const keptInviteMessage = kept.messages.find((entry) => entry.id === invite.requestMessageId);
@@ -2338,8 +2342,9 @@ export default function ChatView(props: ChatViewProps) {
   // inputs, so the goal command and the composer agree. Like the composer it
   // takes no lock: the lock above only decides when switching agents needs
   // the handoff confirmation (classifyModelSwitch).
-  const ownSessionInstanceId = ownAgentSession(activeThread)?.providerInstanceId;
-  const ownSessionProvider = ownAgentSession(activeThread)?.provider;
+  const ownSession = settledSession(activeThread);
+  const ownSessionInstanceId = ownSession?.providerInstanceId;
+  const ownSessionProvider = ownSession?.provider;
   const selectedProviderSelection = useMemo(
     () =>
       resolveComposerProviderSelection({
@@ -3474,8 +3479,10 @@ export default function ChatView(props: ChatViewProps) {
   // `codex_personal`) surfaces its own status/message in the banner rather
   // than the default Codex's. Falls back to first-match-by-kind when no
   // saved instance id is available or the instance no longer exists.
+  // A room agent's session is its own. The chat's may sit on a backup that was called off.
+  const shownSession = activeThread?.session?.participantId ? activeThread.session : ownSession;
   const activeProviderInstanceId =
-    activeThread?.session?.providerInstanceId ?? activeThread?.modelSelection.instanceId ?? null;
+    shownSession?.providerInstanceId ?? activeThread?.modelSelection.instanceId ?? null;
   const activeProviderStatus = useMemo(() => {
     if (activeProviderInstanceId) {
       return (
@@ -3486,7 +3493,7 @@ export default function ChatView(props: ChatViewProps) {
     return providerStatuses.find((status) => status.instanceId === defaultInstanceId) ?? null;
   }, [activeProviderInstanceId, providerStatuses, selectedProvider]);
   const activeProviderDriver =
-    activeProviderStatus?.driver ?? activeThread?.session?.provider ?? selectedProvider;
+    activeProviderStatus?.driver ?? shownSession?.provider ?? selectedProvider;
   const activeProviderLabel =
     activeProviderStatus?.displayName?.trim() ||
     formatProviderDriverKindLabel(activeProviderDriver);
@@ -5555,6 +5562,8 @@ export default function ChatView(props: ChatViewProps) {
       threadId: ThreadId;
       createdAt: string;
       modelSelection?: ModelSelection;
+      /** The message `modelSelection` went out with, which may have moved to a backup. */
+      sentWith?: MessageId;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
     }) => {
@@ -5580,6 +5589,7 @@ export default function ChatView(props: ChatViewProps) {
             commandId: newCommandId(),
             threadId: input.threadId,
             modelSelection: input.modelSelection,
+            ...(input.sentWith ? { sentWith: input.sentWith } : {}),
           }),
         );
       }
@@ -7323,6 +7333,7 @@ export default function ChatView(props: ChatViewProps) {
               threadId: threadIdForSend,
               createdAt: messageCreatedAt,
               modelSelection: ctxSelectedModelSelection,
+              sentWith: messageIdForSend,
             });
           }
         },
@@ -8752,7 +8763,11 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
     if (!activeThread || !usageLimitModel || switchingOnLimit) return [];
-    const boundInstanceId = activeThread.session?.providerInstanceId ?? usageLimitModel.instanceId;
+    const sessionInstanceId =
+      activeSessionParticipantId === null
+        ? ownSessionInstanceId
+        : activeThread.session?.providerInstanceId;
+    const boundInstanceId = sessionInstanceId ?? usageLimitModel.instanceId;
     // The agent may have moved accounts or started other work since the failure.
     if (
       activeSessionParticipantId !== null &&
@@ -8804,6 +8819,7 @@ export default function ChatView(props: ChatViewProps) {
     activeSessionParticipantId,
     activeThread,
     activeTurnInProgress,
+    ownSessionInstanceId,
     providerInstanceEntries,
     providerStatuses,
     roomsEnabled,
@@ -8873,27 +8889,23 @@ export default function ChatView(props: ChatViewProps) {
   );
   useEffect(() => {
     if (!activeThread || activeThread.session?.participantId) return;
-    const latestUser = activeThread.messages.findLast(
-      (message) => message.role === "user" && message.notSent !== true,
-    );
-    const stamp = latestUser?.agentModels?.primary;
-    if (!latestUser || !stamp?.automaticSwitchFrom) return;
+    // Messages still loading say nothing about what the draft should follow.
+    if (activeThread.messages.length === 0) return;
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
-    if (syncedAutoSwitchByThread.get(threadKey) === latestUser.id) return;
+    const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    const followed = followAutomaticSwitches(
+      activeThread,
+      composerDraftActiveModelSelection(draft),
+      syncedAutoSwitchByThread.get(threadKey),
+    );
+    if (!followed) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
       const oldestKey = syncedAutoSwitchByThread.keys().next().value;
       if (oldestKey !== undefined) syncedAutoSwitchByThread.delete(oldestKey);
     }
-    syncedAutoSwitchByThread.set(threadKey, latestUser.id);
-    const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
-    const draftProvider = draft?.activeProvider ?? null;
-    if (
-      draftProvider === stamp.automaticSwitchFrom &&
-      draftProvider !== stamp.modelSelection.instanceId
-    ) {
-      setComposerDraftModelSelection(threadRef, stamp.modelSelection);
-    }
+    syncedAutoSwitchByThread.set(threadKey, followed.follows);
+    if (followed.moved) setComposerDraftModelSelection(threadRef, followed.moved);
   }, [activeThread, setComposerDraftModelSelection]);
   const usageLimitAccountSwitch = useMemo<UsageLimitAccountSwitch | null>(
     () =>
@@ -8989,8 +9001,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeThread || !threadHasStarted(activeThread) || providerStatuses.length === 0) {
       return null;
     }
-    const boundInstanceId =
-      ownAgentSession(activeThread)?.providerInstanceId ?? activeThread.modelSelection.instanceId;
+    const boundInstanceId = ownSessionInstanceId ?? activeThread.modelSelection.instanceId;
     if (providerStatuses.some((snapshot) => snapshot.instanceId === boundInstanceId)) return null;
     return {
       id: `removed-instance:${String(boundInstanceId)}`,
@@ -9002,7 +9013,7 @@ export default function ChatView(props: ChatViewProps) {
       detail:
         "Your next message continues it on the agent picked below, which picks up from a recap of the conversation.",
     };
-  }, [activeThread, providerStatuses]);
+  }, [activeThread, ownSessionInstanceId, providerStatuses]);
   // An assistant's or outside agent's work reached this thread: the agents
   // it reached keep read-only Threadlines tools until they start fresh. A
   // room names them; a thread with only its own agent says "this agent".
@@ -9424,6 +9435,7 @@ export default function ChatView(props: ChatViewProps) {
             threadId: threadIdForSend,
             createdAt: messageCreatedAt,
             modelSelection: ctxSelectedModelSelection,
+            sentWith: messageIdForSend,
           });
         }
       } catch (err) {
@@ -10254,10 +10266,9 @@ export default function ChatView(props: ChatViewProps) {
       // are rejected by returning early; the server remains authoritative too.
       const entry = providerStatuses.find((snapshot) => snapshot.instanceId === instanceId);
       const pickedDriverKind = entry?.driver ?? null;
-      // The instance the server compares against: the own agent's runtime, or
-      // the thread's saved selection when it has none (as the reactor does).
-      const boundInstanceId =
-        ownAgentSession(activeThread)?.providerInstanceId ?? activeThread.modelSelection.instanceId;
+      // The instance the chat's history is on: the own agent's runtime, or the
+      // thread's saved selection when it has none (as the reactor does).
+      const boundInstanceId = ownSessionInstanceId ?? activeThread.modelSelection.instanceId;
       const currentEntry = providerStatuses.find(
         (snapshot) => snapshot.instanceId === boundInstanceId,
       );
@@ -10312,6 +10323,7 @@ export default function ChatView(props: ChatViewProps) {
       isRetiredGrokThread,
       isRetiredGrokThreadLocked,
       lockedProvider,
+      ownSessionInstanceId,
       providerInstanceEntries,
       providerStatuses,
       suppressCrossProviderWarning,

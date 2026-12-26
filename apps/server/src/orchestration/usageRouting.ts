@@ -3,12 +3,16 @@ import { createHmac, randomBytes } from "node:crypto";
 
 import type {
   ModelSelection,
+  OrchestrationMessage,
+  OrchestrationQueuedFollowUp,
   OrchestrationSession,
   OrchestrationThread,
   ProviderInstanceId,
+  RefusedMove,
   ServerProvider,
   SourceProposedPlanReference,
   OrchestrationCommand,
+  TurnId,
   UsageSwitchAccount,
 } from "@threadlines/contracts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
@@ -17,13 +21,23 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
-import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
+import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import {
   compatibleUsageModel,
   selectUsageAccount,
   sharesUsageHistory,
+  usageExhausted,
 } from "@threadlines/shared/usageAccountSelection";
+import {
+  listedBackup,
+  selectUsageBackup,
+  turnSinceSwitch,
+  usageBackupReady,
+  usagePool,
+  usedLogins,
+} from "@threadlines/shared/usageBackupSelection";
 import { usageWorkspace } from "@threadlines/shared/usageLimits";
+import { reachedAgent } from "@threadlines/shared/messageAuthor";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
@@ -38,6 +52,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { continuesEarlierTurn } from "./continueTurns.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { sentAgentModel } from "./messageAgentModels.ts";
 import { hasBackgroundWork } from "./sessionBackgroundTasks.ts";
@@ -45,6 +60,8 @@ import { messageQuestionClosures } from "./userInput.ts";
 
 export interface UsageRoutingSnapshot {
   readonly accounts: readonly UsageSwitchAccount[];
+  /** Where a chat may go, in order, once its own provider has no account with room. */
+  readonly backups: readonly ModelSelection[];
   readonly providers: readonly ServerProvider[];
   readonly nowMs: number;
   /** Non-blocking background refresh triggered when a capped account has stale usage. */
@@ -56,6 +73,19 @@ export type UsageRoutingState =
   | { readonly blocked: readonly ProviderInstanceId[] | null }
   | null;
 
+/** Where a turn goes, and the logins to compare again just before it is sent. */
+export interface UsageRoute {
+  readonly modelSelection: ModelSelection;
+  readonly switched: boolean;
+  readonly binding: (ReturnType<typeof usageBinding> & { readonly handoff?: true }) | undefined;
+  /** The pick a handoff to a backup leaves. */
+  readonly leaves?: ModelSelection;
+  /** The chat's session is an unused backup's, so this account starts from a recap. */
+  readonly fromRecap?: true;
+  /** Messages waiting for what a handoff leaves, now for the backup. */
+  readonly redirected?: readonly OrchestrationQueuedFollowUp[];
+}
+
 /** Give startup probes three sweep intervals, without delaying unenrolled accounts. */
 export const STARTUP_PROBE_GRACE_NS = Duration.toNanosUnsafe(Duration.seconds(90));
 
@@ -63,21 +93,26 @@ export function awaitingUsageProbe(
   instanceId: ProviderInstanceId | null,
   accounts: readonly UsageSwitchAccount[] | null,
   providers: readonly ServerProvider[],
+  /** Given while a switch is due: a backup still starting could be the only one with room. */
+  backups: readonly ModelSelection[] = [],
 ): boolean {
-  if (!accounts?.some((account) => account.instanceId === instanceId)) return false;
+  if (instanceId === null) return false;
+  const pool = usagePool({ accounts: accounts ?? [], backups }, instanceId);
+  if (!pool.some((account) => account.instanceId === instanceId)) return false;
   const source = providers.find((provider) => provider.instanceId === instanceId);
   if (!source?.enabled) return false;
-  if (source.statusReason === "provider_probe_pending") return true;
-  const group = source.continuation?.groupKey;
-  if (!group) return false;
+  // The chat can go to one of these, or to an included login that shares its history.
+  const candidates = providers.filter(
+    (provider) =>
+      provider === source || backups.some((backup) => backup.instanceId === provider.instanceId),
+  );
   return providers.some(
-    (peer) =>
-      peer.instanceId !== source.instanceId &&
-      peer.enabled &&
-      peer.driver === source.driver &&
-      peer.continuation?.groupKey === group &&
-      peer.statusReason === "provider_probe_pending" &&
-      accounts.some((account) => account.instanceId === peer.instanceId),
+    (provider) =>
+      provider.enabled &&
+      provider.statusReason === "provider_probe_pending" &&
+      (candidates.includes(provider) ||
+        (pool.some((account) => account.instanceId === provider.instanceId) &&
+          candidates.some((candidate) => sharesUsageHistory(candidate, provider)))),
   );
 }
 
@@ -117,6 +152,305 @@ export function usageBinding(
   };
 }
 
+type PickedFollowUp = OrchestrationQueuedFollowUp & { readonly modelSelection: ModelSelection };
+
+/** The user's waiting messages that go out on a pick of their own. */
+function pickedWaiting(thread: OrchestrationThread): readonly PickedFollowUp[] {
+  // Agents' messages run on the chat's model, and scheduled runs on their task's.
+  return (thread.queuedFollowUps ?? []).filter(
+    (queued): queued is PickedFollowUp =>
+      queued.modelSelection !== undefined &&
+      queued.participantId == null &&
+      queued.scheduledTaskId === undefined &&
+      !isAgentOrigin(queued),
+  );
+}
+
+/** The messages an unfinished move has wait for `backup`, back on the user's own picks. */
+export function returnWaiting(
+  thread: OrchestrationThread,
+  backup: ProviderInstanceId | undefined,
+): readonly OrchestrationQueuedFollowUp[] {
+  return pickedWaiting(thread).flatMap(({ automaticSwitchFromModel: own, ...queued }) =>
+    own && own.instanceId !== backup && queued.modelSelection.instanceId === backup
+      ? [{ ...queued, modelSelection: own }]
+      : [],
+  );
+}
+
+/** Whether a waiting message goes along when the chat leaves `login`, since it would take the chat straight back. */
+function goesAlong(
+  { accounts, providers }: UsageRoutingSnapshot,
+  login: ProviderInstanceId,
+  { modelSelection, automaticSwitchFromModel: own = modelSelection }: PickedFollowUp,
+): boolean {
+  return [modelSelection, own].some(
+    ({ instanceId }) =>
+      instanceId === login ||
+      (accounts.some((account) => account.instanceId === instanceId) &&
+        sharedHistoryBetween(providers, login, instanceId)),
+  );
+}
+
+/** A listed backup keeps no history of the chat, so it starts from a recap of it. */
+function handoffRoute(
+  snapshot: UsageRoutingSnapshot,
+  thread: OrchestrationThread,
+  leaves: ModelSelection,
+  modelSelection: ModelSelection,
+): UsageRoute {
+  return {
+    modelSelection,
+    switched: true,
+    binding: {
+      ...usageBinding(snapshot.providers, leaves.instanceId, modelSelection.instanceId),
+      handoff: true,
+    },
+    leaves,
+    redirected: pickedWaiting(thread).flatMap((queued) => {
+      const waitsFor = queued.modelSelection;
+      const own = queued.automaticSwitchFromModel ?? waitsFor;
+      if (goesAlong(snapshot, leaves.instanceId, queued))
+        return { ...queued, modelSelection, automaticSwitchFromModel: own };
+      // One the user picked this backup for is marked too, so that calling the move off leaves it.
+      return waitsFor.instanceId === modelSelection.instanceId
+        ? { ...queued, automaticSwitchFromModel: own }
+        : [];
+    }),
+  };
+}
+
+/** A move to a backup on another provider that its message has not completed. */
+export interface UnsentHandoff {
+  readonly message: OrchestrationMessage;
+  /** The pick the chat leaves. */
+  readonly leaves: ModelSelection;
+  readonly backup: ModelSelection;
+  /** The chat's latest turn, when it came after the move and the session is off the backup. */
+  readonly since: TurnId | undefined;
+  /** The chat has since run a turn on a third account, as a goal does without a message. */
+  readonly wentElsewhere: boolean;
+}
+
+/** The sent messages that decide where the chat goes, without waiting or cancelled ones. */
+function steeringMessages(thread: OrchestrationThread): readonly OrchestrationMessage[] {
+  const queued = new Set((thread.queuedFollowUps ?? []).map(({ messageId }) => messageId));
+  return thread.messages.filter(
+    (message) =>
+      message.role === "user" &&
+      message.participantId == null &&
+      message.requestOutcome !== "cancelled" &&
+      // Another agent's message goes wherever the chat is going, unless it made the move itself.
+      // A thread's request is routed like the user's own message.
+      (!isAgentOrigin(message) ||
+        message.fromThread?.kind === "request" ||
+        movedFrom(message) !== undefined) &&
+      !isTurnAside(message) &&
+      !queued.has(message.id),
+  );
+}
+
+/** The pick that `message` left for a backup, if it made the chat move to one. */
+function movedFrom(message: OrchestrationMessage): ModelSelection | undefined {
+  return message.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
+}
+
+/** The move to a backup that `message` made, until the backup takes it. */
+function handoffOf(
+  thread: OrchestrationThread,
+  message: OrchestrationMessage | undefined,
+): UnsentHandoff | undefined {
+  const stamp = message?.agentModels?.[roomAgentKey(null)];
+  // One a move brought names logins of the computer it left.
+  if (!message || message.imported === true || !stamp?.automaticSwitchFromModel) return undefined;
+  // Adding an agent ends an unfinished move, so in a room the backup has the chat. The latest
+  // turn and session there may be an added agent's.
+  if (isRoomThread(thread)) return undefined;
+  const backup = stamp.modelSelection;
+  const leaves = stamp.automaticSwitchFromModel;
+  // A turn since the move means the backup has the message, or the chat went on elsewhere.
+  // Only the account being left can still be finishing work of its own. Times can't tell: the
+  // message carries its device's clock, and the turn this computer's.
+  const since = turnSinceSwitch(stamp, thread.latestTurn) ? thread.latestTurn?.turnId : undefined;
+  const bound = thread.session?.providerInstanceId ?? leaves.instanceId;
+  if (since && bound === backup.instanceId) return undefined;
+  const wentElsewhere = since !== undefined && bound !== leaves.instanceId;
+  return { message, leaves, backup, since, wentElsewhere };
+}
+
+/** The chat's move to a backup, when its latest message made one the backup hasn't taken. */
+export function unsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  return handoffOf(thread, steeringMessages(thread).at(-1));
+}
+
+/** The chat's last move to a backup, when the backup hasn't taken it, whatever was sent since. */
+function lastUnsentHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const move = steeringMessages(thread).findLast((message) => movedFrom(message) !== undefined);
+  return handoffOf(thread, move);
+}
+
+/** The turn to keep as another account's when the session goes to `login`, a move's backup. */
+export function turnBeforeBackup(
+  thread: OrchestrationThread,
+  login: ProviderInstanceId | null | undefined,
+): RefusedMove | undefined {
+  const move = unsentHandoff(thread);
+  // With the session on the backup, that turn would read as the backup taking the message.
+  return move?.since && move.backup.instanceId === login
+    ? { messageId: move.message.id, turnId: move.since }
+    : undefined;
+}
+
+/** The move whose backup is up and never got its message, so that its session holds nothing. */
+export function unusedBackup(thread: OrchestrationThread): UnsentHandoff | undefined {
+  // A later message for another account may have failed too, and left this session in place.
+  const unsent = lastUnsentHandoff(thread);
+  const bound = thread.session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
+  return bound === unsent?.backup.instanceId ? unsent : undefined;
+}
+
+/** Whether a turn on `login` takes the chat back from a backup that is up and never got its message. */
+function leavesUnusedBackup(
+  providers: readonly ServerProvider[],
+  thread: OrchestrationThread,
+  login: ProviderInstanceId,
+): boolean {
+  const unused = unusedBackup(thread);
+  return (
+    unused !== undefined &&
+    (login === unused.leaves.instanceId ||
+      sharedHistoryBetween(providers, unused.leaves.instanceId, login))
+  );
+}
+
+/** The move the chat is still on, whose message the backup has yet to take. */
+export function standingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const handoff = unsentHandoff(thread);
+  // A move already called off gave the chat its account back.
+  return sentAgentModel(thread, null).instanceId === handoff?.backup.instanceId
+    ? handoff
+    : undefined;
+}
+
+/** Whether `pick` is the backup of `move`, on the model the move chose. */
+function picksBackupOf(move: UnsentHandoff | undefined, pick: ModelSelection): boolean {
+  return pick.instanceId === move?.backup.instanceId && pick.model === move.backup.model;
+}
+
+/** The pick the chat left, for a message set to the backup that the message box shows by itself. */
+export function pickBehindBackup(
+  thread: OrchestrationThread,
+  {
+    modelSelection,
+    scheduledTaskId,
+  }: Pick<OrchestrationQueuedFollowUp, "modelSelection" | "scheduledTaskId">,
+): ModelSelection | undefined {
+  // A scheduled run goes out on its task's own account.
+  if (!modelSelection || scheduledTaskId !== undefined) return undefined;
+  const move = standingHandoff(thread);
+  return move && !move.wentElsewhere && picksBackupOf(move, modelSelection)
+    ? move.leaves
+    : undefined;
+}
+
+/** What a waiting message goes out on: the backup a move took it to, or the user's own pick. */
+export const waitingPick = Effect.fn("waitingPick")(function* (
+  thread: OrchestrationThread,
+  { modelSelection, automaticSwitchFromModel: own }: OrchestrationQueuedFollowUp,
+): Effect.fn.Return<ModelSelection | undefined> {
+  if (!modelSelection || !own) return modelSelection;
+  const move = standingHandoff(thread);
+  if (move && !move.wentElsewhere) {
+    // It goes on with an unfinished move only where the send checks the backup again.
+    return ownsSlot(thread, thread.session) && move.backup.instanceId === modelSelection.instanceId
+      ? modelSelection
+      : own;
+  }
+  const sent = sentAgentModel(thread, null).instanceId;
+  // The session can be an added agent's, or that of a backup which never got its message.
+  const ownSession = thread.session?.participantId == null && !unusedBackup(thread);
+  const current = (ownSession ? thread.session?.providerInstanceId : undefined) ?? sent;
+  const snapshot = yield* yield* UsageRouting;
+  // The chat may have changed accounts since, and still be with the same provider.
+  const withChat = ({ instanceId }: ModelSelection) =>
+    instanceId === current ||
+    (snapshot !== null &&
+      "providers" in snapshot &&
+      sharedHistoryBetween(snapshot.providers, current, instanceId));
+  return !withChat(own) && withChat(modelSelection)
+    ? { ...modelSelection, instanceId: current }
+    : own;
+});
+
+/** A move to a backup that is still being prepared, so Stop can call it off. */
+export function preparingHandoff(thread: OrchestrationThread): UnsentHandoff | undefined {
+  const session = thread.session;
+  if (
+    !session ||
+    (session.status !== "starting" && session.status !== "ready") ||
+    session.activeTurnId !== null
+  )
+    return undefined;
+  const move = standingHandoff(thread);
+  return move?.wentElsewhere ? undefined : move;
+}
+
+/** Goes on with an unfinished move to the same backup, once its list, billing and usage pass again. */
+export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
+  thread: OrchestrationThread,
+  { leaves, backup }: UnsentHandoff,
+  commandType: OrchestrationCommand["type"],
+  start?: TurnStart,
+): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
+  const snapshot = yield* yield* UsageRouting;
+  const refuse = (detail: string) =>
+    new OrchestrationCommandInvariantError({ commandType, detail, refusal: "usage_routing" });
+  if (snapshot && "blocked" in snapshot) {
+    return yield* refuse("Couldn't check the backup. Check your settings and retry.");
+  }
+  if (!snapshot || !listedBackup(snapshot, backup)) {
+    return yield* refuse(
+      "This backup can no longer take the message. Check your settings or choose another account.",
+    );
+  }
+  if (
+    !usageBackupReady(
+      {
+        ...snapshot,
+        current: leaves.instanceId,
+        runtimeMode: thread.runtimeMode,
+        withPicture: movesPicture(thread, start, returnWaiting(thread, backup.instanceId)),
+      },
+      backup,
+    )
+  ) {
+    // Its last reading may be too old, or its first check still running.
+    if (snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
+    return yield* refuse(
+      "This backup can't take the message now. Check Usage, then retry in a moment or choose another account.",
+    );
+  }
+  return {
+    modelSelection: backup,
+    switched: false,
+    binding: {
+      ...usageBinding(snapshot.providers, leaves.instanceId, backup.instanceId),
+      handoff: true,
+    },
+  };
+});
+
+function sharedHistoryBetween(
+  providers: readonly ServerProvider[],
+  left: ProviderInstanceId | null | undefined,
+  right: ProviderInstanceId,
+): boolean {
+  return sharesUsageHistory(
+    providers.find((provider) => provider.instanceId === left),
+    providers.find((provider) => provider.instanceId === right),
+  );
+}
+
 function ownsSlot(thread: OrchestrationThread, session: OrchestrationSession | null): boolean {
   return (
     !isRoomThread(thread) &&
@@ -131,6 +465,33 @@ function ownsSlot(thread: OrchestrationThread, session: OrchestrationSession | n
   );
 }
 
+/** A goal lives with its provider, so a handoff would drop one that isn't finished. */
+function hasOpenGoal(thread: OrchestrationThread): boolean {
+  return thread.goal !== null && thread.goal.status !== "complete";
+}
+
+/** Checks the backup a goal would start or resume on while the chat's move there is unfinished. */
+export const checkGoalStart = Effect.fn("checkGoalStart")(function* (
+  thread: OrchestrationThread,
+  {
+    type,
+    status,
+  }: Pick<Extract<OrchestrationCommand, { readonly type: "thread.goal.set" }>, "status"> & {
+    readonly type: OrchestrationCommand["type"];
+  },
+): Effect.fn.Return<void, OrchestrationCommandInvariantError> {
+  const move = standingHandoff(thread);
+  // Once the chat went on elsewhere, the backup is the user's own pick.
+  if (!move || move.wentElsewhere) return;
+  // Pausing or editing an open goal sends nothing.
+  if (hasOpenGoal(thread) && status !== "active") return;
+  // An open goal goes on with the agent that holds it, whatever was picked since.
+  const holdsGoal =
+    hasOpenGoal(thread) && thread.session?.providerInstanceId === move.backup.instanceId;
+  if (holdsGoal || picksBackupOf(move, thread.modelSelection))
+    yield* routeHandoffRetry(thread, move, type);
+});
+
 type TurnStart = Extract<OrchestrationCommand, { readonly type: "thread.turn.start" }>;
 
 /** The limit notice addresses the agent that stopped, even if the composer moved on. */
@@ -140,6 +501,49 @@ export function isRoomAccountSwitch(command: OrchestrationCommand | undefined): 
     command.trigger === "accountSwitch" &&
     command.participantId != null
   );
+}
+
+function hasPicture({ attachments = [] }: Pick<OrchestrationMessage, "attachments">): boolean {
+  return attachments.some(({ type }) => type === "image");
+}
+
+/** A turn about to start, from its command or from the message it is for. */
+type AskedTurn = Pick<TurnStart, "trigger"> & {
+  readonly message: Pick<OrchestrationMessage, "attachments">;
+};
+
+/** Whether the turn to answer came with a picture: the one `start` asks for, or else the chat's latest. */
+function answersPicture(thread: OrchestrationThread, start?: AskedTurn): boolean {
+  if (start && !continuesEarlierTurn(start)) return hasPicture(start.message);
+  const sent = thread.messages.filter(
+    (message) =>
+      message.role === "user" &&
+      message.participantId == null &&
+      message.sideTurnId === undefined &&
+      message.requestOutcome !== "cancelled" &&
+      reachedAgent(message, thread),
+  );
+  // What was sent into the turn while it ran needs an answer too.
+  const opening = sent.findLastIndex(
+    (message) => !isTurnAside(message) && !continuesEarlierTurn(message),
+  );
+  return sent.slice(Math.max(opening, 0)).some(hasPicture);
+}
+
+/** Whether a move takes a picture to the backup: in its message, or in a waiting one that goes `along`. */
+export function movesPicture(
+  thread: OrchestrationThread,
+  start: AskedTurn | undefined,
+  along: readonly OrchestrationQueuedFollowUp[],
+): boolean {
+  // An agent's message goes out on the chat's model, and so does a steer that missed its turn.
+  const onChatsModel = (thread.queuedFollowUps ?? []).filter(
+    (queued) =>
+      queued.participantId == null &&
+      queued.scheduledTaskId === undefined &&
+      (queued.modelSelection === undefined || isAgentOrigin(queued)),
+  );
+  return answersPicture(thread, start) || [...along, ...onChatsModel].some(hasPicture);
 }
 
 function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boolean {
@@ -198,7 +602,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   thread: OrchestrationThread,
   command: TurnStart,
   draining: boolean,
-) {
+): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   if (isRoomAccountSwitch(command)) {
     // The normal send fallback would reuse a previous account without a choice.
     if (
@@ -212,11 +616,24 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
         detail: "Choose a backup account for this agent in the usage limit notice.",
       });
     }
-  } else if (
-    command.participantId != null ||
-    command.fromOutside ||
-    command.scheduledTaskId ||
-    (command.fromThread && command.fromThread.kind !== "request")
+  } else if (command.participantId != null || command.scheduledTaskId) return undefined;
+  const fromAgent = isAgentOrigin(command);
+  // Another agent's message runs on the account the chat is set to.
+  const pick =
+    command.modelSelection ?? (fromAgent ? thread.modelSelection : sentAgentModel(thread, null));
+  const move = standingHandoff(thread);
+  // The message box shows the backup before it has a message, so one sent to it goes on with the move.
+  // Another model there is the user's own pick. So is the backup itself once the chat went on
+  // elsewhere. A message without a pick of the user's never reaches the backup unchecked.
+  const ownPick = command.modelSelection !== undefined && !fromAgent;
+  const continuesMove =
+    command.trigger !== "accountSwitch" &&
+    (!ownPick || (!move?.wentElsewhere && ownsSlot(thread, thread.session))) &&
+    picksBackupOf(move, pick);
+  // Other agents' messages otherwise stay on the chat's account. A child's first request is routed.
+  if (
+    !continuesMove &&
+    (command.fromOutside || (command.fromThread && command.fromThread.kind !== "request"))
   )
     return undefined;
   // The sweeper already chose a target. Keep its exclusion list intact and
@@ -225,13 +642,17 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
     if (!command.modelSelection) return undefined;
     // An unsent switch can have prepared another runtime. Returning to
     // the original account must also prove that runtime shares its history.
-    const previous = sentAgentModel(thread, null).instanceId;
+    const sent = sentAgentModel(thread, null);
+    const previous = sent.instanceId;
     const switched = command.modelSelection.instanceId !== previous;
+    const snapshot = yield* yield* UsageRouting;
+    const providers = snapshot && "providers" in snapshot ? snapshot.providers : [];
+    // An unused backup's session holds none of this chat's history to prove.
+    const fromRecap = leavesUnusedBackup(providers, thread, command.modelSelection.instanceId);
     const source =
-      !switched && thread.session?.lastErrorUsageLimit?.retryInstanceId
+      !switched && !fromRecap && thread.session?.lastErrorUsageLimit?.retryInstanceId
         ? (thread.session?.providerInstanceId ?? previous)
         : previous;
-    const snapshot = yield* yield* UsageRouting;
     // A manual account outside the pool can also resume at reset. It needs
     // its last sent model, without a binding to an enrolled account.
     if (
@@ -242,22 +663,31 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
           : !snapshot.accounts.some(({ instanceId }) => instanceId === source)))
     )
       return undefined;
+    // Only the user's own list lets a continuation leave the chat's history.
+    if (
+      switched &&
+      snapshot &&
+      "providers" in snapshot &&
+      listedBackup(snapshot, command.modelSelection) &&
+      !sharedHistoryBetween(snapshot.providers, previous, command.modelSelection.instanceId)
+    ) {
+      return handoffRoute(snapshot, thread, sent, command.modelSelection);
+    }
     return {
       modelSelection: command.modelSelection,
       switched,
-      binding: usageBinding(
-        snapshot && "providers" in snapshot ? snapshot.providers : [],
-        source,
-        command.modelSelection.instanceId,
-      ),
+      binding: usageBinding(providers, source, command.modelSelection.instanceId),
+      ...(fromRecap ? { fromRecap } : {}),
     };
   }
-  const route = yield* routeUsageSelection(
-    thread,
-    command.modelSelection ?? sentAgentModel(thread, null),
-    command.type,
-    command,
-  );
+  const route =
+    move && continuesMove
+      ? {
+          ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type, command)),
+          switched: true,
+          leaves: move.leaves,
+        }
+      : yield* routeUsageSelection(thread, pick, command.type, command);
   // A queued message may have just superseded a starting continuation.
   // Direct starts must never replace an active account under a running turn.
   const state = thread.session?.status;
@@ -277,7 +707,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
-) {
+): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
   // A direct room choice still needs a cap check when a goal precludes automatic switching.
@@ -336,14 +766,21 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     commandType === "thread.continue-at-reset.fire" &&
     thread?.session?.lastErrorUsageLimit?.retryInstanceId !== undefined;
   const prepared = thread?.session?.providerInstanceId;
+  const returning = restoring && !!prepared && prepared !== selection.instanceId;
+  const lists =
+    snapshot && !("blocked" in snapshot) ? snapshot : { accounts: [], backups: [], providers: [] };
+  // A backup can be up before the message that moves the chat there. A new message replaces that one.
+  const stillLeaving =
+    !!thread && leavesUnusedBackup(lists.providers, thread, selection.instanceId);
+  // A chat that left a login which is only a backup can also go back to it.
+  const pool = returning ? usagePool(lists, selection.instanceId) : lists.accounts;
+  // An unused backup holds no conversation to come back from, so it needn't be on a list.
   if (
-    restoring &&
-    prepared &&
-    prepared !== selection.instanceId &&
-    (!snapshot ||
-      "blocked" in snapshot ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === prepared) ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === selection.instanceId))
+    returning &&
+    !stillLeaving &&
+    ![prepared, selection.instanceId].every((login) =>
+      pool.some(({ instanceId }) => instanceId === login),
+    )
   ) {
     return yield* refuse(
       "Check the selected accounts before returning to the previous conversation.",
@@ -369,14 +806,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // wins over a probe that has not caught up with it yet.
   const prior =
     thread && start?.trigger === "serverRestart"
-      ? attempted(thread, selection.instanceId)
+      ? attemptedLogins(snapshot, thread, selection.instanceId)
       : undefined;
+  const excluded = prior?.filter((id) => id !== selection.instanceId);
   const selected = selectUsageAccount({
     ...snapshot,
+    accounts: pool,
     selection,
     runtimeMode: subject.runtimeMode,
     onlyCurrent: manualChoice || !thread || prior === null,
-    ...(prior ? { excluded: prior.filter((id) => id !== selection.instanceId) } : {}),
+    ...(excluded ? { excluded } : {}),
   });
   if (selected.kind === "manual") {
     return manual(
@@ -384,7 +823,75 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         snapshot.accounts.some(({ instanceId }) => instanceId === thread.modelSelection.instanceId),
     );
   }
+  const session = thread?.session ?? null;
+  // A draft can still name A after this conversation moved to B. Staying on
+  // the currently bound account is not a switch and must not hit the busy gate.
+  const bound =
+    session?.providerInstanceId ??
+    (thread ? sentAgentModel(thread, null).instanceId : selection.instanceId);
+  const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
+  const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
+  const unused = thread && unusedBackup(thread);
+  // While that move is under way, the message goes wherever the move would, without asking for a retry.
+  // One that failed leaves the session "ready", and its message is checked like any other.
+  const underWay =
+    stillLeaving && session?.status === "starting" && preparingHandoff(thread) !== undefined;
+  const cannotSwitchYet =
+    "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.";
   if (selected.kind === "unavailable") {
+    // Leave the provider only for a send or a wait that is due, and only once
+    // no account here has room. A pick of another provider stays the user's own.
+    const waitDue = commandType === "thread.continue-at-reset.fire";
+    // A wait belongs to the chain that hit the limit, which uses each login once.
+    const used =
+      thread && waitDue ? attemptedLogins(snapshot, thread, selection.instanceId) : prior;
+    const backup =
+      thread &&
+      !manualChoice &&
+      !restoring &&
+      !hasOpenGoal(thread) &&
+      used !== null &&
+      (start !== undefined || waitDue) &&
+      // A session on another account than the pick has to be on a listed one, which counts below.
+      (!changedBinding ||
+        stillLeaving ||
+        (boundEnrolled && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))) &&
+      (underWay ||
+        usageExhausted({
+          ...snapshot,
+          selection,
+          runtimeMode: subject.runtimeMode,
+          ...(excluded ? { excluded } : {}),
+        }))
+        ? selectUsageBackup({
+            ...snapshot,
+            current: selection.instanceId,
+            runtimeMode: subject.runtimeMode,
+            withPicture: movesPicture(
+              thread,
+              start,
+              pickedWaiting(thread).filter((queued) =>
+                goesAlong(snapshot, selection.instanceId, queued),
+              ),
+            ),
+            ...(used ? { excluded: used } : {}),
+          })
+        : null;
+    if (thread && backup) {
+      if (busy(thread, session, start, sourceProposedPlan)) return yield* refuse(cannotSwitchYet);
+      // An account here that is still starting may have room. Waits and restarts gave it time already.
+      if (
+        start &&
+        start.trigger === undefined &&
+        !underWay &&
+        awaitingUsageProbe(selection.instanceId, snapshot.accounts, snapshot.providers)
+      ) {
+        return yield* refuse(
+          "An account that could take this message is still starting. Retry in a moment or choose another account.",
+        );
+      }
+      return handoffRoute(snapshot, thread, selection, backup);
+    }
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;
     }
@@ -415,12 +922,14 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     binding: usageBinding(snapshot.providers, instanceId, instanceId),
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
-  const session = thread.session;
-  // A draft can still name A after this conversation moved to B. Staying on
-  // the currently bound account is not a switch and must not hit the busy gate.
-  const bound = session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
-  const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
-  const changedBinding = thread.messages.length > 0 && bound !== selection.instanceId;
+  // The backup's session holds nothing yet, so any account here starts from a recap.
+  // So does one that shares the backup's own history.
+  if (
+    stillLeaving ||
+    (unused && sharedHistoryBetween(snapshot.providers, bound, selection.instanceId))
+  ) {
+    return unchangedFor(selected.instanceId);
+  }
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
     return unchangedFor(bound);
   }
@@ -430,17 +939,31 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // A manual choice of a different provider or history must go through its
   // own handoff. Never turn that consent into a handoff to a third account.
   if (changedBinding) {
-    const current = snapshot.providers.find((p) => p.instanceId === bound);
-    const source = snapshot.providers.find((p) => p.instanceId === selection.instanceId);
-    if (
-      !current?.continuation?.groupKey ||
-      current.driver !== source?.driver ||
-      current.continuation.groupKey !== source.continuation?.groupKey ||
-      !boundEnrolled
-    ) {
+    const sameHistory = sharedHistoryBetween(snapshot.providers, bound, selection.instanceId);
+    if (!sameHistory || !boundEnrolled) {
+      // With backups listed, the user's own pick goes to exactly that account.
+      // So does a Retry of a move that failed before the new provider started.
+      // The pool can route the next message.
+      const asPicked = start
+        ? start.trigger === undefined
+        : commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
+      const goesAsPicked =
+        !sameHistory && (snapshot.backups.length > 0 || unused !== undefined) && asPicked;
+      if (
+        goesAsPicked &&
+        selectUsageAccount({
+          ...snapshot,
+          selection,
+          runtimeMode: subject.runtimeMode,
+          onlyCurrent: true,
+        }).kind === "selected"
+      ) {
+        return unchangedFor(selection.instanceId);
+      }
       return yield* refuse(
         "Choose an account with the same history or finish the handoff manually outside automatic switching.",
-        false,
+        // That pick only lacks room, so a waiting message is tried again later.
+        goesAsPicked,
       );
     }
   }
@@ -464,9 +987,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         return unchangedFor(bound);
       }
     }
-    return yield* refuse(
-      "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.",
-    );
+    return yield* refuse(cannotSwitchYet);
   }
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
@@ -479,9 +1000,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   };
 });
 
-/** The original turn and each automatic continuation can use an account only once. */
-function attempted(thread: OrchestrationThread, current: ProviderInstanceId) {
+/** The original turn and each automatic continuation can use an account only once, by any entry for it. */
+export function attemptedLogins(
+  { providers }: Pick<UsageRoutingSnapshot, "providers">,
+  thread: OrchestrationThread,
+  current: ProviderInstanceId,
+) {
   const used = new Set([current]);
+  const everyEntry = () => usedLogins({ providers, current, excluded: [...used] });
+  /** The login that ran the message being read. */
+  let ran = current;
   let switched = false;
   for (let i = thread.messages.length - 1; i >= 0; i--) {
     const message = thread.messages[i]!;
@@ -494,20 +1022,23 @@ function attempted(thread: OrchestrationThread, current: ProviderInstanceId) {
       continue;
     }
     // One a move brought names accounts of the computer it left.
-    if (message.imported === true) return [...used];
+    if (message.imported === true) return everyEntry();
     const stamp = message.agentModels?.[roomAgentKey(null)];
-    const instanceId = stamp?.modelSelection.instanceId;
+    // A move that was called off names a backup the message never ran on.
+    const calledOff = stamp?.automaticSwitchFromModel?.instanceId === ran;
+    const instanceId = calledOff ? ran : stamp?.modelSelection.instanceId;
     if (!instanceId && switched) return null;
     if (instanceId) used.add(instanceId);
     if (message.trigger === "serverRestart") continue;
     // Proactive pre-send switches have trigger === undefined; they do not belong to a limit chain.
-    if (!stamp?.automaticSwitchFrom || message.trigger === undefined) return [...used];
+    if (!stamp?.automaticSwitchFrom || message.trigger === undefined) return everyEntry();
     // Retry and Resend keep the original message's stamp. A continuation
     // records which account actually reached the limit on that attempt.
     used.add(stamp.automaticSwitchFrom);
+    ran = stamp.automaticSwitchFrom;
     switched = true;
   }
-  return switched ? null : [...used];
+  return switched ? null : everyEntry();
 }
 
 /** Called at the failure and again at dispatch, so a stale decision never starts a turn. */
@@ -529,32 +1060,39 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
   if (snapshot === null || "blocked" in snapshot) return null;
   const selection = sentAgentModel(thread, null);
   const prepared = session.providerInstanceId;
+  let poolHasHistory = true;
   if (prepared !== selection.instanceId) {
     // Allow retrying after an unsent switch bound another runtime and rolled back.
     if (session.lastErrorUsageLimit?.retryInstanceId !== selection.instanceId) return null;
-    const preparedProvider = snapshot.providers.find((entry) => entry.instanceId === prepared);
-    const sourceProvider = snapshot.providers.find(
-      (entry) => entry.instanceId === selection.instanceId,
-    );
-    if (
-      !preparedProvider?.continuation?.groupKey ||
-      preparedProvider.driver !== sourceProvider?.driver ||
-      preparedProvider.continuation.groupKey !== sourceProvider.continuation?.groupKey ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === prepared)
-    ) {
-      return null;
+    // An unsent handoff already closed the old conversation. Only a backup can go on.
+    poolHasHistory =
+      sharedHistoryBetween(snapshot.providers, prepared, selection.instanceId) &&
+      snapshot.accounts.some(({ instanceId }) => instanceId === prepared);
+  }
+  const excluded = attemptedLogins(snapshot, thread, selection.instanceId);
+  if (!excluded) return null;
+  if (poolHasHistory) {
+    const selected = selectUsageAccount({
+      ...snapshot,
+      accounts: usagePool(snapshot, selection.instanceId),
+      selection,
+      excluded,
+      runtimeMode: thread.runtimeMode,
+    });
+    if (selected.kind === "unavailable" && selected.hasStaleUsage && snapshot.onStaleUsage) {
+      yield* snapshot.onStaleUsage;
+    }
+    if (selected.kind === "selected") {
+      return { ...selection, instanceId: selected.instanceId };
     }
   }
-  const excluded = attempted(thread, selection.instanceId);
-  if (!excluded) return null;
-  const selected = selectUsageAccount({
+  if (hasOpenGoal(thread)) return null;
+  // Nobody is there to retry, so an old reading does not hold up a listed backup.
+  return selectUsageBackup({
     ...snapshot,
-    selection,
+    current: selection.instanceId,
     excluded,
     runtimeMode: thread.runtimeMode,
+    withPicture: answersPicture(thread),
   });
-  if (selected.kind === "unavailable" && selected.hasStaleUsage && snapshot.onStaleUsage) {
-    yield* snapshot.onStaleUsage;
-  }
-  return selected.kind === "selected" ? { ...selection, instanceId: selected.instanceId } : null;
 });

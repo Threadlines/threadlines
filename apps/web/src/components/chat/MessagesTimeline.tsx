@@ -3895,9 +3895,15 @@ function MessageTriggerLabel({ message }: { message: ChatMessage }) {
     const skipped = message.agentModels?.primary?.resetAfterSwitch !== undefined;
     return <span>{skipped ? "Automatic switch skipped" : "Not sent: you wrote first"} ·</span>;
   }
-  if (message.agentModels?.primary?.automaticSwitchFrom !== undefined) {
-    // Preparation can still fail. Report the account choice without claiming the turn ran.
-    return <span>Automatic account switch ·</span>;
+  const primary = message.agentModels?.primary;
+  if (primary?.automaticSwitchFrom !== undefined) {
+    // Preparation can still fail. Report the choice without claiming the turn ran.
+    // A backup can be another login of the same provider, with a history of its own.
+    const switched =
+      primary.automaticSwitchFromModel === undefined
+        ? "Automatic account switch"
+        : "Automatic switch to a backup";
+    return <span>{switched} ·</span>;
   }
   if (trigger === undefined || trigger === "serverRestart") return null;
   return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;

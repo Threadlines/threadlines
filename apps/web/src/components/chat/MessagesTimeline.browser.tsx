@@ -2337,6 +2337,18 @@ describe("MessagesTimeline", () => {
         {...buildProps()}
         timelineEntries={[
           row("switch", { trigger: "accountSwitch", agentModels: { primary } }),
+          row("backup", {
+            trigger: "accountSwitch",
+            agentModels: {
+              primary: {
+                ...primary,
+                automaticSwitchFromModel: {
+                  instanceId: ProviderInstanceId.make("original"),
+                  model: "claude",
+                },
+              },
+            },
+          }),
           row("reset", { trigger: "usageLimitReset" }),
           row("manual", { trigger: "accountSwitch" }),
           row("skipped", { trigger: "accountSwitch", agentModels: { primary }, notSent: true }),
@@ -2351,6 +2363,7 @@ describe("MessagesTimeline", () => {
     try {
       const label = (id: string) =>
         document.querySelector(`[data-message-id="${id}"]`)?.textContent;
+      expect(label("backup")).toContain("Automatic switch to a backup");
       expect(label("switch")).toContain("Automatic account switch");
       expect(label("reset")).toContain("Sent at reset");
       expect(label("manual")).toContain("Sent on switching accounts");
@@ -2383,6 +2396,17 @@ describe("MessagesTimeline", () => {
         timelineEntries={[
           row("resumed", {}),
           row("switched", { agentModels: { primary } }),
+          row("backup", {
+            agentModels: {
+              primary: {
+                ...primary,
+                automaticSwitchFromModel: {
+                  instanceId: ProviderInstanceId.make("original"),
+                  model: "claude",
+                },
+              },
+            },
+          }),
           row("skipped", { notSent: true }),
           row("refused", {
             agentModels: { primary: { ...primary, resetAfterSwitch: "2026-01-02T00:00:00.000Z" } },
@@ -2397,6 +2421,7 @@ describe("MessagesTimeline", () => {
         document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
       expect(drawn("resumed").textContent).toMatch(/^Threadlines restarted, picked back up at /);
       expect(drawn("switched").textContent).toContain("picked back up on another account at ");
+      expect(drawn("backup").textContent).toContain("picked back up on a backup at ");
       expect(drawn("skipped").textContent).toContain("not picked back up because you wrote first");
       expect(drawn("refused").textContent).toContain("account switch skipped, nothing sent");
       expect(drawn("failed").textContent).toMatch(/^Threadlines restarted, tried to pick back up/);
