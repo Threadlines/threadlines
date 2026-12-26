@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useState, type PointerEvent, type Ref } from "react";
 
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
+import { Tooltip, TooltipPopup } from "../ui/tooltip";
 import { USAGE_NUMBER_CLASS, UsageSwatch } from "./usageParts";
 import {
   USAGE_CHART_GROUP_LABELS,
@@ -46,21 +47,160 @@ function UsageBar({
   );
 }
 
-/** The bars alone, for a panel that only shows their shape. */
+/**
+ * Which bar the reader is on, held as an index so a window switch under the
+ * cursor cannot leave a card describing a period the chart no longer shows.
+ *
+ * Bars answer a mouse one by one. A finger scrubs instead: press and drag moves
+ * along them and lifting clears it, so a card never needs a dismiss affordance
+ * on touch.
+ */
+function useHoveredBar(chart: UsageBarChart) {
+  const [index, setIndex] = useState<number | null>(null);
+  const isCoarsePointer = useMediaQuery("(pointer: coarse)");
+  return {
+    index,
+    setIndex,
+    isCoarsePointer,
+    column: index === null ? null : (chart.columns[index] ?? null),
+    /** The bar's center across the plot, from 0 to 1. */
+    fraction: index === null ? 0 : (index + 0.5) / Math.max(1, chart.columns.length),
+  };
+}
+
+/** The window's bars side by side, which report the one the reader is on. */
+function UsageBars({
+  chart,
+  className,
+  hovered,
+  ref,
+}: {
+  readonly chart: UsageBarChart;
+  readonly className: string;
+  readonly hovered: ReturnType<typeof useHoveredBar>;
+  readonly ref?: Ref<HTMLDivElement>;
+}) {
+  const scrub = (event: PointerEvent<HTMLElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || chart.columns.length === 0) return;
+    const fraction = Math.min(0.999, Math.max(0, (event.clientX - rect.left) / rect.width));
+    hovered.setIndex(Math.floor(fraction * chart.columns.length));
+  };
+  return (
+    // touch-action keeps vertical page scrolling alive; only horizontal
+    // movement is claimed.
+    <div
+      ref={ref}
+      className={cn(
+        "flex touch-pan-y items-end select-none",
+        chart.columns.length > 60 ? "gap-px" : "gap-0.5",
+        className,
+      )}
+      onMouseLeave={() => hovered.setIndex(null)}
+      onPointerDown={(event) => {
+        if (event.pointerType !== "touch") return;
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // A pointer that lifted mid-gesture cannot be captured; the
+          // scrub still tracks whatever move events do arrive.
+        }
+        scrub(event);
+      }}
+      onPointerMove={(event) => {
+        if (event.pointerType === "touch") scrub(event);
+      }}
+      onPointerUp={(event) => {
+        if (event.pointerType === "touch") hovered.setIndex(null);
+      }}
+      onPointerCancel={(event) => {
+        if (event.pointerType === "touch") hovered.setIndex(null);
+      }}
+    >
+      {chart.columns.map((column, index) => (
+        <UsageBar
+          key={column.key}
+          column={column}
+          dimmed={hovered.index !== null && hovered.index !== index}
+          onMouseEnter={() => {
+            // Touch taps synthesize mouseenter after the finger lifts;
+            // honoring it would resurrect the card the pointerup cleared.
+            if (!hovered.isCoarsePointer) hovered.setIndex(index);
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** What one day or hour held: who was in it, the total, and how that compares. */
+function UsageBarDetail({ column }: { readonly column: UsageChartColumn }) {
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">{column.label}</p>
+      {column.entries.length > 0 ? (
+        <div className="mt-1.5 flex flex-col gap-1">
+          {column.entries.map((entry) => (
+            <span key={entry.key} className="flex items-center gap-1.5 text-xs">
+              <UsageSwatch color={entry.color} />
+              <span className="min-w-0 flex-1 truncate text-foreground/85">{entry.label}</span>
+              <span className={cn(USAGE_NUMBER_CLASS, "shrink-0 text-foreground")}>
+                {entry.valueLabel}
+              </span>
+              <span
+                className={cn(USAGE_NUMBER_CLASS, "w-9 shrink-0 text-right text-muted-foreground")}
+              >
+                {entry.shareLabel}
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : (
+        <p className="mt-1.5 text-xs text-muted-foreground">No activity</p>
+      )}
+      <div className="mt-1.5 flex items-center gap-1.5 border-t border-border/60 pt-1.5 text-xs">
+        <span className="flex-1 text-muted-foreground">Total</span>
+        <span className={cn(USAGE_NUMBER_CLASS, "text-foreground")}>{column.totalLabel}</span>
+      </div>
+      {column.comparisonLabel ? (
+        <p className="mt-1 text-[11px] text-muted-foreground">{column.comparisonLabel}</p>
+      ) : null}
+    </>
+  );
+}
+
+/** The bars without a scale, for a panel. The one the reader is on says what it held. */
 export function UsageMiniChart({ chart }: { readonly chart: UsageBarChart }) {
+  const hovered = useHoveredBar(chart);
+  const [plot, setPlot] = useState<HTMLDivElement | null>(null);
+  const { column, index, isCoarsePointer } = hovered;
   return (
     <div aria-hidden className="select-none">
-      <div
-        className={cn(
-          "flex h-24 items-end border-b border-border",
-          chart.columns.length > 60 ? "gap-px" : "gap-0.5",
-        )}
-      >
-        {chart.columns.map((column) => (
-          <UsageBar key={column.key} column={column} />
-        ))}
-      </div>
+      <UsageBars
+        ref={setPlot}
+        chart={chart}
+        className="h-24 border-b border-border"
+        hovered={hovered}
+      />
       <UsageChartAxis labels={chart.axisLabels} className="mt-1.5" />
+      {/* The card is taller than the plot and the panel clips, so it floats.
+          It sits beside the bar, toward the side with room, or above the plot
+          when a finger is on it. */}
+      <Tooltip open={column !== null}>
+        <TooltipPopup
+          anchor={isCoarsePointer || index === null ? plot : plot?.children[index]}
+          side={isCoarsePointer ? "top" : hovered.fraction <= 0.5 ? "right" : "left"}
+          align={isCoarsePointer ? "center" : "start"}
+          sideOffset={8}
+          className="transition-none"
+          positionerClassName="pointer-events-none transition-none"
+          data-testid="usage-chart-card"
+        >
+          <div className="w-56 px-1 py-1.5">
+            {column ? <UsageBarDetail column={column} /> : null}
+          </div>
+        </TooltipPopup>
+      </Tooltip>
     </div>
   );
 }
@@ -96,25 +236,8 @@ export function UsageChart({
   readonly groups: readonly { readonly group: UsageChartGroup; readonly disabled: boolean }[];
   readonly onGroupChange: (group: UsageChartGroup) => void;
 }) {
-  // The hovered period, held as an index so a window switch under the cursor
-  // cannot leave the card describing a period the chart no longer shows.
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
-  // Touch devices scrub instead of hovering: the finger drags across the bars
-  // and the card pins to the top of the plot, out from under the hand.
-  const isCoarsePointer = useMediaQuery("(pointer: coarse)");
-  const scrubToClientX = (clientX: number, plot: HTMLElement) => {
-    const rect = plot.getBoundingClientRect();
-    if (rect.width <= 0 || chart.columns.length === 0) return;
-    const fraction = Math.min(0.999, Math.max(0, (clientX - rect.left) / rect.width));
-    setHoveredIndex(Math.floor(fraction * chart.columns.length));
-  };
-  const hoveredColumn = hoveredIndex === null ? null : (chart.columns[hoveredIndex] ?? null);
-  // The hovered bar's center across the bar area, which starts after the
-  // gridline labels' gutter.
-  const hoveredFraction =
-    hoveredIndex === null ? 0 : (hoveredIndex + 0.5) / Math.max(1, chart.columns.length);
-  // The card sits on whichever side has room, flipping past the midline.
-  const hoveredOnLeftHalf = hoveredFraction <= 0.5;
+  const hovered = useHoveredBar(chart);
+  const { column: hoveredColumn, fraction: hoveredFraction, isCoarsePointer } = hovered;
   return (
     <div className="flex min-w-0 flex-col" data-testid="usage-chart">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-6 gap-y-3">
@@ -167,53 +290,8 @@ export function UsageChart({
             </span>
           </div>
         ))}
-        {/* Per-day columns drive the card for a mouse. A finger scrubs
-            instead: press and drag moves the highlight, lifting clears it, so
-            the card never needs a dismiss affordance on touch. touch-action
-            keeps vertical page scrolling alive; only horizontal movement is
-            claimed. */}
-        <div
-          className={cn(
-            "absolute inset-y-0 right-0 left-11 flex touch-pan-y select-none items-end",
-            chart.columns.length > 60 ? "gap-px" : "gap-0.5",
-          )}
-          onMouseLeave={() => setHoveredIndex(null)}
-          onPointerDown={(event) => {
-            if (event.pointerType !== "touch") return;
-            try {
-              event.currentTarget.setPointerCapture(event.pointerId);
-            } catch {
-              // A pointer that lifted mid-gesture cannot be captured; the
-              // scrub still tracks whatever move events do arrive.
-            }
-            scrubToClientX(event.clientX, event.currentTarget);
-          }}
-          onPointerMove={(event) => {
-            if (event.pointerType !== "touch") return;
-            scrubToClientX(event.clientX, event.currentTarget);
-          }}
-          onPointerUp={(event) => {
-            if (event.pointerType !== "touch") return;
-            setHoveredIndex(null);
-          }}
-          onPointerCancel={(event) => {
-            if (event.pointerType !== "touch") return;
-            setHoveredIndex(null);
-          }}
-        >
-          {chart.columns.map((column, index) => (
-            <UsageBar
-              key={column.key}
-              column={column}
-              dimmed={hoveredIndex !== null && hoveredIndex !== index}
-              onMouseEnter={() => {
-                // Touch taps synthesize mouseenter after the finger lifts;
-                // honoring it would resurrect the card the pointerup cleared.
-                if (!isCoarsePointer) setHoveredIndex(index);
-              }}
-            />
-          ))}
-        </div>
+        {/* The bars start after the gridline labels' gutter. */}
+        <UsageBars chart={chart} className="absolute inset-y-0 right-0 left-11" hovered={hovered} />
         {hoveredColumn ? (
           <div
             className={cn(
@@ -227,7 +305,8 @@ export function UsageChart({
             style={
               isCoarsePointer
                 ? undefined
-                : hoveredOnLeftHalf
+                : // The card sits on whichever side has room, flipping past the midline.
+                  hoveredFraction <= 0.5
                   ? {
                       left: `min(calc(2.75rem + (100% - 2.75rem) * ${hoveredFraction} + 10px), calc(100% - 15rem))`,
                     }
@@ -237,43 +316,7 @@ export function UsageChart({
             }
             data-testid="usage-chart-card"
           >
-            <p className="text-xs text-muted-foreground">{hoveredColumn.label}</p>
-            {hoveredColumn.entries.length > 0 ? (
-              <div className="mt-1.5 flex flex-col gap-1">
-                {hoveredColumn.entries.map((entry) => (
-                  <span key={entry.key} className="flex items-center gap-1.5 text-xs">
-                    <UsageSwatch color={entry.color} />
-                    <span className="min-w-0 flex-1 truncate text-foreground/85">
-                      {entry.label}
-                    </span>
-                    <span className={cn(USAGE_NUMBER_CLASS, "shrink-0 text-foreground")}>
-                      {entry.valueLabel}
-                    </span>
-                    <span
-                      className={cn(
-                        USAGE_NUMBER_CLASS,
-                        "w-9 shrink-0 text-right text-muted-foreground",
-                      )}
-                    >
-                      {entry.shareLabel}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <p className="mt-1.5 text-xs text-muted-foreground">No activity</p>
-            )}
-            <div className="mt-1.5 flex items-center gap-1.5 border-t border-border/60 pt-1.5 text-xs">
-              <span className="flex-1 text-muted-foreground">Total</span>
-              <span className={cn(USAGE_NUMBER_CLASS, "text-foreground")}>
-                {hoveredColumn.totalLabel}
-              </span>
-            </div>
-            {hoveredColumn.comparisonLabel ? (
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {hoveredColumn.comparisonLabel}
-              </p>
-            ) : null}
+            <UsageBarDetail column={hoveredColumn} />
           </div>
         ) : null}
         {chart.isEmpty ? (
