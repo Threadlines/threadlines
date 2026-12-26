@@ -26,10 +26,7 @@ export default defineRule({
     },
   },
   createOnce(context) {
-    let active = false;
-
     const checkText = (node: unknown, text: string) => {
-      if (!active) return;
       if (HAS_STICKY.test(text) && HAS_BG_BACKGROUND.test(text)) {
         context.report({ node: node as never, message });
       }
@@ -37,7 +34,7 @@ export default defineRule({
 
     return {
       before() {
-        active = isWebSource(context.filename);
+        return isWebSource(context.filename);
       },
       Literal(node) {
         if (typeof node.value === "string") checkText(node, node.value);

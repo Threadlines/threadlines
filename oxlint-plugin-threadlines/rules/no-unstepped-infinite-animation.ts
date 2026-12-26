@@ -25,10 +25,7 @@ export default defineRule({
     },
   },
   createOnce(context) {
-    let active = false;
-
     const checkText = (node: unknown, text: string) => {
-      if (!active) return;
       const match = FORBIDDEN_TOKEN.exec(text);
       if (match?.[1]) {
         context.report({ node: node as never, message: message(match[1]) });
@@ -37,7 +34,7 @@ export default defineRule({
 
     return {
       before() {
-        active = isWebSource(context.filename);
+        return isWebSource(context.filename);
       },
       Literal(node) {
         if (typeof node.value === "string") checkText(node, node.value);
