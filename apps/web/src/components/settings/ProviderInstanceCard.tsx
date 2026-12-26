@@ -1333,16 +1333,8 @@ interface ProviderInstanceCardProps {
    * Turns the agent on or off through the shared enablement path. Resolves
    * once the server stored it, so "Install" on a turned-off agent can wait
    * for the server to offer the install.
-   *
-   * `holdInPlace` asks the page to keep the row where it is for now. The
-   * row's switch sets it, so the row does not jump away from under the
-   * pointer. Install does not: its button leaves the row as the agent turns
-   * on, so nothing would be left to let the row go.
    */
-  readonly onEnabledChange: (
-    enabled: boolean,
-    options?: { readonly holdInPlace?: boolean },
-  ) => Promise<void>;
+  readonly onEnabledChange: (enabled: boolean) => Promise<void>;
   /**
    * Pass `undefined` to hide Delete. Built-in default instance slots use
    * `undefined`: they can't be deleted without losing the slot. Explicit
@@ -1927,7 +1919,7 @@ export function ProviderInstanceCard({
         checked={enabled}
         aria-label={`Use ${displayName}`}
         className="ms-1"
-        onCheckedChange={(checked) => void onEnabledChange(checked, { holdInPlace: true })}
+        onCheckedChange={(checked) => void onEnabledChange(checked)}
       />
     );
 

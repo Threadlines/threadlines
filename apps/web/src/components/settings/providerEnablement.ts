@@ -95,27 +95,6 @@ export function groupProviderRows(
 }
 
 /**
- * Drops holds that no longer say anything: the row is gone, or it sits in the
- * group it is held in (it was switched back, or a failed write rolled back).
- * Without this an old hold could come back to life on a later change. Returns
- * the same map when nothing was dropped.
- */
-export function pruneHeldProviderRows(
-  held: HeldProviderRows,
-  rows: ReadonlyArray<ProviderSettingsRow>,
-): HeldProviderRows {
-  if (held.size === 0) return held;
-  const enabledById = new Map<string, boolean>(
-    rows.map((row) => [row.instanceId, isProviderRowEnabled(row)]),
-  );
-  const kept = [...held].filter(
-    ([instanceId, sitsInUse]) =>
-      enabledById.has(instanceId) && enabledById.get(instanceId) !== sitsInUse,
-  );
-  return kept.length === held.size ? held : new Map(kept);
-}
-
-/**
  * The held rows after a row's switch was flipped. The row is held in the group
  * it was sitting in; flipping it back lets it go, since it is home again.
  */
