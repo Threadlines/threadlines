@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -5,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -109,6 +111,30 @@ const runWith =
     );
 
 describe("runProcess", () => {
+  it.effect("keeps output when a short command exits between scheduler turns", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      // Give Git time to exit if the spawner yields before it connects the pipes.
+      const scheduler = new Scheduler.MixedScheduler("async", (resume) => {
+        const handle = setTimeout(resume, 6);
+        return () => clearTimeout(handle);
+      });
+      const run = runWith(
+        ChildProcessSpawner.make((command) =>
+          spawner
+            .spawn(command)
+            .pipe(
+              Effect.provideService(Scheduler.MaxOpsBeforeYield, 3),
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+            ),
+        ),
+      );
+      const result = yield* run({ command: "git", args: ["--version"] });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toMatch(/^git version /);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("collects stdout through an injected ChildProcessSpawner", () =>
     Effect.gen(function* () {
       const spawner = makeSpawner((command) =>
