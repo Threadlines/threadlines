@@ -3132,7 +3132,8 @@ export default function ChatView(props: ChatViewProps) {
           const handoffPreviewSlots =
             attachmentPreviewHandoffByMessageId[message.id] ??
             optimisticBlobPreviewSlotsByMessageId?.get(message.id);
-          if (!handoffPreviewSlots || handoffPreviewSlots.length === 0) {
+          // The previews go by place, and a picture taken out moves the rest up.
+          if (!handoffPreviewSlots?.length || message.removedPictures) {
             return message;
           }
 
@@ -6326,13 +6327,30 @@ export default function ChatView(props: ChatViewProps) {
       // Hold the send guard across the wait so a rapid second Enter press
       // cannot start a duplicate send while IndexedDB blobs finish loading.
       beginSendInFlight(sendGuardKey);
+      const readDraftFiles = () => {
+        const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        return [...(draft?.persistedAttachments ?? []), ...(draft?.attachments ?? [])];
+      };
+      let filesToSend: ReturnType<typeof readDraftFiles>;
       try {
         await waitForPendingStashRestore(sendTargetKey);
+        filesToSend = readDraftFiles();
         await ensureDraftAttachmentsHydrated(composerDraftTarget, { retryFailed: true });
       } finally {
         endSendInFlight(sendGuardKey);
       }
       if (!isStillOnSendComposer()) {
+        return;
+      }
+      // Dropped on the thread's row, or in another window, after Send was pressed.
+      if (readDraftFiles().some(({ id }) => !filesToSend.some((file) => file.id === id))) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "info",
+            title: "A file was just added to this draft",
+            description: "Nothing was sent. Check the message, then send it again.",
+          }),
+        );
         return;
       }
     }

@@ -1546,6 +1546,27 @@ describe("ChatView (full app): sidebar", () => {
       await expect.element(liveStatus).toMatchTextContent(/^working/);
       await expect.element(page.getByTestId("inbox-chats-new-chat")).toBeVisible();
 
+      // A chat takes a dropped picture into its draft, as a project's thread does.
+      const askingRow = page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" });
+      const askingElement = askingRow.element();
+      const files = new DataTransfer();
+      files.items.add(new File(["shot"], "shot.png", { type: "image/png" }));
+      const holdOver = { bubbles: true, cancelable: true, dataTransfer: files };
+      askingElement.dispatchEvent(new DragEvent("dragover", holdOver));
+      await expect
+        .element(page.getByTestId("chats-list"))
+        .toMatchTextContent(/Drop to add it to the draft/);
+      askingElement.dispatchEvent(new DragEvent("drop", holdOver));
+      await expect.element(askingRow).toBeVisible();
+      await vi.waitFor(() =>
+        expect(
+          useComposerDraftStore
+            .getState()
+            .getComposerDraft(scopeThreadRef(LOCAL_ENVIRONMENT_ID, askingChatId))
+            ?.attachments.map(({ name }) => name),
+        ).toEqual(["shot.png"]),
+      );
+
       // The row shows both states. Count the chat once under needs you.
       setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
         hasPendingUserInput: true,
@@ -2057,6 +2078,96 @@ describe("ChatView (full app): sidebar", () => {
       await undo.getByRole("button", { name: "Undo" }).click();
       await expect.element(design).toBeVisible();
       expect(moves[1]).toMatchObject({ threadId: designId, underThreadId: null });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("adds a picture dropped on a thread's row to its draft, beside what is there, and sends nothing", async () => {
+    const releaseId = "thread-picture-release" as ThreadId;
+    const releaseRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, releaseId);
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-picture-drag" as MessageId,
+        targetText: "picture drag",
+      }),
+      releaseId,
+    );
+    await preloadInboxListDrags();
+    const draft = (ref: typeof releaseRef) =>
+      useComposerDraftStore.getState().getComposerDraft(ref);
+    const picture = (id: string) => {
+      const data = new File([id], `${id}.png`, { type: "image/png" });
+      return {
+        type: "image" as const,
+        id,
+        name: data.name,
+        mimeType: data.type,
+        sizeBytes: data.size,
+        previewUrl: URL.createObjectURL(data),
+        file: data,
+      };
+    };
+    useComposerDraftStore.getState().setPrompt(releaseRef, "Use these for the post");
+    useComposerDraftStore.getState().addAttachments(releaseRef, [picture("logo")]);
+    useComposerDraftStore.getState().addAttachments(THREAD_REF, [picture("shot")]);
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot: base });
+
+    try {
+      await waitForServerConfigToApply();
+      const release = page.getByTestId(`thread-row-${releaseId}`);
+      const own = page.getByTestId(`thread-row-${THREAD_ID}`);
+      await expect.element(release).toBeVisible();
+      const drag = (type: string, target: Element, dataTransfer: DataTransfer) => {
+        const box = target.getBoundingClientRect();
+        target.dispatchEvent(
+          new DragEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer,
+            clientX: box.left + box.width / 2,
+            clientY: box.top + box.height / 2,
+          }),
+        );
+      };
+      const shot = page.getByRole("img", { name: "shot.png" });
+      await expect.element(shot).toBeVisible();
+      const carried = new DataTransfer();
+      drag("dragstart", shot.element(), carried);
+
+      // Back on the thread it is from, it isn't added a second time.
+      drag("dragover", own.element(), carried);
+      drag("drop", own.element(), carried);
+      drag("dragover", release.element(), carried);
+      await expect.element(release).toMatchTextContent("Drop to add it to the draft");
+      drag("drop", release.element(), carried);
+      await expect.element(page.getByText("Added to the draft in", { exact: false })).toBeVisible();
+      expect(draft(releaseRef)?.prompt).toBe("Use these for the post");
+      expect(draft(releaseRef)?.attachments.map(({ name }) => name)).toEqual([
+        "logo.png",
+        "shot.png",
+      ]);
+      expect(draft(THREAD_REF)?.attachments.map(({ name }) => name)).toEqual(["shot.png"]);
+
+      // A file from outside the app goes the same way.
+      const outside = new DataTransfer();
+      outside.items.add(new File(["desk"], "desk.png", { type: "image/png" }));
+      drag("dragover", release.element(), outside);
+      drag("drop", release.element(), outside);
+      await vi.waitFor(() =>
+        expect(draft(releaseRef)?.attachments.map(({ name }) => name)).toEqual([
+          "logo.png",
+          "shot.png",
+          "desk.png",
+        ]),
+      );
+      expect(
+        wsRequests.some(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            request.type === "thread.turn.start",
+        ),
+      ).toBe(false);
     } finally {
       await mounted.cleanup();
     }

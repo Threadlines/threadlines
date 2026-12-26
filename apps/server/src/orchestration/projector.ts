@@ -45,6 +45,7 @@ import {
   nextThreadMoveState,
 } from "@threadlines/shared/threadMoveProjection";
 import { withQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import { withoutPicture } from "@threadlines/shared/removedPictures";
 import {
   applyCommandRequestDismissed,
   applyCommandRequested,
@@ -108,6 +109,7 @@ import {
   ThreadErrorDismissedPayload,
   ThreadContinueAtResetSetPayload,
   ThreadContinueAtResetSkippedPayload,
+  ThreadMessagePictureRemovedPayload,
   ThreadCommandRunStartedPayload,
   ThreadCommandRunUpdatedPayload,
   ThreadProposedPlanUpsertedPayload,
@@ -1868,6 +1870,29 @@ export function projectEvent(
                   session: { ...session, lastErrorDismissedAt: payload.dismissedAt },
                 }),
               };
+        }),
+      );
+
+    case "thread.message-picture-removed":
+      return decodeForEvent(
+        ThreadMessagePictureRemovedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(
+        Effect.map((payload) => {
+          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
+          if (thread === undefined) return nextBase;
+          return {
+            ...nextBase,
+            threads: updateThread(nextBase.threads, payload.threadId, {
+              messages: thread.messages.map((message) =>
+                message.id === payload.messageId
+                  ? withoutPicture(message, payload.attachmentId)
+                  : message,
+              ),
+            }),
+          };
         }),
       );
 

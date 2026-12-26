@@ -12005,6 +12005,81 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
+  it("leaves a picture removed meanwhile out of the conversation a new agent is still owed", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const picture = (n: number): ChatAttachment => ({
+      type: "image",
+      id: `thread-1-00000000-0000-4000-8000-00000000000${n}`,
+      name: "image.png",
+      mimeType: "image/png",
+      sizeBytes: 256,
+    });
+    const pictures = [picture(1), picture(2)];
+    const harness = await createHarness({ seedAttachments: pictures });
+    const send = async (
+      n: number,
+      instance: string,
+      text: string,
+      attachments: ChatAttachment[] = [],
+    ) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cmd-owed-pictures-${n}`),
+          threadId,
+          message: {
+            messageId: asMessageId(`owed-pictures-${n}`),
+            role: "user",
+            text,
+            attachments,
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make(instance), model: "some-model" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: now,
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === n);
+    };
+    await send(1, "codex", "look at these", pictures);
+    // The new agent runs this as its own command, so the conversation still waits.
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.succeed({
+        threadId,
+        turnId: asTurnId("turn-command"),
+        contextDeferred: true as const,
+      }),
+    );
+    await send(2, "opencode", "/compact");
+    await waitFor(async () => (await projectedSession(harness))?.status === "running");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-owed-pictures-ready"),
+        threadId,
+        session: { ...(await projectedSession(harness))!, status: "ready", activeTurnId: null },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.message.picture.remove",
+        commandId: CommandId.make("cmd-owed-pictures-remove"),
+        threadId,
+        messageId: asMessageId("owed-pictures-1"),
+        attachmentId: picture(1).id,
+        createdAt: now,
+      }),
+    );
+
+    await send(3, "opencode", "go on");
+    // Its file is gone, so a send naming it would fail.
+    expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+      contextAttachments: [picture(2)],
+    });
+  });
+
   it("clears a ghost goal out of the thread read model when its provider does not support goals", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

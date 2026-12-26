@@ -367,6 +367,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.error-dismissed"
       | "thread.continue-at-reset-set"
       | "thread.continue-at-reset-skipped"
+      | "thread.message-picture-removed"
       | "thread.realtime-start-requested"
       | "thread.realtime-stop-requested"
       | "thread.realtime-state-set"
@@ -498,6 +499,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     event.type === "thread.error-dismissed" ||
     event.type === "thread.continue-at-reset-set" ||
     event.type === "thread.continue-at-reset-skipped" ||
+    event.type === "thread.message-picture-removed" ||
     event.type === "thread.realtime-start-requested" ||
     event.type === "thread.realtime-stop-requested" ||
     event.type === "thread.realtime-state-set"
@@ -3039,7 +3041,9 @@ const makeCoreRpcLayer = (
                   const isThreadEvent = (event: OrchestrationEvent) =>
                     event.aggregateKind === "thread" &&
                     event.aggregateId === input.threadId &&
-                    isThreadDetailEvent(event);
+                    isThreadDetailEvent(event) &&
+                    (event.type !== "thread.message-picture-removed" ||
+                      input.acceptsPictureRemovals === true);
                   // One at a time: an event must not overtake the one before it.
                   const sentEvents = <E, R>(events: Stream.Stream<OrchestrationEvent, E, R>) =>
                     (input.acceptsStoredPictures

@@ -98,13 +98,20 @@ const GroupDragContext = createContext<{
   readonly press: (groupKey: string, event: React.PointerEvent) => void;
 } | null>(null);
 
-/** What a row being dragged, or dragged onto, shows. */
-export type InboxRowDragState = "dragged" | "target" | null;
+/** The row that files or a picture are held over, by its thread's key. */
+export const filesOverRow = createDragStore<string>();
+
+/** What a row being dragged, or dragged onto, shows. `files`: what is held over it is not a thread. */
+export type InboxRowDragState = "dragged" | "target" | "files" | null;
 
 /** How this row takes part in the drag under way, or null. */
 export function useInboxRowDrag(threadKey: string): InboxRowDragState {
   const store = useContext(ThreadDragContext);
-  return useSyncExternalStore(store.subscribe, () => {
+  const holdsFiles = useSyncExternalStore(
+    filesOverRow.subscribe,
+    () => filesOverRow.get() === threadKey,
+  );
+  const state = useSyncExternalStore(store.subscribe, () => {
     const view = store.get();
     if (view === null) return null;
     if (view.sourceKeys.has(threadKey)) return "dragged";
@@ -115,13 +122,14 @@ export function useInboxRowDrag(threadKey: string): InboxRowDragState {
       ? "target"
       : null;
   });
+  return holdsFiles ? "files" : state;
 }
 
 /** Marks a row's list item for the drag; `data-inbox-row-key` is how the list finds it. */
 export const inboxDragRowProps = (threadKey: string, state: InboxRowDragState) => ({
   "data-inbox-row-key": threadKey,
   "data-dragging": state === "dragged" ? "true" : undefined,
-  "data-drop-target": state === "target" ? "true" : undefined,
+  "data-drop-target": state === "target" || state === "files" ? "true" : undefined,
 });
 
 /** Cmd, Ctrl and Shift clicks select rows, and a finger scrolls, swipes or holds for the menu. */

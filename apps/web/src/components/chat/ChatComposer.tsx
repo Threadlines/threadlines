@@ -21,7 +21,16 @@ import type {
   TurnId,
 } from "@threadlines/contracts";
 import { resolveFollowUpDelivery, useFollowUpDeliveryStore } from "../../followUpDeliveryStore";
+import { composerAttachmentsFromFiles } from "./composerAttachmentFiles";
 import { publishComposerImageSupport } from "./composerImageSupport";
+import { draftKeyOf } from "./threadDraftFiles";
+import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./usePictureMenu";
+import {
+  dragBringsFiles,
+  loadDroppedFiles,
+  pictureDragProps,
+  readDroppedFiles,
+} from "~/lib/pictureDrag";
 import {
   type PendingPicture,
   type PictureDrawing,
@@ -39,8 +48,6 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@threadlines/contracts";
 import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
 import {
@@ -306,7 +313,6 @@ import {
   type ProviderAccountUsagePresentation,
 } from "../../lib/providerUsage";
 import { formatProviderSkillDisplayName } from "../../providerSkillPresentation";
-import { resolveFileAttachmentType } from "@threadlines/shared/fileAttachments";
 import { goalWaitPauseLabel, hasWaitingCommandCard } from "@threadlines/shared/goalWaitPause";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import { searchProviderSkills } from "../../providerSkillSearch";
@@ -316,8 +322,6 @@ import { ComposerDictationControl } from "./ComposerDictationControl";
 import { useDictation } from "../../dictation/useDictation";
 import { selectSidebarThreadSummaryByRef, useStore } from "../../store";
 import { readLeadProjectName } from "../../leadChat";
-
-const ATTACHMENT_SIZE_LIMIT_LABEL = `${Math.round(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / (1024 * 1024))}MB`;
 
 const COMPOSER_PATH_QUERY_DEBOUNCE_MS = 120;
 const CODEX_AGENT_PROVIDER = ProviderDriverKind.make("codex");
@@ -703,18 +707,31 @@ export interface ChatComposerProps {
 function ComposerImageAttachmentButton(props: {
   readonly name: string;
   readonly previewUrl: string;
+  readonly draftKey: string;
   readonly onExpand: () => void;
 }) {
+  const { name, previewUrl, draftKey } = props;
   const pinchRef = usePinchToExpand(props.onExpand);
+  // Its corner holds Remove, so its menu is on a right-click or a hold alone.
+  const { frameProps } = usePictureMenu<HTMLButtonElement>({
+    picture: { src: previewUrl, name },
+    fromThreadKey: draftKey,
+  });
   return (
     <button
       ref={pinchRef}
       type="button"
       className="h-full w-full cursor-zoom-in"
-      aria-label={`Preview ${props.name}`}
+      aria-label={`Preview ${name}`}
       onClick={props.onExpand}
+      {...frameProps}
     >
-      <img src={props.previewUrl} alt={props.name} className="h-full w-full object-cover" />
+      <img
+        {...pictureDragProps({ src: previewUrl, name, draftKey })}
+        src={previewUrl}
+        alt={name}
+        className={cn(PICTURE_TOUCH_CLASS_NAME, "h-full w-full object-cover")}
+      />
     </button>
   );
 }
@@ -829,7 +846,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const nonPersistedComposerImageIds = composerDraft.nonPersistedAttachmentIds;
 
   const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
-  const addComposerDraftAttachment = useComposerDraftStore((store) => store.addAttachment);
   const addComposerDraftAttachments = useComposerDraftStore((store) => store.addAttachments);
   const removeComposerDraftAttachment = useComposerDraftStore((store) => store.removeAttachment);
   const removeComposerDraftDrawingContext = useComposerDraftStore(
@@ -1532,7 +1548,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const mobileComposerExpandFrameRef = useRef<number | null>(null);
   const mobileComposerExpandReleaseFrameRef = useRef<number | null>(null);
   const mobileComposerExpandInFlightRef = useRef(false);
-  const dragDepthRef = useRef(0);
 
   // ------------------------------------------------------------------
   // Derived: composer send state
@@ -2400,13 +2415,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [focusAfterWrite, promptRef, setPrompt],
   );
 
-  const addComposerAttachment = useCallback(
-    (image: ComposerAttachment) => {
-      addComposerDraftAttachment(composerDraftTarget, image);
-    },
-    [composerDraftTarget, addComposerDraftAttachment],
-  );
-
   const addComposerAttachmentsToDraft = useCallback(
     (images: ComposerAttachment[]) => {
       addComposerDraftAttachments(composerDraftTarget, images);
@@ -2750,7 +2758,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerHighlightedItemId(null);
     setComposerCursor(collapseExpandedComposerCursor(promptRef.current, promptRef.current.length));
     setComposerTrigger(detectComposerTrigger(promptRef.current, promptRef.current.length));
-    dragDepthRef.current = 0;
     setIsDragOverComposer(false);
   }, [draftId, activeThreadId, promptRef]);
 
@@ -3471,73 +3478,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
-    const nextAttachments: ComposerAttachment[] = [];
-    let nextAttachmentCount = composerDraftAttachmentCount(
-      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
-    );
-    let error: string | null = null;
-    let rejectedImageForModel = false;
-    for (const file of files) {
-      const isImage = file.type.startsWith("image/");
-      const fileType = isImage
-        ? null
-        : resolveFileAttachmentType({ mimeType: file.type, fileName: file.name });
-      if (isImage && !selectedModelSupportsImages) {
-        rejectedImageForModel = true;
-        continue;
-      }
-      const maxBytes = isImage
-        ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
-        : PROVIDER_SEND_TURN_MAX_FILE_BYTES;
-      if (file.size > maxBytes) {
-        error = `'${file.name}' exceeds the ${ATTACHMENT_SIZE_LIMIT_LABEL} attachment limit.`;
-        continue;
-      }
-      if (nextAttachmentCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-        error = `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
-        break;
-      }
-      if (isImage) {
-        nextAttachments.push({
-          type: "image",
-          id: randomUUID(),
-          name: file.name || "image",
-          mimeType: file.type,
-          sizeBytes: file.size,
-          previewUrl: URL.createObjectURL(file),
-          file,
-        });
-      } else if (fileType) {
-        nextAttachments.push({
-          type: "file",
-          kind: fileType.kind,
-          id: randomUUID(),
-          name: file.name || `file${fileType.extension}`,
-          mimeType: fileType.mimeType,
-          sizeBytes: file.size,
-          file,
-        });
-      }
-      nextAttachmentCount += 1;
-    }
-    if (rejectedImageForModel) {
-      toastManager.add({
-        type: "error",
-        title: "Selected model doesn't accept images",
-      });
-    }
-    if (nextAttachments.length === 1 && nextAttachments[0]) {
-      addComposerAttachment(nextAttachments[0]);
-    } else if (nextAttachments.length > 1) {
-      addComposerAttachmentsToDraft(nextAttachments);
-    }
+    const { attachments, problems } = composerAttachmentsFromFiles(files, {
+      attachmentCount: composerDraftAttachmentCount(
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+      ),
+      acceptsImages: selectedModelSupportsImages,
+    });
+    addComposerAttachmentsToDraft(attachments);
     // Said in passing, like the other refusals here: the notice above the
     // composer holds the thread's failed turn or usage limit, which attaching
     // a file must neither replace nor close.
-    if (error !== null) {
-      toastManager.add({ type: "error", title: error });
-    }
-    return nextAttachments.length > 0;
+    for (const title of problems) toastManager.add({ type: "error", title });
+    return attachments.length > 0;
   };
 
   const openImageFilePicker = () => {
@@ -3693,49 +3645,56 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const onComposerPaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const files = Array.from(event.clipboardData.files);
     if (files.length === 0) return;
-    const supportedFiles = files.filter(
-      (file) =>
-        file.type.startsWith("image/") ||
-        resolveFileAttachmentType({ mimeType: file.type, fileName: file.name }) !== null,
-    );
-    if (supportedFiles.length === 0) return;
     event.preventDefault();
-    addComposerFiles(supportedFiles);
+    addComposerFiles(files);
   };
 
   const onComposerDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (!dragBringsFiles(event.dataTransfer)) return;
     event.preventDefault();
-    dragDepthRef.current += 1;
     setIsDragOverComposer(true);
   };
 
   const onComposerDragOver = (event: React.DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (!dragBringsFiles(event.dataTransfer)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
     setIsDragOverComposer(true);
   };
 
   const onComposerDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (!dragBringsFiles(event.dataTransfer)) return;
     event.preventDefault();
+    // Moving on to something inside the box is no way out of it.
     const nextTarget = event.relatedTarget;
     if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) {
-      setIsDragOverComposer(false);
-    }
+    setIsDragOverComposer(false);
   };
 
   const onComposerDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (!dragBringsFiles(event.dataTransfer)) return;
     event.preventDefault();
-    dragDepthRef.current = 0;
     setIsDragOverComposer(false);
-    const files = Array.from(event.dataTransfer.files);
-    addComposerFiles(files);
+    const dropped = readDroppedFiles(event.dataTransfer);
     focusComposer();
+    // One of this draft's own pictures, let go over the box it is in.
+    if (dropped.picture?.draftKey === draftKeyOf(composerDraftTarget)) return;
+    if (dropped.picture === null) {
+      addComposerFiles([...dropped.files]);
+      return;
+    }
+    void loadDroppedFiles(dropped).then(
+      (files) => {
+        if (!addComposerFiles([...files])) return;
+        // The user may be in another thread by now, and the message box that
+        // would have saved it is gone.
+        void import("../../composerDraftAttachmentSave").then(({ saveComposerDraftAttachments }) =>
+          saveComposerDraftAttachments(composerDraftTarget),
+        );
+      },
+      (error: unknown) =>
+        toastManager.add(failureNotice({ title: "Couldn't read the picture", error })),
+    );
   };
   const handleInterruptPrimaryAction = useCallback(() => {
     void onInterrupt();
@@ -4562,6 +4521,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             <ComposerImageAttachmentButton
                               name={attachment.name}
                               previewUrl={attachment.previewUrl}
+                              draftKey={draftKeyOf(composerDraftTarget)}
                               onExpand={() => {
                                 const preview = buildExpandedImagePreview(
                                   composerAttachments.map((entry) => ({

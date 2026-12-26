@@ -153,6 +153,8 @@ export interface ChatMessage {
   trigger?: MessageTrigger | undefined;
   /** See OrchestrationMessage.notSent: it never reached the agent (a continue the user overtook, a pass refused). */
   notSent?: true | undefined;
+  /** See OrchestrationMessage.removedPictures: pictures the user took out after sending it. */
+  removedPictures?: number | undefined;
   /**
    * See OrchestrationMessage.imported: brought over when the thread moved
    * here from another computer. Outside this computer's turns, so it never

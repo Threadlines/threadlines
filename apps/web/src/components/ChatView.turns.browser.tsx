@@ -171,6 +171,99 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("takes one picture out of a sent message once the user confirms", async () => {
+    const messageId = "msg-user-pictures" as MessageId;
+    const picture = (id: string) => ({
+      type: "image" as const,
+      id,
+      name: `${id}.png`,
+      mimeType: "image/png",
+      sizeBytes: 128,
+    });
+    const base = createSnapshotForTargetUser({ targetMessageId: messageId, targetText: "" });
+    const removals: Array<Record<string, unknown>> = [];
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                messages: [
+                  createUserMessage({
+                    id: messageId,
+                    text: "Compare these",
+                    offsetSeconds: 0,
+                    attachments: [picture("before"), picture("after")],
+                  }),
+                ],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (nextFixture) =>
+        withPrimaryCapabilities(nextFixture, { messagePictureRemoval: true }),
+      resolveRpc: (body) => {
+        if (
+          body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand ||
+          body.type !== "thread.message.picture.remove"
+        ) {
+          return undefined;
+        }
+        removals.push(body);
+        const sequence = fixture.snapshot.snapshotSequence + 1;
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence,
+            eventId: EventId.make("evt-picture-removed"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: NOW_ISO,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.message-picture-removed",
+            payload: {
+              threadId: THREAD_ID,
+              messageId,
+              attachmentId: body.attachmentId as string,
+              at: NOW_ISO,
+            },
+          },
+        });
+        return { sequence };
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const before = page.getByRole("img", { name: "before.png" });
+      await expect.element(before).toBeVisible();
+      const openMenu = () => page.getByRole("button", { name: "Options for before.png" }).click();
+      await openMenu();
+      await page.getByText("Remove from chat…").click();
+      const dialog = page.getByTestId("picture-remove-dialog");
+      await expect.element(dialog).toMatchTextContent(/already seen it and keeps it/);
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      expect(removals).toEqual([]);
+
+      await openMenu();
+      await page.getByText("Remove from chat…").click();
+      await dialog.getByRole("button", { name: "Remove" }).click();
+      await expect.element(page.getByText("Picture removed")).toBeVisible();
+      await expect.element(before).not.toBeInTheDocument();
+      await expect.element(page.getByRole("img", { name: "after.png" })).toBeVisible();
+      expect(removals).toEqual([
+        expect.objectContaining({ threadId: THREAD_ID, messageId, attachmentId: "before" }),
+      ]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps pending-question actions inside the question panel after a real resize", async () => {
     const mounted = await mountChatView({
       viewport: WIDE_FOOTER_VIEWPORT,

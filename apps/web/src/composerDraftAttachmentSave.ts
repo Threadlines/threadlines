@@ -69,6 +69,18 @@ function persistedAttachmentsEqual(
   return true;
 }
 
+/** Saved entries in the order they were saved in, new ones last: a save never only reorders. */
+function inSavedOrder<T extends { readonly id: string }>(
+  staged: ReadonlyArray<T>,
+  saved: ReadonlyArray<{ readonly id: string }>,
+): T[] {
+  const place = (item: T) => {
+    const index = saved.findIndex(({ id }) => id === item.id);
+    return index < 0 ? saved.length : index;
+  };
+  return staged.toSorted((left, right) => place(left) - place(right));
+}
+
 function stringListsEqual(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) {
@@ -184,7 +196,14 @@ export async function saveComposerDraftAttachments(
       return "stale";
     }
     const now = useComposerDraftStore.getState().getComposerDraft(target);
-    if (!now || attachmentIdListKey(now.attachments) !== listed) {
+    // The saved list too: another window may have added a file that is still
+    // loading here, and this run's list would drop it.
+    if (
+      !now ||
+      attachmentIdListKey(now.attachments) !== listed ||
+      attachmentIdListKey(now.persistedAttachments) !==
+        attachmentIdListKey(draft.persistedAttachments)
+    ) {
       cleanupUnreferencedWrittenBlobs(target, newlyWrittenBlobIds);
       return "stale";
     }
@@ -193,19 +212,20 @@ export async function saveComposerDraftAttachments(
     // metadata (e.g. a composer mounting right after IndexedDB hydration),
     // skip syncing so we do not dirty `changedSinceWrite` and risk overwriting
     // a newer prompt saved by another tab.
+    const ordered = inSavedOrder(staged, now.persistedAttachments);
     const stagedIdSet = new Set(staged.map((attachment) => attachment.id));
     const expectedUnsavedIds = now.attachments
       .map((attachment) => attachment.id)
       .filter((id) => !stagedIdSet.has(id));
     if (
       newlyWrittenBlobIds.length === 0 &&
-      persistedAttachmentsEqual(now.persistedAttachments, staged) &&
+      persistedAttachmentsEqual(now.persistedAttachments, ordered) &&
       stringListsEqual(now.nonPersistedAttachmentIds, expectedUnsavedIds)
     ) {
       return "saved";
     }
 
-    await useComposerDraftStore.getState().syncPersistedAttachments(target, staged);
+    await useComposerDraftStore.getState().syncPersistedAttachments(target, ordered);
 
     // If localStorage metadata persistence rejected any newly written blob,
     // remove its IndexedDB copy right away so failed saves do not leak blobs.
@@ -417,24 +437,30 @@ export async function saveComposerDraftDrawings(
       return "stale";
     }
     const now = useComposerDraftStore.getState().getComposerDraft(target);
-    if (!now || drawingListSignature(now.drawingContexts) !== signature) {
+    if (
+      !now ||
+      drawingListSignature(now.drawingContexts) !== signature ||
+      attachmentIdListKey(now.persistedDrawingContexts) !==
+        attachmentIdListKey(draft.persistedDrawingContexts)
+    ) {
       cleanupUnreferencedWrittenDrawingBlobs(target, newlyWrittenBlobIds);
       return "stale";
     }
 
+    const ordered = inSavedOrder(staged, now.persistedDrawingContexts);
     const stagedIdSet = new Set(staged.map((drawing) => drawing.id));
     const expectedUnsavedIds = now.drawingContexts
       .map((drawing) => drawing.id)
       .filter((id) => !stagedIdSet.has(id));
     if (
       newlyWrittenBlobIds.length === 0 &&
-      persistedDrawingsEqual(now.persistedDrawingContexts, staged) &&
+      persistedDrawingsEqual(now.persistedDrawingContexts, ordered) &&
       stringListsEqual(now.nonPersistedDrawingContextIds, expectedUnsavedIds)
     ) {
       return "saved";
     }
 
-    await useComposerDraftStore.getState().syncPersistedDrawingContexts(target, staged);
+    await useComposerDraftStore.getState().syncPersistedDrawingContexts(target, ordered);
 
     if (newlyWrittenBlobIds.length > 0) {
       const after = useComposerDraftStore.getState().getComposerDraft(target);

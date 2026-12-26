@@ -34,6 +34,7 @@ import {
   buildTemporaryWorktreeBranchName,
   isTemporaryWorktreeBranch,
 } from "@threadlines/shared/git";
+import { isEmptiedMessage } from "@threadlines/shared/removedPictures";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
@@ -2308,7 +2309,8 @@ export function deriveFailedTurnRetryMessageId(input: {
       | "fromThread"
       | "fromOutside"
       | "notSent"
-    >
+    > &
+      Partial<Pick<ChatMessage, "text" | "attachments" | "removedPictures">>
   >;
   readonly queuedMessageIds?: ReadonlySet<MessageId> | ReadonlyArray<MessageId> | null | undefined;
   readonly sessionLastError: string | null | undefined;
@@ -2351,7 +2353,12 @@ export function deriveFailedTurnRetryMessageId(input: {
       message.requestOutcome !== "cancelled" &&
       !(queuedIds?.has(message.id) ?? false),
   );
-  if (!lastTurnMessage || isAgentOrigin(lastTurnMessage) || lastTurnMessage.notSent === true) {
+  if (
+    !lastTurnMessage ||
+    isAgentOrigin(lastTurnMessage) ||
+    lastTurnMessage.notSent === true ||
+    isEmptiedMessage(lastTurnMessage)
+  ) {
     return null;
   }
   return lastTurnMessage.id;

@@ -1,10 +1,11 @@
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 
 import { useThreadMenu } from "../../hooks/useThreadMenu";
 import type { ThreadRowSwipeHandler } from "../../hooks/useThreadRowSwipes";
 import { useTouchHoldMenu } from "../../hooks/useTouchHoldMenu";
+import { dragBringsFiles, readDroppedFiles } from "../../lib/pictureDrag";
 import { useThreadSeenSources } from "../../lib/threadInboxSync";
 import { cn } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -15,11 +16,42 @@ import {
   resolveInboxThreadStatus,
   type ThreadStatusPill,
 } from "../Sidebar.logic";
-import { ThreadEnvironmentBadge, ThreadStatusText } from "../sidebar/InboxRows";
+import { RowDropHint, ThreadEnvironmentBadge, ThreadStatusText } from "../sidebar/InboxRows";
 import { SwipeableRow, threadRowSwipeAction } from "../sidebar/SwipeableRow";
 import { ThreadHoverCard } from "../sidebar/ThreadHoverCard";
+import { useDropOnThread } from "../sidebar/useDropOnThread";
 import { isThreadTurnRunning } from "../threadMenu.logic";
 import { CHAT_GROUP_LABELS, chatActivityAt, type useGeneralChatGroups } from "./useGeneralChats";
+
+/** Pictures and files held over a chat's row, which go into its draft. For the row's element. */
+function useFileDropOnChat(thread: SidebarThreadSummary, active: boolean) {
+  const dropOnThread = useDropOnThread();
+  const [holdsFiles, setHoldsFiles] = useState(false);
+  return {
+    holdsFiles,
+    dropProps: {
+      "data-drop-target": holdsFiles ? "true" : undefined,
+      onDragOver: (event: React.DragEvent) => {
+        if (!dragBringsFiles(event.dataTransfer)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+        setHoldsFiles(true);
+      },
+      onDragLeave: (event: React.DragEvent) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
+        setHoldsFiles(false);
+      },
+      onDrop: (event: React.DragEvent) => {
+        if (!dragBringsFiles(event.dataTransfer)) return;
+        event.preventDefault();
+        setHoldsFiles(false);
+        const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+        void dropOnThread(threadRef, readDroppedFiles(event.dataTransfer), active);
+      },
+    },
+  };
+}
 
 function GeneralChatRow({
   thread,
@@ -54,8 +86,9 @@ function GeneralChatRow({
     onContextMenu: handleContextMenu,
   });
   const swipeTarget = { threadKey, title: thread.title };
+  const { holdsFiles, dropProps } = useFileDropOnChat(thread, active);
   return (
-    <li>
+    <li {...dropProps}>
       {/* Its menu's Pin and Archive as swipes; Archive waits, as in the menu,
           while its agent is mid-turn. */}
       <SwipeableRow
@@ -79,9 +112,11 @@ function GeneralChatRow({
             aria-current={active ? "page" : undefined}
             className={cn(
               "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors select-none focus-ring [-webkit-touch-callout:none]",
-              active
-                ? "bg-sidebar-accent"
-                : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/80",
+              holdsFiles
+                ? "bg-info-foreground/13"
+                : active
+                  ? "bg-sidebar-accent"
+                  : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/80",
             )}
             onClick={onOpen}
             {...touchHold}
@@ -96,7 +131,7 @@ function GeneralChatRow({
                 unread || active ? "text-foreground" : "text-foreground/90",
               )}
             >
-              {thread.title}
+              {holdsFiles ? <RowDropHint files /> : thread.title}
             </span>
             <ThreadEnvironmentBadge thread={thread} />
             <ThreadStatusText
