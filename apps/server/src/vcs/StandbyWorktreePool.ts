@@ -575,23 +575,40 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             }
           }
         }
-        if (
-          yield* Effect.promise(() =>
-            fileOrSymlinkExists(NodePath.join(repoRoot, ".worktreeinclude")),
-          )
-        ) {
+        // `repoRoot` is the project's folder, which can sit below the repository's
+        // top. The file is read from the top, as `createWorktree` does.
+        const [topLevel, includeInBase] = yield* Effect.all(
+          [
+            git
+              .execute({
+                operation: "StandbyWorktreePool.eligibility.topLevel",
+                cwd: repoRoot,
+                args: ["rev-parse", "--show-toplevel"],
+                allowNonZeroExit: true,
+                timeoutMs: GIT_QUICK_TIMEOUT_MS,
+              })
+              .pipe(
+                Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : repoRoot)),
+                Effect.catch(() => Effect.succeed(null)),
+              ),
+            git
+              .execute({
+                operation: "StandbyWorktreePool.eligibility.worktreeinclude",
+                cwd: repoRoot,
+                args: ["cat-file", "-e", `${baseCommitSha}:.worktreeinclude`],
+                allowNonZeroExit: true,
+                timeoutMs: GIT_QUICK_TIMEOUT_MS,
+              })
+              .pipe(Effect.catch(() => Effect.succeed(null))),
+          ],
+          { concurrency: "unbounded" },
+        );
+        if (topLevel === null || (includeInBase !== null && includeInBase.exitCode === 0)) {
           return true;
         }
-        const includeInBase = yield* git
-          .execute({
-            operation: "StandbyWorktreePool.eligibility.worktreeinclude",
-            cwd: repoRoot,
-            args: ["cat-file", "-e", `${baseCommitSha}:.worktreeinclude`],
-            allowNonZeroExit: true,
-            timeoutMs: GIT_QUICK_TIMEOUT_MS,
-          })
-          .pipe(Effect.catch(() => Effect.succeed(null)));
-        return includeInBase !== null && includeInBase.exitCode === 0;
+        return yield* Effect.promise(() =>
+          fileOrSymlinkExists(NodePath.join(topLevel, ".worktreeinclude")),
+        );
       });
 
     const isJujutsuManagedRepo = (repoRoot: string): boolean => {

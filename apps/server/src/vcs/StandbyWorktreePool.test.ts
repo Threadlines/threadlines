@@ -1121,49 +1121,56 @@ describe("StandbyWorktreePool", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("skips standby creation and claiming when .worktreeinclude is present", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness();
-      const repoDir = yield* makeTmpDir("standby-worktreeinclude-");
-      const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+  it.effect.each([
+    { project: "the repository root", folder: "." },
+    // New worktrees read the root's file wherever the project sits.
+    { project: "a subfolder", folder: "packages/app" },
+  ])(
+    "skips standby creation and claiming when .worktreeinclude is present for a project in $project",
+    ({ folder }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const makeProject = Effect.gen(function* () {
+          const repoDir = yield* makeTmpDir("standby-worktreeinclude-");
+          const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+          const projectDir = NodePath.join(repoDir, folder);
+          yield* Effect.promise(() => NodeFs.mkdir(projectDir, { recursive: true }));
+          const addInclude = Effect.promise(() =>
+            NodeFs.writeFile(NodePath.join(repoDir, ".worktreeinclude"), ".env\n", "utf8"),
+          );
+          return { projectDir, branch, headSha, addInclude };
+        });
 
-      // Warm a standby before .worktreeinclude exists.
-      const lease = yield* harness.pool.ensureStandby({
-        repoRoot: repoDir,
-        baseBranch: branch,
-        baseCommitSha: headSha,
-      });
-      assert.isNotNull(lease);
+        // Warm a standby before .worktreeinclude exists.
+        const warmed = yield* makeProject;
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot: warmed.projectDir,
+          baseBranch: warmed.branch,
+          baseCommitSha: warmed.headSha,
+        });
+        assert.isNotNull(lease);
 
-      // Adding .worktreeinclude causes claim to fall back to gitWorkflow.createWorktree.
-      yield* Effect.promise(() =>
-        NodeFs.writeFile(NodePath.join(repoDir, ".worktreeinclude"), ".env.local\n", "utf8"),
-      );
-      const claimed = yield* harness.pool.claim({
-        repoRoot: repoDir,
-        baseBranch: branch,
-        expectedBaseCommitSha: headSha,
-        newBranch: "threadlines/with-include",
-        claimantThreadId: ThreadId.make("thread-include"),
-      });
-      assert.isNull(claimed);
+        // Adding .worktreeinclude causes claim to fall back to gitWorkflow.createWorktree.
+        yield* warmed.addInclude;
+        const claimed = yield* harness.pool.claim({
+          repoRoot: warmed.projectDir,
+          baseBranch: warmed.branch,
+          expectedBaseCommitSha: warmed.headSha,
+          newBranch: "threadlines/with-include",
+          claimantThreadId: ThreadId.make("thread-include"),
+        });
+        assert.isNull(claimed);
 
-      // And fresh standby creation is skipped for a repo with .worktreeinclude.
-      const repoDir2 = yield* makeTmpDir("standby-worktreeinclude-2-");
-      const { branch: branch2, headSha: headSha2 } = yield* initRepoWithCommit(
-        harness.driver,
-        repoDir2,
-      );
-      yield* Effect.promise(() =>
-        NodeFs.writeFile(NodePath.join(repoDir2, ".worktreeinclude"), ".env\n", "utf8"),
-      );
-      const lease2 = yield* harness.pool.ensureStandby({
-        repoRoot: repoDir2,
-        baseBranch: branch2,
-        baseCommitSha: headSha2,
-      });
-      assert.isNull(lease2);
-    }).pipe(Effect.provide(NodeServices.layer)),
+        // And fresh standby creation is skipped for a repo with .worktreeinclude.
+        const included = yield* makeProject;
+        yield* included.addInclude;
+        const lease2 = yield* harness.pool.ensureStandby({
+          repoRoot: included.projectDir,
+          baseBranch: included.branch,
+          baseCommitSha: included.headSha,
+        });
+        assert.isNull(lease2);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
