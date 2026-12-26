@@ -11474,11 +11474,7 @@ const make = Effect.gen(function* () {
             ) {
               return false;
             }
-            // A handoff may have closed the old conversation, so no reset wait can reopen it.
-            const rearmSwitch =
-              stamp.resetAfterSwitch !== undefined && stamp.automaticSwitchFromModel === undefined
-                ? "orReset"
-                : "only";
+            const rearmSwitch = stamp.resetAfterSwitch !== undefined ? "orReset" : "only";
             return yield* orchestrationEngine
               .dispatch({
                 type: "thread.continue-at-reset.skip",

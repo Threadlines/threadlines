@@ -485,7 +485,11 @@ export const checkGoalStart = Effect.fn("checkGoalStart")(function* (
   if (!move || move.wentElsewhere) return;
   // Pausing or editing an open goal sends nothing.
   if (hasOpenGoal(thread) && status !== "active") return;
-  if (picksBackupOf(move, thread.modelSelection)) yield* routeHandoffRetry(thread, move, type);
+  // An open goal goes on with the agent that holds it, whatever was picked since.
+  const holdsGoal =
+    hasOpenGoal(thread) && thread.session?.providerInstanceId === move.backup.instanceId;
+  if (holdsGoal || picksBackupOf(move, thread.modelSelection))
+    yield* routeHandoffRetry(thread, move, type);
 });
 
 type TurnStart = Extract<OrchestrationCommand, { readonly type: "thread.turn.start" }>;

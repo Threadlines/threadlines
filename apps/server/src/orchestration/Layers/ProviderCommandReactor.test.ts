@@ -5861,10 +5861,9 @@ describe("ProviderCommandReactor", () => {
         target: "an account with the same history",
         spare: reading(alternate.instanceId, 25, 22),
         backups: [],
-        rearmed: "orReset",
       },
-      { target: "a listed backup", spare: backupReading(), backups: [backup], rearmed: "only" },
-    ])("re-arms a switch to $target cut off by a server restart", async ({ rearmed, ...cut }) => {
+      { target: "a listed backup", spare: backupReading(), backups: [backup] },
+    ])("re-arms a switch to $target cut off by a server restart", async (cut) => {
       const { chat } = await restartedDuringSwitch(cut);
 
       const thread = await chat();
@@ -5872,7 +5871,7 @@ describe("ProviderCommandReactor", () => {
         id: "msg-cut-switch-auto",
         notSent: true,
       });
-      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe(rearmed);
+      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
       expect(thread?.modelSelection).toEqual(createModelSelection(primary, alternate.model));
     });
 
@@ -5900,16 +5899,6 @@ describe("ProviderCommandReactor", () => {
         );
       providers[1] = backupReading(100);
       await continueNow("no-backup-has-room");
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.continue-at-reset.set",
-          commandId: CommandId.make("wait-after-restart"),
-          threadId,
-          lastErrorAt: lastErrorAt!,
-          enabled: true,
-          createdAt,
-        }),
-      );
       const reachReset = async () => {
         await continueNow("continue-at-reset");
         await harness.drain();

@@ -2562,10 +2562,18 @@ describe("decider continue at reset", () => {
       const refusedGoal = async () =>
         started(await sendMoves(), refusedStart, { goal: goal("paused") });
 
-      it("checks the backup again when a goal it refused is resumed", async () => {
+      it.each([
+        { chat: "is still set to the backup", modelSelection: backup },
+        { chat: "is set to another account by then", modelSelection: original },
+      ])("checks the backup again when a goal it holds resumes and the chat $chat", async (row) => {
         const { objective: _, ...resumeGoal } = setGoal;
+        const chat = started(
+          await sendMoves(),
+          { ...refusedStart, providerInstanceId: codex },
+          { goal: goal("paused"), modelSelection: row.modelSelection },
+        );
 
-        const resumed = run(await refusedGoal(), resumeGoal, { ...withBackup(), backups: [] });
+        const resumed = run(chat, resumeGoal, { ...withBackup(), backups: [] });
 
         await expect(resumed).rejects.toThrow("This backup can no longer take the message");
       });
