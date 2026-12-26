@@ -35,14 +35,12 @@ export default defineRule({
     },
   },
   createOnce(context) {
-    let active = false;
-
     return {
       before() {
-        active = isCheckedSpawnFile(context.filename);
+        return isCheckedSpawnFile(context.filename);
       },
       Property(node) {
-        if (!active || node.computed) return;
+        if (node.computed) return;
         const key = getPropertyName(node.key);
         if (!Option.exists(key, (name) => name === "shell")) return;
         const value = unwrapExpression(node.value);

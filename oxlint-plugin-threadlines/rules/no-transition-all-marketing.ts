@@ -19,10 +19,7 @@ export default defineRule({
     },
   },
   createOnce(context) {
-    let active = false;
-
     const checkText = (node: unknown, text: string) => {
-      if (!active) return;
       if (TRANSITION_ALL.test(text)) {
         context.report({ node: node as never, message });
       }
@@ -30,7 +27,7 @@ export default defineRule({
 
     return {
       before() {
-        active = isMarketingSource(context.filename);
+        return isMarketingSource(context.filename);
       },
       Literal(node) {
         if (typeof node.value === "string") checkText(node, node.value);
