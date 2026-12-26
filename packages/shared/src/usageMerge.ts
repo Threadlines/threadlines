@@ -13,6 +13,7 @@ import type {
   UsageBucket,
   UsageDay,
   UsageHourBucket,
+  UsageProject,
   UsageProviderKind,
   UsageSource,
   UsageSourceFingerprint,
@@ -83,11 +84,18 @@ export interface ModelTotals extends ModelTally {
   readonly tokenShare: number;
 }
 
+/** What one computer's own folders held; a folder two of them share counts for one. */
+export interface EnvironmentTotals extends UsageTally {
+  readonly environmentId: EnvironmentId;
+  readonly tokenShare: number;
+}
+
 /** One day's or one hour's usage, split the same ways the whole window is. */
 export interface PeriodTotals extends UsageTally {
   readonly byProvider: ReadonlyMap<UsageProviderKind, UsageTally>;
   /** Keyed by {@link ModelTotals.key}. */
   readonly byModel: ReadonlyMap<string, ModelTally>;
+  readonly byEnvironment: ReadonlyMap<EnvironmentId, UsageTally>;
 }
 
 export interface DailyTotals extends PeriodTotals {
@@ -103,6 +111,7 @@ export interface HourlyTotals extends PeriodTotals {
 export interface UsageBreakdown extends UsageTally {
   readonly providers: readonly ProviderTotals[];
   readonly models: readonly ModelTotals[];
+  readonly environments: readonly EnvironmentTotals[];
 }
 
 export interface CostQuality {
@@ -190,6 +199,21 @@ function contributes(source: UsageSource): boolean {
   return source.status !== "missing" && source.status !== "failed";
 }
 
+/** The indexes of the sources this environment owns after fingerprint claims. */
+function ownedSourceIndexes(
+  environment: EnvironmentUsage,
+  ownerByFingerprint: ReadonlyMap<string, EnvironmentId>,
+): ReadonlySet<number> {
+  return new Set(
+    environment.summary.sources.flatMap((source, index) =>
+      contributes(source) &&
+      ownerByFingerprint.get(fingerprintKey(source.fingerprint)) === environment.environmentId
+        ? [index]
+        : [],
+    ),
+  );
+}
+
 /** Sources this environment owns after fingerprint claims, plus their buckets. */
 function ownedContribution(
   environment: EnvironmentUsage,
@@ -203,15 +227,12 @@ function ownedContribution(
   readonly oldestScanAt: string | null;
 } {
   const ownedProviders = new Set<UsageProviderKind>();
-  const ownedSources = new Set<number>();
+  const ownedSources = ownedSourceIndexes(environment, ownerByFingerprint);
   let sessions = 0;
   let oldestScanAt: string | null = null;
   for (const [index, source] of environment.summary.sources.entries()) {
-    if (!contributes(source)) continue;
-    const key = fingerprintKey(source.fingerprint);
-    if (ownerByFingerprint.get(key) !== environment.environmentId) continue;
+    if (!ownedSources.has(index)) continue;
     ownedProviders.add(source.fingerprint.provider);
-    ownedSources.add(index);
     // Distinct within a directory. Summing per-bucket session counts instead
     // would count a session once per day and model it spans.
     sessions += source.distinctSessions;
@@ -269,7 +290,7 @@ function addTally(target: Mutable<UsageTally>, source: UsageTally): void {
 /** What day and hour buckets have in common: one model's tokens, cost and responses. */
 type TalliedBucket = Pick<UsageBucket, "provider" | "model" | "totals" | "costUsd" | "records">;
 
-function bucketTally(bucket: TalliedBucket): UsageTally {
+function bucketTally(bucket: Pick<TalliedBucket, "totals" | "costUsd" | "records">): UsageTally {
   return {
     ...bucket.totals,
     // reasoningTokens is a subset of outputTokens and must not be added again.
@@ -313,23 +334,37 @@ function modelKey(provider: UsageProviderKind, model: string): string {
 interface MutablePeriod extends Mutable<UsageTally> {
   readonly byProvider: Map<UsageProviderKind, Mutable<UsageTally>>;
   readonly byModel: Map<string, Mutable<ModelTally>>;
+  readonly byEnvironment: Map<EnvironmentId, Mutable<UsageTally>>;
 }
 
 function addToPeriod<Key>(
   periods: Map<Key, MutablePeriod>,
   periodKey: Key,
+  environmentId: EnvironmentId,
   bucket: TalliedBucket,
 ): void {
   let period = periods.get(periodKey);
   if (period === undefined) {
-    period = { ...emptyTally(), byProvider: new Map(), byModel: new Map() };
+    period = {
+      ...emptyTally(),
+      byProvider: new Map(),
+      byModel: new Map(),
+      byEnvironment: new Map(),
+    };
     periods.set(periodKey, period);
   }
   const tally = bucketTally(bucket);
   addTally(period, tally);
   addTally(tallyIn(period.byProvider, bucket.provider), tally);
   addTally(modelTallyIn(period.byModel, modelKey(bucket.provider, bucket.model), bucket), tally);
+  addTally(tallyIn(period.byEnvironment, environmentId), tally);
 }
+
+const shareOf = (part: number, whole: number) => (whole === 0 ? 0 : part / whole);
+
+/** Token-first: the heaviest leads, cost breaks ties. */
+const byWeight = (a: UsageTally, b: UsageTally) =>
+  b.totalTokens - a.totalTokens || b.costUsd - a.costUsd;
 
 /**
  * Adds up a run of days or hours into totals plus a provider and model split.
@@ -340,33 +375,41 @@ export function sumUsagePeriods(periods: Iterable<PeriodTotals>): UsageBreakdown
   const total = emptyTally();
   const providers = new Map<UsageProviderKind, Mutable<UsageTally>>();
   const models = new Map<string, Mutable<ModelTally>>();
+  const environments = new Map<EnvironmentId, Mutable<UsageTally>>();
   for (const period of periods) {
     addTally(total, period);
     for (const [provider, tally] of period.byProvider)
       addTally(tallyIn(providers, provider), tally);
     for (const [key, tally] of period.byModel) addTally(modelTallyIn(models, key, tally), tally);
+    for (const [environmentId, tally] of period.byEnvironment)
+      addTally(tallyIn(environments, environmentId), tally);
   }
 
-  const share = (part: number, whole: number) => (whole === 0 ? 0 : part / whole);
-  // Token-first: the heaviest provider and model lead, cost breaks ties.
   return {
     ...total,
     providers: [...providers.entries()]
       .map(([provider, tally]) => ({
         ...tally,
         provider,
-        costShare: share(tally.costUsd, total.costUsd),
-        tokenShare: share(tally.totalTokens, total.totalTokens),
+        costShare: shareOf(tally.costUsd, total.costUsd),
+        tokenShare: shareOf(tally.totalTokens, total.totalTokens),
       }))
-      .sort((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd),
+      .sort(byWeight),
     models: [...models.entries()]
       .map(([key, tally]) => ({
         ...tally,
         key,
-        costShare: share(tally.costUsd, total.costUsd),
-        tokenShare: share(tally.totalTokens, total.totalTokens),
+        costShare: shareOf(tally.costUsd, total.costUsd),
+        tokenShare: shareOf(tally.totalTokens, total.totalTokens),
       }))
-      .sort((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd),
+      .sort(byWeight),
+    environments: [...environments.entries()]
+      .map(([environmentId, tally]) => ({
+        ...tally,
+        environmentId,
+        tokenShare: shareOf(tally.totalTokens, total.totalTokens),
+      }))
+      .sort(byWeight),
   };
 }
 
@@ -401,15 +444,12 @@ export function mergeUsage(
 ): MergedUsage {
   if (environments.length === 0) return EMPTY_MERGED;
 
-  const current: EnvironmentUsage[] = [];
-  const staleEnvironments: EnvironmentId[] = [];
-  for (const environment of environments) {
-    if (environment.summary.contractVersion === expectedContractVersion) {
-      current.push(environment);
-    } else {
-      staleEnvironments.push(environment.environmentId);
-    }
-  }
+  const isCurrent = (environment: EnvironmentUsage) =>
+    environment.summary.contractVersion === expectedContractVersion;
+  const current = environments.filter(isCurrent);
+  const staleEnvironments = environments
+    .filter((environment) => !isCurrent(environment))
+    .map((environment) => environment.environmentId);
 
   const { ownerByFingerprint, duplicates } = claimSources(current);
 
@@ -438,13 +478,13 @@ export function mergeUsage(
     }
 
     for (const bucket of contribution.buckets) {
-      addToPeriod(dailyAccumulator, bucket.day, bucket);
+      addToPeriod(dailyAccumulator, bucket.day, environment.environmentId, bucket);
       cacheSavingsUsd += bucket.cacheSavingsUsd;
       unpricedRecords += bucket.unpricedRecords;
       if (bucket.costSource === "providerReported") providerReportedRecords += bucket.records;
     }
     for (const bucket of contribution.hourlyBuckets ?? []) {
-      addToPeriod(hourlyAccumulator, bucket.hourStartMs, bucket);
+      addToPeriod(hourlyAccumulator, bucket.hourStartMs, environment.environmentId, bucket);
     }
   }
 
@@ -475,4 +515,122 @@ export function mergeUsage(
     hourlyMissingEnvironments,
     oldestScanAt,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Projects                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** The key of usage in no known project: temp and deleted folders, records without one. */
+export const NO_PROJECT_KEY = "";
+
+export interface ProjectTally extends UsageTally {
+  readonly byProvider: ReadonlyMap<UsageProviderKind, UsageTally>;
+}
+
+export interface ProjectTotals extends UsageTally {
+  readonly key: string;
+  /** Who worked on it, heaviest first. */
+  readonly providers: readonly (UsageTally & { readonly provider: UsageProviderKind })[];
+}
+
+export interface MergedProjectUsage {
+  /**
+   * Every day and every trailing hour of the scan, by project. Keyed by the day,
+   * or by the hour's start in milliseconds as a string.
+   */
+  readonly byPeriod: ReadonlyMap<string, ReadonlyMap<string, ProjectTally>>;
+  /**
+   * Environments whose server could not split its usage by project. Their
+   * totals count everywhere else, so a list of projects has to name them.
+   */
+  readonly missingEnvironments: readonly EnvironmentId[];
+}
+
+interface MutableProjectTally extends Mutable<UsageTally> {
+  readonly byProvider: Map<UsageProviderKind, Mutable<UsageTally>>;
+}
+
+function projectTallyIn(map: Map<string, MutableProjectTally>, key: string): MutableProjectTally {
+  let tally = map.get(key);
+  if (tally === undefined) {
+    tally = { ...emptyTally(), byProvider: new Map() };
+    map.set(key, tally);
+  }
+  return tally;
+}
+
+/**
+ * Merges the split by project, counting each shared folder once like
+ * {@link mergeUsage}. `keyOf` says which projects are the same one: a client
+ * knows that from its own project list, the servers don't.
+ */
+export function mergeUsageProjects(
+  environments: readonly EnvironmentUsage[],
+  expectedContractVersion: number,
+  keyOf: (environmentId: EnvironmentId, project: UsageProject) => string,
+): MergedProjectUsage {
+  const current = environments.filter(
+    (environment) => environment.summary.contractVersion === expectedContractVersion,
+  );
+  const { ownerByFingerprint } = claimSources(current);
+  const byPeriod = new Map<string, Map<string, MutableProjectTally>>();
+  const missingEnvironments: EnvironmentId[] = [];
+
+  for (const environment of current) {
+    const { environmentId, summary } = environment;
+    const owned = ownedSourceIndexes(environment, ownerByFingerprint);
+    if (owned.size === 0) continue;
+    const { projects } = summary;
+    if (projects === undefined) {
+      missingEnvironments.push(environmentId);
+      continue;
+    }
+    const keys = projects.list.map((project) => keyOf(environmentId, project));
+    for (const [periodKey, bucket] of [
+      ...projects.buckets.map((bucket) => [bucket.day as string, bucket] as const),
+      ...projects.hourlyBuckets.map((bucket) => [String(bucket.hourStartMs), bucket] as const),
+    ]) {
+      const provider = summary.sources[bucket.source]?.fingerprint.provider;
+      if (provider === undefined || !owned.has(bucket.source)) continue;
+      let period = byPeriod.get(periodKey);
+      if (period === undefined) {
+        period = new Map();
+        byPeriod.set(periodKey, period);
+      }
+      const key = bucket.project === undefined ? NO_PROJECT_KEY : keys[bucket.project];
+      const project = projectTallyIn(period, key ?? NO_PROJECT_KEY);
+      const tally = bucketTally(bucket);
+      addTally(project, tally);
+      addTally(tallyIn(project.byProvider, provider), tally);
+    }
+  }
+
+  return { byPeriod, missingEnvironments };
+}
+
+/** Adds up a run of days or hours by project, heaviest first. */
+export function sumProjectPeriods(
+  merged: MergedProjectUsage,
+  periodKeys: Iterable<string>,
+): readonly ProjectTotals[] {
+  const totals = new Map<string, MutableProjectTally>();
+  for (const periodKey of periodKeys) {
+    for (const [key, tally] of merged.byPeriod.get(periodKey) ?? []) {
+      const project = projectTallyIn(totals, key);
+      addTally(project, tally);
+      for (const [provider, part] of tally.byProvider) {
+        addTally(tallyIn(project.byProvider, provider), part);
+      }
+    }
+  }
+  return [...totals.entries()]
+    .map(([key, { byProvider, ...tally }]) => ({
+      ...tally,
+      key,
+      providers: [...byProvider.entries()]
+        .map(([provider, part]) => ({ ...part, provider }))
+        .sort(byWeight),
+    }))
+    .sort(byWeight);
 }

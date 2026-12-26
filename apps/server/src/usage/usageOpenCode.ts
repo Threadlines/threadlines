@@ -35,6 +35,8 @@ export interface OpenCodeUsageRow {
   readonly cacheRead: number;
   readonly cacheWrite: number;
   readonly costUsd: number;
+  /** The session's working folder. */
+  readonly folder: string | null;
 }
 
 /**
@@ -56,7 +58,8 @@ SELECT m.id AS id,
   coalesce(json_extract(m.data, '$.tokens.reasoning'), 0) AS reasoning,
   coalesce(json_extract(m.data, '$.tokens.cache.read'), 0) AS cacheRead,
   coalesce(json_extract(m.data, '$.tokens.cache.write'), 0) AS cacheWrite,
-  coalesce(json_extract(m.data, '$.cost'), 0) AS costUsd
+  coalesce(json_extract(m.data, '$.cost'), 0) AS costUsd,
+  s.directory AS folder
 FROM session_message m
 JOIN session_v2 s ON s.id = m.session_id
 WHERE m.type IN ('assistant', 'compaction')
@@ -99,6 +102,7 @@ export function openCodeUsageRecord(row: OpenCodeUsageRow): UsageRecord | null {
     cacheCreation1hTokens: 0,
     reportedCostUsd: Number.isFinite(row.costUsd) && row.costUsd > 0 ? row.costUsd : null,
     dedupeKey: row.id,
+    ...(row.folder ? { folder: row.folder } : {}),
   };
 }
 

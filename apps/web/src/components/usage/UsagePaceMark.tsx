@@ -68,7 +68,7 @@ export function UsagePaceMark(props: {
         positionerClassName="pointer-events-none"
       >
         <p className="font-medium">{props.detail}</p>
-        <p className="text-muted-foreground">Usage left of this line lasts until the reset</p>
+        <p className="text-muted-foreground">Stay left of this line to last until reset</p>
       </TooltipPopup>
     </Tooltip>
   );

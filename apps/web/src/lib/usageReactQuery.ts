@@ -153,7 +153,11 @@ export function usageSummaryQueryOptions(input: {
     ] as const,
     // The window is built inside the fetch rather than in the key so a session
     // left open past midnight rolls onto the new day at the next refetch.
-    queryFn: () => readUsageAcrossEnvironments(targets, makeUsageWindow(USAGE_MAX_WINDOW_DAYS)),
+    queryFn: () =>
+      readUsageAcrossEnvironments(targets, {
+        ...makeUsageWindow(USAGE_MAX_WINDOW_DAYS),
+        includeProjects: true,
+      }),
     enabled: targets.length > 0,
     staleTime: USAGE_STALE_TIME_MS,
     // The page says "to now" and "this hour so far", so it rescans while it is

@@ -674,9 +674,10 @@ const PAGES = [
     id: "usage",
     kind: "page",
     title: "Usage",
-    about: "How much of each provider's plan you've used, by model and computer.",
+    about:
+      "How much of each provider's plan you've used, the resets you have left, and your tokens by day, model, project and computer.",
     route: { to: "/usage" },
-    keywords: ["limits", "quota", "tokens"],
+    keywords: ["limits", "quota", "tokens", "reset", "streak", "cost", "projects"],
   },
   {
     id: "generalChats",
