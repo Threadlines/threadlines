@@ -20,6 +20,7 @@ import {
   ThreadId,
 } from "@threadlines/contracts";
 import * as Deferred from "effect/Deferred";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -2244,6 +2245,50 @@ describe("OpenCodeAdapter", () => {
         output: "listening on :3000\n",
         totalBytes: 19,
       });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("stops waiting on an old shell at the user's next message, not on a new one", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      const startTurn = (id: string) =>
+        adapter.sendTurn({ threadId, messageId: MessageId.make(id), input: id });
+      const execute = (id: string) =>
+        send("session.execution.started", { sessionID: ROOT }).pipe(
+          Effect.andThen(
+            send("session.inbox.delivered", { sessionID: ROOT, inboxID: `msg_tl_${id}` }),
+          ),
+        );
+      /** Whether the first shell is awaited once the next message is in. */
+      const awaitedAfter = (id: string, sent: ReturnType<typeof startTurn>) =>
+        Effect.gen(function* () {
+          yield* send("session.execution.succeeded", { sessionID: ROOT });
+          yield* next((event) => event.type === "turn.completed");
+          yield* sent;
+          yield* execute(id);
+          yield* backgroundShell(send, `sh_after_${id}`);
+          const event = yield* next(
+            (entry) =>
+              entry.type === "task.snapshot.updated" &&
+              entry.payload.tasks.some((task) => task.taskId === `sh_after_${id}`),
+          );
+          return event.type === "task.snapshot.updated"
+            ? event.payload.tasks.find((task) => task.taskId === "sh_first")?.awaited !== false
+            : undefined;
+        });
+      yield* startTurn("start");
+      yield* execute("start");
+      yield* backgroundShell(send, "sh_first");
+      yield* next((event) => event.type === "task.snapshot.updated");
+
+      expect(yield* awaitedAfter("soon", startTurn("soon"))).toBe(true);
+      const in20Minutes = (yield* Clock.currentTimeMillis) + 20 * 60_000;
+      const later = TestClock.setTime(in20Minutes).pipe(
+        Effect.andThen(startTurn("later")),
+        Effect.provide(TestClock.layer()),
+      );
+      expect(yield* awaitedAfter("later", later)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

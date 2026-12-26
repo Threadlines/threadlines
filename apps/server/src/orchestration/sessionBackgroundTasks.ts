@@ -5,6 +5,8 @@ import type {
   OrchestrationSession,
   RuntimeTaskId,
 } from "@threadlines/contracts";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 
 /**
  * The background-task fields of a thread's session, kept together: every
@@ -63,6 +65,38 @@ export function hasBackgroundWork(
   return which === "awaited"
     ? awaitedBackgroundTaskCount > 0
     : pendingBackgroundTaskCount > 0 || awaitedBackgroundTaskCount > 0;
+}
+
+/**
+ * How long a thread keeps reading as waiting after the last task its agent
+ * waited on ends. The provider wakes the agent with the result by itself, up to
+ * about a second later, and until then the thread is not finished: read as
+ * idle, it would show as completed, start its checks, or hand the slot to a
+ * queued message just as the agent comes back.
+ */
+export const BackgroundWakeGrace = Context.Reference<Duration.Duration>(
+  "threadlines/BackgroundWakeGrace",
+  { defaultValue: () => Duration.seconds(3) },
+);
+
+/**
+ * Whether going from `current` to `next` ends the last task an idle agent
+ * waited on, so the provider is about to wake it. A task the agent only stopped
+ * waiting on (a dev server it marked, a slot released to another agent) is
+ * still there and wakes nobody.
+ */
+export function endsAwaitedWork(
+  session: Pick<OrchestrationSession, "status" | "activeTurnId">,
+  current: SessionBackgroundTasks,
+  next: SessionBackgroundTasks,
+): boolean {
+  return (
+    session.status === "ready" &&
+    session.activeTurnId === null &&
+    current.awaitedBackgroundTaskCount > 0 &&
+    next.awaitedBackgroundTaskCount === 0 &&
+    next.pendingBackgroundTaskCount < current.pendingBackgroundTaskCount
+  );
 }
 
 /** Longest task description a session carries. The provider allows far more

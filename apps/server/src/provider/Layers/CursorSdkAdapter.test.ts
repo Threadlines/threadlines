@@ -526,6 +526,33 @@ describe("Grok Build tool approvals and URL prompts", () => {
     },
   );
 
+  it("ends a subagent the run left open, so it does not read as running", async () => {
+    const cwd = await makeTempDir("cursor-open-task-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, run, next } = yield* start(cwd, "full-access");
+        yield* next("user-input.requested");
+        worker.emit({
+          ...run,
+          type: "run.delta",
+          update: {
+            type: "tool-call-started",
+            callId: "agent-call",
+            toolCall: { type: "task", args: { description: "Audit deps" } },
+          },
+        });
+        yield* next("task.started");
+        worker.emit({ ...run, type: "run.elicitation_aborted", elicitationRequestId: "early" });
+        yield* next("user-input.resolved");
+        worker.emit({ ...run, type: "run.completed", status: "cancelled" });
+        expect((yield* next("task.completed")).payload).toMatchObject({
+          taskId: "agent-call",
+          status: "stopped",
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
   it("links early approvals, passes decisions once and limits automatic grants to attached servers and files", async () => {
     const cwd = await makeTempDir("cursor-approval-");
     await Effect.runPromise(

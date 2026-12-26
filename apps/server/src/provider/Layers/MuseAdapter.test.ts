@@ -1360,6 +1360,45 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("says which command the thread waits on, until it is released or ends", () =>
+    Effect.gen(function* () {
+      const { hosts, adapter, nextEvent, start, send, threadId } = yield* setup();
+      yield* start();
+      const turn = yield* send("serve");
+      const host = hosts[0]!;
+      yield* host.notify("turn/started", { sessionId: SESSION, turnId: turn.turnId });
+      const shell = (revision: number, status: string) =>
+        host.notify(revision === 1 ? "item/started" : "item/updated", {
+          sessionId: SESSION,
+          item: {
+            itemId: "shell-bg",
+            kind: "toolCall",
+            tool: "shell",
+            revision,
+            status,
+            background: true,
+            turnId: turn.turnId,
+            args: JSON.stringify({ command: "npm run dev" }),
+          },
+        });
+      const nextTasks = Effect.gen(function* () {
+        const event = yield* nextEvent((entry) => entry.type === "task.snapshot.updated");
+        return event.type === "task.snapshot.updated" ? event.payload.tasks : [];
+      });
+      yield* shell(1, "inProgress");
+      const task = { taskId: "shell-bg", kind: "command", description: "npm run dev" };
+      const [running] = yield* nextTasks;
+      expect(running).toMatchObject(task);
+      expect(running?.awaited).toBeUndefined();
+
+      yield* adapter.releaseBackgroundCommands!(threadId);
+      expect(yield* nextTasks).toMatchObject([{ ...task, awaited: false }]);
+
+      yield* shell(2, "completed");
+      expect(yield* nextTasks).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("stops the turn, its subagents and background work, and keeps their reports quiet", () =>
     Effect.gen(function* () {
       const { hosts, adapter, events, nextEvent, start, send, threadId } = yield* setup();

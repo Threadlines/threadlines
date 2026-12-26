@@ -2534,6 +2534,8 @@ export function mapToRuntimeEvents(
         payload: {
           taskId: RuntimeTaskId.make(payload.reviewId),
           taskType: "approval-review",
+          // Part of the turn, not background work the thread waits on.
+          pendingCountManagedBySnapshot: true,
           description: action ? `Reviewing ${action}` : "Reviewing approval request",
         },
       },
@@ -2560,6 +2562,7 @@ export function mapToRuntimeEvents(
           taskId: RuntimeTaskId.make(payload.reviewId),
           status: approvalReviewTaskStatus(payload.review.status),
           taskType: "approval-review",
+          pendingCountManagedBySnapshot: true,
           summary: approvalReviewSummary(payload.review.status, action),
           approvalReview: {
             status: payload.review.status,

@@ -37,6 +37,7 @@ import {
 } from "@threadlines/contracts";
 import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
@@ -59,6 +60,7 @@ import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
 import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
+import { BackgroundWakeGrace } from "../sessionBackgroundTasks.ts";
 import { RealtimeVoiceDevicesLive } from "./RealtimeVoiceDevices.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
 
@@ -304,6 +306,8 @@ describe("ProviderRuntimeIngestion", () => {
     git?: boolean;
     /** Watched keys (SecretScrubber). Absent: none. */
     secretScrubber?: SecretScrubberShape;
+    /** How long a thread waits for its agent to wake (BackgroundWakeGrace). */
+    wakeGrace?: Duration.Duration;
   }) {
     const workspaceRoot = makeTempDir("t3-provider-project-");
     if (options?.git ?? true) {
@@ -324,6 +328,7 @@ describe("ProviderRuntimeIngestion", () => {
       Layer.provide(SqlitePersistenceMemory),
     );
     const layer = ProviderRuntimeIngestionLive.pipe(
+      Layer.provide(Layer.succeed(BackgroundWakeGrace, options?.wakeGrace ?? Duration.millis(20))),
       Layer.provide(
         options?.secretScrubber === undefined
           ? SecretScrubberLive
@@ -3303,6 +3308,95 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session?.status === "stopped" && thread.session.pendingBackgroundTaskCount === 0,
     );
     expect(stoppedThread.session?.pendingBackgroundTaskCount).toBe(0);
+  });
+
+  describe("the last task an idle agent waited on ends", () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const base = {
+      provider: ProviderDriverKind.make("codex"),
+      threadId,
+      createdAt: now,
+    } as const;
+    const snapshot = (id: string, tasks: ReadonlyArray<{ taskId: string; awaited?: boolean }>) =>
+      ({
+        ...base,
+        type: "task.snapshot.updated",
+        eventId: asEventId(id),
+        payload: { tasks: tasks.map((task) => ({ kind: "command", ...task })) },
+      }) as const;
+    const waiting = async () => {
+      const harness = await createHarness({ wakeGrace: Duration.hours(1) });
+      harness.emit(snapshot("evt-tasks-running", [{ taskId: "tests" }, { taskId: "server" }]));
+      harness.emit(
+        snapshot("evt-server-marked", [{ taskId: "tests" }, { taskId: "server", awaited: false }]),
+      );
+      await waitForThread(
+        harness.readModel,
+        (thread) =>
+          thread.session?.pendingBackgroundTaskCount === 2 &&
+          thread.session.awaitedBackgroundTaskCount === 1,
+      );
+      return harness;
+    };
+
+    it("keeps the thread waiting until the agent wakes, then hands over in one step", async () => {
+      const harness = await waiting();
+      harness.emit(snapshot("evt-tests-ended", [{ taskId: "server", awaited: false }]));
+      await harness.drain();
+      const held = await waitForThread(harness.readModel, () => true);
+      expect(held.session).toMatchObject({ status: "ready", awaitedBackgroundTaskCount: 1 });
+
+      harness.emit({
+        ...base,
+        type: "turn.started",
+        eventId: asEventId("evt-agent-woke"),
+        turnId: asTurnId("turn-woken"),
+        payload: {},
+      });
+      const woken = await waitForThread(
+        harness.readModel,
+        (thread) => thread.session?.activeTurnId === "turn-woken",
+      );
+      expect(woken.session).toMatchObject({
+        status: "running",
+        pendingBackgroundTaskCount: 1,
+        awaitedBackgroundTaskCount: 0,
+      });
+    });
+
+    it("shows it at once when the user pressed Stop", async () => {
+      const harness = await waiting();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("cmd-stop-background"),
+          threadId,
+          createdAt: now,
+        }),
+      );
+      harness.emit(snapshot("evt-tests-stopped", []));
+      await waitForThread(
+        harness.readModel,
+        (thread) => thread.session?.pendingBackgroundTaskCount === 0,
+        2_000,
+      );
+    });
+
+    it("shows a wait the agent gave up on at once", async () => {
+      const harness = await waiting();
+      harness.emit(
+        snapshot("evt-tests-released", [
+          { taskId: "tests", awaited: false },
+          { taskId: "server", awaited: false },
+        ]),
+      );
+      await waitForThread(
+        harness.readModel,
+        (thread) => thread.session?.awaitedBackgroundTaskCount === 0,
+        2_000,
+      );
+    });
   });
 
   it("ignores stale lifecycle events from a previous provider instance", async () => {

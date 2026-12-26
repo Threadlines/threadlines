@@ -18528,6 +18528,53 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("does not bring back a background task that ended while Stop was on its way", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const setSession = (tag: string, backgroundTasks: number) =>
+      harness.engine
+        .dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-session-set-${tag}`),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: asTurnId("turn-1"),
+            pendingBackgroundTaskCount: backgroundTasks,
+            awaitedBackgroundTaskCount: backgroundTasks,
+            lastError: null,
+            updatedAt: now,
+          },
+          createdAt: now,
+        })
+        .pipe(Effect.asVoid, Effect.orDie);
+    // The provider stops the task with the turn and says so before it answers.
+    const harness: Awaited<ReturnType<typeof createHarness>> = await createHarness({
+      interruptTurn: () => setSession("task-ended", 0),
+    });
+    await Effect.runPromise(setSession("task-running", 1));
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("cmd-turn-interrupt-with-task"),
+        threadId,
+        createdAt: now,
+      }),
+    );
+
+    const session = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)?.session;
+    await waitFor(async () => (await session())?.status === "interrupted");
+    expect(await session()).toMatchObject({
+      pendingBackgroundTaskCount: 0,
+      awaitedBackgroundTaskCount: 0,
+    });
+  });
+
   it("settles interrupted turns and expires pending user input after provider acknowledgement", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
