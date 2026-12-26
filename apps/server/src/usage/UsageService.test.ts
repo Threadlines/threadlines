@@ -9,10 +9,13 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerSettings,
+  EnvironmentId,
+  USAGE_CONTRACT_VERSION,
   UsageDay,
   UsageProviderKind,
   type UsageSummary,
 } from "@threadlines/contracts";
+import { mergeUsage } from "@threadlines/shared/usageMerge";
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -23,10 +26,22 @@ import * as Layer from "effect/Layer";
 import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
 import { afterEach, vi } from "vite-plus/test";
 
 import { deriveServerPaths, ServerConfig, type ServerConfigShape } from "../config.ts";
+import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
+import {
+  exportClaudeNativeSession,
+  importClaudeNativeSession,
+} from "../provider/Drivers/ClaudeNativeSession.ts";
+import {
+  exportCodexNativeSession,
+  importCodexNativeSession,
+} from "../provider/Drivers/CodexNativeSession.ts";
+import { type NativeSessionExport, releaseSessionFiles } from "../provider/nativeSession.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { UsageCarriedSessions, UsageCarriedSessionsLive } from "./UsageCarriedSessions.ts";
 import { UsageService, UsageServiceLive } from "./UsageService.ts";
 import { appendUsageLedgerEntry } from "./usageLedger.ts";
 import { UsageProjects, type UsageProjectsShape } from "./UsageProjects.ts";
@@ -37,6 +52,11 @@ const CODEX_MODEL = "gpt-5.6-sol";
 /** For cases that aren't about projects: no folder is one. */
 const noProjects: UsageProjectsShape["resolve"] = () =>
   Effect.succeed({ list: [], projectOf: () => undefined });
+
+/** For cases where no chat moved here from another computer. */
+const noCarriedSessions = Layer.succeed(UsageCarriedSessions, {
+  landedSince: () => Effect.succeed([]),
+});
 
 /** Minimal LiteLLM document covering just the two models the fixtures use. */
 const RATE_DOCUMENT = {
@@ -152,6 +172,8 @@ const makeFixture = Effect.fn("makeFixture")(function* (
   makeSettings?: (root: string) => Partial<ServerSettings>,
   /** Which project a folder is; without it, none is known. */
   resolveProjects: UsageProjectsShape["resolve"] = noProjects,
+  /** The chats that moved here, given the fixture's folder; without it, none did. */
+  carriedSessions: (root: string) => Layer.Layer<UsageCarriedSessions> = () => noCarriedSessions,
 ) {
   // The page names folders by their real path, and macOS links its temp folder.
   const root = yield* Effect.promise(async () =>
@@ -284,6 +306,7 @@ const makeFixture = Effect.fn("makeFixture")(function* (
     ),
     Layer.provide(Layer.succeed(ServerConfig, config)),
     Layer.provide(Layer.succeed(UsageProjects, { resolve: resolveProjects })),
+    Layer.provide(carriedSessions(root)),
     Layer.provide(ratesHttpClientLayer),
     Layer.provide(NodeServices.layer),
   );
@@ -300,6 +323,113 @@ const window = {
 function bucketFor(summary: UsageSummary, provider: "claude" | "codex") {
   return summary.buckets.find((bucket) => bucket.provider === provider);
 }
+
+/** A computer with its own agent folders and its own Threadlines database. */
+const makeMovingComputer = Effect.fn("makeMovingComputer")(function* () {
+  const databaseOf = (root: string) =>
+    makeSqlitePersistenceLive(NodePath.join(root, "state.sqlite")).pipe(
+      Layer.provide(NodeServices.layer),
+      Layer.orDie,
+    );
+  const fixture = yield* makeFixture(undefined, undefined, (root) =>
+    UsageCarriedSessionsLive.pipe(Layer.provide(databaseOf(root))),
+  );
+  const onDatabase = <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+    effect.pipe(Effect.provide(databaseOf(fixture.root)));
+  return {
+    ...fixture,
+    claudeConfig: NodePath.join(fixture.root, "claude-home", ".claude"),
+    codexHome: NodePath.join(fixture.root, "codex-home"),
+    onDatabase,
+  };
+});
+type MovingComputer = Effect.Success<ReturnType<typeof makeMovingComputer>>;
+
+/** Lets the clock move on, past what a disk rounds a file's time to. */
+const aMoment = Effect.sleep("40 millis").pipe(
+  Effect.andThen(Effect.sync(() => new Date().toISOString())),
+);
+
+/** Moves a chat with its agent's session, as LinkMoves does, and records it on both computers. */
+const moveChat = Effect.fn("moveChat")(function* (input: {
+  readonly from: MovingComputer;
+  readonly to: MovingComputer;
+  readonly agent: "claude" | "codex";
+  readonly sessionId: string;
+  readonly fromThread: string;
+  readonly toThread: string;
+}) {
+  const { from, to, agent, fromThread, toThread } = input;
+  const worktreePath = NodePath.join(to.root, "worktrees", toThread);
+  const startedAt = yield* aMoment;
+  const session: NativeSessionExport | null =
+    agent === "claude"
+      ? yield* exportClaudeNativeSession({
+          configDir: from.claudeConfig,
+          resumeCursor: { resume: input.sessionId },
+        })
+      : yield* exportCodexNativeSession({
+          home: from.codexHome,
+          resumeCursor: { threadId: input.sessionId },
+        });
+  const offeredAt = yield* aMoment;
+  yield* aMoment;
+  const carried = {
+    cursor: session!.cursor,
+    files: yield* Effect.promise(() =>
+      Promise.all(
+        session!.files.map(async ({ relPath, absolutePath }) => ({
+          relPath,
+          bytes: await NodeFSP.readFile(absolutePath),
+        })),
+      ),
+    ),
+    worktreePath,
+    transferKey: toThread,
+  };
+  const imported =
+    agent === "claude"
+      ? yield* importClaudeNativeSession({ ...carried, configDir: to.claudeConfig })
+      : yield* importCodexNativeSession({ ...carried, home: to.codexHome });
+  if ("refused" in imported) throw new Error(imported.refused);
+  yield* releaseSessionFiles(imported.written, toThread);
+  const landedAt = yield* aMoment;
+
+  const manifest = JSON.stringify({
+    source: { threadId: fromThread },
+    session: { driver: session!.driver, cursor: session!.cursor },
+    thread: {},
+  });
+  yield* to.onDatabase(
+    Effect.flatMap(
+      SqlClient.SqlClient,
+      (sql) => sql`
+        INSERT INTO link_moves (
+          link_device_id, transfer_id, transfer_key, status, manifest_json, thread_id,
+          created_at, updated_at
+        )
+        VALUES ('device', ${toThread}, ${toThread}, 'committed', ${manifest}, ${toThread},
+          ${offeredAt}, ${landedAt})
+      `,
+    ),
+  );
+  const move = JSON.stringify({ startedAt, movedAway: { threadId: toThread, movedAt: landedAt } });
+  yield* from.onDatabase(
+    Effect.flatMap(
+      SqlClient.SqlClient,
+      (sql) => sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+          pending_approval_count, pending_user_input_count, has_actionable_proposed_plan,
+          created_at, updated_at, move_json
+        )
+        VALUES (${fromThread}, 'project', 'Chat', '{}', 'full-access', 'default', 0, 0, 0,
+          ${startedAt}, ${startedAt}, ${move})
+      `,
+    ),
+  );
+  return { written: imported.written[0]!, at: yield* aMoment };
+});
 
 describe("UsageService.readSummary", () => {
   afterEach(() => {
@@ -383,6 +513,167 @@ describe("UsageService.readSummary", () => {
       expect(claudeBuckets[1]?.totals.outputTokens).toBe(7);
 
       yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("counts a chat that moves to another computer and back where it was spent", () =>
+    Effect.gen(function* () {
+      const home = yield* makeMovingComputer();
+      const laptop = yield* makeMovingComputer();
+      const session = {
+        claude: "11111111-1111-4111-8111-111111111111",
+        claudeOnLaptop: "22222222-2222-4222-8222-222222222222",
+        claudeBackHome: "33333333-3333-4333-8333-333333333333",
+        codex: "019a0000-0000-7000-8000-000000000001",
+      };
+      const claudeTurn = (id: string, timestamp: string, outputTokens: number) => ({
+        messageId: `msg_${id}`,
+        requestId: `req_${id}`,
+        timestamp,
+        outputTokens,
+      });
+      type ClaudeTurn = ReturnType<typeof claudeTurn>;
+      const writeClaude = (folder: string, sessionId: string, turns: ReadonlyArray<ClaudeTurn>) =>
+        Effect.promise(() =>
+          NodeFSP.writeFile(
+            NodePath.join(folder, `${sessionId}.jsonl`),
+            turns.map((turn) => `${claudeAssistantLine({ ...turn, sessionId })}\n`).join(""),
+          ),
+        );
+      const codexTurn = (timestamp: string, outputTokens: number) =>
+        `${codexRollout({
+          sessionId: session.codex,
+          openedAt: timestamp,
+          events: [[timestamp, 100, outputTokens]],
+        })
+          .trimEnd()
+          .split("\n")
+          .at(-1)!}\n`;
+      const append = (file: string, text: string) =>
+        Effect.promise(() => NodeFSP.appendFile(file, text));
+
+      const start = yield* aMoment;
+      const today = Date.parse(start);
+      const day = (offset: number) =>
+        UsageDay.make(new Date(today + offset * 86_400_000).toISOString().slice(0, 10));
+      const outputOn = Effect.fnUntraced(function* () {
+        const environments = yield* Effect.forEach(
+          Object.entries({ home, laptop }),
+          ([label, computer]) =>
+            Effect.flatMap(UsageService, (usage) =>
+              usage.readSummary({ sinceDay: day(-1), untilDay: day(1), timeZone: "UTC" }),
+            ).pipe(
+              Effect.provide(computer.layer),
+              Effect.map((summary) => ({
+                environmentId: EnvironmentId.make(label),
+                label,
+                summary,
+              })),
+            ),
+        );
+        const merged = mergeUsage(environments, USAGE_CONTRACT_VERSION);
+        const output = (label: string, provider: string) =>
+          environments
+            .find((entry) => entry.label === label)!
+            .summary.buckets.filter((bucket) => bucket.provider === provider)
+            .reduce((sum, bucket) => sum + bucket.totals.outputTokens, 0);
+        return {
+          home: { claude: output("home", "claude"), codex: output("home", "codex") },
+          laptop: { claude: output("laptop", "claude"), codex: output("laptop", "codex") },
+          total: merged.outputTokens,
+        };
+      });
+
+      // Both chats start at home.
+      const atHome = claudeTurn("home", start, 1);
+      yield* writeClaude(home.claudeProjects, session.claude, [atHome]);
+      const [year, month, date] = start.slice(0, 10).split("-");
+      const codexDay = NodePath.join(home.codexHome, "sessions", year!, month!, date!);
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(codexDay, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(
+            codexDay,
+            `rollout-${start.slice(0, 19).replaceAll(":", "-")}-${session.codex}.jsonl`,
+          ),
+          codexRollout({
+            sessionId: session.codex,
+            openedAt: start,
+            events: [[start, 100, 10]],
+          }),
+        );
+      });
+
+      // Landed on the laptop, nothing is spent there yet.
+      const claudeAway = yield* moveChat({
+        from: home,
+        to: laptop,
+        agent: "claude",
+        sessionId: session.claude,
+        fromThread: "claude-1",
+        toThread: "claude-2",
+      });
+      const codexAway = yield* moveChat({
+        from: home,
+        to: laptop,
+        agent: "codex",
+        sessionId: session.codex,
+        fromThread: "codex-1",
+        toThread: "codex-2",
+      });
+      expect(yield* outputOn()).toEqual({
+        home: { claude: 1, codex: 10 },
+        laptop: { claude: 0, codex: 0 },
+        total: 11,
+      });
+
+      // Claude goes on in a new file that repeats the history, Codex in the same one.
+      const onLaptop = claudeTurn("laptop", codexAway.at, 2);
+      yield* writeClaude(NodePath.dirname(claudeAway.written), session.claudeOnLaptop, [
+        atHome,
+        onLaptop,
+      ]);
+      yield* append(codexAway.written, codexTurn(codexAway.at, 20));
+      expect(yield* outputOn()).toEqual({
+        home: { claude: 1, codex: 10 },
+        laptop: { claude: 2, codex: 20 },
+        total: 33,
+      });
+
+      // Back home, and on from there.
+      const claudeBack = yield* moveChat({
+        from: laptop,
+        to: home,
+        agent: "claude",
+        sessionId: session.claudeOnLaptop,
+        fromThread: "claude-2",
+        toThread: "claude-3",
+      });
+      const codexBack = yield* moveChat({
+        from: laptop,
+        to: home,
+        agent: "codex",
+        sessionId: session.codex,
+        fromThread: "codex-2",
+        toThread: "codex-3",
+      });
+      yield* writeClaude(NodePath.dirname(claudeBack.written), session.claudeBackHome, [
+        atHome,
+        onLaptop,
+        claudeTurn("back", codexBack.at, 4),
+      ]);
+      yield* append(codexBack.written, codexTurn(codexBack.at, 40));
+      expect(yield* outputOn()).toEqual({
+        home: { claude: 1 + 4, codex: 10 + 40 },
+        laptop: { claude: 2, codex: 20 },
+        total: 77,
+      });
+
+      yield* Effect.promise(() =>
+        Promise.all(
+          [home, laptop].map(({ root }) => NodeFSP.rm(root, { recursive: true, force: true })),
+        ),
+      );
     }),
   );
 
@@ -847,6 +1138,7 @@ describe("UsageService.readSummary", () => {
           ),
           Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
           Layer.provide(Layer.succeed(UsageProjects, { resolve: noProjects })),
+          Layer.provide(noCarriedSessions),
           Layer.provide(ratesHttpClientLayer),
           Layer.provide(countingFsLayer),
           Layer.provide(NodeServices.layer),
@@ -937,6 +1229,7 @@ describe("UsageService.readSummary", () => {
           ),
           Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
           Layer.provide(Layer.succeed(UsageProjects, { resolve: noProjects })),
+          Layer.provide(noCarriedSessions),
           Layer.provide(ratesHttpClientLayer),
           Layer.provide(countingFsLayer),
           Layer.provide(NodeServices.layer),

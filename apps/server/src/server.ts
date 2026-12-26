@@ -247,6 +247,7 @@ import { databaseUntouchedSinceReboot, serverStartupSteps } from "./startupSteps
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer.ts";
 import { ThreadSearchLive } from "./orchestration/Layers/ThreadSearch.ts";
+import { UsageCarriedSessionsLive } from "./usage/UsageCarriedSessions.ts";
 import { UsageProjectsLive } from "./usage/UsageProjects.ts";
 import { UsageServiceLive } from "./usage/UsageService.ts";
 import {
@@ -1006,6 +1007,7 @@ const UsageLayerLive = UsageServiceLive.pipe(
       Layer.provide(RepositoryIdentityLayerLive),
     ),
   ),
+  Layer.provide(UsageCarriedSessionsLive.pipe(Layer.provide(PersistenceLayerLive))),
   Layer.provide(ServerSettingsLive),
 );
 
