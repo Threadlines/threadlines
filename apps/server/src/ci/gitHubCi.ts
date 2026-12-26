@@ -46,7 +46,7 @@ export const RawRunsJson = Schema.fromJsonString(
 );
 
 export const JOBS_JQ =
-  "{total: .total_count, jobs: [.jobs[] | {id, name, status, conclusion, started_at, completed_at, html_url, steps: [(.steps // [])[] | {number, name, status, conclusion, started_at, completed_at}]}]}";
+  "{total: .total_count, jobs: [.jobs[] | {id, name, status, conclusion, created_at, started_at, completed_at, html_url, steps: [(.steps // [])[] | {number, name, status, conclusion, started_at, completed_at}]}]}";
 
 const RawTimed = {
   name: Schema.String,
@@ -58,6 +58,8 @@ const RawTimed = {
 const RawJob = Schema.Struct({
   id: Schema.Int,
   ...RawTimed,
+  /** When the jobs it needs were done. GitHub Enterprise servers may leave it out. */
+  created_at: Schema.optional(NullableString),
   html_url: Schema.optional(NullableString),
   steps: Schema.Array(Schema.Struct({ number: Schema.Int, ...RawTimed })),
 });
@@ -315,6 +317,7 @@ export function toJob(raw: RawJob): CiJob {
     id: String(raw.id),
     name: firstText(raw.name),
     status,
+    ...(raw.created_at ? { queuedAt: raw.created_at } : {}),
     // GitHub fills in a start time for a job that is still queued.
     startedAt: status === "queued" || status === "waiting" ? null : (raw.started_at ?? null),
     completedAt: raw.completed_at ?? null,

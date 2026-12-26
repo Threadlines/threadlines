@@ -624,34 +624,37 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
   );
 
   it.effect(
-    "rejects viewport-height CSS units on HTML in preview and show, while allowing 100vh in Markdown",
+    "draws viewport heights in HTML for a fixed window, and leaves Markdown as written",
     () => {
       const dispatched: Array<OrchestrationCommand> = [];
+      const previewed: Array<string> = [];
+      const measured: Array<string> = [];
       return Effect.gen(function* () {
         const pages = yield* AgentPages;
-        const badPreview = yield* pages.preview(caller(), {
+        const preview = yield* pages.preview(caller(), {
           html: "<style>.hero { min-height: 100vh; }</style><div>Hi</div>",
         });
-        assert.strictEqual(badPreview.outcome, "refused");
-        if (badPreview.outcome === "refused") assert.include(badPreview.detail, "100vh");
+        assert.strictEqual(preview.outcome, "previewed");
+        assert.include(previewed[0], ".hero { min-height: 800px; }");
 
-        const badShow = yield* pages.show(caller(), {
-          title: "Bad",
+        const shown = yield* pages.show(caller(), {
+          title: "App screen",
           html: '<div style="height: 80dvh">Hi</div>',
         });
-        assert.strictEqual(badShow.outcome, "refused");
-        if (badShow.outcome === "refused") assert.include(badShow.detail, "80dvh");
-
-        const okMarkdown = yield* pages.show(caller(), {
-          title: "CSS Notes",
+        assert.strictEqual(shown.outcome, "shown");
+        yield* pages.show(caller(), {
+          title: "CSS notes",
           markdown: "Avoid `min-height: 100vh` inside auto-sized iframes.",
         });
-        assert.strictEqual(okMarkdown.outcome, "shown");
+        assert.include(measured[0], '<div style="height: 640px">Hi</div>');
+        assert.include(measured[1], "min-height: 100vh");
       }).pipe(
         Effect.provide(
           makeLayer({
             thread: threadWith({ participantId: null, activeTurnId: TURN }),
             dispatched,
+            previewed,
+            measured,
           }),
         ),
       );

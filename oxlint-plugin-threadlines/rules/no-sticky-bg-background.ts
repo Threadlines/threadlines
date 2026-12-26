@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Under custom themes with glass enabled, `--background` becomes translucent
 // so scrolling content bleeds through sticky headers. Sticky surfaces that must

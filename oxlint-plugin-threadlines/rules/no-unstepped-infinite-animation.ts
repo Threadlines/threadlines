@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Continuously repainting Tailwind animations peg the GPU on high-refresh
 // displays. Duty-cycled indicators use `steps()` or `--loop-fps: 30` in

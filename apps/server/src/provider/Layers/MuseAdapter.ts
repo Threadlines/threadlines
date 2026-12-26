@@ -25,6 +25,7 @@
  * @module provider/Layers/MuseAdapter
  */
 import {
+  type OrchestrationBackgroundTaskKind,
   ApprovalRequestId,
   type ChatAttachment,
   EventId,
@@ -63,6 +64,7 @@ import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -125,6 +127,7 @@ import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import { supportsMuse15 } from "../muse/MuseBinary.ts";
 import { rewindMuse } from "../muse/MuseRewind.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { type CommandRelease, releasesCommand } from "../leftRunningCommands.ts";
 import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
   museMethodUnavailable,
@@ -229,6 +232,20 @@ function museStopCommand(item: {
     return { method: "workflow/cancel", params: { workflowRunId: item.workflowRunId } };
   }
   return null;
+}
+
+function museBackgroundTaskType(item: { readonly kind: string }): {
+  readonly taskType: string;
+  readonly kind: OrchestrationBackgroundTaskKind;
+} {
+  switch (item.kind) {
+    case "subagent":
+      return { taskType: "local_agent", kind: "agent" };
+    case "workflow":
+      return { taskType: "local_agent", kind: "workflow" };
+    default:
+      return { taskType: "local_bash", kind: "command" };
+  }
 }
 
 // Muse ranks these descriptions and returns an optional id. Only the
@@ -346,6 +363,11 @@ interface ItemState {
   completed: boolean;
   /** For subagents, workflows and background shells: still counted as background work. */
   background: boolean;
+  /** When it became background work (epoch ms), and what it is doing. */
+  backgroundSinceMs?: number;
+  backgroundDescription?: string | undefined;
+  /** A background command the user moved past: kept alive, not awaited. */
+  released?: boolean;
 }
 
 interface PendingApproval {
@@ -800,21 +822,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             !state.background &&
             (state.item.kind === "subagent" || state.item.kind === "workflow")
           ) {
-            state.background = true;
-            yield* emit({
-              type: "task.started",
-              ...(yield* eventBase(ctx, turn.turnId)),
-              payload: {
-                taskId: RuntimeTaskId.make(state.item.itemId),
-                taskType: "local_agent",
-                toolUseId: state.item.itemId,
-                isBackgrounded: true,
-                ...(state.item.objective || state.item.entryId
-                  ? { description: (state.item.objective ?? state.item.entryId)!.slice(0, 400) }
-                  : {}),
-                ...(museStopCommand(state.item) ? { stoppable: true } : {}),
-              },
-            } as ProviderRuntimeEvent);
+            yield* startBackground(
+              ctx,
+              state,
+              turn.turnId,
+              (state.item.objective || state.item.entryId)?.slice(0, 400),
+            );
           }
         }
         ctx.activeTurn = undefined;
@@ -1256,18 +1269,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                 !state.background &&
                 !finished
               ) {
-                state.background = true;
-                yield* emit({
-                  type: "task.started",
-                  ...base,
-                  payload: {
-                    taskId: RuntimeTaskId.make(item.itemId),
-                    taskType: "local_bash",
-                    toolUseId: item.itemId,
-                    isBackgrounded: true,
-                    ...(detail ? { description: detail } : {}),
-                  },
-                } as ProviderRuntimeEvent);
+                yield* startBackground(ctx, state, state.turnId, detail);
               }
               if (identity.kind === "shell") {
                 const output = museCommandOutput(item);
@@ -1356,6 +1358,74 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         }
       });
 
+    /** Every piece of background work still running, as one level signal. */
+    const publishBackgroundTasks = (ctx: SessionContext) =>
+      Effect.gen(function* () {
+        yield* emit({
+          type: "task.snapshot.updated",
+          ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
+          payload: {
+            tasks: [...ctx.items.values()]
+              .filter((state) => state.background)
+              .map((state) => ({
+                taskId: RuntimeTaskId.make(state.item.itemId),
+                toolUseId: state.item.itemId,
+                ...museBackgroundTaskType(state.item),
+                ...(state.backgroundDescription
+                  ? { description: state.backgroundDescription }
+                  : {}),
+                ...(museStopCommand(state.item) ? { stoppable: true } : {}),
+                ...(state.released === true ? { awaited: false } : {}),
+              })),
+          },
+        });
+      });
+
+    const startBackground = (
+      ctx: SessionContext,
+      state: ItemState,
+      turnId: TurnId | undefined,
+      description: string | undefined,
+    ) =>
+      Effect.gen(function* () {
+        state.background = true;
+        state.backgroundSinceMs = yield* Clock.currentTimeMillis;
+        state.backgroundDescription = description?.trim() || undefined;
+        yield* emit({
+          type: "task.started",
+          ...(yield* eventBase(ctx, turnId)),
+          payload: {
+            taskId: RuntimeTaskId.make(state.item.itemId),
+            taskType: museBackgroundTaskType(state.item).taskType,
+            toolUseId: state.item.itemId,
+            isBackgrounded: true,
+            pendingCountManagedBySnapshot: true,
+            ...(state.backgroundDescription ? { description: state.backgroundDescription } : {}),
+            ...(museStopCommand(state.item) ? { stoppable: true } : {}),
+          },
+        } as ProviderRuntimeEvent);
+        yield* publishBackgroundTasks(ctx);
+      });
+
+    /** The user moved on: commands left running on purpose are not awaited. */
+    const releaseCommands = (ctx: SessionContext, release: CommandRelease) =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        let released = false;
+        for (const state of ctx.items.values()) {
+          if (
+            state.background &&
+            state.released !== true &&
+            museBackgroundTaskType(state.item).kind === "command" &&
+            releasesCommand(release, state.backgroundSinceMs, nowMs)
+          ) {
+            state.released = true;
+            released = true;
+          }
+        }
+        if (released) yield* publishBackgroundTasks(ctx);
+      });
+
     const endBackground = (
       ctx: SessionContext,
       state: ItemState,
@@ -1369,12 +1439,14 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           ...(yield* eventBase(ctx, state.turnId)),
           payload: {
             taskId: RuntimeTaskId.make(state.item.itemId),
-            taskType: state.item.kind === "toolCall" ? "local_bash" : "local_agent",
+            taskType: museBackgroundTaskType(state.item).taskType,
             toolUseId: state.item.itemId,
+            pendingCountManagedBySnapshot: true,
             status:
               status === "completed" ? "completed" : status === "failed" ? "failed" : "stopped",
           },
         } as ProviderRuntimeEvent);
+        yield* publishBackgroundTasks(ctx);
       });
 
     /** Reads a finished edit's stored patch to the end, so its line counts are exact. */
@@ -3261,6 +3333,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             yield* ensureHost(ctx, plan);
             // The user is talking again: earlier stops no longer gate wakes.
             ctx.stoppedWork.clear();
+            yield* releaseCommands(ctx, "left-running");
             const content = yield* inputParts("turn/start", input);
             if (!content.text && content.parts.length === 0) {
               return yield* new ProviderAdapterValidationError({
@@ -3896,6 +3969,10 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         return true;
       });
 
+    const releaseBackgroundCommands: NonNullable<MuseAdapterShape["releaseBackgroundCommands"]> = (
+      threadId,
+    ) => Effect.flatMap(requireSession(threadId), (ctx) => releaseCommands(ctx, "all"));
+
     const stopSessionContext = (ctx: SessionContext) =>
       Effect.gen(function* () {
         // Background work nobody would hear from is stopped with the host.
@@ -4062,6 +4139,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       respondToUserInput,
       stopSession,
       stopBackgroundTask,
+      releaseBackgroundCommands,
       listSessions: () =>
         Effect.sync(() =>
           [...sessions.values()].map((ctx) => ({

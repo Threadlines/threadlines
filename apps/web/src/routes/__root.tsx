@@ -90,7 +90,7 @@ import {
   useScheduledTasksStore,
 } from "../lib/scheduledTasksState";
 import { isElectron } from "../env";
-import { readLocalApi } from "../localApi";
+import { preloadContextMenu, readLocalApi } from "../localApi";
 import { refreshSourceControlDiscoveryAfterReconnect } from "../lib/sourceControlDiscoveryState";
 import { InboxThreadsProvider, useInboxThreads } from "../hooks/useInboxThreads";
 import { useUnreachableComputers } from "../lib/unreachableComputers";
@@ -990,10 +990,10 @@ function whenIdleAfterFirstPaint(task: () => void): () => void {
  * the thread page, which a launch into a draft or home would otherwise wait
  * for on its first switch to a thread, the command palette's body, so the
  * first shortcut press opens it at once, the pages' sidebar lists, so the
- * first switch from the rail shows its list at once, and the bodies of the
- * dialogs the menus open (rename, move, set up, connect, sign in) and the one an
- * outside agent's sign-in opens, so they open at once and a web deploy that
- * replaced their files can't fail a later open.
+ * first switch from the rail shows its list at once, a browser's right-click
+ * menu, and the bodies of the dialogs the menus open (rename, move, set up,
+ * connect, sign in) and the one an outside agent's sign-in opens, so they open
+ * at once and a web deploy that replaced their files can't fail a later open.
  */
 function AppShellIdlePreloads() {
   const router = useRouter();
@@ -1009,6 +1009,7 @@ function AppShellIdlePreloads() {
         ?.catch(() => undefined);
       preloadCommandPaletteDialog();
       preloadDestinationLists();
+      void preloadContextMenu();
       void preloadThreadRenameDialog();
       void preloadThreadPlaceDialog();
       void preloadDeviceRenameDialog();

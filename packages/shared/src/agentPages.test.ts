@@ -15,7 +15,7 @@ import {
   agentPageFrameHeight,
   agentPageShareLink,
   applyAgentPagePublication,
-  findViewportHeightUnit,
+  settleViewportHeights,
   isAgentPageEscapeMessage,
   readAgentPageHeights,
   readAgentPageImageRequest,
@@ -291,48 +291,56 @@ describe("applyAgentPagePublication", () => {
   });
 });
 
-describe("findViewportHeightUnit", () => {
-  it("detects viewport-height CSS units in stylesheets, style attributes, and script style strings", () => {
-    expect(findViewportHeightUnit("<style>body { min-height: 100vh; }</style>")).toBe("100vh");
-    expect(findViewportHeightUnit("<style>.chart { height: 50dvh; }</style>")).toBe("50dvh");
-    expect(findViewportHeightUnit("<style>.hero { block-size: 80svb; }</style>")).toBe("80svb");
-    expect(findViewportHeightUnit('<div style="height: calc(100vmax - 20px)"></div>')).toBe(
-      "100vmax",
+describe("settleViewportHeights", () => {
+  it("sets viewport heights to an 800px window's in stylesheets, style attributes and script styles", () => {
+    const settled = (html: string) => settleViewportHeights(html);
+    expect(settled("<style>body { min-height: 100vh; margin-top: -5vh }</style>")).toBe(
+      "<style>body { min-height: 800px; margin-top: -40px }</style>",
     );
     expect(
-      findViewportHeightUnit(
-        '<script>el.innerHTML = `<div style="height: 60lvh"></div>`;</script>',
-      ),
-    ).toBe("60lvh");
-    expect(
-      findViewportHeightUnit('<script>document.body.style.minHeight = "100vh";</script>'),
-    ).toBe("100vh");
-    expect(
-      findViewportHeightUnit('<script>el.style.setProperty("height", "45dvh");</script>'),
-    ).toBe("45dvh");
-    expect(findViewportHeightUnit('<div title="a > b" style="height: 100vh"></div>')).toBe("100vh");
-    expect(findViewportHeightUnit('<style title="a > b">body { height: 75vh; }</style>')).toBe(
-      "75vh",
+      settled("<style>.chart { height: 50dvh; }</style><style>.a{block-size:.5svb}</style>"),
+    ).toBe("<style>.chart { height: 400px; }</style><style>.a{block-size:4px}</style>");
+    expect(settled('<div style="height: calc(100vmax - 20px)"></div>')).toBe(
+      '<div style="height: calc(100vw - 20px)"></div>',
     );
+    expect(settled('<script>el.innerHTML = `<div style="height: 60lvh"></div>`;</script>')).toBe(
+      '<script>el.innerHTML = `<div style="height: 480px"></div>`;</script>',
+    );
+    expect(settled('<script>document.body.style.minHeight = "100vh";</script>')).toBe(
+      '<script>document.body.style.minHeight = "800px";</script>',
+    );
+    expect(settled('<script>el.style.setProperty("height", "45dvh");</script>')).toBe(
+      '<script>el.style.setProperty("height", "360px");</script>',
+    );
+    expect(settled('<div title="a > b" style="height: 100vh">100vh</div>')).toBe(
+      '<div title="a > b" style="height: 800px">100vh</div>',
+    );
+    expect(settled('<style title="a > b">body { height: 75vh; }</style>')).toBe(
+      '<style title="a > b">body { height: 600px; }</style>',
+    );
+    expect(
+      settled("<script>el.innerHTML = '<style title=\"100vh\">.a{height:100vh}</style>';</script>"),
+    ).toBe("<script>el.innerHTML = '<style title=\"100vh\">.a{height:800px}</style>';</script>");
   });
 
-  it("ignores prose, HTML/CSS comments and strings, class identifiers, vw/vmin, and base64 image runs", () => {
-    expect(findViewportHeightUnit("<p>Never use 100vh on html or body.</p>")).toBeUndefined();
-    expect(
-      findViewportHeightUnit('<!-- <div style="height: 100vh"></div> --><p>ok</p>'),
-    ).toBeUndefined();
-    expect(findViewportHeightUnit('<div data-note=" style=100vh">ok</div>')).toBeUndefined();
-    expect(
-      findViewportHeightUnit(
-        '<style>/* 100vh */ .h-100vh::after { content: "100vh"; width: 50vw; height: 20vmin; }</style>',
-      ),
-    ).toBeUndefined();
-    expect(findViewportHeightUnit('<img src="data:image/png;base64,ABC1vhDEF">')).toBeUndefined();
+  it("leaves prose, HTML/CSS comments and strings, class identifiers, vw/vmin, and base64 image runs", () => {
+    for (const html of [
+      "<p>Never use 100vh on html or body.</p>",
+      '<!-- <div style="height: 100vh"></div> --><p>ok</p>',
+      '<div data-note=" style=100vh">ok</div>',
+      '<style>/* 100vh */ .h-100vh::after { content: "100vh"; width: 50vw; height: 20vmin; }</style>',
+      '<img src="data:image/png;base64,ABC1vhDEF">',
+      "<textarea><style>body { height: 100vh; }</style></textarea>",
+      `<div style="background: url(100vh.png); --note: '100vh'">ok</div>`,
+    ]) {
+      expect(settleViewportHeights(html)).toBe(html);
+    }
   });
 
   it("scans pathological repeated attributes in linear time", () => {
-    expect(findViewportHeightUnit(`<div ${"=".repeat(50_000)}`)).toBeUndefined();
-    expect(findViewportHeightUnit(`<script ${"=".repeat(50_000)}`)).toBeUndefined();
+    for (const html of [`<div ${"=".repeat(50_000)}`, `<script ${"=".repeat(50_000)}`]) {
+      expect(settleViewportHeights(html)).toBe(html);
+    }
   });
 });
 

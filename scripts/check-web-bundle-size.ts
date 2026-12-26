@@ -71,7 +71,13 @@ const DEFAULT_ENTRY_GZIP_BUDGET_BYTES = 255_000;
 // (914,713 B in CI), and PR lookup backoff, staggered history polling and
 // stable answer-map combining (#1531), which live in the startup inbox path
 // with no new startup dependencies, read 915,911 B in CI (+1,198 B gzip).
-const DEFAULT_STARTUP_GZIP_BUDGET_BYTES = 920_000;
+// Lowered to 893 KB (2026-12-26, Will's OK): the sidebar's project and View
+// menus, startup's only users of Base UI's menu and select, became a chunk
+// fetched once the sidebar is drawn (sidebar/ProjectScopeBar.tsx). Measured
+// 876,839 B here, down from 918,425 B. Lowered with the trim this time, since
+// the room left by earlier ones filled up within weeks. A chat fetches the menu
+// code with its own page, so this is room for new code, not a faster first chat.
+const DEFAULT_STARTUP_GZIP_BUDGET_BYTES = 893_000;
 
 const entryBudgetBytes = Number(
   process.env.THREADLINES_WEB_ENTRY_GZIP_BUDGET_BYTES ?? DEFAULT_ENTRY_GZIP_BUDGET_BYTES,

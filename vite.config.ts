@@ -46,6 +46,8 @@ export const baseConfig = defineConfig({
       "**/routeTree.gen.ts",
       "**/worker-configuration.d.ts",
       "packages/effect-codex-app-server/src/_generated/schema.gen.ts",
+      // Oxfmt 0.84 adds Astro support. Keep the marketing templates out of this toolchain update.
+      "apps/marketing/**/*.astro",
       "apps/web/public/mockServiceWorker.js",
       "apps/web/src/lib/vendor/qrcodegen.ts",
       // Playwright's own generated code, vendored verbatim. Reformatting it

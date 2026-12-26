@@ -142,6 +142,7 @@ import {
 } from "../../mcp/pageTools.ts";
 import { PAGE_ASSETS_DIR_NAME, ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { type CommandRelease, releasesCommand } from "../leftRunningCommands.ts";
 import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -872,9 +873,11 @@ interface ClaudeSessionContext {
    *  the agent waits on can be republished without a membership change. */
   backgroundTasks: ReadonlyArray<ClaudeBackgroundTask>;
   /** Background commands the agent is not waiting on: ones it marked as
-   *  long-running, and ones still running when the user started a new turn.
+   *  long-running, and ones the user moved past (releaseBackgroundCommands).
    *  Pruned to the live set on every snapshot. */
   readonly unawaitedBackgroundTaskIds: Set<string>;
+  /** When each live background task was first reported (epoch ms). */
+  readonly backgroundTaskSinceMs: Map<string, number>;
   /** Mirror of the SDK task tracker (TaskCreate/TaskUpdate/TaskList), keyed
    *  by task id once the create result reveals it. Session-scoped because the
    *  tracker list persists across turns. */
@@ -3112,8 +3115,7 @@ function isClaudeAgentTaskType(value: string | undefined): boolean {
 
 /** What a background task is, for saying what the thread waits on. A `codex
  *  exec` run is a shell command to the SDK but another agent to the user; an
- *  agent team's teammate is an agent too, and a websocket Monitor watch runs
- *  like any other command. */
+ *  agent team's teammate is an agent too. */
 function claudeBackgroundTaskKind(
   taskType: string | undefined,
   isCodexExecRun: boolean,
@@ -3123,7 +3125,7 @@ function claudeBackgroundTaskKind(
     return "agent";
   }
   if (normalized === "local_workflow") return "workflow";
-  if (isClaudeCommandTaskType(taskType) || normalized === "monitor_ws") return "command";
+  if (isClaudeCommandTaskType(taskType)) return "command";
   return "other";
 }
 
@@ -9116,20 +9118,33 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   /**
    * The user moved the thread on while background commands were still
-   * running. The agent ended its turn without being woken by them, so what is
-   * left (a dev server, a watcher) is running on purpose; the thread stops
-   * reading as waiting on it. Agents are exempt: they always report back.
+   * running. One that has run for long (a dev server the agent did not mark)
+   * is running on purpose, and the thread stops reading as waiting on it. A
+   * newer one (a test run) still wakes the agent when it ends, so the thread
+   * keeps waiting on it. Agents are exempt: they always report back.
    */
   const releaseBackgroundCommands = Effect.fn("releaseBackgroundCommands")(function* (
     context: ClaudeSessionContext,
+    release: CommandRelease,
   ) {
+    const nowMs = yield* Clock.currentTimeMillis;
     let released = false;
     for (const task of context.backgroundTasks) {
       if (
-        isClaudeCommandTaskType(task.taskType) &&
-        !context.codexExecRuns.has(task.taskId) &&
-        !context.unawaitedBackgroundTaskIds.has(task.taskId)
+        !isClaudeCommandTaskType(task.taskType) ||
+        context.codexExecRuns.has(task.taskId) ||
+        context.unawaitedBackgroundTaskIds.has(task.taskId)
       ) {
+        continue;
+      }
+      // Whatever it is, the user saw it running and went on: Threadlines no
+      // longer stops it for running long.
+      yield* clearForegroundBashDeadline(
+        context,
+        task.taskId,
+        context.tasks.get(task.taskId)?.toolUseId,
+      );
+      if (releasesCommand(release, context.backgroundTaskSinceMs.get(task.taskId), nowMs)) {
         context.unawaitedBackgroundTaskIds.add(task.taskId);
         released = true;
       }
@@ -9524,6 +9539,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
         }
         context.backgroundTasks = Array.from(tasksById.values());
+        const seenAtMs = yield* Clock.currentTimeMillis;
+        for (const taskId of tasksById.keys()) {
+          if (!context.backgroundTaskSinceMs.has(taskId)) {
+            context.backgroundTaskSinceMs.set(taskId, seenAtMs);
+          }
+        }
+        for (const taskId of context.backgroundTaskSinceMs.keys()) {
+          if (!tasksById.has(taskId)) {
+            context.backgroundTaskSinceMs.delete(taskId);
+          }
+        }
         for (const taskId of context.unawaitedBackgroundTaskIds) {
           if (!tasksById.has(taskId)) {
             context.unawaitedBackgroundTaskIds.delete(taskId);
@@ -12551,6 +12577,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         backgroundTaskSnapshotObserved: false,
         backgroundTasks: [],
         unawaitedBackgroundTaskIds: new Set(),
+        backgroundTaskSinceMs: new Map(),
         planTracker: new Map(),
         workflowRuns: new ClaudeWorkflowRunTracker(),
         pendingAppendOnlyResults: 0,
@@ -13055,7 +13082,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       payload: modelSelection?.model ? { model: modelSelection.model } : {},
       providerRefs: {},
     });
-    yield* releaseBackgroundCommands(context);
+    yield* releaseBackgroundCommands(context, "left-running");
 
     const seedPreamble = context.pendingContextSeedText;
     const knownCliVersion =
@@ -13226,7 +13253,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ClaudeAdapterShape["releaseBackgroundCommands"]
   > = Effect.fn("releaseBackgroundCommandsForThread")(function* (threadId) {
     const context = yield* requireSession(threadId);
-    yield* releaseBackgroundCommands(context);
+    yield* releaseBackgroundCommands(context, "all");
   });
 
   // Marks every live session; each reloads before its next turn (see sendTurn).

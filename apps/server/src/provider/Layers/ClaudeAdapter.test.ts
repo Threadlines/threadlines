@@ -9819,26 +9819,37 @@ describe("ClaudeAdapterLive", () => {
         MARK_LONG_RUNNING_TOOL_ID,
       );
 
+      // A websocket watch the model never marks, started well before the rest.
+      const unmarked = { task_id: "unmarked", task_type: "monitor_ws" };
+      emitTasks([unmarked], "unmarked-started");
+      assert.deepEqual(yield* nextAwaited, { unmarked: true });
+      yield* TestClock.adjust("20 minutes");
+
       const devServer = { task_id: "dev-server", task_type: "local_bash" };
       const reviewer = { task_id: "reviewer", task_type: "local_agent" };
-      emitTasks([devServer, reviewer], "tasks-started");
-      assert.deepEqual(yield* nextAwaited, { "dev-server": true, reviewer: true });
+      emitTasks([unmarked, devServer, reviewer], "tasks-started");
+      assert.deepEqual(yield* nextAwaited, { unmarked: true, "dev-server": true, reviewer: true });
 
       assert.notEqual((yield* markLongRunning("dev-server")).isError, true);
-      assert.deepEqual(yield* nextAwaited, { "dev-server": false, reviewer: true });
+      assert.deepEqual(yield* nextAwaited, { unmarked: true, "dev-server": false, reviewer: true });
       assert.equal((yield* markLongRunning("reviewer")).isError, true);
       assert.equal((yield* markLongRunning("no-such-task")).isError, true);
 
       // A test run started in the same turn is awaited, and the mark on the
       // dev server survives the next snapshot.
       const tests = { task_id: "tests", task_type: "local_bash" };
-      emitTasks([devServer, reviewer, tests], "tests-started");
-      assert.deepEqual(yield* nextAwaited, { "dev-server": false, reviewer: true, tests: true });
+      emitTasks([unmarked, devServer, reviewer, tests], "tests-started");
+      const running = { "dev-server": false, reviewer: true, tests: true };
+      assert.deepEqual(yield* nextAwaited, { ...running, unmarked: true });
 
-      // The user moved on while the test run was still going: commands still
-      // running are no longer awaited, but the agent still is.
+      // The user's next message: a command that has run this long was left
+      // running on purpose. The new test run still wakes the agent.
       yield* adapter.sendTurn({ threadId: session.threadId, input: "next", attachments: [] });
-      assert.deepEqual(yield* nextAwaited, { "dev-server": false, reviewer: true, tests: false });
+      assert.deepEqual(yield* nextAwaited, { ...running, unmarked: false });
+
+      // The user moved on to another agent, which waits for no command.
+      yield* adapter.releaseBackgroundCommands!(session.threadId);
+      assert.deepEqual(yield* nextAwaited, { ...running, unmarked: false, tests: false });
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -15833,7 +15844,9 @@ describe("ClaudeAdapterLive codex exec promotion", () => {
         } as unknown as SDKMessage);
         assert.deepEqual(yield* nextSnapshot, ["command:true"]);
 
-        // The user moves on while the run still looks like a plain command.
+        // The user moves on while the run still looks like a plain command
+        // that was left running.
+        yield* TestClock.adjust("20 minutes");
         yield* adapter.sendTurn({ threadId: THREAD_ID, input: "next", attachments: [] });
         assert.deepEqual(yield* nextSnapshot, ["command:false"]);
 

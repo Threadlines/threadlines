@@ -189,6 +189,10 @@ export function ciSpan(startedAt: string, completedAt: string): string {
   return formatWorkingDurationLabel(startedAt, Date.parse(completedAt));
 }
 
+/** The same for a time in milliseconds, such as a typical one. */
+export const ciDuration = (ms: number): string =>
+  formatWorkingDurationLabel(new Date(0).toISOString(), ms);
+
 /** A running clock: "0:07", "12:31", "1:02:03". */
 export function ciClock(elapsedMs: number): string {
   const total = Math.max(0, Math.floor(elapsedMs / 1_000));

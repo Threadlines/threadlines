@@ -24,7 +24,9 @@ import { Button } from "../ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { PageTabButton, pageTabId } from "../ui/page-tabs";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Skeleton } from "../ui/skeleton";
 import { CiAlertsMenu } from "./CiAlertsMenu";
+import { CiInsights, CiInsightSpanControl, CiInsightsSkeleton } from "./CiInsights";
 import { CiRunList, CiRunListSkeleton } from "./CiRunList";
 import { CiPanelFrame, CiRunPanel, CiRunSkeleton } from "./CiRunPanel";
 import { CiSignIn } from "./CiSignIn";
@@ -33,14 +35,28 @@ import { CiWorkflowsPanel, type CiStartWith } from "./CiWorkflowsPanel";
 import { ciRepositoryLabels, newestCiRows, type CiRunRow } from "./ci.logic";
 import { ciChangeHasRun, toCiChanges, type CiChange } from "./ciChanges.logic";
 import { ciTracks, pickCiTracks } from "./ciOverview.logic";
-import { ciRepositoryKey, type CiRunSelection } from "./ciRoute.logic";
+import { ciRepositoryKey, type CiRunSelection, type CiTab } from "./ciRoute.logic";
+import { useCiInsightsChoice } from "./useCiInsightsChoice";
+import { useCiPageShape, useRememberCiPageShape } from "./useCiPageShape";
+import { isFirstReading, useTakenTogether, type CiReading } from "./useTakenTogether";
 
 const TABS = [
   { filter: "all", label: "All", empty: "No runs yet." },
   { filter: "pull-requests", label: "Pull requests", empty: "No pull request runs." },
-  { filter: "main", label: "Main and releases", empty: "No main or release runs." },
-] as const satisfies readonly { filter: CiRunsFilter; label: string; empty: string }[];
+  {
+    filter: "main",
+    label: "Main and releases",
+    narrowLabel: "Main",
+    empty: "No main or release runs.",
+  },
+] as const satisfies readonly {
+  filter: CiRunsFilter;
+  label: string;
+  narrowLabel?: string;
+  empty: string;
+}[];
 
+const INSIGHTS_LABEL = "Insights";
 const LIST_PANEL_ID = "ci-list";
 const ALL_PROJECTS = "";
 /** How long the list says a workflow started, when it can't open the run itself. */
@@ -48,31 +64,52 @@ const STARTED_NOTE_MS = 30_000;
 /** Each workflow's past is a read of its own, so a page full of projects stops here. */
 const MAX_HISTORIES = 12;
 
+type RunsReading = CiReading<CiRunsAnswer>;
+
+const readingOf = ({ data, error }: RunsReading): RunsReading => ({ data, error });
+
+function rowsOf(
+  entries: readonly { readonly key: string }[],
+  answers: readonly { readonly data?: CiRunsAnswer | undefined }[],
+): readonly CiRunRow[] {
+  return entries.flatMap(({ key }, index) => {
+    const answer = answers[index]?.data;
+    return (answer?.runs ?? []).map((run) => ({
+      repositoryKey: key,
+      environmentId: answer!.source.environmentId,
+      run,
+    }));
+  });
+}
+
 /** The CI runs of every project on every connected computer. */
 export function CiView({
-  filter,
+  tab,
   project,
   selection,
   isStarting,
-  onFilterChange,
+  onTabChange,
   onProjectChange,
   onSelectionChange,
   onStartingChange,
 }: {
-  readonly filter: CiRunsFilter;
+  readonly tab: CiTab;
   /** A repository key off the address; null shows every project. */
   readonly project: string | null;
   readonly selection: CiRunSelection | null;
   /** Run a workflow is open. */
   readonly isStarting: boolean;
-  readonly onFilterChange: (filter: CiRunsFilter) => void;
+  readonly onTabChange: (tab: CiTab) => void;
   readonly onProjectChange: (project: string | null) => void;
   readonly onSelectionChange: (selection: CiRunSelection | null) => void;
   readonly onStartingChange: (isStarting: boolean) => void;
 }) {
+  const isInsights = tab === "insights";
+  const filter: CiRunsFilter = isInsights ? "all" : tab;
   const queryClient = useQueryClient();
   const attended = usePageAttended();
-  const { environments, repositories, failures, isPending, retry } = useCiRepositories();
+  const { environments, repositories, failures, isPending, isReading, retry } = useCiRepositories();
+  const [shape, setShape] = useCiPageShape();
   const labels = ciRepositoryLabels(repositories);
   const chosen = repositories.find((entry) => entry.key === project) ?? null;
   const shown = chosen ? [chosen] : repositories;
@@ -81,7 +118,7 @@ export function CiView({
   const isMobile = useIsMobile();
   const showsBoth = useMediaQuery("lg");
   // Behind an open run on a phone the list is not on screen, so it isn't read either.
-  const listShown = showsBoth || !hasDetail;
+  const listShown = !isInsights && (showsBoth || !hasDetail);
 
   // Older pages belong to the list they were asked for.
   const pagesFor = `${filter} ${shown.map((entry) => entry.key).join(" ")}`;
@@ -102,21 +139,6 @@ export function CiView({
       }),
     ),
   });
-  const rowsOf = (
-    entries: readonly { readonly key: string }[],
-    answers: readonly { readonly data?: CiRunsAnswer | undefined }[],
-  ): readonly CiRunRow[] =>
-    entries.flatMap(({ key }, index) => {
-      const answer = answers[index]?.data;
-      return (answer?.runs ?? []).map((run) => ({
-        repositoryKey: key,
-        environmentId: answer!.source.environmentId,
-        run,
-      }));
-    });
-  const rows = rowsOf(shown, results);
-  const changes = toCiChanges(rows);
-
   // The workflows' lines: main's own list, then each workflow's further past.
   const hasOverview = filter !== "pull-requests";
   const mainResults = useQueries({
@@ -132,25 +154,35 @@ export function CiView({
       }),
     ),
   });
-  const recentRows = [...rowsOf(shown, mainResults), ...rows];
   const nowMs = useSharedAgeTick(60_000);
   const [showsAllTracks, setShowsAllTracks] = useState(false);
   // Which lines there are is settled once every list has answered, or each
   // answer would bring other workflows on top and read their past too.
+  const areListsReading = isReading || [...mainResults, ...results].some(isFirstReading);
   const isOverviewPending =
     hasOverview && pages === 1 && [...mainResults, ...results].some((result) => !result.isFetched);
   const recentTracks =
-    hasOverview && !isOverviewPending ? ciTracks(newestCiRows(recentRows), nowMs) : [];
-  const tracked = [
-    ...new Map(
-      (showsAllTracks ? recentTracks : pickCiTracks(recentTracks)).map(
-        ({ repositoryKey, workflowId }) => [
-          `${repositoryKey}/${workflowId}`,
-          { key: repositoryKey, workflowId },
-        ],
-      ),
-    ).values(),
-  ].slice(0, MAX_HISTORIES);
+    hasOverview && !isOverviewPending
+      ? ciTracks(newestCiRows([...rowsOf(shown, mainResults), ...rowsOf(shown, results)]), nowMs)
+      : [];
+  const rememberedLines = shape.lines.filter(({ repositoryKey }) =>
+    shown.some((entry) => entry.key === repositoryKey),
+  );
+  const tracked = !hasOverview
+    ? []
+    : [
+        ...new Map(
+          (isOverviewPending
+            ? rememberedLines
+            : showsAllTracks
+              ? recentTracks
+              : pickCiTracks(recentTracks)
+          ).map(({ repositoryKey, workflowId }) => [
+            `${repositoryKey}/${workflowId}`,
+            { key: repositoryKey, workflowId },
+          ]),
+        ).values(),
+      ].slice(0, MAX_HISTORIES);
   const histories = useQueries({
     queries: tracked.map(({ key, workflowId }) => ({
       ...ciWorkflowHistoryQueryOptions({
@@ -160,18 +192,71 @@ export function CiView({
       enabled: listShown,
     })),
   });
+  // What is on screen: all of it changes together, not once for every answer.
+  const readings = [
+    ...results.map(readingOf),
+    // Until main's own list is in, it has only rows the All list has too.
+    ...mainResults.map(({ data, error, isPlaceholderData }) => ({
+      data: isPlaceholderData ? undefined : data,
+      error,
+    })),
+    ...histories.map(readingOf),
+  ];
+  const { taken, isHeld } = useTakenTogether({
+    key: `${tab} ${project ?? ""}`,
+    isReading: areListsReading || histories.some(isFirstReading),
+    current: {
+      readings,
+      shown,
+      tracked,
+      lists: readings.slice(0, results.length),
+      mainLists: readings.slice(results.length, results.length + mainResults.length),
+      histories: readings.slice(results.length + mainResults.length),
+      isOverviewPending,
+    },
+  });
+  const drawn = taken ?? {
+    shown: [],
+    tracked: [],
+    lists: [],
+    mainLists: [],
+    histories: [],
+    isOverviewPending: true,
+  };
+  const rows = rowsOf(drawn.shown, drawn.lists);
+  const changes = toCiChanges(rows);
   // The lists come last: only they say how far a run is.
-  const pastRows = newestCiRows([...rowsOf(tracked, histories), ...recentRows]);
+  const pastRows = newestCiRows([
+    ...rowsOf(drawn.tracked, drawn.histories),
+    ...rowsOf(drawn.shown, drawn.mainLists),
+    ...rows,
+  ]);
   const tracks = hasOverview ? ciTracks(pastRows, nowMs) : [];
+  const pickedTracks = pickCiTracks(tracks);
+  useRememberCiPageShape(
+    setShape,
+    // Only the first page has all of it.
+    taken === null || isHeld || tab !== "all" || project !== null || repositories.length === 0
+      ? null
+      : {
+          hasProjects: repositories.length > 1,
+          canStart: drawn.lists.some((list) => list.data?.access.canWrite === true),
+          lines: pickedTracks.map(({ repositoryKey, workflowId }) => ({
+            repositoryKey,
+            workflowId,
+          })),
+          hasMoreLines: tracks.length > pickedTracks.length,
+        },
+  );
   // The open run's change as its row has it. A bar's run can be too old for the
   // list, and another tab can leave it out: then from all that is known here.
   const openRepository = shown.filter((entry) => entry.key === selectionKey);
   const knownRows = (): readonly CiRunRow[] => [
-    ...TABS.flatMap((tab) =>
+    ...TABS.flatMap((entry) =>
       rowsOf(
         openRepository,
         openRepository.map(({ key }) => ({
-          data: queryClient.getQueryData<CiRunsAnswer>(ciQueryKeys.runs(key, tab.filter, 1)),
+          data: queryClient.getQueryData<CiRunsAnswer>(ciQueryKeys.runs(key, entry.filter, 1)),
         })),
       ),
     ),
@@ -185,12 +270,15 @@ export function CiView({
       : (changes.find(isOpenChange) ??
         toCiChanges(newestCiRows(knownRows())).find(isOpenChange) ??
         null);
-  const runFailures = shown.flatMap((repository, index) => {
-    const error = results[index]?.error;
+  const runFailures = drawn.shown.flatMap((repository, index) => {
+    const error = drawn.lists[index]?.error;
     return error ? [{ repository, error }] : [];
   });
-  const answered = results.filter((result) => result.data !== undefined);
-  const canStart = answered.some((result) => result.data!.access.canWrite);
+  const answered = drawn.lists.filter((list) => list.data !== undefined);
+  // One yes is enough. Until it is known, the button keeps the place it had the last time.
+  const mayStart = results.some((result) => result.data?.access.canWrite === true);
+  const isStartKnown = mayStart || answered.length > 0 || (taken !== null && !isInsights);
+  const canStart = mayStart || (!isStartKnown && shape.canStart);
   // One that said no is left out; one that has not answered may still say yes.
   const startable = shown.filter(
     (_entry, index) => results[index]?.data?.access.canWrite !== false,
@@ -275,6 +363,37 @@ export function CiView({
     retry();
     for (const result of results) if (result.isError) void result.refetch();
   };
+  // Insights are of one project: the chosen one, the last one seen there, or
+  // else the one that ran something last. It stays while the page is open, also
+  // when its computer disconnects: another project's numbers look just the same.
+  const [insightsChoice, setInsightsChoice] = useCiInsightsChoice();
+  const [insightsKey, setInsightsKey] = useState<string | null>(null);
+  if (isInsights && chosen !== null && insightsKey !== chosen.key) {
+    setInsightsKey(chosen.key);
+  } else if (isInsights && insightsKey === null && !isReading && repositories.length > 0) {
+    const newest = rows.toSorted(
+      (left, right) => Date.parse(right.run.createdAt) - Date.parse(left.run.createdAt),
+    )[0]?.repositoryKey;
+    setInsightsKey(
+      repositories.some((entry) => entry.key === insightsChoice.repositoryKey)
+        ? insightsChoice.repositoryKey
+        : (newest ?? repositories[0]!.key),
+    );
+  }
+  const insightsOf = chosen ?? repositories.find((entry) => entry.key === insightsKey) ?? null;
+  const isInsightsGone =
+    isInsights && insightsKey !== null && insightsOf === null && !isPending && !isReading;
+  const pickedProject = isInsights ? insightsOf : chosen;
+  const pickProject = (key: string | null) => {
+    if (isInsights && key !== null) {
+      setInsightsKey(key);
+      setInsightsChoice({ ...insightsChoice, repositoryKey: key });
+    }
+    onProjectChange(key);
+  };
+  const hasInsights =
+    isInsights || environments.some(({ capabilities }) => capabilities.ciInsights === true);
+
   const lastRunAt = new Map<string, Map<string, string>>();
   for (const { repositoryKey, run } of pastRows) {
     const ofRepository = lastRunAt.get(repositoryKey) ?? new Map<string, string>();
@@ -285,7 +404,7 @@ export function CiView({
     }
   }
 
-  const activeTab = TABS.find((tab) => tab.filter === filter) ?? TABS[0];
+  const activeTab = TABS.find((entry) => entry.filter === filter) ?? TABS[0];
   // Every computer or every repository failed, so the page says so itself.
   const isUnavailable =
     rows.length === 0 &&
@@ -340,8 +459,38 @@ export function CiView({
         </Empty>
       );
     }
-    if (rows.length === 0 && (isPending || results.some((result) => result.isLoading))) {
-      return <CiRunListSkeleton />;
+    if (isInsightsGone) return <CiEmpty text="The computer with this project isn't connected." />;
+    if (isInsights && (insightsOf !== null || isPending || isReading)) {
+      return insightsOf === null ? (
+        <CiInsightsSkeleton since={null} />
+      ) : (
+        <CiInsights
+          key={insightsOf.key}
+          repository={insightsOf}
+          span={insightsChoice.span}
+          onOpenRun={(runId) => openRun(insightsOf.key, runId)}
+        />
+      );
+    }
+    if (
+      rows.length === 0 &&
+      (taken === null || isPending || results.some((result) => result.isLoading))
+    ) {
+      return (
+        <>
+          {hasOverview ? (
+            <CiWorkflowOverviewSkeleton
+              lines={
+                shape.lines.filter(
+                  ({ repositoryKey }) => (project ?? repositoryKey) === repositoryKey,
+                ).length
+              }
+              hasMore={shape.hasMoreLines && project === null}
+            />
+          ) : null}
+          <CiRunListSkeleton />
+        </>
+      );
     }
     if (repositories.length === 0) {
       return <CiEmpty text="Add a project with a hosted repository to see its runs." />;
@@ -366,15 +515,19 @@ export function CiView({
             : null
         }
       >
-        {isOverviewPending ? (
-          <CiWorkflowOverviewSkeleton />
+        {drawn.isOverviewPending ? (
+          <CiWorkflowOverviewSkeleton
+            lines={rememberedLines.length}
+            hasMore={shape.hasMoreLines && project === null}
+          />
         ) : tracks.length > 0 ? (
           <CiWorkflowOverview
             tracks={tracks}
             repositoryLabels={labels}
             showsRepository={shown.length > 1}
             canStart={(key) =>
-              results[shown.findIndex((entry) => entry.key === key)]?.data?.access.canWrite === true
+              drawn.lists[drawn.shown.findIndex((entry) => entry.key === key)]?.data?.access
+                .canWrite === true
             }
             showsAll={showsAllTracks}
             onShowsAllChange={setShowsAllTracks}
@@ -396,6 +549,7 @@ export function CiView({
           variant="outline"
           size="sm"
           data-testid="ci-start-open"
+          disabled={!isStartKnown && !isInsights}
           onClick={() => openStart(null)}
         >
           <PlayIcon className="size-3.5" />
@@ -427,50 +581,85 @@ export function CiView({
           >
             {/* On a phone the strip above has the name and the controls. */}
             {isMobile ? null : (
-              <div className="flex items-center gap-2">
+              <div className="flex min-h-8 items-center gap-2 sm:min-h-7">
                 <h1 className="min-w-0 flex-1 text-lg font-medium tracking-tight">CI</h1>
                 {controls}
               </div>
             )}
 
             {environments.length > 0 ? (
-              <div
-                role="tablist"
-                aria-label="Runs"
-                className="mt-5 flex items-end gap-5 border-b border-border max-[340px]:gap-1.5! phone:mt-0 phone:gap-3 [&>button]:whitespace-nowrap"
-              >
-                {TABS.map((tab) => (
-                  <PageTabButton
-                    key={tab.filter}
-                    label={tab.label}
-                    active={filter === tab.filter}
-                    panelId={LIST_PANEL_ID}
-                    onClick={() => onFilterChange(tab.filter)}
-                  />
-                ))}
+              <div className="@container mt-5 phone:mt-0">
+                <div
+                  role="tablist"
+                  aria-label="CI"
+                  className="flex items-end gap-5 border-b border-border @max-sm:gap-3 [&>button]:whitespace-nowrap"
+                >
+                  {TABS.map((entry) => (
+                    <PageTabButton
+                      key={entry.filter}
+                      label={entry.label}
+                      {...("narrowLabel" in entry ? { narrowLabel: entry.narrowLabel } : {})}
+                      active={tab === entry.filter}
+                      panelId={LIST_PANEL_ID}
+                      onClick={() => onTabChange(entry.filter)}
+                    />
+                  ))}
+                  {hasInsights ? (
+                    <PageTabButton
+                      label={INSIGHTS_LABEL}
+                      active={isInsights}
+                      panelId={LIST_PANEL_ID}
+                      onClick={() => onTabChange("insights")}
+                    />
+                  ) : null}
+                </div>
               </div>
             ) : null}
-            {repositories.length > 1 ? (
-              <Select
-                value={chosen?.key ?? ALL_PROJECTS}
-                onValueChange={(value) => onProjectChange(value === ALL_PROJECTS ? null : value)}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="mt-4 w-auto max-w-full min-w-0 self-start"
-                  aria-label="Project"
-                >
-                  <SelectValue>{chosen ? labels.get(chosen.key) : "All projects"}</SelectValue>
-                </SelectTrigger>
-                <SelectPopup alignItemWithTrigger={false}>
-                  <SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
-                  {repositories.map((entry) => (
-                    <SelectItem key={entry.key} value={entry.key}>
-                      {labels.get(entry.key)}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
+            {repositories.length > 1 || (isPending && shape.hasProjects) || isInsights ? (
+              <div className="mt-4 flex min-h-8 items-center gap-2 sm:min-h-7">
+                {isInsightsGone ||
+                (repositories.length > 1 && !(isInsights && pickedProject === null)) ? (
+                  <Select
+                    value={pickedProject?.key ?? ALL_PROJECTS}
+                    onValueChange={(value) => pickProject(value === ALL_PROJECTS ? null : value)}
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      className="w-auto max-w-full min-w-0"
+                      aria-label="Project"
+                    >
+                      <SelectValue>
+                        {pickedProject
+                          ? labels.get(pickedProject.key)
+                          : isInsights
+                            ? "Choose a project"
+                            : "All projects"}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      {isInsights ? null : (
+                        <SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
+                      )}
+                      {repositories.map((entry) => (
+                        <SelectItem key={entry.key} value={entry.key}>
+                          {labels.get(entry.key)}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                ) : shape.hasProjects && (isPending || isReading) ? (
+                  <Skeleton
+                    className="h-8 w-28 rounded-lg sm:h-7"
+                    data-testid="ci-project-skeleton"
+                  />
+                ) : null}
+                {isInsights ? (
+                  <CiInsightSpanControl
+                    span={insightsChoice.span}
+                    onSpanChange={(span) => setInsightsChoice({ ...insightsChoice, span })}
+                  />
+                ) : null}
+              </div>
             ) : null}
 
             {startedName === null ? null : (
@@ -502,7 +691,10 @@ export function CiView({
               id={LIST_PANEL_ID}
               role="tabpanel"
               className="flex flex-1 flex-col"
-              aria-labelledby={pageTabId(LIST_PANEL_ID, activeTab.label)}
+              aria-labelledby={pageTabId(
+                LIST_PANEL_ID,
+                isInsights ? INSIGHTS_LABEL : activeTab.label,
+              )}
             >
               {body}
             </div>
@@ -559,6 +751,7 @@ export function CiView({
                 justStarted={selection.runId === startedRunId}
                 autoFocusTitle={selection.runId === pressedRunId}
                 change={openChange}
+                isChangePending={openChange === null && isHeld}
                 onSelectRun={(runId) => openRun(selectionKey!, runId)}
                 onClose={closeDetail}
               />

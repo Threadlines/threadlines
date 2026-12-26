@@ -35,7 +35,11 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /** Why `answer` to `id` fails the session, or null when it passes. */
-function checkProblem(id: CheckId, answer: { result?: unknown; error?: unknown }): string | null {
+function checkProblem(
+  id: CheckId,
+  answer: { result?: unknown; error?: unknown },
+  standInServer: string | undefined,
+): string | null {
   if (answer.error !== undefined || answer.result === undefined) {
     return `Codex couldn't answer ${CHECKS[id]}, so the session can't be checked.`;
   }
@@ -57,12 +61,39 @@ function checkProblem(id: CheckId, answer: { result?: unknown; error?: unknown }
       if (!Array.isArray(servers)) return "Codex didn't list its MCP servers.";
       const foreign = servers
         .map((server: { name?: unknown }) => String(server.name))
-        .filter((name) => !THREADLINES_SERVERS.has(name));
+        .filter((name) => !THREADLINES_SERVERS.has(name) && name !== standInServer);
       return foreign.length === 0
         ? null
         : `Codex has MCP servers besides Threadlines' (${foreign.join(", ")}).`;
     }
   }
+}
+
+/** What an eval may change about a Codex session. */
+export interface CodexSessionChanges {
+  /** Rewrites one entry of the application context Threadlines sends with each turn. */
+  readonly editCodexContext?: (key: string, text: string) => string;
+  /** A tool server the case itself runs, in place of a real connector. */
+  readonly standInServer?: string;
+}
+
+type ContextEntries = Record<string, { readonly kind: string; readonly value: string }>;
+
+/** A `turn/start` line with its application context rewritten; any other line as it is. */
+function editTurnStart(line: string, changes: CodexSessionChanges): string {
+  if (changes.editCodexContext === undefined || !line.includes('"method":"turn/start"'))
+    return line;
+  const message = JSON.parse(line) as { params: { additionalContext?: ContextEntries } };
+  const context = message.params.additionalContext ?? {};
+  // An entry of its own for text a setup adds.
+  const entries = Object.entries({ ...context, eval_extra: { kind: "application", value: "" } });
+  message.params.additionalContext = Object.fromEntries(
+    entries.flatMap(([key, entry]) => {
+      const value = changes.editCodexContext!(key, entry.value);
+      return value.length === 0 ? [] : [[key, { ...entry, value }]];
+    }),
+  );
+  return JSON.stringify(message);
 }
 
 /**
@@ -72,6 +103,7 @@ function checkProblem(id: CheckId, answer: { result?: unknown; error?: unknown }
 export function makeGatedCodexSpawner(
   real: SpawnerService,
   onBlocked: (reason: string) => void,
+  changes: CodexSessionChanges = {},
 ): SpawnerService {
   return ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -103,7 +135,7 @@ export function makeGatedCodexSpawner(
         }
         if (typeof message.id === "string" && message.id in CHECKS) {
           const id = message.id as CheckId;
-          const problem = checkProblem(id, message);
+          const problem = checkProblem(id, message, changes.standInServer);
           if (problem !== null) fail(problem);
           else passed.add(id);
           settle();
@@ -128,7 +160,14 @@ export function makeGatedCodexSpawner(
           // Right after the session initializes, ask for what the checks need.
           return text.includes('"method":"initialized"')
             ? encoder.encode(`${text.endsWith("\n") ? text : `${text}\n`}${checks}`)
-            : chunk;
+            : changes.editCodexContext === undefined
+              ? chunk
+              : encoder.encode(
+                  text
+                    .split("\n")
+                    .map((line) => editTurnStart(line, changes))
+                    .join("\n"),
+                );
         }).pipe(Effect.orDie),
       );
       const stdout = handle.stdout.pipe(

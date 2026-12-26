@@ -32,6 +32,10 @@ Forgejo and Codeberg came after, each behind the same provider interface.
 7. Get told when main or a release fails: a phone alert (the phone's existing "failed"
    switch), a notice in the app, a system notification while nobody is looking, and a
    dot on the CI button until it is seen or fixed.
+8. See how long CI takes and what fails, in the Insights tab: for each workflow and stage
+   the typical time, the slowest tenth, how many runs passed on the first try and the time
+   per day, over 7 or 30 days, against the days before. Below that the slowest jobs and the
+   jobs that fail most, each a press away from the latest run it failed in.
 
 ## Facts checked against GitHub
 
@@ -119,10 +123,12 @@ provider stops at the time asked for.
 - `CiService.ts`: resolves a project to its remote (as PullRequestService does),
   short shared caches, and the calls behind the RPCs.
 - `CiFailureAlerts.ts`, `CiFailureStore.ts`, `ciFailureRules.ts`: failures, below.
+- `CiInsights.ts`, `CiHistoryStore.ts`, `ciInsightRules.ts`: the Insights tab, below.
 
 RPCs: `ci.repositories`, `ci.runs`, `ci.run`, `ci.jobLog`, `ci.workflows`, `ci.refs`,
-`ci.dispatch`, `ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`. Capability `ci` on
-the environment descriptor, so clients skip older servers. A server from before `ci.refs`
+`ci.dispatch`, `ci.runAction`, `ci.subscribeAlerts`, `ci.updateAlerts`, `ci.insights`,
+`ci.insightJobs`. Capabilities `ci` and `ciInsights` on the environment descriptor, so
+clients skip older servers. A server from before `ci.refs`
 refuses that one call, and the form then takes a typed branch.
 
 Which repository a call reaches:
@@ -197,6 +203,13 @@ The numbers below are GitHub's. Another host's are the same share of its own all
   of them on the first look), and a second list of failures when the first one is full. The
   interval stretches past 15 repositories, so turning one more on always works.
 
+- Insights read nothing until the tab is open. The first look at a busy repository takes about
+  30 requests in three parts (measured: 1,800 runs in 21 s, the first numbers after 5 s).
+  After that a look is 2 or 3 requests, at most every 5 minutes. The jobs of a workflow are
+  one request for each run looked into, 28 at most, and are read once.
+- Above 2,500 requests in the last hour Insights read no older runs. The page shows what is
+  kept and says from which day.
+
 ## Failure alerts
 
 - Watched by default: repositories the user administers. Others are off, so opening a
@@ -241,8 +254,46 @@ The numbers below are GitHub's. Another host's are the same share of its own all
   and the newest choice for each switch on to computers that missed them, including one that
   comes back later.
 
+## Insights
+
+- Counted on the server from runs it keeps in SQLite (migration 151), because two months of
+  runs are too many to read each time. A UTC day is written whole or not at all, with when it
+  was read. A day is read again while its runs can still change: every 5 minutes for today,
+  yesterday and days with a live run, once a day for three days after that. Then it stands,
+  except a day with a run that never ended, which is read once a day. The 5 minutes stretch
+  with the number of runs, from 500 on, so a busy repository doesn't cost more an hour.
+  62 days are kept, or as many as hold 10,000 runs.
+- Kept numbers are shown at once and only to an account that can read the repository now. A
+  first look shows nothing until the whole span is in, and says how far back it has come:
+  numbers that change with every part would be read as news.
+- A line is one workflow at one stage, split by title as the workflow lines are, because a
+  pull request's run and a release differ. The order is by the time all runs took together.
+  Quick runs that no commit started and that never fail get no line.
+- Times are from runs that passed on the first try. A failed run stops early or hangs, and a
+  re-run repeats only some jobs. "Typical" is the median, halfway between the middle two when the count is even, so one
+  stuck run doesn't move it.
+  The slowest tenth needs 10 runs, and a comparison 5 timed runs on each side.
+- "Passed first try" leaves out cancelled runs. Hosts that don't count attempts
+  (GitLab, Azure DevOps, Gitea) can't tell, so the page says "Passed" there.
+- Slowest jobs come from the last 8 runs that passed. Parts of a split job, as in
+  "Browser Test (3, 11)", are one job that takes as long as its longest part. The wait is
+  from when a job could start until a runner took it, on GitHub only.
+- What fails most comes from the last 20 runs that failed or needed a re-run. For one that
+  passed later it reads the attempt before. A job of under 30 s that fails because others did
+  is left out, and runs that failed before any job started are counted apart.
+- Only GitHub lists runs between two times, 1,000 at most, so a stretch with more is read in
+  shorter ones. A repository with more than 5,000 runs in one day gets no Insights. The other
+  hosts give the newest 1,000 (Gitea 500), and the page says from which day it counts. With
+  more than that in one day, today's numbers there are of its newest runs only.
+- The page stays on its project when the computer with it disconnects, and says so, because
+  another project's numbers look just the same. Gitea has no job times, so it gets no job lists.
+
 ## Web
 
+- Nothing on the page moves once it is there. Answers that come in one after another are
+  shown together, after 5 seconds at the latest (`useTakenTogether.ts`). The page remembers
+  what it looked like the last time, so its placeholder takes the same room, and it asks for
+  the workflows' histories along with the lists (`useCiPageShape.ts`).
 - Route `/ci` with an optional `/<host>/<owner>/<repo>/<run>` tail. List and detail side by
   side, detail over the list on a phone, as Pull Requests does.
 - Files under `apps/web/src/components/ci/`. `CiJobs` (jobs, steps, log) is shared with the

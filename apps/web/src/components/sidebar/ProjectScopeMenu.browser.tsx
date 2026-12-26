@@ -11,8 +11,8 @@ import { render } from "vitest-browser-react";
 
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import type { ProjectScopeOption } from "../Sidebar.logic";
-import type { EnvironmentScopeOption } from "./InboxViewMenu";
-import { ProjectScopeMenu } from "./ProjectScopeMenu";
+import type { EnvironmentScopeOption } from "./InboxViewButton";
+import { ProjectScopeBar } from "./ProjectScopeBar";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const PRIMARY_ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -51,13 +51,14 @@ const { options: PROJECT_OPTIONS, projectByKey: PROJECT_BY_KEY } = fakeProjects(
 ]);
 
 async function renderMenu(
-  props: Partial<Parameters<typeof ProjectScopeMenu>[0]> = {},
+  props: Partial<Parameters<typeof ProjectScopeBar>[0]> = {},
   onEnvironmentScopeChange = vi.fn(),
+  Bar = ProjectScopeBar,
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const mounted = await render(
     <QueryClientProvider client={queryClient}>
-      <ProjectScopeMenu
+      <Bar
         options={[] as ProjectScopeOption[]}
         projectByKey={new Map<string, SidebarProjectSnapshot>()}
         scopedProjectKeys={[]}
@@ -83,7 +84,7 @@ async function renderMenu(
   return { onEnvironmentScopeChange, mounted };
 }
 
-describe("ProjectScopeMenu", () => {
+describe("ProjectScopeBar", () => {
   afterEach(async () => {
     await resetTestPage();
   });
@@ -177,6 +178,52 @@ describe("ProjectScopeMenu", () => {
       await expect.element(page.getByTestId("inbox-scope-gamma")).not.toBeInTheDocument();
     } finally {
       await mounted.unmount();
+    }
+  });
+
+  it("opens the menu pressed before its code is in, and keeps the keyboard's place when it arrives", async () => {
+    const idleCallbacks: IdleRequestCallback[] = [];
+    const idle = vi
+      .spyOn(window, "requestIdleCallback")
+      .mockImplementation((callback) => idleCallbacks.push(callback));
+    // Browser mode keeps one module registry, so a query makes a bar that has
+    // not fetched its menus yet.
+    const freshBar = async (load: number) =>
+      (
+        (await import(
+          /* @vite-ignore */ `./ProjectScopeBar.tsx?load=${load}`
+        )) as typeof import("./ProjectScopeBar")
+      ).ProjectScopeBar;
+    const viewButton = page.getByTestId("inbox-view-trigger");
+    try {
+      const { mounted } = await renderMenu({}, undefined, await freshBar(1));
+      const plainButton = await viewButton.element();
+      await viewButton.click();
+      await expect.element(page.getByTestId("inbox-sort-recent")).toBeVisible();
+      expect(await viewButton.element()).not.toBe(plainButton);
+      await userEvent.keyboard("{Escape}");
+      await expect.element(page.getByTestId("inbox-sort-recent")).not.toBeInTheDocument();
+      await expect.element(viewButton).toHaveFocus();
+      await mounted.unmount();
+
+      // The keyboard's way in works early too, first row ready.
+      const { mounted: keyMounted } = await renderMenu({}, undefined, await freshBar(3));
+      ((await page.getByTestId("inbox-scope-trigger").element()) as HTMLButtonElement).focus();
+      await userEvent.keyboard("{ArrowDown}");
+      await expect.element(page.getByTestId("inbox-scope-all")).toHaveFocus();
+      await keyMounted.unmount();
+
+      // Nobody pressed: the code comes on its own and nothing opens.
+      const { mounted: idleMounted } = await renderMenu({}, undefined, await freshBar(2));
+      const idleButton = await viewButton.element();
+      (idleButton as HTMLButtonElement).focus();
+      for (const callback of idleCallbacks) callback({ didTimeout: true, timeRemaining: () => 0 });
+      await expect.poll(() => viewButton.element()).not.toBe(idleButton);
+      await expect.element(viewButton).toHaveFocus();
+      expect(document.querySelector("[role='menu']")).toBeNull();
+      await idleMounted.unmount();
+    } finally {
+      idle.mockRestore();
     }
   });
 });

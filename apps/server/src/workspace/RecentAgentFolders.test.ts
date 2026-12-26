@@ -73,10 +73,21 @@ it.layer(NodeServices.layer)("RecentAgentFolders", (it) => {
       );
       codex(worktree, "2026-12-20T13:00:00.000Z");
       claude(notes, "2026-12-20T11:00:00.000Z");
+      // Jujutsu's extra workspaces say it in a file of their own.
+      const lab = folder("code", "lab");
+      folder("code", "lab", ".jj", "repo");
+      const workspace = folder("trees", "lab-fix");
+      folder("trees", "lab-fix", ".jj");
+      NodeFs.writeFileSync(
+        NodePath.join(workspace, ".jj", "repo"),
+        NodePath.join(lab, ".jj", "repo"),
+      );
+      claude(workspace, "2026-12-20T08:00:00.000Z");
 
       assert.deepEqual(yield* listRecentAgentFolders(input), [
         { path: shop, agent: "codex", lastUsedAt: "2026-12-20T13:00:00.000Z" },
         { path: notes, agent: "claudeAgent", lastUsedAt: "2026-12-20T11:00:00.000Z" },
+        { path: lab, agent: "claudeAgent", lastUsedAt: "2026-12-20T08:00:00.000Z" },
       ]);
     }).pipe(Effect.scoped),
   );

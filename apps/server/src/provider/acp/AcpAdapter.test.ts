@@ -1911,6 +1911,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           model: entry.model,
           totals: entry.totals,
           costUsd: Number(entry.costUsd?.toFixed(6)),
+          cwd: entry.cwd,
         })),
         [0.01, 0.015].map((costUsd) => ({
           model: "default",
@@ -1922,6 +1923,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
             reasoningTokens: 5,
           },
           costUsd,
+          cwd: process.cwd(),
         })),
       );
       assert.notEqual(turns[0]?.turnId, turns[1]?.turnId);

@@ -1277,6 +1277,11 @@ function deriveActivityBackgroundRunsCore(input: {
     if (activity.kind !== "task.started" && activity.kind !== "task.progress") {
       continue;
     }
+    // Codex checking whether a command is safe to approve: a step of the
+    // turn, not something left running.
+    if (asBackgroundRunString(payload.taskType) === "approval-review") {
+      continue;
+    }
     if (cardedWorkflowTaskIds.has(taskId)) {
       countedCardedTaskIds.add(taskId);
       continue;

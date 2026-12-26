@@ -15,5 +15,5 @@
       "~/*": ["./src/*"]
     }
   },
-  "include": ["src", "vite.config.ts", "releaseNotesPlugin.ts", "test"]
+  "include": ["src", "vite.config.ts", "reactCompilerCache.ts", "releaseNotesPlugin.ts", "test"]
 }

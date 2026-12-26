@@ -1,9 +1,6 @@
 import {
-  ProviderDriverKind,
   USAGE_MAX_WINDOW_DAYS,
   USAGE_WINDOW_DAY_OPTIONS,
-  type ProviderInstanceId,
-  type ServerProvider,
   type UsageProviderKind,
   type UsageSource,
   type UsageWindowDays,
@@ -12,16 +9,18 @@ import {
   enumerateDays,
   formatDayShort,
   formatPercent,
-  formatTokens,
   formatTokensCompact,
   formatUsd,
   windowStartDay,
 } from "@threadlines/shared/usageFormat";
 import {
+  NO_PROJECT_KEY,
+  sumProjectPeriods,
   sumUsagePeriods,
   type CostQuality,
   type DailyTotals,
   type HourlyTotals,
+  type MergedProjectUsage,
   type MergedUsage,
   type ModelTotals,
   type PeriodTotals,
@@ -30,11 +29,6 @@ import {
 } from "@threadlines/shared/usageMerge";
 
 import type { UsageEnvironmentReport } from "~/lib/usageReactQuery";
-import {
-  deriveProviderAccountUsagePresentationForProvider,
-  type ProviderAccountUsageNotice,
-} from "~/lib/providerUsage";
-import { formatProviderDriverKindLabel } from "~/providerModels";
 
 /** Product names, as the providers write them. */
 export const USAGE_PROVIDER_LABELS: Record<UsageProviderKind, string> = {
@@ -43,18 +37,6 @@ export const USAGE_PROVIDER_LABELS: Record<UsageProviderKind, string> = {
   grok: "Grok",
   pi: "Pi",
   muse: "Muse Code",
-  opencode: "OpenCode",
-  fx: "fx",
-  antigravity: "Antigravity",
-};
-
-/** For the narrow columns where the product name would not fit. */
-export const USAGE_PROVIDER_SHORT_LABELS: Record<UsageProviderKind, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  grok: "Grok",
-  pi: "Pi",
-  muse: "Muse",
   opencode: "OpenCode",
   fx: "fx",
   antigravity: "Antigravity",
@@ -92,16 +74,11 @@ export const USAGE_PROVIDER_READING_ORDER: readonly UsageProviderKind[] = [
 ];
 
 /**
- * The providers the loading rows stand in for: the two nearly everyone has.
- * A row per provider would flash an empty Grok row for everyone without it.
+ * The series colors from `index.css`, for models and projects, in stacking
+ * order. The order is what the color-vision check validated, so bars stack in
+ * slot order.
  */
-export const USAGE_PROVIDER_SKELETON_ORDER: readonly UsageProviderKind[] = ["claude", "codex"];
-
-/**
- * The per-model series colors from `index.css`, in stacking order. The order
- * is what the color-vision check validated, so bars stack in slot order.
- */
-const USAGE_MODEL_COLORS = [
+const USAGE_SERIES_COLORS = [
   "var(--usage-model-1)",
   "var(--usage-model-2)",
   "var(--usage-model-3)",
@@ -110,10 +87,10 @@ const USAGE_MODEL_COLORS = [
   "var(--usage-model-6)",
 ] as const;
 
-export const USAGE_OTHER_MODEL_COLOR = "var(--usage-model-other)";
+const USAGE_OTHER_COLOR = "var(--usage-model-other)";
 
-/** Series key for the models past the palette, folded into one gray band. */
-const OTHER_MODELS_KEY = "other";
+/** Series key for what is past the palette, folded into one gray band. */
+const OTHER_SERIES_KEY = "other";
 
 /**
  * Which palette slot each model owns.
@@ -130,7 +107,7 @@ export function assignUsageModelSlots(models: readonly ModelTotals[]): ReadonlyM
   if (claudeLead) slots.set(claudeLead.key, 0);
   let next = claudeLead ? 1 : 0;
   for (const model of ranked) {
-    if (next >= USAGE_MODEL_COLORS.length) break;
+    if (next >= USAGE_SERIES_COLORS.length) break;
     if (slots.has(model.key)) continue;
     slots.set(model.key, next);
     next += 1;
@@ -138,9 +115,9 @@ export function assignUsageModelSlots(models: readonly ModelTotals[]): ReadonlyM
   return slots;
 }
 
-export function usageModelColor(slots: ReadonlyMap<string, number>, key: string): string {
+function usageSeriesColor(slots: ReadonlyMap<string, number>, key: string): string {
   const slot = slots.get(key);
-  return slot === undefined ? USAGE_OTHER_MODEL_COLOR : (USAGE_MODEL_COLORS[slot] ?? "");
+  return slot === undefined ? USAGE_OTHER_COLOR : (USAGE_SERIES_COLORS[slot] ?? "");
 }
 
 /** Placeholder models (`<synthetic>` among them) carry neither tokens nor cost. */
@@ -149,8 +126,50 @@ export function visibleUsageModels(breakdown: UsageBreakdown): readonly ModelTot
 }
 
 /* -------------------------------------------------------------------------- */
-/* Token kinds                                                                */
+/* Measures and token kinds                                                   */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * What the page counts. "new" leaves out cache reads: the agent re-reading its
+ * own context each turn, which usually dwarfs everything else.
+ */
+export type UsageMetric = "tokens" | "new" | "cost";
+
+export const USAGE_METRICS: readonly UsageMetric[] = ["tokens", "new", "cost"];
+
+export const USAGE_METRIC_LABELS: Record<UsageMetric, string> = {
+  tokens: "All tokens",
+  new: "New tokens",
+  cost: "API cost",
+};
+
+export function usageMetricValue(tally: UsageTally | undefined, metric: UsageMetric): number {
+  if (!tally) return 0;
+  if (metric === "cost") return tally.costUsd;
+  return metric === "new" ? tally.totalTokens - tally.cachedInputTokens : tally.totalTokens;
+}
+
+const WHOLE_DOLLARS = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 0,
+});
+
+/** Cents stop saying anything once a figure is in the hundreds. */
+export function formatUsageCost(value: number): string {
+  return value >= 100 ? WHOLE_DOLLARS.format(value) : formatUsd(value);
+}
+
+export function formatUsageMetric(value: number, metric: UsageMetric): string {
+  return metric === "cost" ? formatUsageCost(value) : formatTokensCompact(value);
+}
+
+/** One decimal under ten percent, where whole numbers would blur small shares together. */
+export function formatUsageShare(share: number): string {
+  return formatPercent(share, share > 0 && share < 0.1 ? 1 : 0);
+}
+
+export const USAGE_COST_FOOTNOTE = "* At API list prices, not what you paid.";
 
 export type UsageTokenKind = "output" | "fresh" | "writes" | "reads";
 
@@ -185,55 +204,12 @@ const USAGE_TOKEN_KINDS: readonly UsageTokenKindSpec[] = [
   },
 ];
 
-export interface UsageTokenMixRow {
-  readonly kind: UsageTokenKind;
-  readonly label: string;
-  readonly hint: string | null;
-  readonly tokens: number;
-  readonly share: number;
-  readonly color: string;
-}
-
-/**
- * The hero's reading order, largest first in practice: cache reads are the
- * agent re-reading its own context each turn and usually dwarf the rest.
- */
-export const USAGE_TOKEN_MIX_ORDER: readonly UsageTokenKind[] = [
-  "reads",
-  "writes",
-  "fresh",
-  "output",
-];
-
 export const USAGE_TOKEN_KIND_LABELS: Record<UsageTokenKind, string> = {
   output: "Output",
   fresh: "Fresh input",
   writes: "Cache writes",
   reads: "Cache reads",
 };
-
-export function buildUsageTokenMix(merged: UsageBreakdown): readonly UsageTokenMixRow[] {
-  return USAGE_TOKEN_MIX_ORDER.flatMap((kind) => {
-    const spec = USAGE_TOKEN_KINDS.find((entry) => entry.kind === kind);
-    if (!spec) return [];
-    const tokens = spec.read(merged);
-    return [
-      {
-        kind,
-        label: USAGE_TOKEN_KIND_LABELS[kind],
-        hint:
-          kind === "reads"
-            ? "re-read from cache"
-            : kind === "output" && merged.reasoningTokens > 0
-              ? `${formatTokensCompact(merged.reasoningTokens)} reasoning`
-              : null,
-        tokens,
-        share: merged.totalTokens === 0 ? 0 : tokens / merged.totalTokens,
-        color: spec.color,
-      },
-    ];
-  });
-}
 
 /* -------------------------------------------------------------------------- */
 /* Windows and periods                                                        */
@@ -255,36 +231,37 @@ const USAGE_WINDOW_HOURS = 24;
 const HOUR_MS = 60 * 60 * 1000;
 
 /** Start of the hour holding `timestampMs`, the same boundaries the server buckets on. */
-export function hourStartOf(timestampMs: number): number {
+function hourStartOf(timestampMs: number): number {
   return Math.floor(timestampMs / HOUR_MS) * HOUR_MS;
 }
 
 /** The words a unit brings to every label on the page. */
 const USAGE_UNIT_WORDS = {
   day: {
-    periodic: "Daily",
+    one: "day",
     plural: "days",
     listTitle: "Days",
-    busiest: "Busiest day",
     current: "Today",
-    currentSoFar: "Today so far",
-    anAverage: "an average day",
+    currentSoFar: "today so far",
     yourAverage: "your daily average",
   },
   hour: {
-    periodic: "Hourly",
+    one: "hour",
     plural: "hours",
     listTitle: "Hours",
-    busiest: "Busiest hour",
     current: "This hour",
-    currentSoFar: "This hour so far",
-    anAverage: "an average hour",
+    currentSoFar: "this hour so far",
     yourAverage: "your hourly average",
   },
 } as const satisfies Record<UsagePeriodUnit, Record<string, string>>;
 
 export function usageListTitle(unit: UsagePeriodUnit): string {
   return USAGE_UNIT_WORDS[unit].listTitle;
+}
+
+/** "Last 24 hours" or "Last 30 days", for the panel that shows the window. */
+export function usageWindowTitle(window: UsagePageWindow): string {
+  return window === "24h" ? "Last 24 hours" : `Last ${window} days`;
 }
 
 /** One day or one hour of the window, present whether or not it had usage. */
@@ -311,8 +288,12 @@ export interface UsageWindowView {
   readonly breakdown: UsageBreakdown;
   readonly rangeLabel: string;
   readonly previous:
-    | { readonly totalTokens: number; readonly rangeLabel: string }
+    | { readonly totals: UsageTally; readonly rangeLabel: string }
     | { readonly unavailable: string };
+  /** What reading from cache saved at API prices. Hours don't record it. */
+  readonly cacheSavingsUsd: number | null;
+  /** The part of the responses that had no known price. Hours don't record it. */
+  readonly unpricedShare: number | null;
 }
 
 /** A day window, narrowed from the scan by {@link deriveUsageWindow}. */
@@ -329,9 +310,9 @@ export function buildDayWindowView(input: {
   const days = enumerateDays(input.sinceDay, input.untilDay);
   const previousUntil = windowStartDay(input.sinceDay, 2);
   const previousSince = windowStartDay(previousUntil, days.length);
-  const previousTotal = input.scanDaily
-    .filter((entry) => entry.day >= previousSince && entry.day <= previousUntil)
-    .reduce((sum, entry) => sum + entry.totalTokens, 0);
+  const previous = sumUsagePeriods(
+    input.scanDaily.filter((entry) => entry.day >= previousSince && entry.day <= previousUntil),
+  );
 
   return {
     unit: "day",
@@ -348,13 +329,15 @@ export function buildDayWindowView(input: {
     // nothing to compare against and says so rather than using a partial one.
     previous:
       previousSince < input.scanSinceDay
-        ? { unavailable: `Usage reaches back ${USAGE_MAX_WINDOW_DAYS} days` }
-        : previousTotal === 0
+        ? { unavailable: `Activity scans go back ${USAGE_MAX_WINDOW_DAYS} days` }
+        : previous.records === 0
           ? { unavailable: `No activity in the ${days.length} days before` }
           : {
-              totalTokens: previousTotal,
+              totals: previous,
               rangeLabel: formatUsageDateRange(previousSince, previousUntil),
             },
+    cacheSavingsUsd: input.merged.costQuality.cacheSavingsUsd,
+    unpricedShare: input.merged.costQuality.unpricedShare,
   };
 }
 
@@ -381,7 +364,7 @@ const formatHourRangeStart = hourFormatter({ month: "short", day: "numeric" });
 /**
  * The last 24 hours, ending with the hour that holds `anchorMs`. Labels are in
  * the viewer's own time zone; the hours themselves are absolute, so every
- * machine's usage lines up whatever its zone.
+ * computer's usage lines up whatever its zone.
  */
 export function buildHourWindowView(input: {
   readonly hourly: readonly HourlyTotals[];
@@ -398,10 +381,13 @@ export function buildHourWindowView(input: {
     const entry = byHour.get(hour);
     return entry ? [entry] : [];
   });
-  const previousTotal = input.hourly
-    .filter((entry) => entry.hourStartMs < firstHour)
-    .filter((entry) => entry.hourStartMs >= firstHour - USAGE_WINDOW_HOURS * HOUR_MS)
-    .reduce((sum, entry) => sum + entry.totalTokens, 0);
+  const previous = sumUsagePeriods(
+    input.hourly.filter(
+      (entry) =>
+        entry.hourStartMs < firstHour &&
+        entry.hourStartMs >= firstHour - USAGE_WINDOW_HOURS * HOUR_MS,
+    ),
+  );
 
   return {
     unit: "hour",
@@ -415,75 +401,93 @@ export function buildHourWindowView(input: {
     breakdown: sumUsagePeriods(inWindow),
     rangeLabel: `${formatHourRangeStart(firstHour)} to now`,
     previous:
-      previousTotal === 0
+      previous.records === 0
         ? { unavailable: `No activity in the ${USAGE_WINDOW_HOURS} hours before` }
-        : { totalTokens: previousTotal, rangeLabel: `the ${USAGE_WINDOW_HOURS} hours before` },
+        : { totals: previous, rangeLabel: `the ${USAGE_WINDOW_HOURS} hours before` },
+    cacheSavingsUsd: null,
+    unpricedShare: null,
   };
 }
 
 /**
- * One line naming the machines whose server predates hourly usage, for the
+ * One line naming the computers whose server predates hourly usage, for the
  * 24h window only: their days count, but their hours would silently read as
  * zero without it.
  */
 export function formatHourlyMissingNote(labels: readonly string[]): string | null {
   if (labels.length === 0) return null;
   const one = labels.length === 1;
-  return `${labels.join(", ")} ${one ? "runs" : "run"} an older Threadlines, so ${
+  return `${formatNames(labels)} ${one ? "runs" : "run"} an older version of Threadlines, so ${
     one ? "its" : "their"
-  } last 24 hours are not counted here.`;
+  } 24h usage isn't counted here.`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Projects                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export const USAGE_PROJECTS_UNAVAILABLE =
+  "No computer reported usage by project. Update Threadlines if it's out of date.";
+
+/** The split by project, with each project named and given its color. */
+export interface UsageProjects {
+  readonly merged: MergedProjectUsage;
+  readonly labels: ReadonlyMap<string, string>;
+  readonly slots: ReadonlyMap<string, number>;
+}
+
+const USAGE_NO_PROJECT_LABEL = "Other folders";
+
+function usageProjectLabel(projects: UsageProjects, key: string): string {
+  return key === NO_PROJECT_KEY ? USAGE_NO_PROJECT_LABEL : (projects.labels.get(key) ?? key);
+}
+
+/**
+ * Which color each project owns, by its rank over the whole scan: like the
+ * models, a project keeps its color when the window changes.
+ */
+export function assignUsageProjectSlots(merged: MergedProjectUsage): ReadonlyMap<string, number> {
+  return new Map(
+    sumProjectPeriods(merged, merged.byPeriod.keys())
+      .filter((project) => project.key !== NO_PROJECT_KEY)
+      .slice(0, USAGE_SERIES_COLORS.length)
+      .map((project, slot) => [project.key, slot]),
+  );
 }
 
 /* -------------------------------------------------------------------------- */
 /* Chart                                                                      */
 /* -------------------------------------------------------------------------- */
 
-export type UsageChartGroup = "models" | "providers" | "kinds";
+export type UsageChartGroup = "models" | "projects" | "providers" | "kinds";
 
-export const USAGE_CHART_GROUPS: readonly UsageChartGroup[] = ["models", "providers", "kinds"];
+export const USAGE_CHART_GROUPS: readonly UsageChartGroup[] = [
+  "models",
+  "projects",
+  "providers",
+  "kinds",
+];
 
 export const USAGE_CHART_GROUP_LABELS: Record<UsageChartGroup, string> = {
-  models: "By model",
-  providers: "By provider",
-  kinds: "By token type",
-};
-
-export type UsageChartMetric = "tokens" | "cost";
-
-export const USAGE_CHART_METRICS: readonly UsageChartMetric[] = ["tokens", "cost"];
-
-export const USAGE_CHART_METRIC_LABELS: Record<UsageChartMetric, string> = {
-  tokens: "Tokens",
-  cost: "Cost",
+  models: "Models",
+  projects: "Projects",
+  providers: "Agents",
+  kinds: "Token types",
 };
 
 /**
- * Whether a split can be drawn in a measure. Buckets carry one cost figure for
- * all their tokens, so cost cannot be divided by token kind, and cache reads
- * cannot be taken out of it.
+ * Whether a split can be drawn in a measure. Usage carries one cost figure for
+ * all its tokens, so cost cannot be divided by token type.
  */
 export function usageChartGroupSupportsMetric(
   group: UsageChartGroup,
-  metric: UsageChartMetric,
+  metric: UsageMetric,
 ): boolean {
   return !(group === "kinds" && metric === "cost");
 }
 
-export function usageChartTitle(
-  unit: UsagePeriodUnit,
-  metric: UsageChartMetric,
-  includeCacheReads: boolean,
-): string {
-  const periodic = USAGE_UNIT_WORDS[unit].periodic;
-  if (metric === "cost") return `${periodic} API-equivalent cost`;
-  return includeCacheReads ? `${periodic} tokens` : `${periodic} tokens, without cache reads`;
-}
-
-interface UsageChartSeriesSpec {
-  readonly key: string;
-  readonly label: string;
-  readonly color: string;
-  readonly value: (period: PeriodTotals) => number;
+interface UsageChartSeriesSpec extends UsageChartSeries {
+  readonly value: (period: UsagePeriod) => number;
 }
 
 export interface UsageChartSeries {
@@ -502,7 +506,7 @@ export interface UsageChartGridline {
 export interface UsageChartSegment {
   readonly key: string;
   readonly color: string;
-  /** Share of the column's own height. */
+  /** Share of the column's own height, or of its row in the list. */
   readonly percent: number;
 }
 
@@ -519,6 +523,9 @@ export interface UsageChartColumn {
   readonly key: string;
   /** For the hover card, with "today so far" or "this hour so far" when current. */
   readonly label: string;
+  /** For the list under the chart: "Today" or "This hour" when current. */
+  readonly listLabel: string;
+  readonly value: number;
   /** Bar height as a share of the plot. */
   readonly heightPercent: number;
   /** Bottom first, in series order, zeros dropped. */
@@ -542,74 +549,102 @@ export interface UsageBarChart {
 
 const GRIDLINE_COUNT = 4;
 
-function tallyValue(
-  tally: UsageTally | undefined,
-  metric: UsageChartMetric,
-  includeCacheReads: boolean,
-): number {
-  if (!tally) return 0;
-  if (metric === "cost") return tally.costUsd;
-  return includeCacheReads ? tally.totalTokens : tally.totalTokens - tally.cachedInputTokens;
+/**
+ * One series per item that owns a color, in color order, and one gray series
+ * for the rest.
+ */
+function coloredSeries(input: {
+  readonly items: readonly { readonly key: string; readonly label: string }[];
+  readonly slots: ReadonlyMap<string, number>;
+  readonly value: (period: UsagePeriod, key: string) => number;
+  readonly foldLabel: (folded: readonly { readonly key: string }[]) => string;
+}): readonly UsageChartSeriesSpec[] {
+  const slotOf = (key: string) => input.slots.get(key) ?? USAGE_SERIES_COLORS.length;
+  const folded = input.items.filter((item) => !input.slots.has(item.key));
+  return [
+    ...input.items
+      .filter((item) => input.slots.has(item.key))
+      .toSorted((a, b) => slotOf(a.key) - slotOf(b.key))
+      .map((item) => ({
+        key: item.key,
+        label: item.label,
+        color: usageSeriesColor(input.slots, item.key),
+        value: (period: UsagePeriod) => input.value(period, item.key),
+      })),
+    ...(folded.length === 0
+      ? []
+      : [
+          {
+            key: OTHER_SERIES_KEY,
+            label: input.foldLabel(folded),
+            color: USAGE_OTHER_COLOR,
+            value: (period: UsagePeriod) =>
+              folded.reduce((sum, item) => sum + input.value(period, item.key), 0),
+          },
+        ]),
+  ];
+}
+
+function formatMore(count: number, one: string): string {
+  return count === 1 ? `1 more ${one}` : `${count} more ${one}s`;
 }
 
 function chartSeriesSpecs(input: {
+  readonly view: UsageWindowView;
   readonly group: UsageChartGroup;
-  readonly metric: UsageChartMetric;
-  readonly includeCacheReads: boolean;
-  readonly breakdown: UsageBreakdown;
+  readonly metric: UsageMetric;
   readonly modelSlots: ReadonlyMap<string, number>;
+  readonly projects: UsageProjects | null;
 }): readonly UsageChartSeriesSpec[] {
-  const { metric, includeCacheReads } = input;
-  if (input.group === "providers") {
-    const present = new Set(input.breakdown.providers.map((entry) => entry.provider));
-    return USAGE_PROVIDER_READING_ORDER.filter((provider) => present.has(provider)).map(
-      (provider) => ({
-        key: provider,
-        label: USAGE_PROVIDER_LABELS[provider],
-        color: USAGE_PROVIDER_COLORS[provider],
-        value: (period) => tallyValue(period.byProvider.get(provider), metric, includeCacheReads),
-      }),
-    );
+  const { metric, projects } = input;
+  const { breakdown, periods } = input.view;
+  switch (input.group) {
+    case "providers": {
+      const present = new Set(breakdown.providers.map((entry) => entry.provider));
+      return USAGE_PROVIDER_READING_ORDER.filter((provider) => present.has(provider)).map(
+        (provider) => ({
+          key: provider,
+          label: USAGE_PROVIDER_LABELS[provider],
+          color: USAGE_PROVIDER_COLORS[provider],
+          value: ({ totals }) => usageMetricValue(totals?.byProvider.get(provider), metric),
+        }),
+      );
+    }
+    case "kinds":
+      return USAGE_TOKEN_KINDS.filter((spec) => metric !== "new" || spec.kind !== "reads").map(
+        (spec) => ({
+          key: spec.kind,
+          label: USAGE_TOKEN_KIND_LABELS[spec.kind],
+          color: spec.color,
+          value: ({ totals }) => (totals ? spec.read(totals) : 0),
+        }),
+      );
+    case "projects": {
+      if (projects === null) return [];
+      const keys = sumProjectPeriods(
+        projects.merged,
+        periods.map((period) => period.key),
+      ).map(({ key }) => ({ key, label: usageProjectLabel(projects, key) }));
+      return coloredSeries({
+        items: keys,
+        slots: projects.slots,
+        value: (period, key) =>
+          usageMetricValue(projects.merged.byPeriod.get(period.key)?.get(key), metric),
+        foldLabel: (folded) => {
+          const named = folded.filter((item) => item.key !== NO_PROJECT_KEY).length;
+          if (named === 0) return USAGE_NO_PROJECT_LABEL;
+          return named === folded.length ? formatMore(named, "project") : "Everything else";
+        },
+      });
+    }
+    case "models":
+      return coloredSeries({
+        items: visibleUsageModels(breakdown).map(({ key, model }) => ({ key, label: model })),
+        slots: input.modelSlots,
+        value: ({ totals }, key) => usageMetricValue(totals?.byModel.get(key), metric),
+        foldLabel: (folded) => formatMore(folded.length, "model"),
+      });
   }
-  if (input.group === "kinds") {
-    return USAGE_TOKEN_KINDS.filter((spec) => includeCacheReads || spec.kind !== "reads").map(
-      (spec) => ({
-        key: spec.kind,
-        label: USAGE_TOKEN_KIND_LABELS[spec.kind],
-        color: spec.color,
-        value: (period) => spec.read(period),
-      }),
-    );
-  }
-  const models = visibleUsageModels(input.breakdown);
-  const slotted = models
-    .filter((model) => input.modelSlots.has(model.key))
-    .sort((a, b) => (input.modelSlots.get(a.key) ?? 0) - (input.modelSlots.get(b.key) ?? 0));
-  const folded = models.filter((model) => !input.modelSlots.has(model.key));
-  const specs: UsageChartSeriesSpec[] = slotted.map((model) => ({
-    key: model.key,
-    label: model.model,
-    color: usageModelColor(input.modelSlots, model.key),
-    value: (period) => tallyValue(period.byModel.get(model.key), metric, includeCacheReads),
-  }));
-  if (folded.length > 0) {
-    specs.push({
-      key: OTHER_MODELS_KEY,
-      label: formatMoreModels(folded.length),
-      color: USAGE_OTHER_MODEL_COLOR,
-      value: (period) =>
-        folded.reduce(
-          (sum, model) =>
-            sum + tallyValue(period.byModel.get(model.key), metric, includeCacheReads),
-          0,
-        ),
-    });
-  }
-  return specs;
-}
-
-function formatMoreModels(count: number): string {
-  return count === 1 ? "1 more model" : `${count} more models`;
 }
 
 /**
@@ -620,17 +655,16 @@ function formatMoreModels(count: number): string {
 export function buildUsageBarChart(input: {
   readonly view: UsageWindowView;
   readonly group: UsageChartGroup;
-  readonly metric: UsageChartMetric;
-  readonly includeCacheReads: boolean;
+  readonly metric: UsageMetric;
   readonly modelSlots: ReadonlyMap<string, number>;
+  readonly projects: UsageProjects | null;
 }): UsageBarChart {
-  const { view } = input;
+  const { view, metric } = input;
   const words = USAGE_UNIT_WORDS[view.unit];
-  const specs = chartSeriesSpecs({ ...input, breakdown: view.breakdown });
-  const formatValue = input.metric === "cost" ? formatUsd : formatTokensCompact;
+  const specs = chartSeriesSpecs(input);
 
   const valuesByPeriod = view.periods.map((period) =>
-    specs.map((spec) => (period.totals ? Math.max(0, spec.value(period.totals)) : 0)),
+    specs.map((spec) => Math.max(0, spec.value(period))),
   );
   const totals = valuesByPeriod.map((values) => values.reduce((sum, value) => sum + value, 0));
   const activeTotals = totals.filter((total) => total > 0);
@@ -639,53 +673,44 @@ export function buildUsageBarChart(input: {
       ? 0
       : activeTotals.reduce((sum, total) => sum + total, 0) / activeTotals.length;
   const axisMax = niceAxisMax(Math.max(0, ...totals));
-  // A series that is zero across the whole window earns no legend entry.
-  const present = specs.map((_spec, index) =>
-    valuesByPeriod.some((values) => (values[index] ?? 0) > 0),
-  );
 
   return {
-    series: specs.flatMap((spec, index) =>
-      present[index] ? [{ key: spec.key, label: spec.label, color: spec.color }] : [],
-    ),
-    gridlines: axisMax === 0 ? [] : buildGridlines(axisMax, input.metric),
-    // The window always ends now, and "today" or "now" orients a reader faster
+    // A series that is zero across the whole window earns no legend entry.
+    series: specs
+      .filter((_spec, index) => valuesByPeriod.some((values) => (values[index] ?? 0) > 0))
+      .map(({ key, label, color }) => ({ key, label, color })),
+    gridlines: axisMax === 0 ? [] : buildGridlines(axisMax, metric),
+    // The window always ends now, and "Today" or "Now" orients a reader faster
     // than a date or hour they would have to check against a clock.
     axisLabels: axisTicks(view.periods).map((period, index, ticks) =>
-      index === ticks.length - 1
-        ? view.unit === "day"
-          ? "TODAY"
-          : "NOW"
-        : period.tickLabel.toUpperCase(),
+      index === ticks.length - 1 ? (view.unit === "day" ? "Today" : "Now") : period.tickLabel,
     ),
     columns: view.periods.map((period, periodIndex) => {
-      const values = valuesByPeriod[periodIndex] ?? [];
       const total = totals[periodIndex] ?? 0;
-      const indexed = specs.map((spec, index) => ({ spec, value: values[index] ?? 0 }));
+      const active = specs
+        .map((spec, index) => ({ spec, value: valuesByPeriod[periodIndex]?.[index] ?? 0 }))
+        .filter((entry) => entry.value > 0);
       return {
         key: period.key,
-        label: period.isCurrent
-          ? `${period.label} · ${words.currentSoFar.toLowerCase()}`
-          : period.label,
+        label: period.isCurrent ? `${period.label}, ${words.currentSoFar}` : period.label,
+        listLabel: period.isCurrent ? words.current : period.label,
+        value: total,
         heightPercent: axisMax === 0 ? 0 : (total / axisMax) * 100,
-        segments: indexed
-          .filter((entry) => entry.value > 0)
-          .map((entry) => ({
-            key: entry.spec.key,
-            color: entry.spec.color,
-            percent: (entry.value / total) * 100,
+        segments: active.map(({ spec, value }) => ({
+          key: spec.key,
+          color: spec.color,
+          percent: (value / total) * 100,
+        })),
+        entries: active
+          .toSorted((a, b) => b.value - a.value)
+          .map(({ spec, value }) => ({
+            key: spec.key,
+            label: spec.label,
+            color: spec.color,
+            valueLabel: formatUsageMetric(value, metric),
+            shareLabel: formatPercent(value / total, 0),
           })),
-        entries: indexed
-          .filter((entry) => entry.value > 0)
-          .sort((a, b) => b.value - a.value)
-          .map((entry) => ({
-            key: entry.spec.key,
-            label: entry.spec.label,
-            color: entry.spec.color,
-            valueLabel: formatValue(entry.value),
-            shareLabel: formatPercent(entry.value / total, 0),
-          })),
-        totalLabel: formatValue(total),
+        totalLabel: formatUsageMetric(total, metric),
         comparisonLabel:
           total > 0 && average > 0
             ? formatAgainstAverage(total / average, words.yourAverage)
@@ -713,13 +738,13 @@ function axisTicks(periods: readonly UsagePeriod[]): readonly UsagePeriod[] {
   return [...new Set(ticks.filter((period): period is UsagePeriod => period !== undefined))];
 }
 
-function buildGridlines(axisMax: number, metric: UsageChartMetric): readonly UsageChartGridline[] {
+function buildGridlines(axisMax: number, metric: UsageMetric): readonly UsageChartGridline[] {
   return Array.from({ length: GRIDLINE_COUNT }, (_unused, index) => {
     const fraction = (GRIDLINE_COUNT - index) / GRIDLINE_COUNT;
     const value = axisMax * fraction;
     return {
       value,
-      label: metric === "cost" ? formatUsd(value) : formatTokens(value),
+      label: formatUsageMetric(value, metric),
       topPercent: (1 - fraction) * 100,
     };
   });
@@ -732,7 +757,7 @@ const AXIS_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10] as const;
  * {@link GRIDLINE_COUNT} bands, so every gridline label is a number a reader can
  * hold in their head.
  */
-export function niceAxisMax(peak: number): number {
+function niceAxisMax(peak: number): number {
   if (!(peak > 0)) return 0;
   const band = peak / GRIDLINE_COUNT;
   const magnitude = 10 ** Math.floor(Math.log10(band));
@@ -744,7 +769,7 @@ export function niceAxisMax(peak: number): number {
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 /** `2026-09-23` to `Wed Sep 23`. */
-export function formatDayWithWeekday(day: string): string {
+function formatDayWithWeekday(day: string): string {
   const [year = 0, month = 1, dayOfMonth = 1] = day
     .split("-")
     .map((part) => Number.parseInt(part, 10));
@@ -753,12 +778,12 @@ export function formatDayWithWeekday(day: string): string {
 }
 
 /** `2026-07-12` and `2026-08-10` to `Jul 12 to Aug 10`. */
-export function formatUsageDateRange(sinceDay: string, untilDay: string): string {
+function formatUsageDateRange(sinceDay: string, untilDay: string): string {
   return `${formatDayShort(sinceDay)} to ${formatDayShort(untilDay)}`;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Stats band                                                                 */
+/* Stats                                                                      */
 /* -------------------------------------------------------------------------- */
 
 export interface UsageStat {
@@ -768,389 +793,323 @@ export interface UsageStat {
   readonly context: string | null;
 }
 
-/** The band's labels, which the loading state shows before any figure exists. */
-export function usageStatLabels(unit: UsagePeriodUnit, periodCount: number): readonly string[] {
-  const words = USAGE_UNIT_WORDS[unit];
+function usageStatLabels(unit: UsagePeriodUnit): readonly string[] {
+  const { one } = USAGE_UNIT_WORDS[unit];
   return [
-    `${words.periodic} average`,
-    words.busiest,
-    words.currentSoFar,
-    "Cache hit rate",
-    `vs previous ${periodCount} ${words.plural}`,
+    `Average ${one}`,
+    `Busiest ${one}`,
+    "Change",
+    unit === "day" ? "Saved by caching" : "Cache hit rate",
   ];
 }
 
+export function usageCacheHitShare(tally: UsageTally): number {
+  const input = tally.uncachedInputTokens + tally.cachedInputTokens + tally.cacheCreationTokens;
+  return input === 0 ? 0 : tally.cachedInputTokens / input;
+}
+
+/** How the window's total moved against the stretch before it, or null with nothing before. */
+function formatUsageChange(view: UsageWindowView, metric: UsageMetric): string | null {
+  if ("unavailable" in view.previous) return null;
+  const before = usageMetricValue(view.previous.totals, metric);
+  if (before === 0) return null;
+  const change = usageMetricValue(view.breakdown, metric) / before - 1;
+  return `${change >= 0 ? "+" : "-"}${formatPercent(Math.abs(change), 0)}`;
+}
+
+/** "+16% vs the 30 days before", or null with nothing before to compare with. */
+export function formatUsageComparison(view: UsageWindowView, metric: UsageMetric): string | null {
+  const change = formatUsageChange(view, metric);
+  return change === null
+    ? null
+    : `${change} vs the ${view.periods.length} ${USAGE_UNIT_WORDS[view.unit].plural} before`;
+}
+
 /**
- * The band under the hero: how a usual day or hour looks, and how this window
+ * How a usual day or hour looks in the chosen measure, and how this window
  * compares with the stretch before it.
  *
- * Averages divide by periods that had any tokens at all. Dividing by calendar
+ * Averages divide by periods that had any usage at all. Dividing by calendar
  * days would make a week off look like a drop in intensity rather than a week
  * off.
  */
-export function buildUsageStats(view: UsageWindowView): readonly UsageStat[] {
+export function buildUsageStats(view: UsageWindowView, metric: UsageMetric): readonly UsageStat[] {
   const words = USAGE_UNIT_WORDS[view.unit];
-  const [
-    averageLabel = "",
-    busiestLabel = "",
-    currentLabel = "",
-    cacheLabel = "",
-    previousLabel = "",
-  ] = usageStatLabels(view.unit, view.periods.length);
-  const { breakdown } = view;
-  const active = view.periods.filter((period) => (period.totals?.totalTokens ?? 0) > 0);
-  const average = active.length === 0 ? 0 : breakdown.totalTokens / active.length;
-  const busiest = active.reduce<UsagePeriod | null>(
-    (best, period) =>
-      best === null || (period.totals?.totalTokens ?? 0) > (best.totals?.totalTokens ?? 0)
-        ? period
-        : best,
+  const [averageLabel = "", busiestLabel = "", changeLabel = "", cacheLabel = ""] = usageStatLabels(
+    view.unit,
+  );
+  const active = view.periods
+    .map((period) => ({ period, value: usageMetricValue(period.totals ?? undefined, metric) }))
+    .filter((entry) => entry.value > 0);
+  const total = usageMetricValue(view.breakdown, metric);
+  const busiest = active.reduce<(typeof active)[number] | null>(
+    (best, entry) => (best === null || entry.value > best.value ? entry : best),
     null,
   );
-  const current = view.periods.find((period) => period.isCurrent)?.totals?.totalTokens ?? 0;
-  const observedInput =
-    breakdown.uncachedInputTokens + breakdown.cachedInputTokens + breakdown.cacheCreationTokens;
+  const change = formatUsageChange(view, metric);
+  const cacheHits = formatPercent(usageCacheHitShare(view.breakdown), 0);
 
   return [
     {
       label: averageLabel,
-      value: formatTokensCompact(average),
+      value: formatUsageMetric(active.length === 0 ? 0 : total / active.length, metric),
       context: `${active.length} of ${view.periods.length} ${words.plural} active`,
     },
     {
       label: busiestLabel,
-      value: formatTokensCompact(busiest?.totals?.totalTokens ?? 0),
-      context: busiest ? busiest.label : null,
+      value: formatUsageMetric(busiest?.value ?? 0, metric),
+      context: busiest?.period.label ?? null,
     },
     {
-      label: currentLabel,
-      value: formatTokensCompact(current),
+      label: changeLabel,
+      value: change ?? "N/A",
       context:
-        average === 0 ? null : `${formatPercent(current / average, 0)} of ${words.anAverage}`,
+        "unavailable" in view.previous
+          ? view.previous.unavailable
+          : change === null
+            ? "Nothing to compare with"
+            : `from ${formatUsageMetric(usageMetricValue(view.previous.totals, metric), metric)} ${
+                view.unit === "day"
+                  ? `(${view.previous.rangeLabel})`
+                  : `in ${view.previous.rangeLabel}`
+              }`,
     },
-    {
-      label: cacheLabel,
-      value: formatPercent(observedInput === 0 ? 0 : breakdown.cachedInputTokens / observedInput),
-      context: "of input came from cache",
-    },
-    "unavailable" in view.previous
-      ? { label: previousLabel, value: "n/a", context: view.previous.unavailable }
+    view.cacheSavingsUsd === null
+      ? { label: cacheLabel, value: cacheHits, context: "of input came from cache" }
       : {
-          label: previousLabel,
-          value: formatChange(breakdown.totalTokens / view.previous.totalTokens - 1),
-          context:
-            view.unit === "day"
-              ? `${formatTokensCompact(view.previous.totalTokens)} from ${view.previous.rangeLabel}`
-              : `${formatTokensCompact(view.previous.totalTokens)} in ${view.previous.rangeLabel}`,
+          label: cacheLabel,
+          value: `${formatUsageCost(view.cacheSavingsUsd)}*`,
+          context: `${cacheHits} of input came from cache`,
         },
   ];
 }
 
-function formatChange(change: number): string {
-  return `${change >= 0 ? "+" : "-"}${formatPercent(Math.abs(change), 0)}`;
-}
-
 /* -------------------------------------------------------------------------- */
-/* Models and periods                                                         */
+/* Models and projects                                                        */
 /* -------------------------------------------------------------------------- */
 
-export interface UsageModelRow extends ModelTotals {
-  readonly color: string;
-  readonly cacheHitShare: number;
-  /**
-   * Tokens across the window, binned to at most 30 bars. Each bar is keyed by
-   * the first period it covers, with a height from 0 to 1.
-   */
-  readonly trend: readonly { readonly key: string; readonly height: number }[];
-}
+/** Up to 30 bars across the window, keyed by the first period each covers, 0 to 1 high. */
+export type UsageTrend = readonly { readonly key: string; readonly height: number }[];
 
 const TREND_MAX_BINS = 30;
 
-export function buildUsageModelRows(input: {
-  readonly view: UsageWindowView;
-  readonly modelSlots: ReadonlyMap<string, number>;
-}): readonly UsageModelRow[] {
-  const { periods } = input.view;
+function buildTrend(
+  periods: readonly UsagePeriod[],
+  value: (period: UsagePeriod) => number,
+): UsageTrend {
   const binCount = Math.min(TREND_MAX_BINS, periods.length);
   const perBin = periods.length / Math.max(1, binCount);
-
-  return visibleUsageModels(input.view.breakdown).map((model) => {
-    const bins = Array.from({ length: binCount }, (_unused, bin) => {
-      const binPeriods = periods.slice(Math.floor(bin * perBin), Math.floor((bin + 1) * perBin));
-      return {
-        key: binPeriods[0]?.key ?? String(bin),
-        tokens: binPeriods.reduce(
-          (sum, period) => sum + (period.totals?.byModel.get(model.key)?.totalTokens ?? 0),
-          0,
-        ),
-      };
-    });
-    const peak = Math.max(0, ...bins.map((bin) => bin.tokens));
-    const observedInput =
-      model.uncachedInputTokens + model.cachedInputTokens + model.cacheCreationTokens;
+  const bins = Array.from({ length: binCount }, (_unused, bin) => {
+    const covered = periods.slice(Math.floor(bin * perBin), Math.floor((bin + 1) * perBin));
     return {
-      ...model,
-      color: usageModelColor(input.modelSlots, model.key),
-      cacheHitShare: observedInput === 0 ? 0 : model.cachedInputTokens / observedInput,
-      trend: bins.map((bin) => ({ key: bin.key, height: peak === 0 ? 0 : bin.tokens / peak })),
+      key: covered[0]?.key ?? String(bin),
+      value: covered.reduce((sum, period) => sum + value(period), 0),
     };
   });
+  const peak = Math.max(0, ...bins.map((bin) => bin.value));
+  return bins.map((bin) => ({ key: bin.key, height: peak === 0 ? 0 : bin.value / peak }));
 }
 
-export interface UsagePeriodModel {
+/** What a row says in the chosen measure, whatever the row is about. */
+interface UsageRow {
   readonly key: string;
-  readonly model: string;
+  readonly label: string;
   readonly color: string;
-  readonly totalTokens: number;
-  readonly costUsd: number;
-  readonly records: number;
-  /** Share of the period's tokens. */
+  readonly tally: UsageTally;
+  readonly value: number;
+  readonly share: number;
+  readonly trend: UsageTrend;
+}
+
+export interface UsageModelRow extends UsageRow {
+  readonly provider: UsageProviderKind;
+}
+
+export function buildUsageModelRows(input: {
+  readonly view: UsageWindowView;
+  readonly metric: UsageMetric;
+  readonly modelSlots: ReadonlyMap<string, number>;
+}): readonly UsageModelRow[] {
+  const { view, metric } = input;
+  const total = usageMetricValue(view.breakdown, metric);
+  return visibleUsageModels(view.breakdown)
+    .map((model) => {
+      const value = usageMetricValue(model, metric);
+      return {
+        key: model.key,
+        label: model.model,
+        provider: model.provider,
+        color: usageSeriesColor(input.modelSlots, model.key),
+        tally: model,
+        value,
+        share: total === 0 ? 0 : value / total,
+        trend: buildTrend(view.periods, ({ totals }) =>
+          usageMetricValue(totals?.byModel.get(model.key), metric),
+        ),
+      };
+    })
+    .toSorted((a, b) => b.value - a.value);
+}
+
+export interface UsageProjectRow extends UsageRow {
+  /** Who worked on it, largest first. */
+  readonly providers: readonly {
+    readonly provider: UsageProviderKind;
+    readonly value: number;
+    readonly share: number;
+  }[];
+}
+
+/**
+ * The window by project, largest first, with the usage no project claims last
+ * however large it is: it is what is left over, not a project.
+ */
+export function buildUsageProjectRows(input: {
+  readonly view: UsageWindowView;
+  readonly metric: UsageMetric;
+  readonly projects: UsageProjects;
+}): readonly UsageProjectRow[] {
+  const { metric, projects, view } = input;
+  const totals = sumProjectPeriods(
+    projects.merged,
+    view.periods.map((period) => period.key),
+  );
+  const total = totals.reduce((sum, project) => sum + usageMetricValue(project, metric), 0);
+  return totals
+    .map((project) => {
+      const value = usageMetricValue(project, metric);
+      return {
+        key: project.key,
+        label: usageProjectLabel(projects, project.key),
+        color: usageSeriesColor(projects.slots, project.key),
+        tally: project,
+        value,
+        share: total === 0 ? 0 : value / total,
+        trend: buildTrend(view.periods, (period) =>
+          usageMetricValue(projects.merged.byPeriod.get(period.key)?.get(project.key), metric),
+        ),
+        providers: project.providers
+          .map((entry) => {
+            const part = usageMetricValue(entry, metric);
+            return { provider: entry.provider, value: part, share: value === 0 ? 0 : part / value };
+          })
+          .toSorted((a, b) => b.value - a.value),
+      };
+    })
+    .toSorted(
+      (a, b) =>
+        Number(a.key === NO_PROJECT_KEY) - Number(b.key === NO_PROJECT_KEY) || b.value - a.value,
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Computers                                                                  */
+/* -------------------------------------------------------------------------- */
+
+export type UsageComputerState = "reporting" | "stale" | "not-reporting";
+
+export interface UsageComputerRow {
+  readonly environmentId: string;
+  readonly label: string;
+  readonly state: UsageComputerState;
+  readonly detail: string | null;
+  readonly sources: readonly UsageSource[];
+  /** When the oldest of its folders was read. */
+  readonly checkedAt: string | null;
+  readonly value: number;
   readonly share: number;
 }
 
-export interface UsagePeriodRow {
-  readonly key: string;
-  /** "Today" or "This hour" for the current period. */
-  readonly label: string;
-  readonly totalTokens: number;
-  readonly costUsd: number;
-  readonly records: number;
-  /** Bar length against the busiest period in the window. */
-  readonly widthPercent: number;
-  /** The period's models in palette order, so every row's bar reads the same way. */
-  readonly segments: readonly {
-    readonly key: string;
-    readonly color: string;
-    readonly tokens: number;
-  }[];
-  /** Largest first. */
-  readonly models: readonly UsagePeriodModel[];
-}
-
-const MIN_PERIOD_SEGMENT_SHARE = 0.005;
-
 /**
- * The days or hours breakdown, newest first. Idle periods are dropped: unlike
- * the chart, where a gap is information, a table of zero rows buries the ones
- * that had something to say.
- */
-export function buildUsagePeriodRows(input: {
-  readonly view: UsageWindowView;
-  readonly modelSlots: ReadonlyMap<string, number>;
-}): readonly UsagePeriodRow[] {
-  const words = USAGE_UNIT_WORDS[input.view.unit];
-  const active = input.view.periods.flatMap((period) =>
-    period.totals && (period.totals.totalTokens > 0 || period.totals.costUsd > 0)
-      ? [{ period, totals: period.totals }]
-      : [],
-  );
-  const busiest = Math.max(0, ...active.map((entry) => entry.totals.totalTokens));
-  const slotOf = (key: string) => input.modelSlots.get(key) ?? USAGE_MODEL_COLORS.length;
-
-  return active
-    .map(({ period, totals }) => {
-      const models = [...totals.byModel.entries()]
-        .filter(([, tally]) => tally.totalTokens > 0 || tally.costUsd > 0)
-        .map(([key, tally]) => ({
-          key,
-          model: tally.model,
-          color: usageModelColor(input.modelSlots, key),
-          totalTokens: tally.totalTokens,
-          costUsd: tally.costUsd,
-          records: tally.records,
-          share: totals.totalTokens === 0 ? 0 : tally.totalTokens / totals.totalTokens,
-        }));
-      return {
-        key: period.key,
-        label: period.isCurrent ? words.current : period.label,
-        totalTokens: totals.totalTokens,
-        costUsd: totals.costUsd,
-        records: totals.records,
-        widthPercent: busiest === 0 ? 0 : (totals.totalTokens / busiest) * 100,
-        segments: [...models]
-          // A sliver narrower than its own gap is noise; the expanded list keeps it.
-          .filter((model) => model.share >= MIN_PERIOD_SEGMENT_SHARE)
-          .sort((a, b) => slotOf(a.key) - slotOf(b.key) || b.totalTokens - a.totalTokens)
-          .map((model) => ({ key: model.key, color: model.color, tokens: model.totalTokens })),
-        models: models.sort((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd),
-      };
-    })
-    .toReversed();
-}
-
-/* -------------------------------------------------------------------------- */
-/* Plan limits                                                                */
-/* -------------------------------------------------------------------------- */
-
-export interface UsagePlanLimitMeter {
-  readonly key: string;
-  readonly label: string;
-  /** "62% used · resets in 1h 48m", worded by the shared presentation. */
-  readonly detail: string;
-  readonly usedPercent: number;
-  readonly warning: boolean;
-  readonly reachedLimit: boolean;
-  readonly unlimited?: boolean;
-  /** How much of the window has passed, for the pace mark; see the shared presentation. */
-  readonly elapsedPercent?: number;
-  /** The pace mark's hover text, set with `elapsedPercent`. */
-  readonly paceDetail?: string;
-}
-
-export interface UsagePlanLimitRow {
-  readonly instanceId: ProviderInstanceId;
-  readonly driver: ProviderDriverKind;
-  readonly label: string;
-  readonly provider: UsageProviderKind | null;
-  readonly meters: readonly UsagePlanLimitMeter[];
-  /** Why the provider could not check usage just now, and whether signing in fixes it. */
-  readonly notice?: ProviderAccountUsageNotice;
-}
-
-const USAGE_PROVIDER_BY_DRIVER: ReadonlyMap<ProviderDriverKind, UsageProviderKind> = new Map([
-  [ProviderDriverKind.make("claudeAgent"), "claude"],
-  [ProviderDriverKind.make("codex"), "codex"],
-  [ProviderDriverKind.make("cursor"), "grok"],
-  [ProviderDriverKind.make("grok"), "grok"],
-  [ProviderDriverKind.make("pi"), "pi"],
-  [ProviderDriverKind.make("muse"), "muse"],
-  [ProviderDriverKind.make("opencode"), "opencode"],
-  [ProviderDriverKind.make("fx"), "fx"],
-  [ProviderDriverKind.make("antigravity"), "antigravity"],
-]);
-
-/**
- * The subscription windows each enabled provider reports: the same meters the
- * provider cards in Settings and the composer's hover card draw, read through
- * the same presentation. Providers with nothing to meter (API keys) are left
- * out rather than shown as empty rows; one whose usage check has something to
- * say keeps its row and says it.
- */
-export function buildUsagePlanLimitRows(
-  providers: ReadonlyArray<ServerProvider>,
-  nowMs: number,
-): readonly UsagePlanLimitRow[] {
-  return providers.flatMap((provider) => {
-    if (!provider.enabled) return [];
-    const presentation = deriveProviderAccountUsagePresentationForProvider(provider, nowMs);
-    if (!presentation) return [];
-    const meters: UsagePlanLimitMeter[] = [
-      ...(presentation.balances ?? []).map((balance) => ({
-        key: balance.key,
-        label: balance.label,
-        detail: balance.detail,
-        usedPercent: 0,
-        warning: false,
-        reachedLimit: false,
-        unlimited: true,
-      })),
-      ...presentation.windows.map((window) => ({
-        key: window.key,
-        label: window.label,
-        detail: window.detail,
-        usedPercent: window.usedPercent,
-        warning: window.warning,
-        reachedLimit: window.reachedLimit,
-        ...(window.elapsedPercent !== undefined && window.paceDetail !== undefined
-          ? { elapsedPercent: window.elapsedPercent, paceDetail: window.paceDetail }
-          : {}),
-      })),
-    ];
-    if (presentation.spendControl) {
-      meters.push({
-        key: "spend-control",
-        label: presentation.spendControl.label,
-        detail: presentation.spendControl.detail,
-        usedPercent: presentation.spendControl.usedPercent,
-        warning: presentation.spendControl.warning,
-        reachedLimit: presentation.spendControl.reachedLimit,
-        ...(presentation.spendControl.unlimited ? { unlimited: true } : {}),
-      });
-    }
-    if (presentation.extraUsage) {
-      meters.push({
-        key: "extra-usage",
-        label: presentation.extraUsage.label,
-        detail: presentation.extraUsage.detail,
-        usedPercent: presentation.extraUsage.usedPercent,
-        warning: presentation.extraUsage.warning,
-        reachedLimit: presentation.extraUsage.reachedLimit,
-        ...(presentation.extraUsage.unlimited ? { unlimited: true } : {}),
-      });
-    }
-    if (meters.length === 0 && !presentation.notice) return [];
-    return [
-      {
-        instanceId: provider.instanceId,
-        driver: provider.driver,
-        label: provider.displayName?.trim() || formatProviderDriverKindLabel(provider.driver),
-        provider: USAGE_PROVIDER_BY_DRIVER.get(provider.driver) ?? null,
-        meters,
-        ...(presentation.notice ? { notice: presentation.notice } : {}),
-      },
-    ];
-  });
-}
-
-/* -------------------------------------------------------------------------- */
-/* Machines                                                                   */
-/* -------------------------------------------------------------------------- */
-
-export type UsageMachineState = "reporting" | "stale" | "not-reporting";
-
-export interface UsageMachineRow {
-  readonly environmentId: string;
-  readonly label: string;
-  readonly state: UsageMachineState;
-  readonly detail: string | null;
-  readonly sources: readonly UsageSource[];
-}
-
-/**
- * A row per environment the app knows about, including the ones that answered
- * nothing. Silently dropping an unreachable machine would make the totals look
+ * A row per computer the app knows about, including the ones that answered
+ * nothing. Silently dropping an unreachable one would make the totals look
  * complete when they are not.
  */
-export function buildUsageMachineRows(input: {
+export function buildUsageComputerRows(input: {
   readonly environments: readonly UsageEnvironmentReport[];
   readonly staleEnvironments: readonly string[];
-}): readonly UsageMachineRow[] {
+  readonly breakdown: UsageBreakdown;
+  readonly metric: UsageMetric;
+}): readonly UsageComputerRow[] {
   const stale = new Set(input.staleEnvironments);
+  const tallies = new Map<string, UsageTally>(
+    input.breakdown.environments.map((entry) => [entry.environmentId, entry]),
+  );
+  const total = usageMetricValue(input.breakdown, input.metric);
 
-  return [...input.environments]
-    .sort((left, right) => left.label.localeCompare(right.label))
-    .map((environment) => {
-      if (!environment.summary) {
-        return {
-          environmentId: environment.environmentId,
-          label: environment.label,
-          state: "not-reporting" as const,
-          detail: environment.error,
-          sources: [],
-        };
-      }
-      const isStale = stale.has(environment.environmentId);
+  return input.environments
+    .map(({ environmentId, error, label, summary }) => {
+      const isStale = stale.has(environmentId);
+      const value = usageMetricValue(tallies.get(environmentId), input.metric);
       return {
-        environmentId: environment.environmentId,
-        label: environment.label,
-        state: isStale ? ("stale" as const) : ("reporting" as const),
-        detail: isStale ? "Running an older usage format; excluded from the totals." : null,
-        sources: environment.summary.sources,
+        environmentId,
+        label,
+        state:
+          summary === null
+            ? ("not-reporting" as const)
+            : isStale
+              ? ("stale" as const)
+              : ("reporting" as const),
+        detail:
+          summary === null
+            ? error
+            : isStale
+              ? "Threadlines on this computer uses an older format, so its usage isn't counted here."
+              : null,
+        sources: summary?.sources ?? [],
+        // ISO instants with the same precision sort lexicographically.
+        checkedAt: summary?.sources.map((source) => source.lastScannedAt).toSorted()[0] ?? null,
+        value,
+        share: total === 0 ? 0 : value / total,
       };
-    });
+    })
+    .toSorted((a, b) => b.value - a.value || a.label.localeCompare(b.label));
 }
 
-export const USAGE_MACHINE_STATE_LABELS: Record<UsageMachineState, string> = {
+export const USAGE_COMPUTER_STATE_LABELS: Record<UsageComputerState, string> = {
   reporting: "Reporting",
   stale: "Out of date",
   "not-reporting": "Not reporting",
 };
 
-/** How trustworthy the cost column is, in one line. */
-export function formatCostQualityFootnote(costQuality: CostQuality): string {
-  return [
-    `Priced from provider records ${formatPercent(costQuality.providerReportedShare, 0)}`,
-    `model rates ${formatPercent(costQuality.modelPricedShare, 0)}`,
-    `unpriced ${formatPercent(costQuality.unpricedShare, 0)}`,
-  ].join(" · ");
+/** One line naming the computers the totals leave out, or null when they are complete. */
+export function formatNotCountedNote(computers: readonly UsageComputerRow[]): string | null {
+  const missing = computers.filter((computer) => computer.state !== "reporting");
+  if (missing.length === 0) return null;
+  return `${formatNames(missing.map((computer) => computer.label))} ${
+    missing.length === 1 ? "isn't" : "aren't"
+  } counted in these totals.`;
+}
+
+/** "Studio", "Studio and Laptop", "Studio, Laptop and Desktop". */
+function formatNames(names: readonly string[]): string {
+  return names.length < 2
+    ? (names[0] ?? "")
+    : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/**
+ * What a split by project leaves out: the computers whose server can't make
+ * one, which count everywhere else.
+ */
+export function formatProjectsMissingNote(labels: readonly string[]): string | null {
+  if (labels.length === 0) return null;
+  const one = labels.length === 1;
+  return `${formatNames(labels)} ${one ? "doesn't" : "don't"} report usage by project, so ${
+    one ? "its" : "their"
+  } usage isn't counted here. Updating Threadlines there may fix it.`;
+}
+
+/**
+ * Says what the window's cost leaves out, or nothing when every response had a
+ * price. Hours can't say how many didn't, only that the scan has some.
+ */
+export function formatUnpricedNote(
+  { unpricedShare }: UsageWindowView,
+  scan: CostQuality,
+): string | null {
+  if (unpricedShare === 0 || scan.unpricedShare === 0) return null;
+  return unpricedShare === null
+    ? "Models with no known price count as $0."
+    : `${unpricedShare < 0.001 ? "Under 0.1%" : formatPercent(unpricedShare, unpricedShare < 0.1 ? 1 : 0)} of responses used a model with no known price and count as $0.`;
 }

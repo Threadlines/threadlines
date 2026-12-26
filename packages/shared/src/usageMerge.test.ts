@@ -2,13 +2,21 @@ import {
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
   type UsageBucket,
+  type UsageByProject,
   type UsageDay,
   type UsageProviderKind,
   type UsageSummary,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { mergeUsage, sumUsagePeriods, type EnvironmentUsage } from "./usageMerge.ts";
+import {
+  mergeUsage,
+  mergeUsageProjects,
+  NO_PROJECT_KEY,
+  sumProjectPeriods,
+  sumUsagePeriods,
+  type EnvironmentUsage,
+} from "./usageMerge.ts";
 
 function bucket(overrides: Partial<UsageBucket> = {}): UsageBucket {
   return {
@@ -98,6 +106,7 @@ describe("mergeUsage", () => {
     expect(merged.costUsd).toBe(10);
     expect(merged.sessions).toBe(1);
     expect(merged.contributingEnvironments).toEqual(["env-a"]);
+    expect(merged.environments).toMatchObject([{ environmentId: "env-a", tokenShare: 1 }]);
     expect(merged.duplicateSources).toEqual(["env-b: /Users/will/.claude/projects"]);
   });
 
@@ -289,5 +298,76 @@ describe("mergeUsage", () => {
 
     expect(merged.totalTokens).toBe(10);
     expect(merged.reasoningTokens).toBe(2);
+  });
+});
+
+describe("mergeUsageProjects", () => {
+  const cell = (day: string, source: number, project?: number) => {
+    const { totals, costUsd, records } = bucket();
+    return {
+      day: day as UsageDay,
+      source,
+      totals,
+      costUsd,
+      records,
+      ...(project === undefined ? {} : { project }),
+    };
+  };
+  const withProjects = (
+    sources: readonly SourceSpec[],
+    buckets: UsageByProject["buckets"],
+  ): UsageSummary => ({
+    ...summary([], sources),
+    projects: {
+      list: [
+        { projectId: null, name: "shop", path: "/work/shop" },
+        { projectId: null, name: "blog", path: "/work/blog" },
+      ],
+      buckets,
+      hourlyBuckets: buckets.map(({ day: _day, ...rest }) => ({ hourStartMs: 3_600_000, ...rest })),
+    },
+  });
+  const codex: SourceSpec = { provider: "codex", hostId: "mac", homePath: "/Users/you/.codex" };
+
+  it("adds one project up across computers, counts a shared folder once and names old servers", () => {
+    const merged = mergeUsageProjects(
+      [
+        environment(
+          "env-a",
+          withProjects(
+            [claudeSource("mac"), codex],
+            [cell("2026-08-07", 0, 0), cell("2026-08-07", 1, 0), cell("2026-08-07", 0)],
+          ),
+        ),
+        // The same Claude folder as env-a, read by a second server.
+        environment("env-b", withProjects([claudeSource("mac")], [cell("2026-08-07", 0, 0)])),
+        environment(
+          "env-c",
+          withProjects(
+            [claudeSource("pc")],
+            [cell("2026-08-06", 0, 0), cell("2026-08-07", 0, 0), cell("2026-08-07", 0, 1)],
+          ),
+        ),
+        environment("env-old", summary([bucket()], [claudeSource("laptop")])),
+      ],
+      USAGE_CONTRACT_VERSION,
+      (_environmentId, project) => project.name,
+    );
+    const totals = (keys: readonly string[]) =>
+      sumProjectPeriods(merged, keys).map((project) => [project.key, project.records]);
+
+    expect(totals(["2026-08-07"])).toEqual([
+      ["shop", 15],
+      [NO_PROJECT_KEY, 5],
+      ["blog", 5],
+    ]);
+    // Only the days asked for count, and an hour is asked for by its start.
+    expect(totals(["2026-08-06", "2026-08-05"])).toEqual([["shop", 5]]);
+    expect(totals(["3600000"])[0]).toEqual(["shop", 20]);
+    expect(sumProjectPeriods(merged, ["2026-08-07"])[0]?.providers).toMatchObject([
+      { provider: "claude", records: 10 },
+      { provider: "codex", records: 5 },
+    ]);
+    expect(merged.missingEnvironments).toEqual(["env-old"]);
   });
 });

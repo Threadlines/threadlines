@@ -2,14 +2,14 @@
 /**
  * Runs the Windows CI guardrail tests. CI gives each suite its own runner:
  * The native suite builds the inspection helper and runs its live tests.
- * Desktop covers Chrome, Edge and the remaining desktop tests. Packages
- * runs the other workspace unit tests. The server files run in groups
- * sized by their Windows timings, where Git process startup dominates.
- * The curated `@threadlines/server` files cover every OS-sensitive subsystem
- * (CLI spawning, Git/JJ launch & batch reads, NTFS watching & workspace
- * scanning, process trees & diagnostics, SQLite, logging, secrets, device host,
- * media paths, ACP/Antigravity/OpenCode, worktree cleanup, storage estimator,
- * and PTY).
+ * Desktop covers the desktop unit tests; browsers covers live Chrome and Edge
+ * tab control. Packages runs the other workspace unit tests. The server files
+ * run in groups sized by their Windows timings, where Git process startup
+ * dominates. The curated `@threadlines/server` files cover every OS-sensitive
+ * subsystem (CLI spawning, Git/JJ launch & batch reads, NTFS watching &
+ * workspace scanning, process trees & diagnostics, SQLite, logging, secrets,
+ * device host, media paths, ACP/Antigravity/OpenCode, worktree cleanup, storage
+ * estimator, and PTY).
  *
  * `node scripts/windows-ci-tests.ts [suite ...]` runs the named suites, or all
  * of them when none is named.
@@ -26,6 +26,7 @@ const desktopRoot = resolve(repoRoot, "apps/desktop");
 // Keep in step with the `windows_test` matrix in .github/workflows/ci.yml.
 export const WINDOWS_CI_SUITES = [
   "desktop",
+  "browsers",
   "native",
   "packages",
   "server-git",
@@ -106,7 +107,11 @@ const serverSuites = {
     "src/vcs/worktreeGate.test.ts",
     "src/vcs/worktreeRemovalLinks.test.ts",
   ],
-  builds: ["src/vcs/WorktreeBuildFiles.test.ts"],
+  builds: [
+    "src/vcs/WorktreeBuildFiles.test.ts",
+    "src/vcs/WorktreeBuildFiles.concurrency.test.ts",
+    "src/vcs/WorktreeBuildFiles.recovery.test.ts",
+  ],
   index: ["src/vcs/scratchIndex.test.ts"],
   cleanup: ["src/vcs/WorktreeAutoCleanupSweeper.test.ts", "src/vcs/WorktreeCleanupScripts.test.ts"],
 } as const;
@@ -172,45 +177,45 @@ function runNativeSuite(): void {
   runStep("Windows helper tests", ["exec", "vp", "test", "run", helperTest], desktopRoot);
 }
 
-function runDesktopSuite(): void {
-  const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
-  const liveTest = "src/liveChrome/DesktopLiveChrome.e2e.test.ts";
-  // Run the real browser on its own so the other suites do not compete with it for CPU.
-  if (runLiveBrowser) {
-    const programFiles = process.env.ProgramFiles ?? "C:/Program Files";
-    const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)";
-    const chrome = [
-      process.env.CHROME_FOR_TESTING_BIN,
-      resolve(programFiles, "Google/Chrome/Application/chrome.exe"),
-      resolve(programFilesX86, "Google/Chrome/Application/chrome.exe"),
-    ].find((candidate) => candidate && existsSync(candidate));
-    const edge = [
-      resolve(programFilesX86, "Microsoft/Edge/Application/msedge.exe"),
-      resolve(programFiles, "Microsoft/Edge/Application/msedge.exe"),
-    ].find((candidate) => existsSync(candidate));
-    if (!chrome && !edge) throw new Error("Windows browser control tests require Chrome or Edge.");
-    for (const browser of new Set([chrome, edge])) {
-      if (!browser) continue;
-      runStep(
-        `Live tab control with ${browser}`,
-        ["exec", "vp", "test", "run", liveTest, "--reporter=verbose"],
-        desktopRoot,
-        { ...process.env, CHROME_FOR_TESTING_BIN: browser },
-      );
-    }
-  }
+const liveBrowserTest = "src/liveChrome/DesktopLiveChrome.e2e.test.ts";
 
+function runBrowsersSuite(): void {
+  const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
+  if (!runLiveBrowser) {
+    runStep(
+      "Desktop live browser tests",
+      ["exec", "vp", "test", "run", liveBrowserTest],
+      desktopRoot,
+    );
+    return;
+  }
+  const programFiles = process.env.ProgramFiles ?? "C:/Program Files";
+  const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)";
+  const chrome = [
+    process.env.CHROME_FOR_TESTING_BIN,
+    resolve(programFiles, "Google/Chrome/Application/chrome.exe"),
+    resolve(programFilesX86, "Google/Chrome/Application/chrome.exe"),
+  ].find((candidate) => candidate && existsSync(candidate));
+  const edge = [
+    resolve(programFilesX86, "Microsoft/Edge/Application/msedge.exe"),
+    resolve(programFiles, "Microsoft/Edge/Application/msedge.exe"),
+  ].find((candidate) => existsSync(candidate));
+  if (!chrome && !edge) throw new Error("Windows browser control tests require Chrome or Edge.");
+  for (const browser of new Set([chrome, edge])) {
+    if (!browser) continue;
+    runStep(
+      `Live tab control with ${browser}`,
+      ["exec", "vp", "test", "run", liveBrowserTest, "--reporter=verbose"],
+      desktopRoot,
+      { ...process.env, CHROME_FOR_TESTING_BIN: browser },
+    );
+  }
+}
+
+function runDesktopSuite(): void {
   runStep(
     "Desktop unit tests",
-    [
-      "exec",
-      "vp",
-      "test",
-      "run",
-      "--exclude",
-      helperTest,
-      ...(runLiveBrowser ? ["--exclude", liveTest] : []),
-    ],
+    ["exec", "vp", "test", "run", "--exclude", helperTest, "--exclude", liveBrowserTest],
     desktopRoot,
   );
 }
@@ -243,6 +248,7 @@ export function windowsServerFiles(suite: string): ReadonlyArray<string> {
 
 const otherSuites = {
   desktop: runDesktopSuite,
+  browsers: runBrowsersSuite,
   native: runNativeSuite,
   packages: runPackagesSuite,
 };

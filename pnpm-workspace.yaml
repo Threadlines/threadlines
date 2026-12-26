@@ -20,12 +20,12 @@ catalog:
   "@pierre/diffs": 1.6.2
   "@types/bun": ^1.4.5
   "@types/node": ^24.19.5
-  "@vitest/browser-playwright": 5.1.1
+  "@vitest/browser-playwright": 5.1.2
   effect: 4.1.2
   typescript: 7.0.2
-  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
-  vite-plus: 1.8.0
-  vitest: 5.1.1
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
+  vite-plus: 1.12.0
+  vitest: 5.1.2
   yaml: ^2.9.1
 
 ignoredBuiltDependencies:

@@ -153,7 +153,7 @@ function describeDevice(sentFrom: MessageSentFrom): string {
 }
 
 /** A slash command only works as the first word, so it never gets a note. */
-function isSlashCommand(text: string): boolean {
+export function isSlashCommand(text: string): boolean {
   return text.trimStart().startsWith("/");
 }
 

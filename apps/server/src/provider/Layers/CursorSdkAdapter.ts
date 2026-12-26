@@ -969,6 +969,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           model,
           totals: localTotals,
           costUsd: null,
+          cwd: ctx.directory,
         }).pipe(Effect.ignore);
       });
     }
@@ -998,6 +999,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             model,
             totals,
             costUsd,
+            cwd: ctx.directory,
           }).pipe(Effect.uninterruptible, Effect.ignore);
         });
 
@@ -1206,6 +1208,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                   taskId,
                   taskType: "subagent",
                   toolUseId: callId,
+                  // A subagent runs inside the turn: it is never work the
+                  // thread waits on once the turn is over.
+                  pendingCountManagedBySnapshot: true,
                   ...(description ? { description } : {}),
                   ...(subagentType ? { subagentType } : {}),
                 },
@@ -1322,6 +1327,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                 taskId: tracker.taskId,
                 taskType: "subagent",
                 toolUseId: callId,
+                pendingCountManagedBySnapshot: true,
                 status: failed ? "failed" : "completed",
               },
             });
@@ -1399,6 +1405,30 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       }
     });
 
+  /** Ends the subagents a run left open, so none reads as running after it. */
+  const closeOpenTasks = (
+    ctx: SessionState,
+    run: ActiveRunState,
+    status: "completed" | "stopped",
+  ) =>
+    Effect.gen(function* () {
+      for (const tracker of run.tools.values()) {
+        if (tracker.taskId === undefined || tracker.completed) continue;
+        tracker.completed = true;
+        yield* emit({
+          type: "task.completed",
+          ...(yield* eventBase(ctx, run.turnId)),
+          payload: {
+            taskId: tracker.taskId,
+            taskType: "subagent",
+            toolUseId: tracker.callId,
+            pendingCountManagedBySnapshot: true,
+            status,
+          },
+        });
+      }
+    });
+
   const handleRunCompleted = (
     ctx: SessionState,
     event: Extract<CursorSdkWorkerEvent, { readonly type: "run.completed" }>,
@@ -1414,6 +1444,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         ctx,
         wasInterrupted ? PENDING_REQUEST_INTERRUPTED_REASON : PENDING_REQUEST_EXPIRED_REASON,
       );
+      yield* closeOpenTasks(ctx, run, wasInterrupted || failed ? "stopped" : "completed");
 
       if (run.isCompaction) {
         const compactionItemId = run.assistantItemId ?? RuntimeItemId.make(yield* randomUUIDv4);
@@ -1618,6 +1649,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               const wasInterrupted = run.stopRequested;
               yield* finalizeRunUsage(ctx, run, { fetchServerCost: false });
               yield* closeAssistantItems(ctx, run);
+              yield* closeOpenTasks(ctx, run, "stopped");
               yield* emit({
                 type: "turn.completed",
                 ...(yield* eventBase(ctx, run.turnId)),
@@ -1740,6 +1772,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               ctx.activeRun = undefined;
               yield* finalizeRunUsage(ctx, activeRun, { fetchServerCost: false });
               yield* closeAssistantItems(ctx, activeRun);
+              yield* closeOpenTasks(ctx, activeRun, "stopped");
               yield* emit({
                 type: "turn.completed",
                 ...(yield* eventBase(ctx, activeRun.turnId)),

@@ -48,6 +48,7 @@ jobs:
       reuse_pr_verdict: ${{ steps.check.outputs.reuse_pr_verdict }}
       warm_cache: ${{ steps.check.outputs.warm_cache }}
       warm_windows_native_cache: ${{ steps.check.outputs.warm_windows_native_cache }}
+      warm_web_rc_cache: ${{ steps.check.outputs.warm_web_rc_cache }}
       reused_run_url: ${{ steps.check.outputs.reused_run_url }}
     steps:
       # On merge_group, always check out the verifier from the immutable queue
@@ -61,6 +62,8 @@ jobs:
           sparse-checkout: |
             scripts/ci-precheck.mjs
             pnpm-lock.yaml
+            apps/web/vite.config.ts
+            apps/web/reactCompilerCache.ts
             apps/desktop/scripts/build-windows-computer-use.mjs
             apps/desktop/native/windows/computer-use/**
           sparse-checkout-cone-mode: false
@@ -75,6 +78,7 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PNPM_CACHE_KEY_PREFIX: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
           PNPM_LOCK_HASH: ${{ hashFiles('pnpm-lock.yaml') }}
+          WEB_RC_CACHE_KEY: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
         run: |
           if [ ! -f scripts/ci-precheck.mjs ]; then
             echo "Trusted scripts/ci-precheck.mjs not found at checked-out ref; failing open and running full CI."
@@ -83,6 +87,7 @@ jobs:
               echo "reuse_pr_verdict=false"
               echo "warm_cache=false"
               echo "warm_windows_native_cache=false"
+              echo "warm_web_rc_cache=false"
               echo "reused_run_url="
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -153,6 +158,79 @@ jobs:
           path: apps/desktop/dist-native
           key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
 
+  warm_web_rc_cache:
+    name: Warm web compiler cache
+    needs: [precheck]
+    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_web_rc_cache == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+ and install dependencies
+        uses: ./.github/actions/setup-vp
+        with:
+          cache-mode: read
+          install-scope: web
+          skip-electron-download: "true"
+
+      - id: restore_web_rc
+        name: Check web compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+
+      - name: Build web app to populate compiler cache
+        if: ${{ steps.restore_web_rc.outputs.cache-hit != 'true' }}
+        run: |
+          rm -rf apps/web/node_modules/.vite/react-compiler-cache
+          vp exec vp run --filter @threadlines/web build
+
+      - name: Save web compiler cache
+        if: ${{ steps.restore_web_rc.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+
+  # Full checkout (not *test-checkout) so format and lint cover docs/marketing
+  # TypeScript/TSX sources alongside the rest of the repository.
+  # scripts/verify-release-ci.ts requires this job by name.
+  format_lint:
+    name: Format and Lint
+    needs: [precheck]
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
+      - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+ and install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: ./.github/actions/setup-vp
+        with:
+          cache-mode: read
+          skip-electron-download: "true"
+
+      - name: Format
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        run: vp fmt --check
+
+      - name: Lint
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        run: vp exec vp lint --report-unused-disable-directives
+
   # scripts/verify-release-ci.ts requires this job by name.
   quality:
     name: Checks and Build
@@ -180,13 +258,27 @@ jobs:
           cache-mode: read
           skip-electron-download: "true"
 
-      - name: Format
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        run: vp fmt --check
+      - id: restore_web_rc_read
+        name: Restore web compiler cache (read-only)
+        if: ${{ github.ref != 'refs/heads/main' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+          restore-keys: |
+            web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Lint
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        run: vp exec vp lint --report-unused-disable-directives
+      - id: restore_web_rc_write
+        name: Check web compiler cache (exact key)
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+
+      - name: Clear web compiler cache before clean main write
+        if: ${{ github.ref == 'refs/heads/main' && steps.restore_web_rc_write.outputs.cache-hit != 'true' }}
+        run: rm -rf apps/web/node_modules/.vite/react-compiler-cache
 
       - name: Vendored Playwright injected script is current
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -199,6 +291,14 @@ jobs:
       - name: Build desktop pipeline
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp exec vp run build:desktop
+
+      - name: Save clean web compiler cache
+        if: ${{ github.ref == 'refs/heads/main' && steps.restore_web_rc_write.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
 
       - name: Start the bundled server
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -378,8 +478,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, native, packages, server-git, providers-cleanup, builds, index]
+        suite: [desktop, browsers, native, packages, server-git, providers-cleanup, builds, index]
         include:
+          - { suite: desktop, scope: desktop }
+          - { suite: browsers, scope: desktop }
           - { suite: native, scope: desktop }
           - { suite: server-git, scope: server }
           - { suite: providers-cleanup, scope: server }
@@ -402,15 +504,15 @@ jobs:
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
-          # One Windows cache writer on full main runs.
+          # One Windows cache writer on full main runs (must install all).
           cache-mode: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'desktop' && 'write' || 'read' }}
-          install-scope: ${{ matrix.scope || 'all' }}
+          install-scope: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'desktop' && 'all' || matrix.scope || 'all' }}
           skip-electron-download: "true"
 
-      # Parallel desktop tests can race to extract electron.exe on first import.
-      # The other suites never import Electron.
+      # Parallel desktop tests and DesktopLiveChrome (via DesktopControlServer)
+      # import Electron; install it explicitly so workers never race extraction.
       - name: Ensure Electron binary is installed
-        if: ${{ matrix.suite == 'desktop' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ (matrix.suite == 'desktop' || matrix.suite == 'browsers') && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/ensure-electron-binary.ts
 
       - name: Run Electron browser smoke test
@@ -461,7 +563,7 @@ jobs:
   quality_gate:
     name: Format, Lint, Typecheck, Test, Build
     if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
-    needs: [precheck, quality, source_checks, unit_test, server_test, windows_test]
+    needs: [precheck, format_lint, quality, source_checks, unit_test, server_test, windows_test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -486,7 +588,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -543,6 +645,15 @@ jobs:
             ./apps/web/node_modules/.bin/playwright install-deps chromium
             probe_chromium
           fi
+
+      - name: Restore web compiler cache
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+          restore-keys: |
+            web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Browser test
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}

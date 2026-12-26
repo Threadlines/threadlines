@@ -1093,7 +1093,16 @@ describe("decider child threads", () => {
       attachedToParent: true,
       session: session(ThreadId.make("live-child")),
     });
-    const archived = await run(readModel([thread(PARENT), settled, live]), {
+    const waiting = thread(PARENT, {
+      session: session(PARENT, {
+        status: "ready",
+        activeTurnId: null,
+        pendingBackgroundTaskCount: 1,
+        awaitedBackgroundTaskCount: 1,
+        awaitedBackgroundTasks: [{ kind: "command", description: "pnpm test" }],
+      }),
+    });
+    const archived = await run(readModel([waiting, settled, live]), {
       type: "thread.archive",
       commandId: CommandId.make("archive"),
       threadId: PARENT,
@@ -1108,6 +1117,13 @@ describe("decider child threads", () => {
       threadId: PARENT,
     });
     expect(threadIn(unarchived.model, settled.id).archivedAt).toBeNull();
+    // The archive stopped the command it waited on.
+    expect(threadIn(unarchived.model, PARENT).session).toMatchObject({
+      status: "ready",
+      pendingBackgroundTaskCount: 0,
+      awaitedBackgroundTaskCount: 0,
+      awaitedBackgroundTasks: [],
+    });
   });
 
   it("archiving a parent separates a child with a dev server or a terminal command still running", async () => {

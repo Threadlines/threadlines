@@ -5,7 +5,8 @@
  * that wakes the agent when it exits. Only the model knows it is not waiting
  * on the server, so it gets one tool to say so, and the thread settles as done
  * instead of waiting. Without the call, the adapter still stops counting a
- * command as awaited once the user's next message starts a new turn.
+ * command as awaited once the user sends a message with it running for long
+ * (leftRunningCommands.ts).
  *
  * The description also carries the one timeout rule: Claude stops background
  * commands at their timeout in SDK sessions, so a server needs the ceiling
@@ -41,7 +42,7 @@ const MARK_LONG_RUNNING_DESCRIPTION = [
  */
 export function isClaudeCommandTaskType(taskType: string | undefined): boolean {
   const normalized = taskType?.trim().toLowerCase();
-  return normalized === "local_bash" || normalized === "monitor_mcp";
+  return normalized === "local_bash" || normalized === "monitor_mcp" || normalized === "monitor_ws";
 }
 
 export type MarkLongRunningOutcome =

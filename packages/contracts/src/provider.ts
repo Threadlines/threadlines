@@ -476,8 +476,9 @@ export const ProviderSendTurnInput = Schema.Struct({
    */
   agentTexts: Schema.optional(Schema.Array(AgentText)),
   /**
-   * A line for the agent about the device the user sent this from (see
-   * MessageSentFrom), kept out of `input` and `typed`. A driver with a way to
+   * What the agent should know about this message besides its words: the
+   * device the user sent it from (see MessageSentFrom), and which files
+   * changed after its last reply. Kept out of `input` and `typed`. A driver with a way to
    * send it apart from the user's words does so, and drops it rather than
    * change how those words are handled; for every other driver the provider
    * service puts it in front of `input` first.

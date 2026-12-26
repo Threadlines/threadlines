@@ -18,7 +18,7 @@ import type * as Scope from "effect/Scope";
 
 import {
   mergeProviderInstanceEnvironment,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 
 /** How to run Pi: the program and the arguments before Pi's own. */
@@ -384,7 +384,7 @@ export function piProcessEnvironment(input: {
   const env: NodeJS.ProcessEnv = {
     ...mergeProviderInstanceEnvironment(
       input.instanceEnvironment,
-      input.extension ? withNonInteractiveAgentGitEnv(base) : base,
+      input.extension ? withAgentShellDefaults(base) : base,
     ),
     ...input.worktreeEnvironment,
     // Threadlines offers updates itself; Pi's own check is a network call per start.

@@ -724,6 +724,74 @@ describe("ci-precheck", () => {
     assert.equal(presentNative.warmWindowsNativeCache, false);
   });
 
+  it("warms the web React Compiler cache independently of pnpm cache hits", async () => {
+    const expectedPnpmKey = `${PNPM_CACHE_KEY_PREFIX}${PNPM_LOCK_HASH}`;
+    const webRcKey = "web-rc-cache-v1-Linux-X64-abcdef0123456789";
+    const basePushRoutes = {
+      [`repos/${REPO}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${QUEUED_SHA}&per_page=20`]:
+        {
+          workflow_runs: [
+            {
+              id: 47291728346,
+              status: "completed",
+              conclusion: "success",
+              head_branch: `gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+              created_at: "2026-12-04T07:45:00Z",
+              html_url: "https://github.com/Threadlines/threadlines/actions/runs/47291728346",
+            },
+          ],
+        },
+      [`repos/${REPO}/actions/runs/47291728346/jobs?filter=latest&per_page=100`]: {
+        jobs: passingJobs(),
+      },
+      [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedPnpmKey)}&per_page=100`]:
+        {
+          total_count: 1,
+          actions_caches: [{ key: expectedPnpmKey }],
+        },
+    };
+
+    const missingWebRc = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(webRcKey)}&per_page=100`]:
+          { total_count: 0, actions_caches: [] },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      webRcCacheKey: webRcKey,
+      nowMs: NOW_MS,
+    });
+    assert.equal(missingWebRc.skipPushCi, true);
+    assert.equal(missingWebRc.warmCache, false);
+    assert.equal(missingWebRc.warmWebRcCache, true);
+
+    const presentWebRc = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(webRcKey)}&per_page=100`]:
+          { total_count: 1, actions_caches: [{ key: webRcKey }] },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      webRcCacheKey: webRcKey,
+      nowMs: NOW_MS,
+    });
+    assert.equal(presentWebRc.skipPushCi, true);
+    assert.equal(presentWebRc.warmCache, false);
+    assert.equal(presentWebRc.warmWebRcCache, false);
+  });
+
   it("fails open and runs full CI when the GitHub API throws", async () => {
     const result = await evaluatePrecheck({
       ...baseMergeGroupInput(),

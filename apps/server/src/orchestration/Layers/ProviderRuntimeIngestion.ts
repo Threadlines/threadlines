@@ -35,6 +35,7 @@ import {
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -117,9 +118,12 @@ import {
   type StreamingMarkdownState,
 } from "../streamingMarkdownFlush.ts";
 import {
+  BackgroundWakeGrace,
   carriedBackgroundTasks,
+  endsAwaitedWork,
   NO_BACKGROUND_TASKS,
   sameAwaitedBackgroundTasks,
+  type SessionBackgroundTasks,
   toAwaitedBackgroundTask,
 } from "../sessionBackgroundTasks.ts";
 
@@ -230,6 +234,15 @@ type TurnStartRequestedDomainEvent = Extract<
 const domainCommandId = (event: TurnStartRequestedDomainEvent, tag: string): CommandId =>
   CommandId.make(`provider:${event.eventId}:${tag}`);
 
+/** Tasks that ended while the thread still reads as waiting on them: see
+ *  BackgroundWakeGrace. */
+interface HeldBackgroundTasks {
+  readonly event: ProviderRuntimeEvent;
+  readonly tasks: SessionBackgroundTasks;
+  /** The hold its timer settles; a later hold has another. */
+  readonly holdId: number;
+}
+
 type RuntimeIngestionInput =
   | {
       source: "runtime";
@@ -238,6 +251,15 @@ type RuntimeIngestionInput =
   | {
       source: "domain";
       event: TurnStartRequestedDomainEvent;
+    }
+  | {
+      source: "background-stop";
+      threadId: ThreadId;
+    }
+  | {
+      source: "background-settle";
+      threadId: ThreadId;
+      holdId: number;
     }
   | {
       source: "flush";
@@ -3799,6 +3821,110 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  const backgroundWakeGrace = yield* BackgroundWakeGrace;
+  const heldBackgroundTasks = new Map<ThreadId, HeldBackgroundTasks>();
+  let nextBackgroundHoldId = 0;
+  const backgroundSettleRequests = yield* Queue.unbounded<{
+    readonly threadId: ThreadId;
+    readonly holdId: number;
+  }>();
+  /** Threads the user stopped since their last turn: nothing wakes their agent,
+   *  so the end of the work it waited on shows at once. */
+  const backgroundStoppedByUser = new Set<ThreadId>();
+
+  /** The background tasks a session has by now, the held ones left out. */
+  const latestBackgroundTasks = (session: OrchestrationSession, event: ProviderRuntimeEvent) => {
+    const held = heldBackgroundTasks.get(session.threadId);
+    return held !== undefined &&
+      (held.event.participantId ?? null) === (event.participantId ?? null)
+      ? held.tasks
+      : carriedBackgroundTasks(session);
+  };
+
+  const storeSessionBackgroundTasks = (input: {
+    readonly event: ProviderRuntimeEvent;
+    readonly session: OrchestrationSession;
+    readonly next: SessionBackgroundTasks;
+    readonly at: string;
+  }) => {
+    const stored = carriedBackgroundTasks(input.session);
+    // Compared as a list, not a count: one agent finishing as a command
+    // starts changes what the thread waits on without changing how much.
+    if (
+      input.next.pendingBackgroundTaskCount === stored.pendingBackgroundTaskCount &&
+      input.next.awaitedBackgroundTaskCount === stored.awaitedBackgroundTaskCount &&
+      sameAwaitedBackgroundTasks(input.next.awaitedBackgroundTasks, stored.awaitedBackgroundTasks)
+    ) {
+      return Effect.void;
+    }
+    return dispatchRuntimeSessionSet({
+      commandId: providerCommandId(input.event, "background-tasks-session-set"),
+      threadId: input.session.threadId,
+      session: {
+        ...withoutLaunchMark(input.session),
+        participantId: input.event.participantId ?? null,
+        ...input.next,
+        updatedAt: input.at,
+      },
+      createdAt: input.at,
+    }).pipe(Effect.asVoid);
+  };
+
+  /** Records a session's background tasks, holding back the end of the last
+   *  one its agent waited on until the agent wakes or the grace runs out. */
+  const updateSessionBackgroundTasks = (input: {
+    readonly event: ProviderRuntimeEvent;
+    readonly session: OrchestrationSession;
+    readonly next: SessionBackgroundTasks;
+    readonly at: string;
+  }) =>
+    Effect.gen(function* () {
+      const { event, session, next } = input;
+      const held = heldBackgroundTasks.get(session.threadId);
+      if (
+        backgroundStoppedByUser.has(session.threadId) ||
+        !endsAwaitedWork(session, carriedBackgroundTasks(session), next)
+      ) {
+        heldBackgroundTasks.delete(session.threadId);
+        yield* storeSessionBackgroundTasks(input);
+        return;
+      }
+      // Another update during a hold keeps the hold's own end.
+      const holdId = held?.holdId ?? ++nextBackgroundHoldId;
+      heldBackgroundTasks.set(session.threadId, { event, tasks: next, holdId });
+      if (held === undefined) {
+        yield* Queue.offer(backgroundSettleRequests, { threadId: session.threadId, holdId });
+      }
+    });
+
+  /** The agent did not wake in time, or the user stopped it: the tasks a hold
+   *  kept back are gone from the thread too. */
+  const settleHeldBackgroundTasks = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    holdId?: number,
+  ) {
+    const held = heldBackgroundTasks.get(threadId);
+    if (held === undefined || (holdId !== undefined && held.holdId !== holdId)) {
+      return;
+    }
+    heldBackgroundTasks.delete(threadId);
+    const { thread } = yield* resolveThreadIngestionContext(threadId, { refresh: true });
+    const session = thread?.session ?? null;
+    if (
+      session === null ||
+      (held.event.participantId ?? null) !== sessionSlotParticipantId(session) ||
+      !runtimeEventMatchesThreadSession(held.event, session)
+    ) {
+      return;
+    }
+    yield* storeSessionBackgroundTasks({
+      event: held.event,
+      session,
+      next: held.tasks,
+      at: DateTime.formatIso(yield* DateTime.now),
+    });
+  });
+
   const processContentDeltaEvent = Effect.fnUntraced(function* (
     event: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }>,
   ) {
@@ -4867,6 +4993,26 @@ const make = Effect.gen(function* () {
             });
           }
 
+          // Held tasks stay held only while the thread sits idle: a turn that
+          // starts is the wake-up they were held for.
+          const endsHold =
+            event.type === "session.started" ||
+            event.type === "session.exited" ||
+            status !== "ready" ||
+            nextActiveTurnId !== null;
+          const backgroundTasks =
+            event.type === "session.started" || event.type === "session.exited"
+              ? NO_BACKGROUND_TASKS
+              : endsHold && thread.session !== null
+                ? latestBackgroundTasks(thread.session, event)
+                : carriedBackgroundTasks(thread.session);
+          if (endsHold) {
+            heldBackgroundTasks.delete(thread.id);
+          }
+          if (event.type === "turn.started") {
+            backgroundStoppedByUser.delete(thread.id);
+          }
+
           const session = {
             threadId: thread.id,
             participantId: event.participantId ?? null,
@@ -4883,9 +5029,7 @@ const make = Effect.gen(function* () {
             runtimeMode: thread.session?.runtimeMode ?? "full-access",
             checkoutCwd: thread.session?.checkoutCwd ?? null,
             activeTurnId: nextActiveTurnId,
-            ...(event.type === "session.started" || event.type === "session.exited"
-              ? NO_BACKGROUND_TASKS
-              : carriedBackgroundTasks(thread.session)),
+            ...backgroundTasks,
             lastError,
             updatedAt: sessionUpdatedAt,
           };
@@ -4969,33 +5113,21 @@ const make = Effect.gen(function* () {
             .filter((task) => task.ambient !== true)
             .map((task) => [task.taskId, task] as const),
         );
-        const nextPendingCount = pendingTasks.size;
         // A task meant to keep running (a dev server) still holds the runtime
         // open, but the thread is not waiting on it.
         const nextAwaitedTasks = [...pendingTasks.values()]
           .filter((task) => task.awaited !== false)
           .map(toAwaitedBackgroundTask);
-        // Compared as a list, not a count: one agent finishing as a command
-        // starts changes what the thread waits on without changing how much.
-        if (
-          nextPendingCount !== (thread.session.pendingBackgroundTaskCount ?? 0) ||
-          nextAwaitedTasks.length !== thread.session.awaitedBackgroundTaskCount ||
-          !sameAwaitedBackgroundTasks(nextAwaitedTasks, thread.session.awaitedBackgroundTasks ?? [])
-        ) {
-          yield* dispatchRuntimeSessionSet({
-            commandId: providerCommandId(event, "task-snapshot-session-set"),
-            threadId: thread.id,
-            session: {
-              ...withoutLaunchMark(thread.session),
-              participantId: event.participantId ?? null,
-              pendingBackgroundTaskCount: nextPendingCount,
-              awaitedBackgroundTaskCount: nextAwaitedTasks.length,
-              awaitedBackgroundTasks: nextAwaitedTasks,
-              updatedAt: now,
-            },
-            createdAt: now,
-          });
-        }
+        yield* updateSessionBackgroundTasks({
+          event,
+          session: thread.session,
+          next: {
+            pendingBackgroundTaskCount: pendingTasks.size,
+            awaitedBackgroundTaskCount: nextAwaitedTasks.length,
+            awaitedBackgroundTasks: nextAwaitedTasks,
+          },
+          at: now,
+        });
       }
 
       // Track provider task edges when no authoritative snapshot owns the
@@ -5005,7 +5137,10 @@ const make = Effect.gen(function* () {
         thread.session != null &&
         event.payload.pendingCountManagedBySnapshot !== true
       ) {
-        const currentPendingCount = thread.session.pendingBackgroundTaskCount ?? 0;
+        const currentPendingCount = latestBackgroundTasks(
+          thread.session,
+          event,
+        ).pendingBackgroundTaskCount;
         if (event.type === "task.completed" && currentPendingCount === 0) {
           // Clamping hides drift: an unmatched completion here means some other
           // still-running task already lost its decrement, so make it loud.
@@ -5023,20 +5158,17 @@ const make = Effect.gen(function* () {
             ? currentPendingCount + 1
             : Math.max(0, currentPendingCount - 1);
         if (nextPendingCount !== currentPendingCount) {
-          yield* dispatchRuntimeSessionSet({
-            commandId: providerCommandId(event, "task-pending-session-set"),
-            threadId: thread.id,
-            session: {
-              ...withoutLaunchMark(thread.session),
-              participantId: event.participantId ?? null,
+          yield* updateSessionBackgroundTasks({
+            event,
+            session: thread.session,
+            next: {
               pendingBackgroundTaskCount: nextPendingCount,
               // Edges carry no intent, so every task is awaited, and no list:
               // with nothing describing them, the wait stays unspecific.
               awaitedBackgroundTaskCount: nextPendingCount,
               awaitedBackgroundTasks: [],
-              updatedAt: now,
             },
-            createdAt: now,
+            at: now,
           });
         }
       }
@@ -5769,6 +5901,11 @@ const make = Effect.gen(function* () {
         return processRuntimeEvent(input.event);
       case "domain":
         return processDomainEvent(input.event);
+      case "background-stop":
+        backgroundStoppedByUser.add(input.threadId);
+        return settleHeldBackgroundTasks(input.threadId);
+      case "background-settle":
+        return settleHeldBackgroundTasks(input.threadId, input.holdId);
       case "flush":
         return flushPendingStreamingAssistantMessages(input.threadId).pipe(Effect.asVoid);
       case "subagent-result-flush":
@@ -5798,14 +5935,7 @@ const make = Effect.gen(function* () {
           ...(input.source === "runtime" || input.source === "domain"
             ? { eventId: input.event.eventId, eventType: input.event.type }
             : {
-                eventId:
-                  input.source === "flush"
-                    ? "streaming-assistant-flush"
-                    : input.source === "subagent-result-flush"
-                      ? "subagent-result-flush"
-                      : input.source === "side-turn-flush"
-                        ? "side-turn-flush"
-                        : "activity-stream-flush",
+                eventId: input.source === "flush" ? "streaming-assistant-flush" : input.source,
                 eventType: "flush",
               }),
           cause: Cause.pretty(cause),
@@ -5891,11 +6021,28 @@ const make = Effect.gen(function* () {
           ) {
             invalidateThreadIngestionContext(event.payload.threadId);
           }
+          if (event.type === "thread.turn-interrupt-requested") {
+            const { threadId } = event.payload;
+            return worker.enqueue(threadId, { source: "background-stop", threadId });
+          }
           if (event.type !== "thread.turn-start-requested") {
             return Effect.void;
           }
           return worker.enqueue(event.payload.threadId, { source: "domain", event });
         }),
+      );
+      yield* Effect.forkScoped(
+        Queue.take(backgroundSettleRequests).pipe(
+          Effect.flatMap(({ threadId, holdId }) =>
+            Effect.sleep(backgroundWakeGrace).pipe(
+              Effect.andThen(
+                worker.enqueue(threadId, { source: "background-settle", threadId, holdId }),
+              ),
+              Effect.forkChild,
+            ),
+          ),
+          Effect.forever,
+        ),
       );
       yield* Effect.forkScoped(
         Queue.take(streamingFlushRequests).pipe(

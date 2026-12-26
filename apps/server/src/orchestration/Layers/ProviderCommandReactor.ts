@@ -182,7 +182,12 @@ import { buildIndependentReviewPrompt, type ReviewCallerWait } from "../roomRevi
 import { assetsThreadsNamedIn, checkoutsNamedIn } from "../reviewReadRoots.ts";
 import { PAGE_ASSETS_DIR_NAME, pageAssetsDir } from "../../pages/PageStore.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
-import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
+import { filesChangedNote } from "../filesChangedNote.ts";
+import {
+  isSlashCommand,
+  messageSentFromNote,
+  previousMessageSentFrom,
+} from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
@@ -683,6 +688,8 @@ const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const PROVIDER_INTERRUPT_ACK_TIMEOUT = Duration.seconds(10);
 /** How long preparing a session for a turn (a restart included) may take. */
 const TURN_PREPARATION_TIMEOUT = Duration.seconds(90);
+/** How long a message may wait to hear which files changed since the agent's last reply. */
+const FILES_CHANGED_TIMEOUT = Duration.millis(500);
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
 /**
@@ -1523,6 +1530,8 @@ const make = Effect.gen(function* () {
     readonly refusedMove?: RefusedMove;
     readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
+    /** For a session read a while ago: tasks that ended since stay ended. */
+    readonly keepBackgroundTasks?: true;
     readonly peerDelivery?: "failed" | "retried";
     readonly sourceProposedPlan?: SourceProposedPlanReference;
   }) =>
@@ -1538,6 +1547,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
+      ...(input.keepBackgroundTasks === true ? { keepBackgroundTasks: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
         input.session.lastError === null || input.session.lastError === undefined
@@ -1786,6 +1796,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
+      keepBackgroundTasks: true,
       ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       createdAt: updatedAt,
       turnStartedBy,
@@ -4679,6 +4690,46 @@ const make = Effect.gen(function* () {
           { concurrency: "unbounded" },
         ).pipe(Effect.map((entries) => new Map(entries)));
 
+  /**
+   * Files that changed after an agent's last turn: the snapshot that turn
+   * left against the one taken for this message. Empty when either is
+   * missing or the comparison is slow; the message never waits on it for long.
+   */
+  const filesChangedSinceReply = (
+    threadId: ThreadId,
+    participantId: ThreadParticipantId | null,
+    requestKey: string,
+  ) =>
+    Effect.gen(function* () {
+      const since = yield* (
+        projectionSnapshotQuery.getLastTurnCheckpoint?.({
+          threadId,
+          participantId,
+        }) ?? Effect.succeed(Option.none<CheckpointRef>())
+      );
+      if (Option.isNone(since)) return [];
+      const now = yield* checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
+        Effect.sync(() => preTurn.getLatest()),
+      );
+      // One left from an earlier message is older than the agent's own edits.
+      if (now?.requestKey !== requestKey) return [];
+      const entries = yield* checkpointStore.diffCheckpointEntries({
+        cwd: now.cwd,
+        fromCommit: since.value,
+        toCommit: now.checkpointRef,
+      });
+      return entries.map((entry) => entry.path);
+    }).pipe(
+      Effect.timeoutOption(FILES_CHANGED_TIMEOUT),
+      Effect.map(Option.getOrElse((): ReadonlyArray<string> => [])),
+      Effect.catch((error) =>
+        Effect.logDebug("could not tell which files changed since the agent's last reply", {
+          threadId,
+          detail: error.message,
+        }).pipe(Effect.as([])),
+      ),
+    );
+
   const forkWarmScratchIndex = (cwd: string | undefined) => {
     const warmScratchIndex = checkpointStore.warmScratchIndex;
     if (cwd === undefined || warmScratchIndex === undefined || reactorScope === undefined) {
@@ -6553,6 +6604,19 @@ const make = Effect.gen(function* () {
             "preparing",
           );
         }
+        const changedNote =
+          checkpointFailed || isSlashCommand(message.text)
+            ? undefined
+            : filesChangedNote(
+                yield* filesChangedSinceReply(
+                  event.payload.threadId,
+                  event.payload.participantId ?? null,
+                  preTurnRequestKey,
+                ),
+              );
+        const turnNote = [turnRequest.deviceNote, changedNote]
+          .filter((note) => note !== undefined)
+          .join("\n");
         yield* historyDebtClaimed;
         agentGitGuardLookup.setActiveTurn(turnRequest.threadId, {
           token: activeGitTurnToken,
@@ -6567,6 +6631,7 @@ const make = Effect.gen(function* () {
         yield* providerService
           .sendTurn({
             ...turnRequest,
+            ...(turnNote.length > 0 ? { deviceNote: turnNote } : {}),
             // Even a first send must stay on the active account we just checked.
             ...(hasUsageSource ? { requireSharedHistory: true as const } : {}),
             requestedAt,
@@ -7132,6 +7197,8 @@ const make = Effect.gen(function* () {
           lastError: null,
           updatedAt: event.payload.createdAt,
         },
+        // Read before the interrupt, which can end background tasks too.
+        keepBackgroundTasks: true,
         createdAt: event.payload.createdAt,
       });
     }

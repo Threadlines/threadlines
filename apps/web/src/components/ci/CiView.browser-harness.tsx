@@ -35,6 +35,8 @@ import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc
 import { SidebarProvider } from "../ui/sidebar";
 import { CiView } from "./CiView";
 import type { CiRunSelection } from "./ciRoute.logic";
+import { CI_INSIGHTS_CHOICE_KEY } from "./useCiInsightsChoice";
+import { CI_PAGE_SHAPE_KEY } from "./useCiPageShape";
 
 export const ENVIRONMENT_ID = EnvironmentId.make("ci-browser-test");
 export const PROJECT_ID = ProjectId.make("project-app");
@@ -45,7 +47,7 @@ const DESCRIPTOR: ExecutionEnvironmentDescriptor = {
   label: "This device",
   platform: { os: "darwin", arch: "arm64" },
   serverVersion: "0.0.0-test",
-  capabilities: { repositoryIdentity: true, ci: true },
+  capabilities: { repositoryIdentity: true, ci: true, ciInsights: true },
 };
 
 export const ago = (seconds: number) => new Date(Date.now() - seconds * 1_000).toISOString();
@@ -140,6 +142,23 @@ export function makeCiApi(overrides: Partial<CiApi> = {}): CiApi {
     refs: vi.fn(async () => ({ branches: ["release/2.0", "main"], tags: [], hasMore: false })),
     dispatch: vi.fn(async () => ({ runId: null })),
     runAction: vi.fn(async () => undefined),
+    insights: vi.fn(async () => ({
+      lines: [],
+      since: ago(60 * 86_400),
+      reading: "done" as const,
+      countsReruns: true,
+      hasJobs: true,
+      readAt: ago(0),
+    })),
+    insightJobs: vi.fn(async () => ({
+      passedRuns: 0,
+      waitMs: null,
+      jobs: [],
+      failedRuns: 0,
+      countsReruns: true,
+      neverStarted: 0,
+      failing: [],
+    })),
     updateAlerts: vi.fn(async () => ({ repositories: [], failures: [] })),
     ...overrides,
   };
@@ -149,15 +168,15 @@ export function makeCiApi(overrides: Partial<CiApi> = {}): CiApi {
 function RoutedCiView({ start }: { readonly start: CiRunSelection | null }) {
   const [selection, setSelection] = useState(start);
   const [isStarting, setIsStarting] = useState(false);
-  const [filter, setFilter] = useState<Parameters<typeof CiView>[0]["filter"]>("all");
+  const [tab, setTab] = useState<Parameters<typeof CiView>[0]["tab"]>("all");
   const [project, setProject] = useState<string | null>(null);
   return (
     <CiView
-      filter={filter}
+      tab={tab}
       project={project}
       selection={selection}
       isStarting={isStarting}
-      onFilterChange={setFilter}
+      onTabChange={setTab}
       onProjectChange={setProject}
       onSelectionChange={(next) => {
         setIsStarting(false);
@@ -218,4 +237,6 @@ export function resetCiPage(): void {
   resetSavedEnvironmentRuntimeStoreForTests();
   __resetEnvironmentApiOverridesForTests();
   useCiAlertsStore.setState({ failures: [], repositories: [] });
+  localStorage.removeItem(CI_PAGE_SHAPE_KEY);
+  localStorage.removeItem(CI_INSIGHTS_CHOICE_KEY);
 }

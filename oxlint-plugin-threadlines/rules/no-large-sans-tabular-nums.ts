@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Schibsted Grotesk's OpenType `tnum` table widens commas, periods, and currency
 // symbols to full digit width, which creates awkward gaps ("$2 .72", "766 ,210")

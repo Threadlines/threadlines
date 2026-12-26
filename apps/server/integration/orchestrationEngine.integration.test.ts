@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import type { TestTurnResponse } from "./TestProviderAdapter.integration.ts";
 import {
   gitRefExists,
   gitShowFileAtRef,
@@ -454,6 +455,63 @@ it.live("runs multi-turn file edits and persists checkpoint diffs", () =>
         ),
         "v3\n",
       );
+    }),
+  ),
+);
+
+it.live("tells the agent which files changed after its last reply, but not its own edits", () =>
+  withHarness((harness) =>
+    Effect.gen(function* () {
+      yield* seedProjectAndThread(harness);
+      const sent: Array<string> = [];
+      const turn = (count: number) => {
+        const base = (step: number) => ({
+          ...runtimeBase(`evt-changed-${count}-${step}`, `2026-02-24T10:0${count}:0${step}.000Z`),
+          threadId: THREAD_ID,
+          turnId: FIXTURE_TURN_ID,
+        });
+        const response: TestTurnResponse = {
+          events: [
+            { type: "turn.started", ...base(1) },
+            // The second turn edits a file and ends without a reply.
+            ...(count === 2
+              ? []
+              : [{ type: "message.delta" as const, ...base(2), delta: "Done.\n" }]),
+            { type: "turn.completed", ...base(3), status: "completed" },
+          ],
+          mutateWorkspace: (input) =>
+            Effect.sync(() => {
+              sent.push(input.sent);
+              fs.writeFileSync(path.join(input.cwd, "README.md"), `turn ${count}\n`, "utf8");
+            }),
+        };
+        return Effect.gen(function* () {
+          yield* count === 1
+            ? harness.adapterHarness!.queueTurnResponseForNextSession(response)
+            : harness.adapterHarness!.queueTurnResponse(THREAD_ID, response);
+          yield* startTurn({
+            harness,
+            commandId: `cmd-changed-${count}`,
+            messageId: `msg-changed-${count}`,
+            text: `Message ${count}`,
+          });
+          yield* harness.waitForReceipt(
+            (receipt): receipt is TurnProcessingQuiescedReceipt =>
+              receipt.type === "turn.processing.quiesced" &&
+              receipt.threadId === THREAD_ID &&
+              receipt.checkpointTurnCount === count,
+          );
+        });
+      };
+
+      yield* turn(1);
+      yield* turn(2);
+      fs.writeFileSync(path.join(harness.workspaceDir, "limits.json"), "{}\n", "utf8");
+      yield* turn(3);
+
+      assert.deepEqual(sent.slice(0, 2), ["Message 1", "Message 2"]);
+      assert.include(sent[2], 'after your last reply: "limits.json".');
+      assert.include(sent[2], "Message 3");
     }),
   ),
 );
