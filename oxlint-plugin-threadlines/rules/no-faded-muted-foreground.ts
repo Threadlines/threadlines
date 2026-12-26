@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Secondary text stays opaque `--muted-foreground`; fading it with opacity
 // suffixes (`/70`, `/80`) drops contrast below 4.5:1 on dark surfaces.

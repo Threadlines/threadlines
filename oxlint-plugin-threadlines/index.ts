@@ -1,4 +1,4 @@
-import { definePlugin } from "@oxlint/plugins";
+import { definePlugin } from "vite-plus/lint/plugins";
 
 import awaitTestPageReset from "./rules/await-test-page-reset.ts";
 import noFadedMutedForeground from "./rules/no-faded-muted-foreground.ts";

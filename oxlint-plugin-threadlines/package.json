@@ -7,13 +7,9 @@
     "test": "node ./node_modules/vite-plus/bin/vp test run --config ../vite.config.ts --testTimeout=30000"
   },
   "dependencies": {
-    "@effect/platform-node": "catalog:",
-    "@oxlint/plugins": "catalog:",
     "effect": "catalog:"
   },
   "devDependencies": {
-    "@effect/vitest": "catalog:",
-    "oxlint": "1.99.0",
     "typescript": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:",

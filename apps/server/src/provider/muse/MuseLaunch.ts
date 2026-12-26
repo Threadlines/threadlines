@@ -16,7 +16,7 @@ import type { ProviderInstanceEnvironment, RuntimeMode } from "@threadlines/cont
 
 import {
   mergeProviderInstanceEnvironment,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 
 /** Muse's built-in permission profiles (`session/start` / `session/resume`). */
@@ -156,7 +156,7 @@ export function museHostEnvironment(
     if (name.toUpperCase() !== MUSE_API_KEY_ENV) base[name] = value;
   }
   return {
-    ...mergeProviderInstanceEnvironment(instanceEnvironment, withNonInteractiveAgentGitEnv(base)),
+    ...mergeProviderInstanceEnvironment(instanceEnvironment, withAgentShellDefaults(base)),
     MUSE_NO_AUTO_UPDATE: "1",
   };
 }

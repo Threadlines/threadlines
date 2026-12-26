@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  grokSessionFolder,
   initialCodexScanState,
   initialMuseScanState,
   parseClaudeLine,
@@ -8,6 +9,7 @@ import {
   parseGrokLine,
   parseMuseLine,
   parsePiLine,
+  parseSessionFolder,
   piSessionIdFromFileName,
   totalTokens,
 } from "./usageTranscripts.ts";
@@ -89,6 +91,31 @@ describe("parseClaudeLine", () => {
   it("ignores records that are not assistant messages", () => {
     expect(parseClaudeLine(JSON.stringify({ type: "user", message: {} }))).toBeNull();
     expect(parseClaudeLine("not json")).toBeNull();
+  });
+});
+
+describe("session folders", () => {
+  it("reads the folder each agent writes in its session files", () => {
+    const folder = "/work/shop";
+    for (const [provider, line] of [
+      ["claude", { type: "user", cwd: folder }],
+      ["codex", { type: "session_meta", payload: { id: "a", cwd: folder } }],
+      ["codex", { type: "turn_context", payload: { model: "m", cwd: folder } }],
+      ["pi", { type: "session", version: 3, cwd: folder }],
+      ["muse", { payload: { event: { session: { workspace_root: folder } } } }],
+    ] as const) {
+      expect(parseSessionFolder(JSON.stringify(line), provider)).toBe(folder);
+    }
+    // What a tool printed is not where the conversation runs.
+    const printed = { type: "response_item", payload: { cwd: "/elsewhere" } };
+    expect(parseSessionFolder(JSON.stringify(printed), "codex")).toBeUndefined();
+  });
+
+  it("reads Grok's folder from the name it files the session under", () => {
+    expect(grokSessionFolder("%2Fwork%2Fmy%20shop")).toBe("/work/my shop");
+    expect(grokSessionFolder("C%3A%5Cwork%5Cshop")).toBe("C:\\work\\shop");
+    expect(grokSessionFolder("shop")).toBeUndefined();
+    expect(grokSessionFolder("%2")).toBeUndefined();
   });
 });
 

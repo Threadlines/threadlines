@@ -28,6 +28,8 @@ import {
   USAGE_LEGACY_PROVIDER_KINDS,
   USAGE_MAX_WINDOW_DAYS,
   USAGE_RECENT_HOURS,
+  type UsageByProject,
+  type UsageDay,
   type UsageProviderKind,
   type UsageSource,
   type UsageSummary,
@@ -76,9 +78,15 @@ import {
   resolveClaudeProjectsDir,
   resolveCodexSessionsDir,
 } from "../workspace/agentHistoryDirs.ts";
-import { hourStartOf, UsageAggregator } from "./usageAggregation.ts";
+import {
+  type AggregateResult,
+  foldFoldersIntoProjects,
+  hourStartOf,
+  UsageAggregator,
+} from "./usageAggregation.ts";
 import { USAGE_LEDGER_PROVIDERS, usageLedgerDir } from "./usageLedger.ts";
 import { readOpenCodeUsage } from "./usageOpenCode.ts";
+import { UsageProjects } from "./UsageProjects.ts";
 import {
   type ModelRate,
   parseCompactRateTable,
@@ -109,6 +117,8 @@ const RATES_TTL_MS = 24 * 60 * 60 * 1000;
 
 const RATES_FETCH_TIMEOUT_MS = 10_000;
 const SCAN_CACHE_PERSIST_DEBOUNCE_MS = 5_000;
+/** Past this the page gets its figures without the split by project. */
+const PROJECT_SPLIT_TIMEOUT_MS = 8_000;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -232,6 +242,7 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const settingsService = yield* ServerSettingsService;
   const httpClient = yield* HttpClient.HttpClient;
+  const usageProjects = yield* UsageProjects;
   const serviceScope = yield* Scope.Scope;
 
   const fileCache: ScanCache = new Map();
@@ -634,6 +645,33 @@ export const make = Effect.gen(function* () {
   }
   const inFlightSummaries = new Map<string, InFlightSummaryRead>();
 
+  /**
+   * The folder cells as projects. A failed lookup leaves the split out: the
+   * page then says projects are missing, and every other figure still stands.
+   */
+  const splitByProject = (aggregated: AggregateResult): Effect.Effect<UsageByProject | null> => {
+    const folders = new Set(
+      [...aggregated.folderDays, ...aggregated.folderHours].flatMap((cell) =>
+        cell.folder === undefined ? [] : [cell.folder],
+      ),
+    );
+    return usageProjects.resolve(folders).pipe(
+      Effect.timeout(PROJECT_SPLIT_TIMEOUT_MS),
+      Effect.map(({ list, projectOf }) => ({
+        list,
+        buckets: foldFoldersIntoProjects(aggregated.folderDays, projectOf).map(
+          ({ period, ...cell }) => ({ day: period as UsageDay, ...cell }),
+        ),
+        hourlyBuckets: foldFoldersIntoProjects(aggregated.folderHours, projectOf).map(
+          ({ period, ...cell }) => ({ hourStartMs: period, ...cell }),
+        ),
+      })),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not split usage by project", { cause }).pipe(Effect.as(null)),
+      ),
+    );
+  };
+
   const runReadSummary = Effect.fn("UsageService.readSummary")(function* (
     input: UsageSummaryInput,
     shownProviders: ReadonlySet<string>,
@@ -661,6 +699,7 @@ export const make = Effect.gen(function* () {
       // The current hour and the USAGE_RECENT_HOURS before it, which is one
       // hour of slack for a client whose clock trails this one.
       hourlySinceMs: hourStartOf(startedAtMs) - USAGE_RECENT_HOURS * HOUR_MS,
+      byFolder: input.includeProjects === true,
     });
 
     const sources: UsageSource[] = [];
@@ -785,6 +824,7 @@ export const make = Effect.gen(function* () {
     yield* schedulePersistScanCache;
 
     const aggregated = aggregator.finish();
+    const projects = input.includeProjects === true ? yield* splitByProject(aggregated) : null;
     const readAt = yield* DateTime.now;
     const finishedAtMs = yield* Clock.currentTimeMillis;
 
@@ -796,6 +836,7 @@ export const make = Effect.gen(function* () {
       untilDay: input.untilDay,
       buckets: aggregated.buckets,
       hourlyBuckets: aggregated.hourlyBuckets,
+      ...(projects === null ? {} : { projects }),
       sources,
       pricing: {
         status: ratesStatus,
@@ -850,6 +891,7 @@ export const make = Effect.gen(function* () {
       input.untilDay,
       input.timeZone,
       [...shownProviders].toSorted(),
+      input.includeProjects === true,
     ]);
 
     return Effect.uninterruptibleMask((restore) =>

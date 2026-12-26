@@ -173,6 +173,7 @@ import { ProviderRegistryLive } from "./provider/Layers/ProviderRegistry.ts";
 import { OutsideWorkLookupLive } from "./orchestration/Layers/OutsideWorkLookupLive.ts";
 import { AgentGitGuardLookupLive } from "./orchestration/Layers/AgentGitGuardLookupLive.ts";
 import { agentGitGuardRouteLayer } from "./provider/agentGitGuardRoute.ts";
+import { agentZsh } from "./provider/agentZsh.ts";
 import { ServerSettingsLive } from "./serverSettings.ts";
 import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "./project/Layers/RepositoryIdentityResolver.ts";
@@ -246,6 +247,7 @@ import { databaseUntouchedSinceReboot, serverStartupSteps } from "./startupSteps
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer.ts";
 import { ThreadSearchLive } from "./orchestration/Layers/ThreadSearch.ts";
+import { UsageProjectsLive } from "./usage/UsageProjects.ts";
 import { UsageServiceLive } from "./usage/UsageService.ts";
 import {
   clearOwnPersistedServerRuntimeState,
@@ -599,6 +601,11 @@ const ProviderLayerLive = ProviderServiceLive.pipe(
       ),
     ),
   ),
+);
+
+/** One resolver, and so one cache, for everything that asks which repository a folder is in. */
+const RepositoryIdentityLayerLive = RepositoryIdentityResolverLive.pipe(
+  Layer.provide(ServerSecretStoreLive),
 );
 
 const PersistenceLayerLive = SqlitePersistenceLayerLive.pipe(timeStartupLayer("databaseMs"));
@@ -957,7 +964,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(ServerSettingsLive),
   Layer.provideMerge(WorkspaceLayerLive),
   Layer.provideMerge(ProjectFaviconResolverLive),
-  Layer.provideMerge(RepositoryIdentityResolverLive.pipe(Layer.provide(ServerSecretStoreLive))),
+  Layer.provideMerge(RepositoryIdentityLayerLive),
   // Below the settings in this chain but follows the computer's name in them:
   // the same layer, so the one instance.
   Layer.provideMerge(ServerEnvironmentLive.pipe(Layer.provide(ServerSettingsLive))),
@@ -992,6 +999,16 @@ const AssistantAlertsLayerLive = AssistantAlertsLive.pipe(
   Layer.provideMerge(RuntimeDependenciesLive),
 );
 
+const UsageLayerLive = UsageServiceLive.pipe(
+  Layer.provide(
+    UsageProjectsLive.pipe(
+      Layer.provide(PersistenceLayerLive),
+      Layer.provide(RepositoryIdentityLayerLive),
+    ),
+  ),
+  Layer.provide(ServerSettingsLive),
+);
+
 const ThreadSearchLayerLive = ThreadSearchLive.pipe(Layer.provide(PersistenceLayerLive));
 
 const RuntimeServicesLive = Layer.mergeAll(
@@ -1010,9 +1027,9 @@ const RuntimeServicesLive = Layer.mergeAll(
     Layer.provide(AssistantAlertsLayerLive),
   ),
   // Usage reads provider transcripts straight off disk, so it needs only
-  // settings (for the resolved provider homes) plus the platform services and
-  // HTTP client provided further out.
-  UsageServiceLive.pipe(Layer.provide(ServerSettingsLive)),
+  // settings (for the resolved provider homes) and the projects its folders
+  // belong to, plus the platform services and HTTP client provided further out.
+  UsageLayerLive,
 );
 
 const makeSourceControlAuthInvalidation = Effect.gen(function* () {
@@ -1159,6 +1176,8 @@ export const makeServerLayer = Layer.unwrap(
     yield* compactDatabaseAtStart(config);
 
     fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
+    // Before the providers are built: each works out its environment once.
+    yield* agentZsh.provide(config.stateDir);
 
     const httpListeningLayer = Layer.effectDiscard(
       Effect.gen(function* () {

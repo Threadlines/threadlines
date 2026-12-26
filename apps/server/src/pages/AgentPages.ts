@@ -55,7 +55,7 @@ import {
   agentPageShareLink,
   agentPageTheme,
   clampAgentPageHeight,
-  findViewportHeightUnit,
+  settleViewportHeights,
   threadHasTurn,
 } from "@threadlines/shared/agentPages";
 import { buildAgentPageDocument } from "@threadlines/shared/agentPageDocument";
@@ -291,9 +291,6 @@ interface ViewerThemeRecord {
   readonly updatedAt: number;
 }
 
-const viewportHeightDetail = (found: string) =>
-  `The page uses a viewport height unit (${found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set the height, or use fixed pixel heights.`;
-
 const sanitizeViewerTheme = (input: AgentPageViewerThemeInput): AgentPageTheme => {
   const fallback = AGENT_PAGE_FALLBACK_THEMES[input.appearance];
   const variables: Record<string, string> = { ...fallback.variables };
@@ -454,14 +451,8 @@ const make = Effect.gen(function* () {
         source.source === "inline"
           ? { kind: source.kind, content: source.content }
           : yield* readPageAssetFile({ assetsRoot, path: source.path });
-      if (raw.kind === "html") {
-        const viewportUnit = findViewportHeightUnit(raw.content);
-        if (viewportUnit !== undefined) {
-          return { refused: viewportHeightDetail(viewportUnit) } as const;
-        }
-      }
       const content = yield* inlinePageImages({
-        content: raw.content,
+        content: raw.kind === "html" ? settleViewportHeights(raw.content) : raw.content,
         assetsRoot,
         checkTextAsset: (text) => {
           const [watched] = secretScrubber.contains([text]);
@@ -550,7 +541,6 @@ const make = Effect.gen(function* () {
 
       const prepared =
         preparedDraft !== null ? preparedDraft : yield* preparePageSource(scope.threadId, source!);
-      if ("refused" in prepared) return { outcome: "refused" as const, detail: prepared.refused };
 
       const participantId = scope.participantId;
       const lock = yield* lockFor(`${scope.threadId}\u0000${pageId}`);
@@ -778,7 +768,11 @@ const make = Effect.gen(function* () {
           pageId,
           kind: published.kind,
           title: title.length > 0 ? title : "Page",
-          content: Effect.succeed(published.content),
+          content: Effect.succeed(
+            published.kind === "html"
+              ? settleViewportHeights(published.content)
+              : published.content,
+          ),
           icon: input.icon,
           shareUrl,
           adopted: true,
@@ -807,7 +801,6 @@ const make = Effect.gen(function* () {
         Math.max(MIN_PREVIEW_WIDTH, Math.round(input.width ?? AGENT_PAGE_COLUMN_WIDTH)),
       );
       const prepared = yield* preparePageSource(scope.threadId, source);
-      if ("refused" in prepared) return { outcome: "refused" as const, detail: prepared.refused };
       const [watched] = secretScrubber.contains([prepared.content]);
       if (watched !== undefined) {
         return {

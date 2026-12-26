@@ -18,6 +18,27 @@ const assistant = JSON.stringify({
   timestamp,
   message: { model: "m", usage: { input_tokens: 123 } },
 });
+/** One Muse model call, and one `@cursor/sdk` run, in as few fields as count. */
+const MUSE_MODEL_CALL = {
+  id: "call-1",
+  payload_type: "runtime.session",
+  stream: { kind: "session", id: "sub" },
+  recorded_at: 1_792_131_040_527_451,
+  payload: {
+    kind: "run",
+    event: {
+      kind: "model_completed",
+      model: "muse",
+      usage: { input_tokens: 5, output_tokens: 1, cached_tokens: 0 },
+    },
+  },
+};
+const CURSOR_RUN = {
+  agentId: "agent",
+  runId: "run",
+  usage: { inputTokens: 5, outputTokens: 1 },
+  endedAt: 1_792_131_040_527,
+};
 const tail = (text: string) => Buffer.from(text).subarray(-64).toString("hex");
 
 describe("streaming JSONL reads", () => {
@@ -128,5 +149,44 @@ describe("streaming JSONL reads", () => {
     expect(await readTranscriptRecords(file, "codex", 0)).toMatchObject([
       { model: "model", sessionId: "a", totals: { uncachedInputTokens: 7 } },
     ]);
+  });
+
+  it("gives every record the folder its conversation started in", async () => {
+    const save = async (name: string, ...lines: readonly object[]) => {
+      const saved = path.join(dir, name);
+      await fs.mkdir(path.dirname(saved), { recursive: true });
+      await fs.writeFile(saved, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+      return saved;
+    };
+    const folders = async (saved: string, provider: "claude" | "grok" | "muse") =>
+      (await readTranscriptRecords(saved, provider, 0))?.map((record) => record.folder);
+    const turn = (cwd: string) => ({ ...JSON.parse(assistant), cwd });
+
+    // An agent that changes folder is still working on the same project.
+    const claude = await save("a.jsonl", turn("/work/shop"), turn("/work/shop/apps/web"));
+    expect(await folders(claude, "claude")).toEqual(["/work/shop", "/work/shop"]);
+
+    const grok = await save("%2Fwork%2Fshop/id/updates.jsonl", {
+      timestamp: Date.parse(timestamp),
+      params: {
+        sessionId: "s",
+        update: {
+          sessionUpdate: "turn_completed",
+          prompt_id: "p",
+          usage: { modelUsage: { m: { inputTokens: 5, outputTokens: 1 } } },
+        },
+      },
+    });
+    expect(await folders(grok, "grok")).toEqual(["/work/shop"]);
+
+    await save("muse/s/session.jsonl", { payload: { workspace_root: "/work/shop" } });
+    const subagent = await save("muse/s/subagent/x/session.jsonl", MUSE_MODEL_CALL);
+    expect(await folders(subagent, "muse")).toEqual(["/work/shop"]);
+
+    const runs = path.join(dir, "agent", "runs.json");
+    await save("agent/agent.json", { cwd: "/work/shop" });
+    await fs.writeFile(runs, JSON.stringify([CURSOR_RUN]));
+    const cursor = await readTranscriptRecords(runs, "grok", 0, "cursorRuns");
+    expect(cursor?.map((record) => record.folder)).toEqual(["/work/shop"]);
   });
 });

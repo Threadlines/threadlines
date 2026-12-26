@@ -34,7 +34,7 @@ import {
 import { type LaunchGate, makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
   mergeProviderInstanceEnvironment,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
@@ -212,10 +212,7 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
             : DRIVER_KIND === "acpRegistry"
               ? "acpRegistrySuggestions"
               : undefined;
-        const processEnv = mergeProviderInstanceEnvironment(
-          environment,
-          withNonInteractiveAgentGitEnv(),
-        );
+        const processEnv = mergeProviderInstanceEnvironment(environment, withAgentShellDefaults());
         const continuationIdentity = descriptor.continuationKey
           ? {
               driverKind: DRIVER_KIND,

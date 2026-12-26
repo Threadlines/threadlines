@@ -7,6 +7,7 @@
  * @module usageTranscripts
  */
 import type { UsageProviderKind, UsageTokenTotals } from "@threadlines/contracts";
+import { isWindowsAbsolutePath } from "@threadlines/shared/path";
 
 export interface UsageRecord {
   readonly provider: UsageProviderKind;
@@ -26,6 +27,11 @@ export interface UsageRecord {
    * unique and needs no dedup.
    */
   readonly dedupeKey: string | null;
+  /**
+   * The folder the conversation started in, which is how usage is split by
+   * project. Absent when the agent recorded none.
+   */
+  readonly folder?: string | undefined;
 }
 
 export const EMPTY_TOTALS: UsageTokenTotals = {
@@ -82,10 +88,12 @@ export function usageMarkers(provider: UsageProviderKind): readonly string[] {
     case "grok":
       return ['"turn_completed"'];
     case "pi":
-      return ['"usage"'];
+      // The header line names the session's folder.
+      return ['"usage"', '"type":"session"'];
     case "muse":
-      // Model calls, plus the status lines that name an approval check's model.
-      return ['"model_completed"', '"kind":"status"'];
+      // Model calls, the status lines that name an approval check's model, and
+      // the opening lines that name the session's folder.
+      return ['"model_completed"', '"kind":"status"', '"workspace_root"'];
     case "opencode":
       // A database, read by `usageOpenCode`, never a transcript.
       return [];
@@ -98,6 +106,85 @@ export function usageMarkers(provider: UsageProviderKind): readonly string[] {
 
 export function mightCarryUsage(line: string, provider: UsageProviderKind): boolean {
   return usageMarkers(provider).some((marker) => line.includes(marker));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Session folders                                                            */
+/* -------------------------------------------------------------------------- */
+
+const folderText = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim().length > 0 ? value : undefined;
+
+/** Muse wraps the same session metadata a few levels deep, differently per record. */
+const MUSE_WORKSPACE_ROOT_MAX_DEPTH = 6;
+
+function findMuseWorkspaceRoot(value: unknown, depth = 0): string | undefined {
+  if (typeof value !== "object" || value === null || depth > MUSE_WORKSPACE_ROOT_MAX_DEPTH) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const own = folderText(record["workspace_root"]);
+  if (own !== undefined) return own;
+  for (const child of Object.values(record)) {
+    const found = findMuseWorkspaceRoot(child, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+const PROVIDERS_WITH_FOLDER_IN_FILE: ReadonlySet<UsageProviderKind> = new Set([
+  "claude",
+  "codex",
+  "pi",
+  "muse",
+]);
+
+/**
+ * The folder one line of a session file says the conversation runs in, for
+ * agents that write it in the file. Callers keep the first one: an agent that
+ * changes folder later is still working on the same project.
+ */
+export function parseSessionFolder(line: string, provider: UsageProviderKind): string | undefined {
+  if (!PROVIDERS_WITH_FOLDER_IN_FILE.has(provider)) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const record = parsed as Record<string, unknown>;
+  switch (provider) {
+    case "claude":
+      return folderText(record["cwd"]);
+    case "codex": {
+      if (record["type"] !== "session_meta" && record["type"] !== "turn_context") return undefined;
+      const payload = record["payload"];
+      return typeof payload === "object" && payload !== null
+        ? folderText((payload as Record<string, unknown>)["cwd"])
+        : undefined;
+    }
+    case "pi":
+      return record["type"] === "session" ? folderText(record["cwd"]) : undefined;
+    case "muse":
+      return findMuseWorkspaceRoot(record);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Grok files sessions by folder instead of writing it in them:
+ * `sessions/<URL-encoded folder>/<id>/updates.jsonl`. Undefined for a name
+ * that doesn't decode to an absolute path.
+ */
+export function grokSessionFolder(encoded: string): string | undefined {
+  try {
+    const folder = decodeURIComponent(encoded);
+    return folder.startsWith("/") || isWindowsAbsolutePath(folder) ? folder : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /* -------------------------------------------------------------------------- */

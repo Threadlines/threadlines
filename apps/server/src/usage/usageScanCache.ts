@@ -23,7 +23,7 @@ import type { UsageRecord } from "./usageTranscripts.ts";
  * entries would otherwise keep serving the old interpretation forever, since a
  * file that has not changed is never re-read.
  */
-export const USAGE_SCAN_CACHE_VERSION = 2 as const;
+export const USAGE_SCAN_CACHE_VERSION = 3 as const;
 
 export interface CachedFile {
   readonly size: number;
@@ -51,6 +51,7 @@ type SerializedRecord = readonly [
   reasoningTokens: number,
   dedupeKey: string | null,
   reportedCostUsd: number | null,
+  folderIndex: number | null,
 ];
 
 interface SerializedFile {
@@ -64,15 +65,18 @@ export interface SerializedCache {
   readonly version: number;
   readonly models: readonly string[];
   readonly sessions: readonly string[];
+  readonly folders: readonly string[];
   readonly files: Readonly<Record<string, SerializedFile>>;
 }
 
-/** Serialises the cache, interning the repeated model and session strings. */
+/** Serialises the cache, interning the repeated model, session and folder strings. */
 export function encodeScanCache(cache: ScanCache): SerializedCache {
   const models: string[] = [];
   const sessions: string[] = [];
+  const folders: string[] = [];
   const modelIndex = new Map<string, number>();
   const sessionIndex = new Map<string, number>();
+  const folderIndex = new Map<string, number>();
 
   const intern = (table: string[], index: Map<string, number>, value: string): number => {
     const existing = index.get(value);
@@ -101,11 +105,12 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
         record.totals.reasoningTokens,
         record.dedupeKey,
         record.reportedCostUsd,
+        record.folder === undefined ? null : intern(folders, folderIndex, record.folder),
       ]),
     };
   }
 
-  return { version: USAGE_SCAN_CACHE_VERSION, models, sessions, files };
+  return { version: USAGE_SCAN_CACHE_VERSION, models, sessions, folders, files };
 }
 
 function isArray(value: unknown): value is readonly unknown[] {
@@ -126,7 +131,7 @@ export function decodeScanCache(document: unknown): ScanCache {
 
   const root = document as Partial<SerializedCache>;
   if (root.version !== USAGE_SCAN_CACHE_VERSION) return cache;
-  if (!isArray(root.models) || !isArray(root.sessions)) return cache;
+  if (!isArray(root.models) || !isArray(root.sessions) || !isArray(root.folders)) return cache;
   if (typeof root.files !== "object" || root.files === null) return cache;
 
   // The intern tables must be all strings: a numeric entry would pass the
@@ -134,8 +139,10 @@ export function decodeScanCache(document: unknown): ScanCache {
   // normalizeModelName. A corrupt table rejects the whole cache.
   if (!root.models.every((value) => typeof value === "string")) return cache;
   if (!root.sessions.every((value) => typeof value === "string")) return cache;
+  if (!root.folders.every((value) => typeof value === "string")) return cache;
   const models = root.models as readonly string[];
   const sessions = root.sessions as readonly string[];
+  const folders = root.folders as readonly string[];
 
   for (const [path, raw] of Object.entries(root.files)) {
     if (typeof raw !== "object" || raw === null) continue;
@@ -151,7 +158,7 @@ export function decodeScanCache(document: unknown): ScanCache {
     // would never be re-parsed, silently losing the dropped rows' usage.
     let corrupt = false;
     for (const row of entry.r) {
-      if (!isArray(row) || row.length < 11) {
+      if (!isArray(row) || row.length < 12) {
         corrupt = true;
         break;
       }
@@ -167,13 +174,17 @@ export function decodeScanCache(document: unknown): ScanCache {
         reasoning,
         dedupeKey,
         reportedCostUsd,
+        folderIndex,
       ] = row as SerializedRecord;
 
       const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
+      const folder = typeof folderIndex === "number" ? folders[folderIndex] : undefined;
       if (
         typeof timestampMs !== "number" ||
         !Number.isFinite(timestampMs) ||
         model === undefined ||
+        // A folder that points nowhere would quietly move the usage to no project.
+        (folderIndex !== null && folder === undefined) ||
         !Number.isFinite(uncached) ||
         !Number.isFinite(cached) ||
         !Number.isFinite(cacheCreation) ||
@@ -200,6 +211,7 @@ export function decodeScanCache(document: unknown): ScanCache {
         cacheCreation1hTokens: cacheCreation1h,
         reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
         dedupeKey: typeof dedupeKey === "string" ? dedupeKey : null,
+        ...(folder === undefined ? {} : { folder }),
       });
     }
 

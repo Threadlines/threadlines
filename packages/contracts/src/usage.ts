@@ -22,7 +22,7 @@
  */
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
  * Bumped whenever the shape of {@link UsageSummary} changes incompatibly. A
@@ -177,6 +177,61 @@ export const UsageHourBucket = Schema.Struct({
 export type UsageHourBucket = typeof UsageHourBucket.Type;
 
 /**
+ * One project the usage was for: the Threadlines project a conversation's
+ * folder belongs to, or a repository or folder that was never added as one.
+ *
+ * Name and path are plain strings: they come from folders on disk, and one odd
+ * folder name must not fail the whole summary.
+ */
+export const UsageProject = Schema.Struct({
+  /** Null when Threadlines has no such project, or no longer does. */
+  projectId: Schema.NullOr(ProjectId),
+  name: Schema.String,
+  /** Its folder on that computer. */
+  path: Schema.String,
+  /**
+   * `RepositoryIdentity.canonicalKey`, for a repository that isn't a project
+   * here, so a client can match it with the same one on another computer.
+   */
+  repositoryKey: Schema.optional(Schema.String),
+});
+export type UsageProject = typeof UsageProject.Type;
+
+/** What a day cell and an hour cell of {@link UsageByProject} have in common. */
+const usageProjectCell = {
+  /** Index into {@link UsageByProject.list}. Absent for usage in no known project. */
+  project: Schema.optional(NonNegativeInt),
+  /** Index into the summary's `sources`, which also names the provider. */
+  source: NonNegativeInt,
+  totals: UsageTokenTotals,
+  /** API list-price equivalent, like every cost in this module. */
+  costUsd: Schema.Number,
+  records: NonNegativeInt,
+};
+
+export const UsageProjectBucket = Schema.Struct({ day: UsageDay, ...usageProjectCell });
+export type UsageProjectBucket = typeof UsageProjectBucket.Type;
+
+export const UsageProjectHourBucket = Schema.Struct({
+  /** Start of the hour as epoch milliseconds, as in {@link UsageHourBucket}. */
+  hourStartMs: NonNegativeInt,
+  ...usageProjectCell,
+});
+export type UsageProjectHourBucket = typeof UsageProjectHourBucket.Type;
+
+/**
+ * The same usage as `buckets` and `hourlyBuckets`, split by project instead of
+ * by model. Both splits come from the same records, so they add up to the same
+ * totals.
+ */
+export const UsageByProject = Schema.Struct({
+  list: Schema.Array(UsageProject),
+  buckets: Schema.Array(UsageProjectBucket),
+  hourlyBuckets: Schema.Array(UsageProjectHourBucket),
+});
+export type UsageByProject = typeof UsageByProject.Type;
+
+/**
  * Identifies the physical transcript directory a source read from.
  *
  * Two environments on one machine (worktree servers, for example) resolve the
@@ -257,6 +312,8 @@ export const UsageSummaryInput = Schema.Struct({
    * not know. Absent means {@link USAGE_LEGACY_PROVIDER_KINDS}.
    */
   providers: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** Ask for the split by project too. Only the Usage page needs it. */
+  includeProjects: Schema.optional(Schema.Boolean),
 });
 export type UsageSummaryInput = typeof UsageSummaryInput.Type;
 
@@ -273,6 +330,12 @@ export const UsageSummary = Schema.Struct({
    * from a quiet day (an empty array) and says the machine is not counted.
    */
   hourlyBuckets: Schema.optional(Schema.Array(UsageHourBucket)),
+  /**
+   * Present when the client asked with `includeProjects`. Absent from servers
+   * that predate it, or when the folders could not be matched to projects; a
+   * client says that computer is not counted rather than showing zero.
+   */
+  projects: Schema.optional(UsageByProject),
   sources: Schema.Array(UsageSource),
   pricing: UsagePricing,
   /** Wall-clock cost of the scan, surfaced in diagnostics. */

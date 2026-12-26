@@ -1766,6 +1766,8 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
               reasoningTokens: 50,
             },
             costUsd: 0.425,
+            // How the Usage page ties the turn to a project.
+            cwd: yield* Effect.promise(() => NodeFS.realpath(repoDir)),
           });
           expect(ledgerEntries[1]).toMatchObject({
             sessionId: "sdk-agent-usage",

@@ -98,6 +98,8 @@ export const RoomAgentsResult = Schema.Struct({
       participantId: Schema.NullOr(Schema.String),
       name: Schema.String,
       model: Schema.String,
+      /** The level it works at. An agent that couldn't see it invited a second one to be sure. */
+      reasoning: Schema.optional(Schema.String),
       status: Schema.Literals(["working", "answering", "idle"]),
       /** Can answer a question from its own conversation on the side. */
       canAnswer: Schema.Boolean,
@@ -232,7 +234,7 @@ export const RoomAgentsTool = loadedUpFront(
   readsRoom(
     Tool.make("room_agents", {
       description:
-        "List room agents and who can answer or review. Snapshot reviewers can only inspect the supplied diff.",
+        "List room agents, their reasoning level, and who can answer or review. Snapshot reviewers can only inspect the supplied diff.",
       success: RoomAgentsResult,
     }).annotate(Tool.Title, "List the room's agents"),
   ),
@@ -316,7 +318,7 @@ export const RoomDiffTool = loadedUpFront(
   readsRoom(
     Tool.make("room_diff", {
       description:
-        "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`; optional `search` for `-S`, plus `regex: true` for `-G`), `show` (`base` or HEAD), `blame` (`path` required, optional `base`, `startLine`/`endLine`), `grep` (`search` or regex in the current files; use this, not `log`, to find callers). `path` narrows to a relative path.",
+        "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted, or from `base` to HEAD), `log` (last 20, or from `base`; optional `search` for `-S`, plus `regex: true` for `-G`), `show` (`base` or HEAD; `rev:path` reads a file or folder), `blame` (`path` required, optional `base`, `startLine`/`endLine`), `grep` (`search` or regex in the current files; use this, not `log`, to find callers). `base` is a revision, or for `diff` and `log` also a range (`a..b`, `a...b`). `path` narrows to a relative path.",
       parameters: Schema.Struct({
         view: Schema.Literals(ROOM_DIFF_VIEWS),
         base: Schema.optionalKey(Schema.String),

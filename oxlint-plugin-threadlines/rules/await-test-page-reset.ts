@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // `resetTestPage` (apps/web/src/lib/testPage.browser-harness.ts) unmounts the
 // test's components, which is async, and then empties `document.body`. Called

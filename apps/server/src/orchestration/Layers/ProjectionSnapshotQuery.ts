@@ -5555,6 +5555,60 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
+  const lastTurnCheckpointRow = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      participantId: Schema.NullOr(ThreadParticipantId),
+    }),
+    Result: Schema.Struct({
+      checkpointRef: Schema.NullOr(CheckpointRef),
+      checkpointStatus: Schema.NullOr(Schema.String),
+    }),
+    // An agent's last turn: one a message to it started, or the one it last
+    // wrote in. Its last reply is looked up once; per turn, a long chat takes
+    // seconds.
+    execute: ({ threadId, participantId }) => sql`
+      SELECT
+        turns.checkpoint_ref AS "checkpointRef",
+        turns.checkpoint_status AS "checkpointStatus"
+      FROM projection_turns AS turns
+      LEFT JOIN projection_thread_messages AS asked
+        ON asked.message_id = turns.pending_message_id
+      WHERE turns.thread_id = ${threadId} AND turns.turn_id IS NOT NULL
+        AND (
+          (asked.message_id IS NOT NULL AND asked.participant_id IS ${participantId})
+          OR turns.turn_id = (
+            SELECT turn_id FROM projection_thread_messages
+            WHERE thread_id = ${threadId} AND role = 'assistant' AND turn_id IS NOT NULL
+              AND side_turn_id IS NULL AND participant_id IS ${participantId}
+            ORDER BY event_sequence DESC, created_at DESC, message_id DESC
+            LIMIT 1
+          )
+        )
+      ORDER BY turns.requested_at DESC, turns.row_id DESC
+      LIMIT 1
+    `,
+  });
+
+  const getLastTurnCheckpoint: NonNullable<
+    ProjectionSnapshotQueryShape["getLastTurnCheckpoint"]
+  > = (input) =>
+    lastTurnCheckpointRow(input).pipe(
+      Effect.map(
+        Option.flatMap((row) =>
+          row.checkpointStatus === "ready" && row.checkpointRef !== null
+            ? Option.some(row.checkpointRef)
+            : Option.none(),
+        ),
+      ),
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getLastTurnCheckpoint:query",
+          "ProjectionSnapshotQuery.getLastTurnCheckpoint:decodeRow",
+        ),
+      ),
+    );
+
   const getTurnActivities: ProjectionSnapshotQueryShape["getTurnActivities"] = (input) =>
     listThreadActivityRowsByTurn(input).pipe(
       Effect.map((rows) => rows.map(mapThreadActivityRow)),
@@ -6029,6 +6083,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getThreadForTurnStart,
     getTurnActivities,
     getThreadMessage,
+    getLastTurnCheckpoint,
     hasAssistantMessageForTurn,
   } satisfies ProjectionSnapshotQueryShape;
 });

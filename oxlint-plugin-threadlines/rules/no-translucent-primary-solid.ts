@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Hover and pressed states of primary fills use the opaque `--primary-hover`
 // token, not translucent `bg-primary/90` or `bg-primary/80` (low-alpha surface

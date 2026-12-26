@@ -69,6 +69,24 @@ interface MutableHourBucket {
   records: number;
 }
 
+/** One `(day or hour, folder, source)` cell, before folders become projects. */
+export interface UsageFolderCell<Period> {
+  readonly period: Period;
+  /** Absent when nothing recorded the conversation's folder. */
+  readonly folder: string | undefined;
+  readonly source: number;
+  readonly totals: UsageTokenTotals;
+  readonly costUsd: number;
+  readonly records: number;
+}
+
+type Mutable<Shape> = { -readonly [Field in keyof Shape]: Shape[Field] };
+
+interface MutableFolderCell<Period> extends Mutable<UsageFolderCell<Period>> {
+  /** For records without a folder, the conversation to ask for one. */
+  readonly session: string | null;
+}
+
 interface MutableBucket {
   readonly day: string;
   readonly provider: UsageBucket["provider"];
@@ -93,11 +111,16 @@ export interface AggregateOptions {
    * Omitted, nothing is.
    */
   readonly hourlySinceMs?: number;
+  /** Also split the same records by the folder they came from. */
+  readonly byFolder?: boolean;
 }
 
 export interface AggregateResult {
   readonly buckets: readonly UsageBucket[];
   readonly hourlyBuckets: readonly UsageHourBucket[];
+  /** The same records by folder; empty unless `byFolder` was asked for. */
+  readonly folderDays: readonly UsageFolderCell<string>[];
+  readonly folderHours: readonly UsageFolderCell<number>[];
   /** Records dropped because an earlier record carried the same dedupe key. */
   readonly duplicatesDropped: number;
   /** Records whose day fell outside the requested window. */
@@ -114,6 +137,10 @@ export interface AggregateResult {
 export class UsageAggregator {
   readonly #buckets = new Map<string, MutableBucket>();
   readonly #hourlyBuckets = new Map<string, MutableHourBucket>();
+  /** Every conversation's folder, by {@link sessionKey}. */
+  readonly #sessionFolders = new Map<string, string>();
+  readonly #folderDays = new Map<string, MutableFolderCell<string>>();
+  readonly #folderHours = new Map<string, MutableFolderCell<number>>();
   readonly #seen = new Set<string>();
   readonly #toDay: (timestampMs: number) => string;
   readonly #options: AggregateOptions;
@@ -134,6 +161,12 @@ export class UsageAggregator {
    * keeps one source's records in buckets of their own.
    */
   add(record: UsageRecord, source?: number): boolean {
+    // Before the repeats are dropped: the copy that counts can be the one that
+    // doesn't name the folder.
+    if (this.#options.byFolder === true && record.folder !== undefined && record.sessionId) {
+      const session = sessionKey(record);
+      if (!this.#sessionFolders.has(session)) this.#sessionFolders.set(session, record.folder);
+    }
     if (record.dedupeKey !== null) {
       if (this.#seen.has(record.dedupeKey)) {
         this.#duplicatesDropped += 1;
@@ -187,6 +220,8 @@ export class UsageAggregator {
     if (priced.costSource === "unpriced") bucket.unpricedRecords += 1;
     if (priced.costSource === "providerReported") bucket.providerReportedRecords += 1;
     if (record.sessionId.length > 0) bucket.sessions.add(record.sessionId);
+    const byFolder = this.#options.byFolder === true && source !== undefined;
+    if (byFolder) addToFolderCell(this.#folderDays, day, record, source, priced.costUsd);
 
     const hourlySinceMs = this.#options.hourlySinceMs;
     if (hourlySinceMs !== undefined && record.timestampMs >= hourlySinceMs) {
@@ -208,6 +243,9 @@ export class UsageAggregator {
       hour.totals = addTotals(hour.totals, record.totals);
       hour.costUsd += priced.costUsd;
       hour.records += 1;
+      if (byFolder) {
+        addToFolderCell(this.#folderHours, hourStartMs, record, source, priced.costUsd);
+      }
     }
     return true;
   }
@@ -261,10 +299,85 @@ export class UsageAggregator {
     return {
       buckets,
       hourlyBuckets,
+      folderDays: this.#withSessionFolders(this.#folderDays),
+      folderHours: this.#withSessionFolders(this.#folderHours),
       duplicatesDropped: this.#duplicatesDropped,
       outOfWindow: this.#outOfWindow,
     };
   }
+
+  /** Cells whose records named no folder take their conversation's, if any did. */
+  #withSessionFolders<Period>(
+    cells: ReadonlyMap<string, MutableFolderCell<Period>>,
+  ): readonly UsageFolderCell<Period>[] {
+    return [...cells.values()].map(({ session, ...cell }) => ({
+      ...cell,
+      folder: cell.folder ?? (session === null ? undefined : this.#sessionFolders.get(session)),
+    }));
+  }
+}
+
+function sessionKey(record: UsageRecord): string {
+  return `${record.provider}\u0000${record.sessionId}`;
+}
+
+function addToFolderCell<Period>(
+  cells: Map<string, MutableFolderCell<Period>>,
+  period: Period,
+  record: UsageRecord,
+  source: number,
+  costUsd: number,
+): void {
+  const session = record.folder === undefined && record.sessionId ? sessionKey(record) : null;
+  const key = `${period}\u0000${record.folder ?? ""}\u0000${session ?? ""}\u0000${source}`;
+  let cell = cells.get(key);
+  if (cell === undefined) {
+    cell = {
+      period,
+      folder: record.folder,
+      session,
+      source,
+      totals: EMPTY_TOTALS,
+      costUsd: 0,
+      records: 0,
+    };
+    cells.set(key, cell);
+  }
+  cell.totals = addTotals(cell.totals, record.totals);
+  cell.costUsd += costUsd;
+  cell.records += 1;
+}
+
+/**
+ * Puts folder cells into projects: many folders (a worktree per chat) are one
+ * project, and folders `projectOf` doesn't know share the cell without one.
+ */
+export function foldFoldersIntoProjects<Period extends string | number>(
+  cells: readonly UsageFolderCell<Period>[],
+  projectOf: (folder: string) => number | undefined,
+): readonly (Omit<UsageFolderCell<Period>, "folder"> & { readonly project?: number })[] {
+  const folded = new Map<string, Mutable<UsageFolderCell<Period>> & { project?: number }>();
+  for (const cell of cells) {
+    const project = cell.folder === undefined ? undefined : projectOf(cell.folder);
+    const key = `${cell.period}\u0000${project ?? ""}\u0000${cell.source}`;
+    const existing = folded.get(key);
+    if (existing === undefined) {
+      folded.set(key, { ...cell, ...(project === undefined ? {} : { project }) });
+      continue;
+    }
+    existing.totals = addTotals(existing.totals, cell.totals);
+    existing.costUsd += cell.costUsd;
+    existing.records += cell.records;
+  }
+  // Stable ordering keeps payloads diffable, as for the model buckets.
+  return [...folded.values()]
+    .map(({ folder: _folder, ...cell }) => cell)
+    .sort(
+      (a, b) =>
+        (a.period < b.period ? -1 : a.period > b.period ? 1 : 0) ||
+        (a.project ?? -1) - (b.project ?? -1) ||
+        a.source - b.source,
+    );
 }
 
 /**

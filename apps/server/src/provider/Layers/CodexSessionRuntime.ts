@@ -2320,10 +2320,12 @@ const makeCodexSessionRuntimeIn = (
       options.binaryPath,
       lockdown !== undefined
         ? codexSideAnswerAppServerArgs({
+            environment: env,
             kind: lockdown.kind,
             ...(roomTools ? { room: { ...roomServer, tools: roomToolsFor(lockdown.kind) } } : {}),
           })
         : codexAppServerArgs({
+            environment: env,
             browser: {
               url: mcpEndpointUrl(options.serverPort),
               serverName: BROWSER_MCP_SERVER_NAME,

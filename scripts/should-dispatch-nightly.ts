@@ -320,6 +320,28 @@ function tryFetchRemoteTag(tagName: string): void {
   }
 }
 
+// On the first-parent chain a tag's zero-based position is exactly the
+// rev-list count from that tag to HEAD. Resolve annotated and lightweight
+// tags together, then walk the history once for all recent releases.
+function firstParentDistances(tags: readonly string[], headSha: string): Map<string, number> {
+  const distances = new Map<string, number>();
+  if (tags.length === 0) return distances;
+
+  const commits = execFileSync("git", ["cat-file", "--batch-check=%(objectname)"], {
+    encoding: "utf8",
+    input: tags.map((tag) => `refs/tags/${tag}^{commit}\n`).join(""),
+  }).split(/\r?\n/u);
+  // Bound the walk and output buffer even as history grows. Older releases
+  // and tags on merged branches still use the exact range query below.
+  const history = runGit(["rev-list", "--first-parent", "--max-count=4096", headSha]);
+  const positions = new Map(history.split(/\r?\n/u).map((sha, index) => [sha, index]));
+  for (const [index, tag] of tags.entries()) {
+    const distance = positions.get(commits[index] ?? "");
+    if (distance !== undefined) distances.set(tag, distance);
+  }
+  return distances;
+}
+
 async function resolveBaselineRelease(
   repository: string,
   token: string,
@@ -340,41 +362,42 @@ async function resolveBaselineRelease(
     readonly unreleasedCommits: number;
   } | null = null;
   const normalizedHead = headSha.toLowerCase();
-
-  for (const release of releases) {
-    if (release.draft || !release.tag_name) {
-      continue;
-    }
-    const timestamp = release.published_at ?? release.created_at ?? null;
-    const parsedTime = timestamp ? Date.parse(timestamp) : Number.NaN;
-
-    // A release published right between `git fetch` and this API read may not
-    // exist in local refs/tags yet; fetch it on demand and also treat a direct
-    // target_commitish match as 0 unreleased commits immediately.
-    if ((release.target_commitish ?? "").trim().toLowerCase() === normalizedHead) {
-      return {
+  const candidates = releases.flatMap((release) => {
+    if (release.draft || !release.tag_name) return [];
+    const time = Date.parse(release.published_at ?? release.created_at ?? "");
+    return [
+      {
         tag: release.tag_name,
-        publishedAtMs: Number.isFinite(parsedTime) ? parsedTime : null,
-        unreleasedCommits: 0,
-      };
-    }
+        target: release.target_commitish?.trim().toLowerCase(),
+        publishedAtMs: Number.isFinite(time) ? time : null,
+      },
+    ];
+  });
+  // A release can appear between the workflow's fetch and the API read.
+  const direct = candidates.find((release) => release.target === normalizedHead);
+  if (direct) {
+    return { tag: direct.tag, publishedAtMs: direct.publishedAtMs, unreleasedCommits: 0 };
+  }
 
-    const tagRef = `refs/tags/${release.tag_name}^{commit}`;
-    if (!hasLocalRef(tagRef)) {
-      tryFetchRemoteTag(release.tag_name);
+  const distances = firstParentDistances(
+    candidates.map(({ tag }) => tag),
+    headSha,
+  );
+  for (const release of candidates) {
+    const tagRef = `refs/tags/${release.tag}^{commit}`;
+    let unreleasedCommits = distances.get(release.tag);
+    if (unreleasedCommits === undefined) {
+      if (!hasLocalRef(tagRef)) tryFetchRemoteTag(release.tag);
+      if (!isAncestor(tagRef, headSha)) continue;
+      unreleasedCommits = Number(
+        runGit(["rev-list", "--first-parent", "--count", `${tagRef}..${headSha}`]),
+      );
     }
-    if (!isAncestor(tagRef, headSha)) {
-      continue;
+    let publishedAtMs = release.publishedAtMs;
+    if (publishedAtMs === null) {
+      const commitSec = Number(runGit(["show", "-s", "--format=%ct", tagRef]));
+      if (Number.isFinite(commitSec)) publishedAtMs = commitSec * 1000;
     }
-    const unreleasedCommits = Number(
-      runGit(["rev-list", "--first-parent", "--count", `${tagRef}..${headSha}`]),
-    );
-    const fallbackCommitSec = Number(runGit(["show", "-s", "--format=%ct", tagRef]));
-    const publishedAtMs = Number.isFinite(parsedTime)
-      ? parsedTime
-      : Number.isFinite(fallbackCommitSec)
-        ? fallbackCommitSec * 1000
-        : null;
 
     if (
       best === null ||
@@ -383,7 +406,7 @@ async function resolveBaselineRelease(
         (publishedAtMs ?? 0) > (best.publishedAtMs ?? 0))
     ) {
       best = {
-        tag: release.tag_name,
+        tag: release.tag,
         publishedAtMs,
         unreleasedCommits,
       };

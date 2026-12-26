@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { UsageAggregator } from "./usageAggregation.ts";
+import { foldFoldersIntoProjects, UsageAggregator } from "./usageAggregation.ts";
 import type { RateTable } from "./usagePricing.ts";
 import type { UsageRecord } from "./usageTranscripts.ts";
 
@@ -155,5 +155,38 @@ describe("UsageAggregator", () => {
       }),
     ]);
     expect(result.buckets.map((bucket) => bucket.records)).toEqual([3]);
+  });
+
+  it("splits the same records by folder, asking the conversation for a missing one", () => {
+    const aggregator = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates,
+      hourlySinceMs: Date.parse("2026-08-07T00:00:00Z"),
+      byFolder: true,
+    });
+    aggregator.add(record({ dedupeKey: "a", folder: "/work/shop" }), 0);
+    aggregator.add(record({ dedupeKey: "b", folder: "/trees/shop-fix" }), 0);
+    // An older copy of a turn that names no folder counts first.
+    aggregator.add(record({ dedupeKey: "c", sessionId: "session-b" }), 0);
+    aggregator.add(record({ dedupeKey: "c", sessionId: "session-b", folder: "/work/blog" }), 1);
+    aggregator.add(record({ dedupeKey: "d", sessionId: "session-c" }), 1);
+    const result = aggregator.finish();
+
+    const project = (folder: string) =>
+      folder === "/work/blog" ? 1 : folder.includes("shop") ? 0 : undefined;
+    const days = foldFoldersIntoProjects(result.folderDays, project);
+    expect(days.map(({ project, source, records }) => ({ project, source, records }))).toEqual([
+      { project: undefined, source: 1, records: 1 },
+      { project: 0, source: 0, records: 2 },
+      { project: 1, source: 0, records: 1 },
+    ]);
+    expect(foldFoldersIntoProjects(result.folderHours, project)).toEqual(
+      days.map((day) => ({ ...day, period: Date.parse("2026-08-07T04:00:00Z") })),
+    );
+    const sum = (cells: readonly { costUsd: number }[]) =>
+      cells.reduce((total, cell) => total + cell.costUsd, 0);
+    expect(sum(days)).toBeCloseTo(sum(result.buckets), 9);
   });
 });

@@ -4,7 +4,13 @@
  * setting changes. Each call is logged for the graders. Answers are typed by
  * the real tools, so they stay valid when a tool's result changes.
  */
-import { AGENT_PAGE_AUTHORING_GUIDE, findViewportHeightUnit } from "@threadlines/shared/agentPages";
+import {
+  AGENT_PAGE_AUTHORING_GUIDE,
+  AGENT_PAGE_FALLBACK_THEMES,
+  agentPageTheme,
+  settleViewportHeights,
+} from "@threadlines/shared/agentPages";
+import { buildAgentPageDocument } from "@threadlines/shared/agentPageDocument";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { Toolkit } from "effect/ai";
@@ -22,6 +28,7 @@ import {
 } from "../../src/pages/AgentPages.ts";
 import {
   ensurePageAssetsDir,
+  inlinePageImages,
   pageAssetsDir,
   readPageAssetFile,
 } from "../../src/pages/PageStore.ts";
@@ -30,9 +37,19 @@ export interface ToolCall {
   readonly tool: string;
   readonly input: Record<string, unknown>;
   readonly outcome?: string;
+  /** Why the tool refused, as the agent was told. */
+  readonly detail?: string;
   /** Resolved HTML published by `show_page`, including `path` and `previewId` calls. */
   readonly resolvedHtml?: string;
+  /** With a renderer: the page `show_page` published as the user sees it, a base64 PNG. */
+  readonly rendered?: string;
 }
+
+/** Draws a page document at a width; absent, previews answer with an empty image. */
+export type RenderPage = (input: {
+  readonly document: string;
+  readonly width: number;
+}) => Promise<{ readonly png: string; readonly contentHeight: number }>;
 
 type RoomHandlers = Parameters<typeof RoomEndpointToolkit.toLayer>[0];
 type HandlerOf<K extends keyof typeof RoomEndpointToolkit.tools> = Extract<
@@ -47,7 +64,7 @@ type ResultOf<K extends keyof typeof RoomEndpointToolkit.tools> = Effect.Success
 export type CannedAnswers = {
   readonly [K in keyof typeof RoomEndpointToolkit.tools]?: (
     input: Parameters<HandlerOf<K>>[0],
-  ) => ResultOf<K>;
+  ) => ResultOf<K> | Effect.Effect<ResultOf<K>>;
 };
 
 /** The other agent in the room, when a case sets one up. */
@@ -76,9 +93,11 @@ const AGENTS = [
 /** Builds the room endpoint's handlers for one case, logging into `calls`. */
 export function makeCannedRoomHandlers(
   calls: Array<ToolCall>,
-  answers: CannedAnswers = {},
+  answers: CannedAnswers | (() => CannedAnswers) = {},
   caller: { readonly runtimeMode: RuntimeMode },
 ) {
+  let resolved: CannedAnswers | undefined;
+  const caseAnswers = () => (resolved ??= typeof answers === "function" ? answers() : answers);
   let started = 0;
   const startedThreads: Array<{ threadId: string; title: string }> = [];
   const answer = <K extends keyof typeof RoomEndpointToolkit.tools>(
@@ -86,9 +105,26 @@ export function makeCannedRoomHandlers(
     fallback: (input: Parameters<HandlerOf<K>>[0]) => ResultOf<K>,
   ) =>
     ((input: Parameters<HandlerOf<K>>[0]) =>
-      Effect.sync(() => {
-        calls.push({ tool, input: input as Record<string, unknown> });
-        return (answers[tool] as typeof fallback | undefined)?.(input) ?? fallback(input);
+      Effect.suspend(() => {
+        const at = calls.push({ tool, input: input as Record<string, unknown> }) - 1;
+        const own = caseAnswers()[tool] as
+          | ((asked: typeof input) => ResultOf<K> | Effect.Effect<ResultOf<K>>)
+          | undefined;
+        const answered = own?.(input);
+        // Undefined: the case leaves this call to the default.
+        if (answered === undefined) return Effect.succeed(fallback(input));
+        return (Effect.isEffect(answered) ? answered : Effect.succeed(answered)).pipe(
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              const { outcome, detail } = result as { outcome?: string; detail?: string };
+              calls[at] = {
+                ...calls[at]!,
+                ...(outcome === undefined ? {} : { outcome }),
+                ...(detail === undefined ? {} : { detail }),
+              };
+            }),
+          ),
+        );
       })) as unknown as HandlerOf<K>;
 
   return RoomEndpointToolkit.toLayer({
@@ -460,13 +496,31 @@ const CANNED_PREVIEW_PNG =
  * `/mcp/pages` endpoint, validates confined paths, `previewId`, and viewport
  * height units, and logs every call with its outcome.
  */
-export function makeCannedPagesLayer(calls: Array<ToolCall>) {
+export function makeCannedPagesLayer(calls: Array<ToolCall>, renderPage?: RenderPage) {
   let previewCount = 0;
   let versionCount = 0;
-  const previews = new Map<
-    string,
-    { readonly kind: "html" | "markdown"; readonly content: string }
-  >();
+  interface PageSource {
+    readonly kind: "html" | "markdown";
+    readonly content: string;
+    /** `content` with its local images in it, as the page is published. */
+    readonly published: string;
+  }
+  const previews = new Map<string, PageSource>();
+
+  const render = (page: PageSource, width: number) =>
+    renderPage === undefined
+      ? Effect.succeed({ png: CANNED_PREVIEW_PNG, contentHeight: 420 })
+      : Effect.promise(() =>
+          renderPage({
+            document: buildAgentPageDocument({
+              content: page.published,
+              kind: page.kind,
+              theme: agentPageTheme(AGENT_PAGE_FALLBACK_THEMES.dark),
+              fitContent: true,
+            }),
+            width,
+          }),
+        );
 
   const readSource = (
     threadId: string,
@@ -485,11 +539,18 @@ export function makeCannedPagesLayer(calls: Array<ToolCall>) {
         (hasPath ? 1 : 0);
       if (count !== 1)
         return { refused: "Give the page as exactly one of html, markdown, or path." } as const;
-      if (input.html !== undefined) return { kind: "html" as const, content: input.html };
-      if (input.markdown !== undefined)
-        return { kind: "markdown" as const, content: input.markdown };
       const assetsRoot = yield* ensurePageAssetsDir(threadId);
-      return yield* readPageAssetFile({ assetsRoot, path: path! });
+      const raw =
+        input.html !== undefined
+          ? { kind: "html" as const, content: input.html }
+          : input.markdown !== undefined
+            ? { kind: "markdown" as const, content: input.markdown }
+            : yield* readPageAssetFile({ assetsRoot, path: path! });
+      const published = yield* inlinePageImages({
+        content: raw.kind === "html" ? settleViewportHeights(raw.content) : raw.content,
+        assetsRoot,
+      });
+      return { kind: raw.kind, content: raw.content, published };
     }).pipe(
       Effect.catchTag("PageStoreError", (error) =>
         Effect.succeed({ refused: error.message } as const),
@@ -505,19 +566,15 @@ export function makeCannedPagesLayer(calls: Array<ToolCall>) {
         }
         const source = yield* readSource(scope.threadId, input);
         if ("refused" in source) {
-          calls.push({ tool: "preview_page", input: { ...input }, outcome: "refused" });
+          calls.push({
+            tool: "preview_page",
+            input: { ...input },
+            outcome: "refused",
+            detail: source.refused,
+          });
           return { outcome: "refused" as const, detail: source.refused };
         }
-        if (source.kind === "html") {
-          const unit = findViewportHeightUnit(source.content);
-          if (unit !== undefined) {
-            calls.push({ tool: "preview_page", input: { ...input }, outcome: "refused" });
-            return {
-              outcome: "refused" as const,
-              detail: `The page uses a viewport height unit (${unit}). Let content set the height.`,
-            };
-          }
-        }
+        const drawn = yield* render(source, input.width ?? 832);
         const previewId = `preview-eval-${++previewCount}`;
         previews.set(previewId, source);
         calls.push({ tool: "preview_page", input: { ...input }, outcome: "previewed" });
@@ -525,10 +582,10 @@ export function makeCannedPagesLayer(calls: Array<ToolCall>) {
           outcome: "previewed" as const,
           previewId,
           preview: {
-            png: CANNED_PREVIEW_PNG,
+            png: drawn.png,
             width: input.width ?? 832,
-            contentHeight: 420,
-            capturedHeight: 420,
+            contentHeight: drawn.contentHeight,
+            capturedHeight: drawn.contentHeight,
             consoleMessages: [],
           },
         };
@@ -537,9 +594,7 @@ export function makeCannedPagesLayer(calls: Array<ToolCall>) {
       Effect.gen(function* () {
         const previewId = input.previewId?.trim();
         const hasPreviewId = previewId !== undefined && previewId.length > 0;
-        let source:
-          | { readonly kind: "html" | "markdown"; readonly content: string }
-          | { readonly refused: string };
+        let source: PageSource | { readonly refused: string };
         if (hasPreviewId) {
           const saved = previews.get(previewId);
           source =
@@ -552,25 +607,22 @@ export function makeCannedPagesLayer(calls: Array<ToolCall>) {
           source = yield* readSource(scope.threadId, input);
         }
         if ("refused" in source) {
-          calls.push({ tool: "show_page", input: { ...input }, outcome: "refused" });
+          calls.push({
+            tool: "show_page",
+            input: { ...input },
+            outcome: "refused",
+            detail: source.refused,
+          });
           return { outcome: "refused" as const, detail: source.refused };
         }
-        if (source.kind === "html") {
-          const unit = findViewportHeightUnit(source.content);
-          if (unit !== undefined) {
-            calls.push({ tool: "show_page", input: { ...input }, outcome: "refused" });
-            return {
-              outcome: "refused" as const,
-              detail: `The page uses a viewport height unit (${unit}). Let content set the height.`,
-            };
-          }
-        }
+        const drawn = renderPage === undefined ? undefined : yield* render(source, 832);
         const version = ++versionCount;
         calls.push({
           tool: "show_page",
           input: { ...input },
           outcome: "shown",
           ...(source.kind === "html" ? { resolvedHtml: source.content } : {}),
+          ...(drawn === undefined ? {} : { rendered: drawn.png }),
         });
         return {
           outcome: "shown" as const,

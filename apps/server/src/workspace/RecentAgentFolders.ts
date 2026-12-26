@@ -37,14 +37,11 @@ const SCAN_TIMEOUT = Duration.seconds(3);
 
 type Agent = RecentAgentFolder["agent"];
 
-export interface RecentAgentFoldersInput {
+export interface RecentAgentFoldersInput extends RecordedFoldersInput {
   /** `<Claude's folder>/projects`. */
   readonly claudeProjectsDir: string;
   /** `<Codex's folder>/sessions`. */
   readonly codexSessionsDir: string;
-  readonly homeDir?: string;
-  readonly tempDirs?: ReadonlyArray<string>;
-  readonly platform?: NodeJS.Platform;
 }
 
 /**
@@ -172,9 +169,18 @@ export function placeRecordedFolder(
   return { folder, how: asksForAccess(computer, folder) ? "trust" : "check" };
 }
 
-export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(function* (
-  input: RecentAgentFoldersInput,
-): Effect.fn.Return<ReadonlyArray<RecentAgentFolder>, never, FileSystem.FileSystem | Path.Path> {
+/** The computer the recorded folders are on; the parts tests replace. */
+export interface RecordedFoldersInput {
+  readonly homeDir?: string;
+  readonly tempDirs?: ReadonlyArray<string>;
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Looks up the project folders conversations were recorded in, without
+ * touching a folder macOS would ask about.
+ */
+export const makeRecordedFolders = Effect.fnUntraced(function* (input: RecordedFoldersInput) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = input.platform ?? process.platform;
@@ -194,24 +200,6 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
       })),
       Effect.catch(() => Effect.succeed(null)),
     );
-  const readHead = (file: string, maxBytes: number) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const handle = yield* fileSystem.open(file);
-        const decoder = new TextDecoder();
-        let head = "";
-        for (let read = 0; read < maxBytes;) {
-          const chunk = yield* handle.readAlloc(READ_CHUNK_BYTES);
-          if (Option.isNone(chunk) || chunk.value.length === 0) break;
-          read += chunk.value.length;
-          head += decoder.decode(chunk.value, { stream: true });
-          const folder = readRecordedFolder(head);
-          if (folder !== null) return folder;
-        }
-        return null;
-      }),
-    ).pipe(Effect.catch(() => Effect.succeed(null)));
-
   const links = new Map<string, string | null>();
   /** Where a link points, asked of each path once. Null for anything else. */
   const linkTarget = Effect.fnUntraced(function* (target: string) {
@@ -247,14 +235,6 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
     return false;
   });
 
-  /** What is in a history folder. One kept where macOS asks is left alone too. */
-  const list = Effect.fnUntraced(function* (directory: string) {
-    if (yield* linksToGuarded(path.resolve(directory))) return [];
-    return yield* fileSystem
-      .readDirectory(directory)
-      .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])));
-  });
-
   /** {@link placeRecordedFolder}, with the links on the way to it taken into account. */
   const place = Effect.fnUntraced(function* (recorded: string) {
     const placed = placeRecordedFolder(computer, recorded);
@@ -264,59 +244,116 @@ export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(functi
     return placed.how === "check" ? { folder: placed.folder, how: "trust" as const } : null;
   });
 
-  /** The repository a linked worktree was cut from, by the pointer in its `.git` file. */
-  const mainCheckout = (worktree: string) =>
-    fileSystem.readFileString(path.join(worktree, ".git")).pipe(
-      Effect.map((pointer) => {
-        const gitDir = /^gitdir:\s*(.+?)\s*$/mu.exec(pointer)?.[1];
-        if (gitDir === undefined) return null;
-        return (
-          /^(.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/u.exec(path.resolve(worktree, gitDir))?.[1] ??
-          null
-        );
-      }),
-      Effect.catch(() => Effect.succeed(null)),
-    );
+  /**
+   * The repository a linked worktree was cut from, by the pointer in its
+   * `.git` file, or in the `.jj/repo` file of an extra Jujutsu workspace.
+   */
+  const mainCheckout = (worktree: string, kind: "git" | "jj") =>
+    fileSystem
+      .readFileString(
+        kind === "git" ? path.join(worktree, ".git") : path.join(worktree, ".jj", "repo"),
+      )
+      .pipe(
+        Effect.map((pointer) => {
+          if (kind === "jj") {
+            const repo = path.resolve(worktree, ".jj", pointer.trim());
+            return /^(.+)[\\/]\.jj[\\/]repo$/u.exec(repo)?.[1] ?? null;
+          }
+          const gitDir = /^gitdir:\s*(.+?)\s*$/mu.exec(pointer)?.[1];
+          if (gitDir === undefined) return null;
+          return (
+            /^(.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/u.exec(
+              path.resolve(worktree, gitDir),
+            )?.[1] ?? null
+          );
+        }),
+        Effect.catch(() => Effect.succeed(null)),
+      );
 
   /**
    * The project a recorded folder belongs to: the repository it is in (for a
    * worktree, the one it was cut from), else the folder itself. Null when there
-   * is nothing to offer.
+   * is nothing to offer. `checked` is false for a folder macOS guards, which the
+   * caller must not look into either. `inside` is the way from the worktree's own
+   * root to the recorded folder, so a monorepo's app can be found again in the
+   * repository.
    */
   const projectFolder = Effect.fnUntraced(function* (recorded: string) {
     const placed = yield* place(recorded);
     if (placed === null) return null;
     const { folder, how } = placed;
-    if (how === "trust") return folder;
+    if (how === "trust") return { folder, checked: false, inside: "" };
     const isOffered = how === "check";
     if ((yield* stat(folder))?.type !== "Directory") return null;
     for (let current = folder; ;) {
+      const inside = path.relative(current, folder);
+      const isJjWorkspace = (yield* stat(path.join(current, ".jj", "repo")))?.type === "File";
       const dotGit = yield* stat(path.join(current, ".git"));
-      if (dotGit?.type === "File") {
-        const main = yield* mainCheckout(current);
+      if (isJjWorkspace || dotGit?.type === "File") {
+        const main = yield* mainCheckout(current, isJjWorkspace ? "jj" : "git");
         if (main !== null) {
           const mainPlaced = yield* place(main);
           if (mainPlaced === null || mainPlaced.how === "worktreeOnly") return null;
-          if (mainPlaced.how === "trust") return mainPlaced.folder;
-          return (yield* stat(mainPlaced.folder))?.type === "Directory" ? mainPlaced.folder : null;
+          if (mainPlaced.how === "trust") {
+            return { folder: mainPlaced.folder, checked: false, inside };
+          }
+          return (yield* stat(mainPlaced.folder))?.type === "Directory"
+            ? { folder: mainPlaced.folder, checked: true, inside }
+            : null;
         }
       }
       if (dotGit !== null || (yield* stat(path.join(current, ".jj"))) !== null) {
-        return isOffered ? current : null;
+        return isOffered ? { folder: current, checked: true, inside } : null;
       }
       const parent = path.dirname(current);
       // A home folder kept in git is not everyone's project.
       if (parent === current || wayDown(computer, parent, homeDir)?.length === 0) {
-        return isOffered ? folder : null;
+        return isOffered ? { folder, checked: true, inside: "" } : null;
       }
       current = parent;
     }
   });
 
+  return { stat, linksToGuarded, projectFolder } as const;
+});
+
+export const listRecentAgentFolders = Effect.fn("listRecentAgentFolders")(function* (
+  input: RecentAgentFoldersInput,
+): Effect.fn.Return<ReadonlyArray<RecentAgentFolder>, never, FileSystem.FileSystem | Path.Path> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { stat, linksToGuarded, projectFolder } = yield* makeRecordedFolders(input);
+  const readHead = (file: string, maxBytes: number) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fileSystem.open(file);
+        const decoder = new TextDecoder();
+        let head = "";
+        for (let read = 0; read < maxBytes;) {
+          const chunk = yield* handle.readAlloc(READ_CHUNK_BYTES);
+          if (Option.isNone(chunk) || chunk.value.length === 0) break;
+          read += chunk.value.length;
+          head += decoder.decode(chunk.value, { stream: true });
+          const folder = readRecordedFolder(head);
+          if (folder !== null) return folder;
+        }
+        return null;
+      }),
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+
+  /** What is in a history folder. One kept where macOS asks is left alone too. */
+  const list = Effect.fnUntraced(function* (directory: string) {
+    if (yield* linksToGuarded(path.resolve(directory))) return [];
+    return yield* fileSystem
+      .readDirectory(directory)
+      .pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])));
+  });
+
   const found = new Map<string, { readonly agent: Agent; readonly lastUsedAt: number }>();
   const add = Effect.fnUntraced(function* (recorded: string, agent: Agent, lastUsedAt: number) {
-    const folder = yield* projectFolder(recorded);
-    if (folder === null) return;
+    const placed = yield* projectFolder(recorded);
+    if (placed === null) return;
+    const { folder } = placed;
     const known = found.get(folder);
     if (!known || known.lastUsedAt < lastUsedAt) found.set(folder, { agent, lastUsedAt });
   });

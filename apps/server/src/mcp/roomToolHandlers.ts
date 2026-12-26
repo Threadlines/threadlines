@@ -47,7 +47,11 @@ import {
 } from "@threadlines/shared/threadParticipants";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { agentInviteRefusal, agentRequestRefusal } from "@threadlines/shared/roomAgentRequests";
-import { findReasoningOptionDescriptor, offersSelectedReasoning } from "@threadlines/shared/model";
+import {
+  findReasoningOptionDescriptor,
+  findReasoningSelection,
+  offersSelectedReasoning,
+} from "@threadlines/shared/model";
 import { randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -80,6 +84,7 @@ import {
   type RoomAgentEntry,
   type RoomAgentThread,
   resolveRoomAgent,
+  roomReviewAgents,
   roomAgentEntries,
   roomAgentEntryFor,
 } from "./roomAgents.ts";
@@ -350,6 +355,12 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     agent: agentLabel(entry),
   });
 
+  /** The level it works at; none when its provider picks. */
+  const reasoningOf = (selection: ModelSelection) => {
+    const chosen = findReasoningSelection(selection.options);
+    return typeof chosen?.value === "string" ? { reasoning: chosen.value } : {};
+  };
+
   const roomAgents = (scope: McpInvocationScope): Effect.Effect<RoomAgentsResult> =>
     Effect.gen(function* () {
       if (!scope.roomTools.has("room_agents")) {
@@ -379,6 +390,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
               participantId: entry.participantId,
               name: entry.name,
               model: entry.modelSelection.model,
+              ...reasoningOf(entry.modelSelection),
               status:
                 working && holder === entry.participantId
                   ? ("working" as const)
@@ -1049,10 +1061,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     readonly basis: RoomReviewBasisRequest | undefined;
   }): Effect.Effect<RoomAnswerResult> =>
     Effect.gen(function* () {
-      const names = input.agents.map((name) => name.trim()).filter((name) => name.length > 0);
-      if (names.length < 2) {
-        return refused("Name two or three agents in `agents`, or one in `agent`.");
-      }
+      const names = input.agents;
       if (names.length > MAX_LIVE_SIDE_TURNS) {
         return refused(`At most ${MAX_LIVE_SIDE_TURNS} agents review at once.`);
       }
@@ -1625,29 +1634,24 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         readonly title?: string | undefined;
         readonly basis?: RoomReviewBasisRequest | undefined;
       },
-    ): Effect.Effect<RoomAnswerResult> =>
-      input.agent !== undefined && input.agents !== undefined
-        ? Effect.succeed(refused("Name one agent in `agent`, or several in `agents`, not both."))
-        : input.agents !== undefined
-          ? reviewBatch({
-              scope,
-              wait: input.wait,
-              agents: input.agents,
-              text: input.request,
-              title: input.title,
-              basis: input.basis,
-            })
-          : input.agent !== undefined
-            ? answerRequest({
-                scope,
-                kind: "review",
-                wait: input.wait,
-                agent: input.agent,
-                text: input.request,
-                title: input.title,
-                basis: input.basis,
-              })
-            : Effect.succeed(refused("Name the agent to review in `agent`.")),
+    ): Effect.Effect<RoomAnswerResult> => {
+      const named = roomReviewAgents(input);
+      const request = {
+        scope,
+        wait: input.wait,
+        text: input.request,
+        title: input.title,
+        basis: input.basis,
+      };
+      switch (named.kind) {
+        case "refused":
+          return Effect.succeed(refused(named.detail));
+        case "one":
+          return answerRequest({ ...request, kind: "review", agent: named.agent });
+        case "several":
+          return reviewBatch({ ...request, agents: named.agents });
+      }
+    },
     room_hand_off: roomHandOff,
     room_available_agents: roomAvailableAgents,
     room_invite: roomInvite,
