@@ -637,6 +637,7 @@ describe("describeRailUpdateCard", () => {
     state: Partial<DesktopUpdateState> | null,
     appVersion = "0.7.1",
     buildChannel: "Stable" | "Nightly" | "Dev" = "Stable",
+    restartsWhen?: string,
   ) =>
     describeRailUpdateCard({
       state: state === null ? null : { ...baseState, currentVersion: appVersion, ...state },
@@ -645,6 +646,7 @@ describe("describeRailUpdateCard", () => {
       checkedAgo: "5 min ago",
       nowMs: now,
       runs: true,
+      restartsWhen,
     });
 
   it("names the version the user has, then the one an update brings, in the same place", () => {
@@ -716,6 +718,17 @@ describe("describeRailUpdateCard", () => {
       lead: "Update to",
       version: { triple: "0.8.0" },
       line: "Click to restart · running work is listed first",
+    });
+    expect(
+      card(
+        { status: "downloaded", downloadedVersion: "0.8.0" },
+        undefined,
+        undefined,
+        "when agents finish",
+      ),
+    ).toMatchObject({
+      version: { triple: "0.8.0" },
+      line: "Restarts when agents finish · click to change",
     });
     expect(
       card({

@@ -213,14 +213,15 @@ describe("decodeGitLabPipelineJobsPageJson and mergeGitLabPipelineChecks", () =>
         description: "push",
         url: "https://gitlab.com/p/88",
       },
+      pipelineId: 88,
     });
     assert.deepStrictEqual(
-      merged.map((check) => [check.name, check.status]),
+      merged.map((check) => [check.name, check.status, check.ci]),
       [
-        ["unit", "success"],
-        ["optional-lint", "skipped"],
+        ["unit", "success", { runId: "88", jobId: "2" }],
+        ["optional-lint", "skipped", { runId: "88", jobId: "3" }],
         // Pipeline failed even though no fetched blocking job failed -> keep synthetic Pipeline failure.
-        ["Pipeline", "failure"],
+        ["Pipeline", "failure", { runId: "88", jobId: null }],
       ],
     );
   });

@@ -268,6 +268,12 @@ export const RoomReviewTool = loadedOnDemand(
           description:
             "Goal, requirements, and what to check (omit conclusions). Write the brief here, not in a file.",
         }),
+        title: Schema.optionalKey(
+          Schema.String.annotate({
+            description:
+              "Always give one: what is under review in 3-6 words, shown to the user in place of `request`.",
+          }),
+        ),
         wait: Schema.optionalKey(Schema.Boolean),
         basis: Schema.optionalKey(RoomReviewBasisParameter),
       }),

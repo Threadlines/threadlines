@@ -11,7 +11,6 @@ import {
   PositiveInt,
   TrimmedNonEmptyString,
   type CiRun,
-  type CiStatus,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 
@@ -24,7 +23,7 @@ export const LOOK_BACK_MS = 24 * HOUR_MS;
 export const REPEAT_AFTER_MS = 12 * HOUR_MS;
 /** A phone hears of a failure no later than this after it happened. */
 export const PHONE_NOTICE_MAX_AGE_MS = 2 * HOUR_MS;
-/** GitHub re-runs a run for 30 days. A stream that is silent for longer is forgotten. */
+/** GitHub, for one, re-runs a run for 30 days. A stream that is silent for longer is forgotten. */
 export const FORGET_AFTER_MS = 30 * 24 * HOUR_MS;
 
 /** What starts a run whose failure is news. GitHub's own `dynamic` runs are not in it. */
@@ -41,23 +40,30 @@ const WATCHED_EVENTS: ReadonlySet<string> = new Set([
 export const countsForAlerts = (run: Pick<CiRun, "kind" | "event">): boolean =>
   (run.kind === "main" || run.kind === "release") && WATCHED_EVENTS.has(run.event);
 
+type RunState = Pick<CiRun, "status" | "passedSoFar">;
+
 /** What a run says about its stream; null while it runs, and when it was cancelled or skipped. */
-export function runVerdict(status: CiStatus): "passed" | "failed" | null {
-  if (status === "success") return "passed";
+export function runVerdict({ status, passedSoFar }: RunState): "passed" | "failed" | null {
+  // One that stops at a manual step may never go on, and it did fix what was broken.
+  if (status === "success" || passedSoFar === true) return "passed";
   return status === "failure" || status === "timed-out" ? "failed" : null;
 }
 
-export const isUnfinished = (status: CiStatus): boolean =>
-  status === "queued" || status === "waiting" || status === "running";
+/** Whether to look at it again. One that goes on after a manual step and fails is found as a late failure. */
+export const isUnfinished = ({ status, passedSoFar }: RunState): boolean =>
+  passedSoFar !== true && (status === "queued" || status === "waiting" || status === "running");
 
 export const repositoryKey = (ref: { readonly host: string; readonly repository: string }) =>
   `${ref.host}/${ref.repository}`.toLowerCase();
 
-/** The same on every computer that watches the repository. */
+/** The same on every computer that watches the repository, and never the same for another attempt. */
 export const failureId = (
   repository: { readonly host: string; readonly repository: string },
-  run: Pick<CiRun, "id" | "attempt">,
-) => `${repositoryKey(repository)}/${run.id}/${run.attempt}`;
+  run: Pick<CiRun, "id" | "attempt" | "endedAt">,
+) => {
+  const end = run.endedAt === undefined ? "" : `/${Date.parse(run.endedAt)}`;
+  return `${repositoryKey(repository)}/${run.id}/${run.attempt}${end}`;
+};
 
 /** The title without what changes from run to run: versions, dates and numbers. */
 const steadyTitle = (title: string) =>
@@ -82,14 +88,21 @@ export const RunPosition = Schema.Struct({
   runId: CiId,
   attempt: PositiveInt,
   createdAt: IsoDateTime,
+  /** Tells attempts apart where the host doesn't count them. */
+  endedAt: Schema.optionalKey(IsoDateTime),
 });
 export type RunPosition = typeof RunPosition.Type;
 
-const positionOf = (run: CiRun): RunPosition => ({
-  runId: run.id,
-  attempt: run.attempt,
-  createdAt: run.createdAt,
-});
+const positionOf = (run: CiRun): RunPosition => {
+  // One that got past what failed and stopped at a manual step has no end yet, and is still newer.
+  const endedAt = run.endedAt ?? (run.passedSoFar === true ? run.updatedAt : undefined);
+  return {
+    runId: run.id,
+    attempt: run.attempt,
+    createdAt: run.createdAt,
+    ...(endedAt === undefined ? {} : { endedAt }),
+  };
+};
 
 /** Host ids count up, so this is also the order runs were made in. */
 export const compareRunIds = (left: string, right: string): number =>
@@ -99,7 +112,12 @@ export const compareRunIds = (left: string, right: string): number =>
 export function comparePositions(left: RunPosition, right: RunPosition): number {
   const created = Date.parse(left.createdAt) - Date.parse(right.createdAt);
   if (created !== 0) return created;
-  if (left.runId === right.runId) return left.attempt - right.attempt;
+  if (left.runId === right.runId) {
+    return (
+      left.attempt - right.attempt ||
+      Date.parse(left.endedAt ?? left.createdAt) - Date.parse(right.endedAt ?? right.createdAt)
+    );
+  }
   return compareRunIds(left.runId, right.runId);
 }
 
@@ -110,6 +128,7 @@ export const OpenFailure = Schema.Struct({
   repository: TrimmedNonEmptyString,
   runId: CiId,
   attempt: PositiveInt,
+  endedAt: Schema.optionalKey(IsoDateTime),
   workflowName: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   event: TrimmedNonEmptyString,
@@ -160,7 +179,7 @@ function followStream(
     comparePositions(positionOf(left), positionOf(right)),
   );
   for (const run of inOrder) {
-    const verdict = runVerdict(run.status);
+    const verdict = runVerdict(run);
     const position = positionOf(run);
     if (verdict === null || (latest !== null && comparePositions(position, latest) <= 0)) continue;
     latest = position;
@@ -181,6 +200,7 @@ function followStream(
       repository: look.repository,
       runId: run.id,
       attempt: run.attempt,
+      ...(run.endedAt === undefined ? {} : { endedAt: run.endedAt }),
       workflowName: run.workflowName,
       title: run.title,
       event: run.event,

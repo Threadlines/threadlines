@@ -15,6 +15,7 @@ import {
   deriveBitbucketChecksState,
   deriveBitbucketReviewDecision,
   mergeBitbucketKeyedChecks,
+  withPipelineRun,
   partitionBitbucketComments,
 } from "./bitbucketPullRequest.ts";
 
@@ -418,5 +419,29 @@ describe("Bitbucket PR automation decoders", () => {
       ],
     );
     assert.equal(deriveBitbucketChecksState(merged), "pending");
+  });
+});
+
+describe("withPipelineRun", () => {
+  it("names the pipeline only for an address in the same repository", () => {
+    const runOf = (url: string | null) =>
+      withPipelineRun({ name: "CI", status: "failure", description: null, url }, "Acme/tools").ci;
+    const base = "https://bitbucket.org/acme/tools";
+    const run = { runId: "8327", jobId: null };
+
+    assert.deepStrictEqual(runOf(`${base}/pipelines/results/8327`), run);
+    assert.deepStrictEqual(runOf(`${base}/addon/pipelines/home#!/results/8327`), run);
+    for (const url of [
+      null,
+      "not an address",
+      "https://bitbucket.org/other/tools/pipelines/results/8327",
+      "https://bitbucket.org.evil.example/acme/tools/pipelines/results/8327",
+      "http://bitbucket.org/acme/tools/pipelines/results/8327",
+      `${base}/pipelines/results/8327/steps/1`,
+      `${base}/pipelines/results/8327?x=1`,
+      `${base}/addon/pipelines/home`,
+    ]) {
+      assert.isUndefined(runOf(url), String(url));
+    }
   });
 });

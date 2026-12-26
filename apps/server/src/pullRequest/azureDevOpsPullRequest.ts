@@ -1848,6 +1848,7 @@ export function deriveAzureDevOpsChecksAndPolicies(input: {
         url,
         required: policy.isBlocking,
         ...(expected ? { expected: true } : {}),
+        ...(policy.buildId === null ? {} : { ci: { runId: String(policy.buildId), jobId: null } }),
       });
       continue;
     }

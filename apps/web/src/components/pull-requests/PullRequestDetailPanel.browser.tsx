@@ -1030,9 +1030,51 @@ describe("PullRequestDetailPanel", () => {
     }
   });
 
-  it("opens a Gitea check on its host: its steps can't be read here", async () => {
+  it("opens a check on its run's jobs or its own, and one the server can't place on its host", async () => {
     connectWithCi();
+    const readRun = vi.fn(async (): Promise<CiRunDetail> => ({
+      access: { canWrite: true, canAdminister: false, defaultBranch: "main" },
+      run: {
+        id: "42",
+        attempt: 1,
+        number: 7,
+        title: "Read a pull request in the app",
+        workflowId: "7",
+        workflowName: "CI",
+        workflowPath: null,
+        event: "pull_request",
+        kind: "pull-request",
+        status: "success",
+        branch: "feature/pull-requests",
+        commitSha: "abc",
+        actor: null,
+        pullRequestNumber: 42,
+        createdAt: "2026-09-01T11:00:00Z",
+        startedAt: "2026-09-01T11:00:00Z",
+        updatedAt: "2026-09-01T11:02:00Z",
+        url: "https://git.example/acme/app/actions/runs/7",
+      },
+      jobs: ["Unit tests", "Typecheck"].map((name, index) => ({
+        id: String(index + 1),
+        name,
+        status: "success",
+        startedAt: null,
+        completedAt: null,
+        url: null,
+        steps: [
+          {
+            number: 1,
+            name: `Run ${name.toLowerCase()}`,
+            status: "success",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+      })),
+      readAt: "2026-09-01T12:00:00Z",
+    }));
     const rendered = await renderPanel({
+      ci: { run: readRun },
       detail: {
         provider: "gitea",
         host: "git.example",
@@ -1043,12 +1085,37 @@ describe("PullRequestDetailPanel", () => {
             description: null,
             url: "https://git.example/acme/app/actions/runs/123/jobs/4",
           },
+          {
+            name: "CI",
+            status: "failure",
+            description: null,
+            url: "https://git.example/acme/app/actions/runs/7",
+            ci: { runId: "42", jobId: null },
+          },
+          {
+            name: "CI / Typecheck (pull_request)",
+            status: "failure",
+            description: null,
+            url: "https://git.example/acme/app/actions/runs/7/jobs/1",
+            ci: { runId: "42", jobId: null },
+          },
         ],
       },
     });
     try {
       await expect.element(page.getByRole("button", { name: "Open lint" })).toBeVisible();
-      expect(page.getByTestId("pull-request-check-steps").elements()).toHaveLength(0);
+      const checks = page.getByTestId("pull-request-check-steps");
+      expect(checks.elements()).toHaveLength(2);
+      // One named after a job opens on that job's steps.
+      await userEvent.click(checks.nth(1));
+      await expect.element(page.getByText("Run typecheck")).toBeVisible();
+      expect(page.getByText("Unit tests").elements()).toHaveLength(0);
+      await userEvent.click(checks.nth(0));
+      await expect.element(page.getByText("Unit tests")).toBeVisible();
+      await expect.element(page.getByText("Typecheck", { exact: true })).toBeVisible();
+      expect(readRun).toHaveBeenCalledWith(
+        expect.objectContaining({ host: "git.example", runId: "42" }),
+      );
     } finally {
       await rendered.cleanup();
       useSavedEnvironmentRuntimeStore.getState().clear(ENVIRONMENT_ID);

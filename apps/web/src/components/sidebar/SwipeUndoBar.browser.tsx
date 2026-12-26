@@ -44,4 +44,34 @@ describe("SwipeUndoBar", () => {
     await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledWith(4));
     expect(undo).toHaveBeenCalledTimes(2);
   });
+
+  it("names the thread that moved when it can't go back, and offers no retry once it has moved again", async () => {
+    const undo = vi
+      .fn<() => Promise<string | void>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce("This thread moved again.");
+    const onDismiss = vi.fn();
+    render(
+      <div style={{ position: "relative", height: "200px", width: "320px" }}>
+        <SwipeUndoBar
+          undo={{
+            id: 5,
+            verb: "Put under",
+            title: "Ship the release",
+            movedTitle: "Fix the flaky test",
+            undo,
+          }}
+          onDismiss={onDismiss}
+        />
+      </div>,
+    );
+    const bar = page.getByTestId("swipe-undo-bar");
+    await bar.getByRole("button", { name: "Undo" }).click();
+    await expect.element(bar).toMatchTextContent(/Couldn't put back Fix the flaky test/);
+    await bar.getByRole("button", { name: "Try again" }).click();
+    await expect.element(bar).toMatchTextContent(/This thread moved again\./);
+    await expect.element(bar.getByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    await bar.getByRole("button", { name: "OK" }).click();
+    expect(onDismiss).toHaveBeenCalledWith(5);
+  });
 });

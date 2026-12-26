@@ -21,6 +21,7 @@ import { canonicalHostFromUrl } from "@threadlines/shared/sourceControl";
 
 import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as BitbucketPullRequests from "./bitbucketPullRequests.ts";
+import { collectTail } from "./responseTail.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -247,6 +248,12 @@ export interface BitbucketApiResponse {
   readonly location?: string | null;
 }
 
+/** The end of a text, or all of it when `truncated` is false. */
+export interface BitbucketText {
+  readonly text: string;
+  readonly truncated: boolean;
+}
+
 export interface BitbucketApiShape {
   /**
    * One authenticated call, answered as text rather than decoded. `path` is
@@ -259,6 +266,15 @@ export interface BitbucketApiShape {
     readonly path: string;
     readonly body?: string;
   }) => Effect.Effect<BitbucketApiResponse, BitbucketApiError>;
+  /**
+   * Reads a log or a file, and keeps no more than its last `maxBytes`. Bitbucket
+   * hands a finished log over to storage on another host, so a redirect may leave
+   * the API here. The credentials stay behind when it does.
+   */
+  readonly readText: (input: {
+    readonly path: string;
+    readonly maxBytes: number;
+  }) => Effect.Effect<BitbucketText, BitbucketApiError>;
   readonly probeAuth: Effect.Effect<SourceControlProviderAuth, never>;
   readonly saveCredentials: (
     input: BitbucketCredentialsSaveInput,
@@ -1245,6 +1261,74 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
         }
         return yield* new BitbucketApiError({
           operation: "request",
+          detail: "Bitbucket returned too many redirects.",
+        });
+      }),
+    readText: (input) =>
+      Effect.gen(function* () {
+        const credentials = yield* resolveActiveCredentials();
+        const { origin } = new URL(config.baseUrl);
+        let currentUrl: string = yield* resolveAuthorizedRequestUrl(
+          "readText",
+          config.baseUrl,
+          input.path,
+        );
+        let onApi = true;
+        for (let hop = 0; hop <= MAX_GET_REDIRECTS; hop += 1) {
+          const response: HttpClientResponse.HttpClientResponse = yield* httpClient
+            .execute(
+              applyBitbucketCredentials(
+                HttpClientRequest.get(currentUrl).pipe(
+                  HttpClientRequest.setHeader("range", `bytes=-${input.maxBytes}`),
+                ),
+                onApi ? credentials : null,
+              ),
+            )
+            .pipe(
+              Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
+              Effect.mapError((cause) => requestError("readText", cause)),
+            );
+          const location = response.headers["location"]?.trim();
+          if (isRedirectStatus(response.status) && location) {
+            const target = URL.canParse(location, currentUrl)
+              ? new URL(location, currentUrl)
+              : null;
+            const staysOnApi: boolean = onApi && target?.origin === origin;
+            if (target === null || (target.protocol !== "https:" && !staysOnApi)) {
+              return yield* new BitbucketApiError({
+                operation: "readText",
+                detail: "Bitbucket returned an invalid redirect location.",
+              });
+            }
+            onApi = staysOnApi;
+            currentUrl = target.toString();
+            continue;
+          }
+          // An empty log has no last bytes to ask for.
+          if (response.status === 416) return { text: "", truncated: false };
+          if (response.status < 200 || response.status >= 300) {
+            return yield* onApi
+              ? responseError("readText", response)
+              : new BitbucketApiError({
+                  operation: "readText",
+                  // A signed address that ran out says nothing about the account.
+                  ...(response.status === 404 ? { status: 404 } : {}),
+                  detail: `Bitbucket's storage returned HTTP ${response.status}.`,
+                });
+          }
+          // Not every server takes a range, so the size is kept down here too.
+          const { text, dropped } = yield* collectTail(response.stream, input.maxBytes).pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "EmptyBodyError",
+              () => Effect.succeed({ text: "", dropped: false }),
+            ),
+            Effect.mapError((cause) => requestError("readText", cause)),
+          );
+          const start = /^bytes (\d+)-/u.exec(response.headers["content-range"] ?? "")?.[1];
+          return { text, truncated: dropped || (start !== undefined && Number(start) > 0) };
+        }
+        return yield* new BitbucketApiError({
+          operation: "readText",
           detail: "Bitbucket returned too many redirects.",
         });
       }),

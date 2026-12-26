@@ -5,13 +5,23 @@ import { formatTokensCompact } from "@threadlines/shared/usageFormat";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { type LucideIcon, SquarePenIcon } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useGeneralChatsInThreads } from "../chats/generalChatsPlacement";
 import { startNewThreadFromContext } from "../../lib/chatThreadActions";
 import { useCiAvailable, useUnseenCiFailureCount } from "../../lib/ciAlertsStore";
+import { useDesktopUpdateState } from "../../lib/desktopUpdateReactQuery";
 import { useIssueEnvironments, useWorkspaceIssuesUnread } from "../../lib/issuesReactQuery";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
@@ -37,13 +47,13 @@ import {
 } from "../../store";
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { resolveThreadRouteRef, resolveThreadRouteTarget } from "../../threadRoutes";
+import { shouldShowDesktopUpdaterControls } from "../desktopUpdate.logic";
 import { countNeedsYou } from "../pull-requests/pullRequests.logic";
 import { THREAD_STATUS_DOT_CLASSES, type ThreadAttentionCounts } from "../Sidebar.logic";
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
 import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
 import { useListNewThreadStore } from "./listNewThreadStore";
-import { RailUpdateButton } from "./RailUpdateButton";
 import { useSidebar } from "../ui/sidebar";
 import {
   NAVIGATION_DESTINATION_ICONS,
@@ -56,6 +66,11 @@ import {
 
 /** The rail's width: a 34px button and its margins. */
 export const NAVIGATION_RAIL_WIDTH_PX = 48;
+
+// Not startup code: a browser or a phone has no updater and never fetches it.
+const RailUpdateButton = lazy(() =>
+  import("./RailUpdateButton").then((module) => ({ default: module.RailUpdateButton })),
+);
 
 const DESTINATION_SHORTCUTS: Partial<Record<NavigationDestinationId, KeybindingCommand>> = {
   terminals: "navigate.terminals",
@@ -637,6 +652,16 @@ function DestinationButton({
   );
 }
 
+/** The app's update button, once the desktop app says it can update. */
+function RailUpdate() {
+  const shown = shouldShowDesktopUpdaterControls(useDesktopUpdateState().data ?? null);
+  return shown ? (
+    <Suspense fallback={null}>
+      <RailUpdateButton />
+    </Suspense>
+  ) : null;
+}
+
 /**
  * The column at the window's left edge on wide screens, on the frame's own
  * color: New thread first, then Threads, General Chats, Pull Requests, Fleet
@@ -769,7 +794,7 @@ export function NavigationRail() {
         />
       ))}
       <div className="min-h-2 flex-1" />
-      <RailUpdateButton />
+      <RailUpdate />
       {settings ? (
         <DestinationButton destination={settings} side="right" glide onSelect={select} />
       ) : null}

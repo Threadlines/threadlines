@@ -9,6 +9,7 @@ import type {
 import { REQUESTER_QUESTION } from "@threadlines/shared/threadActivityRetention";
 import * as Option from "effect/Option";
 import { personWrote } from "./childThreadDecisions.ts";
+import { restartedMessage } from "./continueTurns.ts";
 import { readRequestedUserInput } from "./userInput.ts";
 
 export const REQUESTER_GUIDANCE =
@@ -34,8 +35,10 @@ export function questionRecipient(
   turnId: TurnId,
   participantId: ThreadParticipantId | null,
 ): QuestionRecipient | undefined {
-  const start = thread.messages.find((message) => message.id === messageId);
-  if (!start || (start.participantId ?? null) !== participantId) return undefined;
+  const started = thread.messages.find((message) => message.id === messageId);
+  if (!started || (started.participantId ?? null) !== participantId) return undefined;
+  // A restart's continue still answers whoever asked for the work it picked up.
+  const start = restartedMessage(thread, started) ?? started;
   // A person who steered this agent during the turn now owns the conversation.
   if (
     thread.messages.some(

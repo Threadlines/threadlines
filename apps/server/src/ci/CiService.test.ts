@@ -18,10 +18,11 @@ import {
   type ProjectionSnapshotQueryShape,
 } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
-  CiProvider,
   CiProviderError,
+  CiProviderRegistry,
   type CiProviderShape,
   type CiRunsQuery,
+  fromProviders,
 } from "./CiProvider.ts";
 import { type CiRequestBudget, CiRequests, makeCiRequestBudget } from "./ciRequestBudget.ts";
 import { CiService, layer } from "./CiService.ts";
@@ -53,6 +54,7 @@ const SHELLS = [
   shell("app", "github.com/acme/app"),
   shell("app-worktree", "github.com/Acme/App"),
   shell("site", "gitlab.com/acme/site", "gitlab"),
+  shell("api", "dev.azure.com/acme/my%20platform/_git/api", "azure-devops"),
 ];
 
 const run = (overrides: Partial<CiRun> = {}): CiRun => ({
@@ -100,6 +102,9 @@ function setup(
 ) {
   const unexpected = (name: string) => () => Effect.die(new Error(`unexpected ${name}`));
   const provider: CiProviderShape = {
+    kind: "github",
+    events: { pullRequests: ["pull_request", "merge_group"], releases: ["release"] },
+    logsPerStep: false,
     access: () => Effect.succeed(ACCESS),
     listRuns: unexpected("listRuns"),
     getRun: unexpected("getRun"),
@@ -118,7 +123,16 @@ function setup(
       Effect.succeed(Option.fromNullishOr(SHELLS.find((candidate) => candidate.id === id))),
   } as unknown as ProjectionSnapshotQueryShape;
   return layer.pipe(
-    Layer.provide(Layer.succeed(CiProvider, provider)),
+    Layer.provide(
+      Layer.succeed(
+        CiProviderRegistry,
+        fromProviders([
+          provider,
+          { ...provider, kind: "gitlab" },
+          { ...provider, kind: "azure-devops" },
+        ]),
+      ),
+    ),
     Layer.provide(Layer.succeed(ProjectionSnapshotQuery, projections)),
     Layer.provide(Layer.succeed(CiRequests, budget)),
   );
@@ -128,15 +142,34 @@ describe("CiService", () => {
   it.effect("lists a repository once however many projects share it", () =>
     Effect.gen(function* () {
       const service = yield* CiService;
-      expect((yield* service.repositories).repositories).toEqual([
-        {
-          projectId: "app",
-          projectTitle: "app",
-          provider: "github",
-          host: "github.com",
-          repository: "acme/app",
-        },
+      const app = {
+        projectId: "app",
+        projectTitle: "app",
+        provider: "github",
+        host: "github.com",
+        repository: "acme/app",
+      };
+      const site = {
+        projectId: "site",
+        projectTitle: "site",
+        provider: "gitlab",
+        host: "gitlab.com",
+        repository: "acme/site",
+      };
+      const api = {
+        projectId: "api",
+        projectTitle: "api",
+        provider: "azure-devops",
+        host: "dev.azure.com",
+        repository: "acme/my platform/api",
+      };
+      expect((yield* service.repositories({ allHosts: true })).repositories).toEqual([
+        app,
+        site,
+        api,
       ]);
+      // An app from before there were other hosts would draw them all as GitHub.
+      expect((yield* service.repositories({})).repositories).toEqual([app]);
     }).pipe(Effect.provide(setup({}))),
   );
 
@@ -331,6 +364,27 @@ describe("CiService", () => {
               return { runs: [run()], hasMore: false };
             }),
           runAction: () => Effect.void,
+        }),
+      ),
+    );
+  });
+
+  it.effect("reads a log again after a host re-ran the job under its old id", () => {
+    // An older Forgejo: the job has no times of its own, and the attempt isn't counted.
+    let endedAt = "2026-12-23T09:05:00Z";
+    return Effect.gen(function* () {
+      const service = yield* CiService;
+      const input = { ...REF, runId: "1", jobId: "10", lines: 10 };
+      expect((yield* service.jobLog(input)).lines).toEqual([{ text: `ended ${endedAt}` }]);
+      endedAt = "2026-12-23T10:05:00Z";
+      yield* TestClock.adjust("10 seconds");
+      expect((yield* service.jobLog(input)).lines).toEqual([{ text: `ended ${endedAt}` }]);
+    }).pipe(
+      Effect.provide(
+        setup({
+          getRun: () => Effect.succeed(run({ endedAt })),
+          listJobs: () => Effect.succeed([job({ completedAt: null })]),
+          jobLog: () => Effect.sync(() => ({ text: `ended ${endedAt}`, truncated: false })),
         }),
       ),
     );

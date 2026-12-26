@@ -59,6 +59,20 @@ export const clearPersistedServerRuntimeState = (path: string) =>
     yield* fs.remove(path, { force: true }).pipe(Effect.ignore({ log: true }));
   });
 
+/**
+ * What a stopping server runs. After a desktop crash the next launch can have
+ * a new server listening before this one has finished stopping, and the file
+ * is then the new server's.
+ */
+export const clearOwnPersistedServerRuntimeState = (path: string) =>
+  readPersistedServerRuntimeState(path).pipe(
+    Effect.flatMap((state) =>
+      Option.isSome(state) && state.value.pid !== process.pid
+        ? Effect.void
+        : clearPersistedServerRuntimeState(path),
+    ),
+  );
+
 export const readPersistedServerRuntimeState = (path: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

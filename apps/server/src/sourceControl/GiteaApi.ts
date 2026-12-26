@@ -25,6 +25,7 @@ import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as GiteaPullRequests from "./giteaPullRequests.ts";
+import { collectTail } from "./responseTail.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 
 export const GITEA_CREDENTIALS_SECRET_KEY = "source-control-gitea-credentials";
@@ -144,6 +145,8 @@ export interface GiteaApiResponse {
   readonly status: number;
   readonly body: string;
   readonly headers: Readonly<Record<string, string>>;
+  /** Only with `lastBytes`: the start was left out. */
+  readonly truncated?: boolean;
 }
 
 export interface GiteaApiShape {
@@ -165,6 +168,8 @@ export interface GiteaApiShape {
     readonly path: string;
     readonly body?: string;
     readonly accept?: string;
+    /** Read only the end of the answer. A job's log can be tens of megabytes. */
+    readonly lastBytes?: number;
   }) => Effect.Effect<GiteaApiResponse, GiteaApiError>;
   readonly listPullRequests: (input: {
     readonly cwd: string;
@@ -727,6 +732,7 @@ export const make = Effect.fn("makeGiteaApi")(function* () {
     readonly path: string;
     readonly body?: string;
     readonly accept?: string;
+    readonly lastBytes?: number;
   }): Effect.Effect<GiteaApiResponse, GiteaApiError> =>
     Effect.gen(function* () {
       const url = yield* resolveSameOriginApiUrl(input.operation, input.host, input.path);
@@ -737,31 +743,58 @@ export const make = Effect.fn("makeGiteaApi")(function* () {
       if (input.body !== undefined) {
         req = HttpClientRequest.bodyText(req, input.body, "application/json");
       }
-      const response = yield* httpClient.execute(req).pipe(
-        Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
-        Effect.mapError(
-          (cause) =>
-            new GiteaApiError({
-              operation: input.operation,
-              detail:
-                cause instanceof Error && cause.message.trim().length > 0
-                  ? `Could not reach https://${input.host}: ${cause.message.trim()}`
-                  : `Could not reach https://${input.host}.`,
-              cause,
-            }),
-        ),
+      const execute = (request: HttpClientRequest.HttpClientRequest) =>
+        httpClient.execute(request).pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
+          Effect.mapError(
+            (cause) =>
+              new GiteaApiError({
+                operation: input.operation,
+                detail:
+                  cause instanceof Error && cause.message.trim().length > 0
+                    ? `Could not reach https://${input.host}: ${cause.message.trim()}`
+                    : `Could not reach https://${input.host}.`,
+                cause,
+              }),
+          ),
+        );
+      let response = yield* execute(
+        input.lastBytes === undefined
+          ? req
+          : HttpClientRequest.setHeader(req, "Range", `bytes=-${input.lastBytes}`),
       );
-      const body = yield* response.text.pipe(
-        Effect.mapError(
-          (cause) =>
-            new GiteaApiError({
-              operation: input.operation,
-              status: response.status,
-              detail: `Gitea host ${input.host} returned an unreadable response body.`,
-              cause,
-            }),
-        ),
-      );
+      // Both know "the last bytes" of a log but not of every file. The whole is cut down below.
+      if (response.status === 416 && input.lastBytes !== undefined) response = yield* execute(req);
+      const unreadable = (cause: unknown) =>
+        new GiteaApiError({
+          operation: input.operation,
+          status: response.status,
+          detail: `Gitea host ${input.host} returned an unreadable response body.`,
+          cause,
+        });
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(response.headers)) {
+        if (typeof value === "string") {
+          headers[key.toLowerCase()] = value;
+        }
+      }
+      if (input.lastBytes !== undefined && response.status >= 200 && response.status < 300) {
+        const { text, dropped } = yield* collectTail(response.stream, input.lastBytes).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "EmptyBodyError",
+            () => Effect.succeed({ text: "", dropped: false }),
+          ),
+          Effect.mapError(unreadable),
+        );
+        const start = /^bytes (\d+)-/u.exec(headers["content-range"] ?? "")?.[1];
+        return {
+          status: response.status,
+          body: text,
+          headers,
+          truncated: dropped || (start !== undefined && Number(start) > 0),
+        };
+      }
+      const body = yield* response.text.pipe(Effect.mapError(unreadable));
       if (response.status >= 300 && response.status < 400) {
         return yield* new GiteaApiError({
           operation: input.operation,
@@ -784,12 +817,6 @@ export const make = Effect.fn("makeGiteaApi")(function* () {
           status: response.status,
           detail: `Gitea host ${input.host} returned HTTP ${response.status}${serverMessage}.`,
         });
-      }
-      const headers: Record<string, string> = {};
-      for (const [key, value] of Object.entries(response.headers)) {
-        if (typeof value === "string") {
-          headers[key.toLowerCase()] = value;
-        }
       }
       return { status: response.status, body, headers };
     });
@@ -1434,6 +1461,7 @@ export const make = Effect.fn("makeGiteaApi")(function* () {
           path: input.path,
           ...(input.body !== undefined ? { body: input.body } : {}),
           ...(input.accept !== undefined ? { accept: input.accept } : {}),
+          ...(input.lastBytes !== undefined ? { lastBytes: input.lastBytes } : {}),
         });
       }),
 

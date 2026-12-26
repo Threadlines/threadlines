@@ -390,6 +390,7 @@ import {
 import { useCommandHandlers } from "../commands/commandHandlers";
 import { openActiveFileViewer } from "../fileViewerStore";
 import { SideBox, ScrollToBottomButton } from "./chat/SideBox";
+import { waitsOnReview } from "./chat/MessagesTimeline.logic";
 import { useSideRise } from "./chat/useSideRise";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { McpAppSidePanel } from "./chat/McpAppCard";
@@ -3263,6 +3264,27 @@ export default function ChatView(props: ChatViewProps) {
   );
   const [sideBoxHost, setSideBoxHost] = useState<HTMLDivElement | null>(null);
   const rise = useSideRise(activeThreadId, sideAnswers, timelineEntries, legendListRef);
+  const sideBoxShown = sideBoxHost !== null && rise.visible.size > 0;
+  // Nothing else goes on in the chat, so the box can say more.
+  const chatWaitsOnReview = useMemo(
+    () =>
+      sideBoxShown &&
+      (!isWorking ||
+        waitsOnReview({
+          timelineEntries,
+          turnId: activeTurnId,
+          sideAnswers,
+          openAgentRequests: activeThread?.agentRequests?.open,
+        })),
+    [
+      activeThread?.agentRequests?.open,
+      activeTurnId,
+      isWorking,
+      sideAnswers,
+      sideBoxShown,
+      timelineEntries,
+    ],
+  );
   const { turnDiffSummaries, inferredCheckpointTurnCountByTurnId } =
     useTurnDiffSummaries(activeThread);
   const turnDiffSummaryByAssistantMessageId = useMemo(
@@ -11435,7 +11457,7 @@ export default function ChatView(props: ChatViewProps) {
             <div className="page-gutters pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
               <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
-                  {sideBoxHost && rise.visible.size > 0
+                  {sideBoxShown
                     ? createPortal(
                         <SideBox
                           key={activeThreadId}
@@ -11445,6 +11467,7 @@ export default function ChatView(props: ChatViewProps) {
                           names={roomAgentNames}
                           timestampFormat={timestampFormat}
                           stop={stopSideAnswer}
+                          waiting={chatWaitsOnReview}
                           changed={rise.changed}
                         />,
                         sideBoxHost,

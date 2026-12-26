@@ -144,6 +144,8 @@ import {
   ThreadHistorySeedDeliveredPayload,
   ThreadMoveRestoreSetPayload,
   ThreadParentAttachmentSetPayload,
+  ThreadPlacedPayload,
+  ThreadChildOrderSetPayload,
   ThreadSideTurnInterruptRequestedPayload,
   ThreadSideTurnRunningPayload,
   ThreadSideTurnSettledPayload,
@@ -1300,6 +1302,28 @@ export function projectEvent(
         ),
       );
 
+    // Where the user put a thread in the sidebar: neither is work on it, so
+    // neither moves the thread's `updatedAt`.
+    case "thread.placed":
+      return decodeForEvent(ThreadPlacedPayload, event.payload, event.type, "payload").pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            placedUnderThreadId: payload.underThreadId,
+          }),
+        })),
+      );
+
+    case "thread.child-order-set":
+      return decodeForEvent(ThreadChildOrderSetPayload, event.payload, event.type, "payload").pipe(
+        Effect.map((payload) => ({
+          ...nextBase,
+          threads: updateThread(nextBase.threads, payload.threadId, {
+            childOrder: payload.childOrder,
+          }),
+        })),
+      );
+
     case "thread.parent-attachment-set":
       return decodeForEvent(
         ThreadParentAttachmentSetPayload,
@@ -1593,6 +1617,7 @@ export function projectEvent(
             ...(payload.agentModels !== undefined ? { agentModels: payload.agentModels } : {}),
             ...(payload.composer !== undefined ? { composer: payload.composer } : {}),
             ...(payload.pastedRanges !== undefined ? { pastedRanges: payload.pastedRanges } : {}),
+            ...(payload.headline !== undefined ? { headline: payload.headline } : {}),
             ...(payload.sentFrom !== undefined ? { sentFrom: payload.sentFrom } : {}),
             ...(payload.trigger !== undefined ? { trigger: payload.trigger } : {}),
             ...(payload.notSent === true ? { notSent: true as const } : {}),
@@ -1646,6 +1671,7 @@ export function projectEvent(
             ...(entry.pastedRanges === undefined && message.pastedRanges !== undefined
               ? { pastedRanges: message.pastedRanges }
               : {}),
+            ...(message.headline !== undefined ? { headline: message.headline } : {}),
             ...(entry.sentFrom === undefined && message.sentFrom !== undefined
               ? { sentFrom: message.sentFrom }
               : {}),

@@ -259,6 +259,10 @@
       "types": "./src/shell.ts",
       "import": "./src/shell.ts"
     },
+    "./commandEnvironment": {
+      "types": "./src/commandEnvironment.ts",
+      "import": "./src/commandEnvironment.ts"
+    },
     "./windowsCommandLookup": {
       "types": "./src/windowsCommandLookup.ts",
       "import": "./src/windowsCommandLookup.ts"
@@ -498,6 +502,10 @@
     "./threadGoal": {
       "types": "./src/threadGoal.ts",
       "import": "./src/threadGoal.ts"
+    },
+    "./threadPlacement": {
+      "types": "./src/threadPlacement.ts",
+      "import": "./src/threadPlacement.ts"
     },
     "./projectLead": {
       "types": "./src/projectLead.ts",

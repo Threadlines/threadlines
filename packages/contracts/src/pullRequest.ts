@@ -7,6 +7,7 @@ import {
   ProjectId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { CiId } from "./ci.ts";
 import { SourceControlProviderKind } from "./sourceControl.ts";
 
 /** Which slice of a project's pull requests a listing asks for. */
@@ -452,6 +453,8 @@ export const PullRequestCheck = Schema.Struct({
   expected: Schema.optionalKey(Schema.Boolean),
   /** True when the host can re-run this check through the `rerun-failed-checks` action. */
   rerunnable: Schema.optionalKey(Schema.Boolean),
+  /** The CI run behind it, and its job when one is known, where `url` alone doesn't tell. */
+  ci: Schema.optionalKey(Schema.Struct({ runId: CiId, jobId: Schema.NullOr(CiId) })),
 });
 export type PullRequestCheck = typeof PullRequestCheck.Type;
 

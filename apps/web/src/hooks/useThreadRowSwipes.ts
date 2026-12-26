@@ -43,6 +43,12 @@ export function useThreadRowSwipes() {
     setSwipeUndo((current) => (current?.id === id ? null : current));
   }, []);
 
+  /** Shows the way back from something else that just moved a thread (a drag). */
+  const offerUndo = useCallback((undo: Omit<SwipeUndo, "id">) => {
+    undoSeqRef.current += 1;
+    setSwipeUndo({ id: undoSeqRef.current, ...undo });
+  }, []);
+
   const handleRowSwipe = useCallback<ThreadRowSwipeHandler>(
     (action, threadKey, title) => {
       const threadRef = parseScopedThreadKey(threadKey);
@@ -77,5 +83,5 @@ export function useThreadRowSwipes() {
     [archiveThread, confirmArchive, run, unarchiveThread],
   );
 
-  return { handleRowSwipe, swipeUndo, dismissSwipeUndo };
+  return { handleRowSwipe, swipeUndo, dismissSwipeUndo, offerUndo };
 }

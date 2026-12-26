@@ -2831,19 +2831,6 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       prBody = generated.body;
     }
 
-    const bodyFile = path.join(tempDir, `threadlines-pr-body-${process.pid}-${randomUUID()}.md`);
-    yield* fileSystem
-      .writeFileString(bodyFile, prBody)
-      .pipe(
-        Effect.mapError((cause) =>
-          gitManagerError("runPrStep", "Failed to write pull request body temp file.", cause),
-        ),
-      );
-    yield* emit({
-      kind: "phase_started",
-      phase: "pr",
-      label: `Creating ${terms.singular}...`,
-    });
     const createSource =
       provider.kind === "bitbucket" || provider.kind === "gitea"
         ? bitbucketSourceSelector(
@@ -2861,8 +2848,21 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                 : {}),
             }
           : undefined;
-    yield* provider
-      .createChangeRequest({
+    const bodyFile = path.join(tempDir, `threadlines-pr-body-${process.pid}-${randomUUID()}.md`);
+    yield* Effect.gen(function* () {
+      yield* fileSystem.writeFileString(bodyFile, prBody, { mode: 0o600 }).pipe(
+        // Cut off partway, the write could still create the file after the removal below.
+        Effect.uninterruptible,
+        Effect.mapError((cause) =>
+          gitManagerError("runPrStep", "Failed to write pull request body temp file.", cause),
+        ),
+      );
+      yield* emit({
+        kind: "phase_started",
+        phase: "pr",
+        label: `Creating ${terms.singular}...`,
+      });
+      yield* provider.createChangeRequest({
         cwd,
         baseRefName: baseBranch,
         headSelector: headContext.preferredHeadSelector,
@@ -2871,8 +2871,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         bodyFile,
         ...(overrides?.draft !== undefined ? { draft: overrides.draft } : {}),
         ...(headContext.targetContext ? { context: headContext.targetContext } : {}),
-      })
-      .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.catch(() => Effect.void))));
+      });
+    }).pipe(
+      Effect.ensuring(
+        removeWithWindowsRetry(fileSystem, bodyFile, { force: true }).pipe(Effect.ignore),
+      ),
+    );
 
     const created = yield* findOpenPr(cwd, headContext);
     if (!created) {

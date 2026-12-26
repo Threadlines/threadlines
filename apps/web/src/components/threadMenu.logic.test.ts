@@ -88,6 +88,35 @@ describe("the thread menu", () => {
     });
   });
 
+  it("offers to put a thread under another one, and to take it out or reconnect it once there", () => {
+    const family = (overrides: Partial<ThreadMenuFacts>) =>
+      describeThreadMenu(facts(overrides)).filter((item) =>
+        ["put-under", "separate", "attach"].includes(item.id),
+      );
+    expect(read(family({ putUnder: { refusal: null } }))).toEqual([
+      "--",
+      "Put under another thread…",
+    ]);
+    expect(family({ putUnder: { refusal: "It has threads under it." } })).toMatchObject([
+      { label: "Put under another thread: it has threads under it", disabled: true },
+    ]);
+    // Back under the thread that started it, but no longer answering to it.
+    expect(
+      read(
+        family({
+          placed: true,
+          putUnder: { refusal: null },
+          putBack: { parentTitle: "Ship it", refusal: null, isThere: true },
+        }),
+      ),
+    ).toEqual([
+      "--",
+      "Put under another thread…",
+      "Make it its own thread",
+      "Reconnect to Ship it",
+    ]);
+  });
+
   it("over several threads, pins (or unpins when all are) and wraps up together", () => {
     expect(
       describeThreadSelectionMenu({ count: 3, allPinned: false }).map((item) => item.label),

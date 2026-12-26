@@ -6,6 +6,7 @@ import {
   defaultCommandFileSystem,
   makeCommandPathResolver,
   resolveCommandPath,
+  resolveWindowsSystemExecutable,
   type CommandFileSystem,
 } from "@threadlines/shared/shell";
 
@@ -173,41 +174,72 @@ function isFile(fileSystem: CommandFileSystem, filePath: string): boolean {
   }
 }
 
-/** Arguments that survive cmd.exe and CommandLineToArgvW without quoting. */
-const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+=.,:\\/@]+$/;
+/**
+ * Arguments that need no quoting. `,` and `=` do: cmd.exe ends a command's name at either,
+ * and splits a batch file's `%1` there.
+ */
+const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+.:\\/@]+$/;
 
 /**
- * Quote a single argument for a cmd.exe command line so the target program's
- * argv parser (CommandLineToArgvW) reconstructs it verbatim: backslashes
- * before a quote are doubled and the quote itself is backslash-escaped.
- * cmd.exe-only metacharacters (`%`, `!`) are not escapable inside quotes; the
- * CLI arguments composed here never rely on them.
+ * Quotes one argument for a cmd.exe command line, so the program that a batch file starts
+ * with `%*` gets it as given and cmd.exe runs and fills in none of it. These are the rules
+ * Rust's standard library uses for batch files:
+ * - A quote is doubled. cmd.exe doesn't know `\"`: it ends the quoted part there, and a
+ *   `&` after it starts a command of its own.
+ * - Each `%` becomes `%%cd:~,%`, which cmd.exe reads as a plain `%` and then an empty piece
+ *   of `%cd%`. A bare `%NAME%` would turn into that variable's value, even inside quotes.
+ * - Backslashes are doubled before a quote, the closing one included.
+ *
+ * cmd.exe stops reading at a line break, which would drop every argument after it, so a
+ * line break becomes a space. Text that needs its lines must go in through a file or stdin.
+ *
+ * A `!` stays as it is: see {@link keepExclamationMarks}. One limit: Go programs read `""`
+ * their own way, which matters only for one behind a batch file that {@link planCliSpawn}
+ * can't look through.
  */
-function quoteWindowsShellArg(arg: string): string {
-  if (WINDOWS_SHELL_SAFE_ARG.test(arg)) return arg;
+export function quoteForCmd(arg: string): string {
   let result = '"';
   let backslashes = 0;
-  for (let index = 0; index < arg.length; index += 1) {
-    const ch = arg[index]!;
+  for (const ch of arg.replace(/\r\n|\r|\n/gu, " ")) {
     if (ch === "\\") {
       backslashes += 1;
+      result += ch;
       continue;
     }
     if (ch === '"') {
-      result += `${"\\".repeat(backslashes * 2 + 1)}"`;
+      result += `${"\\".repeat(backslashes)}""`;
     } else {
-      if (backslashes > 0) {
-        result += "\\".repeat(backslashes);
-      }
-      result += ch;
+      result += ch === "%" ? "%%cd:~,%" : ch;
     }
     backslashes = 0;
   }
-  if (backslashes > 0) {
-    result += "\\".repeat(backslashes * 2);
-  }
-  result += '"';
-  return result;
+  return `${result}${"\\".repeat(backslashes)}"`;
+}
+
+function quoteWindowsShellArg(arg: string): string {
+  return WINDOWS_SHELL_SAFE_ARG.test(arg) ? arg : quoteForCmd(arg);
+}
+
+/**
+ * Makes a line of {@link quoteForCmd} words safe for a computer where someone turned on
+ * cmd.exe's delayed expansion. There, cmd.exe replaces `!NAME!` with that variable's value
+ * and drops a lone `!`, first in this line and again in the batch file it starts. Only
+ * `/v:off` stops that, and Node's `shell` option can't pass it, so a line with a `!` runs in a
+ * second cmd.exe that gets the flag.
+ *
+ * The first cmd.exe must do the same thing whether the setting is on or off, so it never
+ * sees a `!` in the line. It stores `^!` in a variable, which comes out as `!` or `^!`, and
+ * the second one fills in the last character of that. Each `%` is hidden from the first
+ * cmd.exe as in {@link quoteForCmd}. The quotes around the line are escaped, so both read
+ * the quotes inside it alike.
+ */
+function keepExclamationMarks(commandLine: string): string {
+  if (!commandLine.includes("!")) return commandLine;
+  const line = commandLine.replace(/[!%]/gu, (ch) =>
+    ch === "!" ? "%%cd:~,%TL_BANG:~-1%%cd:~,%" : "%%cd:~,%",
+  );
+  const cmd = resolveWindowsSystemExecutable("cmd.exe");
+  return `set "TL_BANG=^!"&"${cmd}" /d /v:off /s /c ^"${line}^"`;
 }
 
 export interface CliSpawnPlan {
@@ -297,8 +329,8 @@ function planFromResolvedTarget(
   if (directShim !== null) {
     return { command: directShim.executable, args: [...directShim.args, ...args], options: {} };
   }
-  const commandLine = [quoteWindowsShellArg(target), ...args.map(quoteWindowsShellArg)].join(" ");
-  return { command: commandLine, args: [], options: { shell: true } };
+  const commandLine = [target, ...args].map(quoteWindowsShellArg).join(" ");
+  return { command: keepExclamationMarks(commandLine), args: [], options: { shell: true } };
 }
 
 export function planCliSpawn(

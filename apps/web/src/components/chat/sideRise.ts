@@ -26,7 +26,7 @@ function rowFor(root: HTMLElement, key: string) {
 function measure(root: HTMLElement) {
   return [
     ...root.querySelectorAll<HTMLElement>(
-      "[data-timeline-row-id],[data-side-seat],[data-side-header],[data-side-box]",
+      "[data-timeline-row-id],[data-side-seat],[data-side-header],[data-side-peek],[data-side-box]",
     ),
   ].map((node) => ({ node, row: node.dataset.timelineRowId, rect: node.getBoundingClientRect() }));
 }
@@ -165,7 +165,7 @@ export function playRise(
       edge.removeAttribute("data-side-box");
       edge.style.width = "100%";
       edge.style.height = "100%";
-      // Retain the headers at their old offsets, including a scrolled box.
+      // Retain the headers and the note at their old offsets, including a scrolled box.
       edge.style.position = "relative";
       edge.style.overflow = "hidden";
       clip.append(edge);
@@ -173,7 +173,7 @@ export function playRise(
       const insetTop = edge.clientTop;
       const insetLeft = edge.clientLeft;
       for (const { node, rect } of before) {
-        if (!node.hasAttribute("data-side-header")) continue;
+        if (!node.matches("[data-side-header],[data-side-peek]")) continue;
         const header = node.cloneNode(true) as HTMLElement;
         Object.assign(header.style, {
           position: "absolute",

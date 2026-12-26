@@ -204,6 +204,8 @@ type ThreadLineageRow = Pick<
   | "parentTurnId"
   | "attachedToParent"
   | "stopsWithParent"
+  | "placedUnderThreadId"
+  | "childOrder"
   | "parentAttachmentEpoch"
   | "handedBackAt"
   | "handedBackTurnId"
@@ -225,12 +227,21 @@ type ThreadLineageRow = Pick<
   | "nativeSession"
 >;
 
+/** Where the user put a thread in the sidebar, and the order they gave the ones under it. */
+const threadPlacementFields = (
+  row: Pick<ProjectionThread, "placedUnderThreadId" | "childOrder">,
+) => ({
+  ...(row.placedUnderThreadId ? { placedUnderThreadId: row.placedUnderThreadId } : {}),
+  ...(row.childOrder && row.childOrder.length > 0 ? { childOrder: row.childOrder } : {}),
+});
+
 /** Child threads: lineage and family as the decider and the thread detail read them. */
 const threadLineageFields = (row: ThreadLineageRow) => ({
   parentThreadId: row.parentThreadId ?? null,
   parentTurnId: row.parentTurnId ?? null,
   attachedToParent: (row.attachedToParent ?? 0) > 0,
   ...((row.stopsWithParent ?? 0) > 0 ? { stopsWithParent: true as const } : {}),
+  ...threadPlacementFields(row),
   parentAttachmentEpoch: row.parentAttachmentEpoch ?? 0,
   handedBackAt: row.handedBackAt ?? null,
   handedBackTurnId: row.handedBackTurnId ?? null,
@@ -276,6 +287,7 @@ const shellLineageFields = (row: ThreadLineageRow) => {
     parentTurnId: row.parentTurnId ?? null,
     attachedToParent: (row.attachedToParent ?? 0) > 0,
     ...((row.stopsWithParent ?? 0) > 0 ? { stopsWithParent: true as const } : {}),
+    ...threadPlacementFields(row),
     handedBackAt: row.handedBackAt ?? null,
     handedBackTurnId: row.handedBackTurnId ?? null,
     awaitedChildThreadCount: awaitedChildRequestCount(childRequests),
@@ -316,6 +328,7 @@ const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
     ),
     composer: Schema.NullOr(MessageComposer),
     pastedRanges: Schema.NullOr(Schema.fromJsonString(MessagePastedRanges)),
+    headline: Schema.NullOr(Schema.String),
     sentFrom: Schema.NullOr(Schema.fromJsonString(MessageSentFrom)),
     trigger: Schema.NullOr(MessageTrigger),
     notSent: Schema.NullOr(Schema.Number),
@@ -363,6 +376,7 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
     secretRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSecretRequest))),
     ),
+    childOrder: Schema.optional(Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId)))),
     remoteOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadRemoteOrigin))),
     scheduledRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadScheduledRun))),
     worktreeOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadWorktreeOrigin))),
@@ -780,6 +794,7 @@ function mapThreadMessageRow(
     ...(row.agentModels !== null ? { agentModels: row.agentModels } : {}),
     ...(row.composer !== null ? { composer: row.composer } : {}),
     ...(row.pastedRanges !== null ? { pastedRanges: row.pastedRanges } : {}),
+    ...(row.headline !== null ? { headline: row.headline } : {}),
     ...(row.sentFrom !== null ? { sentFrom: row.sentFrom } : {}),
     ...(row.trigger !== null ? { trigger: row.trigger } : {}),
     ...(row.notSent === 1 ? { notSent: true as const } : {}),
@@ -1102,6 +1117,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           parent_turn_id AS "parentTurnId",
           attached_to_parent AS "attachedToParent",
           stops_with_parent AS "stopsWithParent",
+          placed_under_thread_id AS "placedUnderThreadId",
+          child_order AS "childOrder",
           parent_attachment_epoch AS "parentAttachmentEpoch",
           handed_back_at AS "handedBackAt",
           handed_back_turn_id AS "handedBackTurnId",
@@ -1185,6 +1202,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           parent_turn_id AS "parentTurnId",
           attached_to_parent AS "attachedToParent",
           stops_with_parent AS "stopsWithParent",
+          placed_under_thread_id AS "placedUnderThreadId",
+          child_order AS "childOrder",
           parent_attachment_epoch AS "parentAttachmentEpoch",
           handed_back_at AS "handedBackAt",
           handed_back_turn_id AS "handedBackTurnId",
@@ -1266,6 +1285,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           parent_turn_id AS "parentTurnId",
           attached_to_parent AS "attachedToParent",
           stops_with_parent AS "stopsWithParent",
+          placed_under_thread_id AS "placedUnderThreadId",
+          child_order AS "childOrder",
           parent_attachment_epoch AS "parentAttachmentEpoch",
           handed_back_at AS "handedBackAt",
           handed_back_turn_id AS "handedBackTurnId",
@@ -1331,6 +1352,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     agent_models AS "agentModels",
     composer,
     pasted_ranges AS "pastedRanges",
+    headline,
     sent_from AS "sentFrom",
     message_trigger AS "trigger",
     not_sent AS "notSent",
@@ -2154,6 +2176,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           parent_turn_id AS "parentTurnId",
           attached_to_parent AS "attachedToParent",
           stops_with_parent AS "stopsWithParent",
+          placed_under_thread_id AS "placedUnderThreadId",
+          child_order AS "childOrder",
           parent_attachment_epoch AS "parentAttachmentEpoch",
           handed_back_at AS "handedBackAt",
           handed_back_turn_id AS "handedBackTurnId",
@@ -3485,6 +3509,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           parent_turn_id AS "parentTurnId",
           attached_to_parent AS "attachedToParent",
           stops_with_parent AS "stopsWithParent",
+          placed_under_thread_id AS "placedUnderThreadId",
+          child_order AS "childOrder",
           parent_attachment_epoch AS "parentAttachmentEpoch",
           handed_back_at AS "handedBackAt",
           handed_back_turn_id AS "handedBackTurnId",
@@ -5059,6 +5085,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     parent_turn_id AS "parentTurnId",
     attached_to_parent AS "attachedToParent",
     stops_with_parent AS "stopsWithParent",
+    placed_under_thread_id AS "placedUnderThreadId",
+    child_order AS "childOrder",
     parent_attachment_epoch AS "parentAttachmentEpoch",
     handed_back_at AS "handedBackAt",
     handed_back_turn_id AS "handedBackTurnId",

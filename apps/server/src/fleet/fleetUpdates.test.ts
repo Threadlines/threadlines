@@ -445,6 +445,10 @@ it("requires approval and confirmation of a move started for a downloaded releas
     restartBlockers({ ...input, threads: [{ ...thread, hasPendingApprovals: true }] }).blockers,
     ["pending approvals or replies (Build)"],
   );
+  assert.deepStrictEqual(
+    restartBlockers({ ...input, threads: [{ ...thread, verificationStatus: "running" }] }).blockers,
+    ["1 active thread (Build)"],
+  );
   const outcome = {
     target: { environmentId: EnvironmentId.make("elsewhere"), label: "Laptop" },
     at: "2026-12-11T14:05:00.000Z",

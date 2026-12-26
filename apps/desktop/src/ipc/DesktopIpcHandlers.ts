@@ -4,6 +4,7 @@ import * as DesktopIpc from "./DesktopIpc.ts";
 import { getBackgroundOptions, setBackgroundOptions } from "./methods/background.ts";
 import { getCliCommandStatus, installCliCommand, removeCliCommand } from "./methods/cliCommand.ts";
 import { getClientSettings, updateClientSettings } from "./methods/clientSettings.ts";
+import { getLaunchScripts, removeLaunchScript, saveLaunchScript } from "./methods/launchScripts.ts";
 import { claimUpdateNotice, getPreviousAppVersion } from "./methods/versionHistory.ts";
 import {
   getSavedEnvironmentRegistry,
@@ -207,6 +208,9 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(setTaskbarStatus);
   yield* ipc.handle(getBackgroundOptions);
   yield* ipc.handle(setBackgroundOptions);
+  yield* ipc.handle(getLaunchScripts);
+  yield* ipc.handle(saveLaunchScript);
+  yield* ipc.handle(removeLaunchScript);
   yield* ipc.handle(getCliCommandStatus);
   yield* ipc.handle(installCliCommand);
   yield* ipc.handle(removeCliCommand);

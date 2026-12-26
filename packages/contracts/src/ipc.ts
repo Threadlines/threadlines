@@ -778,6 +778,30 @@ export const DesktopBackgroundOptionsPatchSchema = Schema.Struct({
 export type DesktopBackgroundOptionsPatch = typeof DesktopBackgroundOptionsPatchSchema.Type;
 
 /**
+ * One of the user's own commands that start when the desktop app opens and
+ * stop when it quits, with how it is doing.
+ */
+export const DesktopLaunchScriptSchema = Schema.Struct({
+  id: Schema.String,
+  command: Schema.String,
+  /** `finished` ended with exit code 0. `failed` is any other end, or no start. */
+  state: Schema.Literals(["starting", "running", "finished", "failed"]),
+  /** Null until it ends, and when it never started or something stopped it. */
+  exitCode: Schema.NullOr(Schema.Number),
+  /** The last lines it printed, or why it never started. */
+  output: Schema.String,
+});
+export type DesktopLaunchScript = typeof DesktopLaunchScriptSchema.Type;
+
+export const DesktopLaunchScriptInputSchema = Schema.Struct({
+  /** The script to replace, or null to add one. */
+  id: Schema.NullOr(Schema.String),
+  /** Windows runs no longer command line than this. */
+  command: TrimmedNonEmptyString.check(Schema.isMaxLength(8_000)),
+});
+export type DesktopLaunchScriptInput = typeof DesktopLaunchScriptInputSchema.Type;
+
+/**
  * The `threadlines` command on this computer's PATH, as the desktop app put
  * it there; Settings ›
  * Connections › Agents shows it.
@@ -2056,6 +2080,13 @@ export interface DesktopBridge {
   setBackgroundOptions?: (
     patch: DesktopBackgroundOptionsPatch,
   ) => Promise<DesktopBackgroundOptions>;
+  /** Commands that run while the app is open; absent in a desktop app that predates them. */
+  getLaunchScripts?: () => Promise<readonly DesktopLaunchScript[]>;
+  saveLaunchScript?: (input: DesktopLaunchScriptInput) => Promise<readonly DesktopLaunchScript[]>;
+  removeLaunchScript?: (id: string) => Promise<readonly DesktopLaunchScript[]>;
+  onLaunchScriptsChanged?: (
+    listener: (scripts: readonly DesktopLaunchScript[]) => void,
+  ) => () => void;
   /** The `threadlines` command on PATH; absent in a desktop app that predates it. */
   getCliCommandStatus?: () => Promise<DesktopCliCommandStatus>;
   installCliCommand?: () => Promise<DesktopCliCommandResult>;

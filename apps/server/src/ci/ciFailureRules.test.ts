@@ -101,6 +101,19 @@ describe("ciFailureRules", () => {
     expect(failures(follow(broken, undecided))).toEqual(failures(broken));
   });
 
+  it("tells attempts of one run apart by their end where the host doesn't count them", () => {
+    const ended = (status: CiRun["status"], ago: number) =>
+      run(1, 60, status, { endedAt: minutes(ago) });
+    const broken = follow(NOTHING, [ended("failure", 50)]);
+    const passed = follow(broken, [ended("success", 40)]);
+    expect(failures(passed)).toEqual([]);
+    // An older answer arriving late changes nothing.
+    expect(failures(follow(passed, [ended("failure", 50)]))).toEqual([]);
+    const again = failures(follow(passed, [ended("failure", 30)]));
+    expect(again.map(({ id }) => id)).not.toEqual(failures(broken).map(({ id }) => id));
+    expect(again).toHaveLength(1);
+  });
+
   it("is quiet about a break it announced until 12 hours later", () => {
     const broken = follow(NOTHING, [run(1, 0, "failure")]);
     expect(failures(broken)[0]).toMatchObject({ announce: true, notice: { settled: [] } });
@@ -123,6 +136,20 @@ describe("ciFailureRules", () => {
       now: NOW + 30 * 60_000,
     });
     expect(failures(again)[0]).toMatchObject({ runId: "3", announce: true });
+  });
+
+  it("takes a run that stops at a manual step for a pass, until it goes on and fails", () => {
+    const broken = follow(NOTHING, [run(1, 60, "failure")]);
+    const paused = run(2, 30, "waiting", { passedSoFar: true });
+    expect(failures(follow(broken, [run(2, 30, "waiting")]))).toEqual(failures(broken));
+    const fixed = follow(broken, [paused]);
+    expect(failures(fixed)).toEqual([]);
+
+    const wentOn = run(2, 30, "failure", { endedAt: minutes(1), updatedAt: minutes(1) });
+    expect(failures(follow(fixed, [wentOn]))[0]).toMatchObject({ runId: "2", announce: true });
+    // The same one, started again after it failed, on a host that doesn't count attempts.
+    const again = run(2, 30, "waiting", { passedSoFar: true, updatedAt: minutes(0) });
+    expect(failures(follow(follow(fixed, [wentOn]), [again]))).toEqual([]);
   });
 
   it("lists an old failure without announcing it, and spares the phone one over two hours old", () => {

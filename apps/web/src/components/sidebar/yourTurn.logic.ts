@@ -102,12 +102,17 @@ function ownTurn(entry: TurnEntry): InboxTurn {
 const statusRank = (status: ThreadStatusPill) =>
   status.hasPendingInput === true ? 0 : THREAD_STATUS_PRESENTATION[status.label].rank;
 
+/** A thread the user put under this row, rather than one its agent started. */
+const isPlacedIn = (row: InboxLiveRow<TurnEntry>, threadKey: string | null) =>
+  threadKey !== null && row.placement?.placedKeys.has(threadKey) === true;
+
 /**
  * Whether a child makes its family the user's turn: anything that would make
- * it theirs on its own, except a result, which goes to the parent's agent. So
+ * it theirs on its own, except a result, which goes to the parent's agent (one
+ * the user put there answers to nobody else, so its result counts too). So
  * whatever the Threads button counts can be found under "Your turn".
  */
-function childIsYours(child: TurnEntry | InboxRemoteChild): boolean {
+function childIsYours(row: InboxLiveRow<TurnEntry>, child: TurnEntry | InboxRemoteChild): boolean {
   if (!("thread" in child)) {
     // All a computer this app can't see says of it. A failure there has no
     // seen stamp, so the row counts it in red instead.
@@ -115,14 +120,17 @@ function childIsYours(child: TurnEntry | InboxRemoteChild): boolean {
       isChildThreadNeedingYou(child) || (!child.isDone && child.status?.label === "Plan Ready")
     );
   }
-  return child.status?.label !== "Completed" && ownTurn(child) === "yours";
+  return (
+    (child.status?.label !== "Completed" || isPlacedIn(row, child.threadKey)) &&
+    ownTurn(child) === "yours"
+  );
 }
 
 /** The most pressing child of those, the oldest first. */
 function childNeedingYou(row: InboxLiveRow<TurnEntry>) {
   let found: TurnEntry | InboxRemoteChild | undefined;
   for (const child of [...row.children, ...row.remoteChildren]) {
-    if (!childIsYours(child) || child.status === null) continue;
+    if (!childIsYours(row, child) || child.status === null) continue;
     if (!found?.status || statusRank(child.status) < statusRank(found.status)) found = child;
   }
   return found;
@@ -375,7 +383,8 @@ export function arrangeByTurn<E extends TurnEntry>(
   for (const row of rows) {
     let turn = inboxRowTurn(row);
     let reason = turn === "yours" ? turnReasonOf(row) : null;
-    const isOpen = input.open.threadKey === row.entry.threadKey;
+    const isOpen =
+      input.open.threadKey === row.entry.threadKey || isPlacedIn(row, input.open.threadKey);
     if (turn !== "yours" && isOpen && input.open.held) {
       turn = "yours";
       reason = input.open.held;

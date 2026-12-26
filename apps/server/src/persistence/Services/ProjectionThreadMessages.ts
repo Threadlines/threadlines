@@ -79,6 +79,8 @@ export const ProjectionThreadMessage = Schema.Struct({
   composer: Schema.optional(MessageComposer),
   /** See OrchestrationMessage.pastedRanges. Written with the message and kept. */
   pastedRanges: Schema.optional(MessagePastedRanges),
+  /** See OrchestrationMessage.headline. Written when the answer completes and kept. */
+  headline: Schema.optional(Schema.String),
   /** See OrchestrationMessage.sentFrom. Written with the message and kept. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See OrchestrationMessage.trigger. Written with the message and kept. */

@@ -1,8 +1,15 @@
-import type { DesktopBridge, PreviewAutomationRequest } from "@threadlines/contracts";
+import {
+  PreviewAutomationResponseSchema,
+  type DesktopBridge,
+  type PreviewAutomationRequest,
+  type PreviewAutomationResponse,
+} from "@threadlines/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   createPreviewAutomationHandler as createHandler,
+  sendPreviewAnswer,
   supportedPreviewAutomationFeatures,
   supportedPreviewAutomationOperations,
   type AgentActivity,
@@ -491,6 +498,25 @@ describe("createPreviewAutomationHandler", () => {
     const response = await handle(request("evaluate", { expression: "[1,2,3]" }));
 
     expect(response.result).toEqual({ result: [1, 2, 3] });
+  });
+
+  it("answers a script that returns nothing, and says so when an answer can't be sent", async () => {
+    const encode = Schema.encodeUnknownSync(PreviewAutomationResponseSchema);
+    const sent: unknown[] = [];
+    // Sending encodes the answer first, as the connection does.
+    const respond = async (response: PreviewAutomationResponse) => {
+      sent.push(encode(response));
+    };
+    const handle = handlerFor({ previewEvaluate: () => Promise.resolve(undefined) as never });
+
+    await sendPreviewAnswer(respond, await handle(request("evaluate", { expression: "go()" })));
+    expect(sent).toEqual([{ requestId: "r1", result: { result: null } }]);
+
+    await sendPreviewAnswer(respond, { requestId: "r2", result: { result: undefined } as never });
+    expect(sent[1]).toEqual({
+      requestId: "r2",
+      error: expect.stringContaining("could not be sent back"),
+    });
   });
 
   it("asks for a picture sized for the agent, and says what kind of image it is", async () => {

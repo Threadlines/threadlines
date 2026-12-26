@@ -1,14 +1,14 @@
 # CI page
 
-A destination beside Pull Requests and Issues that shows GitHub Actions runs with
-live steps, starts workflows, reads the log of a failed step, and tells the user when
-main, a nightly or a release fails. Will asked for it so he can stop opening
-github.com to follow a run or start a nightly. GitHub (and GitHub Enterprise) only for
-now; the server side sits behind a provider so GitLab and others can follow.
+A destination beside Pull Requests and Issues that shows CI runs with live steps, starts
+workflows, reads the log of a failed step, and tells the user when main, a nightly or a
+release fails. Will asked for it so he can stop opening github.com to follow a run or
+start a nightly. It began with GitHub Actions. GitLab, Azure DevOps, Bitbucket, Gitea,
+Forgejo and Codeberg came after, each behind the same provider interface.
 
 ## What the user can do
 
-1. See what changed in every GitHub project on every connected computer, one row per
+1. See what changed in every project on every connected computer, one row per
    change: a pull request keeps one row from its first check through the merge queue to
    main. What runs now is at the top with a bar of its jobs and the time it probably has
    left. The rest is listed by day. A failed row says which workflow stopped at which step.
@@ -18,8 +18,9 @@ now; the server side sits behind a provider so GitLab and others can follow.
    its latest runs as bars, as tall as each one took. Pointing at a bar tells about that run.
 2. Open a run: each job, its current step, timers, when each job ran within the run, and
    the failed step's log. The change's other runs are one press away above the title.
-3. Cancel a run, re-run failed jobs, re-run all jobs, open it on GitHub.
-4. Run a workflow: every workflow with a `workflow_dispatch` trigger, with a form made
+3. Cancel a run, re-run failed jobs, re-run all jobs (what the host allows, see Hosts), open
+   it on the host.
+4. Run a workflow: everything the host lets people start by hand, with a form made
    from its own inputs (choice, boolean, string, number, environment) and a branch or tag,
    picked from the ones the repository has.
    Afterwards the new run opens. A workflow somebody started by hand before has a Run
@@ -50,15 +51,72 @@ now; the server side sits behind a provider so GitLab and others can follow.
 - GraphQL finds branches and tags by any part of their name, in either case. It sorts tags
   by date, but branches only by name.
 
+## Hosts
+
+| Host                     | Runs                     | Through     | Attempts                          | Run buttons                       |
+| ------------------------ | ------------------------ | ----------- | --------------------------------- | --------------------------------- |
+| GitHub                   | Actions runs             | `gh`        | counted                           | cancel, re-run failed, re-run all |
+| GitLab                   | pipelines                | `glab`      | same id, not counted              | cancel, re-run failed             |
+| Azure DevOps             | builds of the repository | `az`        | same id, not counted              | cancel, re-run failed             |
+| Bitbucket                | pipelines                | saved token | counted (`run_number`)            | cancel                            |
+| Gitea, Forgejo, Codeberg | Actions runs             | saved token | counted where the version says so | what the version has              |
+
+Every host answers in the shapes the page had for GitHub, so older clients keep working:
+
+- **Events** carry GitHub's names whichever the host: a GitLab `merge_request_event` is
+  `pull_request`, a pipeline from the web page is `workflow_dispatch`. The grouping, the
+  workflow lines and the alert rules read them, on the server and on clients of any version.
+- **Ids** are numbers of up to 20 digits. Where a host has a UUID (Bitbucket steps, Azure
+  jobs) or a file or pipeline name (Gitea workflows, Bitbucket pipelines) instead, the id is a
+  64-bit number made from it, and the provider finds the thing again by reading its list.
+- **Kinds** (`main`, `release`, ...) follow the same rules for every host.
+- `CiAccess.runActions` names the run buttons a host has. Absent means all three.
+- `CiJob.hasLog` marks a job that lists no steps but has a log (GitLab, Bitbucket), so it opens on the
+  whole log.
+- `PullRequestCheck.ci` names the run and job behind a check, for hosts whose check address
+  doesn't. The pull request panel uses it to show steps and logs.
+
+A host that starts a finished run again under the same id may say so only with a new end time
+(`CiRun.endedAt`, set by every host but GitHub). So kept jobs and logs are keyed by that time
+too, and a recorded failure is judged again when the same run and attempt comes back with the
+other verdict.
+
+A GitLab or Bitbucket pipeline that reached a manual step waits for as long as nobody presses it.
+`CiRun.passedSoFar` says that everything before that step passed, so the alert rules take it
+for a pass. If it goes on and fails, its new end time makes it a new failure.
+
+What each host doesn't tell:
+
+- **GitLab** lists no steps and doesn't say what a pipeline is called unless `workflow:name`
+  is set. Its form offers the variables that have a description.
+- **Azure DevOps** needs Build scope in a token. With one, it doesn't say what the user may
+  do, so the buttons show and a refusal comes from Azure.
+- **Bitbucket** lists no steps, and can start only the pipelines under `custom`. Its allowance
+  is 1,000 requests an hour, so the page's own limits are a fifth of those below.
+- **Gitea** has run lists for other apps from 1.25, re-runs from 1.26, one workflow's runs
+  from 1.27 and cancel from 28. Before 1.26.2 it gives every step the job's status, so which
+  ones ran is worked out from their times. **Forgejo** has runs from 15, jobs and cancel from
+  16, and steps, one step's log and re-run all from 17. Neither names a workflow in its
+  API, so names and forms come from the workflow files.
+- Their checks on a pull request link to a run by its number in the repository and not by its
+  id. The server looks the ids up by commit, and the page finds the job by its name.
+
+A client that knows only GitHub would draw every host as GitHub, so it doesn't send
+`allHosts`, and the server then leaves the others out.
+
+A host that can't filter its list by creation time returns the newest runs first, and the
+provider stops at the time asked for.
+
 ## Server
 
 `apps/server/src/ci/`
 
 - `CiProvider.ts`: the interface a host implements and `CiProviderError`.
 - `GitHubCiProvider.ts`: everything through `GitHubCli.execute`. JSON reads use `--jq`; the
-  job log is plain text and takes its own path.
-- `gitHubCi.ts`: decoding, run kinds, workflow file parsing. `ciLog.ts`: the log of a step.
-- `CiService.ts`: resolves a project to its GitHub remote (as PullRequestService does),
+  job log is plain text and takes its own path. `gitHubCi.ts` turns the answers into the
+  page's shapes. Every other host has the same pair of files.
+- `ciShared.ts`: run kinds, workflow file parsing, error texts. `ciLog.ts`: the log of a step.
+- `CiService.ts`: resolves a project to its remote (as PullRequestService does),
   short shared caches, and the calls behind the RPCs.
 - `CiFailureAlerts.ts`, `CiFailureStore.ts`, `ciFailureRules.ts`: failures, below.
 
@@ -112,6 +170,9 @@ is recorded about it is deleted. The user's switch stays.
 
 ## Requests (GitHub allows 5,000 an hour, shared with `gh`)
 
+The numbers below are GitHub's. Another host's are the same share of its own allowance
+(`ciRequestBudget.ts`), or GitHub's where it has none.
+
 - The page reads each repository on its own: every 10 s while one of its runs is live, 60 s
   otherwise, nothing while the window is hidden. Both stretch with the number of
   repositories, and a repository without a recent run is read every 5 minutes.
@@ -126,8 +187,8 @@ is recorded about it is deleted. The user's switch stays.
   request), and again when the list opens more than 10 seconds later. When the repository has
   more, each pause in typing is one request. Otherwise the list is searched on the page.
 - The server counts every CI request over the last hour, per host, and keeps answers longer
-  as the count grows (8 s, then 30 s above 1,000, then 90 s above 2,000), whatever clients
-  ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a
+  as the count grows (8 s, then 30 s above 1,000, 90 s above 2,000, 5 minutes above 3,000 and
+  15 minutes above 3,750), whatever clients ask for. Above 2,500 the lists load without steps and the failure watcher waits. After a
   rate limit it stops asking for 5 minutes and says so.
 - Failure watching: usually 2 requests per watched repository every 3 minutes, only while a
   phone is registered or a client is connected. One look can add a read for each counted run
@@ -157,11 +218,14 @@ is recorded about it is deleted. The user's switch stays.
   restart the watcher lists the runs created since then (at most 24 hours and 1,000 runs).
   Three things are not in that list and are read apart: runs that had not ended at the last
   look (the 50 newest are remembered), failures still open, and older runs that failed since.
-  GitHub's list of failures supplies the last kind. Before one of those counts, its workflow's
+  The host's list of failures supplies the last kind. When that list is full, a second one
+  holds only release failures, on hosts that can ask for them. Before one of those counts, its workflow's
   newer runs are read when a pass may have been missed. The first look at a repository does
   the same and only records what is already broken.
 - Not seen: an older run that was started again and timed out, when no look saw it running.
-  GitHub's list of failures leaves timeouts out.
+  GitHub's list of failures leaves timeouts out. On Bitbucket and Azure DevOps, which can't
+  list release failures alone, an old release that goes on and fails is also missed once 100
+  newer failures came after it.
 - Kept in SQLite, and written before anything is sent. A failure's row says whether the
   phone alert is still owed and to which phones, so a restart neither loses nor repeats it.
   A send that fails is tried again on the next looks, for two hours after the failure. A
@@ -210,5 +274,5 @@ is recorded about it is deleted. The user's switch stays.
 
 ## Not in this version
 
-GitLab, Bitbucket, Azure DevOps and Gitea pipelines; artifacts; approving a deployment
-(the run says it waits, with a link); live log output.
+Artifacts; approving a deployment or a manual step (the run says it waits, with a link); live
+log output.

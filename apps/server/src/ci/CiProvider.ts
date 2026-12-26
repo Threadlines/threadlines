@@ -1,7 +1,7 @@
 /**
- * What a host's CI has to answer for the CI page. GitHub Actions is the only
- * one today (GitHubCiProvider); another host plugs in here and the service,
- * the alerts and the client stay as they are.
+ * What a host's CI has to answer for the CI page. Each host has one of these
+ * (CiProviderRegistry), so the service, the alerts and the client know none of
+ * them by name.
  */
 import type {
   CiAccess,
@@ -12,9 +12,13 @@ import type {
   CiRunAction,
   CiWorkflow,
 } from "@threadlines/contracts";
+import {
+  sourceControlHostLabel,
+  type ChangeRequestProviderKind,
+} from "@threadlines/shared/sourceControl";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 
 export const CiProviderErrorReason = Schema.Literals([
   "missing-tool",
@@ -28,7 +32,8 @@ export const CiProviderErrorReason = Schema.Literals([
 export type CiProviderErrorReason = typeof CiProviderErrorReason.Type;
 
 /** What to say when the host allows no more requests for now. */
-export const RATE_LIMITED = "GitHub rate limit reached. Wait a few minutes and try again.";
+export const rateLimitedText = (kind: ChangeRequestProviderKind, host: string) =>
+  `${sourceControlHostLabel(kind, host)} rate limit reached. Wait a few minutes and try again.`;
 
 export class CiProviderError extends Schema.TaggedError<CiProviderError>()("CiProviderError", {
   operation: Schema.String,
@@ -51,11 +56,14 @@ export interface CiRunsQuery {
   /** Only this workflow's runs. */
   readonly workflowId?: string;
   readonly branch?: string;
-  /** The host's own event name, e.g. `pull_request`. */
+  /** One of the names in the provider's `events`. */
   readonly event?: string;
   /** Only runs that ended in a plain failure (not a timeout, which the host lists apart). */
   readonly failedOnly?: boolean;
-  /** Only runs created at or after this ISO time. A re-run keeps its first creation time. */
+  /**
+   * Only runs created at or after this ISO time. A re-run keeps its first creation time.
+   * A host that can't filter by it stops at the first older run (`sinceCreated`).
+   */
   readonly createdSince?: string;
   /** Starts at 1. */
   readonly page: number;
@@ -70,14 +78,35 @@ export interface CiRunsPage {
 
 /** A finished job's log, or its last part when it is very long. */
 export interface CiRawLog {
+  /** As `ciLog` reads it: lines may start with a UTC time, and `##[error]` marks what went wrong. */
   readonly text: string;
   /** True when the start was left out. */
   readonly truncated: boolean;
+  /** It is only the step that was asked for, so there is nothing left to cut out of it. */
+  readonly isStep?: boolean;
+}
+
+export interface CiLogQuery {
+  readonly runId: string;
+  readonly job: CiJob;
+  /** Absent for the whole job. Only a host with `logsPerStep` has to look at it. */
+  readonly stepNumber?: number;
 }
 
 type Call<A> = Effect.Effect<A, CiProviderError>;
 
 export interface CiProviderShape {
+  readonly kind: ChangeRequestProviderKind;
+  /**
+   * The events a tab can ask the host for by themselves, beside the newest runs
+   * of every kind. Empty where the host has no such filter.
+   */
+  readonly events: {
+    readonly pullRequests: ReadonlyArray<string>;
+    readonly releases: ReadonlyArray<string>;
+  };
+  /** The host keeps a log for each step rather than one for the job. */
+  readonly logsPerStep: boolean;
   readonly access: (repository: CiProviderRepository) => Call<CiAccess>;
   readonly listRuns: (
     repository: CiProviderRepository,
@@ -95,7 +124,7 @@ export interface CiProviderShape {
     runId: string,
   ) => Call<ReadonlyArray<CiJob>>;
   /** Fails with `log-not-ready` until the job has finished. */
-  readonly jobLog: (repository: CiProviderRepository, jobId: string) => Call<CiRawLog>;
+  readonly jobLog: (repository: CiProviderRepository, query: CiLogQuery) => Call<CiRawLog>;
   /** Only workflows that can be started by hand. */
   readonly listWorkflows: (
     repository: CiProviderRepository,
@@ -117,6 +146,31 @@ export interface CiProviderShape {
   readonly invalidateAuthCaches: Effect.Effect<void>;
 }
 
-export class CiProvider extends Context.Service<CiProvider, CiProviderShape>()(
-  "threadlines/ci/CiProvider",
-) {}
+export interface CiProviderRegistryShape {
+  /** Null for a host whose CI this build doesn't read. */
+  readonly get: (kind: ChangeRequestProviderKind) => CiProviderShape | null;
+  readonly invalidateAuthCaches: Effect.Effect<void>;
+}
+
+export class CiProviderRegistry extends Context.Service<
+  CiProviderRegistry,
+  CiProviderRegistryShape
+>()("threadlines/ci/CiProviderRegistry") {}
+
+export function fromProviders(providers: ReadonlyArray<CiProviderShape>): CiProviderRegistryShape {
+  const byKind = new Map(providers.map((provider) => [provider.kind, provider]));
+  return {
+    get: (kind) => byKind.get(kind) ?? null,
+    invalidateAuthCaches: Effect.forEach(providers, (provider) => provider.invalidateAuthCaches, {
+      discard: true,
+    }),
+  };
+}
+
+/** `createdSince` for a host that lists the newest first and has no filter for it. */
+export function sinceCreated(page: CiRunsPage, createdSince: string | undefined): CiRunsPage {
+  if (createdSince === undefined) return page;
+  const since = Date.parse(createdSince);
+  const runs = page.runs.filter((run) => Date.parse(run.createdAt) >= since);
+  return { runs, hasMore: page.hasMore && runs.length === page.runs.length };
+}

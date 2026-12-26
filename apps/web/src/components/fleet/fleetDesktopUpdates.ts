@@ -8,6 +8,7 @@ import {
 } from "../ProviderUpdateLaunchNotification.logic";
 import { isUncertainDispatchFailure } from "../../rpc/transportError";
 import { readEnvironmentApi } from "../../environmentApi";
+import { fleetDesktopQueryKey } from "../desktop/waitingRestart";
 import { failureNotice, toastManager } from "../ui/toast";
 import { readReadyFleetConfig, updateFleetAgent } from "./fleetSoftware";
 
@@ -46,7 +47,7 @@ export async function sendDesktopCommand(
 
 export function desktopQuery(id: EnvironmentId, enabled = true) {
   return queryOptions({
-    queryKey: ["fleet-desktop", id],
+    queryKey: fleetDesktopQueryKey(id),
     queryFn: () => sendDesktopCommand(id, { action: "status" }),
     enabled,
     retry: false,

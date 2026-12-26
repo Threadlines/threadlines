@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import { describe, expect, it } from "vite-plus/test";
 
 import { planCliSpawn, type CliSpawnFileSystem } from "./cliSpawn.ts";
@@ -100,7 +105,7 @@ describe("planCliSpawn", () => {
         [`${NODE_DIR}\\node.exe`]: "",
       }),
     ).toEqual({
-      command: `${NPM}\\codex.cmd --json-schema "{\\"a\\":\\"b c\\"}" "C:\\path with space\\\\"`,
+      command: `${NPM}\\codex.cmd --json-schema "{""a"":""b c""}" "C:\\path with space\\\\"`,
       args: [],
       options: { shell: true },
     });
@@ -115,11 +120,109 @@ describe("planCliSpawn", () => {
       [`${NPM}\\tool.cmd`]: "@echo off",
     });
     expect(result).toEqual({
-      command: `${NPM}\\tool.cmd "" "a\\\\\\\\\\"b" "a\\\\\\"" "a\\"\\\\" "${longBackslashes}"`,
+      command: `${NPM}\\tool.cmd "" "a\\\\\\\\""b" "a\\\\""" "a""\\\\" "${longBackslashes}"`,
       args: [],
       options: { shell: true },
     });
   });
+
+  it("lets cmd.exe run and fill in nothing from an argument for a batch file", () => {
+    const words = ['main"&calc&"', "%TOKEN%", "one\r\ntwo\nthree"];
+    expect(plan("az", words, { [`${NPM}\\az.cmd`]: "@echo off" }).command).toBe(
+      `${NPM}\\az.cmd "main""&calc&""" "%%cd:~,%TOKEN%%cd:~,%" "one two three"`,
+    );
+    const oddFolder = "C:\\tools,v=2\\az.cmd";
+    expect(plan(oddFolder, ["a=b,c"], { [oddFolder]: "@echo off" }).command).toBe(
+      `"${oddFolder}" "a=b,c"`,
+    );
+    // Needs `/v:off` where delayed expansion is on, so a second cmd.exe runs the line. It
+    // reads: "C:\\...\\az.cmd" "Fix %TL_BANG:~-1%TOKEN%TL_BANG:~-1%"
+    expect(plan("az", ["Fix !TOKEN!"], { [`${NPM}\\az.cmd`]: "@echo off" }).command).toBe(
+      `set "TL_BANG=^!"&"${resolveWindowsSystemExecutable("cmd.exe")}" /d /v:off /s /c ` +
+        `^"${NPM}\\az.cmd "Fix %%cd:~,%TL_BANG:~-1%%cd:~,%TOKEN%%cd:~,%TL_BANG:~-1%%cd:~,%"^"`,
+    );
+  });
+
+  // Real cmd.exe, a real batch file and a real program behind it.
+  it.skipIf(process.platform !== "win32")(
+    "hands a batch file's program each argument as given",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "threadlines-cmd-args-"));
+      try {
+        const args = [
+          "plain",
+          "a=b,c",
+          "",
+          "two words",
+          'main"&echo ran&"',
+          'x" & echo ran & rem "',
+          "a|b>c<d^e(f)g",
+          ")&echo ran",
+          "%TOKEN%",
+          "100%",
+          "%%TOKEN%%",
+          "%TOKEN:~0,2%",
+          "--title=%TOKEN%",
+          "My%20Project/%2E",
+          '{"a":"b c","d":["%TOKEN%"]}',
+          "C:\\folder with space\\",
+          'back\\\\"slash\\"',
+          "caf\u00e9 \u2713",
+          "last",
+        ];
+        const withExclamationMarks = [
+          "!TOKEN!",
+          "Fix it!",
+          "a^b!c^^d^!",
+          '"!TOKEN!"&echo ran&"',
+          "100%!%TOKEN%!",
+          "!TOKEN:~0,2!",
+          "!!",
+          ...args,
+        ];
+        const env = { ...process.env, TOKEN: "leaked" };
+        for (const [folderName, given] of [
+          ["100% of %TOKEN% & more", args],
+          ["100% of !TOKEN! & more", withExclamationMarks],
+        ] as const) {
+          const folder = join(root, folderName);
+          mkdirSync(folder);
+          writeFileSync(
+            join(folder, "print.cjs"),
+            "console.log(JSON.stringify(process.argv.slice(2)))",
+          );
+          const batchFile = join(folder, "tool.cmd");
+          // The parentheses are the Azure CLI's own: cmd.exe reads the whole block first.
+          writeFileSync(
+            batchFile,
+            `@IF EXIST "%~dp0print.cjs" (\r\n  "${process.execPath}" "%~dp0print.cjs" %*\r\n)\r\n`,
+          );
+          const launch = planCliSpawn(batchFile, [...given, "one\r\ntwo\nthree", "end"], env);
+          expect(launch.options).toEqual({ shell: true });
+          // What Node runs for `shell: true`, with delayed expansion off and on. The switch
+          // stands in for the setting in the registry.
+          for (const delayedExpansion of ["/v:off", "/v:on"]) {
+            const result = spawnSync(
+              process.env.ComSpec ?? "cmd.exe",
+              ["/d", delayedExpansion, "/s", "/c", `"${launch.command}"`],
+              { env, encoding: "utf8", windowsVerbatimArguments: true },
+            );
+            expect({
+              delayedExpansion,
+              stderr: result.stderr,
+              args: JSON.parse(result.stdout),
+            }).toEqual({
+              delayedExpansion,
+              stderr: "",
+              args: [...given, "one two three", "end"],
+            });
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("follows PATH order before PATHEXT order, as Windows does", () => {
     expect(

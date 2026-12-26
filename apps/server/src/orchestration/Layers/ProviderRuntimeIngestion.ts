@@ -1,5 +1,5 @@
 import { REQUESTER_QUESTION } from "@threadlines/shared/threadActivityRetention";
-import { liveSideTurn } from "@threadlines/shared/sideTurns";
+import { answerHeadline, liveSideTurn } from "@threadlines/shared/sideTurns";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
   type HeldText,
@@ -1033,6 +1033,23 @@ const make = Effect.gen(function* () {
   };
   const heldAssistantText = new Map<string, HeldAssistantTextEntry>();
   const HELD_ASSISTANT_TEXT_CAP = 2_000;
+
+  /**
+   * Side answers that have written text, with the provider item that wrote
+   * last. The answer is one message: an agent that writes, reads a file and
+   * writes again gets a paragraph break between the two, not glued words.
+   */
+  type SideAnswerText = {
+    readonly itemId: string | undefined;
+    /** The part it wrote last, as the agent wrote it. */
+    readonly part: string;
+    /** Whether another part came before that one. */
+    readonly laterPart: boolean;
+    /** The message as stored so far, with watched keys hidden. */
+    readonly stored: string;
+  };
+  const sideAnswersWithText = new Map<SideTurnId, SideAnswerText>();
+  const SIDE_ANSWER_PART_BREAK = "\n\n";
   const heldKey = (
     threadId: ThreadId,
     messageId: MessageId,
@@ -1843,6 +1860,14 @@ const make = Effect.gen(function* () {
     createdAt: string;
     commandTag: string;
   }) => {
+    const { sideTurnId } = input.event;
+    const sideAnswer = sideTurnId === undefined ? undefined : sideAnswersWithText.get(sideTurnId);
+    if (sideTurnId !== undefined && sideAnswer !== undefined) {
+      sideAnswersWithText.set(sideTurnId, {
+        ...sideAnswer,
+        stored: `${sideAnswer.stored}${input.delta}`,
+      });
+    }
     const dispatch = orchestrationEngine.dispatch({
       type: "thread.message.assistant.delta",
       commandId: providerCommandId(input.event, input.commandTag),
@@ -3046,11 +3071,21 @@ const make = Effect.gen(function* () {
     MessageId.make(`side-answer:${sideTurnId}`);
 
   /**
-   * Side answers that have written text, with the provider item that wrote
-   * last. The answer is one message: an agent that writes, reads a file and
-   * writes again gets a paragraph break between the two, not glued words.
+   * What a finished side answer came to (OrchestrationMessage.headline), from
+   * its last part: the ones before it say what the agent was about to do.
+   * Taken only from words the stored text ends with, since those are what is
+   * safe to show: a saved key that runs across two parts is hidden once they
+   * are joined, and one hidden earlier may have left the scrubber's list by
+   * now. Empty when there is no such line.
    */
-  const sideAnswersWithText = new Map<SideTurnId, string | undefined>();
+  const sideAnswerHeadline = (answer: SideAnswerText) => {
+    const part = secretScrubber.scrubText(answer.part).text.trimEnd();
+    const ending = answer.laterPart ? `${SIDE_ANSWER_PART_BREAK}${part}` : part;
+    if (!answer.stored.trimEnd().endsWith(ending)) return "";
+    // Leaving out Markdown marks can join up a key they stood in.
+    const headline = answerHeadline(part);
+    return secretScrubber.scrubText(headline).names.length === 0 ? headline : "";
+  };
 
   const sideTurnOutcome = (
     event: ProviderRuntimeEvent,
@@ -3105,18 +3140,24 @@ const make = Effect.gen(function* () {
       if (event.payload.delta.length === 0) {
         return;
       }
-      const lastItemId = sideAnswersWithText.get(sideTurnId);
+      const written = sideAnswersWithText.get(sideTurnId);
       const startsNewItem =
-        sideAnswersWithText.has(sideTurnId) &&
         event.itemId !== undefined &&
-        lastItemId !== undefined &&
-        event.itemId !== lastItemId;
-      sideAnswersWithText.set(sideTurnId, event.itemId ?? lastItemId);
+        written?.itemId !== undefined &&
+        event.itemId !== written.itemId;
+      sideAnswersWithText.set(sideTurnId, {
+        itemId: event.itemId ?? written?.itemId,
+        part: startsNewItem ? event.payload.delta : `${written?.part ?? ""}${event.payload.delta}`,
+        laterPart: startsNewItem || written?.laterPart === true,
+        stored: written?.stored ?? "",
+      });
       yield* queueStreamingAssistantDelta({
         event,
         threadId: thread.id,
         messageId,
-        delta: startsNewItem ? `\n\n${event.payload.delta}` : event.payload.delta,
+        delta: startsNewItem
+          ? `${SIDE_ANSWER_PART_BREAK}${event.payload.delta}`
+          : event.payload.delta,
         createdAt: now,
       });
       return;
@@ -3172,7 +3213,6 @@ const make = Effect.gen(function* () {
     // The answer is final before the side answer settles, so anyone reading
     // the settled answer reads all of it.
     const hadText = sideAnswersWithText.has(sideTurnId);
-    sideAnswersWithText.delete(sideTurnId);
     if (hadText) {
       yield* flushBufferedAssistantMessage({
         event,
@@ -3194,6 +3234,8 @@ const make = Effect.gen(function* () {
         sideTurnId,
         event.participantId ?? null,
       );
+      const written = sideAnswersWithText.get(sideTurnId);
+      sideAnswersWithText.delete(sideTurnId);
       yield* (
         orchestrationEngine
           .dispatch({
@@ -3204,6 +3246,9 @@ const make = Effect.gen(function* () {
             participantId: event.participantId ?? null,
             sideTurnId,
             completesTurn: false,
+            ...(settled.outcome === "completed" && written !== undefined
+              ? { headline: sideAnswerHeadline(written) }
+              : {}),
             createdAt: now,
           })
           // Settled meanwhile (stopped or timed out): the settle closed it.

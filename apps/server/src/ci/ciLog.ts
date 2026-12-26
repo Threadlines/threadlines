@@ -3,12 +3,14 @@
  * each line led by its time, with nothing that says which step wrote it. A
  * step's own times are whole seconds, so several short steps can share one; the
  * line GitHub prints as each step starts ("##[group]Run ...") tells those apart.
+ * Gitea and Forgejo do the same with a line of their own ("⭐ Run Main ...").
  */
 import type { CiJobLog, CiLogLine, CiStep } from "@threadlines/contracts";
 
 const MAX_LINE_LENGTH = 2_000;
 const LINE = /^\uFEFF?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z ?(.*)$/u;
 const STEP_START = "##[group]Run ";
+const GITEA_STEP_START = "⭐ Run Main ";
 // Colors, cursor moves and terminal titles, then any control character left over.
 // oxlint-disable-next-line no-control-regex
 const ESCAPES = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)?|[@-Z\\-_])/gu;
@@ -49,6 +51,7 @@ const ran = (step: CiStep) => step.status !== "skipped" && step.startedAt !== nu
 
 const isStepStart = (text: string) =>
   text.startsWith(STEP_START) ||
+  text.startsWith(GITEA_STEP_START) ||
   text.startsWith("Post job cleanup.") ||
   text.startsWith("Cleaning up orphan processes");
 
@@ -65,6 +68,8 @@ function startOf(
   if (second === null) return { index: 0, exact: false };
   const first = entries.findIndex((entry) => entry.second >= second);
   if (first === -1) return { index: entries.length, exact: false };
+  // Setting up the job has no start line, so the first one in its second is the next step's.
+  if (step.number === 1) return { index: first, exact: false };
   const sameSecondBefore = steps.filter(
     (other) =>
       other.number > 1 &&

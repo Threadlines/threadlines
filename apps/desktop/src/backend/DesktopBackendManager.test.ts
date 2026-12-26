@@ -285,7 +285,13 @@ describe("DesktopBackendManager", () => {
           8_000,
         );
 
-        assert.deepEqual(yield* decodeBootstrap(bootstrapJson), configWithObservability);
+        // The two go together: told to stop when stdin ends, a backend with no
+        // open stdin would stop as soon as it had started.
+        assert.deepEqual(yield* decodeBootstrap(bootstrapJson), {
+          ...configWithObservability,
+          stopOnStdinEnd: true,
+        });
+        assert.isObject(spawnedCommand.options.stdin);
       }).pipe(Effect.provide(managerLayer));
     }),
   );
@@ -1418,9 +1424,13 @@ describe("DesktopBackendManager", () => {
       const reports = yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();
       const managerLayer = makeManagerLayer({
         ...backend,
+        // Refusing each check at once would mean thousands of them in the ten minutes,
+        // which took a busy CI machine longer than the test may run.
         httpClientLayer: httpClientLayer((request) =>
           Ref.get(answers).pipe(
-            Effect.map((ready) => responseForRequest(request, ready ? 200 : 503)),
+            Effect.flatMap((ready) =>
+              ready ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
+            ),
           ),
         ),
         crashReport: {
@@ -1441,7 +1451,8 @@ describe("DesktopBackendManager", () => {
         yield* TestClock.adjust(Duration.seconds(20));
         assert.equal(yield* backend.lastMode, "starting");
         yield* Ref.set(answers, true);
-        yield* TestClock.adjust(Duration.seconds(1));
+        // The check still waiting has to time out before the next one is answered.
+        yield* TestClock.adjust(Duration.seconds(2));
 
         const report = yield* Queue.take(reports);
         assert.isFalse(report.slowStart);
