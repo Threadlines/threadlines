@@ -51,6 +51,7 @@ jobs:
     outputs:
       version: ${{ steps.smoke_pack.outputs.version }}
       tarball: ${{ steps.smoke_pack.outputs.tarball }}
+      stable: ${{ steps.smoke_pack.outputs.stable }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,6 +110,9 @@ jobs:
           version="$(node -p 'require(process.argv[1]).version' "$pack_dir/package.json")"
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
 
           smoke_dir="$(mktemp -d)"
           cd "$smoke_dir"
@@ -182,33 +186,14 @@ jobs:
         run: npm publish "${RUNNER_TEMP}/npm-tarball/${TARBALL}" --access public --tag "$DIST_TAG"
 
   docker:
-    name: Start the Docker image build
-    needs: publish
-    # The Docker image installs this npm version, so it builds once npm has
-    # it. docker-image.yml can't listen for the GitHub release instead:
-    # release.yml publishes the release with GITHUB_TOKEN, and GitHub doesn't
-    # start workflows from that token's release events. A workflow_dispatch
-    # like this one is exempt.
-    if: ${{ inputs.dist_tag == 'latest' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    name: Build the Docker image
+    needs: [pack, publish]
+    if: ${{ inputs.dist_tag == 'latest' && needs.pack.outputs.stable == 'true' }}
     permissions:
-      actions: write
-    steps:
-      - name: Dispatch docker-image.yml
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          REF: ${{ github.ref_name }}
-          VERSION: ${{ needs.publish.outputs.version }}
-        run: |
-          set -euo pipefail
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Docker images only build from plain stable versions; skipping '${VERSION}'."
-            exit 0
-          fi
-          gh workflow run docker-image.yml \
-            --ref "$REF" \
-            -f version="$VERSION" \
-            -f tag_latest=true
-          echo "Dispatched the Docker image build for ${VERSION} from ${REF}."
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.publish.outputs.version }}
+      tag_latest: true
+      use_published_tarball: true

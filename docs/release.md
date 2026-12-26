@@ -345,24 +345,20 @@ hosted app deploy. Re-run that job, or the one workflow, by hand.
 
 ## Docker Image
 
-The self-host image `ghcr.io/threadlines/threadlines` wraps the published npm
-package (see `docker/README.md`). After a `latest` npm publish, the npm Package
-workflow starts the **Docker Image** workflow, which builds and smoke-tests the
-image for that version and moves `:latest` to it. To rebuild a version by hand,
-run **Docker Image** with that version, and untick "Also move the :latest tag"
-unless it's the newest stable release.
+When npm accepts a stable `latest` publish, the **npm Package** workflow calls
+**Docker Image** with the same tarball it tested and published. The image can
+reach `ghcr.io/threadlines/threadlines:latest` before the npm registry serves
+that version. See `docker/README.md` for setup.
 
-The image can't build when the GitHub release publishes: release.yml publishes
-it with `GITHUB_TOKEN`, and GitHub doesn't start workflows from that token's
-`release` events, so a `release: published` trigger never fires. Only
-`workflow_dispatch` and `repository_dispatch` are exempt, which is why the npm
-Package workflow dispatches the Docker Image workflow directly.
+To rebuild by hand, run **Docker Image** with the published version. This path
+waits for the npm registry. Untick "Also move the :latest tag" unless you're
+rebuilding the newest stable release.
 
 ## WinGet
 
 Windows users can install with `winget install Threadlines.Threadlines`. After
 a stable release publishes with a Windows build, release.yml starts the
-**WinGet** workflow (dispatched for the same `GITHUB_TOKEN` reason as Docker).
+**WinGet** workflow directly because GitHub suppresses release events from `GITHUB_TOKEN`.
 It hashes that release's `Threadlines-<version>-win-x64.exe`, writes the
 manifests with `scripts/winget-manifests.ts`, and has
 [Komac](https://github.com/russellbanks/Komac) open a pull request on
