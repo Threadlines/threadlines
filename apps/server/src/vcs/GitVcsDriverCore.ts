@@ -7298,7 +7298,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             createdAt,
           } satisfies VcsWorktreeStatus;
         }),
-      { concurrency: WORKTREE_STATUS_CONCURRENCY },
+      {
+        // Without statuses no git runs, only small file checks.
+        concurrency:
+          input.statuses === false ? WORKTREE_EXISTS_CONCURRENCY : WORKTREE_STATUS_CONCURRENCY,
+      },
     );
     return { worktrees: worktrees.filter((worktree) => worktree !== null) };
   });
