@@ -771,24 +771,37 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
         // 10. Navigating cross-origin revokes grant locally (ORIGIN_CHANGED) without closing the tab.
         const leaveRef = findRefForLine(snapChildText, "Leave Site");
         expect(leaveRef).not.toBeNull();
-        await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
+        const leave = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
           grantId: workGrant.grantId,
           caller: testCaller,
           op: { op: "click", ref: leaveRef!, expectedGeneration: diagPayload.documentGeneration },
         });
-        for (let i = 0; i < 20; i += 1) {
-          if (runtime.registry.getGrant(workGrant.grantId)?.status === "revoked") break;
-          await new Promise((r) => setTimeout(r, 100));
+        if (!leave.json.ok) {
+          expect(leave.json.error).toMatchObject({ code: "ORIGIN_CHANGED" });
         }
-        expect(runtime.registry.getGrant(workGrant.grantId)?.status).toBe("revoked");
-        expect(runtime.registry.getGrant(workGrant.grantId)?.revokedReason).toBe("ORIGIN_CHANGED");
-        expect(unregisterShortcut).toHaveBeenCalledWith(COMPUTER_CONTROL_PANIC_ACCELERATOR);
 
-        // Verify the tab itself was NOT closed (it is still listed in Chrome on Origin B).
-        const tabsAfterLeave = await postJson(endpoint.url, "/v1/chrome/tabs", endpoint.token);
-        const listAfterLeave = (tabsAfterLeave.json.result as { tabs: Array<{ targetId: string }> })
-          .tabs;
-        expect(listAfterLeave.some((t) => t.targetId === workTab!.targetId)).toBe(true);
+        // The click can return before Edge commits the navigation. Start the
+        // revocation deadline when the new document is in the original tab.
+        const expectExternalTab = async () => {
+          const listed = await postJson(endpoint.url, "/v1/chrome/tabs", endpoint.token);
+          expect(listed.json.ok, JSON.stringify(listed.json.error)).toBe(true);
+          const { tabs: current } = listed.json.result as { tabs: typeof tabs };
+          expect(current.find((tab) => tab.targetId === workTab!.targetId)).toMatchObject({
+            sanitizedUrl: `http://127.0.0.1:${portB}/left`,
+            title: "External Site",
+          });
+        };
+        await vi.waitFor(expectExternalTab, { timeout: 5_000 });
+        await vi.waitFor(
+          () =>
+            expect(runtime?.registry.getGrant(workGrant.grantId)).toMatchObject({
+              status: "revoked",
+              revokedReason: "ORIGIN_CHANGED",
+            }),
+          { timeout: 2_000 },
+        );
+        // Revocation must leave the tab open.
+        await expectExternalTab();
 
         // 11. Clean tab (with hidden 0x0 cross-origin iframe): screenshot still succeeds, in-tab border paints and clears on thread-idle, clear+type, focus-redirect guard, select, sandboxed allow-same-origin screenshot block, stale generation, and deterministic mid-op disconnect.
         const attachClean = await postJson(endpoint.url, "/v1/chrome/attach", endpoint.token, {
@@ -1156,6 +1169,9 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
         });
         // Wait briefly so the second mutation enters the grant queue, then disconnect Chrome!
         await new Promise((r) => setTimeout(r, 25));
+        // The panic shortcut stays active while the browser connection is warm.
+        // Ignore earlier disconnects during discovery and check this one.
+        unregisterShortcut.mockClear();
         cdpClient.close("SIMULATED_CHROME_CRASH");
         releaseGate.fn?.();
 
@@ -1167,6 +1183,7 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
         expect(firstErr.code).toBe("OUTCOME_UNKNOWN");
         expect(firstErr.inspectBeforeRetry).toBe(true);
         expect(secondErr.code).toBe("GRANT_REVOKED");
+        expect(unregisterShortcut).toHaveBeenCalledWith(COMPUTER_CONTROL_PANIC_ACCELERATOR);
         // Zero replay: server received at most 1 submit, never 2.
         expect(cleanFormSubmitCount).toBeLessThanOrEqual(1);
       } finally {

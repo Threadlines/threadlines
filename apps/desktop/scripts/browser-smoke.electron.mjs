@@ -15,6 +15,7 @@ import { choosePasskeyAccount } from "../src/preview/previewPasskeys.ts";
 
 function fixture(req, res) {
   if (req.url === "/file") {
+    console.log("Received the download request.");
     res.setHeader("Content-Disposition", "attachment; filename=sample.txt");
     return res.end("sample download");
   }
@@ -27,7 +28,7 @@ function fixture(req, res) {
     return res.end(req.headers.cookie === "login=local" ? "verified" : "no");
   res.end(`
     <input type="file" id="upload">
-    <a href="/file" id="download">Download</a>
+    <a href="/file" id="download" onmousedown="window.downloadPressed = event.isTrusted">Download</a>
     <button id="login" onclick="window.open('/popup', 'sign-in', 'width=500,height=500')">Login</button>
     <script>window.signedIn = new Promise(resolve => {
       window.onmessage = e => { if (e.origin === location.origin) resolve(e.data) }
@@ -219,15 +220,37 @@ async function checkBrowser() {
   );
   assert.equal(await guest.executeJavaScript("upload.files[0].text()"), "upload payload");
 
+  // A cold webview can answer DOM queries while Chromium still drops presses.
+  // Wait for the fixture to paint before sending the first click.
+  await guest.executeJavaScript(`new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("The download page never painted.")), 5000);
+    new PerformanceObserver((entries, observer) => {
+      if (!entries.getEntriesByName("first-contentful-paint").length) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    }).observe({ type: "paint", buffered: true });
+  })`);
+
   const saved = join(app.getPath("userData"), "saved.txt");
-  const downloaded = new Promise((resolve) =>
-    guest.session.once("will-download", (_, item) => {
-      item.setSavePath(saved);
-      item.once("done", (_, state) => resolve(state));
-    }),
-  );
+  const downloaded = Promise.withResolvers();
+  guest.session.once("will-download", (_, item) => {
+    console.log("Saving the download.");
+    item.setSavePath(saved);
+    item.once("done", (_, state) => downloaded.resolve(state));
+  });
   await click("#download");
-  assert.equal(await downloaded, "completed");
+  assert.equal(
+    await guest.executeJavaScript("window.downloadPressed"),
+    true,
+    "The download link missed the press.",
+  );
+  const timeout = setTimeout(
+    () => downloaded.reject(new Error("The download did not finish.")),
+    10_000,
+  );
+  assert.equal(await downloaded.promise, "completed");
+  clearTimeout(timeout);
   assert.equal(readFileSync(saved, "utf8"), "sample download");
 
   console.log("Checking popup sign-in.");
