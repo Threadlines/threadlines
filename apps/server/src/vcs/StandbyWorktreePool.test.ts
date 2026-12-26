@@ -90,6 +90,8 @@ const makeHarness = (options?: {
   readonly poolOptions?: StandbyWorktreePoolOptions;
   readonly observeGit?: (input: GitVcsDriver.ExecuteGitInput) => void;
   readonly simulateLegacyGit?: boolean;
+  /** Runs this operation for real, then reports it as timed out. */
+  readonly timeOutAfter?: string;
   readonly gitEnv?: NodeJS.ProcessEnv;
   readonly activePaths?: () => ReadonlyArray<string>;
 }) =>
@@ -147,6 +149,16 @@ const makeHarness = (options?: {
                   refreshedIndexes.add(input.cwd);
                 }
               }),
+            ),
+            Effect.tap(() =>
+              input.operation === options?.timeOutAfter
+                ? new GitCommandError({
+                    operation: input.operation,
+                    command: "git",
+                    cwd: input.cwd,
+                    detail: "timed out",
+                  })
+                : Effect.void,
             ),
           );
         },
@@ -540,6 +552,32 @@ describe("StandbyWorktreePool", () => {
         yield* runGit(harness.driver, repoDir, ["branch", "--list", "threadlines/*"]),
         "",
       );
+
+      yield* harness.driver.removeWorktree({ cwd: repoDir, path: lease.path, force: true });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  // ThreadBootstrap looks for this worktree when a claim fails.
+  it.effect.each([
+    { step: "switching", timeOutAfter: "StandbyWorktreePool.claim.switch" },
+    { step: "checking the commit", timeOutAfter: "StandbyWorktreePool.claim.verifyCommit" },
+  ])("leaves a usable worktree on the new branch when git stalls after $step", ({ timeOutAfter }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ timeOutAfter });
+      const { repoDir, lease, shaB, claimNewCommit } = yield* prepareOutdatedStandby(harness, {
+        "b.txt": "commit B\n",
+      });
+
+      assert.isNull(yield* claimNewCommit(ThreadId.make("thread-b")));
+      const found = yield* harness.driver.findWorktreeByBranch({
+        cwd: repoDir,
+        branchName: "threadlines/from-b",
+      });
+      assert.isNotNull(found);
+      assert.isTrue(isSameFolder(found!.path, lease.path));
+      assert.isUndefined(found!.lockReason);
+      assert.equal(yield* runGit(harness.driver, lease.path, ["rev-parse", "HEAD"]), shaB);
+      assert.equal(yield* runGit(harness.driver, lease.path, ["status", "--porcelain"]), "");
 
       yield* harness.driver.removeWorktree({ cwd: repoDir, path: lease.path, force: true });
     }).pipe(Effect.provide(NodeServices.layer)),

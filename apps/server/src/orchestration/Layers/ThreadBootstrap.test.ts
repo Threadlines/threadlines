@@ -831,4 +831,56 @@ describe("ThreadBootstrap.runTurnStart", () => {
       expect(world.createWorktreeCalls).toHaveLength(1);
     }).pipe(Effect.provide(world.layer));
   });
+
+  it.effect("uses the worktree a failed claim already put on the thread's branch", () => {
+    const claimedPath = "/worktrees/repo/standby03";
+    const standbyPool = {
+      claim: (input: { readonly newBranch: string }) =>
+        Effect.sync(() => {
+          world.branches.add(input.newBranch);
+          world.worktrees.push({ path: claimedPath, branch: input.newBranch });
+          return null;
+        }),
+    } as unknown as StandbyWorktreePoolShape;
+    const world = makeWorld({ standbyPool });
+    return Effect.gen(function* () {
+      yield* runTurnStart(firstSend());
+      expect(world.createWorktreeCalls).toEqual([]);
+      expect(world.threads.get(NEW_THREAD)?.worktreePath).toBe(claimedPath);
+
+      // Something may have been written there since, so a refused start leaves it.
+      world.worktrees.length = 0;
+      world.branches.clear();
+      world.failOn(isStart);
+      yield* Effect.flip(
+        runTurnStart(
+          firstSend({
+            commandId: CommandId.make("cmd-failed-claim-refused"),
+            threadId: ThreadId.make("refused"),
+          }),
+        ),
+      );
+      expect(world.worktrees).toHaveLength(1);
+      expect(world.removedWorktrees).toEqual([]);
+      expect(world.deletedBranches).toEqual([]);
+    }).pipe(Effect.provide(world.layer));
+  });
+
+  it.effect("makes a worktree on the branch a failed claim left without one", () => {
+    const standbyPool = {
+      claim: (input: { readonly newBranch: string }) =>
+        Effect.sync(() => {
+          world.branches.add(input.newBranch);
+          return null;
+        }),
+    } as unknown as StandbyWorktreePoolShape;
+    const world = makeWorld({ standbyPool });
+    return Effect.gen(function* () {
+      yield* runTurnStart(firstSend());
+      expect(world.createWorktreeCalls).toHaveLength(1);
+      // Git refuses to create a branch that already exists.
+      expect(world.createWorktreeCalls[0]).not.toHaveProperty("newRefName");
+      expect(world.createWorktreeCalls[0]).toMatchObject({ refName: [...world.branches][0] });
+    }).pipe(Effect.provide(world.layer));
+  });
 });
