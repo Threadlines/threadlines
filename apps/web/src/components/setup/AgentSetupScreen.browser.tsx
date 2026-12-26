@@ -291,7 +291,7 @@ describe("AgentSetupScreen", () => {
     });
   const modelPicker = () =>
     page.getByRole("group", { name: "Agent" }).getByRole("button", { name: / model/ });
-  const pickModelOf = async (driver: string) => {
+  const pickModelOf = async (driver: string, shown = `${driver} model`) => {
     await modelPicker().click();
     await vi.waitFor(() => {
       const tab = document.querySelector<HTMLElement>(`[data-model-picker-tab="${driver}"]`);
@@ -299,7 +299,7 @@ describe("AgentSetupScreen", () => {
       tab!.click();
     });
     await page.getByRole("option", { name: `${driver} model` }).click();
-    await expect.element(modelPicker()).toHaveTextContent(`${driver} model`);
+    await expect.element(modelPicker()).toHaveTextContent(shown);
   };
 
   it("starts General chat locally without a project", async () => {
@@ -500,6 +500,92 @@ describe("AgentSetupScreen", () => {
       // The next thread starts with it too.
       expect(lastUsedSelection()).toEqual(picked);
     });
+  });
+
+  it("starts the thread with the reasoning last used with the agent picked for it", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const lastUsed = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claudeAgent-model",
+      options: [{ id: "effort", value: "high" }],
+    };
+    const { setStickyModelSelection } = useComposerDraftStore.getState();
+    setStickyModelSelection(lastUsed);
+    setStickyModelSelection({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "codex-model",
+    });
+    const effort = {
+      id: "effort",
+      label: "Effort",
+      type: "select" as const,
+      options: [
+        { id: "medium", label: "Medium", isDefault: true },
+        { id: "high", label: "High" },
+      ],
+    };
+    const claude = provider("claudeAgent");
+    const models = claude.models.map((model) => ({
+      ...model,
+      capabilities: createModelCapabilities({ optionDescriptors: [effort] }),
+    }));
+    setServerConfigSnapshot(serverConfig([provider("codex"), { ...claude, models }]));
+    mounted = await renderSetup().mounted;
+    await pickModelOf("claudeAgent", "claudeAgent model·High");
+    await page.getByRole("button", { name: "Explain this project" }).click();
+    await vi.waitFor(() => {
+      const store = useComposerDraftStore.getState();
+      const session = store.getDraftSessionByProjectRef({
+        environmentId: ENVIRONMENT_ID,
+        projectId: ProjectId.make("shop"),
+      });
+      const draft = store.getComposerDraft(session!.draftId);
+      expect(composerDraftActiveModelSelection(draft)).toEqual(lastUsed);
+      // The next thread starts with it too.
+      expect(lastUsedSelection()).toEqual(lastUsed);
+    });
+  });
+
+  it("keeps the reasoning shown when another model of the same agent is picked", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    useComposerDraftStore.getState().setStickyModelSelection({
+      instanceId,
+      model: "first",
+      options: [{ id: "effort", value: "high" }],
+    });
+    const capabilities = createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select",
+          options: [
+            { id: "medium", label: "Medium", isDefault: true },
+            { id: "high", label: "High" },
+          ],
+        },
+      ],
+    });
+    const models = ["first", "second"].map((slug) => ({
+      slug,
+      name: `${slug} model`,
+      isCustom: false,
+      capabilities,
+    }));
+    const config = serverConfig([provider("claudeAgent", { models })]);
+    // The default from Settings names no level, so the model's own is shown.
+    setServerConfigSnapshot({
+      ...config,
+      settings: { ...config.settings, newThreadModelSelection: { instanceId, model: "first" } },
+    });
+    mounted = await renderSetup().mounted;
+    await expect.element(modelPicker()).toHaveTextContent("first model·Medium");
+    await modelPicker().click();
+    await page.getByRole("option", { name: "second model" }).click();
+    await expect.element(modelPicker()).toHaveTextContent("second model·Medium");
   });
 
   describe("while the project is being made", () => {
