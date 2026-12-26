@@ -62,7 +62,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # Keep version tags and check out every file at the requested ref.
           fetch-depth: 0
+          filter: blob:none
 
       # Keep setup inline rather than calling ./.github/actions/setup-vp:
       # workflow_dispatch can check out an older release tag that predates the
