@@ -5750,6 +5750,10 @@ const ThreadRestartContinueCommand = Schema.Struct({
   chainEpoch: Schema.optional(NonNegativeInt),
   /** Commands and tools the shutdown itself stopped, named to the agent. */
   stoppedWork: Schema.optional(Schema.Array(Schema.String)),
+  /** The turn is a run of this scheduled or event task, and so is the one that continues it. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
+  /** The task may never have reached its agent: its message goes again. */
+  sendTaskAgain: Schema.optional(Schema.Literal(true)),
   participantId: Schema.NullOr(ThreadParticipantId),
   waitingOnUser: Schema.Boolean,
   continueAfterRestart: Schema.Boolean,
