@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 // (enforced by scripts/ci-precheck.test.ts).
 export const REQUIRED_CI_CHECKS = [
   "Checks and Build",
+  "Typecheck Web",
+  "Typecheck Packages",
+  "Web Unit Test",
   "Unit Test",
   ...Array.from({ length: 11 }, (_, i) => `Server Test (${i + 1}/11)`),
   "Windows Test (desktop)",
