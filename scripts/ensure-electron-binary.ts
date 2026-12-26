@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics globalConsole:off nodeBuiltinImport:off
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -14,8 +14,6 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as Console from "effect/Console";
-import * as Effect from "effect/Effect";
 
 import { fetchWithNetworkRetry } from "./fetch-with-network-retry.ts";
 
@@ -33,7 +31,7 @@ const platform = process.platform;
 const arch = process.arch;
 
 function log(message: string): void {
-  Effect.runSync(Console.log(message));
+  console.log(message);
 }
 
 function clearSkipEnvironment(): void {

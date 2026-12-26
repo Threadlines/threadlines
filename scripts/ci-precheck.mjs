@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 // Keep in step with DEFAULT_REQUIRED_CHECKS in scripts/verify-release-ci.ts
 // (enforced by scripts/ci-precheck.test.ts).
 export const REQUIRED_CI_CHECKS = [
+  "Format and Lint",
   "Checks and Build",
   "Typecheck Web",
   "Typecheck Server",
@@ -17,6 +18,7 @@ export const REQUIRED_CI_CHECKS = [
   "Server Test (4/5)",
   "Server Test (5/5)",
   "Windows Test (desktop)",
+  "Windows Test (browsers)",
   "Windows Test (native)",
   "Windows Test (packages)",
   "Windows Test (server)",
@@ -207,6 +209,7 @@ async function evaluatePush({
   pnpmCacheKeyPrefix = "",
   pnpmLockHash = "",
   windowsNativeCacheKeyPrefix = "",
+  webRcCacheKey = "",
 }) {
   if (githubRef !== "refs/heads/main") {
     return {
@@ -214,6 +217,7 @@ async function evaluatePush({
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: `Push ref ${githubRef} is not refs/heads/main; running full CI.`,
     };
@@ -233,6 +237,7 @@ async function evaluatePush({
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: `Commit ${githubSha} has no passing main merge_group CI run; running full CI.`,
     };
@@ -248,6 +253,7 @@ async function evaluatePush({
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: `merge_group run ${newestRun.id} did not pass every required check on ${githubSha}; running full CI.`,
     };
@@ -315,11 +321,33 @@ async function evaluatePush({
     }
   }
 
+  // Independently keep the main-scoped web React Compiler cache warm whenever
+  // the exact main cache key is missing (lockfile/config change or eviction).
+  let warmWebRcCache = false;
+  if (webRcCacheKey) {
+    try {
+      const webRcCachesPayload = await api.get(
+        `repos/${repository}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(webRcCacheKey)}&per_page=100`,
+      );
+      if (Array.isArray(webRcCachesPayload?.actions_caches)) {
+        const hasMainWebRcCache = webRcCachesPayload.actions_caches.some(
+          (entry) => entry?.key === webRcCacheKey,
+        );
+        warmWebRcCache = !hasMainWebRcCache;
+      } else {
+        warmWebRcCache = true;
+      }
+    } catch {
+      warmWebRcCache = true;
+    }
+  }
+
   return {
     skipPushCi: true,
     reusePrVerdict: false,
     warmCache,
     warmWindowsNativeCache,
+    warmWebRcCache,
     reusedRunUrl: sanitizeRunUrl(newestRun.html_url, repository),
     reason: `merge_group run ${newestRun.id} already passed every required check on ${githubSha}; skipping duplicate push CI.`,
   };
@@ -525,6 +553,7 @@ export async function evaluatePrecheck(input) {
     pnpmCacheKeyPrefix = "",
     pnpmLockHash = "",
     windowsNativeCacheKeyPrefix = "",
+    webRcCacheKey = "",
     mergeGroupHeadRef = "",
     mergeGroupBaseRef = "",
     mergeGroupBaseSha = "",
@@ -542,11 +571,13 @@ export async function evaluatePrecheck(input) {
         pnpmCacheKeyPrefix,
         pnpmLockHash,
         windowsNativeCacheKeyPrefix,
+        webRcCacheKey,
       });
     }
     if (eventName === "merge_group") {
       return {
         warmWindowsNativeCache: false,
+        warmWebRcCache: false,
         ...(await evaluateMergeGroup({
           api,
           repository,
@@ -563,6 +594,7 @@ export async function evaluatePrecheck(input) {
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: `Event ${eventName} runs full CI.`,
     };
@@ -573,6 +605,7 @@ export async function evaluatePrecheck(input) {
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: `Precheck failed open due to error (${message}); running full CI.`,
     };
@@ -587,6 +620,7 @@ function writeOutputs(result) {
     `reuse_pr_verdict=${result.reusePrVerdict ? "true" : "false"}`,
     `warm_cache=${result.warmCache ? "true" : "false"}`,
     `warm_windows_native_cache=${result.warmWindowsNativeCache ? "true" : "false"}`,
+    `warm_web_rc_cache=${result.warmWebRcCache ? "true" : "false"}`,
     `reused_run_url=${safeUrl}`,
   ];
   if (outputPath) {
@@ -604,6 +638,7 @@ async function main() {
   const pnpmCacheKeyPrefix = process.env.PNPM_CACHE_KEY_PREFIX ?? "";
   const pnpmLockHash = process.env.PNPM_LOCK_HASH ?? "";
   const windowsNativeCacheKeyPrefix = process.env.WINDOWS_NATIVE_CACHE_KEY_PREFIX ?? "";
+  const webRcCacheKey = process.env.WEB_RC_CACHE_KEY ?? "";
   const mergeGroupHeadRef = process.env.MERGE_GROUP_HEAD_REF ?? "";
   const mergeGroupBaseRef = process.env.MERGE_GROUP_BASE_REF ?? "";
   const mergeGroupBaseSha = process.env.MERGE_GROUP_BASE_SHA ?? "";
@@ -614,6 +649,7 @@ async function main() {
       reusePrVerdict: false,
       warmCache: false,
       warmWindowsNativeCache: false,
+      warmWebRcCache: false,
       reusedRunUrl: "",
       reason: "Missing GitHub environment context; failing open and running full CI.",
     };
@@ -633,6 +669,7 @@ async function main() {
     pnpmCacheKeyPrefix,
     pnpmLockHash,
     windowsNativeCacheKeyPrefix,
+    webRcCacheKey,
     mergeGroupHeadRef,
     mergeGroupBaseRef,
     mergeGroupBaseSha,

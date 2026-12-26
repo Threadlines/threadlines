@@ -10,6 +10,7 @@ import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import type { PluginOption } from "vite-plus";
 import pkg from "./package.json" with { type: "json" };
+import { withReactCompilerCache } from "./reactCompilerCache";
 import { releaseNotesPlugin } from "./releaseNotesPlugin";
 
 const port = Number(process.env.PORT ?? 5733);
@@ -168,6 +169,16 @@ export function createWebPlugins(options?: {
   readonly routerAutoCodeSplitting?: boolean;
   readonly lowMemory?: boolean;
 }): PluginOption[] {
+  const reactCompilerParserOpts = { plugins: ["typescript", "jsx"] as const };
+  const reactCompilerPackagesExclude = `${fileURLToPath(new URL("../../packages/", import.meta.url)).replaceAll("\\", "/")}**`;
+  const reactCompilerPresetConfig = reactCompilerWorkerPreset();
+  const reactCompilerFingerprint = JSON.stringify({
+    parserOpts: reactCompilerParserOpts,
+    preset: reactCompilerPresetConfig.preset,
+    packagesExclude: "../../packages/**",
+    sourceMap: true,
+  });
+
   return [
     // autoCodeSplitting keeps route components (settings panels, pairing,
     // source-control heavy chat panels) out of the entry chunk so first
@@ -176,25 +187,28 @@ export function createWebPlugins(options?: {
     // module import phase, which times out on slow CI runners.
     tanstackRouter({ autoCodeSplitting: options?.routerAutoCodeSplitting ?? true }),
     react(),
-    babel({
-      // We need to be explicit about the parser options after moving to @vitejs/plugin-react v6.0.0
-      // This is because the babel plugin only automatically parses typescript and jsx based on relative paths (e.g. "**/*.ts")
-      // whereas the previous version of the plugin parsed all files with a .ts extension.
-      // This caused our packages/ directory to fail to parse, as they are not relative to the CWD.
-      parserOpts: { plugins: ["typescript", "jsx"] },
-      presets: [reactCompilerWorkerPreset()],
-      // Each React Compiler worker has its own heap. The default pool uses
-      // up to four workers. Local browser tests can opt into a smaller pool.
-      parallel: options?.lowMemory ? Math.min(2, availableParallelism()) : true,
-      exclude: [
-        // The plugin's default, which an explicit exclude replaces.
-        /[/\\]node_modules[/\\]|^\0rolldown\/runtime\.js$/,
-        // The React Compiler only rewrites components and hooks, and the
-        // workspace packages the app imports have none. Babel over their
-        // large schema files was about a third of dev-server transform time.
-        `${fileURLToPath(new URL("../../packages/", import.meta.url)).replaceAll("\\", "/")}**`,
-      ],
-    }),
+    withReactCompilerCache(
+      babel({
+        // We need to be explicit about the parser options after moving to @vitejs/plugin-react v6.0.0
+        // This is because the babel plugin only automatically parses typescript and jsx based on relative paths (e.g. "**/*.ts")
+        // whereas the previous version of the plugin parsed all files with a .ts extension.
+        // This caused our packages/ directory to fail to parse, as they are not relative to the CWD.
+        parserOpts: { plugins: [...reactCompilerParserOpts.plugins] },
+        presets: [reactCompilerPresetConfig],
+        // Each React Compiler worker has its own heap. The default pool uses
+        // up to four workers. Local browser tests can opt into a smaller pool.
+        parallel: options?.lowMemory ? Math.min(2, availableParallelism()) : true,
+        exclude: [
+          // The plugin's default, which an explicit exclude replaces.
+          /[/\\]node_modules[/\\]|^\0rolldown\/runtime\.js$/,
+          // The React Compiler only rewrites components and hooks, and the
+          // workspace packages the app imports have none. Babel over their
+          // large schema files was about a third of dev-server transform time.
+          reactCompilerPackagesExclude,
+        ],
+      }),
+      { configFingerprint: reactCompilerFingerprint },
+    ),
     tailwindcss(),
     releaseNotesPlugin(),
   ];
@@ -226,6 +240,7 @@ export default defineConfig({
                 env: [
                   "THREADLINES_TEST_WORKERS",
                   "THREADLINES_BROWSER_LOW_MEMORY",
+                  "THREADLINES_REACT_COMPILER_CACHE",
                   "XDG_CACHE_HOME",
                 ],
               },
@@ -293,6 +308,10 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // scripts/check-web-bundle-size.ts computes exact level-9 gzip sizes for
+    // the startup closure; skipping Vite's per-chunk stdout gzip pass saves
+    // seconds across ~300 lazy grammar and route chunks.
+    reportCompressedSize: false,
     sourcemap: buildSourcemap,
     rolldownOptions: {
       output: {

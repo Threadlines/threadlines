@@ -208,6 +208,7 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
         strategy: { matrix: { suite: string[] } };
         steps: Step[];
       };
+      format_lint: { name: string };
       quality: { name: string };
       source_checks: { name: string; strategy: { matrix: { include: { name: string }[] } } };
       unit_test: { name: string };
@@ -220,6 +221,7 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   };
   assert.equal(jobs.windows_test["runs-on"], "windows-latest");
   assert.includeMembers(jobs.quality_gate.needs, [
+    "format_lint",
     "quality",
     "source_checks",
     "unit_test",
@@ -239,6 +241,7 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
         .replace("${{ strategy.job-total }}", String(matrix.shard.length)),
     );
   assert.sameMembers(DEFAULT_REQUIRED_CHECKS, [
+    jobs.format_lint.name,
     jobs.quality.name,
     ...jobs.source_checks.strategy.matrix.include.map(({ name }) =>
       jobs.source_checks.name.replace("${{ matrix.name }}", name),
@@ -268,14 +271,17 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   );
   assert.equal(
     steps[browserSmoke]?.if,
-    steps[install]?.if,
-    "Reuse the same PR verdict for browser smoke",
+    steps[tests]?.if?.replace("${{ ", "${{ matrix.suite == 'desktop' && "),
+    "Run browser smoke only on the desktop suite and skip when reusing PR checks",
   );
   assert.isAbove(tests, install, "Windows CI must install Electron before parallel tests");
   assert.equal(
     steps[install]?.if,
-    steps[tests]?.if?.replace("${{ ", "${{ matrix.suite == 'desktop' && "),
-    "Install Electron for the desktop suite, and skip both steps when reusing PR checks",
+    steps[tests]?.if?.replace(
+      "${{ ",
+      "${{ (matrix.suite == 'desktop' || matrix.suite == 'browsers') && ",
+    ),
+    "Install Electron for desktop and browsers suites, and skip when reusing PR checks",
   );
 
   const desktopSmokeWorkflow = repoFile(".github/workflows/desktop-smoke.yml");
