@@ -323,6 +323,8 @@ export default defineConfig({
     },
   },
   test: {
+    // Share local cores with the other three packages in a root test run.
+    maxWorkers: process.env.CI ? undefined : "25%",
     projects: [defineProject(unitTestProject)],
   },
 });

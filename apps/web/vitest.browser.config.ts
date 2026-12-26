@@ -38,15 +38,13 @@ export default mergeConfig(
       // CI splits the suite across `--shard` jobs by recorded file time.
       sequence: { sequencer: createWeightedShardSequencer(shardWeights) },
       ...shardTimingsConfig(),
-      // Locally, cap parallel browser tabs at half the cores. Each tab is a
-      // full Chromium renderer; saturating every core pages out low-memory
-      // machines and turns fast specs into spurious 30s timeouts.
-      // THREADLINES_TEST_WORKERS lowers the cap further per machine.
+      // Each tab runs a Chromium renderer. Leave room for other worktrees.
+      // THREADLINES_TEST_WORKERS overrides the local default.
       maxWorkers: process.env.CI
         ? undefined
         : process.env.THREADLINES_TEST_WORKERS
           ? Number(process.env.THREADLINES_TEST_WORKERS)
-          : "50%",
+          : "25%",
       browser: {
         enabled: true,
         provider: playwright(),

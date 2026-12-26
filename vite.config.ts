@@ -23,6 +23,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // The root test command runs up to four packages at once.
+    maxWorkers: process.env.CI ? undefined : "25%",
     exclude: [
       "**/node_modules/**",
       "**/dist/**",
