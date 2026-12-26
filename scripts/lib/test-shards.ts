@@ -37,6 +37,7 @@ export function pickWeightedShard<T extends WeightedTestFile>(
   files: ReadonlyArray<T>,
   index: number,
   count: number,
+  parallelFiles = false,
 ): Array<T> {
   const ordered = files.toSorted(
     (a, b) => b.seconds - a.seconds || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
@@ -45,7 +46,11 @@ export function pickWeightedShard<T extends WeightedTestFile>(
   const picked: Array<T> = [];
   for (const file of ordered) {
     const lightest = loads.indexOf(Math.min(...loads));
-    loads[lightest] = (loads[lightest] ?? 0) + file.seconds;
+    // Browser files share a runner. One long file can keep a shard busy
+    // after the other tabs finish. Balance both the total and the longest
+    // file by counting the first (longest) file on each runner twice.
+    const load = loads[lightest] ?? 0;
+    loads[lightest] = load + file.seconds * (parallelFiles && load === 0 ? 2 : 1);
     if (lightest === index - 1) picked.push(file);
   }
   return picked;
@@ -55,7 +60,10 @@ const suiteKey = (root: string, file: string): string =>
   NodePath.relative(root, file).replaceAll("\\", "/");
 
 /** A Vitest sequencer whose `--shard` split follows `weights`. */
-export function createWeightedShardSequencer(weights: ShardWeights): typeof BaseSequencer {
+export function createWeightedShardSequencer(
+  weights: ShardWeights,
+  { parallelFiles = false } = {},
+): typeof BaseSequencer {
   // A file added since the last weights update counts as the median recorded file.
   const recorded = Object.values(weights).toSorted((a, b) => a - b);
   const fallbackSeconds = recorded[Math.floor(recorded.length / 2)] ?? 1;
@@ -67,7 +75,7 @@ export function createWeightedShardSequencer(weights: ShardWeights): typeof Base
         const key = suiteKey(this.ctx.config.root, spec.moduleId);
         return { spec, key, seconds: weights[key] ?? fallbackSeconds };
       });
-      return pickWeightedShard(weighted, index, count).map((file) => file.spec);
+      return pickWeightedShard(weighted, index, count, parallelFiles).map((file) => file.spec);
     }
   };
 }
