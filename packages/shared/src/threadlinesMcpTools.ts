@@ -70,6 +70,7 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "alert_assistants",
     "project_note_read",
     "project_note_write",
+    "pr_watch",
     "tool_help",
     "tool_call",
   ],

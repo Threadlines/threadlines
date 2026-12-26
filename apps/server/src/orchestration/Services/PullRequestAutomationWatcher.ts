@@ -1,3 +1,8 @@
+import type {
+  PullRequestWatchInput,
+  PullRequestWatchResult,
+  WatchCaller,
+} from "../pullRequestWatch.ts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
@@ -34,6 +39,12 @@ import type * as Scope from "effect/Scope";
  * lives in the read model and survives a restart.
  */
 export interface PullRequestAutomationWatcherShape {
+  /** Register or cancel one result for the calling agent. Leaves both automation switches alone. */
+  readonly watch: (
+    caller: WatchCaller,
+    input: PullRequestWatchInput,
+    isLive: Effect.Effect<boolean>,
+  ) => Effect.Effect<PullRequestWatchResult>;
   readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   /** Runs one sweep and answers how many turns it started. */
   readonly sweepNow: () => Effect.Effect<number, never>;

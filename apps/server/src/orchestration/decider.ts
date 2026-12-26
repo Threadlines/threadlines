@@ -105,6 +105,7 @@ import {
   undecidedTestsRun,
   verificationRunForRetryMessage,
 } from "@threadlines/shared/threadVerification";
+import { canStartWatchTurn } from "./pullRequestWatchGuard.ts";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
@@ -1103,6 +1104,7 @@ function isUserTurnStart(
 ): boolean {
   return (
     command.trigger === undefined &&
+    command.pullRequestWatchId === undefined &&
     command.fromThread === undefined &&
     command.fromOutside === undefined &&
     command.bootstrap === undefined &&
@@ -4895,6 +4897,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.pullRequestWatchId !== undefined &&
+        (!canStartWatchTurn(targetThread, command.participantId ?? null) ||
+          command.requestCeiling === undefined ||
+          command.runtimeMode !== targetThread.runtimeMode ||
+          command.interactionMode !== targetThread.interactionMode)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "This thread cannot take a pull request update right now.",
+        });
+      }
       // Child threads: nothing runs in a child before its worktree exists,
       // and a parent's request that was cancelled (stopped, separated) never
       // starts.
@@ -5146,6 +5160,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
           ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+          ...(command.pullRequestWatchId !== undefined ? { pullRequestWatch: true as const } : {}),
           ...(command.trigger !== undefined
             ? { trigger: switchedAtLimit ? "accountSwitch" : command.trigger }
             : {}),
@@ -5567,7 +5582,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // sent later drops these; it counted when the user queued it.) An
         // agent's message, another thread's or an outside agent's, is not
         // the user writing.
-        ...(command.fromThread === undefined && command.fromOutside === undefined
+        ...(command.fromThread === undefined &&
+        command.fromOutside === undefined &&
+        command.pullRequestWatchId === undefined
           ? [
               ...resetAgentRequestsForUser(targetThread, turnBase, command.createdAt),
               ...resetChildRequestsForUser(targetThread, turnBase, command.createdAt, {

@@ -48,6 +48,7 @@ import * as McpDeviceServer from "./McpDeviceServer.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { normalizeMcpHttpResponse } from "./McpHttpServer.ts";
+import { PullRequestAutomationWatcher } from "../orchestration/Services/PullRequestAutomationWatcher.ts";
 import * as McpRoomServer from "./McpRoomServer.ts";
 import { confirmOpenCodePeerSend, stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import { makeMcpSessionRegistry, mcpSessionRegistry } from "./McpSessionRegistry.ts";
@@ -56,19 +57,10 @@ import { ConnectToolkit } from "../outsideAgents/connectTools.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
 import { AskUserToRunTool } from "./commandTools.ts";
 import { DEVICE_TOOLS } from "./deviceTools.ts";
-import { GuideToolkit } from "./guideTools.ts";
-import { ChoiceToolkit } from "./choiceTools.ts";
-import { ProjectNoteToolkit } from "./projectNoteTools.ts";
-import { SecretRequestToolkit } from "./secretRequestTools.ts";
-import { SettingsChangeToolkit } from "./settingsChangeTools.ts";
-import { AlertAssistantsToolkit } from "./alertAssistantsTools.ts";
 import { AgentPages } from "../pages/AgentPages.ts";
 import * as McpPagesServer from "./McpPagesServer.ts";
 import { CLAUDE_PAGE_TOOL_IDS, PreviewPageTool, ShowPageTool } from "./pageTools.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "./themeTools.ts";
-import { RoomToolkit } from "./roomTools.ts";
-import { ScheduleToolkit } from "./scheduleTools.ts";
-import { ThreadToolkit } from "./threadTools.ts";
 
 /**
  * The whole browser feature hung on this.
@@ -191,6 +183,7 @@ describe("McpSessionRegistry", () => {
         "alert_assistants",
         "project_note_read",
         "project_note_write",
+        "pr_watch",
       ],
     );
     const side = await Effect.runPromise(
@@ -249,6 +242,7 @@ const roomServerStubs = (
       streamDomainEvents: Effect.die("not used by this test") as never,
       subscribeDomainEvents: unused(),
     } as never),
+    Layer.mock(PullRequestAutomationWatcher)({}),
     Layer.succeed(ProjectionSnapshotQuery, {
       getThreadDetailById: () => Effect.succeed(Option.some(thread)),
       getThreadShellById: () => Effect.succeed(Option.some(thread)),
@@ -401,6 +395,52 @@ const callTool = async (url: string, token: string, name: string, args: object =
   (await callToolRpc(url, token, name, args)).result;
 
 describe("MCP endpoints", () => {
+  it("registers a compact PR watch only for the credential's active agent and turn", async () => {
+    const turnId = TurnId.make("watch");
+    const sessionKey = participantSessionKey(THREAD, AGENT);
+    const thread = {
+      ...ROOM_THREAD,
+      deletedAt: null,
+      session: { status: "running", participantId: AGENT, activeTurnId: turnId },
+    };
+    const stubs = Layer.merge(
+      roomServerStubs(undefined, thread),
+      Layer.mock(PullRequestAutomationWatcher)({
+        watch: (caller, input, isLive) =>
+          Effect.gen(function* () {
+            expect(caller).toEqual({ threadId: THREAD, participantId: AGENT, turnId });
+            expect(input).toEqual({ number: 42, until: "merge" });
+            expect(yield* isLive).toBe(true);
+            return { outcome: "watching" as const, detail: "Watching PR #42." };
+          }),
+      }),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+          const agent = yield* mcpSessionRegistry.credentialFor({
+            sessionKey,
+            browser: false,
+            room: true,
+            compactDeferredTools: true,
+          });
+          yield* Effect.addFinalizer(() => mcpSessionRegistry.revoke(sessionKey, agent.generation));
+          const response = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, agent.token, "tool_call", {
+              tool: "pr_watch",
+              arguments: { number: 42, until: "merge" },
+            }),
+          );
+          expect(response.structuredContent).toEqual({
+            outcome: "watching",
+            detail: "Watching PR #42.",
+          });
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
   it("preserves unsent messages, request outcomes and waiting replies in room_history", async () => {
     const longText = "  " + "a".repeat(23_997) + "🍐 A rare match" + "b".repeat(500) + "\n";
     const message = (id: string, eventSequence: number) => ({
@@ -722,6 +762,7 @@ describe("MCP endpoints", () => {
           expect("tools" in listed && listed.tools).not.toContain("ask_choice");
           expect("tools" in listed && listed.tools).not.toContain("thread_request_action");
           expect("tools" in listed && listed.tools).not.toContain("thread_archived");
+          expect("tools" in listed && listed.tools).not.toContain("pr_watch");
           const tooLong = yield* Effect.promise(() =>
             callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
               threadId: "peer-target",
@@ -969,7 +1010,10 @@ describe("MCP endpoints", () => {
           expect("tools" in result.scheduledRunRoom ? result.scheduledRunRoom.tools : []).toEqual(
             [
               ...ROOM_TOOL_NAMES.filter(
-                (name) => name !== "thread_request_action" && name !== "thread_archived",
+                (name) =>
+                  name !== "thread_request_action" &&
+                  name !== "thread_archived" &&
+                  name !== "pr_watch",
               ),
               "scheduled_run_finish",
             ].toSorted(),
@@ -981,6 +1025,7 @@ describe("MCP endpoints", () => {
             "alert_assistants",
             "app_guide",
             "ask_choice",
+            "pr_watch",
             "project_note_read",
             "project_note_write",
             "secret_request",
@@ -1265,6 +1310,7 @@ describe("MCP endpoints", () => {
       generalChat: true,
     });
     expect(generalChat.tools).not.toContain("alert_assistants");
+    expect(generalChat.tools).not.toContain("pr_watch");
     expect(generalChat.scope).toMatchObject({
       hasAssistantReceivers: false,
       hasProjectNotes: false,
@@ -2463,15 +2509,7 @@ describe("tool input schemas", () => {
   // "object or array", so a tool without inputs leaves `parameters` out.
   it("describe every tool's input as an object", () => {
     const tools: ReadonlyArray<Tool.Any> = [
-      ...Object.values(ThreadToolkit.tools),
-      ...Object.values(RoomToolkit.tools),
-      ...Object.values(ScheduleToolkit.tools),
-      ...Object.values(GuideToolkit.tools),
-      ...Object.values(ChoiceToolkit.tools),
-      ...Object.values(SettingsChangeToolkit.tools),
-      ...Object.values(SecretRequestToolkit.tools),
-      ...Object.values(AlertAssistantsToolkit.tools),
-      ...Object.values(ProjectNoteToolkit.tools),
+      ...Object.values(McpRoomServer.RoomEndpointToolkit.tools),
       ...Object.values(BrowserStandardToolkit.tools),
       ...Object.values(BrowserScreenshotToolkit.tools),
       ...Object.values(ConnectToolkit.tools),
@@ -2495,15 +2533,7 @@ describe("tool input schemas", () => {
   // `Schema.Finite` (or `Schema.Int`) instead.
   it("avoids Schema.optional null-union and Schema.Number Infinity/NaN bloat on Threadlines MCP tool inputs", () => {
     const tools: ReadonlyArray<Tool.Any> = [
-      ...Object.values(ThreadToolkit.tools),
-      ...Object.values(RoomToolkit.tools),
-      ...Object.values(ScheduleToolkit.tools),
-      ...Object.values(GuideToolkit.tools),
-      ...Object.values(ChoiceToolkit.tools),
-      ...Object.values(SettingsChangeToolkit.tools),
-      ...Object.values(SecretRequestToolkit.tools),
-      ...Object.values(AlertAssistantsToolkit.tools),
-      ...Object.values(ProjectNoteToolkit.tools),
+      ...Object.values(McpRoomServer.RoomEndpointToolkit.tools),
       ...Object.values(BrowserStandardToolkit.tools),
       ...Object.values(BrowserScreenshotToolkit.tools),
       ...DEVICE_TOOLS,

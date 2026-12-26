@@ -242,7 +242,7 @@ function steeringMessages(thread: OrchestrationThread): readonly OrchestrationMe
       message.requestOutcome !== "cancelled" &&
       // Another agent's message goes wherever the chat is going, unless it made the move itself.
       // A thread's request is routed like the user's own message.
-      (!isAgentOrigin(message) ||
+      ((!isAgentOrigin(message) && !message.pullRequestWatch) ||
         message.fromThread?.kind === "request" ||
         movedFrom(message) !== undefined) &&
       !isTurnAside(message) &&
@@ -603,6 +603,8 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   command: TurnStart,
   draining: boolean,
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
+  // A watch belongs to the account that armed it. Don't move it to a backup.
+  if (command.pullRequestWatchId !== undefined) return undefined;
   if (isRoomAccountSwitch(command)) {
     // The normal send fallback would reuse a previous account without a choice.
     if (

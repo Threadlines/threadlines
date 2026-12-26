@@ -1233,6 +1233,10 @@ export interface GitHubDetailBaseState {
     readonly hasNextPage: boolean;
     readonly endCursor: string | null;
   };
+  /** An exit for any reason except merging. Only failed checks feed auto-fix. */
+  readonly queueExitId?: string;
+  /** Do not treat a partial timeline or an unconfirmed merge as a dequeue. */
+  readonly queueUnsettled?: true;
   /** Null when GitHub explicitly disabled the queue, absent if it did not say. */
   readonly mergeQueue?: null | {
     readonly position: number | null;
@@ -1352,10 +1356,21 @@ export function decodeGitHubDetailBaseStateJson(
     pullRequest.isInMergeQueue === true && typeof positionRaw === "number" && positionRaw > 0
       ? Math.trunc(positionRaw)
       : null;
-  const removal =
-    position === null ? failedChecksRemoval(pullRequest.timelineItems?.nodes?.at(-1)) : null;
+  const events = pullRequest.timelineItems?.nodes;
+  const last = position === null ? events?.at(-1) : null;
+  const removal = failedChecksRemoval(last);
+  const exit = last?.__typename === "RemovedFromMergeQueueEvent" ? last : null;
+  const reason = nonEmptyText(exit?.reason)?.toLowerCase();
+  const queueExitId = reason && reason !== "merged" ? nonEmptyText(exit?.id) : null;
+  const unsettled =
+    position === null &&
+    (pullRequest.isInMergeQueue !== false ||
+      events == null ||
+      (exit !== null && queueExitId === null));
   return Result.succeed({
     ...shared,
+    ...(unsettled ? { queueUnsettled: true as const } : {}),
+    ...(queueExitId === null ? {} : { queueExitId }),
     mergeQueue: removal === null ? { position } : { position, removal },
   });
 }
@@ -1422,6 +1437,7 @@ const decodeBranchRules = decodeJsonResult(RawBranchRulesSchema);
 
 /** Cached base branch protection rules learned from GitHub GraphQL. */
 export interface GitHubBranchRules {
+  readonly missingRef?: true;
   readonly requiresUpToDateBranch?: boolean;
   readonly requiresConversationResolution?: boolean;
   readonly requiredStatusChecks: ReadonlyArray<GitHubRequiredStatusCheck>;
@@ -1479,6 +1495,7 @@ function branchRules(ref: typeof BaseRules.Type | null | undefined): GitHubBranc
   return {
     ...(requiresUpToDateBranch === undefined ? {} : { requiresUpToDateBranch }),
     ...(requiresConversationResolution === undefined ? {} : { requiresConversationResolution }),
+    ...(ref == null ? { missingRef: true as const } : {}),
     requiredStatusChecks: [...byKey.values()],
   };
 }

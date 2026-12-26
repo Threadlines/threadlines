@@ -71,6 +71,7 @@ export const APP_TOOL_NAMES = [
   ALERT_ASSISTANTS_TOOL_NAME,
   PROJECT_NOTE_READ_TOOL_NAME,
   PROJECT_NOTE_WRITE_TOOL_NAME,
+  "pr_watch",
 ] as const;
 
 /** Tools used only once another agent is in the thread (a room). */
@@ -97,7 +98,9 @@ export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number] | typeof SCHEDULED_R
 
 /** Scheduled runs may report completion but cannot ask for thread actions. */
 const SCHEDULED_ROOM_TOOL_NAMES = [
-  ...ROOM_TOOL_NAMES.filter((tool) => !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool)),
+  ...ROOM_TOOL_NAMES.filter(
+    (tool) => tool !== "pr_watch" && !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool),
+  ),
   SCHEDULED_RUN_TOOL_NAME,
 ] as const;
 
@@ -123,7 +126,9 @@ export function roomToolsFor(
   switch (side) {
     case undefined:
       return options?.guideOnly === true
-        ? APP_TOOL_NAMES
+        ? options.scheduledRun
+          ? APP_TOOL_NAMES.filter((name) => name !== "pr_watch")
+          : APP_TOOL_NAMES
         : options?.scheduledRun === true
           ? SCHEDULED_ROOM_TOOL_NAMES
           : ROOM_TOOL_NAMES;

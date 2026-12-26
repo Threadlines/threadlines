@@ -161,6 +161,12 @@ export interface ProviderChangeRequestLookup {
 }
 
 export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
+  /** Server-only evidence for a one-shot watch. A partial read can still render in the app. */
+  readonly gitHubObservation?: {
+    readonly rulesKnown: boolean;
+    readonly queueKnown: boolean;
+    readonly queueExitId: string | null;
+  };
   readonly body: string;
   readonly changedFiles: number;
   readonly mergeability: PullRequestMergeability;

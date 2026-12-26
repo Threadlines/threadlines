@@ -129,6 +129,10 @@ export function makeCannedRoomHandlers(
 
   return RoomEndpointToolkit.toLayer({
     setup_status: answer("setup_status", () => ({ status: "none" })),
+    pr_watch: answer("pr_watch", () => ({
+      outcome: "watching",
+      detail: "Threadlines will send the pull request result when you are free.",
+    })),
     room_agents: answer("room_agents", () => ({
       outcome: "ok",
       agents: [

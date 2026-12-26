@@ -285,7 +285,7 @@ export const ThreadAgentsTool = loadedOnDemand(
 export const ThreadStartTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_start", {
-      description: `Start up to ${CHILD_THREADS_PER_CALL} parallel threads. Each gets a fresh session and worktree off HEAD (shared folder without git) seeing only its self-contained \`prompt\`. Prefer your or a room agent's model (omit \`agent\` for yours); \`access\` clamps to yours; \`runSetup: false\` skips setup; \`checkout\` shares an idle folder; \`computer\` runs on a linked computer (from your pushed branch, else its default branch). \`reportBack\` (default true) wakes you with replies. Returns immediately; don't poll and end your turn when ready.`,
+      description: `Start up to ${CHILD_THREADS_PER_CALL} parallel threads. Each gets a fresh session and worktree off HEAD (shared folder without git) seeing only its self-contained \`prompt\`. Prefer your or a room agent's model (omit \`agent\` for yours); \`access\` clamps to yours; \`runSetup: false\` skips setup; \`checkout\` shares an idle folder; \`computer\` uses your pushed branch or the linked computer's default. \`reportBack\` (default true) wakes you with replies. Returns immediately; don't poll and end your turn when ready.`,
       parameters: Schema.Struct({
         threads: Schema.Array(
           Schema.Struct({

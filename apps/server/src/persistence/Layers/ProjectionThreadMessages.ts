@@ -71,6 +71,7 @@ const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
     notSent: Schema.NullOr(Schema.Number),
     removedPictures: Schema.NullOr(PositiveInt),
     afterMove: Schema.NullOr(Schema.Number),
+    pullRequestWatch: Schema.NullOr(Schema.Number),
     requestCeiling: Schema.NullOr(Schema.fromJsonString(LeadPassCeiling)),
     passBlocked: Schema.NullOr(Schema.Number),
   }),
@@ -112,6 +113,7 @@ function toProjectionThreadMessage(
     ...(row.notSent === 1 ? { notSent: true as const } : {}),
     ...(row.removedPictures !== null ? { removedPictures: row.removedPictures } : {}),
     ...(row.afterMove === 1 ? { afterMove: true as const } : {}),
+    ...(row.pullRequestWatch === 1 ? { pullRequestWatch: true as const } : {}),
     ...(row.requestCeiling !== null ? { requestCeiling: row.requestCeiling } : {}),
     ...(row.passBlocked === 1 ? { passBlocked: true as const } : {}),
   };
@@ -163,6 +165,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           not_sent,
           removed_pictures,
           after_move,
+          pull_request_watch,
           request_ceiling,
           pass_blocked,
           is_streaming,
@@ -199,6 +202,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           ${row.notSent === true ? 1 : null},
           ${row.removedPictures ?? null},
           ${row.afterMove === true ? 1 : null},
+          ${row.pullRequestWatch === true ? 1 : null},
           ${row.requestCeiling !== undefined ? JSON.stringify(row.requestCeiling) : null},
           ${row.passBlocked === true ? 1 : null},
           ${row.isStreaming ? 1 : 0},
@@ -250,6 +254,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
             projection_thread_messages.removed_pictures
           ),
           after_move = COALESCE(excluded.after_move, projection_thread_messages.after_move),
+          pull_request_watch = COALESCE(excluded.pull_request_watch, projection_thread_messages.pull_request_watch),
           request_ceiling = COALESCE(
             projection_thread_messages.request_ceiling,
             excluded.request_ceiling
@@ -318,6 +323,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           not_sent AS "notSent",
           removed_pictures AS "removedPictures",
           after_move AS "afterMove",
+          pull_request_watch AS "pullRequestWatch",
           request_ceiling AS "requestCeiling",
           pass_blocked AS "passBlocked",
           is_streaming AS "isStreaming",
@@ -364,6 +370,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           not_sent AS "notSent",
           removed_pictures AS "removedPictures",
           after_move AS "afterMove",
+          pull_request_watch AS "pullRequestWatch",
           request_ceiling AS "requestCeiling",
           pass_blocked AS "passBlocked",
           is_streaming AS "isStreaming",
@@ -390,6 +397,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           AND from_agent IS NULL
           AND from_thread IS NULL
           AND from_outside IS NULL
+          AND pull_request_watch IS NULL
         ORDER BY created_at DESC
         LIMIT 1
       `,
