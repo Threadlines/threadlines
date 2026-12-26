@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { VcsProcessSpawnError } from "@threadlines/contracts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -66,6 +67,40 @@ describe("GitWorkflowService", () => {
       Effect.provide(
         makeLayer({
           detect: () => Effect.succeed(null),
+        }),
+      ),
+    ),
+  );
+});
+
+describe("GitWorkflowService without Git on the computer", () => {
+  it.effect("says that Git is missing instead of failing", () =>
+    Effect.gen(function* () {
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const cwd = NodeOS.tmpdir();
+
+      const local = yield* workflow.localStatus({ cwd });
+      const full = yield* workflow.status({ cwd });
+
+      assert.isFalse(local.isRepo);
+      assert.isTrue(local.gitMissing);
+      assert.isTrue(full.gitMissing);
+      assert.isNull(yield* workflow.remoteStatus({ cwd }));
+      assert.isFalse((yield* workflow.listRefs({ cwd })).isRepo);
+      // Work on worktrees still hears that Git couldn't run.
+      yield* workflow.listWorktrees({ cwd }).pipe(Effect.flip);
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          detect: ({ cwd }) =>
+            Effect.fail(
+              new VcsProcessSpawnError({
+                operation: "GitVcsDriver.detectRepository",
+                command: "git rev-parse --is-inside-work-tree",
+                cwd,
+                cause: Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" }),
+              }),
+            ),
         }),
       ),
     ),

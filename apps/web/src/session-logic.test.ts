@@ -1933,6 +1933,39 @@ describe("deriveWorkLogEntries", () => {
     expect(entries[0]?.exitCode).toBe(127);
   });
 
+  it("counts a file once when the call and its result name it differently", () => {
+    const edit = (id: string, path: string, changed: string) =>
+      makeActivity({
+        id,
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "tool.completed",
+        summary: "File change",
+        payload: {
+          itemType: "file_change",
+          toolCallId: id,
+          title: "File change",
+          data: {
+            toolName: "edit",
+            input: { path },
+            changes: [
+              { path: changed, kind: "update", additions: 1, deletions: 1 },
+              { path: "cart.js", kind: "update", additions: 1, deletions: 0 },
+            ],
+          },
+        },
+      });
+
+    const entries = deriveWorkLogEntries([
+      edit("linux-edit", "/home/sam/shop/lib/cart.js", "lib/cart.js"),
+      edit("windows-edit", "C:\\Users\\sam\\shop\\lib\\cart.js", "lib/cart.js"),
+    ]);
+    // "cart.js" is another file, though both full paths end with its name.
+    expect(entries.map((entry) => entry.changedFiles)).toEqual([
+      ["/home/sam/shop/lib/cart.js", "cart.js"],
+      ["C:\\Users\\sam\\shop\\lib\\cart.js", "cart.js"],
+    ]);
+  });
+
   it("collects Claude snake_case file paths and provider diff stats", () => {
     const filePath = "C:\\Users\\Will\\Desktop\\Projects\\badcode\\apps\\web\\src\\store.ts";
     const activities: OrchestrationThreadActivity[] = [

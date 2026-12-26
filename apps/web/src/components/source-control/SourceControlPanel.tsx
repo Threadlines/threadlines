@@ -128,7 +128,10 @@ import {
   useGitStatus,
 } from "~/lib/gitStatusState";
 import { copyTextToClipboard } from "~/lib/clipboard";
-import { useSourceControlDiscovery } from "~/lib/sourceControlDiscoveryState";
+import {
+  refreshSourceControlDiscovery,
+  useSourceControlDiscovery,
+} from "~/lib/sourceControlDiscoveryState";
 import { setThreadPullRequestAutoFix } from "~/lib/threadPullRequestCommands";
 import { JujutsuIcon } from "../ToolIcons";
 import { cn, newThreadId, randomUUID } from "~/lib/utils";
@@ -253,6 +256,7 @@ import {
   formatCommitGraphTimestamp,
   getCommitGraphRefKind,
   getVisibleCommitGraphRefs,
+  noRepositoryReason,
   normalizeCommitGraphRefName,
   resolveCommitGraphErrorPresentation,
   resolveSourceControlPrimaryAction,
@@ -1595,7 +1599,7 @@ function getBranchActionDisabledReason(input: {
     return isJj ? "Source control action in progress." : "Git action in progress.";
   }
   if (!input.status?.isRepo) {
-    return "No Git repository.";
+    return noRepositoryReason(input.status);
   }
   if (input.action === "switch") {
     if (!isJj && input.status.hasWorkingTreeChanges && input.allowDirtyCheckoutExit !== true) {
@@ -2473,6 +2477,40 @@ function NoRepoInitCard({
   );
 }
 
+/** Instead of the box above when `git init` can't run: there is no Git to run it. */
+function GitMissingCard({
+  isChecking,
+  onSetUp,
+  onCheckAgain,
+}: {
+  readonly isChecking: boolean;
+  readonly onSetUp: () => void;
+  readonly onCheckAgain: () => void;
+}) {
+  return (
+    <section className="mb-3 rounded-md border border-border/70 bg-background/40 px-3 py-3 text-xs">
+      <p className="font-medium text-foreground">Git isn't installed</p>
+      <p className="mt-1 text-muted-foreground">
+        Your agent works without it. Install Git to see changes, commit, and use branches.
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <Button type="button" variant="outline" size="xs" onClick={onSetUp}>
+          Open Git settings
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          disabled={isChecking}
+          onClick={onCheckAgain}
+        >
+          {isChecking ? "Checking" : "Check again"}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 export function SourceControlPanel({
   target,
   activeThreadRef,
@@ -3088,7 +3126,7 @@ export function SourceControlPanel({
   const stashChangesDisabledReason = isGitActionRunning
     ? "Git action in progress."
     : !status?.isRepo
-      ? "No Git repository."
+      ? noRepositoryReason(status)
       : !status.hasWorkingTreeChanges
         ? "No working tree changes."
         : status.workingTree.files.some(
@@ -3249,6 +3287,15 @@ export function SourceControlPanel({
       })
       .finally(() => setIsManualRefreshPending(false));
   }, [cwd, environmentId, queryClient, threadToastData]);
+
+  // The tool scan is what makes a server on Windows see a program installed
+  // since it started, so it comes before the status.
+  const checkForGit = useCallback(() => {
+    setIsManualRefreshPending(true);
+    void refreshSourceControlDiscovery({ environmentId, force: true })
+      .catch(() => undefined)
+      .then(refreshPanelFromRemote);
+  }, [environmentId, refreshPanelFromRemote]);
 
   useLayoutEffect(() => {
     const targetKey = environmentId && cwd ? `${environmentId}\0${cwd}` : null;
@@ -5406,7 +5453,18 @@ export function SourceControlPanel({
             A checkout that was deleted gets the recovery section above: running
             `git init` there would recreate the directory as an unrelated empty
             repository and quietly strand the thread's real work. */}
-        {status?.isRepo === false && !checkoutRecoveryView.recovery ? (
+        {status?.gitMissing ? (
+          <GitMissingCard
+            isChecking={isManualRefreshPending}
+            onSetUp={() =>
+              void navigate({
+                to: "/settings/source-control",
+                search: environmentId ? { environment: environmentId } : {},
+              })
+            }
+            onCheckAgain={checkForGit}
+          />
+        ) : status?.isRepo === false && !checkoutRecoveryView.recovery ? (
           <NoRepoInitCard
             environmentId={environmentId}
             supportsVcsJujutsu={supportsVcsJujutsu}
@@ -5946,7 +6004,9 @@ export function SourceControlPanel({
               {status === null ? (
                 <CommitGraphSkeleton />
               ) : !status.isRepo ? (
-                <CommitGraphMessage>No Git repository</CommitGraphMessage>
+                <CommitGraphMessage>
+                  {status.gitMissing ? "Git isn't installed" : "No Git repository"}
+                </CommitGraphMessage>
               ) : isCommitGraphInitialLoading ? (
                 <CommitGraphSkeleton />
               ) : graphQuery.isError && !graphHasData ? (

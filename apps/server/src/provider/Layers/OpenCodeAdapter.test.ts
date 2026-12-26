@@ -2085,6 +2085,38 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("starts on a computer where OpenCode takes a while to list its agents", () =>
+    Effect.gen(function* () {
+      let asked = 0;
+      let ready = false;
+      const { adapter, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => {
+          asked += 1;
+          return { data: ready ? [{ id: "build", mode: "primary" }] : [] };
+        },
+      });
+      yield* Effect.gen(function* () {
+        const started = yield* adapter
+          .startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        /** One more ask that comes back empty, for each quarter second. */
+        const secondsPass = (seconds: number) =>
+          Effect.gen(function* () {
+            for (let quarter = 0; quarter < seconds * 4; quarter += 1) {
+              yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 2)));
+              yield* TestClock.adjust(Duration.millis(250));
+            }
+          });
+        while (asked === 0) yield* secondsPass(0.25);
+        yield* secondsPass(15);
+        expect(started.pollUnsafe()).toBeUndefined();
+        ready = true;
+        yield* secondsPass(5);
+        expect((yield* Fiber.join(started)).threadId).toBe(threadId);
+      }).pipe(Effect.provide(TestClock.layer()));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("fails startup when the agent catalog cannot be loaded", () =>
     Effect.gen(function* () {
       const { adapter, threadId, cwd } = yield* harnessWith({

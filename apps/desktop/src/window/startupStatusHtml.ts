@@ -8,7 +8,12 @@
  * one-time step transition, and no continuous GPU animation loop.
  */
 
-export type StartupStatusMode = "compacting" | "migrating" | "finalizing" | "starting";
+export type StartupStatusMode =
+  | "compacting"
+  | "firstStart"
+  | "migrating"
+  | "finalizing"
+  | "starting";
 
 export interface StartupStatusViewState {
   readonly displayName: string;
@@ -56,6 +61,18 @@ export function deriveStartupStatusPayload(
       progressPercent: null,
       // The new copy only counts once it is whole, so the old one stays until then.
       footerNote: "Quitting now is safe. Your data stays as it is.",
+      dark: theme.dark,
+      ...(theme.background !== undefined ? { background: theme.background } : {}),
+    };
+  }
+
+  if (mode === "firstStart") {
+    return {
+      title: `Setting up ${displayName}`,
+      description: `The first start takes a little longer. ${displayName} opens automatically when it is ready.`,
+      stepLabel: "Getting ready...",
+      progressPercent: null,
+      footerNote: "Quitting now is safe.",
       dark: theme.dark,
       ...(theme.background !== undefined ? { background: theme.background } : {}),
     };

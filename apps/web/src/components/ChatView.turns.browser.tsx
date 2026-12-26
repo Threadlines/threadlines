@@ -1121,6 +1121,85 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("answers an approval once, however often its button is clicked", async () => {
+    const turnId = "turn-approval-twice" as TurnId;
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-approval-twice" as MessageId,
+      targetText: "approval twice target",
+      sessionStatus: "running",
+      sessionActiveTurnId: turnId,
+    });
+    const activity = (id: string, kind: string, payload: Record<string, unknown>) => ({
+      id: EventId.make(id),
+      kind,
+      tone: "info" as const,
+      summary: kind,
+      payload: { requestId: "req-approval-twice", ...payload },
+      turnId,
+      createdAt: isoAt(1_001),
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id !== THREAD_ID
+            ? thread
+            : {
+                ...thread,
+                activities: [
+                  ...thread.activities,
+                  activity("activity-approval-twice", "approval.requested", {
+                    requestKind: "command",
+                    detail: "npm test",
+                  }),
+                ],
+              },
+        ),
+      },
+    });
+    const answers = () =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.approval.respond",
+      ).length;
+    try {
+      const approve = page.getByRole("button", { name: "Approve once" });
+      await approve.click();
+      await vi.waitFor(() => expect(answers()).toBe(1));
+      // The server has the answer, and its agent hasn't closed the request yet.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await expect.element(approve).toBeDisabled();
+
+      // The agent refused it: it can be answered again.
+      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+        kind: "event",
+        event: {
+          sequence: fixture.snapshot.snapshotSequence + 1,
+          eventId: EventId.make("evt-approval-twice"),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: NOW_ISO,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.activity-appended",
+          payload: {
+            threadId: THREAD_ID,
+            activity: activity("activity-approval-refused", "provider.approval.respond.failed", {
+              detail: "connection reset",
+            }),
+          },
+        },
+      });
+      await expect.element(approve).toBeEnabled();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("declines a waiting approval and steers the turn with a message typed meanwhile", async () => {
     // "Send when done" is picked, and still the message steers: the turn is
     // waiting on the user, so waiting for it to finish would never send.

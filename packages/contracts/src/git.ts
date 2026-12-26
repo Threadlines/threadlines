@@ -901,6 +901,12 @@ const VcsStatusLocalShape = {
    * statuses from servers that predate the distinction.
    */
   pathMissing: Schema.optional(Schema.Boolean),
+  /**
+   * Git isn't on this computer, so nothing could be read: `isRepo` is false
+   * whether or not the directory holds a repository, and `git init` can't help.
+   * Absent on statuses from servers that predate it.
+   */
+  gitMissing: Schema.optional(Schema.Boolean),
   storedWorktreeThreadId: Schema.optional(Schema.String),
   /** Resolved repository root used for status and source-control actions. */
   repositoryRoot: Schema.optional(TrimmedNonEmptyStringSchema),

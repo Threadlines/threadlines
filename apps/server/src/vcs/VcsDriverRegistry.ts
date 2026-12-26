@@ -105,7 +105,8 @@ function parseDetectionCacheKey(key: string): {
   };
 }
 
-function isMissingExecutableCause(cause: unknown, depth = 0): boolean {
+/** Whether a program could not be started because it isn't on this computer. */
+export function isMissingExecutableCause(cause: unknown, depth = 0): boolean {
   if (depth > 5 || cause === null || cause === undefined) {
     return false;
   }

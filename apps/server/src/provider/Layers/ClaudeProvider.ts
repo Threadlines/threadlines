@@ -47,7 +47,6 @@ import {
   buildBooleanOptionDescriptor,
   buildSelectOptionDescriptor,
   buildServerProvider,
-  DEFAULT_TIMEOUT_MS,
   detailFromResult,
   extractAuthBoolean,
   isCommandMissingCause,
@@ -1954,7 +1953,8 @@ export const readClaudeNormalAuthEmail = Effect.fn("readClaudeNormalAuthEmail")(
   return undefined;
 });
 
-const CLAUDE_VERSION_PROBE_TIMEOUT_MS = 30_000;
+/** How long `claude --version` and `claude auth status` may take each: a first start is slow. */
+const CLAUDE_COMMAND_PROBE_TIMEOUT_MS = 30_000;
 
 /**
  * The snapshot for a turned-off instance: no probe runs, only a filesystem
@@ -2024,7 +2024,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   }
 
   const versionProbe = yield* runClaudeCommand(claudeSettings, ["--version"], environment).pipe(
-    Effect.timeoutOption(CLAUDE_VERSION_PROBE_TIMEOUT_MS),
+    Effect.timeoutOption(CLAUDE_COMMAND_PROBE_TIMEOUT_MS),
     Effect.result,
   );
 
@@ -2175,7 +2175,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           claudeSettings,
           ["auth", "status"],
           environment,
-        ).pipe(Effect.timeoutOption(DEFAULT_TIMEOUT_MS), Effect.result);
+        ).pipe(Effect.timeoutOption(CLAUDE_COMMAND_PROBE_TIMEOUT_MS), Effect.result);
         if (Result.isSuccess(authProbe) && Option.isSome(authProbe.success)) {
           try {
             // A signed-out CLI returns exit code 1 with a valid loggedIn:false result.

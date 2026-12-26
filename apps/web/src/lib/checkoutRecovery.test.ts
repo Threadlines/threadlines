@@ -134,6 +134,13 @@ describe("shouldShowCheckoutPicker", () => {
       }),
     ).toBe(true);
   });
+
+  it("keeps the choice of workspace when there is no Git to read the folder with", () => {
+    const status = { isRepo: false, gitMissing: true };
+    expect(shouldShowCheckoutPicker({ selectedStatus: status, projectRootStatus: status })).toBe(
+      true,
+    );
+  });
 });
 
 describe("seedDraftWorktreePath", () => {

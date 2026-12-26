@@ -19385,6 +19385,27 @@ describe("ProviderCommandReactor", () => {
       requestId: "approval-request-1",
       decision: "accept",
     });
+
+    // The first answer stands: a second one, from another device or a double
+    // click, never reaches the agent, and nothing failed.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.approval.respond",
+        commandId: CommandId.make("cmd-approval-respond-again"),
+        threadId: ThreadId.make("thread-1"),
+        requestId: asApprovalRequestId("approval-request-1"),
+        decision: "decline",
+        createdAt: now,
+      }),
+    );
+    await harness.drain();
+    expect(harness.respondToRequest).toHaveBeenCalledTimes(1);
+    const thread = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    );
+    expect(thread?.activities.map((activity) => activity.kind)).not.toContain(
+      "provider.approval.respond.failed",
+    );
   });
 
   it("reacts to thread.user-input.respond by forwarding structured user input answers", async () => {
@@ -20869,6 +20890,19 @@ describe("ProviderCommandReactor", () => {
         (activity.payload as Record<string, unknown>).requestId === "approval-request-1",
     );
     expect(resolvedActivity).toBeUndefined();
+
+    // An answer that never arrived isn't the one that stands: the next goes out.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.approval.respond",
+        commandId: CommandId.make("cmd-approval-respond-retry"),
+        threadId: ThreadId.make("thread-1"),
+        requestId: asApprovalRequestId("approval-request-1"),
+        decision: "accept",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.respondToRequest.mock.calls.length === 2);
   });
 
   it("surfaces non-resumable provider user-input callbacks as stale failures", async () => {

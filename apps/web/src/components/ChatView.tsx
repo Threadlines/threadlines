@@ -533,6 +533,7 @@ import {
   type ProviderBackgroundRunState,
   isRetryableThreadError,
   shouldShowThreadErrorNotice,
+  countApprovalAnswerFailures,
   scrollMetricsDistanceFromEnd,
   deriveTimelineScrolledFarFromEnd,
   LAST_INVOKED_SCRIPT_BY_PROJECT_KEY,
@@ -6925,6 +6926,17 @@ export default function ChatView(props: ChatViewProps) {
       envMode: sendEnvMode,
       worktreePath: activeThread.worktreePath,
     });
+    if (shouldCreateWorktree && gitStatusQuery.data?.gitMissing === true) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: "A new worktree needs Git",
+          description:
+            "Install Git, or choose Current checkout below the message box to work in the project's folder.",
+        }),
+      );
+      return;
+    }
     // A new worktree's base is the branch picked below the composer, or the
     // "New worktrees from" setting's branch, which the picker fills in once
     // the branch list loads. A send before then waits for that list (seconds
@@ -9160,11 +9172,33 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  // An answered approval stays on screen until its agent closes it. Its buttons
+  // stay off until then, or until the agent refuses the answer, so a second
+  // click can't answer it again. By request: the refusals there were before.
+  const answeredApprovalsRef = useRef(new Map<ApprovalRequestId, number>());
+  const threadActivitiesRef = useRef(threadActivities);
+  threadActivitiesRef.current = threadActivities;
+  useEffect(() => {
+    const answered = answeredApprovalsRef.current;
+    for (const [requestId, failuresBefore] of answered) {
+      const isWaiting =
+        pendingApprovals.some((approval) => approval.requestId === requestId) &&
+        countApprovalAnswerFailures(threadActivities, requestId) === failuresBefore;
+      if (isWaiting) continue;
+      answered.delete(requestId);
+      setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
+    }
+  }, [pendingApprovals, threadActivities]);
+
   const onRespondToApproval = useCallback(
     async (requestId: ApprovalRequestId, decision: ProviderApprovalDecision) => {
       const api = readEnvironmentApi(environmentId);
       if (!api || !activeThreadId) return;
 
+      answeredApprovalsRef.current.set(
+        requestId,
+        countApprovalAnswerFailures(threadActivitiesRef.current, requestId),
+      );
       setRespondingRequestIds((existing) =>
         existing.includes(requestId) ? existing : [...existing, requestId],
       );
@@ -9182,8 +9216,9 @@ export default function ChatView(props: ChatViewProps) {
             activeThreadId,
             err instanceof Error ? err.message : "Failed to submit approval decision.",
           );
+          answeredApprovalsRef.current.delete(requestId);
+          setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
         });
-      setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
     },
     [activeThreadId, environmentId, setThreadError],
   );
@@ -11013,6 +11048,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       isGeneralChat={isGeneralChatThread}
       isGitRepo={isGitRepo}
+      gitMissing={gitStatusQuery.data?.gitMissing === true}
       openInCwd={isGeneralChatThread ? (isServerThread ? gitCwd : null) : gitCwd}
       projectCwd={
         isGeneralChatThread ? (isServerThread ? gitCwd : null) : (activeProject?.cwd ?? null)

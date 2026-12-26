@@ -175,6 +175,10 @@ function buildStatusUpdateFromSnapshot(
   if (snapshot.compacting) {
     return { mode: "compacting" };
   }
+  // A new computer has no data to update, only an empty database to create.
+  if (snapshot.newDatabase) {
+    return { mode: "firstStart" };
+  }
   if (Option.isSome(snapshot.running)) {
     const running = snapshot.running.value;
     return {

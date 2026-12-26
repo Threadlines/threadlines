@@ -213,6 +213,11 @@ const HELD_END_GRACE = Duration.seconds(5);
 const HELD_END_MAX_CHECKS = 12;
 /** Lists (models, agents) are empty for a moment in a directory the server has not loaded yet. */
 const CATALOG_RETRY_DEADLINE = Duration.seconds(5);
+/**
+ * The same wait for the agent list. A session cannot start without it, and a
+ * slow computer's first start takes longer than the other lists are worth.
+ */
+const AGENTS_RETRY_DEADLINE = Duration.seconds(30);
 /** How long a live shell output poll may wait before returning `pending`. */
 const COMMAND_OUTPUT_TIMEOUT_MS = 5_000;
 /** How long a step's end waits to hear what fills the context (normally under 0.2 s). */
@@ -1037,7 +1042,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     // ── Catalogs ─────────────────────────────────────────────────────────
 
     /** Model and agent lists are empty until a new directory finishes loading. */
-    const loadNonEmpty = <A>(load: Effect.Effect<ReadonlyArray<A>, OpenCodeError>) =>
+    const loadNonEmpty = <A>(
+      load: Effect.Effect<ReadonlyArray<A>, OpenCodeError>,
+      deadline: Duration.Duration = CATALOG_RETRY_DEADLINE,
+    ) =>
       load.pipe(
         Effect.flatMap((items) =>
           items.length > 0 ? Effect.succeed(items) : Effect.fail("empty" as const),
@@ -1049,9 +1057,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               Effect.succeed(Duration.min(duration, Duration.millis(250))),
             ),
           ),
-          times: 25,
         }),
-        Effect.timeoutOption(CATALOG_RETRY_DEADLINE),
+        Effect.timeoutOption(deadline),
         Effect.map((found) => (found._tag === "Some" ? found.value : [])),
         Effect.catch((error) => (error === "empty" ? Effect.succeed([]) : Effect.fail(error))),
       );
@@ -1064,8 +1071,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         }
         const version = agentCacheVersion;
         const agents = yield* loadNonEmpty(
-          runOpenCode("agent.list", (signal) =>
-            client.agent.list({ location: { directory } }, { signal }),
+          runOpenCode(
+            "agent.list",
+            (signal) => client.agent.list({ location: { directory } }, { signal }),
+            // The deadline below is the limit, for one slow answer as for many empty ones.
+            { timeoutMs: null },
           ).pipe(
             Effect.map((result) =>
               (result.data ?? []).map((agent): AgentInfo => ({
@@ -1075,6 +1085,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               })),
             ),
           ),
+          AGENTS_RETRY_DEADLINE,
         );
         if (
           agents.length > 0 &&
@@ -1221,7 +1232,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (agents.length === 0) {
           return yield* new OpenCodeError({
             operation: "agent.list",
-            detail: "OpenCode returned no agents, so session permission rules could not be built.",
+            detail: "OpenCode hasn't finished starting. Try again in a moment.",
           });
         }
         return openCodeSessionRules({

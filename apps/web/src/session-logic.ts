@@ -11,6 +11,7 @@ import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { isMcpAppResourceUri } from "@threadlines/shared/mcpApps";
+import { isWindowsAbsolutePath } from "@threadlines/shared/path";
 import {
   type McpAppRef,
   type OrchestrationAgentPage,
@@ -4562,7 +4563,7 @@ function mergeChangedFiles(
   if (merged.length === 0) {
     return [];
   }
-  return [...new Set(merged)];
+  return withoutRepeatedFiles([...new Set(merged)]);
 }
 
 function deriveToolLifecycleCollapseKey(entry: DerivedWorkLogEntry): string | undefined {
@@ -5790,7 +5791,31 @@ function extractChangedFiles(payload: Record<string, unknown> | null): string[] 
   const changedFiles: string[] = [];
   const seen = new Set<string>();
   collectChangedFiles(asRecord(payload?.data), changedFiles, seen, 0);
-  return changedFiles;
+  return withoutRepeatedFiles(changedFiles);
+}
+
+/**
+ * One file named two ways counts once: OpenCode's call holds the full path and
+ * its result the path within the project.
+ */
+function withoutRepeatedFiles(paths: string[]): string[] {
+  const isFull = (path: string) => path.startsWith("/") || isWindowsAbsolutePath(path);
+  const full = paths.filter(isFull);
+  if (full.length === 0 || full.length === paths.length) return paths;
+  // Each full path stands for one short one, the longest that fits:
+  // "/shop/src/cart.js" is "src/cart.js", so a "cart.js" beside it is another file.
+  const longestFirst = paths
+    .filter((path) => !isFull(path))
+    .toSorted((left, right) => right.length - left.length);
+  const repeated = new Set(
+    full.map((path) => {
+      const whole = path.replaceAll("\\", "/");
+      return longestFirst.find((short) =>
+        whole.endsWith(`/${short.replaceAll("\\", "/").replace(/^(?:\.\/)+/u, "")}`),
+      );
+    }),
+  );
+  return paths.filter((path) => !repeated.has(path));
 }
 
 function changedFileStatKind(value: unknown): FileChangeStat["kind"] {

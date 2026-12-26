@@ -3497,6 +3497,134 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect("ends with a finished install when a check was still being saved", () =>
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make("opencode");
+          const instanceId = ProviderInstanceId.make("opencode");
+          const missing = {
+            instanceId,
+            driver,
+            status: "error",
+            enabled: true,
+            installed: false,
+            auth: { status: "unknown" },
+            checkedAt: "2026-04-14T00:00:00.000Z",
+            version: null,
+            models: [],
+            slashCommands: [],
+            skills: [],
+          } as const satisfies ServerProvider;
+          const found = {
+            ...missing,
+            status: "ready",
+            installed: true,
+            checkedAt: "2026-04-14T00:01:00.000Z",
+            version: "2.0.0",
+          } as const satisfies ServerProvider;
+          const releaseCheck = yield* Deferred.make<void>();
+          const checkBeingSaved = yield* Deferred.make<void>();
+          const releaseSave = yield* Deferred.make<void>();
+          const instance = {
+            instanceId,
+            driverKind: driver,
+            continuationIdentity: { driverKind: driver, continuationKey: "opencode:instance" },
+            displayName: undefined,
+            enabled: true,
+            snapshot: {
+              maintenanceCapabilities: makeManualOnlyProviderMaintenanceCapabilities({
+                provider: driver,
+                packageName: null,
+              }),
+              getSnapshot: Effect.succeed(missing),
+              refresh: Effect.succeed(found),
+              streamChanges: Stream.fromEffect(
+                Deferred.await(releaseCheck).pipe(Effect.as(found)),
+              ).pipe(Stream.concat(Stream.never)),
+              patchSnapshot: () => Effect.void,
+            },
+            adapter: {} as ProviderInstance["adapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          } satisfies ProviderInstance;
+          // Saving the check's result takes until the test lets it finish.
+          const slowSave = Layer.effect(
+            FileSystem.FileSystem,
+            Effect.gen(function* () {
+              const fileSystem = yield* FileSystem.FileSystem;
+              return {
+                ...fileSystem,
+                rename: (from: string, to: string) =>
+                  Effect.gen(function* () {
+                    if (yield* Deferred.isDone(releaseCheck)) {
+                      yield* Deferred.succeed(checkBeingSaved, undefined);
+                      yield* Deferred.await(releaseSave);
+                    }
+                    yield* fileSystem.rename(from, to);
+                  }),
+              };
+            }),
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistryLive.pipe(
+              Layer.provideMerge(
+                Layer.succeed(ProviderInstanceRegistry, {
+                  getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+                  listInstances: Effect.succeed([instance]),
+                  listUnavailable: Effect.succeed([]),
+                  streamChanges: Stream.empty,
+                  subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                    PubSub.subscribe(pubsub),
+                  ),
+                }),
+              ),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-publish-order-",
+                }),
+              ),
+              Layer.provideMerge(slowSave),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry;
+            const setState = (status: "running" | "succeeded") =>
+              registry.setProviderMaintenanceActionState({
+                instanceId,
+                action: "install",
+                state: {
+                  status,
+                  startedAt: "2026-04-14T00:00:30.000Z",
+                  finishedAt: status === "running" ? null : "2026-04-14T00:01:01.000Z",
+                  message: null,
+                  output: null,
+                },
+              });
+            yield* setState("running");
+            // The two things a client is told: what the check found, then the end
+            // of the install. Told in either order, neither may say "running" now.
+            const told = yield* registry.streamChanges.pipe(
+              Stream.map((providers) => providers[0]?.updateState?.status),
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Deferred.succeed(releaseCheck, undefined);
+            yield* Deferred.await(checkBeingSaved);
+            const finished = yield* setState("succeeded").pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Effect.yieldNow;
+            yield* Deferred.succeed(releaseSave, undefined);
+            yield* Fiber.join(finished);
+
+            assert.deepStrictEqual(Array.from(yield* Fiber.join(told)), ["succeeded", "succeeded"]);
+          }).pipe(Effect.provide(runtimeServices));
+        }),
+      );
+
       it.effect("returns the cached provider list when a manual refresh fails", () =>
         Effect.gen(function* () {
           const codexDriver = ProviderDriverKind.make("codex");
@@ -4609,6 +4737,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             }),
           ),
         ),
+      );
+
+      it.effect("waits for a slow computer to say whether Claude is signed in", () =>
+        Effect.gen(function* () {
+          const check = yield* checkClaudeProviderStatus(
+            defaultClaudeSettings,
+            claudeCapabilities({ tokenSource: "none" }),
+            {},
+          ).pipe(
+            Effect.provide(
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make((command) => {
+                  const { args } = command as unknown as { args: ReadonlyArray<string> };
+                  return args.includes("--version")
+                    ? Effect.succeed(mockHandle({ stdout: "2.1.289\n", stderr: "", code: 0 }))
+                    : Effect.succeed(
+                        mockHandle({
+                          stdout: JSON.stringify({ loggedIn: false }),
+                          stderr: "",
+                          code: 1,
+                        }),
+                      ).pipe(Effect.delay("12 seconds"));
+                }),
+              ),
+            ),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* TestClock.adjust("12 seconds");
+          assert.strictEqual((yield* Fiber.join(check)).auth.status, "unauthenticated");
+        }),
       );
 
       it.effect("returns ready when claude is installed and authenticated", () =>
