@@ -26,6 +26,7 @@ import {
   type ProjectId,
   type ProviderDriverKind,
   type ProviderInstanceId,
+  type ProviderSession,
   MAX_LIVE_SIDE_TURNS,
   RoomAgentBatchId,
   RoomAgentRequestId,
@@ -77,6 +78,7 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import {
   normalizeAgentName,
   type RoomAgentEntry,
+  type RoomAgentThread,
   resolveRoomAgent,
   roomAgentEntries,
   roomAgentEntryFor,
@@ -157,9 +159,16 @@ export function roomCheckoutCwd(
   );
 }
 
+type RoomSummary = RoomAgentThread &
+  Pick<
+    OrchestrationThread,
+    "projectId" | "effectiveCwd" | "worktreePath" | "session" | "sideTurn" | "sideTurns"
+  >;
+
 export interface RoomToolDeps {
   readonly engine: Pick<OrchestrationEngineShape, "dispatch" | "subscribeDomainEvents">;
   readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
+  readonly readThreadShell: (threadId: ThreadId) => Effect.Effect<RoomSummary | undefined>;
   readonly readProjectRoot: (projectId: ProjectId) => Effect.Effect<string | undefined>;
   readonly driverKindOf: (
     instanceId: ProviderInstanceId,
@@ -169,7 +178,9 @@ export interface RoomToolDeps {
    * session key): true attached, false asked for but not reachable, undefined
    * no runtime yet or started before the room.
    */
-  readonly roomToolsOf: (sessionKey: ThreadId) => Effect.Effect<boolean | undefined>;
+  readonly listSessions: () => Effect.Effect<
+    ReadonlyArray<Pick<ProviderSession, "threadId" | "roomTools">>
+  >;
   /** A model's name as the model picker shows it. */
   readonly modelNameOf: (selection: ModelSelection) => Effect.Effect<string>;
   /** Another open thread's title, for labelling messages that came from it. */
@@ -296,14 +307,14 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
 
   const refused = (detail: string) => ({ outcome: "refused" as const, detail });
 
-  const loadRoom = (scope: McpInvocationScope) =>
+  const loadRoom = <T extends RoomAgentThread>(read: Effect.Effect<T | undefined>) =>
     Effect.gen(function* () {
-      const thread = yield* deps.readThread(scope.threadId);
+      const thread = yield* read;
       if (thread === undefined) {
         return undefined;
       }
       const primaryModelName = yield* deps.modelNameOf(thread.modelSelection);
-      return { thread, entries: roomAgentEntries(thread, primaryModelName) } satisfies Room;
+      return { thread, entries: roomAgentEntries(thread, primaryModelName) };
     });
 
   const notAllowed = (tool: RoomToolName) =>
@@ -344,7 +355,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       if (!scope.roomTools.has("room_agents")) {
         return { ...refused(notAllowed("room_agents")), agents: [] } satisfies RoomAgentsResult;
       }
-      const room = yield* loadRoom(scope);
+      const room = yield* loadRoom(deps.readThreadShell(scope.threadId));
       if (room === undefined) {
         return { ...refused("This thread is gone."), agents: [] } satisfies RoomAgentsResult;
       }
@@ -355,15 +366,15 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
         (thread.session.activeTurnId !== null ||
           thread.session.status === "running" ||
           thread.session.status === "starting");
+      // Listing sessions polls every adapter and reconciles the live sessions.
+      const sessions = yield* deps.listSessions();
       const agents = yield* Effect.forEach(
         room.entries.filter((entry) => entry.present),
-        (entry) =>
-          Effect.all([
-            canAnswerOnTheSide(entry),
-            reviewAccess(entry),
-            deps.roomToolsOf(participantSessionKey(scope.threadId, entry.participantId)),
-          ]).pipe(
-            Effect.map(([canAnswer, review, roomTools]) => ({
+        (entry) => {
+          const key = participantSessionKey(scope.threadId, entry.participantId);
+          const roomTools = sessions.find((session) => session.threadId === key)?.roomTools;
+          return Effect.all([canAnswerOnTheSide(entry), reviewAccess(entry)]).pipe(
+            Effect.map(([canAnswer, review]) => ({
               key: entry.key,
               participantId: entry.participantId,
               name: entry.name,
@@ -385,7 +396,8 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
                     : ("next_turn" as const),
               you: entry.participantId === scope.participantId,
             })),
-          ),
+          );
+        },
       );
       return { outcome: "ok", agents } satisfies RoomAgentsResult;
     });
@@ -431,7 +443,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           before: null,
         } satisfies RoomHistoryResult;
       }
-      const room = yield* loadRoom(scope);
+      const room = yield* loadRoom(deps.readThread(scope.threadId));
       if (room === undefined) {
         return {
           ...refused("This thread is gone."),
@@ -475,7 +487,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       return { outcome: "ok", ...page } satisfies RoomHistoryResult;
     });
 
-  const checkoutOf = (thread: OrchestrationThread) =>
+  const checkoutOf = (thread: RoomSummary) =>
     Effect.gen(function* () {
       const projectRoot =
         thread.effectiveCwd === null && thread.worktreePath === null
@@ -500,7 +512,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       if (!scope.roomTools.has("room_diff")) {
         return refused(notAllowed("room_diff")) satisfies RoomDiffResult;
       }
-      const thread = yield* deps.readThread(scope.threadId);
+      const thread = yield* deps.readThreadShell(scope.threadId);
       const cwd = thread !== undefined ? yield* checkoutOf(thread) : undefined;
       if (cwd === undefined) {
         return refused("This room has no checkout to read.") satisfies RoomDiffResult;
@@ -543,7 +555,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       if (text.trim().length === 0) {
         return { refused: "Say what you want from the other agent." };
       }
-      const room = yield* loadRoom(scope);
+      const room = yield* loadRoom(deps.readThread(scope.threadId));
       if (room === undefined) {
         return { refused: "This thread is gone." };
       }
@@ -1348,7 +1360,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       if (mode === "off") {
         return { ...refused(INVITES_OFF), ...none };
       }
-      const room = yield* loadRoom(scope);
+      const room = yield* loadRoom(deps.readThreadShell(scope.threadId));
       if (room === undefined) {
         return { ...refused("This thread is gone."), ...none };
       }
@@ -1408,7 +1420,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
       if (mode === "off") {
         return refused(INVITES_OFF) satisfies RoomInviteResult;
       }
-      const room = yield* loadRoom(scope);
+      const room = yield* loadRoom(deps.readThread(scope.threadId));
       if (room === undefined) {
         return refused("This thread is gone.") satisfies RoomInviteResult;
       }
