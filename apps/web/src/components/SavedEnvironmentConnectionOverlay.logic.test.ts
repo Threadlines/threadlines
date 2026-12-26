@@ -20,6 +20,7 @@ function makeInput(
     hasConnectedThisLoad: false,
     msSinceDisconnect: 60_000,
     probe: null,
+    relayIssue: null,
     ...overrides,
   };
 }
@@ -167,6 +168,18 @@ describe("deriveSavedEnvironmentOverlayPhase", () => {
         makeInput({ msSinceDisconnect: 0, deviceProbe: deviceProbe({ limited: true }) }),
       ),
     ).toBe("daily-limit");
+    // Trying again clears the last probe, and the relay's refusal comes before the next.
+    expect(
+      deriveSavedEnvironmentOverlayPhase(
+        makeInput({ msSinceDisconnect: 0, deviceProbe: null, relayIssue: "limit" }),
+      ),
+    ).toBe("daily-limit");
+    // After midnight UTC the next probe lifts it, ahead of the next connection.
+    expect(
+      deriveSavedEnvironmentOverlayPhase(
+        makeInput({ deviceProbe: deviceProbe(), relayIssue: "limit" }),
+      ),
+    ).toBe("connecting");
     expect(
       deriveSavedEnvironmentOverlayPhase(
         makeInput({ msSinceDisconnect: 0, deviceProbe: deviceProbe({ relayBusy: true }) }),
@@ -275,22 +288,5 @@ describe("describeSavedEnvironmentOverlay", () => {
       showRetry: true,
       retryLabel: "Reconnect here",
     });
-  });
-
-  it("recommends Tailscale HTTPS instead of mixed-content Same network on https pages", () => {
-    const httpsCopy = describeSavedEnvironmentOverlay("daily-limit", {
-      label: "MacBook",
-      isRelay: true,
-      isHttpsPage: true,
-    });
-    expect(httpsCopy.description).toContain("Tailscale HTTPS");
-    expect(httpsCopy.description).not.toContain("Same network");
-
-    const httpCopy = describeSavedEnvironmentOverlay("daily-limit", {
-      label: "MacBook",
-      isRelay: true,
-      isHttpsPage: false,
-    });
-    expect(httpCopy.description).toContain("Same network");
   });
 });

@@ -76,16 +76,44 @@ const SEND_BUFFER_POLL_MS = 40;
 /** Cap on how long a graceful local close waits for queued outbound records to flush. */
 const GRACEFUL_CLOSE_FLUSH_TIMEOUT_MS = 2_000;
 
+const PRIVATE_IPV4_PATTERN = /^(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+$/u;
+
 /**
- * Direct routes a page can use: an https page can't open `ws://` (mixed
- * content), so phones on the hosted app only get Tailscale HTTPS routes. A
- * server passes its own `http:` and keeps every route.
+ * Whether a route is plain `ws://` to a private IPv4 address (RFC 1918), the
+ * one kind a browser lets an https page open once the user allows it. Names,
+ * public addresses and Tailscale's own range stay out. The computer sends the
+ * whole address, so the path is checked too: a route can't aim a request at
+ * something else on this device's network, such as a router's settings page.
+ */
+export function isLocalNetworkRoute(route: string): boolean {
+  try {
+    const { protocol, hostname, pathname } = new URL(route);
+    return (
+      protocol === "ws:" &&
+      PRIVATE_IPV4_PATTERN.test(hostname) &&
+      pathname.startsWith("/relay/direct/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Direct routes a page can use. An https page can't open `ws://` (mixed
+ * content), except to a private address once the user allowed local network
+ * access. A server passes its own `http:` and keeps every route.
  */
 export function usableDirectRoutes(
   routes: ReadonlyArray<string>,
   pageProtocol: string,
+  localNetworkAllowed = false,
 ): ReadonlyArray<string> {
-  return routes.filter((route) => pageProtocol !== "https:" || route.startsWith("wss:"));
+  return routes.filter(
+    (route) =>
+      pageProtocol !== "https:" ||
+      route.startsWith("wss:") ||
+      (localNetworkAllowed && isLocalNetworkRoute(route)),
+  );
 }
 
 /** A route closed before or during the handshake; keeps the far end's close code. */
@@ -376,8 +404,9 @@ export async function probeDirectRoutes(
   pageProtocol: string,
   signal?: AbortSignal,
   timeoutMs: number = DIRECT_ONLY_TIMEOUT_MS,
+  localNetworkAllowed = false,
 ): Promise<string | null> {
-  const routes = usableDirectRoutes(target.directRoutes, pageProtocol);
+  const routes = usableDirectRoutes(target.directRoutes, pageProtocol, localNetworkAllowed);
   const hostPublicKey = await decodePublicKey(target.hostPublicKey);
   if (routes.length === 0 || !hostPublicKey) return null;
   const keyPair = await loadStoredKeyPair(target.deviceKey);
@@ -458,6 +487,8 @@ export interface SecureChannelOptions {
   readonly resolveTarget: () => Promise<SecureRelayTarget>;
   /** The page's protocol (browsers), or `http:` on a server: see usableDirectRoutes. */
   readonly pageProtocol: string;
+  /** Read once the target is resolved, so an answer that arrives meanwhile counts. */
+  readonly localNetworkAllowed?: () => boolean;
   readonly handlers: SecureChannelHandlers;
   /** Override for the direct-route head-start before also dialing the relay (defaults to 250ms). */
   readonly directHeadStartMs?: number;
@@ -670,7 +701,11 @@ export class SecureChannel {
     const common = { keyPair, hostPublicKey, prologue };
 
     let link: Link | null = null;
-    const direct = usableDirectRoutes(target.directRoutes, this.options.pageProtocol);
+    const direct = usableDirectRoutes(
+      target.directRoutes,
+      this.options.pageProtocol,
+      this.options.localNetworkAllowed?.(),
+    );
     if (direct.length > 0 && target.relay) {
       try {
         link = await raceDirectAndRelay({

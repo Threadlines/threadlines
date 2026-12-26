@@ -23,6 +23,7 @@ export {
   addSavedEnvironment,
   bindThreadRowIntentPrewarm,
   connectDesktopSshEnvironment,
+  connectOnThisNetwork,
   disconnectSavedEnvironment,
   disconnectSavedEnvironmentByUser,
   ensureEnvironmentConnectionBootstrapped,

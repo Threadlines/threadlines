@@ -2,6 +2,8 @@ import { QueryClient } from "@tanstack/react-query";
 import { EnvironmentId } from "@threadlines/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { createMemoryStorage } from "../../lib/storage";
+
 const mockCreateEnvironmentConnection = vi.fn();
 const mockCreateWsRpcClient = vi.fn();
 const mockFetchRemoteSessionState = vi.fn();
@@ -23,6 +25,7 @@ interface CapturedTransport {
   readonly url: () => Promise<string>;
   readonly handlers: {
     readonly getRetryDelayMs: (normalMs: number) => number;
+    readonly onAttempt: () => void;
     readonly onOpen: () => void;
     readonly onError: (message: string) => void;
     readonly onRetryScheduled: (delayMs: number) => void;
@@ -811,6 +814,205 @@ describe("saved environment startup", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(transports).toHaveLength(1);
   });
+
+  const PRIVATE_ROUTE = "ws://192.168.1.20:3773/relay/direct/d";
+  const TAILSCALE_ROUTE = "wss://studio.example.ts.net/relay/direct/d";
+  const localRecord = {
+    ...relayRecord,
+    relay: { ...relayRecord.relay, directRoutes: [PRIVATE_ROUTE] },
+  };
+
+  /** An https page whose user tapped "Connect on this network" and hasn't answered the browser yet. */
+  async function openHttpsPage(records: ReadonlyArray<typeof localRecord>, opened = "visible") {
+    mockListSavedEnvironmentRecords.mockReturnValue(records);
+    mockGetSavedEnvironmentRecord.mockImplementation((environmentId: EnvironmentId) =>
+      records.find((record) => record.environmentId === environmentId),
+    );
+    mockReadSavedEnvironmentBearerToken.mockResolvedValue(
+      JSON.stringify({
+        v: 2,
+        deviceSecret: "test-secret",
+        deviceKey: { publicKey: "test-public", privateKey: "test-private" },
+      }),
+    );
+    const access = Object.assign(new EventTarget(), { state: "prompt" });
+    vi.stubGlobal("location", { protocol: "https:" });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      userAgentData: { brands: [{ brand: "Chromium" }] },
+      permissions: { query: async () => access },
+    });
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    vi.stubGlobal("window", new EventTarget());
+    const browserPage = Object.assign(new EventTarget(), { visibilityState: opened });
+    vi.stubGlobal("document", browserPage);
+    (await import("../../localNetworkAccess")).chooseLocalNetwork();
+    return {
+      showAs: (visibilityState: string) => {
+        if (browserPage.visibilityState === visibilityState) return;
+        browserPage.visibilityState = visibilityState;
+        browserPage.dispatchEvent(new Event("visibilitychange"));
+      },
+      allow: () => {
+        access.state = "granted";
+        access.dispatchEvent(new Event("change"));
+      },
+    };
+  }
+
+  /** Two computers with these routes: one connected over the relay, one held at its daily limit. */
+  async function startOnRelayAndHeld(routes: string[], opened?: string) {
+    const held = { ...localRecord, relay: { ...localRecord.relay, directRoutes: routes } };
+    const onRelay = { ...held, environmentId: EnvironmentId.make("env-on-relay") };
+    const browserPage = await openHttpsPage([onRelay, held], opened);
+    // Its server reports the route, which starts the regular checks for one.
+    savedEnvironmentRuntimeById[onRelay.environmentId] = { route: "relay" };
+    mockCreateWsRpcClient.mockImplementation(() => ({
+      ...createClient(),
+      relay: { directRoutes: async () => ({ routes }) },
+    }));
+    const probeDirectRoutes = vi.fn(async (): Promise<string | null> => PRIVATE_ROUTE);
+    vi.doMock("../../rpc/secureRelaySocket", async (importActual) => ({
+      ...(await importActual<typeof import("../../rpc/secureRelaySocket")>()),
+      probeDirectRoutes,
+    }));
+    const { localNetworkAccessKnown } = await import("../../localNetworkAccess");
+    const { startEnvironmentConnectionService, readEnvironmentConnection } =
+      await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await localNetworkAccessKnown();
+    await vi.advanceTimersByTimeAsync(600);
+    const { handlers } = transports.at(-1)!;
+    handlers.onClose?.({ code: 4004, reason: "Limit." }, { intentional: false });
+    Object.assign(savedEnvironmentRuntimeById[onRelay.environmentId]!, {
+      connectionState: "connected",
+    });
+    const connection = readEnvironmentConnection(onRelay.environmentId)!;
+    vi.mocked(connection.reconnect).mockClear();
+    return {
+      browserPage,
+      probeDirectRoutes,
+      connection,
+      heldIssue: () => savedEnvironmentRuntimeById[held.environmentId]?.relayIssue,
+      stop: () => {
+        stop();
+        vi.doUnmock("../../rpc/secureRelaySocket");
+      },
+    };
+  }
+
+  // The browser's own settings can cover the page while the user allows access.
+  it.each([
+    ["with the page in view", "visible", "visible"],
+    ["while the page is hidden", "visible", "hidden"],
+    ["on a page that opened hidden", "hidden", "hidden"],
+  ])("uses private routes once access is allowed %s", async (_name, opened, seen) => {
+    const { browserPage, probeDirectRoutes, connection, heldIssue, stop } =
+      await startOnRelayAndHeld([PRIVATE_ROUTE], opened);
+
+    // Not allowed yet: the checks for a direct route leave the private address alone.
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(probeDirectRoutes).not.toHaveBeenCalled();
+    expect(heldIssue()).toBe("limit");
+
+    browserPage.showAs(seen);
+    browserPage.allow();
+    browserPage.showAs("visible");
+    await vi.advanceTimersByTimeAsync(600);
+    expect(heldIssue()).toBeNull();
+    expect(connection.reconnect).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it("checks private routes as soon as a check that began before access was allowed ends", async () => {
+    const { browserPage, probeDirectRoutes, connection, heldIssue, stop } =
+      await startOnRelayAndHeld([TAILSCALE_ROUTE, PRIVATE_ROUTE]);
+    const unanswered: Array<(route: null) => void> = [];
+    probeDirectRoutes.mockImplementation(() => new Promise((end) => unanswered.push(end)));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(unanswered).toHaveLength(2);
+    probeDirectRoutes.mockResolvedValue(PRIVATE_ROUTE);
+
+    browserPage.allow();
+    for (const end of unanswered) end(null);
+    await vi.advanceTimersByTimeAsync(600);
+
+    expect(heldIssue()).toBeNull();
+    expect(connection.reconnect).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  // What a first attempt was doing when the user allowed access, and the computer's route.
+  it.each<[string, string, (attempt: (typeof transports)[number]["handlers"]) => void]>([
+    ["while it dials", PRIVATE_ROUTE, (attempt) => attempt.onAttempt()],
+    ["while it dials", TAILSCALE_ROUTE, (attempt) => attempt.onAttempt()],
+    ["between its tries", PRIVATE_ROUTE, (attempt) => attempt.onError("Not answered.")],
+    ["while it loads over the relay", PRIVATE_ROUTE, (attempt) => attempt.onOpen()],
+  ])("starts an attempt over when access is allowed %s, for %s", async (_name, route, reach) => {
+    const relay = { ...localRecord.relay, directRoutes: [route] };
+    const browserPage = await openHttpsPage([{ ...localRecord, relay }]);
+    // The computer never answers, so each attempt stays under way.
+    const client = createClient();
+    client.server.getConfig.mockReturnValue(new Promise(() => undefined));
+    mockCreateWsRpcClient.mockReturnValue(client);
+    const createConnection = mockCreateEnvironmentConnection.getMockImplementation()!;
+    const attempts: Array<{ dispose: ReturnType<typeof vi.fn> }> = [];
+    mockCreateEnvironmentConnection.mockImplementation((input) => {
+      const connection = createConnection({ ...input, onConfigEvent: undefined });
+      if (input.kind === "saved") attempts.push(connection);
+      return connection;
+    });
+    const { localNetworkAccessKnown } = await import("../../localNetworkAccess");
+    const { startEnvironmentConnectionService, readEnvironmentConnection } =
+      await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await localNetworkAccessKnown();
+    await vi.advanceTimersByTimeAsync(600);
+    reach(transports.at(-1)!.handlers);
+    expect(readEnvironmentConnection(localRecord.environmentId)).toBeNull();
+    expect(attempts).toHaveLength(1);
+
+    browserPage.allow();
+    await vi.advanceTimersByTimeAsync(600);
+
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]!.dispose).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  // A live session that lost its socket: what it's doing, the page, and how many minutes it has
+  // tried, when the user allows access. After 15 a page's return alone no longer reconnects it.
+  it.each([
+    ["while it dials again", "connecting", "visible", 0],
+    ["while it dials at the user's request", "connecting", "visible", null],
+    ["on a hidden page, between its attempts", "disconnected", "hidden", 20],
+  ])(
+    "reconnects a session once and in place when allowed %s",
+    async (_name, state, seen, tried) => {
+      const browserPage = await openHttpsPage([localRecord]);
+      mockCreateWsRpcClient.mockReturnValue({ ...createClient(), isHeartbeatFresh: () => false });
+      const { localNetworkAccessKnown } = await import("../../localNetworkAccess");
+      const { startEnvironmentConnectionService, readEnvironmentConnection } =
+        await import("./service");
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await localNetworkAccessKnown();
+      await vi.advanceTimersByTimeAsync(600);
+      const connection = readEnvironmentConnection(localRecord.environmentId)!;
+      Object.assign(savedEnvironmentRuntimeById[localRecord.environmentId]!, {
+        connectionState: state,
+        retryStartedAtMs: tried === null ? null : Date.now() - tried * 60_000,
+      });
+
+      browserPage.showAs(seen);
+      browserPage.allow();
+      browserPage.showAs("visible");
+      await vi.advanceTimersByTimeAsync(600);
+
+      expect(connection.reconnect).toHaveBeenCalledOnce();
+      expect(connection.dispose).not.toHaveBeenCalled();
+      stop();
+    },
+  );
 
   it("leaves a computer that refuses the saved sign-in for the user", async () => {
     mockFetchRemoteSessionState.mockRejectedValueOnce(REFUSED);
