@@ -311,6 +311,8 @@ export interface WsRpcClient {
     readonly refs: RpcUnaryMethod<typeof WS_METHODS.ciRefs>;
     readonly dispatch: RpcUnaryMethod<typeof WS_METHODS.ciDispatch>;
     readonly runAction: RpcUnaryMethod<typeof WS_METHODS.ciRunAction>;
+    readonly insights: RpcUnaryMethod<typeof WS_METHODS.ciInsights>;
+    readonly insightJobs: RpcUnaryMethod<typeof WS_METHODS.ciInsightJobs>;
     readonly subscribeAlerts: RpcStreamMethod<typeof WS_METHODS.ciSubscribeAlerts>;
     readonly updateAlerts: RpcUnaryMethod<typeof WS_METHODS.ciUpdateAlerts>;
   };
@@ -1272,6 +1274,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       refs: (input) => transport.request((client) => client[WS_METHODS.ciRefs](input)),
       dispatch: (input) => transport.request((client) => client[WS_METHODS.ciDispatch](input)),
       runAction: (input) => transport.request((client) => client[WS_METHODS.ciRunAction](input)),
+      insights: (input) =>
+        transport.request((client) => client[WS_METHODS.ciInsights](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
+      insightJobs: (input) =>
+        transport.request((client) => client[WS_METHODS.ciInsightJobs](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
       subscribeAlerts: (listener, options) =>
         transport.subscribe(
           (client) => client[WS_METHODS.ciSubscribeAlerts]({ allHosts: true }),

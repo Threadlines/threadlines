@@ -219,6 +219,7 @@ import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
+import { CiInsights } from "./ci/CiInsights.ts";
 import { CiService } from "./ci/CiService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
@@ -1167,6 +1168,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(IssueService)({}),
           Layer.mock(CiService)({}),
           Layer.mock(CiFailureAlerts)({}),
+          Layer.mock(CiInsights)({}),
           Layer.mock(StorageInsights)({}),
           PullRequestObservations.layer,
         ),

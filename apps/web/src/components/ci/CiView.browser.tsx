@@ -2,6 +2,10 @@ import "../../index.css";
 
 import {
   CiServiceError,
+  type CiInsightJobsInput,
+  type CiInsightLine,
+  type CiInsightNumbers,
+  type CiInsightsInput,
   type CiRefsInput,
   type CiRun,
   type CiRunInput,
@@ -316,6 +320,210 @@ describe("CiView", () => {
     await expect
       .element(page.getByTestId("ci-notice"))
       .toMatchTextContent("Couldn't load docs: GitHub Actions is turned off here.");
+  });
+
+  describe("with a second project that is slow to answer", () => {
+    const answerFor = (repository: string) => ({
+      access: ACCESS,
+      runs: [makeRun({ title: `A run in ${repository}` })],
+      hasMore: false,
+      readAt: ago(0),
+    });
+    let answerSlow = () => {};
+    const renderSlow = async () => {
+      const slow = new Promise<void>((resolve) => (answerSlow = resolve));
+      const ci = makeCiApi({
+        repositories: vi.fn(async () => ({
+          repositories: ["app", "docs"].map((name) => ({
+            projectId: PROJECT_ID,
+            projectTitle: name,
+            provider: "github" as const,
+            host: "github.com",
+            repository: `acme/${name}`,
+          })),
+        })),
+        runs: vi.fn(async ({ repository }: CiRunsInput) => {
+          if (repository === "acme/docs") await slow;
+          return answerFor(repository);
+        }),
+      });
+      rendered = await renderCiView(ci);
+      await expect.element(page.getByRole("combobox", { name: "Project" })).toBeVisible();
+      await vi.waitFor(() => expect(ci.runs).toHaveBeenCalledTimes(4));
+    };
+
+    it("puts both on the page at once, so no row moves", async () => {
+      await renderSlow();
+      expect(page.getByTestId("ci-run-row").all()).toHaveLength(0);
+      const counts = new Set<number>();
+      const observer = new MutationObserver(() =>
+        counts.add(document.querySelectorAll('[data-testid="ci-run-row"]').length),
+      );
+      observer.observe(document.body, { childList: true, subtree: true });
+      answerSlow();
+      await expect.element(page.getByText("A run in acme/docs").first()).toBeVisible();
+      observer.disconnect();
+      expect([...counts].filter((count) => count > 0)).toEqual([2]);
+    });
+
+    it("stops waiting for it after five seconds", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      await renderSlow();
+      expect(page.getByTestId("ci-run-row").all()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect.element(page.getByText("A run in acme/app").first()).toBeVisible();
+      answerSlow();
+      await expect.element(page.getByText("A run in acme/docs").first()).toBeVisible();
+    });
+  });
+
+  it("keeps the rows of a first visit while the workflows' past comes in", async () => {
+    const steps = ["all", "main", "history"].map(() => {
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      return { answer, answered };
+    });
+    const ci = makeCiApi({
+      runs: vi.fn(async ({ filter, workflowId }: CiRunsInput) => {
+        await steps[workflowId ? 2 : filter === "main" ? 1 : 0]!.answered;
+        return { access: ACCESS, runs: [makeRun()], hasMore: false, readAt: ago(0) };
+      }),
+    });
+    const counts: number[] = [];
+    const observer = new MutationObserver(() =>
+      counts.push(document.querySelectorAll('[data-testid="ci-run-row"]').length),
+    );
+    observer.observe(document.body, { childList: true, subtree: true });
+    rendered = await renderCiView(ci);
+    for (const [index, step] of steps.entries()) {
+      await vi.waitFor(() => expect(ci.runs).toHaveBeenCalledTimes(index === 2 ? 3 : 2));
+      step.answer();
+      // Each answer is drawn before the next one comes.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    await expect.element(page.getByTestId("ci-run-row")).toBeVisible();
+    observer.disconnect();
+    expect(counts.slice(counts.findIndex((count) => count > 0))).not.toContain(0);
+  });
+
+  it("shows how long workflows take from what is kept, then opens the latest run that failed", async () => {
+    const MINUTE = 60_000;
+    const numbers: CiInsightNumbers = {
+      runs: 40,
+      passed: 38,
+      passedOnRerun: 2,
+      failed: 2,
+      typicalMs: 6 * MINUTE + 26_000,
+      slowMs: 10 * MINUTE,
+    };
+    const line = (overrides: Partial<CiInsightLine>): CiInsightLine => ({
+      id: "10/pull-request",
+      name: "CI",
+      kind: "pull-request",
+      week: { ...numbers, runs: 9, typicalMs: 5 * MINUTE },
+      month: numbers,
+      previousWeek: null,
+      previousMonth: { ...numbers, typicalMs: 7 * MINUTE + 26_000 },
+      days: [],
+      ...overrides,
+    });
+    const answer = {
+      lines: [
+        line({}),
+        line({ id: "11/main", name: "Release", kind: "main", month: { ...numbers, typicalMs: 1 } }),
+      ],
+      since: ago(61 * 86_400),
+      reading: "done" as const,
+      countsReruns: true,
+      hasJobs: true,
+      readAt: ago(0),
+    };
+    let answerFresh = () => {};
+    const fresh = new Promise<void>((resolve) => (answerFresh = resolve));
+    const ci = makeCiApi({
+      insights: vi.fn(async ({ storedOnly }: CiInsightsInput) => {
+        if (storedOnly) return answer;
+        await fresh;
+        return {
+          ...answer,
+          lines: [line({ month: { ...numbers, runs: 41 } }), answer.lines[1]!],
+        };
+      }),
+      insightJobs: vi.fn(async ({ line: id }: CiInsightJobsInput) => ({
+        passedRuns: 8,
+        waitMs: 7_000,
+        jobs: [
+          { name: id === "11/main" ? "Publish" : "Browser Test", parts: 3, typicalMs: 163_000 },
+        ],
+        failedRuns: 4,
+        countsReruns: true,
+        neverStarted: 0,
+        failing: [{ job: "Unit Test", step: "Test", runs: 3, runId: "77" }],
+      })),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("tab", { name: "Insights" }));
+
+    // The kept numbers, while the new runs are still being read.
+    const lines = page.getByTestId("ci-insight-line");
+    await expect.element(lines.first()).toMatchTextContent(/40 runs.*6m 26s.*90%/u);
+    const detail = page.getByTestId("ci-insight-detail");
+    await expect.element(detail).toMatchTextContent("1m faster than the 30 days before");
+    answerFresh();
+    await expect.element(lines.first()).toMatchTextContent("41 runs");
+
+    await userEvent.click(page.getByText("7 days", { exact: true }));
+    await expect.element(lines.first()).toMatchTextContent(/9 runs.*5m/u);
+
+    await userEvent.click(lines.nth(1));
+    await expect.element(detail.getByText("Publish")).toBeVisible();
+    await userEvent.click(page.getByTestId("ci-insight-failing"));
+    await vi.waitFor(() =>
+      expect(ci.run).toHaveBeenCalledWith(expect.objectContaining({ runId: "77" })),
+    );
+  });
+
+  it("shows no kept numbers to an account that may not read the repository", async () => {
+    const numbers = { runs: 40, passed: 38, passedOnRerun: 2, failed: 2, typicalMs: 1, slowMs: 1 };
+    let refuse = () => {};
+    const refused = new Promise<void>((resolve) => (refuse = resolve));
+    const ci = makeCiApi({
+      insights: vi.fn(async ({ storedOnly }: CiInsightsInput) => {
+        if (!storedOnly) {
+          await refused;
+          throw new CiServiceError({
+            operation: "insights",
+            detail: "You can't see this repository.",
+            reason: "forbidden",
+          });
+        }
+        return {
+          lines: [
+            {
+              id: "10/main",
+              name: "CI",
+              kind: "main" as const,
+              week: numbers,
+              month: numbers,
+              previousWeek: null,
+              previousMonth: null,
+              days: [],
+            },
+          ],
+          since: ago(61 * 86_400),
+          reading: "done" as const,
+          countsReruns: true,
+          hasJobs: false,
+          readAt: ago(0),
+        };
+      }),
+    });
+    rendered = await renderCiView(ci);
+    await userEvent.click(page.getByRole("tab", { name: "Insights" }));
+    await expect.element(page.getByTestId("ci-insight-line")).toBeVisible();
+    refuse();
+    await expect.element(page.getByText("You can't see this repository.")).toBeVisible();
+    expect(page.getByTestId("ci-insight-line").all()).toHaveLength(0);
   });
 
   it("drafts a failed run for an agent and sends nothing", async () => {

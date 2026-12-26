@@ -44,6 +44,10 @@ import {
   CiClientInput,
   CiDispatchInput,
   CiDispatchResult,
+  CiInsightJobsInput,
+  CiInsightJobsResult,
+  CiInsightsInput,
+  CiInsightsResult,
   CiJobLog,
   CiJobLogInput,
   CiRepositoriesResult,
@@ -847,6 +851,8 @@ export const WS_METHODS = {
   ciRefs: "ci.refs",
   ciDispatch: "ci.dispatch",
   ciRunAction: "ci.runAction",
+  ciInsights: "ci.insights",
+  ciInsightJobs: "ci.insightJobs",
   ciSubscribeAlerts: "ci.subscribeAlerts",
   ciUpdateAlerts: "ci.updateAlerts",
 
@@ -2337,6 +2343,18 @@ export const WsCiDispatchRpc = Rpc.make(WS_METHODS.ciDispatch, {
 export const WsCiRunActionRpc = Rpc.make(WS_METHODS.ciRunAction, {
   payload: CiRunActionInput,
   success: Schema.Void,
+  error: CiServiceError,
+});
+
+export const WsCiInsightsRpc = Rpc.make(WS_METHODS.ciInsights, {
+  payload: CiInsightsInput,
+  success: CiInsightsResult,
+  error: CiServiceError,
+});
+
+export const WsCiInsightJobsRpc = Rpc.make(WS_METHODS.ciInsightJobs, {
+  payload: CiInsightJobsInput,
+  success: CiInsightJobsResult,
   error: CiServiceError,
 });
 
@@ -4258,6 +4276,8 @@ export const WsCiRpcGroup = RpcGroup.make(
   WsCiRefsRpc,
   WsCiDispatchRpc,
   WsCiRunActionRpc,
+  WsCiInsightsRpc,
+  WsCiInsightJobsRpc,
   WsCiSubscribeAlertsRpc,
   WsCiUpdateAlertsRpc,
 );
