@@ -12,6 +12,10 @@
  * `(size, mtime)`; warm scans only reparse files that changed. A database is
  * queried for the window on every scan.
  *
+ * A chat that moved here from another computer brought its session along. What
+ * was spent there still counts there, so it is left out here
+ * (`UsageCarriedSessions`).
+ *
  * Cost figures are API list-price equivalents, never billed spend. Subscription
  * plans bill on their own terms and the transcripts carry no invoice.
  *
@@ -84,6 +88,7 @@ import {
   hourStartOf,
   UsageAggregator,
 } from "./usageAggregation.ts";
+import { findCarriedUsage, UsageCarriedSessions, type UsageFile } from "./UsageCarriedSessions.ts";
 import { USAGE_LEDGER_PROVIDERS, usageLedgerDir } from "./usageLedger.ts";
 import { readOpenCodeUsage } from "./usageOpenCode.ts";
 import { UsageProjects } from "./UsageProjects.ts";
@@ -105,6 +110,7 @@ import {
   listTranscriptFiles,
   readDirectoryVolumeId,
   readTranscriptRecords,
+  type TranscriptFile,
   type UsageFileFormat,
 } from "./usageTranscriptReader.ts";
 import type { UsageRecord } from "./usageTranscripts.ts";
@@ -243,6 +249,7 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettingsService;
   const httpClient = yield* HttpClient.HttpClient;
   const usageProjects = yield* UsageProjects;
+  const carriedSessions = yield* UsageCarriedSessions;
   const serviceScope = yield* Scope.Scope;
 
   const fileCache: ScanCache = new Map();
@@ -638,6 +645,16 @@ export const make = Effect.gen(function* () {
       return records;
     });
 
+  const listSourceFiles = (
+    source: Extract<UsageScanSource, { readonly kind: "files" }>,
+    sinceMs: number,
+  ): Effect.Effect<readonly TranscriptFile[]> =>
+    Effect.promise(() =>
+      source.format === "cursorRuns"
+        ? listCursorSdkRunFiles(source.dir, sinceMs)
+        : listTranscriptFiles(source.dir, sinceMs, source.fileName),
+    );
+
   interface InFlightSummaryRead {
     readonly deferred: Deferred.Deferred<UsageSummary, UsageReadError>;
     fiber: Fiber.Fiber<void, never> | null;
@@ -702,6 +719,38 @@ export const make = Effect.gen(function* () {
       byFolder: input.includeProjects === true,
     });
 
+    // Usage that came with a chat from another computer counts there. Which
+    // records those are takes every file of the chat's agent, before any counts.
+    const carried = yield* carriedSessions
+      .landedSince(windowStartMs)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not tell moved chats' usage apart", { cause }).pipe(
+            Effect.as([]),
+          ),
+        ),
+      );
+    const carriedProviders = new Set(carried.map(({ provider }) => provider));
+    const listedFiles = new Map<UsageScanSource, readonly TranscriptFile[]>();
+    const filesOfCarried: UsageFile[] = [];
+    for (const source of scanSources) {
+      const { provider } = source;
+      if (source.kind !== "files" || !carriedProviders.has(provider)) continue;
+      const files = yield* listSourceFiles(source, windowStartMs);
+      listedFiles.set(source, files);
+      for (const file of files) {
+        const records = yield* readFileRecords(
+          file.path,
+          file.size,
+          file.mtimeMs,
+          provider,
+          source.format,
+        );
+        filesOfCarried.push({ ...file, provider, records });
+      }
+    }
+    const isCarried = findCarriedUsage(filesOfCarried, carried);
+
     const sources: UsageSource[] = [];
     const livePaths = new Set<string>();
     const walkedRoots: string[] = [];
@@ -756,15 +805,9 @@ export const make = Effect.gen(function* () {
 
       walkedRoots.push(dir);
       const fileFormat = source.kind === "files" ? source.format : undefined;
-      const files = yield* Effect.promise(() =>
-        fileFormat === "cursorRuns"
-          ? listCursorSdkRunFiles(dir, windowStartMs)
-          : listTranscriptFiles(
-              dir,
-              windowStartMs,
-              source.kind === "files" ? source.fileName : undefined,
-            ),
-      );
+      const files =
+        listedFiles.get(source) ??
+        (source.kind === "files" ? yield* listSourceFiles(source, windowStartMs) : []);
       let scannedFiles = 0;
       let skippedFiles = 0;
       // Distinct per directory. Buckets carry per-cell session counts, but a
@@ -788,6 +831,7 @@ export const make = Effect.gen(function* () {
         }
         scannedFiles += 1;
         for (const record of records) {
+          if (isCarried(file.path, record)) continue;
           // Only sessions that contributed in-window count: the mtime slack
           // admits boundary files whose records fall outside the range.
           if (aggregator.add(record, sourceIndex) && record.sessionId.length > 0) {

@@ -41,6 +41,8 @@ export interface TranscriptFile {
   readonly mtimeMs: number;
   readonly ino?: number;
   readonly ctimeMs?: number;
+  /** When the file was made. Not every disk keeps it. */
+  readonly birthtimeMs?: number;
 }
 
 const STAT_CONCURRENCY = 16;
@@ -113,6 +115,7 @@ export async function listTranscriptFiles(
             size: stats.size,
             mtimeMs: stats.mtimeMs,
             ino: stats.ino,
+            birthtimeMs: stats.birthtimeMs,
           });
         }
       } catch (error) {
