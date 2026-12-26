@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 
 import {
   makePackageManagedProviderMaintenanceResolver,
+  makeUnixNativeInstaller,
   makeWindowsNativeInstaller,
   normalizeCommandPath,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -157,13 +158,12 @@ function makeClaudeMaintenanceResolver(channel: ClaudeUpdateChannel) {
   const encodedUpdate = Buffer.from(claudeWindowsNativeUpdateScript(channel), "utf16le").toString(
     "base64",
   );
-  const unixInstall = `curl -fsSL https://claude.ai/install.sh | bash -s ${channel}`;
-  const unixInstaller = {
-    executable: "bash",
-    args: ["-c", unixInstall],
+  const unixInstaller = makeUnixNativeInstaller({
+    url: "https://claude.ai/install.sh",
+    shell: "bash",
+    shellArgs: `-s ${channel}`,
     lockKey: "claude-native",
-    displayCommand: unixInstall,
-  };
+  });
   // Downloads and swaps in the release itself, without running the old one.
   const windowsUpdate = {
     executable: "powershell.exe",
@@ -181,6 +181,7 @@ function makeClaudeMaintenanceResolver(channel: ClaudeUpdateChannel) {
         lockKey: "claude-native-verified-win32",
       }),
     },
+    installWithoutNpm: { darwin: unixInstaller, linux: unixInstaller },
     // For a Claude that cannot start, which `claude update` needs: Anthropic's
     // installer on macOS and Linux, the verified download on Windows. Both
     // stay on this install's channel.

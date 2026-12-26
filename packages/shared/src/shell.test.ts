@@ -380,6 +380,21 @@ describe("resolveCommandPath", () => {
     }
   });
 
+  it("passes over a Mac's own git until Apple's developer tools are installed", () => {
+    const git = (path: string, installed: boolean, command = "git") =>
+      resolveCommandPath(command, {
+        platform: "darwin",
+        env: { PATH: path },
+        fileSystem: { isFile: () => true, canAccess: () => true },
+        appleDeveloperToolsInstalled: () => installed,
+      });
+    expect(git("/usr/bin", true)).toBe("/usr/bin/git");
+    expect(git("/usr/bin", false)).toBeNull();
+    expect(git("/usr/bin", false, "/usr/bin/git")).toBeNull();
+    expect(git("/usr/bin:/opt/homebrew/bin", false)).toBe("/opt/homebrew/bin/git");
+    expect(git("/usr/bin", false, "ssh")).toBe("/usr/bin/ssh");
+  });
+
   it("skips fallback access check when stat fails with ENOENT on Windows", () => {
     let canAccessCalls = 0;
     const resolved = resolveCommandPath("missing-tool", {

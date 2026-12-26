@@ -286,11 +286,33 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   // Git and Jujutsu started directly (not through a shell) honor their custom
   // binary path settings and reject invalid relative/wrong-OS paths before spawn.
   const gitEnv = { ...process.env, ...input.env };
+  const toSpawnError = (cause: unknown) =>
+    new ProcessSpawnError({
+      command: input.command,
+      args: input.args,
+      cwd: input.cwd,
+      cause,
+    });
+  const gitLaunch =
+    input.command === "git" && !input.shell
+      ? yield* readGitBinaryPath.pipe(
+          Effect.flatMap((path) => resolveGitLaunch(input.args, gitEnv, path)),
+          Effect.mapError(toSpawnError),
+        )
+      : null;
+  if (gitLaunch?.notSetUp !== undefined) {
+    return {
+      stdout: "",
+      stderr: gitLaunch.notSetUp,
+      code: ChildProcessSpawner.ExitCode(1),
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    } satisfies ProcessRunOutput;
+  }
   const child = yield* Effect.gen(function* () {
-    if (input.command === "git" && !input.shell) {
-      const gitBinaryPath = yield* readGitBinaryPath;
-      const launch = yield* resolveGitLaunch(input.args, gitEnv, gitBinaryPath);
-      return yield* spawnGitWithFallback(launch, gitEnv, spawn);
+    if (gitLaunch !== null) {
+      return yield* spawnGitWithFallback(gitLaunch, gitEnv, spawn);
     }
     if (input.command === "jj" && !input.shell) {
       const jjBinaryPath = yield* readJjBinaryPath;
@@ -311,17 +333,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       }
     }
     return yield* spawn(null);
-  }).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProcessSpawnError({
-          command: input.command,
-          args: input.args,
-          cwd: input.cwd,
-          cause,
-        }),
-    ),
-  );
+  }).pipe(Effect.mapError(toSpawnError));
 
   const writeStdin =
     input.stdin === undefined

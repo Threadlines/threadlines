@@ -89,6 +89,7 @@ import {
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makePackageManagedProviderMaintenanceResolver,
+  makeUnixNativeInstaller,
   makeWindowsNativeInstaller,
   normalizeCommandPath,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -489,11 +490,19 @@ const WINDOWS_NATIVE_INSTALL = makeWindowsNativeInstaller({
   lockKey: "codex-native-win32",
   environmentPatch: { CODEX_NON_INTERACTIVE: "1" },
 });
-const UPDATE = makePackageManagedProviderMaintenanceResolver({
+const UNIX_NATIVE_INSTALL = makeUnixNativeInstaller({
+  url: "https://chatgpt.com/codex/install.sh",
+  shell: "sh",
+  lockKey: "codex-native",
+  environmentPatch: { CODEX_NON_INTERACTIVE: "1" },
+});
+export const CODEX_MAINTENANCE_RESOLVER = makePackageManagedProviderMaintenanceResolver({
   provider: DRIVER_KIND,
   npmPackageName: "@openai/codex",
   homebrewFormula: "codex",
   nativeInstall: { win32: WINDOWS_NATIVE_INSTALL },
+  installWithoutNpm: { darwin: UNIX_NATIVE_INSTALL, linux: UNIX_NATIVE_INSTALL },
+  nativeRepair: { darwin: UNIX_NATIVE_INSTALL, linux: UNIX_NATIVE_INSTALL },
   nativeUpdate: {
     ...WINDOWS_NATIVE_INSTALL,
     isCommandPath: (commandPath) => {
@@ -503,7 +512,8 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
         normalized.includes("/packages/standalone/")
       );
     },
-    unsupportedOneClickPlatforms: ["darwin", "linux"],
+    // Running the installer again is how a standalone Codex updates.
+    platformUpdateOverrides: { darwin: UNIX_NATIVE_INSTALL, linux: UNIX_NATIVE_INSTALL },
   },
 });
 
@@ -587,10 +597,13 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         enabled,
         homePath: homeLayout.effectiveHomePath ?? "",
       } satisfies CodexSettings;
-      let maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnv,
-      });
+      let maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+        CODEX_MAINTENANCE_RESOLVER,
+        {
+          binaryPath: effectiveConfig.binaryPath,
+          env: processEnv,
+        },
+      );
 
       // `makeCodexAdapter` and `makeCodexTextGeneration` have `never` error
       // channels at construction time — their failure modes are all on the
@@ -750,10 +763,13 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         },
         getSettings: Effect.gen(function* () {
           refreshProviderInstanceEnvironment(environment, processEnv, baseEnvironment());
-          maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
-            binaryPath: effectiveConfig.binaryPath,
-            env: processEnv,
-          }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+          maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+            CODEX_MAINTENANCE_RESOLVER,
+            {
+              binaryPath: effectiveConfig.binaryPath,
+              env: processEnv,
+            },
+          ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
           return effectiveConfig;
         }),
         streamSettings: Stream.never,

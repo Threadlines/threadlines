@@ -85,6 +85,7 @@ import { CHECKPOINT_REFS_PREFIX, LEGACY_CHECKPOINT_REFS_PREFIX } from "./checkpo
 import { batchCheckGitObjects, batchReadGitObjects } from "./gitBatchReader.ts";
 import type { GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
+import { GIT_NOT_SET_UP_ON_MAC, GIT_SETUP_OPENED_ON_MAC } from "./gitLaunch.ts";
 import * as GitVcsDriverCore from "./GitVcsDriverCore.ts";
 import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
@@ -1396,7 +1397,36 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     gitCommand(vcsProcess, "GitVcsDriver.initRepository", input.cwd, ["init"], {
       timeoutMs: 10_000,
       maxOutputBytes: 64 * 1024,
-    }).pipe(Effect.asVoid);
+    }).pipe(
+      Effect.asVoid,
+      Effect.catchTag("VcsProcessExitError", (error) =>
+        input.offerGitSetup === true && error.detail === GIT_NOT_SET_UP_ON_MAC
+          ? vcsProcess
+              .run({
+                operation: error.operation,
+                command: "/usr/bin/xcode-select",
+                args: ["--install"],
+                cwd: input.cwd,
+                timeoutMs: 10_000,
+              })
+              .pipe(
+                Effect.matchEffect({
+                  onFailure: () => Effect.fail(error),
+                  onSuccess: () =>
+                    Effect.fail(
+                      new VcsProcessExitError({
+                        operation: error.operation,
+                        command: error.command,
+                        cwd: error.cwd,
+                        exitCode: error.exitCode,
+                        detail: GIT_SETUP_OPENED_ON_MAC,
+                      }),
+                    ),
+                }),
+              )
+          : Effect.fail(error),
+      ),
+    );
 
   const resolveHeadCommit = (cwd: string) =>
     Effect.gen(function* () {

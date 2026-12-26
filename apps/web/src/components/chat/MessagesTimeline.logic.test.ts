@@ -2217,24 +2217,32 @@ describe("finished turns and the live step", () => {
         command: "pnpm exec vp run typecheck",
         executionState,
       });
-    const rows = derive([
-      userEntry("user-1", "2026-01-01T00:00:00Z"),
-      workEntry("edit", "2026-01-01T00:00:08Z", {
-        itemType: "file_change",
-        changedFiles: ["C:\\repo\\src\\a.ts", "c:/repo/src/a.ts", "src/b.ts"],
-      }),
-      command("typecheck-1", "failed"),
-      command("typecheck-2", "completed"),
-      // A rerun something turned down never ran, so it leaves the result be.
-      workEntry("typecheck-3", "2026-01-01T00:00:12Z", {
-        label: "Ran command",
-        itemType: "command_execution",
-        command: "pnpm exec vp run typecheck",
-        executionState: "failed",
-        blocked: { by: "auto-mode" },
-      }),
-      assistantEntry("answer", "2026-01-01T00:01:00Z"),
-    ]);
+    const rows = derive(
+      [
+        userEntry("user-1", "2026-01-01T00:00:00Z"),
+        workEntry("edit", "2026-01-01T00:00:08Z", {
+          itemType: "file_change",
+          changedFiles: ["C:\\repo\\src\\a.ts", "c:/repo/src/a.ts", "src/b.ts"],
+        }),
+        command("typecheck-1", "failed"),
+        command("typecheck-2", "completed"),
+        // A rerun something turned down never ran, so it leaves the result be.
+        workEntry("typecheck-3", "2026-01-01T00:00:12Z", {
+          label: "Ran command",
+          itemType: "command_execution",
+          command: "pnpm exec vp run typecheck",
+          executionState: "failed",
+          blocked: { by: "auto-mode" },
+        }),
+        // OpenCode's edit names the file in full, its file list from the project.
+        workEntry("edit-again", "2026-01-01T00:00:13Z", {
+          itemType: "file_change",
+          changedFiles: ["src\\a.ts", "C:\\repo\\src\\b.ts"],
+        }),
+        assistantEntry("answer", "2026-01-01T00:01:00Z"),
+      ],
+      { workspaceRoot: "C:\\repo" },
+    );
 
     expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({
       editedFileCount: 2,

@@ -602,6 +602,8 @@ type TimelineRowsInput = {
   noteSuggestions?: ReadonlyArray<ProjectNoteSuggestion> | undefined;
   /** How progress notes fold; absent when every note stays in the chat. */
   progressNotes?: ProgressNotesView | null | undefined;
+  /** The thread's folder: one step names a file from here, another in full. */
+  workspaceRoot?: string | undefined;
 };
 
 interface CompletedPrefix {
@@ -1073,6 +1075,7 @@ function deriveRows(
     isWorking: input.isWorking,
     activeTurnId: input.activeTurnId ?? null,
     turnRequestedAts,
+    workspaceRoot: input.workspaceRoot,
   });
   const { rows, tracker } =
     input.isWorking || liveAgentCount > 0
@@ -2090,6 +2093,7 @@ function settleFinishedTurns(
     readonly isWorking: boolean;
     readonly activeTurnId: TurnId | null;
     readonly turnRequestedAts: ReadonlyArray<string>;
+    readonly workspaceRoot: string | undefined;
   },
 ): MessagesTimelineRow[] {
   const result = [...rows];
@@ -2126,7 +2130,7 @@ function settleFinishedTurns(
     }
 
     const span = result.slice(spanStart, index);
-    const work = summarizeTurnWork(span);
+    const work = summarizeTurnWork(span, options.workspaceRoot);
     span.forEach((spanRow, offset) => {
       if (spanRow.kind === "message" && spanRow.message.role === "assistant") {
         result[spanStart + offset] = { ...spanRow, settledNote: true };
@@ -2267,10 +2271,19 @@ function firstIndexAfter(times: ReadonlyArray<number>, after: number): number {
   return low;
 }
 
+/** One name for a file that steps report in full or from the project's folder. */
+function editedFileKey(path: string, workspaceRoot: string | undefined): string {
+  const plain = (value: string) => value.replaceAll("\\", "/").toLowerCase();
+  const key = plain(path).replace(/^\.\//u, "");
+  const root = workspaceRoot ? `${plain(workspaceRoot).replace(/\/+$/u, "")}/` : "";
+  return root && key.startsWith(root) ? key.slice(root.length) : key;
+}
+
 /** What a turn's steps add up to: the files it edited, how its checks ended,
  *  and the agents its groups track. */
 function summarizeTurnWork(
   rows: ReadonlyArray<MessagesTimelineRow>,
+  workspaceRoot: string | undefined,
 ): Omit<TurnSummary, "workedMs"> {
   const editedFiles = new Set<string>();
   const checkRuns: {
@@ -2295,7 +2308,7 @@ function summarizeTurnWork(
     for (const entry of row.groupedEntries) {
       if (entry.executionState !== "failed") {
         for (const path of entry.changedFiles ?? []) {
-          editedFiles.add(path.replaceAll("\\", "/").toLowerCase());
+          editedFiles.add(editedFileKey(path, workspaceRoot));
         }
       }
       // A check that was blocked never ran, so it has no result.

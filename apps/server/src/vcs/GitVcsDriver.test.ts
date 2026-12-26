@@ -16,6 +16,7 @@ import {
   VcsProcessTimeoutError,
 } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
+import { GIT_NOT_SET_UP_ON_MAC, GIT_SETUP_OPENED_ON_MAC } from "./gitLaunch.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsDriverService from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
@@ -158,6 +159,51 @@ it.effect("GitVcsDriver forwards execute env to the VCS process", () => {
                 stdoutTruncated: false,
                 stderrTruncated: false,
               };
+            }),
+        }),
+      ),
+    ),
+  );
+});
+
+it.effect("opens Apple's installer only for a person who asked for git on this Mac", () => {
+  const commands: string[] = [];
+  return Effect.gen(function* () {
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const background = yield* driver.initRepository({ cwd: "/repo" }).pipe(Effect.flip);
+    assert.deepStrictEqual(commands, ["git"]);
+    assert.include(background.message, GIT_NOT_SET_UP_ON_MAC);
+
+    const asked = yield* driver
+      .initRepository({ cwd: "/repo", offerGitSetup: true })
+      .pipe(Effect.flip);
+    assert.deepStrictEqual(commands, ["git", "git", "/usr/bin/xcode-select"]);
+    assert.include(asked.message, GIT_SETUP_OPENED_ON_MAC);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(VcsProcess.VcsProcess)({
+          run: (input) =>
+            Effect.suspend(() => {
+              commands.push(input.command);
+              return input.command === "git"
+                ? Effect.fail(
+                    new VcsProcessExitError({
+                      operation: input.operation,
+                      command: "git init",
+                      cwd: input.cwd,
+                      exitCode: 1,
+                      detail: GIT_NOT_SET_UP_ON_MAC,
+                    }),
+                  )
+                : Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout: "",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  });
             }),
         }),
       ),

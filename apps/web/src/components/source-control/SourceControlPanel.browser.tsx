@@ -614,6 +614,25 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("keeps saying in the panel why Git couldn't be initialized", async () => {
+    const detail = "Git isn't installed. Click Install and try again when it finishes.";
+    const init = vi.fn(async () => {
+      throw Object.assign(new Error("Git command failed"), { detail });
+    });
+    const mounted = await renderPanel({
+      status: makeStatus({ isRepo: false, refName: null, hasPrimaryRemote: false }),
+      environmentApi: makeEnvironmentApi({ vcs: { init } }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Initialize Git" }).click();
+      await expect.element(page.getByRole("alert")).toHaveTextContent(detail);
+      expect(init).toHaveBeenCalledWith({ cwd: CWD, offerGitSetup: true });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("warns about an ancestor repository and unlocks mutations only after confirmation", async () => {
     const stageChanges: EnvironmentApi["vcs"]["stageChanges"] = vi.fn(async (input) => ({
       stagedPaths: input.filePaths,

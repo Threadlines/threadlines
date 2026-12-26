@@ -464,7 +464,7 @@ async function getOrCreateWorker(
   let extraEnv: Readonly<Record<string, string>> = {};
   try {
     const launch = await Effect.runPromise(resolveGitLaunch(gitArgs, process.env));
-    if (launch.invalidReason !== undefined) {
+    if (launch.invalidReason !== undefined || launch.notSetUp !== undefined) {
       return null;
     }
     command = launch.command;

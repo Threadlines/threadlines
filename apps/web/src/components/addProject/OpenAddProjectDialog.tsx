@@ -59,7 +59,11 @@ import { isHostedStaticApp } from "../../hostedPairing";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useSettings } from "../../hooks/useSettings";
 import { resolveDialogReturnFocus } from "../../lib/dialogReturnFocus";
-import { gitCloneRepositoryMutationOptions, runGitMutation } from "../../lib/gitReactQuery";
+import {
+  gitCloneRepositoryMutationOptions,
+  runGitMutation,
+  vcsInitFailureReason,
+} from "../../lib/gitReactQuery";
 import {
   appendBrowsePathSegment,
   canNavigateUp,
@@ -1407,7 +1411,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
                 stackedThreadToast({
                   type: "warning",
                   title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
-                  description: errorMessage(gitInitError),
+                  description: vcsInitFailureReason(gitInitError) ?? errorMessage(gitInitError),
                 }),
               );
             }

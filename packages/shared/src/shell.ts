@@ -4,6 +4,7 @@ import { execFile as execFileAsync, execFileSync } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { join as joinHostPath, posix as PosixPath, win32 as WindowsPath } from "node:path";
 
+import { appleDeveloperToolsInstalled, isAppleStandIn } from "./appleDeveloperTools.ts";
 import { recordSyncOperation } from "./syncOperationTracker.ts";
 
 const PATH_CAPTURE_START = "__THREADLINES_PATH_START__";
@@ -147,6 +148,8 @@ export interface CommandAvailabilityOptions {
   readonly fileSystem?: CommandFileSystem;
   /** Skip the in-memory PATH lookup cache (including the 3s negative cache). */
   readonly bypassCache?: boolean;
+  /** Whether a Mac has Apple's developer tools; asked of the real Mac by default. */
+  readonly appleDeveloperToolsInstalled?: () => boolean;
 }
 
 export interface CommandFileSystem {
@@ -698,6 +701,16 @@ function makeCommandPathResolverInternal(
   const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
   const realWindowsHost =
     options.fileSystem === undefined && platform === "win32" && process.platform === "win32";
+  // Without Apple's developer tools, a Mac's own git and xcrun only offer to
+  // install them. They are no command, and a later PATH folder may hold one.
+  const hasAppleTools =
+    options.appleDeveloperToolsInstalled ??
+    (options.fileSystem === undefined && platform === "darwin" && process.platform === "darwin"
+      ? appleDeveloperToolsInstalled
+      : () => true);
+  const isUsable = (candidatePath: string): boolean =>
+    isExecutableFile(candidatePath, platform, windowsPathExtensions, fileSystem) &&
+    (platform !== "darwin" || !isAppleStandIn(candidatePath) || hasAppleTools());
   // The default filesystem always uses the host's path syntax. Platform overrides are
   // also used by cross-platform callers and tests against real host temp directories.
   // An injected filesystem models the target platform instead (for example, Windows
@@ -738,9 +751,7 @@ function makeCommandPathResolverInternal(
 
     if (command.includes("/") || command.includes("\\")) {
       for (const candidate of commandCandidates) {
-        if (isExecutableFile(candidate, platform, windowsPathExtensions, fileSystem)) {
-          return candidate;
-        }
+        if (isUsable(candidate)) return candidate;
       }
       return null;
     }
@@ -749,9 +760,7 @@ function makeCommandPathResolverInternal(
       for (const candidate of commandCandidates) {
         if (!mayHold(pathEntry, candidate)) continue;
         const candidatePath = joinPath(pathEntry, candidate);
-        if (isExecutableFile(candidatePath, platform, windowsPathExtensions, fileSystem)) {
-          return candidatePath;
-        }
+        if (isUsable(candidatePath)) return candidatePath;
       }
     }
     return null;
@@ -911,6 +920,12 @@ export function resolveCommandOutsideWorkingFolder(
   });
   if (!followsWorkingFolder) return command;
   return resolveCommandPath(command, { platform, env: { ...env, PATHEXT: ".COM;.EXE" } });
+}
+
+/** Where Claude's, Codex's and other vendors' macOS and Linux installers put their command. */
+export function resolveKnownPosixCliDirs(env: NodeJS.ProcessEnv): ReadonlyArray<string> {
+  const home = env.HOME?.trim();
+  return home ? [`${home}/.local/bin`] : [];
 }
 
 export function resolveKnownWindowsCliDirs(env: NodeJS.ProcessEnv): ReadonlyArray<string> {

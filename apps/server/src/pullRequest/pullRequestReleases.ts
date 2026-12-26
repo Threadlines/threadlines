@@ -15,6 +15,7 @@ import type {
   PullRequestProjectReleaseTrack,
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import { resolveCommandPath } from "@threadlines/shared/shell";
 
 const RELEASE_REFRESH_TTL_MS = Duration.toMillis(Duration.minutes(5));
 const FAILED_REFRESH_TTL_MS = Duration.toMillis(Duration.seconds(60));
@@ -221,9 +222,13 @@ function runGit(
   args: ReadonlyArray<string>,
   options?: { readonly timeoutMs?: number },
 ): Effect.Effect<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  // A Mac without Apple's developer tools has only a stand-in for git, which
+  // opens their installer; the lookup leaves it out.
+  const git = process.platform === "darwin" ? resolveCommandPath("git") : "git";
+  if (git === null) return Effect.succeed({ exitCode: 1, stdout: "", stderr: "" });
   return Effect.callback((resume) => {
     const child = execFile(
-      "git",
+      git,
       args,
       {
         cwd,

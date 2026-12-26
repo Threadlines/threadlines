@@ -5,6 +5,7 @@ import { win32 as WindowsPath } from "node:path";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import { appleDeveloperToolsInstalled } from "@threadlines/shared/appleDeveloperTools";
 import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
 import { defaultCommandFileSystem, resolveCommandPath } from "@threadlines/shared/shell";
 
@@ -44,8 +45,19 @@ export interface GitLaunch {
   readonly explicit?: true;
   /** Set when a configured custom `gitBinaryPath` fails safety validation (for example a relative path). */
   readonly invalidReason?: string;
+  /**
+   * Set when this computer has no git to start. The command must not run: it
+   * ends as if git had started and failed (exit code 1) with this as its error.
+   */
+  readonly notSetUp?: string;
   readonly env: Readonly<Record<string, string>>;
 }
+
+export const GIT_NOT_SET_UP_ON_MAC =
+  "Git isn't installed. Run xcode-select --install in Terminal, click Install, and try again when it finishes.";
+/** The same, once Apple's installer has been opened for the person who asked for git. */
+export const GIT_SETUP_OPENED_ON_MAC =
+  "Git isn't installed. Apple's installer may be behind Threadlines. Click Install and try again when it finishes.";
 
 const NO_REAL_GIT: GitInstall = { realGit: null };
 export const PLAIN_GIT_LAUNCH: GitLaunch = { command: "git", env: {} };
@@ -458,11 +470,13 @@ export interface GitInstallProbeShape {
   readonly isFile: (path: string) => boolean;
   /** `git --exec-path` from the given executable; null when it fails. */
   readonly readExecPath: (executable: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
+  /** Whether a Mac has Apple's developer tools, which its own git needs. */
+  readonly appleDeveloperToolsInstalled?: () => boolean;
 }
 
 const defaultProbe: GitInstallProbeShape = {
   platform: process.platform,
-  findOnPath: (env) => resolveCommandPath("git", { platform: "win32", env }),
+  findOnPath: (env) => resolveCommandPath("git", { env }),
   isFile: (path) => {
     try {
       return defaultCommandFileSystem.isFile(path);
@@ -479,6 +493,7 @@ const defaultProbe: GitInstallProbeShape = {
         (error, stdout) => resolve(error ? null : stdout.trim() || null),
       );
     }),
+  appleDeveloperToolsInstalled,
 };
 
 function samePath(left: string, right: string): boolean {
@@ -607,6 +622,25 @@ export const forgetGitInstall = Effect.fnUntraced(function* (env: NodeJS.Process
 });
 
 /**
+ * On a Mac without Apple's developer tools, `/usr/bin/git` is a stand-in that
+ * opens Apple's installer every time it is started. Another git on PATH is
+ * started by its own path instead; without one there is no git to run.
+ */
+function planGitWithoutAppleTools(
+  probe: GitInstallProbeShape,
+  env: NodeJS.ProcessEnv,
+  configured: string,
+): GitLaunch | null {
+  if (probe.platform !== "darwin" || !["", "git", "/usr/bin/git"].includes(configured)) return null;
+  if (probe.appleDeveloperToolsInstalled?.() !== false) return null;
+  const other = configured === "/usr/bin/git" ? null : probe.findOnPath(env);
+  return other === null
+    ? { command: "git", notSetUp: GIT_NOT_SET_UP_ON_MAC, env: {} }
+    : // Explicit, so that a failed start does not fall back to the stand-in.
+      { command: other, explicit: true, env: {} };
+}
+
+/**
  * How to start `git <args>` with `env`. An explicit custom `gitBinaryPath`
  * runs directly with no PATH fallback; otherwise only a plain read looks up
  * the real Windows binary.
@@ -617,6 +651,10 @@ export const resolveGitLaunch = Effect.fnUntraced(function* (
   gitBinaryPath?: string | null,
 ) {
   const explicitBinary = gitBinaryPath?.trim() ?? "";
+  const withoutAppleTools = planGitWithoutAppleTools(yield* GitInstallProbe, env, explicitBinary);
+  if (withoutAppleTools !== null) {
+    return withoutAppleTools;
+  }
   if (explicitBinary.length > 0 && explicitBinary !== "git") {
     const invalidReason = validateCustomGitBinaryPath(
       explicitBinary,

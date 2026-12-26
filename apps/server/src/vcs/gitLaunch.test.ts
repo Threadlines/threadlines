@@ -2,6 +2,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import {
+  GIT_NOT_SET_UP_ON_MAC,
+  GitInstallProbe,
   isPlainGitRead,
   planGitLaunch,
   probeGitInstall,
@@ -274,6 +276,33 @@ describe("probeGitInstall", () => {
       await probeGitInstall({}, { ...windowsProbe({ onPath: LAUNCHER }), platform: "darwin" }),
     ).toEqual(none);
   });
+});
+
+describe("git on a Mac without Apple's developer tools", () => {
+  const launchWith = (onPath: string | null, installed: boolean, configured?: string) =>
+    resolveGitLaunch(["status"], {}, configured).pipe(
+      Effect.provideService(GitInstallProbe, {
+        ...windowsProbe({ onPath }),
+        platform: "darwin",
+        appleDeveloperToolsInstalled: () => installed,
+      }),
+    );
+
+  it.effect("starts another git on PATH, or none at all", () =>
+    Effect.gen(function* () {
+      const none = { command: "git", notSetUp: GIT_NOT_SET_UP_ON_MAC, env: {} };
+      expect(yield* launchWith(null, false)).toEqual(none);
+      expect(yield* launchWith("/opt/homebrew/bin/git", false, "/usr/bin/git")).toEqual(none);
+      expect(yield* launchWith("/opt/homebrew/bin/git", false)).toMatchObject({
+        command: "/opt/homebrew/bin/git",
+      });
+      // With the tools, or a git the user picked, nothing changes.
+      expect(yield* launchWith(null, true)).toEqual({ command: "git", env: {} });
+      expect(yield* launchWith(null, false, "/opt/custom/git")).toMatchObject({
+        command: "/opt/custom/git",
+      });
+    }),
+  );
 });
 
 describe("custom gitBinaryPath launch", () => {
