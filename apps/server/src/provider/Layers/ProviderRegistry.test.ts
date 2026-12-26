@@ -1189,6 +1189,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             primaryLimitId: "codex",
             rateLimitResetCredits: {
               availableCount: 2,
+              accountId: "fdf2c37703955d01",
               credits: [
                 {
                   id: "reset-1",
@@ -1265,6 +1266,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
 
           assert.deepStrictEqual(status.accountUsage?.rateLimitResetCredits, {
             availableCount: 0,
+            accountId: "fdf2c37703955d01",
           });
         }),
       );

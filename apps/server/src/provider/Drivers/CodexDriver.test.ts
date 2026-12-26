@@ -1,16 +1,25 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CodexSettings,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
 } from "@threadlines/contracts";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { NoOpProviderEventLoggers, ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import {
   CODEX_SCHEDULED_PROBE_TTL_MS,
+  CodexDriver,
   isCacheableCodexScheduledProbe,
   makeCodexScheduledProbeRunner,
   readDirectoryTreeSignature,
@@ -234,5 +243,164 @@ describe("CodexDriver scheduled probe caching", () => {
 
         assert.equal(probeRuns, 3);
       }),
+  );
+});
+
+/**
+ * A stand-in `codex app-server`. Like the real one, each process keeps the
+ * sign-in it found when it started. Without a user id, it names the workspace
+ * only in its list of logins. It logs the name of every request.
+ */
+const STAND_IN_CODEX = `
+const fs = require("node:fs");
+const path = require("node:path");
+const signIn = JSON.parse(fs.readFileSync(path.join(__dirname, "sign-in.json"), "utf8"));
+const answers = {
+  initialize: { userAgent: "codex/0.180.0", codexHome: __dirname, platformFamily: "unix", platformOs: "macos" },
+  "account/read": {
+    account: { type: "chatgpt", email: signIn.userId && "dev@example.com", planType: "pro" },
+    requiresOpenaiAuth: false,
+    userId: signIn.userId,
+    workspaceRouting: signIn.userId && {
+      chatgptAccountId: signIn.workspaceId,
+      backendOrigin: "https://chatgpt.com",
+      accountRoutingOverride: "NO_CONSTRAINT",
+    },
+  },
+  "accountSession/list": {
+    activeSessionId: "login",
+    sessions: [
+      {
+        sessionId: "login",
+        isActive: true,
+        lastUsedAt: 1,
+        selectedWorkspaceAccountId: signIn.workspaceId,
+        workspaces: [{ accountId: signIn.workspaceId }],
+      },
+    ],
+  },
+  "account/rateLimits/read": {
+    rateLimits: { limitId: "codex", primary: { usedPercent: 90 } },
+    rateLimitResetCredits: { availableCount: 1 },
+  },
+  "account/rateLimitResetCredit/consume": { outcome: "reset" },
+  "model/list": { data: [] },
+  "skills/list": { data: [] },
+};
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined || !method) return;
+  fs.appendFileSync(path.join(__dirname, "requests.log"), method + "\\n");
+  const answer = answers[method]
+    ? { result: answers[method] }
+    : { error: { code: -32601, message: "not in the stand-in" } };
+  process.stdout.write(JSON.stringify({ id, ...answer }) + "\\n");
+});
+`;
+
+const decodeCodexSettings = Schema.decodeSync(CodexSettings);
+
+describe("CodexDriver usage resets", () => {
+  it.live("uses a reset only for the account it was shown for", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-codex-reset-" });
+      const scriptPath = path.join(dir, "stand-in-codex.cjs");
+      const isWindows = process.platform === "win32";
+      const binaryPath = path.join(dir, isWindows ? "codex.cmd" : "codex");
+      yield* fs.writeFileString(scriptPath, STAND_IN_CODEX);
+      yield* fs.writeFileString(
+        binaryPath,
+        isWindows
+          ? `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`
+          : `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
+      );
+      yield* fs.chmod(binaryPath, 0o755);
+      const signInAs = (userId: string | null, workspaceId: string) =>
+        fs.writeFileString(path.join(dir, "sign-in.json"), JSON.stringify({ userId, workspaceId }));
+      const resetsUsed = fs
+        .readFileString(path.join(dir, "requests.log"))
+        .pipe(
+          Effect.map((log) => log.split("\n").filter((line) => line.endsWith("/consume")).length),
+        );
+
+      yield* signInAs("user-a", "personal");
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex"),
+        displayName: "Codex",
+        accentColor: undefined,
+        environment: [],
+        enabled: true,
+        config: decodeCodexSettings({ binaryPath, homePath: path.join(dir, "home") }),
+      });
+      /** The account the resets on show belong to, once it isn't `previous` any more. */
+      const shownAccount = (previous?: string) =>
+        Effect.gen(function* () {
+          while (true) {
+            const { accountUsage } = yield* instance.snapshot.getSnapshot;
+            const accountId = accountUsage?.rateLimitResetCredits?.accountId;
+            if (accountId !== undefined && accountId !== previous) return accountId;
+            yield* Effect.sleep(Duration.millis(20));
+          }
+        }).pipe(Effect.timeout(Duration.seconds(20)));
+      const useReset = (accountId?: string, idempotencyKey = "attempt-1") =>
+        instance.accountUsage!.consumeRateLimitResetCredit!({
+          idempotencyKey,
+          ...(accountId ? { accountId } : {}),
+        });
+
+      const first = yield* shownAccount();
+
+      yield* signInAs("user-b", "personal");
+      const otherUser = yield* useReset(first).pipe(Effect.flip);
+      assert.include(otherUser.message, "different account");
+      // The refusal has the new account's resets read.
+      const second = yield* shownAccount(first);
+
+      yield* signInAs("user-b", "work");
+      const otherWorkspace = yield* useReset(second).pipe(Effect.flip);
+      assert.include(otherWorkspace.message, "different account");
+      const third = yield* shownAccount(second);
+
+      // Codex names no user, and the workspace only in its list of logins.
+      yield* signInAs(null, "personal");
+      yield* useReset(third).pipe(Effect.flip);
+      const nameless = yield* shownAccount(third);
+      yield* signInAs(null, "work");
+      const otherNameless = yield* useReset(nameless).pipe(Effect.flip);
+      assert.include(otherNameless.message, "different account");
+      const last = yield* shownAccount(nameless);
+
+      // An older client doesn't say whose resets it showed. Its retry is still
+      // for the account the first try was for.
+      yield* signInAs("user-a", "personal");
+      const unnamed = yield* useReset(undefined, "older-client").pipe(Effect.flip);
+      assert.include(unnamed.message, "different account");
+      assert.equal(yield* shownAccount(last), first);
+      const retried = yield* useReset(undefined, "older-client").pipe(Effect.flip);
+      assert.include(retried.message, "different account");
+      assert.equal(yield* resetsUsed, 0);
+
+      assert.deepStrictEqual(yield* useReset(first), { outcome: "reset" });
+      assert.equal(yield* resetsUsed, 1);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-codex-reset-state-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({}))),
+              ),
+            ),
+          ),
+          Layer.provideMerge(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+          Layer.provideMerge(ServerSettingsService.layerTest()),
+        ),
+      ),
+    ),
   );
 });

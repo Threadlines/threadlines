@@ -904,6 +904,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         onExtensionsChanged: () => invalidateAppsCache,
       });
 
+      /** The account each reset from an older client is for, by idempotency key. */
+      const unnamedResetAttempts = new Map<string, string>();
+
       return {
         instanceId,
         driverKind: DRIVER_KIND,
@@ -925,16 +928,33 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         }),
         accountUsage: {
           consumeRateLimitResetCredit: (input) =>
-            consumeCodexRateLimitResetCredit({
-              binaryPath: effectiveConfig.binaryPath,
-              homePath: effectiveConfig.homePath,
-              cwd: process.cwd(),
-              idempotencyKey: input.idempotencyKey,
-              ...(input.creditId ? { creditId: input.creditId } : {}),
-              environment: processEnv,
+            Effect.gen(function* () {
+              let accountId = input.accountId;
+              if (accountId === undefined) {
+                // An older client doesn't say whose resets it showed. The ones
+                // this server last read are the closest there is. A retry stays
+                // with the account its first try was for.
+                accountId =
+                  unnamedResetAttempts.get(input.idempotencyKey) ??
+                  (yield* snapshot.getSnapshot).accountUsage?.rateLimitResetCredits?.accountId;
+                if (accountId) unnamedResetAttempts.set(input.idempotencyKey, accountId);
+              }
+              return yield* consumeCodexRateLimitResetCredit({
+                binaryPath: effectiveConfig.binaryPath,
+                homePath: effectiveConfig.homePath,
+                cwd: process.cwd(),
+                idempotencyKey: input.idempotencyKey,
+                ...(input.creditId ? { creditId: input.creditId } : {}),
+                accountId,
+                environment: processEnv,
+              });
             }).pipe(
               Effect.scoped,
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              // Opening the resets again should show the new account's.
+              Effect.tapErrorTag("CodexAccountChangedError", () =>
+                Effect.forkDetach(snapshot.refresh.pipe(Effect.ignore)),
+              ),
             ),
         },
       } satisfies ProviderInstance;

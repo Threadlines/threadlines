@@ -588,6 +588,7 @@ export function useProviderRateLimitResetCredit(): {
       const pendingReset = pendingRateLimitResetCredit;
       if (!pendingReset || isConsumingRateLimitResetCredit) return;
 
+      const accountId = pendingReset.resetCredits.accountId ?? pendingReset.accountId;
       const attemptKey = `${pendingReset.openedAtMs}:${creditId ?? "__next__"}`;
       let idempotencyKey = idempotencyKeysRef.current.get(attemptKey);
       if (!idempotencyKey) {
@@ -602,7 +603,7 @@ export function useProviderRateLimitResetCredit(): {
           instanceId: pendingReset.instanceId,
           idempotencyKey,
           ...(creditId ? { creditId } : {}),
-          ...(pendingReset.accountId ? { accountId: pendingReset.accountId } : {}),
+          ...(accountId ? { accountId } : {}),
         });
         idempotencyKeysRef.current.delete(attemptKey);
         toastManager.add(
