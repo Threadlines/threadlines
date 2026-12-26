@@ -3213,7 +3213,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             );
           }
 
-          const turn = yield* startAdapterReview(input);
+          const turn = yield* startAdapterReview({
+            ...input,
+            ...(rawInput.suggestionReady ? { suggestionReady: rawInput.suggestionReady } : {}),
+          });
           yield* directory.upsert({
             threadId: input.threadId,
             provider: routed.adapter.provider,
