@@ -5,26 +5,35 @@ import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import type { WorkLogEntry } from "../../session-logic";
 import type { TurnDiffSummary } from "../../types";
 import { type ActivityStep, activityStepFromWorkLogEntry } from "./activitySteps";
-import { standingCheckResults, unfinishedCheckRuns } from "./checkScope";
+import { type CheckResult, standingCheckResults, unfinishedCheckRuns } from "./checkScope";
 
 const steps = new WeakMap<WorkLogEntry, ActivityStep | null>();
 
 /**
  * An entry as the step a Feed draws a bar for, or null when it has none: what
- * the chat keeps quiet about, a thought, a tool being looked up, and the
- * file list the turn's checkpoint adds once the agent is done. Kept by entry,
+ * the chat keeps quiet about, a thought, a tool being looked up, the file list
+ * the turn's checkpoint adds once the agent is done, and a restart, which the
+ * agent did not do and the chat shows in full. Kept by entry,
  * since rows are derived with every chunk.
  */
 export function feedStep(entry: WorkLogEntry): ActivityStep | null {
   const known = steps.get(entry);
   if (known !== undefined) return known;
-  const step = isCheckpointFileList(entry) ? null : activityStepFromWorkLogEntry(entry);
+  const step =
+    isCheckpointFileList(entry) || isRestartStop(entry)
+      ? null
+      : activityStepFromWorkLogEntry(entry);
   const counted =
     step !== null && step.icon !== "thinking" && (!step.routine || step.tallies.length > 0)
       ? step
       : null;
   steps.set(entry, counted);
   return counted;
+}
+
+/** Threadlines restarted under the agent, and it waits for a message to go on. */
+export function isRestartStop(entry: Pick<WorkLogEntry, "activityKind">): boolean {
+  return entry.activityKind === "provider.session.restart-interrupted";
 }
 
 export function isCheckpointFileList(entry: Pick<WorkLogEntry, "id">): boolean {
@@ -51,14 +60,16 @@ export interface FeedFile {
 export interface FeedFacts {
   readonly files: ReadonlyArray<FeedFile>;
   readonly failed: ReadonlyArray<WorkLogEntry>;
-  /** The failure is where the agent is now, or the last checks failed. */
-  readonly failedMatters: boolean;
   readonly warnings: ReadonlyArray<WorkLogEntry>;
   /** How the last run of each check ended; `stale` when files changed after
-   *  they passed. Null when none ran, or none said how it ended. */
-  readonly checks: "passed" | "failed" | "stale" | null;
+   *  they passed, and `earlier` when one failed and the same kind of check ran
+   *  again without failing, but not provably on the same files. Null when none
+   *  ran, or none said how it ended. */
+  readonly checks: "passed" | "failed" | "earlier" | "stale" | null;
   /** Steps no other word counts. */
   readonly others: number;
+  /** Every step that ended. */
+  readonly total: number;
 }
 
 /**
@@ -69,37 +80,33 @@ export interface FeedFacts {
 export function readFeedFacts(
   updates: ReadonlyArray<ReadonlyArray<WorkLogEntry>>,
   options: {
-    readonly live: boolean;
     readonly diff: Pick<TurnDiffSummary, "files"> | undefined;
     readonly workspaceRoot: string | undefined;
   },
 ): FeedFacts {
-  const { live, diff, workspaceRoot } = options;
+  const { diff, workspaceRoot } = options;
   const files = new Map<string, FeedFile>();
   const failed: WorkLogEntry[] = [];
   const warnings: WorkLogEntry[] = [];
-  const checkRuns: { readonly result: NonNullable<ActivityStep["checkResult"]> }[] = [];
+  const checkRuns: { readonly result: CheckResult; readonly endedAt: string }[] = [];
   let editedSinceChecks = false;
-  let lastFailedUpdate = -1;
-  let lastUpdate = -1;
   let others = 0;
-  updates.forEach((entries, update) => {
+  let total = 0;
+  for (const entries of updates) {
     for (const entry of entries) {
       const changed =
         entry.executionState === "failed" ? [] : changedProjectFiles(entry, workspaceRoot);
       for (const file of changed) addFile(files, file);
       const step = feedStep(entry);
-      if (step === null) continue;
-      lastUpdate = update;
-      if (step.running) continue;
+      if (step === null || step.running) continue;
+      total += 1;
       const check = entry.blocked || step.checkResult?.onlyRewrites ? undefined : step.checkResult;
       if (check !== undefined) {
-        checkRuns.push({ result: check });
+        checkRuns.push({ result: check, endedAt: stepLandedAt(entry) });
         editedSinceChecks = false;
       }
       if (step.tone === "fail") {
         failed.push(entry);
-        lastFailedUpdate = update;
       } else if (step.tone === "warning") {
         warnings.push(entry);
       } else {
@@ -109,11 +116,17 @@ export function readFeedFacts(
         if (check === undefined && !(edits && changed.length > 0)) others += 1;
       }
     }
-  });
-  const results = standingCheckResults(checkRuns).map(({ result }) => result.verdict);
+  }
+  // One in the background can end after a check that started later.
+  checkRuns.sort((a, b) => (a.endedAt < b.endedAt ? -1 : a.endedAt > b.endedAt ? 1 : 0));
+  const standing = standingCheckResults(checkRuns);
+  const results = standing.map(({ result }) => result.verdict);
+  const failures = standing.filter(({ result }) => result.verdict === "failed");
   const known = results.length + unfinishedCheckRuns(checkRuns).length;
-  const checks = results.includes("failed")
-    ? "failed"
+  const checks = failures.length
+    ? failures.every((run) => ranAgain(run.result, checkRuns.slice(checkRuns.indexOf(run) + 1)))
+      ? "earlier"
+      : "failed"
     : results.length > 0 && results.filter((verdict) => verdict === "passed").length === known
       ? editedSinceChecks
         ? "stale"
@@ -128,11 +141,28 @@ export function readFeedFacts(
         }))
       : [...files.values()],
     failed,
-    failedMatters: checks === "failed" || (live && lastFailedUpdate === lastUpdate),
     warnings,
     checks,
     others,
+    total,
   };
+}
+
+/** Whether each kind of check that failed ran to its end again without failing. */
+function ranAgain(
+  failure: CheckResult,
+  later: ReadonlyArray<{ readonly result: CheckResult }>,
+): boolean {
+  return failure.failed.every((check) =>
+    later.some(
+      ({ result }) =>
+        result.ended &&
+        !result.failed.includes(check) &&
+        // It may have failed before it came to its checks.
+        !(result.failedElsewhere && result.verdict === "unconfirmed") &&
+        result.scopes.some((scope) => scope?.check === check && !scope.resultLost),
+    ),
+  );
 }
 
 function addFile(files: Map<string, FeedFile>, file: FeedFile): void {

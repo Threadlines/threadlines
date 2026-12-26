@@ -256,30 +256,34 @@ export function FeedBars({
   );
 }
 
-/** What the bars add up to. The parts that list something open it. */
+/**
+ * What the bars add up to. The parts that list something open it. Steps fail
+ * all the time while an agent works, and it goes on from them, so the red and
+ * amber stay on the bars. Failed checks are red once the agent has stopped on
+ * them, until somebody writes back.
+ */
 export function FeedWords({
   facts,
   live,
+  endsChat,
   compact,
   open,
   onOpen,
 }: {
   facts: FeedFacts;
   live: boolean;
+  endsChat: boolean;
   compact: boolean;
   open: FeedList | null;
   onOpen: (list: FeedList) => void;
 }) {
-  const { files, failed, failedMatters, warnings, checks, others } = facts;
+  const { files, failed, warnings, checks, others, total } = facts;
   const onlySteps =
     files.length === 0 && failed.length === 0 && warnings.length === 0 && checks === null;
-  const list = (part: FeedList, text: string, bar: string, tone: string) => (
+  const list = (part: FeedList, text: string, bar: string) => (
     <button
       type="button"
-      className={cn(
-        "group/fact relative inline-flex items-center whitespace-nowrap transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1 pointer-coarse:after:-inset-y-1",
-        tone,
-      )}
+      className="group/fact relative inline-flex items-center whitespace-nowrap transition-colors duration-150 hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1 pointer-coarse:after:-inset-y-1"
       aria-expanded={open === part}
       onClick={() => onOpen(part)}
       data-feed-fact={part}
@@ -295,8 +299,8 @@ export function FeedWords({
       />
     </button>
   );
-  const word = (id: string, text: string, bar: string) => (
-    <span className="inline-flex items-center whitespace-nowrap" data-feed-fact={id}>
+  const word = (id: string, text: string, bar: string, tone?: string) => (
+    <span className={cn("inline-flex items-center whitespace-nowrap", tone)} data-feed-fact={id}>
       <FactBar className={bar} compact={compact} />
       {text}
     </span>
@@ -314,24 +318,19 @@ export function FeedWords({
             "files",
             compact ? pluralize(files.length, "file") : `Edited ${pluralize(files.length, "file")}`,
             "bg-foreground",
-            "hover:text-foreground",
           )
         : word("no-files", live ? "No changes yet" : "No files changed", "bg-muted-foreground/30")}
       {failed.length > 0
         ? list(
             "failed",
-            `${pluralize(failed.length, "step")} failed`,
+            compact || total === 1
+              ? `${pluralize(failed.length, "step")} failed`
+              : `${failed.length} of ${total} steps failed`,
             "bg-destructive",
-            failedMatters ? "text-destructive-foreground" : "text-foreground",
           )
         : null}
       {warnings.length > 0
-        ? list(
-            "warnings",
-            pluralize(warnings.length, "warning"),
-            "bg-warning",
-            "text-warning-foreground",
-          )
+        ? list("warnings", pluralize(warnings.length, "warning"), "bg-warning")
         : null}
       {checks === null
         ? null
@@ -341,10 +340,13 @@ export function FeedWords({
               ? compact
                 ? "Edited since checks"
                 : "Edited since last checks"
-              : `${compact ? "Checks" : "Last checks"} ${checks}`,
+              : checks === "earlier"
+                ? "Earlier checks failed"
+                : `${compact ? "Checks" : "Last checks"} ${checks}`,
             checks === "failed" ? "bg-destructive" : "bg-muted-foreground/65",
+            checks === "failed" && endsChat ? "text-destructive-foreground" : undefined,
           )}
-      {others > 0 && !compact
+      {others > 0 && failed.length === 0 && !compact
         ? word(
             "others",
             pluralize(others, onlySteps ? "step" : "other step"),
@@ -480,13 +482,7 @@ export function FeedUpdate({
     <Fragment key={part.id}>
       {index > 0 ? " · " : null}
       <span
-        className={
-          part.tone === "fail"
-            ? "text-destructive-foreground"
-            : part.tone === "warning"
-              ? "text-warning-foreground"
-              : undefined
-        }
+        className={part.tone === "fail" || part.tone === "warning" ? "text-foreground" : undefined}
       >
         {part.text}
       </span>

@@ -27,8 +27,8 @@ import type {
 import { roomAgentKey, roomTurnOwners } from "../../rooms";
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage, TurnDiffSummary } from "../../types";
-import { threadlinesRoomToolOf } from "./activitySteps";
-import { feedStep, stepLandedAt } from "./feedSteps";
+import { isBackgroundCommandEnd, threadlinesRoomToolOf } from "./activitySteps";
+import { feedStep, isRestartStop, stepLandedAt } from "./feedSteps";
 import { feedPartId, foldsAsProgressNote, type FeedList, type FeedView } from "./feedView";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 import { isSideRow, sideLive, type SideAnswerView } from "./sideAnswers";
@@ -64,6 +64,8 @@ export interface FeedRowData {
   readonly updateCount: number;
   /** The agent is still on it. */
   readonly live: boolean;
+  /** The agent stopped here, and nobody has written since. */
+  readonly endsChat: boolean;
   /** The group whose step runs right now; null while the agent writes or waits. */
   readonly runningGroupId: string | null;
   /** Older steps of the turn are still on their way, so bars and words wait. */
@@ -199,6 +201,7 @@ export function placeFeeds(
     result.push(
       ...placeFeed(rows, stretch, {
         live,
+        endsChat: !context.isWorking && !stretch.over && stretch === stretches.at(-1),
         participantId,
         view,
         context,
@@ -401,6 +404,7 @@ function placeFeed(
   stretch: Stretch,
   {
     live,
+    endsChat,
     participantId,
     view,
     context,
@@ -410,6 +414,7 @@ function placeFeed(
     wholeTurn,
   }: {
     readonly live: boolean;
+    readonly endsChat: boolean;
     readonly participantId: ThreadParticipantId | null;
     readonly view: FeedView;
     readonly context: FeedContext;
@@ -427,7 +432,9 @@ function placeFeed(
   // Words with no steps read as they are. Once the user writes back, the ones
   // before the last fold, and need the Feed to be found again.
   const folds = over && updates.some((update, index) => index !== lastNote && !isPinned(update));
-  if (lastWorked < 0 && !folds) return own;
+  // A restart's line leaves the steps it came with, which can fold.
+  const restarted = updates.some(({ entries }) => entries.some(isRestartStop));
+  if (lastWorked < 0 && !folds && !restarted) return own;
 
   const before = (at: string) => view.heldAt === null || at <= view.heldAt;
   // The update the agent is on: the last one with a step to it.
@@ -528,6 +535,7 @@ function placeFeed(
     updateCount:
       lastNote === updates.length - 1 && !worked[lastNote] ? updates.length - 1 : updates.length,
     live,
+    endsChat,
     runningGroupId:
       live && !context.waits && lastWorked >= 0 && lastWorked === updates.length - 1
         ? updates[lastWorked]!.id
@@ -713,7 +721,10 @@ function keptRow(row: WorkRow): WorkRow | null {
 function staysInChat(entry: WorkLogEntry): boolean {
   return (
     waitedForReader(entry) ||
-    (entry.tone === "error" && entry.itemType === undefined && entry.command === undefined) ||
+    (entry.tone === "error" &&
+      entry.itemType === undefined &&
+      entry.command === undefined &&
+      !isBackgroundCommandEnd(entry)) ||
     isRecordedCall(entry)
   );
 }

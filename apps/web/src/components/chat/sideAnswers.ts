@@ -199,9 +199,18 @@ export function sideEndedAt(view: SideAnswerView) {
   );
 }
 
+/** Whether Threadlines restarting ended it, which is not the agent failing. The
+ *  words are the server's (agentRequestDecisions.ts). */
+export function cutByRestart(error: string | null): boolean {
+  return error?.startsWith("The server restarted before ") === true;
+}
+
 /** How the exchange ended when that was not a clean answer; null otherwise. */
 export function sideStatus(view: SideAnswerView): string | null {
   const outcome = view.question.requestOutcome ?? view.outcome;
+  if (view.state === "failed" && cutByRestart(view.error)) {
+    return "Stopped when Threadlines restarted";
+  }
   return outcome === "timeout"
     ? "Timed out"
     : outcome === "cancelled"
