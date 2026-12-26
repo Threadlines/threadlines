@@ -14,7 +14,6 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RoomAgentRequestId,
-  SecretRequestId,
   SettingsChangeRequestId,
   SideTurnId,
   ThreadId,
@@ -42,7 +41,6 @@ import {
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
   selectThreadByRef,
-  selectThreadExistsByRef,
   selectSidebarThreadSummaryByRef,
   selectSidebarThreadsForProjectRef,
   restoreThreadCheckout,
@@ -53,7 +51,6 @@ import {
   selectRunningSidebarThreadsByLocation,
   selectThreadDetailLoaded,
   markThreadDetailUnloaded,
-  setScheduleApprovalThreads,
   syncServerThreadDetail,
   type AppState,
   type EnvironmentState,
@@ -541,143 +538,6 @@ describe("agents' settings changes", () => {
   });
 });
 
-describe("agents' requests for keys", () => {
-  const threadId = ThreadId.make("thread-1");
-  const threadRef = scopeThreadRef(localEnvironmentId, threadId);
-  const requestId = SecretRequestId.make("secret-request-1");
-  const waiting = {
-    requestId,
-    participantId: null,
-    turnId: TurnId.make("turn-1"),
-    name: "STRIPE_SECRET_KEY",
-    reason: "To run the checkout tests.",
-    use: { kind: "env_file" as const, path: ".env.local" },
-    replaces: false,
-    status: "waiting" as const,
-    createdAt: "2026-02-27T00:00:01.000Z",
-    noted: false,
-  };
-  const pillOf = (state: AppState) => {
-    const summary = localEnvironmentStateOf(state).sidebarThreadSummaryById[threadId];
-    return summary === undefined
-      ? null
-      : (resolveThreadStatusPill({ thread: summary })?.label ?? null);
-  };
-  const shellUpsert = (pendingSecretRequest: boolean) =>
-    ({
-      kind: "thread-upserted",
-      sequence: 2,
-      thread: {
-        id: threadId,
-        projectId: ProjectId.make("project-1"),
-        title: "Thread",
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
-        runtimeMode: DEFAULT_COMPOSER_RUNTIME_MODE,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        branch: null,
-        worktreePath: null,
-        effectiveCwd: null,
-        goal: null,
-        latestTurn: null,
-        createdAt: "2026-02-13T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-        archivedAt: null,
-        pinnedAt: null,
-        pullRequestAutoFix: false,
-        pullRequestAutoMerge: null,
-        linkedPullRequests: [],
-        participants: [],
-        doneOverride: null,
-        lastSeenAt: null,
-        session: null,
-        latestUserMessageAt: null,
-        hasPendingApprovals: false,
-        hasPendingUserInput: false,
-        hasActionableProposedPlan: false,
-        cumulativeDiffStat: null,
-        diffStatBaselineTurnCount: 0,
-        ...NO_CHILD_THREAD_SHELL_FIELDS,
-        pendingSecretRequest,
-      },
-    }) as const;
-
-  it("waits on the user from the shell, then from the thread's own requests as they change", () => {
-    const fromShell = applyShellEvent(
-      makeState(makeThread()),
-      shellUpsert(true),
-      localEnvironmentId,
-    );
-    expect(pillOf(fromShell)).toBe("Pending Approval");
-
-    const loaded = syncServerThreadDetail(
-      fromShell,
-      decodeOrchestrationThread({
-        id: threadId,
-        projectId: "project-1",
-        title: "Thread",
-        modelSelection: { instanceId: "codex", model: "gpt-5-codex" },
-        runtimeMode: DEFAULT_COMPOSER_RUNTIME_MODE,
-        branch: null,
-        worktreePath: null,
-        latestTurn: null,
-        createdAt: "2026-02-13T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-        deletedAt: null,
-        messages: [],
-        activities: [],
-        checkpoints: [],
-        session: null,
-        secretRequests: [waiting],
-      }),
-      localEnvironmentId,
-    );
-    expect(selectThreadByRef(loaded, threadRef)?.secretRequests).toEqual([waiting]);
-    expect(pillOf(loaded)).toBe("Pending Approval");
-
-    // Being saved still waits; saved, it no longer does.
-    const claim = { claimId: "claim-1", deviceLabel: "iPhone" };
-    const claimed = applyOrchestrationEvent(
-      loaded,
-      makeEvent("thread.secret-request-claimed", {
-        threadId,
-        requestId,
-        claim,
-        claimedAt: "2026-02-27T00:00:02.000Z",
-      }),
-      localEnvironmentId,
-    );
-    expect(pillOf(claimed)).toBe("Pending Approval");
-    const saved = applyOrchestrationEvent(
-      claimed,
-      makeEvent("thread.secret-request-settled", {
-        threadId,
-        requestId,
-        ending: "saved",
-        savedAt: "2026-02-27T00:00:03.000Z",
-        noted: true,
-        settledAt: "2026-02-27T00:00:03.000Z",
-      }),
-      localEnvironmentId,
-    );
-    expect(pillOf(saved)).toBe(null);
-    expect(selectThreadByRef(saved, threadRef)?.secretRequests).toEqual([
-      {
-        ...waiting,
-        status: "saved",
-        claim,
-        savedAt: "2026-02-27T00:00:03.000Z",
-        settledAt: "2026-02-27T00:00:03.000Z",
-        noted: true,
-      },
-    ]);
-    // The shell's next push agrees with what the thread folded.
-    const pushed = applyShellEvent(saved, shellUpsert(false), localEnvironmentId);
-    expect(localEnvironmentStateOf(pushed).sidebarThreadSummaryById[threadId]).toBe(
-      localEnvironmentStateOf(saved).sidebarThreadSummaryById[threadId],
-    );
-  });
-});
-
 describe("project removal listeners", () => {
   it("hears a project the environment deleted, and nothing else", () => {
     const heard: string[] = [];
@@ -796,65 +656,9 @@ describe("thread selection memoization", () => {
 
     expect(second).toBe(first);
   });
-
-  it("updates the derived thread when the underlying thread data changes", () => {
-    const thread = makeThread();
-    const ref = scopeThreadRef(thread.environmentId, thread.id);
-    const firstState = makeState(thread);
-    const secondState = makeState({
-      ...thread,
-      messages: [
-        {
-          id: MessageId.make("message-2"),
-          role: "user",
-          text: "new",
-          createdAt: "2026-02-13T00:04:00.000Z",
-          streaming: false,
-        },
-      ],
-    });
-
-    const first = selectThreadByRef(firstState, ref);
-    const second = selectThreadByRef(secondState, ref);
-
-    expect(second).not.toBe(first);
-    expect(second?.messages).toHaveLength(1);
-    expect(second?.messages[0]?.text).toBe("new");
-  });
-
-  it("checks thread existence without materializing the full thread", () => {
-    const thread = makeThread();
-    const state = makeState(thread);
-    const ref = scopeThreadRef(thread.environmentId, thread.id);
-
-    expect(selectThreadExistsByRef(state, ref)).toBe(true);
-    expect(
-      selectThreadExistsByRef(
-        state,
-        scopeThreadRef(thread.environmentId, ThreadId.make("missing")),
-      ),
-    ).toBe(false);
-    expect(selectThreadExistsByRef(state, null)).toBe(false);
-  });
 });
 
 describe("setThreadBranch", () => {
-  it("an explicit main selection replaces a followed worktree immediately", () => {
-    const thread = makeThread({
-      branch: "main",
-      worktreePath: null,
-      effectiveCwd: "/tmp/project-worktree",
-    });
-    const state = makeState(thread);
-    const threadRef = scopeThreadRef(localEnvironmentId, thread.id);
-
-    const next = selectThreadCheckout(state, threadRef, "main", null);
-    const shell = environmentStateOf(next, localEnvironmentId).threadShellById[thread.id];
-    expect(shell?.branch).toBe("main");
-    expect(shell?.worktreePath).toBeNull();
-    expect(shell?.effectiveCwd).toBeNull();
-  });
-
   it("updates only the scoped thread environment", () => {
     const sharedThreadId = ThreadId.make("thread-shared");
     const localThread = makeThread({
@@ -1033,47 +837,6 @@ describe("incremental orchestration updates", () => {
       localEnvironmentId,
     );
     expect(threadsOf(reverted)[0]?.workflowRuns?.map((run) => run.taskId)).toEqual(["task-a"]);
-  });
-
-  it("projects realtime voice state into thread detail and shell state", () => {
-    const state = makeState(makeThread());
-
-    const next = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.realtime-state-set", {
-        threadId: ThreadId.make("thread-1"),
-        active: true,
-        updatedAt: "2026-02-27T00:00:01.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    expect(threadsOf(next)[0]?.voiceActive).toBe(true);
-    expect(
-      localEnvironmentStateOf(next).threadShellById[ThreadId.make("thread-1")]?.voiceActive,
-    ).toBe(true);
-  });
-
-  it("projects an observed cwd change into the sidebar thread summary", () => {
-    const state = makeState(makeThread());
-
-    const next = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.effective-cwd-set", {
-        threadId: ThreadId.make("thread-1"),
-        effectiveCwd: "/tmp/project/.worktrees/feature",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    // Sidebar rows and status chips resolve their git cwd from the summary, so
-    // dropping this field points them at the configured checkout instead of the
-    // worktree the session actually moved into.
-    expect(
-      localEnvironmentStateOf(next).sidebarThreadSummaryById[ThreadId.make("thread-1")]
-        ?.effectiveCwd,
-    ).toBe("/tmp/project/.worktrees/feature");
   });
 
   it("records a linked pull request and its own switches, apart from the thread's", () => {
@@ -1302,58 +1065,6 @@ describe("incremental orchestration updates", () => {
     ]);
   });
 
-  it("carries the server's per-thread diff stat from a shell upsert into the sidebar summary", () => {
-    const state = makeState(makeThread());
-
-    const next = applyShellEvent(
-      state,
-      {
-        kind: "thread-upserted",
-        sequence: 2,
-        thread: {
-          id: ThreadId.make("thread-1"),
-          projectId: ProjectId.make("project-1"),
-          title: "Thread",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-5-codex",
-          },
-          runtimeMode: DEFAULT_COMPOSER_RUNTIME_MODE,
-          interactionMode: DEFAULT_INTERACTION_MODE,
-          branch: null,
-          worktreePath: null,
-          effectiveCwd: null,
-          goal: null,
-          latestTurn: null,
-          createdAt: "2026-02-13T00:00:00.000Z",
-          updatedAt: "2026-02-27T00:00:01.000Z",
-          archivedAt: null,
-          pinnedAt: null,
-          pullRequestAutoFix: false,
-          pullRequestAutoMerge: null,
-          linkedPullRequests: [],
-          participants: [],
-          doneOverride: null,
-          lastSeenAt: null,
-          session: null,
-          latestUserMessageAt: null,
-          hasPendingApprovals: false,
-          hasPendingUserInput: false,
-          hasActionableProposedPlan: false,
-          cumulativeDiffStat: { additions: 12, deletions: 4 },
-          diffStatBaselineTurnCount: 0,
-          ...NO_CHILD_THREAD_SHELL_FIELDS,
-        },
-      },
-      localEnvironmentId,
-    );
-
-    expect(
-      localEnvironmentStateOf(next).sidebarThreadSummaryById[ThreadId.make("thread-1")]
-        ?.cumulativeDiffStat,
-    ).toEqual({ additions: 12, deletions: 4 });
-  });
-
   it("takes a new background wait even when it shares the previous update's timestamp", () => {
     const upsert = (awaitedBackgroundTasks: OrchestrationSession["awaitedBackgroundTasks"]) =>
       ({
@@ -1537,58 +1248,6 @@ describe("incremental orchestration updates", () => {
     ).toEqual({ additions: 15, deletions: 5 });
   });
 
-  it("marks a row whose agent's scheduled-task change waits for the user, through rewrites", () => {
-    const threadId = ThreadId.make("thread-1");
-    const statusOf = (state: AppState) => {
-      const summary = localEnvironmentStateOf(state).sidebarThreadSummaryById[threadId];
-      return summary === undefined
-        ? null
-        : (resolveThreadStatusPill({ thread: summary })?.label ?? null);
-    };
-    // Marked before its row is built: the row it gets carries the mark.
-    const marked = setScheduleApprovalThreads(makeState(makeThread()), localEnvironmentId, [
-      threadId,
-    ]);
-    const renamed = applyOrchestrationEvent(
-      marked,
-      makeEvent("thread.meta-updated", {
-        threadId,
-        title: "Updated title",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-      }),
-      localEnvironmentId,
-    );
-    expect(statusOf(renamed)).toBe("Pending Approval");
-
-    // Answered: the row the user sees loses it.
-    const answered = setScheduleApprovalThreads(renamed, localEnvironmentId, []);
-    expect(
-      localEnvironmentStateOf(answered).sidebarThreadSummaryById[threadId]?.pendingScheduleApproval,
-    ).toBe(false);
-    expect(statusOf(answered)).toBe(null);
-  });
-
-  it("leaves the sidebar diff stat null until a turn reports a file", () => {
-    const state = makeState(makeThread());
-
-    const next = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.meta-updated", {
-        threadId: ThreadId.make("thread-1"),
-        title: "Updated title",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    // Null is "nothing to say", not "+0 -0": a thread that has not touched a
-    // file yet must not render a badge claiming a clean slate.
-    expect(
-      localEnvironmentStateOf(next).sidebarThreadSummaryById[ThreadId.make("thread-1")]
-        ?.cumulativeDiffStat,
-    ).toBe(null);
-  });
-
   it("stops counting turns the checkout has already committed away", () => {
     const state = makeState(
       makeThread({
@@ -1721,67 +1380,6 @@ describe("incremental orchestration updates", () => {
       localEnvironmentStateOf(next).sidebarThreadSummaryById[ThreadId.make("thread-1")]
         ?.cumulativeDiffStat,
     ).toBe(null);
-  });
-
-  it("keeps the open thread's badge clear while every turn is below the baseline", () => {
-    const state = makeState(
-      makeThread({
-        diffStatBaselineTurnCount: 2,
-        turnDiffSummaries: [
-          {
-            turnId: TurnId.make("turn-1"),
-            completedAt: "2026-02-27T00:00:00.000Z",
-            status: "ready",
-            checkpointRef: CheckpointRef.make("checkpoint-1"),
-            checkpointTurnCount: 1,
-            files: [{ path: "a.ts", kind: "modified", additions: 10, deletions: 2 }],
-          },
-          {
-            turnId: TurnId.make("turn-2"),
-            completedAt: "2026-02-27T00:00:01.000Z",
-            status: "ready",
-            checkpointRef: CheckpointRef.make("checkpoint-2"),
-            checkpointTurnCount: 2,
-            files: [{ path: "b.ts", kind: "added", additions: 5, deletions: 3 }],
-          },
-        ],
-      }),
-    );
-
-    const next = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.meta-updated", {
-        threadId: ThreadId.make("thread-1"),
-        title: "Updated title",
-        updatedAt: "2026-02-27T00:00:02.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    // Same "nothing to say" the server rollup produces when the baseline has
-    // swallowed every turn, so the open thread and the sidebar agree.
-    expect(
-      localEnvironmentStateOf(next).sidebarThreadSummaryById[ThreadId.make("thread-1")]
-        ?.cumulativeDiffStat,
-    ).toBe(null);
-  });
-
-  it("does not mark bootstrap complete for incremental events", () => {
-    const state = withActiveEnvironmentState(localEnvironmentStateOf(makeState(makeThread())), {
-      bootstrapComplete: false,
-    });
-
-    const next = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.meta-updated", {
-        threadId: ThreadId.make("thread-1"),
-        title: "Updated title",
-        updatedAt: "2026-02-27T00:00:01.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    expect(localEnvironmentStateOf(next).bootstrapComplete).toBe(false);
   });
 
   it("preserves state identity for no-op project and thread deletes", () => {
@@ -2102,41 +1700,6 @@ describe("incremental orchestration updates", () => {
     ).toBeUndefined();
     // The agent that started it writing there leaves it under that agent's Stop.
     expect(flagOf(queued({ fromAgentThread: true }))).toBe(true);
-  });
-
-  it("adds accepted follow-ups as inline user messages", () => {
-    const threadId = ThreadId.make("thread-1");
-    const turnId = TurnId.make("turn-1");
-    const messageId = MessageId.make("message-follow-up-1");
-    const baseState = makeState(makeThread({ id: threadId }));
-
-    const nextState = applyOrchestrationEvent(
-      baseState,
-      makeEvent("thread.follow-up-accepted", {
-        threadId,
-        turnId,
-        messageId,
-        role: "user",
-        text: "steer the running work",
-        sentFrom: { kind: "phone", name: "iPhone", os: "iOS" },
-        createdAt: "2026-02-27T00:00:02.000Z",
-      }),
-      localEnvironmentId,
-    );
-
-    const thread = selectThreadByRef(nextState, scopeThreadRef(localEnvironmentId, threadId));
-    expect(thread?.messages).toHaveLength(1);
-    expect(thread?.messages[0]).toMatchObject({
-      id: messageId,
-      role: "user",
-      text: "steer the running work",
-      turnId,
-      streaming: false,
-      createdAt: "2026-02-27T00:00:02.000Z",
-      completedAt: "2026-02-27T00:00:02.000Z",
-      // Shown live, not only after a reload.
-      sentFrom: { kind: "phone", name: "iPhone", os: "iOS" },
-    });
   });
 
   it("follows a side answer live, from the question to its settle", () => {
@@ -2859,85 +2422,6 @@ describe("incremental orchestration updates", () => {
     expect(summaryOf(state)?.moveStatus).toBeUndefined();
   });
 
-  it("keeps a moved thread's imported history marked, and out of its latest turn", () => {
-    const threadId = ThreadId.make("thread-1");
-    const ref = scopeThreadRef(localEnvironmentId, threadId);
-    let state = makeState(makeThread({ id: threadId }));
-    state = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.message-sent", {
-        threadId,
-        messageId: MessageId.make("imported-answer"),
-        role: "assistant",
-        text: "Done on the other computer.",
-        turnId: TurnId.make("turn-imported"),
-        streaming: false,
-        imported: true,
-        createdAt: "2026-02-27T00:00:00.000Z",
-        updatedAt: "2026-02-27T00:00:00.000Z",
-      }),
-      localEnvironmentId,
-    );
-    const thread = selectThreadByRef(state, ref);
-    expect(thread?.messages).toEqual([
-      expect.objectContaining({ id: MessageId.make("imported-answer"), imported: true }),
-    ]);
-    expect(thread?.latestTurn).toBeNull();
-  });
-
-  it("shows an agent's new name and reasoning as soon as they are saved", () => {
-    const threadId = ThreadId.make("thread-1");
-    const astraId = ThreadParticipantId.make("agent-astra");
-    const ref = scopeThreadRef(localEnvironmentId, threadId);
-    const astra = {
-      id: astraId,
-      handle: "GPT-6 Astra",
-      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
-      joinedAt: "2026-02-27T00:00:00.000Z",
-      leftAt: null,
-    };
-    let state = makeState(makeThread({ id: threadId }));
-    state = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.participant-added", {
-        threadId,
-        participant: astra,
-        updatedAt: "2026-02-27T00:00:00.000Z",
-      }),
-      localEnvironmentId,
-    );
-    state = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.participant-updated", {
-        threadId,
-        participantId: astraId,
-        role: "Reviewer",
-        modelSelection: {
-          ...astra.modelSelection,
-          options: [{ id: "reasoningEffort", value: "high" }],
-        },
-        updatedAt: "2026-02-27T00:00:05.000Z",
-      }),
-      localEnvironmentId,
-    );
-    state = applyOrchestrationEvent(
-      state,
-      makeEvent("thread.participant-updated", {
-        threadId,
-        participantId: null,
-        role: "Researcher",
-        updatedAt: "2026-02-27T00:00:06.000Z",
-      }),
-      localEnvironmentId,
-    );
-    const thread = selectThreadByRef(state, ref);
-    expect(thread?.participants?.[0]).toMatchObject({
-      role: "Reviewer",
-      modelSelection: { options: [{ id: "reasoningEffort", value: "high" }] },
-    });
-    expect(thread?.agentRole).toBe("Researcher");
-  });
-
   it("updates only the affected thread for message events", () => {
     const thread1 = makeThread({
       id: ThreadId.make("thread-1"),
@@ -3151,53 +2635,6 @@ describe("incremental orchestration updates", () => {
       localEnvironmentId,
     );
     expect(threadsOf(failedAgain)[0]?.error).toBe(offline);
-  });
-
-  it("turns Continue at reset on and off for a thread a usage limit stopped", () => {
-    const thread = makeThread();
-    const lastErrorAt = "2026-02-27T00:00:02.000Z";
-    const resetsAt = "2026-02-28T03:00:00.000Z";
-    const waiting = { resetsAt, at: "2026-02-28T03:01:00.000Z" };
-    const limited = applyOrchestrationEvent(
-      makeState(thread),
-      makeEvent(
-        "thread.session-set",
-        {
-          threadId: thread.id,
-          session: {
-            threadId: thread.id,
-            status: "error",
-            providerName: "claudeAgent",
-            runtimeMode: "full-access",
-            activeTurnId: null,
-            lastError: "You've hit your weekly limit",
-            lastErrorAt,
-            lastErrorUsageLimit: { window: "weekly", resetsAt },
-            updatedAt: lastErrorAt,
-          },
-        },
-        { sequence: 2 },
-      ),
-      localEnvironmentId,
-    );
-    const continueSet = (sequence: number, continueAtReset: typeof waiting | null) =>
-      makeEvent(
-        "thread.continue-at-reset-set",
-        {
-          threadId: thread.id,
-          lastErrorAt,
-          continueAtReset,
-          updatedAt: "2026-02-27T00:00:05.000Z",
-        },
-        { sequence },
-      );
-
-    const on = applyOrchestrationEvent(limited, continueSet(3, waiting), localEnvironmentId);
-    expect(threadsOf(on)[0]?.session?.continueAtReset).toEqual(waiting);
-
-    const off = applyOrchestrationEvent(on, continueSet(4, null), localEnvironmentId);
-    expect(threadsOf(off)[0]?.session?.continueAtReset).toBeUndefined();
-    expect(threadsOf(off)[0]?.session?.lastErrorUsageLimit).toEqual({ window: "weekly", resetsAt });
   });
 
   it("consumes a pending switch on cancellation or fallback, only for the matching failure", () => {

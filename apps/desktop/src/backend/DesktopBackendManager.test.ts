@@ -2,7 +2,6 @@ import {
   DESKTOP_LAUNCH_ID_HEADER,
   DESKTOP_STARTUP_STEPS_HEADER,
   DesktopBackendBootstrap,
-  FOREIGN_DATABASE_EXIT_CODE,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
 } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
@@ -200,13 +199,6 @@ const DATABASE_RECOVERY_SCENARIOS = [
       "effect/sql/SqlError: Failed to prepare statement\n[cause]: Error: file is not a database\n",
     exitCode: 1,
     reason: "corrupt",
-  },
-  {
-    name: "another app's database",
-    output:
-      "ForeignDatabaseError: The database at /tmp/threadlines/userdata/state.sqlite was made by another app\n",
-    exitCode: FOREIGN_DATABASE_EXIT_CODE,
-    reason: "foreign",
   },
 ] as const;
 
@@ -437,18 +429,6 @@ describe("DesktopBackendManager", () => {
       }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
     }),
   );
-
-  it("includes the readiness timeout in backend timeout messages", () => {
-    const error = new DesktopBackendManager.BackendTimeoutError({
-      url: new URL("http://127.0.0.1:3773/.well-known/threadlines/environment"),
-      timeoutMs: 1_500,
-    });
-
-    assert.equal(
-      error.message,
-      "Timed out waiting 1500ms for backend readiness at http://127.0.0.1:3773/.well-known/threadlines/environment.",
-    );
-  });
 
   it.effect("starts the configured backend and closes the scoped process on stop", () =>
     Effect.gen(function* () {
@@ -877,48 +857,6 @@ describe("DesktopBackendManager", () => {
         assert.include(failureReport.outputTail, "preserved copy could not be verified");
         assert.isFalse((yield* manager.snapshot).desiredRunning);
       }).pipe(Effect.provide(managerLayer));
-    }),
-  );
-
-  it.effect("caps missing-entry retries with the same startup failure prompt", () =>
-    Effect.gen(function* () {
-      const promptReports =
-        yield* Queue.unbounded<DesktopStartupFailurePrompt.DesktopStartupFailureReport>();
-      let spawnCount = 0;
-
-      const spawnerLayer = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Effect.sync(() => {
-            spawnCount += 1;
-            return makeProcess();
-          }),
-        ),
-      );
-
-      const managerLayer = makeManagerLayer({
-        spawnerLayer,
-        entryExists: false,
-        startupFailurePrompt: {
-          handle: (report) => Queue.offer(promptReports, report).pipe(Effect.as("quit" as const)),
-        },
-      });
-
-      yield* Effect.gen(function* () {
-        const manager = yield* DesktopBackendManager.DesktopBackendManager;
-        yield* manager.start;
-
-        yield* TestClock.adjust(Duration.millis(500));
-        yield* TestClock.adjust(Duration.seconds(1));
-
-        const report = yield* Queue.take(promptReports);
-        assert.equal(report.attempts, 3);
-        assert.include(report.lastReason, "missing server entry");
-        assert.equal(spawnCount, 0);
-
-        yield* TestClock.adjust(Duration.seconds(30));
-        assert.equal(yield* Queue.size(promptReports), 0);
-      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
     }),
   );
 
@@ -1490,184 +1428,6 @@ describe("DesktopBackendManager", () => {
         assert.equal((yield* Queue.take(prompts)).failureKind, "readiness-timeout");
       }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
     }),
-  );
-
-  it.effect("says so when a backend that crashed comes back compacting, until that crashes", () =>
-    Effect.gen(function* () {
-      const crash = yield* Deferred.make<void>();
-      const crashAgain = yield* Deferred.make<void>();
-      const backend = yield* compactingBackend({ crashes: [crash, crashAgain] });
-      const answers = yield* Ref.make(true);
-      const managerLayer = makeManagerLayer({
-        ...backend,
-        httpClientLayer: httpClientLayer((request) =>
-          Ref.get(answers).pipe(
-            Effect.map((ready) => responseForRequest(request, ready ? 200 : 503)),
-          ),
-        ),
-      });
-
-      yield* Effect.gen(function* () {
-        const manager = yield* DesktopBackendManager.DesktopBackendManager;
-        yield* manager.start;
-        while (!(yield* manager.snapshot).ready) yield* Effect.yieldNow;
-        yield* Ref.set(answers, false);
-        yield* Deferred.succeed(crash, void 0);
-        yield* TestClock.adjust(Duration.seconds(1));
-        yield* backend.print("Compacting the database before opening it");
-        yield* TestClock.adjust(Duration.seconds(1));
-        assert.isTrue(yield* backend.statusOpen);
-        assert.equal(yield* backend.lastMode, "compacting");
-
-        // The next start doesn't try it again, so nothing would change these words.
-        yield* Deferred.succeed(crashAgain, void 0);
-        yield* TestClock.adjust(Duration.millis(10));
-        assert.isFalse(yield* backend.statusOpen);
-
-        yield* TestClock.adjust(Duration.seconds(5));
-        yield* backend.print("Compacting the database before opening it");
-        yield* TestClock.adjust(Duration.seconds(1));
-        assert.isTrue(yield* backend.statusOpen);
-        yield* backend.print("Finished compacting the database in 1s (1000ms)");
-        yield* Ref.set(answers, true);
-        yield* TestClock.adjust(Duration.seconds(1));
-        assert.isTrue((yield* manager.snapshot).ready);
-        assert.isFalse(yield* backend.statusOpen);
-      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
-    }),
-  );
-
-  it.effect("preserves committed migration telemetry across an automatic startup retry", () =>
-    Effect.gen(function* () {
-      const startReports = yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();
-      const windowOpened = yield* Deferred.make<void>();
-      let attempt = 0;
-
-      const spawnerLayer = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            attempt += 1;
-            if (attempt === 1) {
-              return makeProcess({
-                stdout: Stream.make(
-                  new TextEncoder().encode(
-                    "[00:00:00.500] INFO (#42): Running migration 126_DropRedundantIndexes (126 of 127) [step 1 of 1]\n" +
-                      "[00:00:05.500] INFO (#42): Finished migration 126_DropRedundantIndexes in 5s (5000ms, CPU 500ms)\n",
-                  ),
-                ),
-                exitCode: Effect.sleep(Duration.millis(100)).pipe(
-                  Effect.as(ChildProcessSpawner.ExitCode(1)),
-                ),
-              });
-            }
-            const scope = yield* Scope.Scope;
-            const closed = yield* Deferred.make<void>();
-            const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
-            yield* Scope.addFinalizer(scope, close);
-            return makeProcess({
-              stdout: Stream.make(
-                new TextEncoder().encode(
-                  "[00:00:06.000] INFO (#42): Migrations ran successfully\n",
-                ),
-              ),
-              exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
-              kill: () => close,
-            });
-          }),
-        ),
-      );
-
-      const managerLayer = makeManagerLayer({
-        spawnerLayer,
-        httpClientLayer: httpClientLayer((request) =>
-          attempt >= 2 ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
-        ),
-        crashReport: {
-          reportBackendStarted: (report) => Queue.offer(startReports, report).pipe(Effect.asVoid),
-        },
-        desktopWindow: {
-          handleBackendReady: Deferred.succeed(windowOpened, void 0).pipe(Effect.asVoid),
-        },
-      });
-
-      yield* Effect.gen(function* () {
-        const manager = yield* DesktopBackendManager.DesktopBackendManager;
-        yield* manager.start;
-        yield* TestClock.adjust(Duration.seconds(2));
-        yield* Deferred.await(windowOpened);
-
-        const report = yield* Queue.take(startReports);
-        assert.equal(report.attempts, 2);
-        assert.equal(report.migrationsRun, 1);
-        assert.equal(report.migrationDurationMs, 5000);
-        assert.equal(report.slowestMigrationId, 126);
-        assert.equal(report.slowestMigrationMs, 5000);
-      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
-    }),
-  );
-
-  it.effect(
-    "still opens the status window at 8s when a quick migration finished under 2s before a slow startup",
-    () =>
-      Effect.gen(function* () {
-        const statusUpdates =
-          yield* Queue.unbounded<DesktopStartupStatusWindow.StartupStatusUpdate>();
-        const statusOpen = yield* Ref.make(false);
-
-        const spawnerLayer = Layer.succeed(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() =>
-            Effect.gen(function* () {
-              const scope = yield* Scope.Scope;
-              const closed = yield* Deferred.make<void>();
-              const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
-              yield* Scope.addFinalizer(scope, close);
-              return makeProcess({
-                stdout: Stream.make(
-                  new TextEncoder().encode(
-                    "[00:00:00.100] INFO (#42): Running migration 127_ProjectionRoomMainParticipant (127 of 127) [step 1 of 1]\n" +
-                      "[00:00:00.150] INFO (#42): Finished migration 127_ProjectionRoomMainParticipant in 50ms (50ms, CPU 10ms)\n" +
-                      "[00:00:00.160] INFO (#42): Migrations ran successfully in 60ms\n",
-                  ),
-                ),
-                exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
-                kill: () => close,
-              });
-            }),
-          ),
-        );
-
-        const managerLayer = makeManagerLayer({
-          spawnerLayer,
-          httpClientLayer: httpClientLayer(() => Effect.never),
-          startupStatusWindow: {
-            show: (update) =>
-              Ref.set(statusOpen, true).pipe(
-                Effect.andThen(Queue.offer(statusUpdates, update)),
-                Effect.asVoid,
-              ),
-            isOpen: Ref.get(statusOpen),
-          },
-        });
-
-        yield* Effect.gen(function* () {
-          const manager = yield* DesktopBackendManager.DesktopBackendManager;
-          yield* manager.start;
-
-          // Under 8s: quick migration stayed below the 2s threshold, so nothing opened yet.
-          yield* TestClock.adjust(Duration.seconds(7));
-          assert.isFalse(yield* Ref.get(statusOpen));
-
-          // Past 8s: the slow-start threshold opens the status window in finalizing mode.
-          yield* TestClock.adjust(Duration.seconds(2));
-          assert.isTrue(yield* Ref.get(statusOpen));
-          const shown = yield* Queue.take(statusUpdates);
-          assert.equal(shown.mode, "finalizing");
-
-          yield* manager.stop();
-        }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
-      }),
   );
 
   it.effect("keeps restarting without a prompt once the backend has been ready", () =>

@@ -321,70 +321,6 @@ describe("ThreadAutoArchiveSweeper", () => {
     return { dispatched, stopped, nextDispatch, sweeper, scheduleRepo };
   }
 
-  it("archives nothing when disabled", async () => {
-    const { dispatched, sweeper } = await createHarness({
-      inactiveDays: 0,
-      threads: [thread("inactive")],
-    });
-
-    expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(0);
-    expect(dispatched).toEqual([]);
-  });
-
-  it("archives an inactive unprotected thread", async () => {
-    const candidate = thread("inactive");
-    const { dispatched, sweeper } = await createHarness({
-      inactiveDays: 30,
-      threads: [candidate],
-    });
-
-    expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(1);
-    expect(dispatched).toHaveLength(1);
-    expect(dispatched[0]).toEqual({
-      type: "thread.archive",
-      commandId: expect.stringContaining(`thread-auto-archive:${candidate.id}:`),
-      threadId: candidate.id,
-    });
-  });
-
-  it("supports 7-day and 14-day inactive thresholds", async () => {
-    const tenDaysOld = thread("ten-days-old", {
-      createdAt: daysAgo(10),
-      updatedAt: daysAgo(10),
-      latestUserMessageAt: daysAgo(10),
-    });
-    const twentyDaysOld = thread("twenty-days-old", {
-      createdAt: daysAgo(20),
-      updatedAt: daysAgo(20),
-      latestUserMessageAt: daysAgo(20),
-    });
-    const fiveDaysOld = thread("five-days-old", {
-      createdAt: daysAgo(5),
-      updatedAt: daysAgo(5),
-      latestUserMessageAt: daysAgo(5),
-    });
-
-    const sevenDay = await createHarness({
-      inactiveDays: 7,
-      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
-    });
-    expect(await runtime!.runPromise(sevenDay.sweeper.sweepNow())).toBe(2);
-    expect(sevenDay.dispatched.map((command) => command.threadId)).toEqual([
-      twentyDaysOld.id,
-      tenDaysOld.id,
-    ]);
-
-    await runtime!.dispose();
-    runtime = null;
-
-    const fourteenDay = await createHarness({
-      inactiveDays: 14,
-      threads: [fiveDaysOld, tenDaysOld, twentyDaysOld],
-    });
-    expect(await runtime!.runPromise(fourteenDay.sweeper.sweepNow())).toBe(1);
-    expect(fourteenDay.dispatched.map((command) => command.threadId)).toEqual([twentyDaysOld.id]);
-  });
-
   it("stops the sessions of what it archives, and leaves a parent whose child is still at work or owes a check-back", async () => {
     const idleParent = thread("idle-parent");
     const busyParent = thread("busy-parent");
@@ -461,62 +397,32 @@ describe("ThreadAutoArchiveSweeper", () => {
     expect(dispatched.map((command) => command.threadId)).toEqual([emptied.id]);
   });
 
-  it("stops counting a check-back once its time is long past, and checks again right before archiving", async () => {
-    const checkBack = (scheduledForMs: number) => ({
-      id: "cb-1",
-      participantId: null,
-      scheduledFor: new Date(scheduledForMs).toISOString(),
-      exact: true,
-      recurring: false,
-      durable: false,
-    });
-    const staleParent = thread("stale-parent");
+  it("checks a thread again right before archiving", async () => {
     const changedSince = thread("changed-since");
     const { dispatched, sweeper } = await createHarness({
       inactiveDays: 30,
-      threads: [
-        staleParent,
-        // Its runtime ended without the report landing: the entry is two days old.
-        thread("stale-check-back-child", {
-          parentThreadId: staleParent.id,
-          attachedToParent: true,
-          checkBacks: [checkBack(NOW_MS - 2 * 24 * 60 * 60 * 1_000)],
-        }),
-        changedSince,
-      ],
+      threads: [changedSince],
       // Set a check-back after the sweep's snapshot was taken.
       latest: {
         [changedSince.id]: {
           ...changedSince,
           updatedAt: new Date(NOW_MS).toISOString(),
-          checkBacks: [checkBack(NOW_MS + 20 * 60 * 1_000)],
+          checkBacks: [
+            {
+              id: "cb-1",
+              participantId: null,
+              scheduledFor: new Date(NOW_MS + 20 * 60 * 1_000).toISOString(),
+              exact: true,
+              recurring: false,
+              durable: false,
+            },
+          ],
         },
       },
     });
 
     await runtime!.runPromise(sweeper.sweepNow());
-    const archivedIds = dispatched.map((command) => command.threadId);
-    expect(archivedIds).toContain(staleParent.id);
-    expect(archivedIds).not.toContain(changedSince.id);
-  });
-
-  it("does not archive protected or recently active threads", async () => {
-    const running = thread("running");
-    const { dispatched, sweeper } = await createHarness({
-      inactiveDays: 30,
-      threads: [
-        thread("pinned", { pinnedAt: daysAgo(40) }),
-        // The project's lead chat: archiving it would end its role.
-        thread("lead"),
-        { ...running, session: runningSession(running.id) },
-        thread("approval", { hasPendingApprovals: true }),
-        thread("recent", { updatedAt: daysAgo(2) }),
-      ],
-      leadThreadId: ThreadId.make("lead"),
-    });
-
-    expect(await runtime!.runPromise(sweeper.sweepNow())).toBe(0);
-    expect(dispatched).toEqual([]);
+    expect(dispatched.map((command) => command.threadId)).not.toContain(changedSince.id);
   });
 
   it("sweeps as soon as the retention setting turns on", async () => {

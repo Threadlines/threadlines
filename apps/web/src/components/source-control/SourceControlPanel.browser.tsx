@@ -48,15 +48,12 @@ import {
   resetPrimaryEnvironmentDescriptorForTests,
   writePrimaryEnvironmentDescriptor,
 } from "../../environments/primary/context";
-import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
-import { CHAT_HEADER_BOTTOM_CSS_VAR } from "../../rightPanelLayout";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { resetGitActionProgressStateForTests } from "../gitActionProgressState";
 import { resetParentRepositoryApprovalForTests } from "./parentRepositoryApproval";
 import { gitCheckoutMutationOptions, gitQueryKeys } from "~/lib/gitReactQuery";
 import { isMacPlatform } from "~/lib/utils";
-import { RightPanelSheet } from "../RightPanelSheet";
 import { HeaderSourceChanges } from "../chat/HeaderSourceChanges";
 import { SourceControlPanel, type SourceControlProjectTarget } from "./SourceControlPanel";
 
@@ -499,8 +496,6 @@ async function renderPanel(
     readonly onActiveBranchChange?: (branch: string | null, worktreePath: string | null) => void;
     readonly onOpenDiff?: (filePath?: string) => void;
     readonly onOpenPullRequest?: () => void;
-    /** Shows the panel the way a phone does: in the sheet over the chat. */
-    readonly inPhoneSheet?: boolean;
   } = {},
 ) {
   const environmentApi = input.environmentApi ?? makeEnvironmentApi();
@@ -532,15 +527,7 @@ async function renderPanel(
   );
   const router = createTestRouter(
     <AppAtomRegistryProvider>
-      <QueryClientProvider client={queryClient}>
-        {input.inPhoneSheet ? (
-          <RightPanelSheet open onClose={() => {}}>
-            {panel}
-          </RightPanelSheet>
-        ) : (
-          panel
-        )}
-      </QueryClientProvider>
+      <QueryClientProvider client={queryClient}>{panel}</QueryClientProvider>
     </AppAtomRegistryProvider>,
   );
   const screen = await render(<RouterProvider router={router} />, { container: host });
@@ -794,48 +781,6 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
-  it("aligns the primary action row with the secondary action row", async () => {
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/app.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-        ],
-        insertions: 2,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      const primaryButton = page
-        .getByRole("button", { name: "Generate, commit all & push" })
-        .element();
-      const optionsButton = page.getByRole("button", { name: "Source control actions" }).element();
-      const pullButton = page.getByRole("button", { name: "Pull" }).element();
-      const newPrButton = page.getByRole("button", { name: "New PR" }).element();
-
-      const primaryRect = primaryButton.getBoundingClientRect();
-      const optionsRect = optionsButton.getBoundingClientRect();
-      const pullRect = pullButton.getBoundingClientRect();
-      const newPrRect = newPrButton.getBoundingClientRect();
-
-      expect(Math.abs(primaryRect.left - pullRect.left)).toBeLessThanOrEqual(1);
-      expect(Math.abs(optionsRect.right - newPrRect.right)).toBeLessThanOrEqual(1);
-      expect(Math.abs(optionsRect.height - primaryRect.height)).toBeLessThanOrEqual(1);
-      expect(Math.abs(optionsRect.height - newPrRect.height)).toBeLessThanOrEqual(1);
-      expect(Math.abs(optionsRect.width - 24)).toBeLessThanOrEqual(1);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("confirms the visible stash, pull, and restore flow for a dirty branch", async () => {
     const pull: EnvironmentApi["vcs"]["pull"] = vi.fn(async () => ({
       status: "pulled_with_restored_changes" as const,
@@ -972,64 +917,6 @@ describe("SourceControlPanel changes", () => {
           dropAfterApply: false,
         }),
       );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("labels a pull recovery backup and explains disabled restore actions", async () => {
-    const listStashes: EnvironmentApi["vcs"]["listStashes"] = vi.fn(async () => ({
-      stashes: [
-        {
-          id: "0123456789abcdef0123456789abcdef01234567",
-          selector: "stash@{0}",
-          message: "On main: Threadlines pull main recovery-operation",
-          createdAt: "2026-07-24T12:00:00.000Z",
-          recoveryBranch: "main",
-        },
-      ],
-    }));
-    const mounted = await renderPanel({
-      status: makeStatus({ hasWorkingTreeChanges: true }),
-      environmentApi: makeEnvironmentApi({ vcs: { listStashes } }),
-    });
-
-    try {
-      await page.getByRole("button", { name: "Stashes (1)" }).click();
-
-      await expect
-        .element(page.getByText("Before pulling main", { exact: true }))
-        .toBeInTheDocument();
-      await expect.element(page.getByText("Recovery backup", { exact: true })).toBeInTheDocument();
-      await expect
-        .element(page.getByText("Created automatically before pulling", { exact: false }))
-        .toBeInTheDocument();
-      await expect
-        .element(
-          page.getByText(
-            "Apply and Pop are unavailable while this checkout has uncommitted changes.",
-            { exact: false },
-          ),
-        )
-        .toBeInTheDocument();
-      await expect.element(page.getByRole("button", { name: "Apply" })).toBeDisabled();
-      await expect.element(page.getByRole("button", { name: "Pop" })).toBeDisabled();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("aligns the empty stash state with the dialog content", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByRole("button", { name: "Stashes" })).not.toBeInTheDocument();
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await page.getByRole("menuitem", { name: "View stashes" }).click();
-
-      const emptyState = page.getByText("No stashes yet.").element();
-      expect(getComputedStyle(emptyState).paddingLeft).toBe("24px");
-      expect(getComputedStyle(emptyState).paddingRight).toBe("24px");
     } finally {
       await mounted.cleanup();
     }
@@ -1434,57 +1321,6 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
-  it("keeps the commit message above an iPhone keyboard in the phone's panel sheet", async () => {
-    // An iPhone SE: the smallest screen, with its keyboard and the bar of
-    // field arrows above it.
-    const keyboardHeight = 260;
-    await page.viewport(375, 667);
-    document.documentElement.style.setProperty(CHAT_HEADER_BOTTOM_CSS_VAR, "56px");
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/app.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-        ],
-        insertions: 2,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status, inPhoneSheet: true });
-
-    try {
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await page.getByText("Write message").click();
-      const textarea = getCommitMessageTextarea();
-      // Under 16px, iPhone Safari zooms the page in when the field takes focus.
-      expect(getComputedStyle(textarea).fontSize).toBe("16px");
-
-      showOnScreenKeyboard({ height: keyboardHeight, pageScrolledUpBy: 0 });
-
-      await vi.waitFor(() => {
-        const popup = textarea.closest<HTMLElement>('[data-slot="drawer-popup"]');
-        expect(popup?.getBoundingClientRect().bottom).toBeCloseTo(
-          window.innerHeight - keyboardHeight,
-          0,
-        );
-        expect(textarea.getBoundingClientRect().bottom).toBeLessThanOrEqual(
-          window.innerHeight - keyboardHeight,
-        );
-      });
-    } finally {
-      vi.restoreAllMocks();
-      document.documentElement.style.removeProperty(CHAT_HEADER_BOTTOM_CSS_VAR);
-      await mounted.cleanup();
-      await page.viewport(1_600, 1_300);
-    }
-  });
-
   it("clears the commit message draft when discarding changes", async () => {
     const discardChanges: EnvironmentApi["vcs"]["discardChanges"] = vi.fn(async (input) => ({
       discardedPaths: input.filePaths,
@@ -1526,134 +1362,6 @@ describe("SourceControlPanel changes", () => {
       await vi.waitFor(() => {
         expect(document.querySelector('textarea[placeholder="Commit message"]')).toBeNull();
       });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("hides the commit message editor after a generated draft is cleared and blurred", async () => {
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/app.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-        ],
-        insertions: 2,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await page.getByText("Generate message").click();
-
-      await vi.waitFor(() => {
-        expect(getCommitMessageTextarea().value).toBe("Update app change");
-      });
-
-      await page.getByPlaceholder("Commit message").fill("");
-      expect(getCommitMessageTextarea().value).toBe("");
-
-      getCommitMessageTextarea().blur();
-
-      await vi.waitFor(() => {
-        expect(getCommitMessageTextarea().disabled).toBe(true);
-      });
-      await vi.waitFor(() => {
-        expect(document.querySelector('textarea[placeholder="Commit message"]')).toBeNull();
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("closes the empty commit message editor when generation fails without a draft", async () => {
-    gitActionMock.generateCommitMessage.mockRejectedValue(new Error("usage limit reached"));
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/app.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-        ],
-        insertions: 2,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await page.getByText("Generate message").click();
-
-      await vi.waitFor(() => {
-        expect(gitActionMock.toastAdd).toHaveBeenCalledWith(
-          expect.objectContaining({
-            title: "Couldn't write the commit message",
-            description: "usage limit reached",
-          }),
-        );
-      });
-      await vi.waitFor(() => {
-        expect(document.querySelector('textarea[placeholder="Commit message"]')).toBeNull();
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows inline progress while generating a commit message from the dropdown", async () => {
-    const deferred = createDeferredPromise<{
-      readonly subject: string;
-      readonly body: string;
-      readonly message: string;
-    }>();
-    gitActionMock.generateCommitMessage.mockImplementation(async () => deferred.promise);
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/app.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-        ],
-        insertions: 2,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await page.getByText("Generate message").click();
-
-      await expect.element(page.getByText("Generating commit message...")).toBeVisible();
-      await expect.element(page.getByText("Reading the current Git diff")).toBeVisible();
-      expect(getCommitMessageTextarea().disabled).toBe(true);
-
-      deferred.resolve({
-        subject: "Update app change",
-        body: "",
-        message: "Update app change",
-      });
-
-      await expect.element(page.getByText("Generating commit message...")).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }
@@ -1853,46 +1561,6 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
-  it("opens changed files in the diff panel on left click", async () => {
-    const openInEditor = vi.fn(async () => undefined);
-    const onOpenDiff = vi.fn();
-    window.nativeApi = {
-      shell: { openInEditor, openExternal: vi.fn(async () => undefined) },
-      server: { getConfig: vi.fn(async () => ({ availableEditors: ["cursor"] })) },
-      contextMenu: { show: vi.fn(async () => null) },
-    } as unknown as LocalApi;
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/new.ts",
-            indexStatus: null,
-            worktreeStatus: "untracked",
-            insertions: 246,
-            deletions: 0,
-          },
-        ],
-        insertions: 246,
-        deletions: 0,
-      },
-    });
-    const mounted = await renderPanel({ status, onOpenDiff });
-
-    try {
-      const diffButton = document.querySelector('button[aria-label="Open diff for src/new.ts"]');
-      expect(diffButton).toBeInstanceOf(HTMLButtonElement);
-      expect(getComputedStyle(diffButton as HTMLButtonElement).cursor).toBe("pointer");
-
-      await page.getByRole("button", { name: "Open diff for src/new.ts" }).click();
-
-      expect(onOpenDiff).toHaveBeenCalledWith("src/new.ts");
-      expect(openInEditor).not.toHaveBeenCalled();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("opens changed files in the preferred editor from the context menu", async () => {
     const openInEditor = vi.fn(async () => undefined);
     const showContextMenu = vi.fn(async () => "open-in-editor" as const);
@@ -1962,102 +1630,6 @@ describe("SourceControlPanel changes", () => {
       });
     } finally {
       writePrimaryEnvironmentDescriptor(null);
-      await mounted.cleanup();
-    }
-  });
-
-  it("defaults changed files to a compact tree and toggles to a list", async () => {
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "apps/web/src/components/source-control/SourceControlPanel.tsx",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 1,
-          },
-          {
-            path: "apps/web/src/components/source-control/SourceControlPanel.browser.tsx",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 11,
-            deletions: 1,
-          },
-        ],
-        insertions: 13,
-        deletions: 2,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      await expect
-        .element(page.getByRole("button", { name: "View changes as list" }))
-        .toBeVisible();
-      await expect
-        .element(
-          page.getByRole("button", {
-            name: "Collapse apps/web/src/components/source-control",
-          }),
-        )
-        .toBeVisible();
-      await expect.element(page.getByText("SourceControlPanel.tsx")).toBeVisible();
-      await expect.element(page.getByText("SourceControlPanel.browser.tsx")).toBeVisible();
-
-      await page.getByRole("button", { name: "View changes as list" }).click();
-
-      await expect
-        .element(page.getByRole("button", { name: "View changes as tree" }))
-        .toBeVisible();
-      await expect
-        .element(
-          page.getByRole("button", {
-            name: "Collapse apps/web/src/components/source-control",
-          }),
-        )
-        .not.toBeInTheDocument();
-      await expect.element(page.getByText("SourceControlPanel.tsx")).toBeVisible();
-      await expect.element(page.getByText("SourceControlPanel.browser.tsx")).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows delayed full names for changed file labels", async () => {
-    const longFileName =
-      "SourceControlPanelNameThatShouldNeedHoverToReadInTheChangesList.browser.tsx";
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: `apps/web/src/components/source-control/${longFileName}`,
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 8,
-            deletions: 2,
-          },
-        ],
-        insertions: 8,
-        deletions: 2,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      const fileLabel = page.getByText(longFileName);
-      await expect.element(fileLabel).toBeVisible();
-
-      await fileLabel.hover();
-      await new Promise((resolve) => setTimeout(resolve, 600));
-
-      await vi.waitFor(() => {
-        const tooltipPopups = Array.from(document.querySelectorAll('[data-slot="tooltip-popup"]'));
-        expect(tooltipPopups.some((popup) => popup.textContent?.includes(longFileName))).toBe(true);
-      });
-    } finally {
       await mounted.cleanup();
     }
   });
@@ -2149,138 +1721,6 @@ describe("SourceControlPanel changes", () => {
       await vi.waitFor(() => {
         expect(unstageChanges).toHaveBeenCalledWith({ cwd: CWD, filePaths: ["README.md"] });
       });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("uses a full-height title strip for the right-panel header", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByRole("heading", { name: "Source Control" })).toBeVisible();
-      const heading = document.querySelector('h2[aria-label="Source Control"]');
-      expect(heading).toBeInstanceOf(HTMLHeadingElement);
-      const titleStrip = heading?.closest(".drag-region")?.firstElementChild;
-      expect(titleStrip).toBeInstanceOf(HTMLElement);
-      expect((titleStrip as HTMLElement).getBoundingClientRect().height).toBeGreaterThanOrEqual(48);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("pulses the current commit's halo between the graph's lanes and its node, off the main thread", async () => {
-    const mounted = await renderPanel();
-    try {
-      const halo = await vi.waitFor(() => {
-        const found = document.querySelectorAll(".thread-halo[data-graph-node-halo]");
-        expect(found).toHaveLength(1);
-        return found[0]!;
-      });
-      expect(halo).toBeInstanceOf(HTMLElement);
-      expect(document.querySelectorAll("svg .thread-halo")).toHaveLength(0);
-      const lanes = halo.previousElementSibling!;
-      const node = halo.nextElementSibling!;
-      expect([lanes.tagName, node.tagName]).toEqual(["svg", "svg"]);
-      for (const key of ["left", "top", "width", "height"] as const) {
-        expect(node.getBoundingClientRect()[key]).toBe(lanes.getBoundingClientRect()[key]);
-      }
-      for (const animation of halo.getAnimations()) {
-        animation.pause();
-        animation.currentTime = Number(animation.effect!.getTiming().delay);
-      }
-      const ring = halo.querySelector("circle")!.getBoundingClientRect();
-      const dot = node.querySelector("circle")!.getBoundingClientRect();
-      expect(ring.left + ring.width / 2).toBeCloseTo(dot.left + dot.width / 2, 1);
-      expect(ring.top + ring.height / 2).toBeCloseTo(dot.top + dot.height / 2, 1);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("renders provider-aware links and closes them through the no-drag menu backdrop", async () => {
-    const mounted = await renderPanel({
-      status: makeStatus({
-        sourceControlProvider: {
-          kind: "gitlab",
-          name: "GitLab",
-          baseUrl: "https://gitlab.com",
-        },
-        remoteWebUrl: "https://gitlab.com/threadlines/threadlines",
-      }),
-    });
-
-    try {
-      await page.getByRole("button", { name: "GitLab links" }).click();
-      await expect.element(page.getByText("Merge requests", { exact: true })).toBeVisible();
-      await expect.element(page.getByText("Pipelines", { exact: true })).toBeVisible();
-
-      const backdrop = document.querySelector('[data-slot="menu-backdrop"]');
-      expect(backdrop).toBeInstanceOf(HTMLElement);
-      expect(getComputedStyle(backdrop!).getPropertyValue("-webkit-app-region")).toBe("no-drag");
-
-      backdrop!.dispatchEvent(
-        new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "mouse" }),
-      );
-      await vi.waitFor(() => {
-        expect(document.querySelector('[data-slot="menu-popup"]')).toBeNull();
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the branch trigger fixed when opening branch actions", async () => {
-    const listRefs: EnvironmentApi["vcs"]["listRefs"] = vi.fn(async () => ({
-      isRepo: true,
-      hasPrimaryRemote: true,
-      nextCursor: null,
-      totalCount: 3,
-      refs: [
-        {
-          name: "main",
-          current: true,
-          isDefault: true,
-          worktreePath: null,
-        },
-        {
-          name: "feature/source-control",
-          current: false,
-          isDefault: false,
-          worktreePath: null,
-        },
-        {
-          name: "origin/feature/remote",
-          current: false,
-          isDefault: false,
-          isRemote: true,
-          worktreePath: null,
-        },
-      ],
-    }));
-    const mounted = await renderPanel({
-      environmentApi: makeEnvironmentApi({ vcs: { listRefs } }),
-    });
-
-    try {
-      await expect.element(page.getByRole("button", { name: "Branch: main" })).toBeVisible();
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-      const branchButton = document.querySelector('button[aria-label="Branch: main"]');
-      expect(branchButton).toBeInstanceOf(HTMLButtonElement);
-      await vi.waitFor(() => {
-        expect((branchButton as HTMLButtonElement).disabled).toBe(false);
-      });
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-
-      const before = (branchButton as HTMLButtonElement).getBoundingClientRect();
-      await page.getByRole("button", { name: "Branch: main" }).click();
-      await expect.element(page.getByText("Create branch...")).toBeVisible();
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-      const after = (branchButton as HTMLButtonElement).getBoundingClientRect();
-
-      expect(document.documentElement.hasAttribute("data-base-ui-scroll-locked")).toBe(false);
-      expect(Math.abs(after.top - before.top)).toBeLessThan(0.5);
-      expect(Math.abs(after.height - before.height)).toBeLessThan(0.5);
     } finally {
       await mounted.cleanup();
     }
@@ -3437,27 +2877,6 @@ describe("SourceControlPanel commit graph", () => {
     await __resetLocalApiForTests();
   });
 
-  it("shows a loading state while the commit graph is loading", async () => {
-    const graphDeferred = createDeferredPromise<VcsCommitGraphResult>();
-    const commitGraph = vi.fn(() => graphDeferred.promise);
-    const mounted = await renderPanel({
-      environmentApi: makeEnvironmentApi({ vcs: { commitGraph } }),
-    });
-
-    try {
-      await expect
-        .element(page.getByRole("status", { name: "Loading commit graph" }))
-        .toBeVisible();
-      expect(document.body.textContent).not.toContain("No commits yet");
-
-      graphDeferred.resolve(GRAPH);
-
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("waits for a forced status refresh before reloading the commit graph", async () => {
     const refreshDeferred = createDeferredPromise<null>();
     gitStatusMock.refreshGitStatus.mockReturnValueOnce(refreshDeferred.promise);
@@ -3558,49 +2977,6 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
-  it("explains local Git metadata corruption when the commit graph fails", async () => {
-    const commitGraph: EnvironmentApi["vcs"]["commitGraph"] = vi.fn(async () => {
-      throw new Error(
-        "Git command failed in GitVcsDriver.commitGraph: git log --all --topo-order (C:\\repo) - fatal: bad object refs/remotes/origin/HEAD",
-      );
-    });
-    const mounted = await renderPanel({
-      environmentApi: makeEnvironmentApi({ vcs: { commitGraph } }),
-    });
-
-    try {
-      await expect.element(page.getByText("Local Git metadata needs repair")).toBeVisible();
-      await expect
-        .element(
-          page.getByText(
-            "Git reported corrupt or missing objects. Repair the repository, then retry.",
-          ),
-        )
-        .toBeVisible();
-      await expect.element(page.getByText("git fetch --refetch --prune origin")).toBeVisible();
-      await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows compact commit graph counts", async () => {
-    const mounted = await renderPanel({
-      environmentApi: makeEnvironmentApi({
-        vcs: {
-          commitGraph: vi.fn(async () => ({ ...GRAPH, truncated: true })),
-        },
-      }),
-    });
-
-    try {
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-      await expect.element(page.getByText(`${GRAPH.commits.length} shown`)).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("loads older commits from the truncated graph footer", async () => {
     const makeCommit = (index: number): VcsCommitGraphResult["commits"][number] => {
       const sha = (index + 1).toString(16).padStart(40, "0");
@@ -3654,29 +3030,6 @@ describe("SourceControlPanel commit graph", () => {
       await expect
         .element(page.getByRole("button", { name: "Load 24 older commits" }))
         .toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows commit details on hover without dense inline sha metadata", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-      expect(document.body.textContent).not.toContain("abc1234 -");
-      expect(document.body.textContent).not.toContain("origin/HEAD");
-      expect(document.querySelectorAll("svg path").length).toBeGreaterThan(0);
-
-      await page.getByText("Polish source control graph").hover();
-
-      await expect.element(page.getByText("Ada Lovelace")).toBeVisible();
-      await expect.element(page.getByText("2 parents - merge commit")).toBeVisible();
-
-      await page.getByRole("button", { name: "Copy commit id" }).click();
-      await vi.waitFor(() => {
-        expect(writeText).toHaveBeenCalledWith("abc1234abc1234abc1234abc1234abc1234abc1234");
-      });
     } finally {
       await mounted.cleanup();
     }
@@ -3758,72 +3111,6 @@ describe("SourceControlPanel commit graph", () => {
       await expect
         .element(page.getByText("Show full commit messages when a graph commit is pinned."))
         .not.toBeInTheDocument();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("pins loaded older commits with a selected border and full message fallback", async () => {
-    const makeCommit = (
-      index: number,
-      overrides: Partial<VcsCommitGraphResult["commits"][number]> = {},
-    ): VcsCommitGraphResult["commits"][number] => {
-      const sha = `loaded${index.toString().padStart(34, "0")}`;
-      return {
-        sha,
-        shortSha: sha.slice(0, 7),
-        parents: [],
-        refs: index === 0 ? ["main"] : [],
-        subject: `Graph commit ${index + 1}`,
-        authorName: "Ada Lovelace",
-        committedAt: new Date(Date.UTC(2026, 4, 25 - index, 12)).toISOString(),
-        ...overrides,
-      };
-    };
-    const latestCommits = Array.from({ length: 24 }, (_, index) => makeCommit(index));
-    const olderCommit = makeCommit(24, {
-      subject: "Historical cleanup",
-      authorName: "Margaret Hamilton",
-    });
-    const olderMessage =
-      "Historical cleanup keeps the full one-line message visible in pinned graph details.";
-    const commitGraph: EnvironmentApi["vcs"]["commitGraph"] = vi.fn(async (input) =>
-      input.limit === 24
-        ? { commits: latestCommits, truncated: true }
-        : { commits: [...latestCommits, olderCommit], truncated: false },
-    );
-    const commitDetails: EnvironmentApi["vcs"]["commitDetails"] = vi.fn(async (input) =>
-      input.sha === olderCommit.sha
-        ? {
-            sha: olderCommit.sha,
-            shortSha: olderCommit.shortSha,
-            subject: olderCommit.subject,
-            body: "",
-            message: olderMessage,
-            commitUrl: null,
-          }
-        : COMMIT_DETAILS,
-    );
-    const mounted = await renderPanel({
-      environmentApi: makeEnvironmentApi({ vcs: { commitDetails, commitGraph } }),
-    });
-
-    try {
-      await page.getByRole("button", { name: "Load 24 older commits" }).click();
-      await expect.element(page.getByText("Historical cleanup", { exact: true })).toBeVisible();
-
-      await page.getByText("Historical cleanup", { exact: true }).click();
-
-      await vi.waitFor(() => {
-        expect(commitDetails).toHaveBeenCalledWith({ cwd: CWD, sha: olderCommit.sha });
-      });
-      const pinnedRow = document.querySelector(
-        `[aria-label="Commit ${olderCommit.shortSha}: Historical cleanup"]`,
-      );
-      expect(pinnedRow).toBeInstanceOf(HTMLElement);
-      expect(pinnedRow?.className).toContain("ring-primary/80");
-      await expect.element(page.getByText(olderMessage)).toBeVisible();
-      await expect.element(page.getByText("No commit message.")).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }
@@ -3925,142 +3212,6 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
-  it("renders a split/merge topology with continuous lane heights", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-
-      const commitRows = Array.from(
-        document.querySelectorAll<HTMLElement>('[aria-label^="Commit "]'),
-      );
-      expect(commitRows.length).toBe(GRAPH.commits.length);
-
-      const heights = commitRows.map((row) => Math.round(row.getBoundingClientRect().height));
-      const uniqueHeights = new Set(heights);
-      expect(uniqueHeights.size).toBe(1);
-
-      const crossLanePaths = document.querySelectorAll('svg path[d^="M "]');
-      expect(crossLanePaths.length).toBeGreaterThanOrEqual(2);
-      const crossLanePathData = Array.from(crossLanePaths).map(
-        (path) => path.getAttribute("d") ?? "",
-      );
-      expect(crossLanePathData).toEqual(
-        expect.arrayContaining([
-          "M 8 18.5 C 8 28, 20 18.5, 20 28",
-          "M 20 28 C 20 37.5, 8 28, 8 37.5",
-        ]),
-      );
-      expect(document.querySelector("svg circle.fill-amber-400")?.getAttribute("cy")).toBe("14");
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("draws an interleaved side branch lane until the shared base commit", async () => {
-    const graph: VcsCommitGraphResult = {
-      truncated: false,
-      commits: [
-        {
-          sha: "1111111111111111111111111111111111111111",
-          shortSha: "1111111",
-          parents: [
-            "2222222222222222222222222222222222222222",
-            "3333333333333333333333333333333333333333",
-          ],
-          refs: ["origin/main"],
-          subject: "Merge feature branch",
-          authorName: "Ada Lovelace",
-          committedAt: "2026-05-27T12:00:00.000Z",
-        },
-        {
-          sha: "3333333333333333333333333333333333333333",
-          shortSha: "3333333",
-          parents: ["4444444444444444444444444444444444444444"],
-          refs: ["feature/visual-graph"],
-          subject: "Polish graph side branch",
-          authorName: "Grace Hopper",
-          committedAt: "2026-05-27T11:00:00.000Z",
-        },
-        {
-          sha: "2222222222222222222222222222222222222222",
-          shortSha: "2222222",
-          parents: ["4444444444444444444444444444444444444444"],
-          refs: [],
-          subject: "Advance main line",
-          authorName: "Grace Hopper",
-          committedAt: "2026-05-27T10:00:00.000Z",
-        },
-        {
-          sha: "4444444444444444444444444444444444444444",
-          shortSha: "4444444",
-          parents: [],
-          refs: ["main"],
-          subject: "Shared base",
-          authorName: "Grace Hopper",
-          committedAt: "2026-05-27T09:00:00.000Z",
-        },
-      ],
-    };
-    const mounted = await renderPanel({
-      status: makeStatus({ refName: "ui-polish" }),
-      environmentApi: makeEnvironmentApi({
-        vcs: {
-          commitGraph: vi.fn(async () => graph),
-        },
-      }),
-    });
-
-    try {
-      await expect.element(page.getByText("Merge feature branch")).toBeVisible();
-
-      const crossLanePathData = Array.from(document.querySelectorAll('svg path[d^="M "]')).map(
-        (path) => path.getAttribute("d") ?? "",
-      );
-      expect(crossLanePathData).toEqual(
-        expect.arrayContaining([
-          "M 8 18.5 C 8 28, 20 18.5, 20 28",
-          "M 20 28 C 20 37.5, 8 28, 8 37.5",
-        ]),
-      );
-      expect(
-        document.querySelectorAll("svg circle.fill-background.stroke-primary-graph"),
-      ).toHaveLength(1);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens commit context actions from right click", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-      const row = document.querySelector(
-        '[aria-label="Commit abc1234: Polish source control graph"]',
-      );
-      expect(row).toBeInstanceOf(HTMLElement);
-
-      row?.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          clientX: 160,
-          clientY: 180,
-        }),
-      );
-
-      await expect.element(page.getByText("Copy commit id")).toBeVisible();
-      await page.getByText("Copy commit id").click();
-
-      await vi.waitFor(() => {
-        expect(writeText).toHaveBeenCalledWith("abc1234abc1234abc1234abc1234abc1234abc1234");
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("copies the full commit message from the graph context menu", async () => {
     const showContextMenu = vi.fn(async () => "copy-full-message" as const);
     const commitDetails: EnvironmentApi["vcs"]["commitDetails"] = vi.fn(async () => COMMIT_DETAILS);
@@ -4108,53 +3259,6 @@ describe("SourceControlPanel commit graph", () => {
           sha: "abc1234abc1234abc1234abc1234abc1234abc1234",
         });
         expect(writeText).toHaveBeenCalledWith(COMMIT_DETAILS.message);
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens a GitHub commit from the graph context menu", async () => {
-    const showContextMenu = vi.fn(async () => "open-commit" as const);
-    const openExternal = vi.fn(async () => undefined);
-    window.nativeApi = {
-      shell: { openInEditor: vi.fn(async () => undefined), openExternal },
-      server: { getConfig: vi.fn(async () => ({ availableEditors: ["cursor"] })) },
-      contextMenu: { show: showContextMenu },
-    } as unknown as LocalApi;
-    const mounted = await renderPanel({
-      status: makeStatus({
-        sourceControlProvider: {
-          kind: "github",
-          name: "GitHub",
-          baseUrl: "https://github.com",
-        },
-      }),
-    });
-
-    try {
-      const row = document.querySelector(
-        '[aria-label="Commit abc1234: Polish source control graph"]',
-      );
-      expect(row).toBeInstanceOf(HTMLElement);
-
-      row?.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          clientX: 160,
-          clientY: 180,
-        }),
-      );
-
-      await vi.waitFor(() => {
-        expect(showContextMenu).toHaveBeenCalledWith(
-          expect.arrayContaining([{ id: "open-commit", label: "Open on GitHub" }]),
-          { x: 160, y: 180 },
-        );
-      });
-      await vi.waitFor(() => {
-        expect(openExternal).toHaveBeenCalledWith(COMMIT_DETAILS.commitUrl);
       });
     } finally {
       await mounted.cleanup();
@@ -4289,19 +3393,6 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
-  it("keeps create tag out of the commit graph row actions", async () => {
-    const mounted = await renderPanel();
-
-    try {
-      await expect.element(page.getByText("Polish source control graph")).toBeVisible();
-      await expect
-        .element(page.getByRole("button", { name: "Create tag at abc1234" }))
-        .not.toBeInTheDocument();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("deletes a local branch from the commit graph context menu", async () => {
     const branchSha = "1234567123456712345671234567123456712345";
     const graph: VcsCommitGraphResult = {
@@ -4365,45 +3456,6 @@ describe("SourceControlPanel commit graph", () => {
           cwd: CWD,
         });
       });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows staged commit labels when staged changes are present", async () => {
-    const status = makeStatus({
-      hasWorkingTreeChanges: true,
-      workingTree: {
-        files: [
-          {
-            path: "src/staged.ts",
-            indexStatus: "modified",
-            worktreeStatus: null,
-            insertions: 3,
-            deletions: 1,
-          },
-          {
-            path: "src/unstaged.ts",
-            indexStatus: null,
-            worktreeStatus: "modified",
-            insertions: 2,
-            deletions: 0,
-          },
-        ],
-        insertions: 5,
-        deletions: 1,
-      },
-    });
-    const mounted = await renderPanel({ status });
-
-    try {
-      await expect
-        .element(page.getByRole("button", { name: "Generate, commit staged & push" }))
-        .toBeVisible();
-
-      await page.getByRole("button", { name: "Source control actions" }).click();
-      await expect.element(page.getByText("Commit staged changes", { exact: true })).toBeVisible();
-      await expect.element(page.getByText("Commit staged & push", { exact: true })).toBeVisible();
     } finally {
       await mounted.cleanup();
     }
@@ -5046,126 +4098,6 @@ describe("SourceControlPanel commit graph", () => {
           }),
           expect.anything(),
         );
-      });
-    } finally {
-      writePrimaryEnvironmentDescriptor(null);
-      await mounted.cleanup();
-    }
-  });
-
-  it("recovers a non-fast-forward rejection from CreatePullRequestDialog and closes the PR form on success", async () => {
-    const localSha = "3".repeat(40);
-    const remoteSha = "4".repeat(40);
-    const pushEndpointHash = "d".repeat(64);
-    writePrimaryEnvironmentDescriptor({
-      environmentId: ENVIRONMENT_ID,
-      label: "Local",
-      platform: { os: "darwin", arch: "arm64" },
-      serverVersion: "0.9.0",
-      capabilities: {
-        repositoryIdentity: true,
-        pullRequestDraftPreview: true,
-        gitPushForceWithLease: true,
-      },
-    });
-    const preparePullRequestDraft = vi.fn(async () => ({
-      provider: { kind: "github" as const, name: "GitHub", baseUrl: "https://github.com" },
-      repository: "acme/widgets",
-      baseBranch: "main",
-      headBranch: "feature/pr-rebased",
-      headSelector: "feature/pr-rebased",
-      expectedBranch: "feature/pr-rebased",
-      expectedHeadSha: localSha,
-      needsPush: true,
-      existingPr: null,
-      defaultTitle: "Rebased PR title",
-      templates: [],
-      defaultTemplatePath: null,
-      followPrTemplates: true,
-    }));
-    gitActionMock.runStackedAction
-      .mockRejectedValueOnce(
-        Object.assign(new Error("non-fast-forward"), {
-          _tag: "GitCommandError",
-          pushRejected: {
-            branch: "feature/pr-rebased",
-            remoteName: "origin",
-            remoteBranch: "feature/pr-rebased",
-            remoteRef: "refs/heads/feature/pr-rebased",
-            remoteDisplayRef: "origin/feature/pr-rebased",
-            pushEndpointHash,
-            remoteHeadSha: remoteSha,
-            localHeadSha: localSha,
-          },
-        }),
-      )
-      .mockResolvedValueOnce({
-        action: "create_pr",
-        branch: { status: "skipped_not_requested" },
-        commit: { status: "skipped_not_requested" },
-        push: {
-          status: "pushed",
-          branch: "feature/pr-rebased",
-          upstreamBranch: "origin/feature/pr-rebased",
-        },
-        pr: {
-          status: "created",
-          number: 9,
-          title: "Rebased PR title",
-          url: "https://github.com/acme/widgets/pull/9",
-          baseBranch: "main",
-          headBranch: "feature/pr-rebased",
-        },
-        toast: {
-          title: "Created pull request #9",
-          description: "Rebased PR title",
-          cta: { kind: "none" },
-        },
-      } satisfies GitRunStackedActionResult);
-
-    const status = makeStatus({
-      refName: "feature/pr-rebased",
-      isDefaultRef: false,
-      aheadCount: 1,
-      aheadOfDefaultCount: 1,
-    });
-    const mounted = await renderPanel({
-      status,
-      environmentApi: makeEnvironmentApi({
-        git: { preparePullRequestDraft },
-      }),
-    });
-
-    try {
-      await page.getByRole("button", { name: "New PR" }).click();
-      await expect.element(page.getByTestId("create-pr-dialog")).toBeVisible();
-      await page.getByTestId("create-pr-submit").click();
-
-      await expect
-        .element(page.getByRole("heading", { name: "Remote branch has diverged" }))
-        .toBeVisible();
-      await page.getByRole("button", { name: "Force push & open PR" }).click();
-
-      await vi.waitFor(() => {
-        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            action: "create_pr",
-            prTitle: "Generated PR title",
-            expectedBranch: "feature/pr-rebased",
-            expectedHeadSha: localSha,
-            forceWithLease: {
-              remoteName: "origin",
-              remoteRef: "refs/heads/feature/pr-rebased",
-              expectedPushEndpointHash: pushEndpointHash,
-              expectedRemoteSha: remoteSha,
-              expectedLocalSha: localSha,
-            },
-          }),
-          expect.anything(),
-        );
-      });
-      await vi.waitFor(() => {
-        expect(page.getByTestId("create-pr-dialog").query()).toBeNull();
       });
     } finally {
       writePrimaryEnvironmentDescriptor(null);

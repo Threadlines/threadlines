@@ -288,7 +288,7 @@ describe("ChatView (full app): setting a project up on another computer", () => 
         }),
       ]);
       await expect.element(page.getByText("Couldn't set up Project on Mac mini")).toBeVisible();
-      await page.getByRole("button", { name: "Show" }).click();
+      await page.getByRole("button", { name: "Show", exact: true }).click();
       const reopened = page.getByTestId("project-setup-dialog");
       await expect
         .element(reopened.getByTestId("project-setup-error"))

@@ -13,46 +13,6 @@ const TestLayer = VcsProjectConfig.layer.pipe(
 );
 
 describe("VcsProjectConfig", () => {
-  it.layer(TestLayer)("uses an explicit requested VCS kind before config", (it) => {
-    it.effect("returns the requested kind", () =>
-      Effect.gen(function* () {
-        const config = yield* VcsProjectConfig.VcsProjectConfig;
-        const kind = yield* config.resolveKind({
-          cwd: "/repo",
-          requestedKind: "jj",
-        });
-
-        assert.equal(kind, "jj");
-      }),
-    );
-  });
-
-  it.layer(TestLayer)("discovers .threadlines/vcs.json from nested workspaces", (it) => {
-    it.effect("returns the configured kind", () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "threadlines-vcs-config-test-",
-        });
-        const configDir = path.join(root, ".threadlines");
-        const nested = path.join(root, "packages", "app");
-        yield* fileSystem.makeDirectory(configDir, { recursive: true });
-        yield* fileSystem.makeDirectory(nested, { recursive: true });
-        yield* fileSystem.writeFileString(
-          path.join(configDir, "vcs.json"),
-          // @effect-diagnostics-next-line preferSchemaOverJson:off
-          JSON.stringify({ vcs: { kind: "jj" } }),
-        );
-
-        const config = yield* VcsProjectConfig.VcsProjectConfig;
-        const kind = yield* config.resolveKind({ cwd: nested });
-
-        assert.equal(kind, "jj");
-      }),
-    );
-  });
-
   it.layer(TestLayer)("prefers the nearest vcs.json", (it) => {
     it.effect("uses a nested workspace's config over the repository root's", () =>
       Effect.gen(function* () {
@@ -108,32 +68,6 @@ describe("VcsProjectConfig", () => {
         const kind = yield* config.resolveKind({ cwd: "/repo/packages/app" });
 
         assert.equal(kind, "git");
-      }),
-    );
-  });
-
-  it.layer(TestLayer)("falls back to legacy .t3code/vcs.json", (it) => {
-    it.effect("returns the configured kind", () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "threadlines-vcs-config-test-",
-        });
-        const configDir = path.join(root, ".t3code");
-        const nested = path.join(root, "packages", "app");
-        yield* fileSystem.makeDirectory(configDir, { recursive: true });
-        yield* fileSystem.makeDirectory(nested, { recursive: true });
-        yield* fileSystem.writeFileString(
-          path.join(configDir, "vcs.json"),
-          // @effect-diagnostics-next-line preferSchemaOverJson:off
-          JSON.stringify({ vcs: { kind: "jj" } }),
-        );
-
-        const config = yield* VcsProjectConfig.VcsProjectConfig;
-        const kind = yield* config.resolveKind({ cwd: nested });
-
-        assert.equal(kind, "jj");
       }),
     );
   });

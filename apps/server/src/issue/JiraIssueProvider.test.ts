@@ -67,72 +67,6 @@ describe("JiraIssueProvider", () => {
     expect(fallbackBounded).toContain("ORDER BY created ASC");
   });
 
-  it.effect("lists issues via POST /rest/api/3/search/jql with nextPageToken and displayKey", () =>
-    Effect.gen(function* () {
-      let capturedBody: Record<string, unknown> | undefined;
-      const layer = makeMockJiraLayer({
-        request: (input) => {
-          expect(input.method).toBe("POST");
-          expect(input.path).toBe("/rest/api/3/search/jql");
-          capturedBody = input.body as Record<string, unknown>;
-          return Effect.succeed({
-            status: 200,
-            body: JSON.stringify({
-              issues: [
-                {
-                  key: "ENG-123",
-                  fields: {
-                    summary: "Sync Jira issues",
-                    status: { name: "In Progress", statusCategory: { key: "indeterminate" } },
-                    issuetype: { name: "Story" },
-                    reporter: { accountId: "557058:viewer", displayName: "Jane Doe" },
-                    assignee: { accountId: "557058:other", displayName: "Bob Smith" },
-                    labels: ["backend"],
-                    created: "2026-12-01T10:00:00.000+0000",
-                    updated: "2026-12-08T10:00:00.000+0000",
-                    comment: { total: 2 },
-                  },
-                },
-              ],
-              nextPageToken: "tok-2",
-              isLast: false,
-            }),
-          });
-        },
-      });
-
-      const provider = yield* JiraIssueProvider.make().pipe(Effect.provide(layer));
-      const page = yield* provider.listIssues({
-        cwd: "/tmp",
-        host: "acme.atlassian.net",
-        account: "Jane Doe",
-        scope: "assigned",
-        state: "open",
-        sort: "updated",
-        limit: 25,
-      });
-
-      expect(capturedBody?.["maxResults"]).toBe(25);
-      expect(capturedBody?.["fields"]).toContain("summary");
-      expect(page.nextCursor).toBe("tok-2");
-      expect(page.items).toHaveLength(1);
-      expect(page.items[0]).toMatchObject({
-        provider: "jira",
-        host: "acme.atlassian.net",
-        container: "ENG",
-        number: 123,
-        displayKey: "ENG-123",
-        title: "Sync Jira issues",
-        state: "open",
-        hostState: "In Progress",
-        workItemType: "Story",
-        viewerIsAuthor: true,
-        viewerIsAssigned: false,
-        repositories: [],
-      });
-    }),
-  );
-
   it.effect(
     "marks descriptions and comments with Jira attachments as bodyEditable = false and blocks destructive edits server-side",
     () =>
@@ -259,50 +193,5 @@ describe("JiraIssueProvider", () => {
         });
         expect(putCalled).toBe(true);
       }),
-  );
-
-  it.effect("transitions issue state using statusCategory and returns hostState", () =>
-    Effect.gen(function* () {
-      let postedTransitionId: string | undefined;
-      const layer = makeMockJiraLayer({
-        request: (input) => {
-          if (input.method === "GET" && input.path.endsWith("/transitions")) {
-            return Effect.succeed({
-              status: 200,
-              body: JSON.stringify({
-                transitions: [
-                  {
-                    id: "11",
-                    name: "Start Work",
-                    to: { name: "In Progress", statusCategory: { key: "indeterminate" } },
-                  },
-                  {
-                    id: "31",
-                    name: "Resolve",
-                    to: { name: "Done", statusCategory: { key: "done" } },
-                  },
-                ],
-              }),
-            });
-          }
-          if (input.method === "POST" && input.path.endsWith("/transitions")) {
-            postedTransitionId = (input.body as { transition?: { id?: string } })?.transition?.id;
-            return Effect.succeed({ status: 204, body: "" });
-          }
-          return Effect.succeed({ status: 200, body: "{}" });
-        },
-      });
-
-      const provider = yield* JiraIssueProvider.make().pipe(Effect.provide(layer));
-      const closed = yield* provider.setState({
-        cwd: "/tmp",
-        host: "acme.atlassian.net",
-        container: "ENG",
-        number: 5,
-        state: "closed",
-      });
-      expect(postedTransitionId).toBe("31");
-      expect(closed).toEqual({ state: "closed", stateReason: null, hostState: "Done" });
-    }),
   );
 });

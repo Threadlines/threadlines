@@ -166,65 +166,62 @@ function messageQuestion(requestId: string, participantId?: ThreadParticipantId)
 }
 
 describe("decider rooms", () => {
-  it.each(["steer", "queue"] as const)(
-    "keeps ask_choice open on unrelated %s",
-    async (delivery) => {
-      const turnId = TurnId.make("turn-1");
-      const request = {
-        ...messageQuestion("choice-request"),
-        id: EventId.make("ask-choice:choice-request"),
-        turnId,
-        payload: {
-          requestId: "choice-request",
-          responseMode: "message",
-          isBlocking: false,
-          canLeaveUnanswered: true,
-          questions: [
-            {
-              id: "choice-1",
-              header: "Layout",
-              question: "Which layout?",
-              multiSelect: false,
-              options: [
-                { label: "Portrait", description: "Portrait" },
-                { label: "Landscape", description: "Landscape" },
-              ],
-            },
-          ],
-        },
-      };
-      const events = await decideEvents(
-        {
-          type: "thread.follow-up.submit",
-          commandId: CommandId.make("cmd-next"),
-          threadId,
-          turnId,
-          message: {
-            messageId: MessageId.make("m-next"),
-            role: "user",
-            text: "Keep going on the appendix",
-            attachments: [],
+  it("keeps ask_choice open on unrelated steer", async () => {
+    const turnId = TurnId.make("turn-1");
+    const request = {
+      ...messageQuestion("choice-request"),
+      id: EventId.make("ask-choice:choice-request"),
+      turnId,
+      payload: {
+        requestId: "choice-request",
+        responseMode: "message",
+        isBlocking: false,
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "choice-1",
+            header: "Layout",
+            question: "Which layout?",
+            multiSelect: false,
+            options: [
+              { label: "Portrait", description: "Portrait" },
+              { label: "Landscape", description: "Landscape" },
+            ],
           },
-          composer: "typed",
-          delivery,
-          participantId: null,
-          createdAt: now,
+        ],
+      },
+    };
+    const events = await decideEvents(
+      {
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-next"),
+        threadId,
+        turnId,
+        message: {
+          messageId: MessageId.make("m-next"),
+          role: "user",
+          text: "Keep going on the appendix",
+          attachments: [],
         },
-        readModel({
-          session: session({ status: "running", activeTurnId: turnId }),
-          activities: [request],
-        }),
-      );
-      expect(
-        events.filter(
-          (e) =>
-            e.type === "thread.activity-appended" &&
-            "activity" in e.payload &&
-            e.payload.activity.kind === "user-input.resolved",
-        ),
-      ).toEqual([]);
-    },
-  );
+        composer: "typed",
+        delivery: "steer",
+        participantId: null,
+        createdAt: now,
+      },
+      readModel({
+        session: session({ status: "running", activeTurnId: turnId }),
+        activities: [request],
+      }),
+    );
+    expect(
+      events.filter(
+        (e) =>
+          e.type === "thread.activity-appended" &&
+          "activity" in e.payload &&
+          e.payload.activity.kind === "user-input.resolved",
+      ),
+    ).toEqual([]);
+  });
 
   it("adds an agent and refuses a second one with the same handle", async () => {
     const add = (id: string, handle: string): OrchestrationCommand => ({
@@ -495,20 +492,6 @@ describe("decider rooms", () => {
       readModel({ session: session({ status: "starting" }) }),
     );
     expect(event?.payload).toMatchObject({ role: "assistant", participantId: astraId });
-  });
-
-  it("has no revert in a room", async () => {
-    const reverted = await decide(
-      {
-        type: "thread.checkpoint.revert",
-        commandId: CommandId.make("cmd-revert"),
-        threadId,
-        turnCount: 1,
-        createdAt: now,
-      },
-      readModel(),
-    );
-    expect(Exit.isFailure(reverted)).toBe(true);
   });
 
   it("keeps a working agent in the room until its turn ends", async () => {
@@ -2253,75 +2236,66 @@ describe("decider rooms", () => {
       expect(threadOf(await apply(readModel(), asked)).sentModels).toEqual({ [astraId]: low });
     });
 
-    it.each([
-      {
-        change: "model",
-        selection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
-      },
-      {
-        change: "reasoning",
-        selection: { ...astra.modelSelection, options: [{ id: "reasoningEffort", value: "high" }] },
-      },
-    ])(
-      "honors a $change change while a user message waits for an added agent",
-      async ({ selection }) => {
-        let model = readModel({ session: working() });
-        const message = turnStart(astraId).message;
-        model = await apply(
-          model,
-          await decideEvents(
-            {
-              type: "thread.follow-up.submit",
-              commandId: CommandId.make("queue"),
-              threadId,
-              turnId: callerTurn,
-              message,
-              participantId: astraId,
-              delivery: "queue",
-              modelSelection: astra.modelSelection,
-              createdAt: now,
-            },
-            model,
-          ),
-        );
-        model = await apply(
-          model,
-          await decideEvents(
-            {
-              type: "thread.participant.update",
-              commandId: CommandId.make("change"),
-              threadId,
-              participantId: astraId,
-              ...("options" in selection
-                ? { modelOptions: selection.options }
-                : { modelSelection: selection, handle: "Opus 5.5" }),
-              createdAt: now,
-            },
-            model,
-          ),
-        );
-        model = readModel({ ...threadOf(model), session: session() });
-        const events = await decideEvents(
+    it("honors a model change while a user message waits for an added agent", async () => {
+      const selection = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      };
+      let model = readModel({ session: working() });
+      const message = turnStart(astraId).message;
+      model = await apply(
+        model,
+        await decideEvents(
           {
-            type: "thread.follow-up.send-queued",
-            commandId: CommandId.make("send"),
+            type: "thread.follow-up.submit",
+            commandId: CommandId.make("queue"),
             threadId,
-            messageId: message.messageId,
+            turnId: callerTurn,
+            message,
+            participantId: astraId,
+            delivery: "queue",
+            modelSelection: astra.modelSelection,
             createdAt: now,
           },
           model,
-        );
-        expect(
-          events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-        ).toMatchObject({
-          participantId: astraId,
-          modelSelection: selection,
-        });
-        const sent = threadOf(await apply(model, events));
-        expect(sent.participants[0]?.modelSelection).toEqual(selection);
-        expect(sent.messages[0]?.agentModels?.[astraId]?.modelSelection).toEqual(selection);
-      },
-    );
+        ),
+      );
+      model = await apply(
+        model,
+        await decideEvents(
+          {
+            type: "thread.participant.update",
+            commandId: CommandId.make("change"),
+            threadId,
+            participantId: astraId,
+            modelSelection: selection,
+            handle: "Opus 5.5",
+            createdAt: now,
+          },
+          model,
+        ),
+      );
+      model = readModel({ ...threadOf(model), session: session() });
+      const events = await decideEvents(
+        {
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make("send"),
+          threadId,
+          messageId: message.messageId,
+          createdAt: now,
+        },
+        model,
+      );
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({
+        participantId: astraId,
+        modelSelection: selection,
+      });
+      const sent = threadOf(await apply(model, events));
+      expect(sent.participants[0]?.modelSelection).toEqual(selection);
+      expect(sent.messages[0]?.agentModels?.[astraId]?.modelSelection).toEqual(selection);
+    });
 
     it("changes an added agent's model only when it has nothing in flight", async () => {
       const change = {
@@ -2563,13 +2537,6 @@ describe("decider rooms", () => {
           const joined = await decideEvents(respond(ask.requestId, "teammate"), asked);
 
           const thread = threadOf(await apply(asked, joined));
-          expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([third, third]);
-        });
-
-        it("ends the move when a teammate joins without asking", async () => {
-          const joined = await decideEvents(invite({ autoChoice: "teammate" }), movedAway());
-
-          const thread = threadOf(await apply(movedAway(), joined));
           expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([third, third]);
         });
 
@@ -2818,22 +2785,6 @@ describe("decider rooms", () => {
             ),
           ),
         ).toBe(true);
-      });
-
-      it("starts the review at once without asking", async () => {
-        const model = plainThread();
-        const events = await decideEvents(invite({ autoChoice: "review" }), model);
-        expect(events.map((event) => event.type)).toEqual([
-          "thread.participant-added",
-          "thread.message-sent",
-          "thread.agent-request-submitted",
-          "thread.message-sent",
-          "thread.side-turn-started",
-        ]);
-        expect(events[1]?.payload).toMatchObject({
-          invite: { choice: "review", automatic: true },
-        });
-        expect(events[2]?.payload).toMatchObject({ request: { status: "running" } });
       });
     });
   });

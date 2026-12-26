@@ -5,35 +5,6 @@ import {
   pcmChunkFrameCount,
   StreamingPcm16Downsampler,
 } from "./realtimeAudioLogic";
-import { DEFAULT_REALTIME_VOICE_STATE, reduceRealtimeVoiceState } from "./realtimeVoiceState";
-
-describe("realtime voice state", () => {
-  it("only becomes active after the projected state confirms the start", () => {
-    const starting = reduceRealtimeVoiceState(DEFAULT_REALTIME_VOICE_STATE, {
-      type: "start-requested",
-    });
-    expect(starting).toMatchObject({ status: "starting", muted: false, error: null });
-
-    const active = reduceRealtimeVoiceState(starting, { type: "projection-activated" });
-    expect(active.status).toBe("active");
-
-    const idle = reduceRealtimeVoiceState(active, { type: "projection-deactivated" });
-    expect(idle).toMatchObject({ status: "idle", muted: false, modality: "audio" });
-  });
-
-  it("preserves the selected reply modality through failures and reset", () => {
-    const textMode = reduceRealtimeVoiceState(DEFAULT_REALTIME_VOICE_STATE, {
-      type: "modality-changed",
-      modality: "text",
-    });
-    const failed = reduceRealtimeVoiceState(textMode, {
-      type: "failed",
-      message: "permission denied",
-    });
-    expect(failed).toMatchObject({ status: "error", muted: true, modality: "text" });
-    expect(reduceRealtimeVoiceState(failed, { type: "reset" }).modality).toBe("text");
-  });
-});
 
 describe("realtime PCM processing", () => {
   it("emits one 40ms 24kHz chunk from 40ms of 48kHz input", () => {

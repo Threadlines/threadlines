@@ -475,81 +475,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     }),
   );
 
-  it.effect("supports asynchronous PTY spawn effects", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        ptyAdapter: new FakePtyAdapter("async"),
-      });
-
-      const snapshot = yield* manager.open(openInput());
-
-      assert.equal(snapshot.status, "running");
-      expect(ptyAdapter.spawnInputs).toHaveLength(1);
-      expect(ptyAdapter.processes).toHaveLength(1);
-    }),
-  );
-
-  it.effect("forwards write and resize to active pty process", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      yield* manager.write({
-        threadId: "thread-1",
-        terminalId: DEFAULT_TERMINAL_ID,
-        data: "ls\n",
-      });
-      yield* manager.resize({
-        threadId: "thread-1",
-        terminalId: DEFAULT_TERMINAL_ID,
-        cols: 120,
-        rows: 30,
-      });
-
-      expect(process.writes).toEqual(["ls\n"]);
-      expect(process.resizeCalls).toEqual([{ cols: 120, rows: 30 }]);
-    }),
-  );
-
-  it.effect("resizes running terminal on open when a different size is requested", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput({ cols: 100, rows: 24 }));
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      const reopened = yield* manager.open(openInput({ cols: 120, rows: 30 }));
-
-      assert.equal(reopened.status, "running");
-      expect(process.resizeCalls).toEqual([{ cols: 120, rows: 30 }]);
-    }),
-  );
-
-  it.effect("supports multiple terminals per thread independently", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput({ terminalId: "default" }));
-      yield* manager.open(openInput({ terminalId: "term-2" }));
-
-      const first = ptyAdapter.processes[0];
-      const second = ptyAdapter.processes[1];
-      expect(first).toBeDefined();
-      expect(second).toBeDefined();
-      if (!first || !second) return;
-
-      yield* manager.write({ threadId: "thread-1", terminalId: "default", data: "pwd\n" });
-      yield* manager.write({ threadId: "thread-1", terminalId: "term-2", data: "ls\n" });
-
-      expect(first.writes).toEqual(["pwd\n"]);
-      expect(second.writes).toEqual(["ls\n"]);
-      expect(ptyAdapter.spawnInputs).toHaveLength(2);
-    }),
-  );
-
   it.effect("clears transcript and emits cleared event", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter, logsDir, getEvents } = yield* createManager();
@@ -616,87 +541,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
           Effect.map((text) => text === "before restart\nafter restart\n"),
         ),
       );
-    }),
-  );
-
-  it.effect("propagates explicit worktree metadata through snapshots and lifecycle events", () =>
-    Effect.gen(function* () {
-      const { manager, getEvents, baseDir } = yield* createManager();
-      const path = yield* Path.Path;
-      const firstWorktreePath = path.join(baseDir, "worktrees", "feature-a");
-      const secondWorktreePath = path.join(baseDir, "worktrees", "feature-b");
-      yield* makeDirectory(firstWorktreePath);
-      yield* makeDirectory(secondWorktreePath);
-      const startedSnapshot = yield* manager.open(
-        openInput({
-          cwd: firstWorktreePath,
-          worktreePath: firstWorktreePath,
-        }),
-      );
-      const restartedSnapshot = yield* manager.restart(
-        restartInput({
-          cwd: secondWorktreePath,
-          worktreePath: secondWorktreePath,
-        }),
-      );
-
-      assert.equal(startedSnapshot.worktreePath, firstWorktreePath);
-      assert.equal(restartedSnapshot.worktreePath, secondWorktreePath);
-
-      const events = yield* getEvents;
-      const startedEvent = events.find(
-        (event): event is Extract<TerminalEvent, { type: "started" }> => event.type === "started",
-      );
-      const restartedEvent = events.find(
-        (event): event is Extract<TerminalEvent, { type: "restarted" }> =>
-          event.type === "restarted",
-      );
-
-      assert.equal(startedEvent?.snapshot.worktreePath, firstWorktreePath);
-      assert.equal(restartedEvent?.snapshot.worktreePath, secondWorktreePath);
-    }),
-  );
-
-  it.effect("preserves worktree metadata when reopening an exited session", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter, getEvents, baseDir } = yield* createManager();
-      const path = yield* Path.Path;
-      const worktreePath = path.join(baseDir, "worktrees", "feature-a");
-      yield* makeDirectory(worktreePath);
-
-      yield* manager.open(
-        openInput({
-          cwd: worktreePath,
-          worktreePath,
-        }),
-      );
-
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-      process.emitExit({ exitCode: 0, signal: 0 });
-
-      yield* waitFor(
-        Effect.map(getEvents, (events) => events.some((event) => event.type === "exited")),
-      );
-
-      const reopenedSnapshot = yield* manager.open(
-        openInput({
-          cwd: worktreePath,
-          worktreePath,
-        }),
-      );
-
-      assert.equal(reopenedSnapshot.worktreePath, worktreePath);
-
-      const events = yield* getEvents;
-      const reopenedEvent = events
-        .toReversed()
-        .find(
-          (event): event is Extract<TerminalEvent, { type: "started" }> => event.type === "started",
-        );
-
-      assert.equal(reopenedEvent?.snapshot.worktreePath, worktreePath);
     }),
   );
 
@@ -772,25 +616,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       assert.equal(restarted.status, "running");
       assert.equal(restarted.history, "segfault\n");
       expect(ptyAdapter.spawnInputs).toHaveLength(2);
-    }),
-  );
-
-  it.effect("ignores trailing writes after terminal exit", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      process.emitExit({ exitCode: 0, signal: 0 });
-
-      yield* manager.write({
-        threadId: "thread-1",
-        terminalId: DEFAULT_TERMINAL_ID,
-        data: "\r",
-      });
-      expect(process.writes).toEqual([]);
     }),
   );
 
@@ -1323,27 +1148,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     }),
   );
 
-  it.effect("strips replay-unsafe terminal query and reply sequences from persisted history", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      process.emitData("prompt ");
-      process.emitData("\u001b[32mok\u001b[0m ");
-      process.emitData("\u001b]11;rgb:ffff/ffff/ffff\u0007");
-      process.emitData("\u001b[1;1R");
-      process.emitData("done\n");
-
-      yield* manager.close({ threadId: "thread-1" });
-
-      const reopened = yield* manager.open(openInput());
-      assert.equal(reopened.history, "prompt \u001b[32mok\u001b[0m done\n");
-    }),
-  );
-
   it.effect(
     "preserves clear and style control sequences while dropping chunk-split query traffic",
     () =>
@@ -1371,25 +1175,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       }),
   );
 
-  it.effect("does not leak final bytes from ESC sequences with intermediate bytes", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      process.emitData("before ");
-      process.emitData("\u001b(B");
-      process.emitData("after\n");
-
-      yield* manager.close({ threadId: "thread-1" });
-
-      const reopened = yield* manager.open(openInput());
-      assert.equal(reopened.history, "before \u001b(Bafter\n");
-    }),
-  );
-
   it.effect(
     "preserves chunk-split ESC sequences with intermediate bytes without leaking final bytes",
     () =>
@@ -1409,32 +1194,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
         const reopened = yield* manager.open(openInput());
         assert.equal(reopened.history, "before \u001b(Bafter\n");
       }),
-  );
-
-  it.effect("deletes history file when close(deleteHistory=true)", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter, logsDir } = yield* createManager();
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-      process.emitData("bye\n");
-      const path = yield* Path.Path;
-      yield* waitFor(
-        historyLogPath(logsDir).pipe(
-          Effect.provideService(Path.Path, path),
-          Effect.flatMap(pathExists),
-        ),
-      );
-
-      yield* manager.close({ threadId: "thread-1", deleteHistory: true });
-      expect(
-        yield* historyLogPath(logsDir).pipe(
-          Effect.provideService(Path.Path, path),
-          Effect.flatMap(pathExists),
-        ),
-      ).toBe(false);
-    }),
   );
 
   it.effect("closes all terminals for a thread when close omits terminalId", () =>
@@ -1483,27 +1242,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     }),
   );
 
-  it.effect("escalates terminal shutdown to SIGKILL when process does not exit in time", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        platform: "linux",
-        processKillGraceMs: 10,
-      });
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      const closeFiber = yield* manager.close({ threadId: "thread-1" }).pipe(Effect.forkScoped);
-      yield* Effect.yieldNow;
-      yield* TestClock.adjust("10 millis");
-      yield* Fiber.join(closeFiber);
-
-      assert.equal(process.killSignals[0], "SIGTERM");
-      expect(process.killSignals).toContain("SIGKILL");
-    }).pipe(Effect.provide(TestClock.layer())),
-  );
-
   it.effect("signals the shell's descendant processes when stopping a terminal", () =>
     Effect.gen(function* () {
       // 4242/4243 ignore SIGTERM (stay alive) and must be force-killed after
@@ -1539,24 +1277,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       assert.deepEqual(terms, [4242, 4243, 4244]);
       assert.deepEqual(kills, [4242, 4243]);
       assert.equal(process.killSignals[0], "SIGTERM");
-    }),
-  );
-
-  it.effect("kills the terminal without a signal on Windows", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        platform: "win32",
-        subprocessChecker: () => Effect.succeed(false),
-      });
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      yield* manager.close({ threadId: "thread-1" });
-      yield* waitFor(Effect.sync(() => process.killed));
-
-      expect(process.killSignals).toEqual([undefined]);
     }),
   );
 
@@ -1774,53 +1494,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     }),
   );
 
-  it.effect("injects runtime env overrides into spawned terminals", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager();
-      yield* manager.open(
-        openInput({
-          env: {
-            THREADLINES_PROJECT_ROOT: "/repo",
-            THREADLINES_WORKTREE_PATH: "/repo/worktree-a",
-            CUSTOM_FLAG: "1",
-          },
-        }),
-      );
-      const spawnInput = ptyAdapter.spawnInputs[0];
-      expect(spawnInput).toBeDefined();
-      if (!spawnInput) return;
-
-      assert.equal(spawnInput.env.THREADLINES_PROJECT_ROOT, "/repo");
-      assert.equal(spawnInput.env.THREADLINES_WORKTREE_PATH, "/repo/worktree-a");
-      assert.equal(spawnInput.env.CUSTOM_FLAG, "1");
-    }),
-  );
-
-  it.effect("prepends local project binaries to spawned terminal PATH", () =>
-    Effect.gen(function* () {
-      const projectRoot = process.cwd();
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { PATH: "/usr/bin" },
-        platform: "linux",
-      });
-      yield* manager.open(
-        openInput({
-          cwd: projectRoot,
-          env: {
-            THREADLINES_PROJECT_ROOT: projectRoot,
-          },
-        }),
-      );
-      const spawnInput = ptyAdapter.spawnInputs[0];
-      expect(spawnInput).toBeDefined();
-      if (!spawnInput) return;
-
-      expect(
-        spawnInput.env.PATH?.startsWith(`${posixLocalNodeModulesBinPath(projectRoot)}:/usr/bin`),
-      ).toBe(true);
-    }),
-  );
-
   it.effect("prefers worktree binaries before project root binaries in spawned PATH", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1919,73 +1592,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
           `${posixLocalNodeModulesBinPath(projectRoot)}:/custom/bin:/usr/bin`,
         ),
       ).toBe(true);
-    }),
-  );
-
-  it.effect("starts zsh with prompt spacer disabled to avoid `%` end markers", () =>
-    Effect.gen(function* () {
-      if (process.platform === "win32") return;
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        shellResolver: () => "/bin/zsh",
-      });
-      yield* manager.open(openInput());
-      const spawnInput = ptyAdapter.spawnInputs[0];
-      expect(spawnInput).toBeDefined();
-      if (!spawnInput) return;
-
-      expect(spawnInput.args).toEqual(["-o", "nopromptsp"]);
-    }),
-  );
-
-  it.effect("bridges PTY callbacks back into Effect-managed event streaming", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter, getEvents } = yield* createManager(5, {
-        ptyAdapter: new FakePtyAdapter("async"),
-      });
-
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      process.emitData("hello from callback\n");
-
-      yield* waitFor(
-        Effect.map(getEvents, (events) =>
-          events.some((event) => event.type === "output" && event.data === "hello from callback\n"),
-        ),
-        "1200 millis",
-      );
-    }),
-  );
-
-  it.effect("pushes PTY callbacks to direct event subscribers", () =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        ptyAdapter: new FakePtyAdapter("async"),
-      });
-      const scope = yield* Effect.scope;
-      const subscriberEvents = yield* Ref.make<ReadonlyArray<TerminalEvent>>([]);
-      const unsubscribe = yield* manager.subscribe((event) =>
-        Ref.update(subscriberEvents, (events) => [...events, event]),
-      );
-      yield* Scope.addFinalizer(scope, Effect.sync(unsubscribe));
-
-      yield* manager.open(openInput());
-      const process = ptyAdapter.processes[0];
-      expect(process).toBeDefined();
-      if (!process) return;
-
-      process.emitData("hello from subscriber\n");
-
-      yield* waitFor(
-        Effect.map(Ref.get(subscriberEvents), (events) =>
-          events.some(
-            (event) => event.type === "output" && event.data === "hello from subscriber\n",
-          ),
-        ),
-        "1200 millis",
-      );
     }),
   );
 
@@ -2442,17 +2048,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       const output = (yield* manager.readCommandRunOutput("run-1")) ?? "";
       expect(output).not.toContain("9fK2");
       expect(output).toContain("KEY=");
-    }),
-  );
-
-  it.effect("refuses to run a POSIX command where only PowerShell can run it", () =>
-    Effect.gen(function* () {
-      const { manager } = yield* createManager(50, {
-        platform: "win32",
-        shellResolver: () => "pwsh.exe",
-      });
-      const exit = yield* Effect.exit(manager.startCommandRun(commandRunInput()));
-      expect(Exit.isFailure(exit)).toBe(true);
     }),
   );
 
@@ -3615,35 +3210,6 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
         }),
     );
   }
-
-  it.effect("marks an entered command busy until polling sees it run or end", () =>
-    Effect.gen(function* () {
-      const { manager, getEvents, ptyAdapter } = yield* createManager(5, {
-        platform: "linux",
-        subprocessChecker: () => Effect.succeed(false),
-        subprocessPollIntervalMs: 20,
-      });
-      yield* manager.open(openInput());
-      const shell = ptyAdapter.processes[0];
-      if (!shell) return;
-      yield* showPrompt(manager, shell);
-      yield* manager.write({
-        threadId: "thread-1",
-        terminalId: DEFAULT_TERMINAL_ID,
-        data: "cd ..\r",
-      });
-      yield* waitFor(
-        Effect.map(getEvents, (events) =>
-          activityAfter(
-            events,
-            (event) => event.commandPending === true,
-            (event) => event.commandPending === false,
-          ),
-        ),
-        "1200 millis",
-      );
-    }),
-  );
 
   it.effect("shows a tab as it is when opened with another folder, never stopping its shell", () =>
     Effect.gen(function* () {

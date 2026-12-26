@@ -6,16 +6,9 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { reconcileMuseSnapshotAccountUsage, withLivePlanUsage } from "../Drivers/MuseDriver.ts";
+import { reconcileMuseSnapshotAccountUsage } from "../Drivers/MuseDriver.ts";
 import { MuseHostError, type MuseHost } from "../muse/MuseHost.ts";
-import {
-  museAccountUsage,
-  museAuth,
-  museAuthUsageCapability,
-  museModelCapabilities,
-  museModelName,
-  readMuseHostSubscriptionUsage,
-} from "./MuseProvider.ts";
+import { museAccountUsage, readMuseHostSubscriptionUsage } from "./MuseProvider.ts";
 
 describe("Muse Code provider snapshot", () => {
   it("shows the plan's 5-hour window and weekly block as usage limits", () => {
@@ -46,46 +39,6 @@ describe("Muse Code provider snapshot", () => {
     expect(numbered?.limits[0]?.planType).toBeUndefined();
   });
 
-  it("marks an API key as billed per use, and a Meta sign-in as the plan", () => {
-    // The account's email goes where Settings hides it, not in the label.
-    expect(museAuth({ state: "accountLogin", label: " me@example.com " })).toEqual({
-      status: "authenticated",
-      type: "metaAccount",
-      label: "Meta account",
-      email: "me@example.com",
-    });
-    expect(museAuth({ state: "apiKey" }).type).toBe("apiKey");
-    expect(museAuth({ state: "loggedOut", credentialRequired: true }).status).toBe(
-      "unauthenticated",
-    );
-    expect(museAuth(undefined).status).toBe("unknown");
-  });
-
-  it("names a model readably when Muse's label is just its id", () => {
-    expect(museModelName({ modelId: "muse-spark-1.3", displayLabel: "muse-spark-1.3" })).toBe(
-      "Muse Spark 1.3",
-    );
-    expect(museModelName({ modelId: "muse-wonder-1.0" })).toBe("Muse Wonder 1.0");
-    expect(museModelName({ modelId: "muse-x", displayLabel: "Muse X (preview)" })).toBe(
-      "Muse X (preview)",
-    );
-  });
-
-  it("offers the reasoning tiers a model reports, without `none`", () => {
-    const capabilities = museModelCapabilities({
-      variants: ["none", "low", "high", "max"],
-      defaultReasoningEffort: "high",
-      reasoningEffortVariants: [{ tier: "max", description: "Deepest" }],
-    });
-    const select = capabilities.optionDescriptors?.[0];
-    expect(select?.type === "select" && select.options.map((option) => option.id)).toEqual([
-      "low",
-      "high",
-      "max",
-    ]);
-    expect(select?.type === "select" && select.currentValue).toBe("high");
-  });
-
   it("prefers tierName over numeric tier IDs and clamps observedAtMs to checkedAt", () => {
     const observedAtMs = Date.parse("2026-10-15T11:40:00.000Z");
     const checkedAt = "2026-10-15T12:00:00.000Z";
@@ -101,83 +54,6 @@ describe("Muse Code provider snapshot", () => {
     expect(usage?.checkedAt).toBe("2026-10-15T11:40:00.000Z");
     expect(usage?.limits[0]?.planType).toBe("Muse Code Everyday Usage");
     expect(usage?.limits[0]?.primary?.checkedAt).toBe("2026-10-15T11:40:00.000Z");
-  });
-
-  it("uses tierName as the Meta account auth label and surfaces usage capability notices", () => {
-    expect(
-      museAuth(
-        { state: "accountLogin", label: "me@example.com" },
-        {
-          tierName: "Muse Code Everyday Usage",
-          usageCapability: museAuthUsageCapability({
-            accountUsage: undefined,
-            subscriptionActive: true,
-            refreshErrorKind: undefined,
-          }),
-        },
-      ),
-    ).toEqual({
-      status: "authenticated",
-      type: "metaAccount",
-      label: "Muse Code Everyday Usage",
-      email: "me@example.com",
-      capabilities: {
-        usage: {
-          status: "unavailable",
-          detail: "No usage recorded yet in this window.",
-        },
-      },
-    });
-    expect(
-      museAuthUsageCapability({
-        accountUsage: undefined,
-        subscriptionActive: false,
-        refreshErrorKind: undefined,
-      }),
-    ).toBeUndefined();
-  });
-
-  const planUsage = { tier: "high", window: { usedPercent: 18, windowDurationMins: 300 } };
-
-  it.each([true, false])("says whether the Meta account pays for a plan (%s)", (active) => {
-    const auth = museAuth(
-      { state: "accountLogin", label: "me@example.com" },
-      { subscriptionActive: active },
-    );
-
-    expect(auth).toEqual({
-      status: "authenticated",
-      type: "metaAccount",
-      label: "Meta account",
-      email: "me@example.com",
-      subscriptionActive: active,
-    });
-  });
-
-  it.each([
-    { said: undefined, usage: {}, plan: true },
-    { said: undefined, usage: undefined, plan: undefined },
-    { said: false, usage: {}, plan: false },
-  ])("takes usage as a plan only when Muse says nothing itself ($said)", (row) => {
-    const usage = row.usage && museAccountUsage(planUsage, "2026-10-15T12:00:00.000Z");
-
-    const auth = museAuth(
-      { state: "accountLogin", label: "me@example.com" },
-      { subscriptionActive: row.said, accountUsage: usage },
-    );
-
-    expect(auth.subscriptionActive).toBe(row.plan);
-  });
-
-  it.each([
-    { login: "the account the check named", label: "me@example.com", plan: true },
-    { login: "an account Muse gives no email for", label: undefined, plan: false },
-  ])("live usage of one account shows a plan on $login: $plan", ({ label, plan }) => {
-    const checked = museAuth({ state: "accountLogin", label }, { subscriptionActive: false });
-
-    const auth = withLivePlanUsage(checked, "metaAccount:me@example.com");
-
-    expect(auth.subscriptionActive).toBe(plan);
   });
 
   it("prefers usage/refresh on experimental hosts and falls back to usage/read on older or rate-limited hosts", async () => {

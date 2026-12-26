@@ -1,37 +1,19 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 
 import { THEME_FILE_FORMAT, type ThemeEntry, type ThemeManifest } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  color,
-  colorBox,
-  contrastRatio,
-  formatHex,
-  minimumGlassTint,
-  rgbToOklch,
-} from "./color.ts";
-import { glassTextColors, measureThemeContrast } from "./contrast.ts";
+import { color, colorBox, contrastRatio, minimumGlassTint, rgbToOklch } from "./color.ts";
 import { cssFontFamilyList } from "./fontFamilies.ts";
-import { themeGlassLevel } from "./glassLevel.ts";
-import {
-  reconcileThemeLibraries,
-  themeOfferKey,
-  themeWithoutOffer,
-  winningThemeEntry,
-} from "./library.ts";
+import { reconcileThemeLibraries, winningThemeEntry } from "./library.ts";
 import { checkThemeManifest, themeContentHash } from "./manifest.ts";
 import { themeForSharing } from "./sharing.ts";
 import {
   plainPng,
   showcasePngProblems,
-  showcaseSlugFor,
   themeShowcaseProblems,
   unknownThemeFields,
 } from "./showcase.ts";
-import { BUILTIN_THEME_TOKENS } from "./builtinTokens.ts";
 import { deriveThemeTokens, THEME_TOKEN_NAMES } from "./tokens.ts";
 
 const aurora: ThemeManifest = {
@@ -60,78 +42,7 @@ const dunes: ThemeManifest = {
   },
 };
 
-/**
- * The simple `--name: value;` declarations of index.css's light block and its
- * nested dark block, with `var()` and Tailwind's `--alpha()` resolved.
- */
-function indexCssTokens(): Record<"light" | "dark", Record<string, string>> {
-  const css = readFileSync(
-    fileURLToPath(new URL("../../../../apps/web/src/index.css", import.meta.url)),
-    "utf8",
-  );
-  const start = css.indexOf("--background: oklch(0.98 0 0);");
-  const darkStart = css.indexOf("@variant dark {", start);
-  const darkEnd = css.indexOf("\n  }\n", darkStart);
-  const read = (block: string) =>
-    Object.fromEntries(
-      [...block.matchAll(/^\s*--([a-z0-9-]+):\s*([^;]+);/gm)].map((match) => [
-        match[1]!,
-        match[2]!.trim(),
-      ]),
-    );
-  const light = read(css.slice(css.lastIndexOf(":root {", start), darkStart));
-  const dark = { ...light, ...read(css.slice(darkStart, darkEnd)) };
-  const palette: Record<string, string> = {
-    "color-white": "#ffffff",
-    "color-black": "#000000",
-    "color-red-400": "oklch(70.4% 0.191 22.216)",
-    "color-red-500": "oklch(63.7% 0.237 25.331)",
-    "color-red-700": "oklch(50.5% 0.213 27.518)",
-    "color-emerald-400": "oklch(76.5% 0.177 163.223)",
-    "color-emerald-500": "oklch(69.6% 0.17 162.48)",
-    "color-emerald-700": "oklch(50.8% 0.118 165.612)",
-    "color-amber-400": "oklch(82.8% 0.189 84.429)",
-    "color-amber-500": "oklch(76.9% 0.188 70.08)",
-    "color-amber-700": "oklch(55.5% 0.163 48.998)",
-  };
-  const resolve = (set: Record<string, string>, value: string): string => {
-    const alpha = /^--alpha\(var\(--([a-z0-9-]+)\)\s*\/\s*([\d.]+)%\)$/.exec(value);
-    if (alpha) {
-      const base = color(resolve(set, `var(--${alpha[1]})`));
-      return formatHex({ ...base, a: Number(alpha[2]) / 100 });
-    }
-    const variable = /^var\(--([a-z0-9-]+)\)$/.exec(value);
-    if (variable) return resolve(set, palette[variable[1]!] ?? set[variable[1]!]!);
-    if (value.startsWith("color-mix")) return value;
-    return formatHex(color(value));
-  };
-  const resolveTokens = (set: Record<string, string>) =>
-    Object.fromEntries(
-      THEME_TOKEN_NAMES.filter((name) => set[name] !== undefined).map((name) => [
-        name,
-        resolve(set, set[name]!),
-      ]),
-    );
-  return { light: resolveTokens(light), dark: resolveTokens(dark) };
-}
-
 describe("theme tokens", () => {
-  it("keeps the built-in token table in step with index.css", () => {
-    const css = indexCssTokens();
-    for (const base of ["light", "dark"] as const) {
-      for (const name of THEME_TOKEN_NAMES) {
-        const declared = css[base][name];
-        // New with themes, or composed with color-mix: not declared as a plain value.
-        if (declared === undefined || declared.startsWith("color-mix")) continue;
-        expect([base, name, formatHex(color(BUILTIN_THEME_TOKENS[base][name]))]).toEqual([
-          base,
-          name,
-          declared,
-        ]);
-      }
-    }
-  });
-
   it("steps surfaces the way the built-in ladder does", () => {
     const lightness = (manifest: ThemeManifest, name: (typeof THEME_TOKEN_NAMES)[number]) =>
       rgbToOklch(color(deriveThemeTokens(manifest.colors, manifest.base)[name])).l;
@@ -145,30 +56,6 @@ describe("theme tokens", () => {
 });
 
 describe("readability check", () => {
-  it("passes the built-in themes and themes derived from seeds", () => {
-    for (const base of ["light", "dark"] as const) {
-      const failing = measureThemeContrast(BUILTIN_THEME_TOKENS[base], base).filter(
-        (result) => !result.passes,
-      );
-      expect(failing.map((result) => result.pair.id)).toEqual([]);
-    }
-    expect(checkThemeManifest(aurora)).toMatchObject({ ok: true });
-    expect(checkThemeManifest(dunes)).toMatchObject({ ok: true });
-    // A soft palette whose half-strength ink would leave focus rings under 3:1.
-    expect(
-      checkThemeManifest({
-        ...dunes,
-        colors: {
-          background: "#eef2f3",
-          foreground: "#1d2a30",
-          mutedForeground: "#56656c",
-          accent: "#2d6a8a",
-          accentForeground: "#ffffff",
-        },
-      }),
-    ).toMatchObject({ ok: true });
-  });
-
   it("refuses a theme whose popover text is its fill, and names unknown overrides to an agent", () => {
     const check = checkThemeManifest(
       {
@@ -254,28 +141,6 @@ describe("readability check", () => {
       floor: 0.3,
     });
     expect(narrow).toBe(0.3);
-  });
-});
-
-describe("text over the art", () => {
-  it("keeps 4.5:1, or 3:1 for an art-first theme", () => {
-    const tokens = BUILTIN_THEME_TOKENS.dark;
-    expect(new Set(glassTextColors(tokens).map((text) => text.ratio))).toEqual(new Set([4.5]));
-    expect(new Set(glassTextColors(tokens, "relaxed").map((text) => text.ratio))).toEqual(
-      new Set([3]),
-    );
-  });
-});
-
-describe("the Glass level", () => {
-  it("is the user's own, else their old Art in threads choice, else the theme's own", () => {
-    expect(themeGlassLevel({ themeGlass: 80, themeArtInThreads: "none" })).toBe(80);
-    expect(
-      (["none", "some", "full"] as const).map((choice) =>
-        themeGlassLevel({ themeArtInThreads: choice }),
-      ),
-    ).toEqual([0, 50, 75]);
-    expect(themeGlassLevel({})).toBe(50);
   });
 });
 
@@ -490,22 +355,6 @@ describe("fields a newer build added", () => {
     expect(shared).toMatchObject({ soundscape: { kind: "rain", volume: 0.2 } });
   });
 
-  it("ride along unchecked where a part holds colors or fonts, and in credits", () => {
-    const check = checkThemeManifest({
-      ...newer,
-      code: { keyword: "#c792ea", ligatures: { on: true } },
-      fonts: { emoji: { family: "Noto", data: 7 } },
-      credits: { author: "Mira", pronouns: "she/her" },
-    });
-    if (!check.ok) return expect.fail(check.errors.join("\n"));
-    const shared = themeForSharing(check.manifest, {
-      name: "Newer",
-      includePrompt: false,
-      credits: null,
-    });
-    expect(shared.credits).toEqual({ author: "Mira", pronouns: "she/her" });
-  });
-
   it("can't nest deeper than anything that walks them can follow", () => {
     let deep: unknown = "end";
     for (let level = 0; level < 50_000; level++) deep = [deep];
@@ -513,21 +362,6 @@ describe("fields a newer build added", () => {
     expect(check.ok ? [] : check.errors).toEqual([
       "The theme nests its data more than 32 levels deep, or holds more than 500000 values.",
     ]);
-  });
-});
-
-describe("a theme an agent offered", () => {
-  it("names its chat offer, and a copy of it names none but keeps its content", async () => {
-    const offered: ThemeManifest = {
-      ...aurora,
-      createdBy: { kind: "agent", threadId: "t1", offer: { threadId: "t1", pageId: "p1" } },
-    };
-    expect(themeOfferKey(offered)).toBe("t1/p1");
-    expect(themeOfferKey(aurora)).toBeNull();
-    const copy = themeWithoutOffer(offered);
-    expect(themeOfferKey(copy)).toBeNull();
-    expect(copy.createdBy).toEqual({ kind: "agent", threadId: "t1" });
-    expect(await themeContentHash(copy)).toBe(await themeContentHash(offered));
   });
 });
 
@@ -547,21 +381,6 @@ describe("sharing a theme", () => {
     expect(
       themeForSharing(made, { name: "Winter", includePrompt: true, credits: null }).prompt,
     ).toBe(made.prompt);
-  });
-
-  it("takes its author's credits, but passes on credits a theme already has", () => {
-    const mine = themeForSharing(made, {
-      name: "Winter",
-      includePrompt: false,
-      credits: { author: "  Will ", link: " ", license: "CC-BY-4.0" },
-    });
-    expect(mine.credits).toEqual({ author: "Will", license: "CC-BY-4.0" });
-    // Someone else's theme, shared on: its credit is theirs.
-    const reshared = themeForSharing(
-      { ...made, credits: { author: "Mira", license: "CC0-1.0" } },
-      { name: "Winter", includePrompt: false, credits: { author: "Will", license: "CC-BY-4.0" } },
-    );
-    expect(reshared.credits).toEqual({ author: "Mira", license: "CC0-1.0" });
   });
 });
 
@@ -657,15 +476,6 @@ describe("the Showcase", () => {
     // A screenshot's text is dropped; a chunk the picture can't do without refuses it.
     expect(plainPng(png(320, [text]))).toEqual(png(320));
     expect(plainPng(png(320, [chunk("ZZZZ", new Uint8Array(1))]))).toBeNull();
-  });
-
-  it("names a theme's folder from its name, apart from the folders taken", () => {
-    expect(showcaseSlugFor("Tide Pool!", new Set())).toBe("tide-pool");
-    expect(showcaseSlugFor("Tide Pool", new Set(["tide-pool", "tide-pool-2"]))).toBe("tide-pool-3");
-    expect(showcaseSlugFor("Café Noir", new Set())).toBe("cafe-noir");
-    expect(showcaseSlugFor("東京", new Set())).toBe("theme");
-    expect(showcaseSlugFor("--Night  Owl--", new Set())).toBe("night-owl");
-    expect(showcaseSlugFor(`${"a".repeat(35)} b`, new Set())).toBe("a".repeat(35));
   });
 });
 

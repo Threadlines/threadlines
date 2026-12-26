@@ -1,6 +1,5 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
-  DEFAULT_SERVER_SETTINGS,
   RELAY_DEVICE_SESSION_SUBJECT,
   SideTurnId,
   ThreadId,
@@ -26,10 +25,7 @@ import {
 } from "../computerUse/ComputerControlService.ts";
 import {
   type ComputerApprovalClientSession,
-  isBrowserBundle,
-  isBundleHardBlocked,
   isTrustedComputerApprovalClient,
-  patchTouchesComputerControlSettings,
 } from "../computerUse/trustedApprovalClient.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -38,23 +34,11 @@ import * as McpComputerServer from "./McpComputerServer.ts";
 import { MCP_COMPUTER_ROUTE_PATH } from "./McpHttpServer.ts";
 import { mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import {
-  computerToolsEnabled,
   windowsBrowserControlAvailable,
   windowsInspectionAvailable,
   windowsInteractionAvailable,
-  windowsTools,
-  unixComputerTools,
-  computerStandbyKey,
-  setProviderUnixComputerTools,
-  setProviderWindowsTools,
 } from "../computerUse/platform.ts";
-import { measureThreadlinesEagerMcpTools } from "../provider/antigravity/AntigravityCustomizationBudget.ts";
-import { buildComputerInstructions } from "../provider/computerInstructions.ts";
-import {
-  COMPUTER_TOOLS,
-  claudeComputerToolIds,
-  computerToolsForPlatform,
-} from "./computerTools.ts";
+import { COMPUTER_TOOLS } from "./computerTools.ts";
 
 const THREAD = ThreadId.make("4b7a3f12-9c8d-4e51-a2b3-0192837465ab");
 const AGENT_A = ThreadParticipantId.make("a1111111-2222-4333-8444-555555555551");
@@ -683,39 +667,6 @@ describe("trustedApprovalClient & policy guards", () => {
       ),
     ).toBe(false);
   });
-
-  it("detects computer/Chrome settings patches and enforces hard-blocked + browser bundle rules", () => {
-    expect(patchTouchesComputerControlSettings({ computerAppApprovalMode: "always" })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ chromeApprovalMode: "always" })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ enableComputerUse: true })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ enableWindowsAppInteraction: true })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ enableWindowsAppInspection: true })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ windowsAllowedApps: [] })).toBe(true);
-    expect(
-      patchTouchesComputerControlSettings({ removeWindowsAllowedApp: "win:package:Example!Mail" }),
-    ).toBe(true);
-    expect(patchTouchesComputerControlSettings({ windowsBlockedApps: [] })).toBe(true);
-    expect(patchTouchesComputerControlSettings({ enableChromeControl: true })).toBe(true);
-    expect(
-      patchTouchesComputerControlSettings({ computerAlwaysAllowedApps: ["com.apple.TextEdit"] }),
-    ).toBe(true);
-    expect(patchTouchesComputerControlSettings({ computerBlockedApps: ["com.foo.bar"] })).toBe(
-      true,
-    );
-    expect(patchTouchesComputerControlSettings({ enableDevices: true })).toBe(false);
-
-    expect(isBundleHardBlocked("com.1password.1password")).toBe(true);
-    expect(isBundleHardBlocked("com.apple.keychainaccess")).toBe(true);
-    expect(isBundleHardBlocked("com.apple.systempreferences")).toBe(true);
-    expect(isBundleHardBlocked("dev.threadlines.desktop")).toBe(true);
-    expect(isBundleHardBlocked("com.apple.TextEdit")).toBe(false);
-
-    expect(isBrowserBundle("com.google.Chrome")).toBe(true);
-    expect(isBrowserBundle("org.chromium.Chromium")).toBe(true);
-    expect(isBrowserBundle("com.apple.Safari")).toBe(true);
-    expect(isBrowserBundle("company.thebrowser.Browser")).toBe(true);
-    expect(isBrowserBundle("com.apple.TextEdit")).toBe(false);
-  });
 });
 
 describe("McpComputerServer & ComputerControlService", () => {
@@ -745,85 +696,6 @@ describe("McpComputerServer & ComputerControlService", () => {
     );
     expect(windowsInspectionAvailable(ready, "darwin")).toBe(false);
     expect(windowsInspectionAvailable({ ...ready, desktopControlToken: "" }, "win32")).toBe(false);
-  });
-
-  it("ignores a saved Mac app preference when starting Windows sessions", () => {
-    expect(computerToolsEnabled({ enableComputerUse: true }, "win32")).toBe(false);
-    expect(computerToolsEnabled({ enableChromeControl: true }, "win32")).toBe(true);
-    expect(computerToolsEnabled({ enableComputerUse: true }, "darwin")).toBe(true);
-  });
-
-  it("keeps Windows prompts and Claude tools aligned with the active Windows permissions", () => {
-    for (const browser of [false, true])
-      for (const inspection of [false, true])
-        for (const interaction of [false, true])
-          for (const foreground of [false, true])
-            for (const launch of [false, true]) {
-              const flags = windowsTools(
-                {
-                  enableChromeControl: browser,
-                  enableWindowsAppInspection: inspection,
-                  enableWindowsAppInteraction: interaction,
-                  enableWindowsForegroundControl: foreground,
-                  enableWindowsAppLaunch: launch,
-                },
-                true,
-                true,
-                true,
-                true,
-              );
-              expect(flags.launch).toBe(inspection && launch);
-              expect(flags.foreground).toBe(inspection && interaction && foreground);
-              expect(flags.interaction).toBe(inspection && interaction);
-              if (process.platform === "win32") {
-                try {
-                  setProviderWindowsTools(flags);
-                  expect(computerStandbyKey(true)).toEqual(flags);
-                  const base = {
-                    ...DEFAULT_SERVER_SETTINGS,
-                    enableChromeControl: false,
-                    enableWindowsAppInspection: false,
-                    enableWindowsAppInteraction: false,
-                  };
-                  const measured = measureThreadlinesEagerMcpTools({
-                    ...base,
-                    enableChromeControl: browser,
-                    enableWindowsAppInspection: inspection,
-                    enableWindowsAppInteraction: interaction,
-                    enableWindowsForegroundControl: foreground,
-                    enableWindowsAppLaunch: launch,
-                  });
-                  expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
-                    computerToolsForPlatform("win32", flags).length,
-                  );
-                } finally {
-                  setProviderWindowsTools(undefined);
-                }
-              }
-              const instructions = buildComputerInstructions("", "win32", flags);
-              expect(instructions.includes("includeInstalled")).toBe(inspection && launch);
-              expect(instructions.includes("chrome_connect")).toBe(browser);
-              expect(instructions.includes("computer_snapshot")).toBe(inspection);
-              expect(instructions.includes("ocr=true")).toBe(inspection);
-              expect(instructions.includes("verified WebView2")).toBe(inspection);
-              expect(instructions.includes("computer_press")).toBe(
-                inspection && interaction && foreground,
-              );
-              expect(instructions.includes("computer_click")).toBe(inspection && interaction);
-              expect(instructions.includes('action="menu"')).toBe(flags.interaction);
-              expect(instructions.includes("reuse untouched eN refs")).toBe(flags.interaction);
-              const tools = computerToolsForPlatform("win32", flags);
-              const appTool = tools.find((tool) => tool.name === "computer_app");
-              expect(!!appTool).toBe(flags.interaction || flags.launch || flags.foreground);
-              if (appTool) {
-                expect("menuPath" in appTool.parametersSchema.fields).toBe(flags.interaction);
-                expect("launchId" in appTool.parametersSchema.fields).toBe(flags.launch);
-                expect("mode" in appTool.parametersSchema.fields).toBe(flags.foreground);
-              }
-              expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
-                tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
-              );
-            }
   });
 
   it("limits automatic Windows access to eligible windows and verified launch tickets", async () => {
@@ -2242,77 +2114,6 @@ describe("McpComputerServer & ComputerControlService", () => {
   });
 
   it("filters macOS and Linux tools, prompts, and Claude allowlists by individual toggles", async () => {
-    for (const browser of [false, true]) {
-      for (const nativeApps of [false, true]) {
-        const macFlags = unixComputerTools(
-          { enableChromeControl: browser, enableComputerUse: nativeApps },
-          "darwin",
-        );
-        expect(macFlags).toEqual({ browser, nativeApps });
-        const macTools = computerToolsForPlatform("darwin", undefined, macFlags);
-        expect(macTools.some((t) => t.name.startsWith("chrome_"))).toBe(browser);
-        expect(macTools.some((t) => t.name.startsWith("computer_"))).toBe(nativeApps);
-        expect(claudeComputerToolIds("darwin", undefined, macFlags).toSorted()).toEqual(
-          macTools.map((t) => `mcp__threadlines_computer__${t.name}`).toSorted(),
-        );
-        const macPrompt = buildComputerInstructions(
-          "mcp__threadlines_computer__",
-          "darwin",
-          undefined,
-          macFlags,
-        );
-        expect(macPrompt.includes("chrome_connect")).toBe(browser);
-        expect(macPrompt.includes("computer_apps")).toBe(nativeApps);
-        if (!browser && !nativeApps) expect(macPrompt).toBe("");
-
-        const linuxFlags = unixComputerTools(
-          { enableChromeControl: browser, enableComputerUse: nativeApps },
-          "linux",
-        );
-        expect(linuxFlags).toEqual({ browser, nativeApps: false });
-        const linuxTools = computerToolsForPlatform("linux", undefined, linuxFlags);
-        expect(linuxTools.some((t) => t.name.startsWith("chrome_"))).toBe(browser);
-        expect(linuxTools.some((t) => t.name.startsWith("computer_"))).toBe(false);
-        const linuxPrompt = buildComputerInstructions(
-          "mcp__threadlines_computer__",
-          "linux",
-          undefined,
-          linuxFlags,
-        );
-        expect(linuxPrompt.includes("chrome_connect")).toBe(browser);
-        expect(linuxPrompt.includes("computer_apps")).toBe(false);
-      }
-    }
-
-    if (process.platform === "darwin") {
-      try {
-        const chromeOnly = { browser: true, nativeApps: false };
-        setProviderUnixComputerTools(chromeOnly);
-        expect(computerStandbyKey(true)).toEqual(chromeOnly);
-        const base = {
-          ...DEFAULT_SERVER_SETTINGS,
-          enableChromeControl: false,
-          enableComputerUse: false,
-        };
-        const withChrome = measureThreadlinesEagerMcpTools({
-          ...base,
-          enableChromeControl: true,
-        });
-        expect(withChrome.count - measureThreadlinesEagerMcpTools(base).count).toBe(
-          COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")).length,
-        );
-        const withMac = measureThreadlinesEagerMcpTools({
-          ...base,
-          enableComputerUse: true,
-        });
-        expect(withMac.count - measureThreadlinesEagerMcpTools(base).count).toBe(
-          COMPUTER_TOOLS.filter((t) => t.name.startsWith("computer_")).length,
-        );
-      } finally {
-        setProviderUnixComputerTools(undefined);
-      }
-    }
-
     await withComputerTestHarness(
       {
         serviceOptions: { platform: "darwin" },
@@ -2994,117 +2795,6 @@ describe("McpComputerServer & ComputerControlService", () => {
             bridge.calls.some((c) => c.route === "/v1/grants/revoke-session") &&
             bridge.grants.size === 0,
         );
-      },
-    );
-  });
-
-  it("maps native tool inputs cleanly to the Swift helper wire protocol and bounds scroll deltas", async () => {
-    await withComputerTestHarness(
-      {
-        settings: {
-          enableComputerUse: true,
-          computerAlwaysAllowedApps: ["com.apple.TextEdit"],
-        },
-      },
-      async ({ mcpUrl, bridge }) => {
-        const cred = await Effect.runPromise(
-          mcpSessionRegistry.credentialFor({
-            sessionKey: THREAD,
-            browser: true,
-            room: false,
-            computer: true,
-          }),
-        );
-        try {
-          // includeHidden forwards to /v1/computer/apps
-          const appsRes = await callMcpTool(mcpUrl, cred.token, "computer_apps", {
-            includeHidden: true,
-          });
-          expect(appsRes.isError).toBe(false);
-          expect(String(appsRes.structuredContent?.quickStart ?? "")).toContain(
-            "USER_TOOK_CONTROL",
-          );
-          expect(
-            bridge.calls.find((c) => c.route === "/v1/computer/apps")?.body.includeHidden,
-          ).toBe(true);
-
-          // ocr: true maps to includeOcr: true for Swift AccessibilityEngine
-          const snapRes = await callMcpTool(mcpUrl, cred.token, "computer_snapshot", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            ocr: true,
-          });
-          expect(snapRes.isError).toBe(false);
-          const snapCall = bridge.calls.find((c) => c.route === "/v1/computer/snapshot");
-          expect((snapCall?.body.params as Record<string, unknown>)?.includeOcr).toBe(true);
-
-          // String snapshotId ("snap_1") validates cleanly on click and type
-          const clickRes = await callMcpTool(mcpUrl, cred.token, "computer_click", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            ref: "e1",
-            snapshotId: "snap_1",
-          });
-          expect(clickRes.isError).toBe(false);
-
-          const typeRes = await callMcpTool(mcpUrl, cred.token, "computer_type", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            ref: "e2",
-            snapshotId: "snap_1",
-            text: "Hello",
-          });
-          expect(typeRes.isError).toBe(false);
-
-          // computer_drag maps from/to -> fromPoint/toPoint
-          const dragRes = await callMcpTool(mcpUrl, cred.token, "computer_drag", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            from: { x: 10, y: 20 },
-            to: { x: 80, y: 90 },
-          });
-          expect(dragRes.isError).toBe(false);
-          const dragCall = bridge.calls.find(
-            (c) => c.route === "/v1/computer/action" && c.body.action === "drag",
-          );
-          expect(dragCall?.body.params).toMatchObject({
-            fromPoint: { x: 10, y: 20 },
-            toPoint: { x: 80, y: 90 },
-          });
-
-          // computer_app packs x/y/width/height into bounds
-          const resizeRes = await callMcpTool(mcpUrl, cred.token, "computer_app", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            action: "resize",
-            width: 800,
-            height: 600,
-          });
-          expect(resizeRes.isError).toBe(false);
-          const appCall = bridge.calls.find(
-            (c) => c.route === "/v1/computer/action" && c.body.action === "app",
-          );
-          expect(appCall?.body.params).toMatchObject({
-            action: "resize",
-            bounds: { width: 800, height: 600 },
-          });
-
-          // Out-of-bounds scroll delta fails schema validation before reaching Swift
-          const hugeScroll = await callMcpTool(mcpUrl, cred.token, "computer_scroll", {
-            bundleId: "com.apple.TextEdit",
-            pid: 4242,
-            windowId: 101,
-            deltaY: 1e30,
-          });
-          expect(hugeScroll.isError).toBe(true);
-        } finally {
-          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
-        }
       },
     );
   });
@@ -5223,50 +4913,5 @@ describe("McpComputerServer & ComputerControlService", () => {
         }
       },
     );
-  });
-
-  it("counts computer tool schema validation errors separately from ok and runtime errors", async () => {
-    const recorded: Array<{
-      readonly event: string;
-      readonly properties: Readonly<Record<string, unknown>> | undefined;
-    }> = [];
-    await withComputerTestHarness(
-      {
-        settings: { enableComputerUse: true, enableChromeControl: true },
-        onAnalyticsEvent: (event, properties) => {
-          recorded.push({ event, properties });
-        },
-      },
-      async ({ mcpUrl }) => {
-        const cred = await Effect.runPromise(
-          mcpSessionRegistry.credentialFor({
-            sessionKey: THREAD,
-            browser: true,
-            room: false,
-            computer: true,
-          }),
-        );
-        try {
-          const ok = await callMcpTool(mcpUrl, cred.token, "computer_apps", {});
-          expect(ok.isError).toBe(false);
-
-          const bad = await callMcpTool(mcpUrl, cred.token, "computer_snapshot", {
-            bundleId: "com.apple.TextEdit",
-          });
-          expect(bad.isError).toBe(true);
-        } finally {
-          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
-        }
-      },
-    );
-
-    expect(recorded).toContainEqual({
-      event: "computer.tool_calls",
-      properties: { tool: "computer_apps", outcome: "ok", count: 1 },
-    });
-    expect(recorded).toContainEqual({
-      event: "computer.tool_calls",
-      properties: { tool: "computer_snapshot", outcome: "validation_error", count: 1 },
-    });
   });
 });

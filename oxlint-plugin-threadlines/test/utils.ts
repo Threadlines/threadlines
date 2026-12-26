@@ -81,7 +81,6 @@ export const createOxlintRuleHarness = (
   const [pluginName, shortRuleName] = ruleName.split("/");
   const diagnosticRuleName =
     pluginName && shortRuleName ? `${pluginName}\\(${shortRuleName}\\)` : ruleName;
-  const test = it.layer(NodeServices.layer);
 
   const run: RuleHarness["run"] = Effect.fnUntraced(function* (source: string) {
     const fs = yield* FileSystem.FileSystem;
@@ -140,13 +139,13 @@ export const createOxlintRuleHarness = (
     run,
     runAndExpectFailure,
     valid(name, source) {
-      test(name, (it) => {
-        it.effect("passes", () => run(source));
-      });
+      it.concurrent(name, () =>
+        Effect.runPromise(run(source).pipe(Effect.provide(NodeServices.layer))),
+      );
     },
     invalid(name, source, assertion) {
-      test(name, (it) => {
-        it.effect("reports the rule diagnostic", () =>
+      it.concurrent(name, () =>
+        Effect.runPromise(
           runAndExpectFailure(source).pipe(
             Effect.tap((output) =>
               Effect.sync(() => {
@@ -154,9 +153,10 @@ export const createOxlintRuleHarness = (
                 assertion?.(output);
               }),
             ),
+            Effect.provide(NodeServices.layer),
           ),
-        );
-      });
+        ),
+      );
     },
   };
 };

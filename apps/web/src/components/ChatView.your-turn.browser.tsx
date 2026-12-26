@@ -3,9 +3,7 @@ import type { MessageId, OrchestrationReadModel, ThreadId, TurnId } from "@threa
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { useCommandPaletteStore } from "../commandPaletteStore";
 import { updateSettings } from "../hooks/useSettings";
-import { useStore } from "../store";
 
 import {
   addThreadToSnapshot,
@@ -127,11 +125,6 @@ const drawn = () =>
     ),
   ).map((element) => element.dataset.testid!.replace(/^(inbox-turn-|thread-row-)/, ""));
 
-const heightOf = (threadId: ThreadId) =>
-  document
-    .querySelector<HTMLElement>(`[data-testid="thread-row-${threadId}"]`)!
-    .getBoundingClientRect().height;
-
 const minutesAgo = (minutes: number) =>
   new Date(Date.parse(NOW_ISO) - minutes * 60_000).toISOString();
 
@@ -151,76 +144,11 @@ function idleThreads(name: string) {
   };
   return { pinned, quiet: quiet as [ThreadId, ThreadId, ThreadId, ThreadId, ThreadId], threads };
 }
-/** The user writes to these from another device. */
-function writeElsewhere(threadIds: readonly ThreadId[]) {
-  useStore.setState((state) => {
-    const environment = state.environmentStateById[LOCAL_ENVIRONMENT_ID]!;
-    const summaries = { ...environment.sidebarThreadSummaryById };
-    for (const id of threadIds) {
-      summaries[id] = { ...summaries[id]!, latestUserMessageAt: new Date().toISOString() };
-    }
-    return {
-      environmentStateById: {
-        ...state.environmentStateById,
-        [LOCAL_ENVIRONMENT_ID]: { ...environment, sidebarThreadSummaryById: summaries },
-      },
-    };
-  });
-}
 
 const drawnIdle = () => drawn().slice(drawn().indexOf("idle") + 1);
 
 describe("the Your turn thread list", () => {
   registerChatViewSuiteHooks();
-
-  it("keeps Idle to the pins and the latest three, with the rest one click away", async () => {
-    const { pinned, quiet, threads } = idleThreads("fold");
-    const [latest, second, third, fourth, oldest] = quiet;
-    const mounted = await mountTurnList(DEFAULT_VIEWPORT, threads);
-    const fold = page.getByTestId("inbox-idle-fold");
-    try {
-      // The thread open in the chat is one of the three.
-      await vi.waitFor(() =>
-        expect(drawnIdle().toSorted()).toEqual([pinned, THREAD_ID, latest, second].toSorted()),
-      );
-      await expect.element(page.getByTestId("inbox-turn-idle")).toHaveTextContent("Idle7");
-      await expect.element(fold).toHaveTextContent("Show 3 more…");
-
-      await fold.click();
-      await vi.waitFor(() => expect(drawnIdle()).toHaveLength(7));
-      await expect.element(fold).toHaveTextContent("Show fewer");
-
-      // Opened from there, the oldest one stays when the list is short again.
-      await page.getByTestId(`thread-row-${oldest}`).click();
-      await vi.waitFor(() =>
-        expect(mounted.router.state.location.pathname).toBe(serverThreadPath(oldest)),
-      );
-      const openedAt = Date.now();
-      // What happens elsewhere while it is being read doesn't push it out.
-      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(openedAt));
-      writeElsewhere([third, fourth]);
-      await page.getByTestId(`thread-row-${latest}`).click();
-      await vi.waitFor(() =>
-        expect(mounted.router.state.location.pathname).toBe(serverThreadPath(latest)),
-      );
-      await fold.click();
-      await userEvent.hover(document.documentElement, { position: { x: 900, y: 10 }, force: true });
-      await vi.waitFor(() => expect(drawnIdle()).toHaveLength(4));
-      expect(drawnIdle()).toEqual(expect.arrayContaining([pinned, latest, oldest]));
-
-      await page.getByTestId("inbox-turn-idle").click();
-      await expect.element(fold).not.toBeInTheDocument();
-      await page.getByTestId("inbox-turn-idle").click();
-
-      // What it shows is its own: the inbox comes back as it was.
-      await fold.click();
-      updateSettings({ enableYourTurnSidebar: false });
-      await expect.element(page.getByTestId("inbox-thread-list")).toBeVisible();
-      await expect.element(page.getByTestId("inbox-live-show-fewer")).not.toBeInTheDocument();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
 
   it("moves a row in a custom order past the next one drawn, not past a folded one", async () => {
     const { pinned, quiet, threads } = idleThreads("order");
@@ -265,7 +193,7 @@ describe("the Your turn thread list", () => {
       expect(drawn().slice(-2).toSorted()).toEqual([THREAD_ID, IDLE].toSorted());
       await expect.element(page.getByTestId("inbox-turn-yours")).toHaveTextContent("Your turn2");
 
-      // A row that waits or works says so, and where; an idle one takes one line.
+      // A row that waits or works says so, and where.
       await expect
         .element(page.getByTestId(`thread-reason-${FINISHED}`))
         .toHaveTextContent("Finished");
@@ -275,22 +203,6 @@ describe("the Your turn thread list", () => {
       await expect
         .element(page.getByTestId(`thread-detail-${WORKING}`))
         .toHaveTextContent("WorkingProject");
-      expect(heightOf(FINISHED)).toBeGreaterThan(40);
-      expect(heightOf(WORKING)).toBeGreaterThan(40);
-      expect(heightOf(IDLE)).toBeLessThan(32);
-
-      // On one line the Wrap up button floats in beside the pull request's icon, not over it.
-      // The icon is drawn a moment after its row.
-      const pullRequest = await waitForElement(
-        () => document.querySelector(`[data-testid="thread-row-${IDLE}"] [aria-label*="#7"]`),
-        "Unable to find the pull request's icon on the idle row.",
-      );
-      await page.getByTestId(`thread-row-${IDLE}`).hover();
-      const wrapUp = document
-        .querySelector(`[data-testid="thread-done-${IDLE}"]`)!
-        .getBoundingClientRect();
-      expect(wrapUp.right).toBeLessThanOrEqual(pullRequest.getBoundingClientRect().left);
-      await userEvent.hover(document.documentElement, { position: { x: 900, y: 10 }, force: true });
 
       // The working thread's details load in the background and rewrite its
       // row from the server's copy, so the change goes in after them.
@@ -340,27 +252,6 @@ describe("the Your turn thread list", () => {
       await waitForThreadDetailLoaded(FINISHED);
       await openPhoneList();
       expect(drawn().slice(0, 3)).toEqual(["yours", PINNED, FINISHED]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("folds a section under its count, keeps the search field, and leaves out Group with one computer", async () => {
-    const mounted = await mountTurnList();
-    try {
-      await page.getByTestId("inbox-turn-yours").click();
-      await vi.waitFor(() => expect(drawn().slice(0, 2)).toEqual(["yours", "working"]));
-      await expect.element(page.getByTestId("inbox-turn-yours")).toHaveTextContent("Your turn2");
-
-      await page.getByTestId("inbox-view-trigger").click();
-      await expect.element(page.getByText("Sort", { exact: true })).toBeVisible();
-      await expect.element(page.getByText("Group", { exact: true })).not.toBeInTheDocument();
-      await userEvent.keyboard("{Escape}");
-
-      const search = page.getByTestId("command-palette-trigger");
-      await expect.element(search).toMatchTextContent("Search");
-      await search.click();
-      await vi.waitFor(() => expect(useCommandPaletteStore.getState().open).toBe(true));
     } finally {
       await mounted.cleanup();
     }

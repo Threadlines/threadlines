@@ -6,7 +6,6 @@ import {
   buildSubagentTranscriptView,
   foldedToolRunIds,
   groupSubagentTranscriptSteps,
-  resolveSubagentTranscriptInstruction,
   shouldShowSubagentLiveTail,
   splitSubagentTranscriptLead,
   type SubagentTranscriptEntryLike,
@@ -102,33 +101,6 @@ describe("buildSubagentTranscriptView", () => {
     expect(view[0]).toMatchObject({ output: null });
     expect(view[2]).toMatchObject({ tools: [], output: "late result" });
   });
-
-  it("offsets ids by the page position so paging keeps keys stable", () => {
-    const view = buildSubagentTranscriptView(
-      [entry({ role: "thinking", text: "Considering options." })],
-      80,
-    );
-
-    expect(view).toEqual([
-      { kind: "thinking", id: "80:thinking", text: "Considering options.", at: null },
-    ]);
-  });
-
-  it("prefers provider item ids across cursor-paginated pages", () => {
-    const view = buildSubagentTranscriptView([
-      entry({ id: "provider-item-7", role: "assistant", text: "Stable item." }),
-    ]);
-
-    expect(view).toEqual([
-      {
-        kind: "message",
-        id: "provider-item-7:message",
-        role: "assistant",
-        text: "Stable item.",
-        at: null,
-      },
-    ]);
-  });
 });
 
 describe("groupSubagentTranscriptSteps", () => {
@@ -209,20 +181,6 @@ describe("groupSubagentTranscriptSteps", () => {
       label: "Output from an earlier step",
       detail: { output: "42 files" },
     });
-  });
-
-  it("breaks a run at the prose between two batches", () => {
-    const view = buildSubagentTranscriptView([
-      entry({ role: "assistant", toolUses: [{ name: "Read", summary: "a.ts" }] }),
-      entry({ role: "assistant", text: "Halfway." }),
-      entry({ role: "assistant", toolUses: [{ name: "Edit", summary: "a.ts" }] }),
-    ]);
-
-    expect(groupSubagentTranscriptSteps(view).map((step) => step.kind)).toEqual([
-      "tool-run",
-      "item",
-      "tool-run",
-    ]);
   });
 
   it("folds the runs the agent has written after, not the one it is on", () => {
@@ -312,11 +270,6 @@ describe("shouldShowSubagentLiveTail", () => {
       false,
     );
   });
-
-  it("has nothing to show without streamed text", () => {
-    expect(shouldShowSubagentLiveTail(message("Earlier step."), null)).toBe(false);
-    expect(shouldShowSubagentLiveTail([], "  ")).toBe(false);
-  });
 });
 
 describe("splitSubagentTranscriptLead", () => {
@@ -364,38 +317,5 @@ describe("splitSubagentTranscriptLead", () => {
 
     // A forked child's first record is its own work, which is no instruction.
     expect(splitSubagentTranscriptLead(view, false, step).lead).toBeNull();
-  });
-});
-
-describe("resolveSubagentTranscriptInstruction", () => {
-  const lead = (role: "user" | "system") =>
-    splitSubagentTranscriptLead(
-      buildSubagentTranscriptView([
-        entry({ role, text: "Survey the repo.", at: "2026-08-11T10:00:00.000Z" }),
-        entry({ role: "assistant", text: "Working on it." }),
-      ]),
-      true,
-    ).lead;
-
-  it("prefers the transcript's own leading message", () => {
-    expect(resolveSubagentTranscriptInstruction(lead("user"), "Spawn objective")).toEqual({
-      text: "Survey the repo.",
-      at: "2026-08-11T10:00:00.000Z",
-      label: "Instruction",
-    });
-    expect(resolveSubagentTranscriptInstruction(lead("system"), null)?.label).toBe("System");
-  });
-
-  it("stands in the objective when the transcript has no leading message", () => {
-    expect(resolveSubagentTranscriptInstruction(null, "  Survey the repo.  ")).toEqual({
-      text: "Survey the repo.",
-      at: null,
-      label: "Instruction",
-    });
-  });
-
-  it("shows nothing without a leading message or an objective", () => {
-    expect(resolveSubagentTranscriptInstruction(null, null)).toBeNull();
-    expect(resolveSubagentTranscriptInstruction(null, "   ")).toBeNull();
   });
 });

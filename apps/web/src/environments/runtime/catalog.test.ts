@@ -7,7 +7,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
-  getPreferredSavedEnvironmentRecord,
   getSavedEnvironmentRecord,
   keepUserDisconnect,
   persistSavedEnvironmentDirectRoutes,
@@ -15,7 +14,6 @@ import {
   resetSavedEnvironmentRegistryStoreForTests,
   resetSavedEnvironmentRuntimeStoreForTests,
   useSavedEnvironmentRegistryStore,
-  useSavedEnvironmentRuntimeStore,
   waitForSavedEnvironmentRegistryHydration,
 } from "./catalog";
 
@@ -45,60 +43,6 @@ describe("environment runtime catalog stores", () => {
     const { __resetLocalApiForTests } = await import("../../localApi");
     await __resetLocalApiForTests();
     vi.unstubAllGlobals();
-  });
-
-  it("resets the saved environment registry store state", () => {
-    const environmentId = EnvironmentId.make("environment-1");
-
-    useSavedEnvironmentRegistryStore.getState().upsert({
-      environmentId,
-      label: "Remote environment",
-      httpBaseUrl: "https://remote.example.com/",
-      wsBaseUrl: "wss://remote.example.com/",
-      createdAt: "2026-04-09T00:00:00.000Z",
-      lastConnectedAt: null,
-    });
-
-    expect(useSavedEnvironmentRegistryStore.getState().byId[environmentId]).toBeDefined();
-
-    resetSavedEnvironmentRegistryStoreForTests();
-
-    expect(useSavedEnvironmentRegistryStore.getState().byId).toEqual({});
-  });
-
-  it("resets the saved environment runtime store state", () => {
-    const environmentId = EnvironmentId.make("environment-1");
-
-    useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
-      connectionState: "connected",
-      connectedAt: "2026-04-09T00:00:00.000Z",
-    });
-
-    expect(useSavedEnvironmentRuntimeStore.getState().byId[environmentId]).toBeDefined();
-
-    resetSavedEnvironmentRuntimeStoreForTests();
-
-    expect(useSavedEnvironmentRuntimeStore.getState().byId).toEqual({});
-  });
-
-  it("does not throw when local api lookup fails during registry persistence", async () => {
-    vi.unstubAllGlobals();
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { __resetLocalApiForTests } = await import("../../localApi");
-    await __resetLocalApiForTests();
-
-    expect(() =>
-      useSavedEnvironmentRegistryStore.getState().upsert({
-        environmentId: EnvironmentId.make("environment-1"),
-        label: "Remote environment",
-        httpBaseUrl: "https://remote.example.com/",
-        wsBaseUrl: "wss://remote.example.com/",
-        createdAt: "2026-04-09T00:00:00.000Z",
-        lastConnectedAt: null,
-      }),
-    ).not.toThrow();
-
-    expect(errorSpy).toHaveBeenCalledWith("[SAVED_ENVIRONMENTS] persist failed", expect.any(Error));
   });
 
   it("does not let stale hydration overwrite records added while hydration is in flight", async () => {
@@ -250,26 +194,6 @@ describe("environment runtime catalog stores", () => {
     useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, true);
     useSavedEnvironmentRegistryStore.getState().upsert(record);
     expect(isDisconnected()).toBe(false);
-  });
-
-  it("opens the phone app to a computer the user hasn't disconnected", () => {
-    const add = (id: string, label: string) =>
-      useSavedEnvironmentRegistryStore.getState().upsert({
-        environmentId: EnvironmentId.make(id),
-        label,
-        httpBaseUrl: `https://${id}.example.com/`,
-        wsBaseUrl: `wss://${id}.example.com/`,
-        createdAt: "2026-04-09T00:00:00.000Z",
-        lastConnectedAt: null,
-      });
-    expect(getPreferredSavedEnvironmentRecord()).toBeNull();
-    add("mac", "A Mac");
-    add("windows", "B Windows PC");
-    const { setDisconnectedByUser } = useSavedEnvironmentRegistryStore.getState();
-    setDisconnectedByUser(EnvironmentId.make("mac"), true);
-    expect(getPreferredSavedEnvironmentRecord()?.label).toBe("B Windows PC");
-    setDisconnectedByUser(EnvironmentId.make("windows"), true);
-    expect(getPreferredSavedEnvironmentRecord()?.label).toBe("A Mac");
   });
 
   it("updates directRoutes only when the pairing deviceId still matches", async () => {

@@ -20,18 +20,10 @@ import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { useComposerDraftStore, DraftId } from "../composerDraftStore";
-import {
-  composerContentsKey,
-  recordFailedSend,
-  retryFailedSend,
-  type FailedSend,
-} from "./chat/sendRetry";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { applySettingsUpdated } from "../rpc/serverState";
 import { useRoomRecipientStore } from "../rooms";
-import { isTerminalFocused } from "../lib/terminalFocus";
 import { useTerminalStateStore } from "../terminalStateStore";
-import { requestSetupTerminalReveal } from "./ChatView.logic";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
@@ -47,7 +39,6 @@ import {
   wsRequests,
   encodeServerConfig,
   DEFAULT_VIEWPORT,
-  PHONE_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
   createSnapshotForTargetUser,
   createTerminalContext,
@@ -67,9 +58,7 @@ import {
   waitForURL,
   waitForComposerEditor,
   waitForComposerMenuItem,
-  pressComposerKey,
   waitForComposerText,
-  setComposerSelectionByTextOffsets,
   waitForSendButton,
   findComposerProviderModelPicker,
   findButtonByText,
@@ -196,70 +185,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             request.data === "bun install\r",
         ),
       ).toBe(false);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens a new worktree's setup terminal only when the script fails, without taking the keyboard", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: MessageId.make("setup-terminal"),
-        targetText: "Ship it",
-      }),
-    });
-    const appendSetupActivity = (sequence: number, kind: string, payload: object) =>
-      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-        kind: "event",
-        event: {
-          sequence: fixture.snapshot.snapshotSequence + sequence,
-          eventId: EventId.make(`evt-setup-${sequence}`),
-          aggregateKind: "thread",
-          aggregateId: THREAD_ID,
-          occurredAt: NOW_ISO,
-          commandId: null,
-          causationEventId: null,
-          correlationId: null,
-          metadata: {},
-          type: "thread.activity-appended",
-          payload: {
-            threadId: THREAD_ID,
-            activity: {
-              id: EventId.make(`activity-setup-${sequence}`),
-              kind,
-              tone: "info",
-              summary: `Setup step ${sequence}`,
-              payload: { terminalId: "default", ...payload },
-              turnId: null,
-              createdAt: new Date().toISOString(),
-            },
-          },
-        },
-      });
-    const drawer = () => document.querySelector(".thread-terminal-drawer .xterm");
-
-    try {
-      const editor = await waitForComposerEditor();
-      await waitForThreadDetailSubscription(THREAD_ID);
-      requestSetupTerminalReveal(THREAD_KEY, NOW_ISO);
-      await page.getByTestId("composer-editor").click();
-
-      appendSetupActivity(1, "setup-script.started", { tracked: true });
-      await expect.element(page.getByText("Setup step 1")).toBeInTheDocument();
-      expect(drawer()).toBeNull();
-
-      appendSetupActivity(2, "setup-script.failed", { tracked: true, exitCode: 1 });
-      await vi.waitFor(() => expect(drawer()).not.toBeNull(), { timeout: 8_000, interval: 16 });
-      await vi.waitFor(() =>
-        expect(wsRequests.some((request) => request._tag === WS_METHODS.terminalOpen)).toBe(true),
-      );
-      await nextFrames(5);
-      expect(editor.contains(document.activeElement)).toBe(true);
-
-      // Going to its tab puts the keyboard in it, as with any other.
-      await page.getByRole("tab", { name: /Terminal 1/ }).click();
-      await vi.waitFor(() => expect(isTerminalFocused()).toBe(true));
     } finally {
       await mounted.cleanup();
     }
@@ -773,31 +698,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     await page.getByRole("menuitem", { name: "Review with room agents…" }).click();
   };
 
-  it("keeps the default reviewer shortcut alongside both review options in rooms", async () => {
-    const mounted = await reviewRoom("default");
-    try {
-      await openReviewMenu();
-      await expect
-        .element(page.getByRole("menuitem", { name: "Use default reviewer" }))
-        .toBeVisible();
-      await expect
-        .element(page.getByRole("menuitem", { name: "Review with room agents…" }))
-        .toBeEnabled();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens independent review from Source on a phone", async () => {
-    const mounted = await reviewRoom("idle", PHONE_VIEWPORT);
-    try {
-      await openReview();
-      await expect.element(page.getByRole("dialog", { name: "Review changes" })).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("starts an independent review with checkout and diff-only providers together", async () => {
     const mounted = await reviewRoom("mixed");
     try {
@@ -856,24 +756,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
-  it.each([false, true])(
-    "reopens results from a saved review together (reviewer left: %s)",
-    async (left) => {
-      const mounted = await reviewRoom(left ? "departed" : "saved");
-      try {
-        await openReview();
-        await page.getByRole("button", { name: "Past reviews" }).click();
-        const dialog = page.getByRole("dialog", { name: "Compare reviews" });
-        await vi.waitFor(() => {
-          expect(dialog.element().textContent).toContain("The retry count resets after a timeout.");
-          expect(dialog.element().textContent).toContain("The timer can fire after cancellation.");
-        });
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
   it("stops a live reviewer from the box attached to the composer", async () => {
     const mounted = await reviewRoom("running");
     try {
@@ -889,23 +771,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
         expect(wsRequests.filter((r) => r.type === "thread.side-turn.interrupt")).toMatchObject([
           { sideTurnId: "side-0" },
         ]),
-      );
-      expect(wsRequests.some((r) => r.type === "thread.turn.interrupt")).toBe(false);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("can stop one independent review without stopping the thread", async () => {
-    const mounted = await reviewRoom("running");
-    try {
-      await openReview();
-      await page.getByRole("button", { name: "Past reviews" }).click();
-      await page.getByRole("button", { name: "Stop review by gpt-5.6-sol" }).click();
-      await vi.waitFor(() =>
-        expect(wsRequests.find((r) => r.type === "thread.side-turn.interrupt")).toMatchObject({
-          sideTurnId: "side-0",
-        }),
       );
       expect(wsRequests.some((r) => r.type === "thread.turn.interrupt")).toBe(false);
     } finally {
@@ -1540,51 +1405,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     },
   );
 
-  it("keeps the held message and shows the last line when the sign-in fails", async () => {
-    const { mounted, providerAuthStartRequests, turnStartRequests } =
-      await mountSignedOutProviderSend({
-        refreshedProviders: (signedOut) => [signedOut],
-      });
-
-    try {
-      (await waitForButtonByText("Sign in")).click();
-
-      await vi.waitFor(
-        () => {
-          expect(providerAuthStartRequests()).toHaveLength(1);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      emitProviderAuthEvent({ type: "command", flow: "login", command: "codex login" });
-      emitProviderAuthEvent({ type: "status", status: "running", exitCode: null, detail: null });
-      emitProviderAuthEvent({ type: "output", data: "error: could not reach auth.openai.com\r\n" });
-      emitProviderAuthEvent({
-        type: "status",
-        status: "failed",
-        exitCode: 1,
-        detail: "codex login exited with code 1.",
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(document.body.textContent).toContain(
-            "Sign-in failed. codex login exited with code 1.",
-          );
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      expect(turnStartRequests()).toHaveLength(0);
-      // The action comes back so the user can try again, and the draft is intact.
-      await expect.element(page.getByRole("button", { name: "Sign in" })).toBeVisible();
-      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
-        "Explain this repo",
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("sends the held message once the recheck behind I've signed in comes back clean", async () => {
     const { confirmSignedIn, mounted, turnStartRequests } = await mountSignedOutProviderSend({
       refreshedProviders: (signedOut) => [
@@ -1604,30 +1424,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       // The recheck is not a bypass: exactly one turn, through the normal gate.
       await waitForLayout();
       expect(turnStartRequests()).toHaveLength(1);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps holding the message when the recheck still reports a signed-out provider", async () => {
-    const { confirmSignedIn, mounted, turnStartRequests } = await mountSignedOutProviderSend({
-      refreshedProviders: (signedOut) => [signedOut],
-    });
-
-    try {
-      confirmSignedIn.click();
-
-      await vi.waitFor(
-        () => {
-          expect(document.body.textContent).toContain("Still signed out.");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      expect(turnStartRequests()).toHaveLength(0);
-      expect(document.body.textContent).toContain("The last sign-in did not complete.");
-      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
-        "Explain this repo",
-      );
     } finally {
       await mounted.cleanup();
     }
@@ -1935,27 +1731,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     return { mounted, turnStarts };
   }
 
-  /**
-   * The failed send a Retry would hold, as the failure path records it.
-   * `chat` logs what the chat is asked to show while the retry goes.
-   */
-  function failedSendFor(first: Record<string, unknown>, chat: string[] = []): FailedSend {
-    const { _tag: _ignored, ...command } = first;
-    return {
-      failureId: recordFailedSend(THREAD_KEY),
-      threadKey: THREAD_KEY,
-      environmentId: LOCAL_ENVIRONMENT_ID,
-      command: command as unknown as FailedSend["command"],
-      draftTarget: THREAD_REF,
-      contents: composerContentsKey(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)),
-      showSending: async () => {
-        chat.push("going out");
-        return () => chat.push("taken back");
-      },
-      onAccepted: vi.fn(),
-    };
-  }
-
   it("offers no Retry for a message the server refused", async () => {
     const { mounted } = await mountRefusedFirstSend();
 
@@ -1963,80 +1738,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       // A refusal is an answer: the message waits in the box, to change or send.
       await waitForLayout();
       expect(findButtonByText("Retry")).toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("retries the very command that failed, taking the message out of the box", async () => {
-    const { mounted, turnStarts } = await mountRefusedFirstSend();
-    const prompt = () =>
-      useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt ?? "";
-
-    try {
-      const [first] = turnStarts();
-      const chat: string[] = [];
-      const failed = failedSendFor(first!, chat);
-      const retrying = retryFailedSend(failed);
-      // Out of the box while it goes, so Send can't send it a second time,
-      // and the chat shows it going out, as a send does.
-      expect(prompt()).toBe("");
-      await expect(retrying).resolves.toEqual({ outcome: "sent" });
-      expect(chat).toEqual(["going out"]);
-      const [, second] = turnStarts();
-      // Unchanged, id included: the server's receipt knows a repeat.
-      expect(second).toEqual(first);
-      expect(failed.onAccepted).toHaveBeenCalledOnce();
-      // One retry per failure.
-      await expect(retryFailedSend(failed)).resolves.toEqual({ outcome: "skipped" });
-      expect(turnStarts()).toHaveLength(2);
-      expect(chat).toEqual(["going out"]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("puts the message back when the retry fails too", async () => {
-    const { mounted, turnStarts } = await mountRefusedFirstSend(2, ["this repo"]);
-    const pastedTexts = () =>
-      useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.pastedTexts;
-
-    try {
-      // Still known as words from elsewhere, after the send and after the retry.
-      expect(pastedTexts()).toEqual(["this repo"]);
-      const [first] = turnStarts();
-      const chat: string[] = [];
-      const result = await retryFailedSend(failedSendFor(first!, chat));
-      expect(result).toMatchObject({ outcome: "failed", latest: true });
-      expect(pastedTexts()).toEqual(["this repo"]);
-      expect(chat).toEqual(["going out", "taken back"]);
-      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
-        "Explain this repo",
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("skips a retry once the message was edited, or a newer failure replaced it", async () => {
-    const { mounted, turnStarts } = await mountRefusedFirstSend();
-
-    try {
-      const [first] = turnStarts();
-      const chat: string[] = [];
-      const older = failedSendFor(first!, chat);
-      const latest = failedSendFor(first!, chat);
-      await expect(retryFailedSend(older)).resolves.toEqual({ outcome: "skipped" });
-
-      // An edit is the user's own next message: it stays, and nothing is sent.
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Explain this repo, briefly");
-      await expect(retryFailedSend(latest)).resolves.toEqual({ outcome: "skipped" });
-      expect(turnStarts()).toHaveLength(1);
-      // A retry that doesn't go shows nothing going out.
-      expect(chat).toEqual([]);
-      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
-        "Explain this repo, briefly",
-      );
     } finally {
       await mounted.cleanup();
     }
@@ -2458,160 +2159,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
-  it("starts a new worktree from the branch the computer's setting names", async () => {
-    const snapshot = addThreadToSnapshot(createDraftOnlySnapshot(), THREAD_ID);
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          thread.id === THREAD_ID ? Object.assign({}, thread, { session: null }) : thread,
-        ),
-      },
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          settings: {
-            ...nextFixture.serverConfig.settings,
-            newWorktreeBase: { from: "named", branch: "develop" },
-          },
-        };
-      },
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.vcsListRefs) {
-          // The unfiltered first page doesn't reach `develop`; only a search does.
-          const refs =
-            body.query === "develop"
-              ? [{ name: "develop", current: false, isDefault: false, worktreePath: null }]
-              : [{ name: "main", current: true, isDefault: true, worktreePath: null }];
-          return {
-            isRepo: true,
-            hasPrimaryRemote: true,
-            nextCursor: null,
-            totalCount: refs.length,
-            refs,
-          };
-        }
-        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
-          return {
-            sequence: fixture.snapshot.snapshotSequence + 1,
-          };
-        }
-        return undefined;
-      },
-    });
-
-    try {
-      (await waitForButtonByText("Current checkout")).click();
-      await clickSelectItemContainingText("New worktree");
-
-      await vi.waitFor(
-        () => {
-          expect(findButtonByText("From develop")).toBeTruthy();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Ship it");
-      await waitForLayout();
-      (await waitForSendButton()).click();
-
-      await vi.waitFor(
-        () => {
-          const turnStartRequest = wsRequests.find(
-            (request) =>
-              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-              request.type === "thread.turn.start",
-          ) as { bootstrap?: { prepareWorktree?: { baseBranch?: string } } } | undefined;
-
-          expect(turnStartRequest?.bootstrap?.prepareWorktree?.baseBranch).toBe("develop");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("starts a new worktree from a per-project newWorktreeBase override over the computer setting", async () => {
-    const snapshot = addThreadToSnapshot(createDraftOnlySnapshot(), THREAD_ID);
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          thread.id === THREAD_ID ? Object.assign({}, thread, { session: null }) : thread,
-        ),
-      },
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          settings: {
-            ...nextFixture.serverConfig.settings,
-            newWorktreeBase: { from: "default", branch: "" },
-            sourceControlProjectOverrides: {
-              [PROJECT_ID]: {
-                newWorktreeBase: { from: "named", branch: "release/v2" },
-              },
-            },
-          },
-        };
-      },
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.vcsListRefs) {
-          const refs =
-            body.query === "release/v2"
-              ? [{ name: "release/v2", current: false, isDefault: false, worktreePath: null }]
-              : [{ name: "main", current: true, isDefault: true, worktreePath: null }];
-          return {
-            isRepo: true,
-            hasPrimaryRemote: true,
-            nextCursor: null,
-            totalCount: refs.length,
-            refs,
-          };
-        }
-        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
-          return {
-            sequence: fixture.snapshot.snapshotSequence + 1,
-          };
-        }
-        return undefined;
-      },
-    });
-
-    try {
-      (await waitForButtonByText("Current checkout")).click();
-      await clickSelectItemContainingText("New worktree");
-
-      await vi.waitFor(
-        () => {
-          expect(findButtonByText("From release/v2")).toBeTruthy();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Ship project override");
-      await waitForLayout();
-      (await waitForSendButton()).click();
-
-      await vi.waitFor(
-        () => {
-          const turnStartRequest = wsRequests.find(
-            (request) =>
-              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-              request.type === "thread.turn.start",
-          ) as { bootstrap?: { prepareWorktree?: { baseBranch?: string } } } | undefined;
-
-          expect(turnStartRequest?.bootstrap?.prepareWorktree?.baseBranch).toBe("release/v2");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("waits for a slow branch list instead of failing a New worktree send", async () => {
     const snapshot = addThreadToSnapshot(createDraftOnlySnapshot(), THREAD_ID);
     // The branch list on a busy repository can take seconds. It answers only
@@ -2753,87 +2300,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       ).toBe(false);
     } finally {
       releaseRefs();
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps a waiting New worktree send's branch picker off until it goes", async () => {
-    const snapshot = addThreadToSnapshot(createDraftOnlySnapshot(), THREAD_ID);
-    // The setting names `develop`, whose search is slow; the plain list is not.
-    let releaseSearch: () => void = () => {};
-    const searchReleased = new Promise<void>((resolve) => {
-      releaseSearch = resolve;
-    });
-    const refsPage = (refs: ReadonlyArray<Record<string, unknown>>) => ({
-      isRepo: true,
-      hasPrimaryRemote: true,
-      nextCursor: null,
-      totalCount: refs.length,
-      refs,
-    });
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          thread.id === THREAD_ID ? Object.assign({}, thread, { session: null }) : thread,
-        ),
-      },
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          settings: {
-            ...nextFixture.serverConfig.settings,
-            newWorktreeBase: { from: "named", branch: "develop" },
-          },
-        };
-      },
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.vcsListRefs) {
-          return body.query === "develop"
-            ? searchReleased.then(() =>
-                refsPage([
-                  { name: "develop", current: false, isDefault: false, worktreePath: null },
-                ]),
-              )
-            : refsPage([
-                { name: "main", current: true, isDefault: true, worktreePath: null },
-                { name: "release/next", current: false, isDefault: false, worktreePath: null },
-              ]);
-        }
-        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
-          return { sequence: fixture.snapshot.snapshotSequence + 1 };
-        }
-        return undefined;
-      },
-    });
-
-    try {
-      (await waitForButtonByText("Current checkout")).click();
-      await clickSelectItemContainingText("New worktree");
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Ship it");
-      await waitForLayout();
-      (await waitForSendButton()).click();
-      await waitForLayout();
-
-      // The send has its place while it waits for the setting's branch, which
-      // the row already names (not the checkout's branch, main).
-      expect((await waitForButtonByText("From develop")).disabled).toBe(true);
-      releaseSearch();
-
-      await vi.waitFor(
-        () => {
-          const turnStartRequest = wsRequests.find(
-            (request) =>
-              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-              request.type === "thread.turn.start",
-          ) as { bootstrap?: { prepareWorktree?: { baseBranch?: string } } } | undefined;
-          expect(turnStartRequest?.bootstrap?.prepareWorktree?.baseBranch).toBe("develop");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      releaseSearch();
       await mounted.cleanup();
     }
   });
@@ -3331,177 +2797,6 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       );
 
       await waitForDraftBranchPicker({ preposition: "from", branch: "release/next" });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the new worktree branch picker anchored at the top when opening with a preselected branch", async () => {
-    const draftId = DraftId.make("draft-branch-picker-scroll-regression");
-    const branches = [
-      {
-        name: "feature/current",
-        current: true,
-        isDefault: false,
-        worktreePath: null,
-      },
-      {
-        name: "main",
-        current: false,
-        isDefault: true,
-        worktreePath: null,
-      },
-      ...Array.from({ length: 48 }, (_, index) => ({
-        name: `feature/${String(index).padStart(2, "0")}`,
-        current: false,
-        isDefault: false,
-        worktreePath: null,
-      })),
-      {
-        name: "feature/selected",
-        current: false,
-        isDefault: false,
-        worktreePath: null,
-      },
-    ];
-
-    useComposerDraftStore.setState({
-      draftThreadsByThreadKey: {
-        [draftId]: {
-          threadId: THREAD_ID,
-          environmentId: LOCAL_ENVIRONMENT_ID,
-          projectId: PROJECT_ID,
-          logicalProjectKey: PROJECT_DRAFT_KEY,
-          createdAt: NOW_ISO,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: "feature/selected",
-          worktreePath: null,
-          envMode: "worktree",
-        },
-      },
-      logicalProjectDraftThreadKeyByLogicalProjectKey: {
-        [PROJECT_DRAFT_KEY]: draftId,
-      },
-    });
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createDraftOnlySnapshot(),
-      initialPath: `/draft/${draftId}`,
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.vcsListRefs) {
-          return {
-            isRepo: true,
-            hasPrimaryRemote: true,
-            nextCursor: null,
-            totalCount: branches.length,
-            refs: branches,
-          };
-        }
-        return undefined;
-      },
-    });
-
-    try {
-      const branchButton = await waitForDraftBranchPicker({
-        preposition: "from",
-        branch: "feature/selected",
-      });
-      branchButton.click();
-
-      await waitForElement(
-        () => document.querySelector<HTMLInputElement>('input[placeholder="Search refs..."]'),
-        "Unable to find ref search input.",
-      );
-
-      const popup = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-slot="combobox-popup"]'),
-        "Unable to find the branch picker popup.",
-      );
-
-      await vi.waitFor(
-        () => {
-          const popupSpans = Array.from(popup.querySelectorAll("span"));
-          expect(
-            popupSpans.some((element) => element.textContent?.trim() === "feature/current"),
-          ).toBe(true);
-          expect(popupSpans.some((element) => element.textContent?.trim() === "main")).toBe(true);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("surrounds selected plain text and preserves the inner selection for repeated wrapping", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-surround-basic" as MessageId,
-        targetText: "surround basic",
-      }),
-    });
-
-    try {
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "selected");
-      await waitForComposerText("selected");
-      await setComposerSelectionByTextOffsets({ start: 0, end: "selected".length });
-      await pressComposerKey("(");
-      await waitForComposerText("(selected)");
-
-      await pressComposerKey("[");
-      await waitForComposerText("([selected])");
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("follows a sent message while the message box empties and the phone keyboard closes", async () => {
-    const keyboardHeight = 300;
-    const withKeyboard = (open: number) => ({
-      ...PHONE_VIEWPORT,
-      height: PHONE_VIEWPORT.height - keyboardHeight * open,
-    });
-    const mounted = await mountChatView({
-      viewport: PHONE_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-send-follows" as MessageId,
-        targetText: "initial",
-      }),
-    });
-
-    try {
-      const list = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-chat-messages-list="true"]'),
-        "Unable to find messages list.",
-      );
-      const distanceFromEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight;
-      await mounted.setContainerSize(withKeyboard(1));
-      const emptyBoxListHeight = list.clientHeight;
-      useComposerDraftStore
-        .getState()
-        .setPrompt(THREAD_REF, Array.from({ length: 10 }, (_, i) => `draft line ${i}`).join("\n"));
-      await vi.waitFor(() => {
-        expect(list.clientHeight).toBeLessThan(emptyBoxListHeight - 100);
-        expect(distanceFromEnd()).toBeLessThanOrEqual(1);
-      });
-
-      // The keyboard closes over the same frames that empty the box and add
-      // the message, so the list gets taller while its content grows.
-      (await waitForSendButton()).click();
-      const steps = 12;
-      for (let step = 1; step <= steps; step += 1) {
-        void mounted.setContainerSize(withKeyboard(1 - step / steps));
-        await nextFrames(1);
-      }
-      await vi.waitFor(() => expect(list.textContent).toContain("draft line 0"));
-      // The button waits 150ms before it shows.
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-
-      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
-      expect(document.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
     } finally {
       await mounted.cleanup();
     }

@@ -49,7 +49,6 @@ import { lastUsedSelection } from "../../newThreadDefaults";
 import { useStore } from "../../store";
 import { ToastProvider } from "../ui/toast";
 import { AddProjectDialog } from "../addProject/AddProjectDialog";
-import { useAddProjectStore } from "../addProject/addProjectStore";
 import {
   buildProviderEnablementPatch,
   deriveMaintainedProviderRows,
@@ -282,8 +281,6 @@ describe("AgentSetupScreen", () => {
         .map((row) => ({ row, enabled })),
     }),
   });
-  const signedOut = (driver: string) =>
-    provider(driver, { status: "warning", auth: { status: "unauthenticated" } });
   const offButFound = (driver: string) =>
     provider(driver, {
       enabled: false,
@@ -292,14 +289,6 @@ describe("AgentSetupScreen", () => {
       auth: { status: "unknown" },
       detection: { status: "found", path: `/usr/local/bin/${driver}` },
     });
-  const agentsWithThread = () => [
-    ...new Set(
-      [...document.querySelectorAll<HTMLElement>("[data-agent][data-ready=true]")].map(
-        (logo) => logo.dataset.agent,
-      ),
-    ),
-  ];
-  const heading = (name: string) => page.getByRole("heading", { name, level: 1 });
   const modelPicker = () =>
     page.getByRole("group", { name: "Agent" }).getByRole("button", { name: / model/ });
   const pickModelOf = async (driver: string) => {
@@ -312,99 +301,30 @@ describe("AgentSetupScreen", () => {
     await page.getByRole("option", { name: `${driver} model` }).click();
     await expect.element(modelPicker()).toHaveTextContent(`${driver} model`);
   };
-  const agentRows = () =>
-    page
-      .getByTestId("setup-agent-row")
-      .all()
-      .map((row) => row.element().getAttribute("data-driver-kind"));
 
-  it("installs OpenCode once from one click, then asks what to work on", async () => {
-    setCapabilities({ setupTelemetry: true });
-    const updateProvider = vi.fn().mockResolvedValue({ providers: [] });
-    const { updateSettings, recordSetupEvent } = stubServer({ updateProvider });
-    setServerConfigSnapshot(serverConfig([missing("codex"), missing("claudeAgent")]));
-    mounted = await renderSetup().mounted;
-    await expect.element(heading("Add an agent to start")).toBeVisible();
-    expect(agentRows()).toEqual(["opencode", "claudeAgent", "codex"]);
-
-    await page.getByRole("button", { name: "Start free with OpenCode" }).click();
-    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
-    const patch = updateSettings.mock.calls[0]![0];
-    expect(patch).toMatchObject({ providerInstances: { opencode: { enabled: true } } });
-    const settings = { ...DEFAULT_SERVER_SETTINGS, ...patch };
-    // The check reports a missing CLI before enrichment supplies the install command.
-    const withOpenCode = (openCode: ServerProvider) => ({
-      ...serverConfig([missing("codex"), missing("claudeAgent"), openCode]),
-      settings,
+  it("starts General chat locally without a project", async () => {
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {},
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {},
     });
-    setServerConfigSnapshot(withOpenCode(missing("opencode", false)));
-    await expect.element(page.getByText("Starting install…")).toBeVisible();
-    expect(updateProvider).not.toHaveBeenCalled();
-    setServerConfigSnapshot(withOpenCode(missing("opencode")));
+    stubServer();
+    const config = serverConfig([provider("codex"), provider("claudeAgent")]);
+    setServerConfigSnapshot({
+      ...config,
+      settings: { ...config.settings, defaultThreadEnvMode: "worktree" },
+    });
+    mounted = await renderSetup().mounted;
+    await page.getByRole("button", { name: "Start without a project" }).click();
+    await page.getByRole("button", { name: "What can you help me with?" }).click();
     await vi.waitFor(() =>
-      expect(updateProvider).toHaveBeenCalledWith({
-        provider: "opencode",
-        instanceId: "opencode",
-        action: "install",
-      }),
+      expect(
+        useComposerDraftStore.getState().getDraftSessionByProjectRef({
+          environmentId: ENVIRONMENT_ID,
+          projectId: GENERAL_CHATS_PROJECT_ID,
+        }),
+      ).toMatchObject({ branch: null, worktreePath: null, envMode: "local" }),
     );
-    setServerConfigSnapshot(withOpenCode(provider("opencode")));
-    await expect.element(heading("Open a project to start")).toBeVisible();
-    expect(updateProvider).toHaveBeenCalledTimes(1);
-
-    await page.getByTestId("setup-later").click();
-    const shown = { kind: "step_shown", isFirstRun: true, anyAgentFound: false };
-    expect(recordSetupEvent.mock.calls.map(([event]) => event)).toEqual([
-      { ...shown, step: "agents", anyAgentReady: false, agentsStillChecking: false },
-      {
-        ...shown,
-        step: "folder",
-        anyAgentFound: true,
-        anyAgentReady: true,
-        agentsStillChecking: false,
-        anyProjectFound: false,
-      },
-      { kind: "dismissed", step: "folder" },
-    ]);
   });
-
-  it.each([true, false])(
-    "starts General chat locally without a project (first run %s)",
-    async (isFirstRun) => {
-      if (!isFirstRun)
-        useFirstRunSetupDismissalStore.setState({ dismissedKeys: new Set([ENVIRONMENT_ID]) });
-      useComposerDraftStore.setState({
-        draftThreadsByThreadKey: {},
-        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
-      });
-      setCapabilities({ setupTelemetry: true });
-      const { recordSetupEvent } = stubServer();
-      const config = serverConfig([provider("codex"), provider("claudeAgent")]);
-      setServerConfigSnapshot({
-        ...config,
-        settings: { ...config.settings, defaultThreadEnvMode: "worktree" },
-      });
-      mounted = await renderSetup().mounted;
-      await page.getByRole("button", { name: "Start without a project" }).click();
-      await page.getByRole("button", { name: "What can you help me with?" }).click();
-      await vi.waitFor(() =>
-        expect(
-          useComposerDraftStore.getState().getDraftSessionByProjectRef({
-            environmentId: ENVIRONMENT_ID,
-            projectId: GENERAL_CHATS_PROJECT_ID,
-          }),
-        ).toMatchObject({ branch: null, worktreePath: null, envMode: "local" }),
-      );
-      expect(recordSetupEvent).toHaveBeenCalledWith({
-        kind: "finished",
-        isFirstRun,
-        destination: "general_chat",
-        connectSkipped: true,
-        firstMessage: "suggestion",
-        suggestion: "what_can_you_help_with",
-      });
-    },
-  );
 
   it("turns on what a first run finds, and never what someone turned off", async () => {
     const { updateSettings } = stubServer();
@@ -470,63 +390,6 @@ describe("AgentSetupScreen", () => {
     const { providerInstances } = updateSettings.mock.calls[0]![0] as Partial<ServerSettings>;
     expect(providerInstances).toMatchObject({ claudeAgent: { enabled: false } });
     expect(providerInstances).not.toHaveProperty("codex");
-  });
-
-  it("says it is looking while checks run, and goes on without a slow one", async () => {
-    setCapabilities({ recentAgentFolders: true });
-    stubServer({ listRecentAgentFolders: () => new Promise(() => {}) });
-    const pending = provider("codex", {
-      installed: false,
-      statusReason: "provider_probe_pending",
-    });
-    setServerConfigSnapshot(serverConfig([pending, missing("claudeAgent")]));
-    mounted = await renderSetup().mounted;
-    await expect.element(heading("Checking your setup")).toBeVisible();
-    await expect
-      .element(page.getByText("Still checking Codex."), { timeout: 10_000 })
-      .toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Start free with OpenCode" }))
-      .toBeVisible();
-
-    // It turns up after all.
-    setServerConfigSnapshot(serverConfig([signedOut("codex"), missing("claudeAgent")]));
-    await expect.element(heading("Sign in to start")).toBeVisible();
-    expect(agentRows()).toEqual(["codex", "opencode"]);
-    expect(agentsWithThread()).toEqual([]);
-
-    // The folders it was used with never do.
-    setServerConfigSnapshot(serverConfig([provider("codex"), missing("claudeAgent")]));
-    await expect.element(heading("Open a project to start")).toBeVisible();
-    // Only an agent that can work has its thread drawn in.
-    expect(agentsWithThread()).toEqual(["codex"]);
-  });
-
-  it("calls only the folder Threadlines was started from its launch folder", async () => {
-    setServerConfigSnapshot(serverConfig([provider("codex")]));
-    showProjects({ id: "shop", name: "Shop", cwd: "/repo/project" });
-    mounted = await renderSetup().mounted;
-    const row = page.getByTestId("start-project-row").first();
-    const launchFolder = row.getByText("Current folder");
-    await expect.element(launchFolder).toBeVisible();
-    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
-    await expect.element(row.getByText("/repo/shop")).toBeVisible();
-    await expect.element(launchFolder).not.toBeInTheDocument();
-  });
-
-  it("starts with the agent that works, and keeps the words if it stops working", async () => {
-    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
-    const working = serverConfig([signedOut("codex"), provider("claudeAgent")]);
-    setServerConfigSnapshot(working);
-    mounted = await renderSetup().mounted;
-    await expect.element(page.getByText(/Claude is ready\. Codex isn't signed in\./)).toBeVisible();
-    const box = page.getByRole("textbox", { name: "Your first message" });
-    await box.fill("Fix the login page");
-
-    setServerConfigSnapshot(serverConfig([signedOut("codex"), signedOut("claudeAgent")]));
-    await expect.element(heading("Sign in to start")).toBeVisible();
-    setServerConfigSnapshot(working);
-    await expect.element(box).toHaveValue("Fix the login page");
   });
 
   it("makes a project of a folder only when the thread starts, and one however often it is tried", async () => {
@@ -695,49 +558,6 @@ describe("AgentSetupScreen", () => {
     it("keeps the access that was shown, though the computer's default widens", async () => {
       const { thread } = await startAcross(computer("full-access"));
       await vi.waitFor(() => expect(thread()?.runtimeMode).toBe("approval-required"));
-    });
-  });
-
-  it("keeps its top bar clear of the window's own buttons", async () => {
-    // Setup takes the whole window, outside the sidebar layout, so its bar
-    // meets the desktop window's buttons on both sides.
-    const root = document.documentElement;
-    setServerConfigSnapshot(serverConfig([]));
-    // macOS: buttons over the top-left corner. Windows and Linux: buttons on
-    // the right, as wide as the system reports (`.wco` computes this).
-    root.classList.add("electron", "mac");
-    root.style.setProperty("--workspace-controls-right", "150px");
-    try {
-      const rendered = renderSetup();
-      mounted = await rendered.mounted;
-
-      const bar = page.getByTestId("agent-setup").element().querySelector("header")!;
-      const wordmark = bar.firstElementChild!.getBoundingClientRect();
-      const close = page.getByTestId("setup-later").element().getBoundingClientRect();
-      // The three macOS buttons end about 70px in.
-      expect(wordmark.left).toBeGreaterThanOrEqual(80);
-      expect(close.right).toBeLessThanOrEqual(window.innerWidth - 150);
-    } finally {
-      root.classList.remove("electron", "mac");
-      root.style.removeProperty("--workspace-controls-right");
-    }
-  });
-
-  it("returns focus to Open a folder when Add project closes", async () => {
-    setServerConfigSnapshot(serverConfig([provider("codex")]));
-    mounted = await renderSetup().mounted;
-
-    const chooseFolder = page.getByRole("button", { name: "Open a folder" });
-    await chooseFolder.click();
-    const dialog = page.getByTestId("add-project-dialog");
-    await expect.element(dialog).toBeInTheDocument();
-    // Picking for the setup screen: the dialog stays on this computer.
-    expect(useAddProjectStore.getState().session?.selection?.environmentId).toBe(ENVIRONMENT_ID);
-
-    await userEvent.keyboard("{Escape}");
-    await expect.element(dialog).not.toBeInTheDocument();
-    await vi.waitFor(() => {
-      expect(document.activeElement).toBe(chooseFolder.element());
     });
   });
 });

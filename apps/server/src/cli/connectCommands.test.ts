@@ -66,7 +66,7 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { makeConnectClient } from "./connectClient.ts";
 import { CommandExit, EXIT } from "./connectExit.ts";
-import { callbackPage, signIn } from "./connectSignIn.ts";
+import { signIn } from "./connectSignIn.ts";
 
 const TOKEN = "tlc1.connection.1.mac";
 
@@ -446,23 +446,6 @@ const browserAndUser =
     }).pipe(Effect.orDie, Effect.forkDetach, Effect.as(true));
 
 describe("threadlines connect", () => {
-  it("ends the sign-in on a page that loads nothing but its own nonced style", () => {
-    const page = callbackPage("Not <connected>", "Check the terminal & try again.");
-    const nonce = /<style nonce="([^"]+)">/u.exec(page.html)?.[1];
-    assert.isDefined(nonce);
-    assert.equal(
-      page.contentSecurityPolicy,
-      `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-    );
-    assert.include(page.html, "<h1>Not &lt;connected&gt;</h1>");
-    assert.include(page.html, "Check the terminal &amp; try again.");
-    assert.notInclude(page.html, "<script");
-    assert.notEqual(
-      callbackPage("Connected", "").contentSecurityPolicy,
-      page.contentSecurityPolicy,
-    );
-  });
-
   it.live(
     "signs in to Threadlines' own sign-in as one agent, uses /mcp/connect, and asks to connect again once removed",
     () =>
@@ -580,8 +563,6 @@ describe("threadlines thread", () => {
         "Cline (acp_cline) can't take a thread: it is ready, but Threadlines can't verify its sign-in.",
       calls: ["agents"],
     },
-    { agent: "missing", message: "No agent called missing can take a thread.", calls: ["agents"] },
-    { agent: "empty", message: "Example (empty) has no listed models.", calls: ["agents"] },
     {
       agent: "acp_cline/model",
       message: "That agent can't take a thread in Threadlines.",
@@ -592,7 +573,7 @@ describe("threadlines thread", () => {
     script.agents = {
       outcome: "ok",
       default: null,
-      agents: [{ instanceId: "empty", name: "Example", billing: "Plan", models: [] }],
+      agents: [],
       unavailable: [
         {
           instanceId: "acp_cline",

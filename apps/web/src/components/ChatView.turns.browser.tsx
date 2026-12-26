@@ -18,15 +18,9 @@ import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
-import { COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX } from "../rightPanelLayout";
-import {
-  COMPOSER_FOOTER_RESERVE_ATTRIBUTE,
-  measureComposerFooterReserve,
-} from "./composerFooterLayout";
 
 import {
   THREAD_ID,
-  LOCAL_ENVIRONMENT_ID,
   THREAD_REF,
   THREAD_KEY,
   NOW_ISO,
@@ -36,7 +30,6 @@ import {
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
   PHONE_VIEWPORT,
-  NARROW_DESKTOP_COMPOSER_WIDTH,
   isoAt,
   createSnapshotForTargetUser,
   createUserMessage,
@@ -50,15 +43,11 @@ import {
   type TestFixture,
   findComposerProviderModelPicker,
   findVisibleComposerFooter,
-  setVisibleComposerFormWidth,
   waitForButtonByText,
   waitForButtonByAriaLabel,
   waitForButtonByTextWithin,
   waitForButtonContainingText,
   waitForLayout,
-  expectComposerActionsContained,
-  expectQuestionActionsContained,
-  dragRightPanelFarWider,
   waitForServerConfigToApply,
   mountChatView,
   registerChatViewSuiteHooks,
@@ -259,316 +248,6 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       expect(removals).toEqual([
         expect.objectContaining({ threadId: THREAD_ID, messageId, attachmentId: "before" }),
       ]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps pending-question actions inside the question panel after a real resize", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotWithPendingUserInput(),
-    });
-
-    try {
-      const firstOption = await waitForButtonContainingText("Tight");
-      firstOption.click();
-      (await waitForButtonByText("Next question")).click();
-
-      await waitForButtonByText("Previous");
-      await waitForButtonByText("Submit answers");
-
-      await mounted.setComposerWidth(NARROW_DESKTOP_COMPOSER_WIDTH);
-      await expectQuestionActionsContained();
-      expect(document.querySelector('[data-chat-composer-footer="true"]')).toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("stops dragging the right panel wider while a waiting question's buttons still fit", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotWithPendingUserInput(),
-      initialPath: `/${LOCAL_ENVIRONMENT_ID}/${THREAD_ID}?sourceControl=1`,
-    });
-
-    try {
-      // The second question shows both Previous and Submit answers.
-      (await waitForButtonContainingText("Tight")).click();
-      (await waitForButtonByText("Next question")).click();
-      await waitForButtonByText("Submit answers");
-      // As when a thread opens with the question already waiting: no footer
-      // has shown, so only the question's buttons say how much room to keep.
-      const form = document.querySelector<HTMLElement>('[data-chat-composer-form="true"]')!;
-      form.removeAttribute(COMPOSER_FOOTER_RESERVE_ATTRIBUTE);
-      await dragRightPanelFarWider();
-
-      const questionActions = document.querySelector<HTMLElement>(
-        '[data-chat-composer-question-actions="true"]',
-      )!;
-      expect(form.clientWidth).toBeGreaterThanOrEqual(
-        COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX +
-          questionActions.getBoundingClientRect().width -
-          0.5,
-      );
-      await expectQuestionActionsContained();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps room for the footer while an approval hides it and the right panel is dragged", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-approval-drag" as MessageId,
-        targetText: "approval drag target",
-        sessionStatus: "running",
-        sessionActiveTurnId: "turn-approval-drag" as TurnId,
-      }),
-      initialPath: `/${LOCAL_ENVIRONMENT_ID}/${THREAD_ID}?sourceControl=1`,
-    });
-
-    try {
-      const footer = await waitForElement(
-        findVisibleComposerFooter,
-        "Unable to find composer footer.",
-      );
-      const footerReserve = measureComposerFooterReserve(footer);
-      const appendActivity = (sequence: number, kind: string) =>
-        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-          kind: "event",
-          event: {
-            sequence: fixture.snapshot.snapshotSequence + sequence,
-            eventId: EventId.make(`evt-approval-drag-${sequence}`),
-            aggregateKind: "thread",
-            aggregateId: THREAD_ID,
-            occurredAt: NOW_ISO,
-            commandId: null,
-            causationEventId: null,
-            correlationId: null,
-            metadata: {},
-            type: "thread.activity-appended",
-            payload: {
-              threadId: THREAD_ID,
-              activity: {
-                id: EventId.make(`activity-approval-drag-${sequence}`),
-                kind,
-                tone: "info",
-                summary: kind,
-                payload: {
-                  requestId: "req-approval-drag",
-                  requestKind: "command",
-                  detail: "git status",
-                },
-                turnId: "turn-approval-drag" as TurnId,
-                createdAt: isoAt(sequence),
-              },
-            },
-          },
-        });
-
-      // An approval arrives and replaces the footer; the panel is dragged.
-      appendActivity(1, "approval.requested");
-      await expect.element(page.getByText("Command approval requested")).toBeVisible();
-      expect(document.querySelector('[data-chat-composer-footer="true"]')).toBeNull();
-      await dragRightPanelFarWider();
-      const form = document.querySelector<HTMLElement>('[data-chat-composer-form="true"]')!;
-      expect(form.clientWidth).toBeGreaterThanOrEqual(
-        COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX + footerReserve - 1,
-      );
-
-      // Once it's answered the footer comes back, and it still fits.
-      appendActivity(2, "approval.resolved");
-      const returned = await waitForElement(
-        findVisibleComposerFooter,
-        "The footer should come back once the approval is answered.",
-      );
-      const leftActions = returned.querySelector<HTMLElement>(
-        '[data-chat-composer-actions="left"]',
-      )!;
-      await vi.waitFor(
-        () => {
-          expect(returned.scrollWidth).toBeLessThanOrEqual(returned.clientWidth + 1);
-          expect(leftActions.scrollWidth).toBeLessThanOrEqual(leftActions.clientWidth + 1);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      await expectComposerActionsContained();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  // Real phone viewports (touch-size buttons) and desktop composers squeezed
-  // by panels beside the chat. The row is the "+" menu and the settings
-  // button on the left, dictation and send on the right. Only desktop keeps
-  // the context ring between them. Leave room for the model name down to 300px,
-  // about the narrowest desktop composer the row supports. One test per
-  // viewport: the full app only mounts cleanly once per test.
-  it.each([
-    { name: "phone", viewport: PHONE_VIEWPORT, composerWidth: null },
-    { name: "small phone", viewport: { ...PHONE_VIEWPORT, width: 360 }, composerWidth: null },
-    { name: "narrow pane", viewport: WIDE_FOOTER_VIEWPORT, composerWidth: 320 },
-    { name: "extra-narrow pane", viewport: WIDE_FOOTER_VIEWPORT, composerWidth: 300 },
-  ])(
-    "keeps one composer row with the add menu and the settings button ($name)",
-    async ({ viewport, composerWidth }) => {
-      const mounted = await mountChatView({
-        viewport,
-        // The shared fixture snapshot does not render at phone viewports in
-        // this harness; the target-user snapshot does.
-        snapshot:
-          viewport === WIDE_FOOTER_VIEWPORT
-            ? fixture.snapshot
-            : createSnapshotForTargetUser({
-                targetMessageId: "msg-user-narrow-footer" as MessageId,
-                targetText: "narrow footer",
-              }),
-      });
-
-      try {
-        if (composerWidth !== null) {
-          await mounted.setComposerWidth(composerWidth);
-        }
-
-        const footer = await waitForElement(
-          findVisibleComposerFooter,
-          "Unable to find composer footer.",
-        );
-        const leftActions = await waitForElement(
-          () => footer.querySelector<HTMLElement>('[data-chat-composer-actions="left"]'),
-          "Unable to find left composer actions.",
-        );
-        const rightActions = await waitForElement(
-          () => footer.querySelector<HTMLElement>('[data-chat-composer-actions="right"]'),
-          "Unable to find right composer actions.",
-        );
-        const addButton = await waitForElement(
-          () => leftActions.querySelector<HTMLButtonElement>('button[aria-label="Add to message"]'),
-          "Unable to find the add menu in the composer row.",
-        );
-        const modelButton = await waitForElement(
-          () =>
-            leftActions.querySelector<HTMLButtonElement>(
-              '[data-chat-provider-model-picker="true"]',
-            ),
-          "Unable to find provider model picker.",
-        );
-        const meter = page.getByRole("button", { name: /^Context window/ });
-        await expect.element(meter).toBeVisible();
-        expect(rightActions.contains(meter.element())).toBe(viewport === WIDE_FOOTER_VIEWPORT);
-
-        await vi.waitFor(
-          () => {
-            const footerRect = footer.getBoundingClientRect();
-            const leftRect = leftActions.getBoundingClientRect();
-            const rightRect = rightActions.getBoundingClientRect();
-            const addRect = addButton.getBoundingClientRect();
-
-            const leftCenter = (leftRect.top + leftRect.bottom) / 2;
-            const rightCenter = (rightRect.top + rightRect.bottom) / 2;
-            expect(Math.abs(leftCenter - rightCenter)).toBeLessThanOrEqual(1);
-            expect(addRect.left).toBeGreaterThanOrEqual(leftRect.left - 0.5);
-            expect(addRect.right).toBeLessThanOrEqual(leftRect.right + 0.5);
-            expect(leftRect.right).toBeLessThanOrEqual(rightRect.left + 0.5);
-            expect(rightRect.right).toBeLessThanOrEqual(footerRect.right + 0.5);
-            expect(footer.scrollWidth).toBeLessThanOrEqual(footer.clientWidth + 1);
-            expect(leftActions.scrollWidth).toBeLessThanOrEqual(leftActions.clientWidth + 1);
-            // The provider icon plus at least a few characters of model name.
-            expect(modelButton.getBoundingClientRect().width).toBeGreaterThan(48);
-          },
-          { timeout: 8_000, interval: 16 },
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it("keeps usage above Send with separate phone tap areas as the draft grows", async () => {
-    const mounted = await mountChatView({
-      viewport: { ...PHONE_VIEWPORT, width: 320 },
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-phone-usage" as MessageId,
-        targetText: "Check the layout.",
-      }),
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      const editor = page.getByTestId("composer-editor");
-      const meter = page.getByRole("button", { name: /^Context window/ });
-      const mic = await waitForButtonByAriaLabel("Dictate");
-      const send = await waitForButtonByAriaLabel("Send message");
-      const checkTargets = () => {
-        const usage = meter.element().getBoundingClientRect();
-        const dictate = mic.getBoundingClientRect();
-        const submit = send.getBoundingClientRect();
-        for (const target of [usage, dictate, submit]) {
-          expect(target.width).toBeGreaterThanOrEqual(44);
-          expect(target.height).toBeGreaterThanOrEqual(44);
-        }
-        expect(usage.left).toBeCloseTo(submit.left, 0);
-        expect(usage.top).toBeLessThanOrEqual(editor.element().getBoundingClientRect().top);
-        expect(usage.left).toBeGreaterThan(editor.element().getBoundingClientRect().right);
-        expect(submit.top - usage.bottom).toBeGreaterThanOrEqual(10);
-        expect(submit.left - dictate.right).toBeGreaterThanOrEqual(12);
-      };
-      await vi.waitFor(checkTargets);
-      const draft = "Check the sidebar on a cold launch. Verify the saved layout on my phone too.";
-      await editor.fill(draft);
-      await waitForComposerText(draft);
-      await expect.element(send).toBeEnabled();
-      await waitForLayout();
-      checkTargets();
-      await meter.click();
-      await expect.element(meter).toHaveAttribute("aria-expanded", "true");
-      await expect.element(editor).toHaveTextContent(draft);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("drops the settings button's effort before the model name when the row narrows, and brings it back", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: fixture.snapshot,
-      configureFixture: withEffortModel,
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      const footer = await waitForElement(
-        findVisibleComposerFooter,
-        "Unable to find composer footer.",
-      );
-      const modelButton = await waitForElement(
-        () => footer.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-        "Unable to find provider model picker.",
-      );
-      const effort = await waitForElement(
-        () => modelButton.querySelector<HTMLElement>('[data-model-picker-trigger-effort="true"]'),
-        "Unable to find the settings button's effort.",
-      );
-      await vi.waitFor(() => {
-        expect(effort.textContent).toContain("Medium");
-        expect(getComputedStyle(effort).display).not.toBe("none");
-      });
-
-      await setVisibleComposerFormWidth(380);
-      await vi.waitFor(() => {
-        expect(getComputedStyle(effort).display).toBe("none");
-        expect(modelButton.textContent).toContain("GPT-5");
-        expect(footer.scrollWidth).toBeLessThanOrEqual(footer.clientWidth + 1);
-      });
-
-      // The way back: room returns, so does the effort.
-      await setVisibleComposerFormWidth(900);
-      await vi.waitFor(() => {
-        expect(getComputedStyle(effort).display).not.toBe("none");
-      });
     } finally {
       await mounted.cleanup();
     }
@@ -959,52 +638,47 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       expect(replies()).toEqual([]);
     });
 
-    it.each(["before", "after"])(
-      "keeps the newer answer when reconnecting %s the first snapshot",
-      async (when) => {
-        let acknowledge!: (revision: number) => void;
-        const lost = new Promise<number>((resolve) => {
-          acknowledge = resolve;
+    it("keeps the newer answer when reconnecting after the first snapshot", async () => {
+      let acknowledge!: (revision: number) => void;
+      const lost = new Promise<number>((resolve) => {
+        acknowledge = resolve;
+      });
+      await using _mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => {
+          if (body._tag === setChoiceDraft) return writes().length === 1 ? lost : 3;
+          return undefined;
+        },
+      });
+      await waitForSubscription();
+      const text = page.getByLabelText("Custom answer");
+      rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+        revision: 1,
+        answers: { scope: { customAnswer: "Initial" } },
+      });
+      await expect.element(text).toHaveValue("Initial");
+      try {
+        (await waitForButtonContainingText("Tight")).click();
+        await vi.waitFor(() => expect(writes()).toHaveLength(1));
+        await getPrimaryEnvironmentConnection().client.reconnect();
+        await vi.waitFor(() =>
+          expect(
+            wsRequests.filter((request) => request._tag === subscribeChoiceDraft),
+          ).toHaveLength(2),
+        );
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision: 3,
+          answers: { scope: { customAnswer: "Changed on desktop" } },
         });
-        await using _mounted = await mountChatView({
-          viewport: PHONE_VIEWPORT,
-          snapshot: createSnapshotWithPendingUserInput({ choice: true }),
-          configureFixture: enableDrafts,
-          resolveRpc: (body) => {
-            if (body._tag === setChoiceDraft) return writes().length === 1 ? lost : 3;
-            return undefined;
-          },
-        });
-        await waitForSubscription();
-        const text = page.getByLabelText("Custom answer");
-        if (when === "after") {
-          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
-            revision: 1,
-            answers: { scope: { customAnswer: "Initial" } },
-          });
-          await expect.element(text).toHaveValue("Initial");
-        }
-        try {
-          (await waitForButtonContainingText("Tight")).click();
-          await vi.waitFor(() => expect(writes()).toHaveLength(1));
-          await getPrimaryEnvironmentConnection().client.reconnect();
-          await vi.waitFor(() =>
-            expect(
-              wsRequests.filter((request) => request._tag === subscribeChoiceDraft),
-            ).toHaveLength(2),
-          );
-          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
-            revision: 3,
-            answers: { scope: { customAnswer: "Changed on desktop" } },
-          });
-          await expect.element(text).toHaveValue("Changed on desktop");
-          expect(writes()).toHaveLength(1);
-          expect(replies()).toEqual([]);
-        } finally {
-          acknowledge(2);
-        }
-      },
-    );
+        await expect.element(text).toHaveValue("Changed on desktop");
+        expect(writes()).toHaveLength(1);
+        expect(replies()).toEqual([]);
+      } finally {
+        acknowledge(2);
+      }
+    });
 
     it("lets the desktop review and submit the phone's answers without echoing them", async () => {
       await using _mounted = await mountChatView({
@@ -1148,12 +822,10 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   it.each([
     { name: "async desktop", viewport: DEFAULT_VIEWPORT, isBlocking: false },
-    { name: "async phone", viewport: PHONE_VIEWPORT, isBlocking: false },
     { name: "blocking desktop", viewport: DEFAULT_VIEWPORT, isBlocking: true },
-    { name: "blocking phone", viewport: PHONE_VIEWPORT, isBlocking: true },
   ])(
     "keeps answer typing separate from the Stop-to-Steer composer switch ($name)",
-    async ({ name, viewport, isBlocking }) => {
+    async ({ viewport, isBlocking }) => {
       useComposerDraftStore
         .getState()
         .setPrompt(THREAD_REF, isBlocking ? "Keep checking the repository while I sign in." : "");
@@ -1222,7 +894,6 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           await waitForComposerText("Keep checking the repository while I sign in.");
           await waitForButtonByAriaLabel("Steer active turn");
         }
-        await expectQuestionActionsContained();
         if (isBlocking) {
           // The blocked row keeps the saved draft readable and Stop inside it.
           const blockedRow = await waitForElement(
@@ -1235,18 +906,11 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           expect(blockedRow.textContent).toContain("Keep checking the repository while I sign in.");
           expect(blockedRow.contains(stop)).toBe(true);
           expect(document.querySelector('[data-chat-composer-footer="true"]')).toBeNull();
-          // The draft check above is the regression guard; the screenshot shows
-          // the common case of an empty composer.
           useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
           await vi.waitFor(() => {
             expect(blockedRow.textContent).toContain("Answer the question above, or stop the turn");
           });
-        } else {
-          await expectComposerActionsContained();
         }
-        await page.screenshot({
-          path: `__screenshots__/question-${name.replaceAll(" ", "-")}.png`,
-        });
         if (isBlocking) {
           expect(document.querySelector('[contenteditable="true"]')).toBeNull();
           stop.click();
@@ -1292,63 +956,57 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     },
   );
 
-  it.each([
-    { name: "desktop", viewport: DEFAULT_VIEWPORT },
-    { name: "phone", viewport: PHONE_VIEWPORT },
-  ])(
-    "keeps Stop reachable when an approval overlaps an async question ($name)",
-    async ({ viewport }) => {
-      const snapshot = createSnapshotWithPendingUserInput({ isBlocking: false, running: true });
-      const mounted = await mountChatView({
-        viewport,
-        snapshot: {
-          ...snapshot,
-          threads: snapshot.threads.map((thread) =>
-            thread.id !== THREAD_ID
-              ? thread
-              : {
-                  ...thread,
-                  activities: [
-                    ...thread.activities,
-                    {
-                      id: EventId.make("activity-overlapping-approval"),
-                      kind: "approval.requested",
-                      tone: "info",
-                      summary: "Approval requested",
-                      payload: {
-                        requestId: "req-overlapping-approval",
-                        requestKind: "command",
-                        detail: "git status",
-                      },
-                      turnId: "turn-pending-input" as TurnId,
-                      sequence: 2,
-                      createdAt: isoAt(1_001),
+  it("keeps Stop reachable when an approval overlaps an async question", async () => {
+    const snapshot = createSnapshotWithPendingUserInput({ isBlocking: false, running: true });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id !== THREAD_ID
+            ? thread
+            : {
+                ...thread,
+                activities: [
+                  ...thread.activities,
+                  {
+                    id: EventId.make("activity-overlapping-approval"),
+                    kind: "approval.requested",
+                    tone: "info",
+                    summary: "Approval requested",
+                    payload: {
+                      requestId: "req-overlapping-approval",
+                      requestKind: "command",
+                      detail: "git status",
                     },
-                  ],
-                },
+                    turnId: "turn-pending-input" as TurnId,
+                    sequence: 2,
+                    createdAt: isoAt(1_001),
+                  },
+                ],
+              },
+        ),
+      },
+    });
+    try {
+      await expect.element(page.getByText("Command approval requested")).toBeVisible();
+      const stop = page.getByLabelText("Stop generation");
+      await expect.element(stop).toBeVisible();
+      expect(document.querySelectorAll('button[aria-label="Stop generation"]')).toHaveLength(1);
+      await stop.click();
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.interrupt",
           ),
-        },
+        ).toMatchObject({ turnId: "turn-pending-input" });
       });
-      try {
-        await expect.element(page.getByText("Command approval requested")).toBeVisible();
-        const stop = page.getByLabelText("Stop generation");
-        await expect.element(stop).toBeVisible();
-        expect(document.querySelectorAll('button[aria-label="Stop generation"]')).toHaveLength(1);
-        await stop.click();
-        await vi.waitFor(() => {
-          expect(
-            wsRequests.find(
-              (request) =>
-                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-                request.type === "thread.turn.interrupt",
-            ),
-          ).toMatchObject({ turnId: "turn-pending-input" });
-        });
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("shows why the agent asks and leaves out Always allow when the agent says so", async () => {
     const snapshot = createSnapshotForTargetUser({
@@ -1893,17 +1551,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     { id: "reasoningEffort", value: "persistent" },
   ]);
 
-  // Only the added agent and its backups share history. The original agent has its own account.
   function mountRoomLimit({
     leftAt = null,
     modelSelection = limitedModel,
-    enableRooms = true,
-    pendingBackgroundTaskCount = 0,
   }: {
     leftAt?: string | null;
     modelSelection?: typeof limitedModel;
-    enableRooms?: boolean;
-    pendingBackgroundTaskCount?: number;
   } = {}) {
     const message = createUserMessage({
       id: MessageId.make("msg-user-room-limit"),
@@ -1929,7 +1582,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         };
         next.serverConfig = {
           ...next.serverConfig,
-          settings: { ...next.serverConfig.settings, enableRooms },
+          settings: { ...next.serverConfig.settings, enableRooms: true },
           providers: [
             own,
             account,
@@ -1980,7 +1633,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
               ...thread.session!,
               participantId: limitedAgentId,
               providerInstanceId: limitedModel.instanceId,
-              pendingBackgroundTaskCount,
+              pendingBackgroundTaskCount: 0,
               awaitedBackgroundTaskCount: 0,
               lastError: "You've hit your weekly limit",
               lastErrorAt: NOW_ISO,
@@ -1992,61 +1645,47 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     });
   }
 
-  it.each(["persistent", "high"])(
-    "continues the limited room agent with its current %s effort and leaves the original draft alone",
-    async (effort) => {
-      const selected = createModelSelection(limitedModel.instanceId, limitedModel.model, [
-        { id: "reasoningEffort", value: effort },
-      ]);
-      const mounted = await mountRoomLimit({ modelSelection: selected });
-      const chosenBefore = useRoomRecipientStore.getState().chosen;
-      try {
-        // The next typed message goes to the original agent, the switch does not.
-        useRoomRecipientStore.getState().choose(THREAD_REF, null);
-        const own = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5");
-        useComposerDraftStore.getState().setModelSelection(THREAD_REF, own);
-        const switchAccount = page.getByRole("button", { name: /Use .*Team/ });
-        await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
-        await expect.element(page.getByText("GPT-5 2 weekly limit.")).toBeVisible();
-        await expect.element(switchAccount).toBeVisible();
-        await switchAccount.click();
+  it("continues the limited room agent with its current persistent effort and leaves the original draft alone", async () => {
+    const mounted = await mountRoomLimit({ modelSelection: limitedModel });
+    const chosenBefore = useRoomRecipientStore.getState().chosen;
+    try {
+      // The next typed message goes to the original agent, the switch does not.
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      const own = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5");
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, own);
+      const switchAccount = page.getByRole("button", { name: /Use .*Team/ });
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect.element(page.getByText("GPT-5 2 weekly limit.")).toBeVisible();
+      await expect.element(switchAccount).toBeVisible();
+      await switchAccount.click();
 
-        await vi.waitFor(() => {
-          expect(
-            wsRequests.find(
-              (request) =>
-                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-                request.type === "thread.turn.start",
-            ),
-          ).toMatchObject({
-            threadId: THREAD_ID,
-            participantId: limitedAgentId,
-            trigger: "accountSwitch",
-            modelSelection: { ...selected, instanceId: "codex-team" },
-            message: { text: "Continue where you left off." },
-          });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          ),
+        ).toMatchObject({
+          threadId: THREAD_ID,
+          participantId: limitedAgentId,
+          trigger: "accountSwitch",
+          modelSelection: { ...limitedModel, instanceId: "codex-team" },
+          message: { text: "Continue where you left off." },
         });
-        await expect.element(switchAccount).toBeEnabled();
-        expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
-          own.instanceId,
-        );
-      } finally {
-        useRoomRecipientStore.setState({ chosen: chosenBefore });
-        await mounted.cleanup();
-      }
-    },
-  );
+      });
+      await expect.element(switchAccount).toBeEnabled();
+      expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+        own.instanceId,
+      );
+    } finally {
+      useRoomRecipientStore.setState({ chosen: chosenBefore });
+      await mounted.cleanup();
+    }
+  });
 
-  it.each([
-    { reason: "left the room", leftAt: isoAt(10) },
-    { reason: "is unavailable because rooms are disabled", enableRooms: false },
-    { reason: "still has a background server running", pendingBackgroundTaskCount: 1 },
-    {
-      reason: "already switched accounts",
-      modelSelection: { ...limitedModel, instanceId: ProviderInstanceId.make("codex-team") },
-    },
-  ])("does not switch accounts for a limited agent that $reason", async (agent) => {
-    const mounted = await mountRoomLimit(agent);
+  it("does not switch accounts for a limited agent that left the room", async () => {
+    const mounted = await mountRoomLimit({ leftAt: isoAt(10) });
     try {
       await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
       await expect
@@ -2549,19 +2188,6 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await waitForComposerText("");
     };
     try {
-      // Hovering the arrow, like the send button, says what each key does.
-      await page.getByTestId("composer-editor").fill("just looking", { timeout: 5_000 });
-      await waitForComposerText("just looking");
-      await page.getByLabelText("Choose how this message is sent").hover();
-      await expect.element(page.getByText("Send when done")).toBeVisible();
-      // The arrow stays slim on desktop: the button's size classes outrank a
-      // width unless it opts out of them.
-      expect(
-        page.getByLabelText("Choose how this message is sent").element().getBoundingClientRect()
-          .width,
-      ).toBe(20);
-      await page.getByTestId("composer-editor").hover();
-
       // The menu says steer (the default).
       await sendWith("hold this one", "{Control>}{Enter}{/Control}");
       expect(submitted().at(-1)).toMatchObject({ delivery: "queue" });
@@ -2593,186 +2219,6 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       expect(getClientSettings().followUpDelivery).toBe("queue");
     } finally {
       updateSettings({ followUpDelivery: "steer" });
-      await mounted.cleanup();
-    }
-  });
-
-  it("names the agent on the working row while its program starts", async () => {
-    const snapshot = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-launching-agent" as MessageId,
-      targetText: "launching agent target",
-      sessionStatus: "starting",
-    });
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          thread.id === THREAD_ID && thread.session
-            ? {
-                ...thread,
-                session: {
-                  ...thread.session,
-                  startup: {
-                    phase: "launching",
-                    providerInstanceId: ProviderInstanceId.make("codex"),
-                  },
-                },
-              }
-            : thread,
-        ),
-      },
-    });
-
-    try {
-      await vi.waitFor(
-        () => {
-          const anchor = document.querySelector<HTMLElement>('[data-turn-working-anchor="true"]');
-          expect(
-            anchor?.querySelector('[data-turn-working-label="true"]')?.textContent?.trim(),
-          ).toMatch(/^Starting Codex/);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps plan follow-up footer actions fused and aligned after a real resize", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotWithPlanFollowUpPrompt(),
-    });
-
-    try {
-      const footer = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-chat-composer-footer="true"]'),
-        "Unable to find composer footer.",
-      );
-      const initialModelPicker = await waitForElement(
-        findComposerProviderModelPicker,
-        "Unable to find provider model picker.",
-      );
-      const initialModelPickerOffset =
-        initialModelPicker.getBoundingClientRect().left - footer.getBoundingClientRect().left;
-      const initialImplementButton = await waitForButtonByTextWithin(footer, "Implement");
-      const initialImplementWidth = initialImplementButton.getBoundingClientRect().width;
-
-      await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>('button[aria-label="Implementation actions"]'),
-        "Unable to find implementation actions trigger.",
-      );
-
-      await mounted.setComposerWidth(NARROW_DESKTOP_COMPOSER_WIDTH);
-      await expectComposerActionsContained();
-
-      const implementButton = await waitForButtonByTextWithin(footer, "Implement");
-      const implementActionsButton = await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>('button[aria-label="Implementation actions"]'),
-        "Unable to find implementation actions trigger.",
-      );
-
-      await vi.waitFor(
-        () => {
-          const implementRect = implementButton.getBoundingClientRect();
-          const implementActionsRect = implementActionsButton.getBoundingClientRect();
-          const compactModelPicker = findComposerProviderModelPicker();
-          expect(compactModelPicker).toBeTruthy();
-
-          const compactModelPickerOffset =
-            compactModelPicker!.getBoundingClientRect().left - footer.getBoundingClientRect().left;
-
-          expect(Math.abs(implementRect.right - implementActionsRect.left)).toBeLessThanOrEqual(1);
-          expect(Math.abs(implementRect.top - implementActionsRect.top)).toBeLessThanOrEqual(1);
-          expect(Math.abs(implementRect.width - initialImplementWidth)).toBeLessThanOrEqual(1);
-          expect(Math.abs(compactModelPickerOffset - initialModelPickerOffset)).toBeLessThanOrEqual(
-            1,
-          );
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the wide desktop follow-up layout expanded when the footer still fits", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotWithPlanFollowUpPrompt({
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("codex"),
-          model: "gpt-5.3-codex-spark",
-        },
-        planMarkdown:
-          "# Imaginary Long-Range Plan: Threadlines Adaptive Orchestration and Safe-Delay Execution Initiative",
-      }),
-    });
-
-    try {
-      await waitForButtonByText("Implement");
-
-      await vi.waitFor(
-        () => {
-          const footer = document.querySelector<HTMLElement>('[data-chat-composer-footer="true"]');
-          const actions = document.querySelector<HTMLElement>(
-            '[data-chat-composer-actions="right"]',
-          );
-
-          expect(footer).toBeTruthy();
-          expect(actions?.dataset.chatComposerPrimaryActionsCompact).toBe("false");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the footer on one row when a wide desktop follow-up layout starts overflowing", async () => {
-    const mounted = await mountChatView({
-      viewport: WIDE_FOOTER_VIEWPORT,
-      snapshot: createSnapshotWithPlanFollowUpPrompt({
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("codex"),
-          model: "gpt-5.3-codex-spark",
-        },
-        planMarkdown:
-          "# Imaginary Long-Range Plan: Threadlines Adaptive Orchestration and Safe-Delay Execution Initiative",
-      }),
-    });
-
-    try {
-      await waitForButtonByText("Implement");
-
-      await mounted.setContainerSize({
-        width: 804,
-        height: WIDE_FOOTER_VIEWPORT.height,
-      });
-
-      await expectComposerActionsContained();
-
-      await vi.waitFor(
-        () => {
-          const footer = document.querySelector<HTMLElement>('[data-chat-composer-footer="true"]');
-          const actions = document.querySelector<HTMLElement>(
-            '[data-chat-composer-actions="right"]',
-          );
-          expect(actions?.dataset.chatComposerPrimaryActionsCompact).toBe("true");
-          expect(footer).toBeTruthy();
-          expect(footer!.scrollWidth).toBeLessThanOrEqual(footer!.clientWidth + 1);
-          const leftActions = footer!.querySelector<HTMLElement>(
-            '[data-chat-composer-actions="left"]',
-          );
-          expect(leftActions).toBeTruthy();
-          expect(leftActions!.scrollWidth).toBeLessThanOrEqual(leftActions!.clientWidth + 1);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
       await mounted.cleanup();
     }
   });

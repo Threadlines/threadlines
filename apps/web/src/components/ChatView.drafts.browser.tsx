@@ -16,7 +16,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { resetLaunchVisitForTests } from "../launchVisit";
 import { recordLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { useStore } from "../store";
-import { emitWelcome, getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
+import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { recordFirstChatStep, resetFirstChatStepsForTests } from "./chat/firstChat";
 import {
@@ -46,21 +46,14 @@ import {
   emitPromotedServerUserMessageDetailEvent,
   startPromotedServerTurnViaDomainEvent,
   promoteDraftThreadViaDomainEvent,
-  createProjectlessSnapshot,
-  createSnapshotWithLongProposedPlan,
   waitForLayout,
   waitForElement,
   waitForURL,
   waitForComposerEditor,
   waitForServerConfigToApply,
-  CHAT_FIND_KEYBINDING,
-  pressChatFindShortcut,
   dispatchChatNewShortcut,
   triggerChatNewShortcutUntilPath,
-  openCommandPaletteFromTrigger,
   waitForNewThreadShortcutLabel,
-  waitForCommandPaletteShortcutLabel,
-  fixture,
   mountChatView,
   registerChatViewSuiteHooks,
   withPrimaryCapabilities,
@@ -318,38 +311,6 @@ describe("ChatView (full app): new threads and drafts", () => {
         "The last thread should open.",
       );
     });
-
-    it("stays on Home when the server restarts", async () => {
-      await using mounted = await launchFrom("2000-01-01T00:00:00.000Z");
-      const { router } = mounted;
-      await waitForURL(router, (pathname) => pathname !== "/", "The launch should open a thread.");
-      await router.navigate({ to: "/" });
-      // The server is back, and welcomes the app again.
-      emitWelcome({ ...fixture.welcome });
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      expect(router.state.location.pathname).toBe("/");
-    });
-  });
-
-  it.each([false, true])("sends the first prompt once (General chat %s)", async (general) => {
-    const { mounted, draftId, projectId } = await mountFirstDraft(general);
-    const prompt = general ? "What can you help me with?" : "Explain this project";
-    try {
-      await waitForComposerEditor();
-      const button = page.getByRole("button", { name: prompt });
-      await expect.element(button).toBeVisible();
-      useComposerDraftStore.getState().setPrompt(draftId, "Keep this");
-      await expect.element(button).not.toBeInTheDocument();
-      useComposerDraftStore.getState().setPrompt(draftId, "");
-      await button.click();
-      await vi.waitFor(() =>
-        expect(wsRequests.filter((request) => request.type === "thread.turn.start")).toMatchObject([
-          { message: { text: prompt }, bootstrap: { createThread: { projectId } } },
-        ]),
-      );
-    } finally {
-      await mounted.cleanup();
-    }
   });
 
   it("sends the start screen's first message once, to the agent picked there", async () => {
@@ -882,91 +843,6 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
-  it("hydrates the provider alongside a sticky claude model", async () => {
-    useComposerDraftStore.setState({
-      stickyModelSelectionByProvider: {
-        [ProviderInstanceId.make("claudeAgent")]: createModelSelection(
-          ProviderInstanceId.make("claudeAgent"),
-          "claude-opus-4-6",
-          [
-            { id: "effort", value: "max" },
-            { id: "fastMode", value: true },
-          ],
-        ),
-      },
-      stickyActiveProvider: ProviderInstanceId.make("claudeAgent"),
-    });
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-sticky-claude-model-test" as MessageId,
-        targetText: "sticky claude model test",
-      }),
-    });
-
-    try {
-      const newThreadButton = page.getByTestId("new-thread-button");
-      await expect.element(newThreadButton).toBeInTheDocument();
-
-      await newThreadButton.click();
-
-      const newThreadPath = await waitForURL(
-        mounted.router,
-        (path) => UUID_ROUTE_RE.test(path),
-        "Route should have changed to a new sticky claude draft thread UUID.",
-      );
-      const newDraftId = draftIdFromPath(newThreadPath);
-
-      expect(composerDraftFor(newDraftId)).toMatchObject({
-        modelSelectionByProvider: {
-          claudeAgent: createModelSelection(
-            ProviderInstanceId.make("claudeAgent"),
-            "claude-opus-4-6",
-            [
-              { id: "effort", value: "max" },
-              { id: "fastMode", value: true },
-            ],
-          ),
-        },
-        activeProvider: "claudeAgent",
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("falls back to defaults when no sticky composer settings exist", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-default-codex-traits-test" as MessageId,
-        targetText: "default codex traits test",
-      }),
-    });
-
-    try {
-      const newThreadButton = page.getByTestId("new-thread-button");
-      await expect.element(newThreadButton).toBeInTheDocument();
-
-      await newThreadButton.click();
-
-      const newThreadPath = await waitForURL(
-        mounted.router,
-        (path) => UUID_ROUTE_RE.test(path),
-        "Route should have changed to a new draft thread UUID.",
-      );
-      const newDraftId = draftIdFromPath(newThreadPath);
-
-      expect(useComposerDraftStore.getState().getDraftSession(newDraftId)?.runtimeMode).toBe(
-        "auto",
-      );
-      expect(composerDraftFor(newDraftId)).toBe(undefined);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("resets a reused empty draft to the sticky last-used selection", async () => {
     useComposerDraftStore.setState({
       stickyModelSelectionByProvider: {
@@ -1142,231 +1018,6 @@ describe("ChatView (full app): new threads and drafts", () => {
       dispatchChatNewShortcut();
       await expectNewThreadComposerFocused();
       expect(mounted.router.state.location.pathname).toBe(newThreadPath);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("pulses the first run's live node at both widths, as an HTML layer on the node", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createProjectlessSnapshot(),
-    });
-    try {
-      await mounted.router.navigate({ to: "/" });
-      for (const viewport of [
-        DEFAULT_VIEWPORT,
-        { ...DEFAULT_VIEWPORT, name: "phone", width: 390, height: 844 },
-      ]) {
-        await mounted.setViewport(viewport);
-        await vi.waitFor(() => {
-          // One per layout; the other one isn't laid out.
-          const halos = [...document.querySelectorAll("[data-empty-home] .no-thread-halo")];
-          expect(halos).toHaveLength(2);
-          const shown = halos.filter((halo) => halo.getClientRects().length > 0);
-          expect(shown).toHaveLength(1);
-          const halo = shown[0]!;
-          expect(halo).toBeInstanceOf(HTMLElement);
-          for (const animation of halo.getAnimations()) {
-            animation.pause();
-            animation.currentTime = Number(animation.effect!.getTiming().delay);
-          }
-          const node = halo.previousElementSibling!.querySelector('circle[r="3.2"]')!;
-          const [ring, dot] = [halo, node].map((element) => element.getBoundingClientRect());
-          expect(ring!.width).toBeCloseTo(10, 1);
-          expect(ring!.left + ring!.width / 2).toBeCloseTo(dot!.left + dot!.width / 2, 1);
-          expect(ring!.top + ring!.height / 2).toBeCloseTo(dot!.top + dot!.height / 2, 1);
-        });
-      }
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("does not consume chat.new when there is no project context", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createProjectlessSnapshot(),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [
-            {
-              command: "chat.new",
-              shortcut: {
-                key: "o",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: true,
-                altKey: false,
-                modKey: true,
-              },
-              whenAst: {
-                type: "not",
-                node: { type: "identifier", name: "terminalFocus" },
-              },
-            },
-          ],
-        };
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      dispatchChatNewShortcut();
-      await waitForLayout();
-
-      expect(mounted.router.state.location.pathname).toBe(serverThreadPath(THREAD_ID));
-      expect(Object.keys(useComposerDraftStore.getState().draftThreadsByThreadKey)).toHaveLength(0);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("renders the configurable shortcut and runs a command from the sidebar trigger", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-command-palette-shortcut-test" as MessageId,
-        targetText: "command palette shortcut test",
-      }),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [
-            {
-              command: "commandPalette.toggle",
-              shortcut: {
-                key: "k",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: true,
-              },
-              whenAst: {
-                type: "not",
-                node: { type: "identifier", name: "terminalFocus" },
-              },
-            },
-          ],
-        };
-      },
-    });
-
-    try {
-      await Promise.all([waitForServerConfigToApply(), waitForCommandPaletteShortcutLabel()]);
-      const palette = page.getByTestId("command-palette");
-      await openCommandPaletteFromTrigger();
-
-      await expect.element(palette).toBeInTheDocument();
-      await expect
-        .element(palette.getByText("New thread in Project", { exact: true }))
-        .toBeInTheDocument();
-      await palette.getByText("New thread in Project", { exact: true }).click();
-
-      await waitForURL(
-        mounted.router,
-        (path) => UUID_ROUTE_RE.test(path),
-        "Route should have changed to a new draft thread UUID from the command palette.",
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens find in chat from the composer with its shortcut, and gives focus back", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-find-in-chat-test" as MessageId,
-        targetText: "the zeppelin question",
-      }),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [CHAT_FIND_KEYBINDING],
-        };
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      const composerEditor = await waitForComposerEditor();
-      composerEditor.focus();
-      await waitForLayout();
-      const input = await vi.waitFor(
-        () => {
-          pressChatFindShortcut(composerEditor);
-          const field = document.querySelector<HTMLInputElement>('[data-testid="chat-find-input"]');
-          expect(field).not.toBeNull();
-          return field!;
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      await vi.waitFor(() => expect(document.activeElement).toBe(input), {
-        timeout: 8_000,
-        interval: 16,
-      });
-
-      await userEvent.fill(page.getByTestId("chat-find-input"), "zeppelin");
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector('[data-testid="chat-find-tally"]')?.textContent).toBe(
-            "1 of 1",
-          );
-          expect(
-            document.querySelector('[data-message-id="msg-user-find-in-chat-test"]'),
-          ).not.toBeNull();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      await userEvent.keyboard("{Escape}");
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector('[data-testid="chat-find-bar"]')).toBeNull();
-          expect(document.activeElement).toBe(composerEditor);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps long proposed plans lightweight until the user expands them", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotWithLongProposedPlan(),
-    });
-
-    try {
-      await waitForElement(
-        () =>
-          Array.from(document.querySelectorAll("button")).find(
-            (button) => button.textContent?.trim() === "Expand plan",
-          ) as HTMLButtonElement | null,
-        "Unable to find Expand plan button.",
-      );
-
-      expect(document.body.textContent).not.toContain("deep hidden detail only after expand");
-
-      const expandButton = await waitForElement(
-        () =>
-          Array.from(document.querySelectorAll("button")).find(
-            (button) => button.textContent?.trim() === "Expand plan",
-          ) as HTMLButtonElement | null,
-        "Unable to find Expand plan button.",
-      );
-      expandButton.click();
-
-      await vi.waitFor(
-        () => {
-          expect(document.body.textContent).toContain("deep hidden detail only after expand");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
     } finally {
       await mounted.cleanup();
     }

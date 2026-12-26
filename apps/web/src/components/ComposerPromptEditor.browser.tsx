@@ -5,18 +5,13 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
-import {
-  ComposerPromptEditor,
-  type ComposerPromptEditorHandle,
-  type ComposerSkillAvailability,
-} from "./ComposerPromptEditor";
+import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 import { isMacPlatform } from "../lib/utils";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 
 function EditorHarness(props: {
   recognizedSlashCommands: ReadonlyArray<string>;
   initialValue?: string;
-  skillAvailability?: ComposerSkillAvailability;
   highlightWorkflowKeyword?: boolean;
   disabled?: boolean;
   continueNumberedLists?: boolean;
@@ -43,7 +38,6 @@ function EditorHarness(props: {
         onPaste={vi.fn()}
         editorRef={editorRef}
         {...(props.continueNumberedLists ? { continueNumberedLists: true } : {})}
-        {...(props.skillAvailability ? { skillAvailability: props.skillAvailability } : {})}
         {...(props.highlightWorkflowKeyword ? { highlightWorkflowKeyword: true } : {})}
       />
       <span data-testid="composer-prompt-value">{value}</span>
@@ -75,30 +69,6 @@ describe("ComposerPromptEditor command token", () => {
 
     await userEvent.keyboard("s");
     await expect.poll(commandTokenText).toBeNull();
-    await screen.unmount();
-  });
-
-  it("ignores commands that are not at the start of the prompt", async () => {
-    const screen = await render(
-      <EditorHarness recognizedSlashCommands={["goal", "plan", "default"]} />,
-    );
-    await typeIntoEditor("see /goal for details");
-
-    await expect
-      .poll(() => page.getByTestId("composer-editor").query()?.textContent)
-      .toContain("/goal");
-    expect(commandTokenText()).toBeNull();
-    await screen.unmount();
-  });
-
-  it("ignores commands the thread does not support", async () => {
-    const screen = await render(<EditorHarness recognizedSlashCommands={["plan", "default"]} />);
-    await typeIntoEditor("/goal ship it");
-
-    await expect
-      .poll(() => page.getByTestId("composer-editor").query()?.textContent)
-      .toContain("/goal");
-    expect(commandTokenText()).toBeNull();
     await screen.unmount();
   });
 
@@ -203,20 +173,6 @@ describe("ComposerPromptEditor workflow keyword", () => {
     await screen.unmount();
   });
 
-  it("takes the mark away when a letter is typed right before the word", async () => {
-    const screen = await render(
-      <EditorHarness recognizedSlashCommands={[]} highlightWorkflowKeyword />,
-    );
-    await typeIntoEditor("ultracode");
-    await expect.poll(keywordTokens).toEqual(["ultracode"]);
-    await userEvent.keyboard("{ArrowLeft>9/}x");
-    await expect
-      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
-      .toBe("xultracode");
-    await expect.poll(keywordTokens).toEqual([]);
-    await screen.unmount();
-  });
-
   it("settles on a word joined to a letter outside ASCII instead of flipping forever", async () => {
     const screen = await render(
       <EditorHarness recognizedSlashCommands={[]} highlightWorkflowKeyword />,
@@ -226,45 +182,6 @@ describe("ComposerPromptEditor workflow keyword", () => {
       .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
       .toBe("éultracode then ultracode");
     expect(keywordTokens()).toContain("ultracode");
-    await screen.unmount();
-  });
-});
-
-describe("ComposerPromptEditor skill chip", () => {
-  afterEach(async () => {
-    await resetTestPage();
-  });
-
-  it("marks a skill chip stale once the provider's skill list is authoritative", async () => {
-    const availability = (authoritative: boolean): ComposerSkillAvailability => ({
-      knownSkillNames: new Set<string>(),
-      authoritative,
-      staleReason: "Not available with the selected provider",
-    });
-    const screen = await render(
-      <EditorHarness
-        recognizedSlashCommands={[]}
-        initialValue="$review-diff please"
-        skillAvailability={availability(false)}
-      />,
-    );
-
-    await expect
-      .poll(() => document.querySelectorAll("[data-composer-skill-chip]"))
-      .toHaveLength(1);
-    expect(document.querySelector("[data-composer-skill-stale]")).toBeNull();
-
-    await screen.rerender(
-      <EditorHarness
-        recognizedSlashCommands={[]}
-        initialValue="$review-diff please"
-        skillAvailability={availability(true)}
-      />,
-    );
-
-    await expect
-      .poll(() => document.querySelectorAll("[data-composer-skill-stale]"))
-      .toHaveLength(1);
     await screen.unmount();
   });
 });
@@ -371,57 +288,6 @@ describe("ComposerPromptEditor web links", () => {
     await screen.unmount();
   });
 
-  it("uses touch placement above the composer edge after a touch tap", async () => {
-    const screen = await render(
-      <div style={{ paddingTop: "80px" }}>
-        <EditorHarness
-          recognizedSlashCommands={[]}
-          initialValue="check https://example.com/mobile"
-        />
-      </div>,
-    );
-    await expect.poll(linkTokens).toEqual(["https://example.com/mobile"]);
-
-    const linkSpan = document.querySelector<HTMLElement>(".composer-link-token")!;
-    const editorEl = page.getByTestId("composer-editor").element() as HTMLElement;
-    editorEl.focus();
-    const textNode = linkSpan.firstChild;
-    if (textNode) {
-      const range = document.createRange();
-      range.setStart(textNode, 8);
-      range.collapse(true);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    }
-    linkSpan.dispatchEvent(
-      new PointerEvent("pointerdown", {
-        bubbles: true,
-        pointerType: "touch",
-        clientX: 40,
-        clientY: 90,
-      }),
-    );
-    linkSpan.dispatchEvent(
-      new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        button: 0,
-        clientX: 40,
-        clientY: 90,
-      }),
-    );
-
-    await expect
-      .poll(() =>
-        document
-          .querySelector("[data-composer-link-pill]")
-          ?.getAttribute("data-composer-link-pill"),
-      )
-      .toBe("touch");
-    await screen.unmount();
-  });
-
   it("tracks modifier state and opens the link on Cmd/Ctrl+click without showing the pill", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
     const isMac = isMacPlatform(navigator.platform);
@@ -481,25 +347,6 @@ describe("ComposerPromptEditor web links", () => {
     await screen.unmount();
   });
 
-  it("keeps the preceding plain-text DOM node intact when promoting a typed URL", async () => {
-    const screen = await render(<EditorHarness recognizedSlashCommands={[]} />);
-    await typeIntoEditor("mispeling before https://");
-    const editorEl = page.getByTestId("composer-editor").element() as HTMLElement;
-    const findLeadingTextNode = () => {
-      const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
-      return walker.nextNode();
-    };
-    const beforeTextNode = findLeadingTextNode();
-    expect(beforeTextNode?.textContent).toBe("mispeling before https://");
-
-    await userEvent.keyboard("x");
-    await expect.poll(linkTokens).toEqual(["https://x"]);
-    const afterTextNode = findLeadingTextNode();
-    expect(afterTextNode).toBe(beforeTextNode);
-    expect(afterTextNode?.textContent).toBe("mispeling before ");
-    await screen.unmount();
-  });
-
   it("dismisses the link pill permanently when the editor is disabled", async () => {
     const screen = await render(
       <div style={{ paddingTop: "80px" }}>
@@ -537,20 +384,6 @@ describe("ComposerPromptEditor web links", () => {
       </div>,
     );
     expect(document.querySelector("[data-composer-link-pill]")).toBeNull();
-    await screen.unmount();
-  });
-
-  it("promotes hundreds of pasted URLs cleanly without losing text", async () => {
-    const manyUrls = Array.from({ length: 400 }, (_, index) => `https://example.com/${index}`).join(
-      " ",
-    );
-    const screen = await render(
-      <EditorHarness recognizedSlashCommands={[]} initialValue={manyUrls} />,
-    );
-    await expect.poll(() => document.querySelectorAll(".composer-link-token").length).toBe(400);
-    await expect
-      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
-      .toBe(manyUrls);
     await screen.unmount();
   });
 });

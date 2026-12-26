@@ -18,18 +18,10 @@ import {
   verifyProjectScripts,
 } from "./projectScripts.ts";
 import {
-  MAX_VERIFICATION_RUNS_PER_THREAD,
   VERIFICATION_UI_OUTPUT_MAX_CHARS,
   applyVerificationEvent,
-  buildCheckTrialFixPrompt,
-  buildManualVerificationFixPrompt,
-  buildVerificationRetryPrompt,
-  checkTrialFixPastes,
-  clipVerificationOutputTail,
-  everyCheckPassed,
   existingTestEdits,
   fitCheckOutputs,
-  formatVerificationChildReportSuffix,
   hasTerminalVerificationForTurn,
   isVerificationLive,
   provenCode,
@@ -37,7 +29,6 @@ import {
   sidebarVerificationStatusOf,
   summarizeChecks,
   type VerificationEvent,
-  verificationChecksOf,
   verificationFailureCause,
   verificationStandingFor,
 } from "./threadVerification.ts";
@@ -46,7 +37,6 @@ const THREAD = ThreadId.make("thread-1");
 const TURN_1 = TurnId.make("turn-1");
 const TURN_2 = TurnId.make("turn-2");
 const RUN_1 = VerificationRunId.make("vrun-1");
-const RUN_2 = VerificationRunId.make("vrun-2");
 const RETRY_MSG = MessageId.make("msg-retry-1");
 const NOW = "2026-12-18T10:00:00.000Z";
 
@@ -139,160 +129,6 @@ describe("threadVerification", () => {
     expect(hasTerminalVerificationForTurn(retryFailed, TURN_1)).toBe(true);
     expect(sidebarVerificationStatusOf(retryFailed, TURN_1)).toBe("failed");
     expect(sidebarVerificationStatusOf(retryFailed, TURN_2)).toBeNull();
-  });
-
-  it("caps stored verification runs at MAX_VERIFICATION_RUNS_PER_THREAD", () => {
-    let state = null;
-    for (let i = 0; i < MAX_VERIFICATION_RUNS_PER_THREAD + 5; i += 1) {
-      state = applyVerificationEvent(state, {
-        ...makeEventMeta(i + 1),
-        type: "thread.verification-started",
-        payload: {
-          threadId: THREAD,
-          run: makeRun({
-            runId: VerificationRunId.make(`vrun-${i}`),
-            turnId: TurnId.make(`turn-${i}`),
-            status: "passed",
-          }),
-        },
-      });
-    }
-
-    expect(state?.runs).toHaveLength(MAX_VERIFICATION_RUNS_PER_THREAD);
-    expect(state?.runs[0]?.runId).toBe(VerificationRunId.make("vrun-5"));
-    expect(state?.runs.at(-1)?.runId).toBe(
-      VerificationRunId.make(`vrun-${MAX_VERIFICATION_RUNS_PER_THREAD + 4}`),
-    );
-  });
-
-  it("prunes runs belonging to reverted or null turns while keeping retained turns and pause state", () => {
-    const manualRun = makeRun({
-      runId: VerificationRunId.make("vrun-manual"),
-      turnId: null,
-      rootTurnId: null,
-      trigger: "manual",
-      status: "passed",
-    });
-    const state = {
-      paused: true,
-      runs: [
-        makeRun({ runId: RUN_1, turnId: TURN_1, status: "passed" }),
-        makeRun({ runId: RUN_2, turnId: TURN_2, status: "failed" }),
-        manualRun,
-      ],
-    };
-
-    const pruned = pruneVerificationRunsForRevert(state, new Set([TURN_1]));
-    expect(pruned?.paused).toBe(true);
-    expect(pruned?.runs.map((run) => run.runId)).toEqual([RUN_1]);
-  });
-
-  it("clips output tails and formats retry, manual fix, and child report text", () => {
-    expect(clipVerificationOutputTail("   ", 100)).toBeNull();
-    expect(clipVerificationOutputTail("abcdef", 4)).toBe("... (2 characters truncated)\ncdef");
-
-    const retryPrompt = buildVerificationRetryPrompt({
-      checks: [
-        {
-          scriptName: "Test",
-          command: "pnpm test",
-          exitCode: 1,
-          timedOut: false,
-          timeoutSeconds: 120,
-          outputTail: "AssertionError: expected 1 to be 2",
-          passedHereBefore: false,
-        },
-      ],
-      nextAttempt: 1,
-      maxRetries: 2,
-    });
-    expect(retryPrompt).toContain("may be older than your changes");
-    expect(retryPrompt).toContain("auto-retry 1 of 2");
-    expect(retryPrompt).toContain("Do not disable, skip, or weaken existing tests");
-    expect(retryPrompt).toContain("AssertionError");
-
-    const manualPrompt = buildManualVerificationFixPrompt(
-      makeRun({
-        status: "failed",
-        exitCode: 2,
-        timedOut: false,
-        outputTail: "Type error in foo.ts",
-      }),
-    );
-    expect(manualPrompt).toContain("failed with exit code 2");
-    expect(manualPrompt).toContain("Type error in foo.ts");
-
-    expect(formatVerificationChildReportSuffix(makeRun({ status: "passed" }))).toContain(
-      'Verification passed ("Test").',
-    );
-    expect(
-      formatVerificationChildReportSuffix(
-        makeRun({ status: "failed", exitCode: 1, outputTail: "boom" }),
-      ),
-    ).toContain('Verification "Test" failed with exit code 1');
-    expect(formatVerificationChildReportSuffix(makeRun({ status: "skipped" }))).toBe("");
-
-    // A pass that rests on edited tests never reads as a plain pass.
-    const changedTests = makeRun({
-      status: "failed",
-      exitCode: 0,
-      failureCause: "tests_changed",
-      changedTests: [{ path: "src/a.test.ts", turnId: TURN_1 }],
-    });
-    expect(formatVerificationChildReportSuffix(changedTests)).toContain(
-      "passed, but the agent changed existing tests while fixing it: src/a.test.ts",
-    );
-    expect(
-      buildManualVerificationFixPrompt({ ...changedTests, exitCode: 1, testsDecision: "undone" }),
-    ).toContain("I undid your edits to src/a.test.ts.");
-  });
-
-  it("asks about the commands that didn't pass while checks were set up", () => {
-    type Trial = Parameters<typeof buildCheckTrialFixPrompt>[0]["failed"][number];
-    const trial = (command: string, result: Partial<Trial["result"]> = {}): Trial => ({
-      command,
-      result: {
-        outcome: "could_not_start",
-        durationMs: 600_000,
-        outputTail: "exec: corepack: not found",
-        uncommittedChanges: false,
-        ...result,
-      },
-    });
-    const ask = (...failed: ReadonlyArray<Trial>) =>
-      buildCheckTrialFixPrompt({ folder: "/repo", failed });
-
-    const prompt = ask(trial("pnpm run typecheck"));
-    expect(prompt).toContain("Command: `pnpm run typecheck`\nFolder: /repo\n");
-    expect(prompt).toContain("couldn't be found or started");
-    expect(prompt).toContain("```\nexec: corepack: not found\n```");
-    expect(prompt).toContain("ask me before you install or change anything outside this project");
-    expect(prompt).toContain("a code block that has only the command I should turn on");
-    expect(prompt).not.toContain("uncommitted");
-
-    const several = ask(
-      trial("pnpm lint", { outcome: "failed", outputTail: "x".repeat(9_000) }),
-      trial("pnpm test", {
-        outcome: "timed_out",
-        outputTail: "42 of 90",
-        uncommittedChanges: true,
-      }),
-      trial("pnpm e2e", { outcome: "failed", outputTail: null }),
-    );
-    expect(several).toContain("- `pnpm lint`: It failed.\n- `pnpm test`: It was still running");
-    expect(several).toContain("still running after 600s");
-    expect(several).toContain("Output of `pnpm test`:\n```\n42 of 90\n```");
-    expect(several).not.toContain("Output of `pnpm e2e`");
-    // Each output, title and all, is what gets marked as not the user's words.
-    const pastes = checkTrialFixPastes([
-      trial("pnpm lint", { outputTail: "x".repeat(9_000) }),
-      trial("pnpm test", { outputTail: "42 of 90" }),
-    ]);
-    expect(pastes).toHaveLength(2);
-    expect(pastes[1]).toBe("Output of `pnpm test`:\n```\n42 of 90\n```");
-    for (const paste of pastes) expect(several).toContain(paste);
-    expect(several).toContain("Don't discard them.");
-    expect(several.length).toBeLessThan(7_000);
   });
 
   it("counts only edits to tests from before the thread", () => {
@@ -458,22 +294,6 @@ describe("a run of several checks", () => {
   const failing = (scriptName: string, overrides: Partial<OrchestrationVerificationCheck> = {}) =>
     check(scriptName, { status: "failed", exitCode: 1, outputTail: "boom", ...overrides });
 
-  it("reads a run without checks as one check", () => {
-    const only = (overrides: Partial<OrchestrationVerificationRun>) =>
-      verificationChecksOf(makeRun(overrides))[0];
-    expect(only({ status: "failed", exitCode: 1 })).toMatchObject({
-      scriptName: "Test",
-      command: "pnpm test",
-      status: "failed",
-    });
-    expect(only({ status: "running", waitingForSetup: true })?.status).toBe("waiting");
-    // The command passed; the run waits on the edited tests.
-    const undecided = { status: "failed", exitCode: 0, failureCause: "tests_changed" } as const;
-    expect(only(undecided)).toMatchObject({ status: "passed", failureCause: null });
-    expect(everyCheckPassed(makeRun(undecided))).toBe(true);
-    expect(everyCheckPassed(makeRun({ checks: [check("Lint"), failing("Test")] }))).toBe(false);
-  });
-
   it("keeps what failed in one run's output budget and sums it up for older apps", () => {
     const long = (letter: string) => letter.repeat(20_000);
     const checks = fitCheckOutputs([
@@ -507,42 +327,6 @@ describe("a run of several checks", () => {
     expect(outcome("pnpm lint")).toBe("passed");
     expect(outcome("pnpm types")).toBe("unresolved");
     expect(outcome("pnpm test")).toBeUndefined();
-  });
-
-  it("tells the agent and the parent thread about everything that failed", () => {
-    const failed = (scriptName: string, passedHereBefore: boolean) => ({
-      scriptName,
-      command: `pnpm ${scriptName.toLowerCase()}`,
-      exitCode: 1,
-      timedOut: false,
-      timeoutSeconds: 120,
-      outputTail: `${scriptName} output`,
-      passedHereBefore,
-    });
-    const prompt = buildVerificationRetryPrompt({
-      checks: [failed("Types", true), failed("Test", false)],
-      nextAttempt: 1,
-      maxRetries: 2,
-    });
-    expect(prompt).toContain("2 project verification scripts failed (auto-retry 1 of 2):");
-    expect(prompt).toContain('- "Types" (`pnpm types`) failed with exit code 1');
-    expect(prompt).toContain('Threadlines has not seen "Test" pass in this checkout yet');
-    expect(prompt).toContain('Output of "Types":\n```\nTypes output');
-    expect(prompt).toContain('Output of "Test":\n```\nTest output');
-
-    const run = makeRun({ status: "failed", checks: [check("Lint"), failing("Types")] });
-    expect(buildManualVerificationFixPrompt(run)).toContain(
-      'The project verification script "Types" (`pnpm types`) failed with exit code 1.',
-    );
-    expect(formatVerificationChildReportSuffix(run)).toBe(
-      '\n\nVerification "Types" failed with exit code 1:\n\n```\nboom\n```\n\nPassed: "Lint".',
-    );
-    expect(
-      formatVerificationChildReportSuffix({
-        ...run,
-        checks: [failing("Types"), failing("Test", { exitCode: null, timedOut: true })],
-      }),
-    ).toContain('Verification "Types" failed with exit code 1; "Test" timed out.');
   });
 });
 

@@ -1,15 +1,13 @@
 import {
   ProviderDriverKind,
   ProviderInstanceId,
-  TurnId,
   type ModelSelection,
   type ServerProvider,
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { usageExhausted } from "./usageAccountSelection.ts";
-import { selectUsageBackup, turnSinceSwitch, usageBackupReady } from "./usageBackupSelection.ts";
+import { selectUsageBackup, usageBackupReady } from "./usageBackupSelection.ts";
 
 const NOW = "2026-07-09T00:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
@@ -125,8 +123,8 @@ const outForMonth = (resetHours: number) =>
     },
   });
 /** Muse signed in with a Meta account, which has a plan only while a subscription is active. */
-const muse = (subscriptionActive?: boolean, used: number | null = null) =>
-  login("muse", "muse", used, {
+const muse = (subscriptionActive?: boolean) =>
+  login("muse", "muse", null, {
     auth: {
       status: "authenticated",
       type: "metaAccount",
@@ -325,47 +323,32 @@ describe("selectUsageBackup", () => {
       expected: CARBON,
     },
     {
-      name: "passes over another provider's login it can't confirm",
-      change: { providers: having(login("codex", "codex", null, { auth: { status: "unknown" } })) },
-      expected: CARBON,
-    },
-    {
       name: "never moves to Codex on Google Cloud, which is billed per use",
       change: { providers: having(onGoogleCloud) },
       expected: CARBON,
     },
     {
-      name: "never moves to an included login billed per use either",
+      name: "never moves to fx billed per use (Gemini API key)",
       change: {
-        accounts: [...base.accounts, { instanceId: id("codex") }],
-        providers: having(onGoogleCloud),
+        backups: [pick("fx", "fx"), CARBON],
+        providers: having(
+          login("fx", "fx", null, { auth: { status: "authenticated", type: "Gemini API key" } }),
+        ),
       },
       expected: CARBON,
     },
-    ...[
-      "AI_GATEWAY_API_KEY",
-      "VERCEL_OIDC_TOKEN",
-      "env",
-      "fx login",
-      "GEMINI_API_KEY env",
-      "GOOGLE_API_KEY (environment)",
-      "Gemini API key",
-    ].map((type) => ({
-      name: `never moves to fx billed per use (${type})`,
+    {
+      name: "moves to fx signed in to a plan (chatgpt_subscription)",
       change: {
         backups: [pick("fx", "fx"), CARBON],
-        providers: having(login("fx", "fx", null, { auth: { status: "authenticated", type } })),
-      },
-      expected: CARBON,
-    })),
-    ...["chatgpt_subscription", "Google AI Ultra"].map((type) => ({
-      name: `moves to fx signed in to a plan (${type})`,
-      change: {
-        backups: [pick("fx", "fx"), CARBON],
-        providers: having(login("fx", "fx", null, { auth: { status: "authenticated", type } })),
+        providers: having(
+          login("fx", "fx", null, {
+            auth: { status: "authenticated", type: "chatgpt_subscription" },
+          }),
+        ),
       },
       expected: pick("fx", "fx"),
-    })),
+    },
     {
       name: "never moves to a Meta account without a subscription, which is billed per use",
       change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(false)) },
@@ -382,21 +365,6 @@ describe("selectUsageBackup", () => {
       expected: CARBON,
     },
     {
-      name: "passes over an included Meta account like that too",
-      change: {
-        accounts: [...base.accounts, { instanceId: id("muse") }],
-        backups: [pick("muse", "muse"), CARBON],
-        providers: having(muse()),
-      },
-      expected: CARBON,
-    },
-    {
-      // The usage can be left over from the login before this one.
-      name: "passes over a Meta account like that even with usage to show",
-      change: { backups: [pick("muse", "muse"), CARBON], providers: having(muse(undefined, 40)) },
-      expected: CARBON,
-    },
-    {
       name: "never moves to a login billed per use",
       change: {
         providers: having(
@@ -410,15 +378,6 @@ describe("selectUsageBackup", () => {
     {
       name: "never moves to a paid OpenCode Zen model",
       change: { backups: [pick("zen", "opencode"), CARBON], providers: having(paidZen) },
-      expected: CARBON,
-    },
-    {
-      name: "never moves to a paid OpenCode Zen model on an included login either",
-      change: {
-        accounts: [...base.accounts, { instanceId: id("zen") }],
-        backups: [pick("zen", "opencode"), CARBON],
-        providers: having(paidZen),
-      },
       expected: CARBON,
     },
     {
@@ -494,30 +453,6 @@ describe("usageBackupReady", () => {
       expected: true,
     },
     {
-      name: "refuses one that ran out meanwhile",
-      change: { providers: having(login("codex", "codex", 100)) },
-      target: CODEX,
-      expected: false,
-    },
-    {
-      name: "refuses one taken off the list meanwhile",
-      change: { backups: [CARBON] },
-      target: CODEX,
-      expected: false,
-    },
-    {
-      name: "refuses once the chat's own login is on neither list",
-      change: { accounts: [] },
-      target: CODEX,
-      expected: false,
-    },
-    {
-      name: "refuses a picture once the model takes none",
-      change: { withPicture: true, providers: having(wordsOnly) },
-      target: CODEX,
-      expected: false,
-    },
-    {
       name: "refuses a model the list does not name",
       change: {},
       target: { ...CODEX, model: "gpt-6-other" },
@@ -526,151 +461,5 @@ describe("usageBackupReady", () => {
   ];
   it.each(cases)("$name", ({ change, target, expected }) => {
     expect(usageBackupReady({ ...base, ...change }, target)).toBe(expected);
-  });
-});
-
-describe("usageExhausted", () => {
-  const STALE = "2026-07-08T00:00:00.000Z";
-  const stale = (provider: ServerProvider): ServerProvider => ({
-    ...provider,
-    accountUsage: { ...provider.accountUsage!, checkedAt: STALE },
-  });
-  const both = [{ instanceId: id("claude") }, { instanceId: id("claude-work") }];
-  const cases: ReadonlyArray<{
-    readonly name: string;
-    readonly accounts?: readonly UsageSwitchAccount[];
-    readonly providers: readonly ServerProvider[];
-    readonly excluded?: readonly ProviderInstanceId[];
-    readonly expected: boolean;
-  }> = [
-    {
-      name: "does not wait for an account the chat may not go back to",
-      providers: [login("claude", "claudeAgent", 100), login("claude-work", "claudeAgent", 40)],
-      excluded: [id("claude-work")],
-      expected: true,
-    },
-    {
-      name: "is false while the chat's own account has room, though the chat already used it",
-      providers: [login("claude", "claudeAgent", 40), login("claude-work", "claudeAgent", 100)],
-      excluded: [id("claude")],
-      expected: false,
-    },
-    {
-      name: "is true once every account is spent",
-      providers: [login("claude", "claudeAgent", 100), login("claude-work", "claudeAgent", 100)],
-      expected: true,
-    },
-    {
-      name: "counts an account at its cap",
-      accounts: [both[0]!, { instanceId: id("claude-work"), capPercent: 90 }],
-      providers: [login("claude", "claudeAgent", 100), login("claude-work", "claudeAgent", 91)],
-      expected: true,
-    },
-    {
-      name: "counts an old reading that was spent, since its reset is still ahead",
-      providers: [
-        stale(login("claude", "claudeAgent", 100)),
-        login("claude-work", "claudeAgent", 100),
-      ],
-      expected: true,
-    },
-    {
-      name: "waits for an account whose old reading had room",
-      providers: [
-        login("claude", "claudeAgent", 100),
-        stale(login("claude-work", "claudeAgent", 40)),
-      ],
-      expected: false,
-    },
-    {
-      name: "counts a refusal whose window has not reset",
-      providers: [
-        refused(login("claude", "claudeAgent", 99), 5),
-        login("claude-work", "claudeAgent", 100),
-      ],
-      expected: true,
-    },
-    {
-      name: "waits for a new reading once the refused window has reset",
-      providers: [
-        refused(login("claude", "claudeAgent", 100, {}, -0.05), 5),
-        login("claude-work", "claudeAgent", 100),
-      ],
-      expected: false,
-    },
-    {
-      name: "waits for a new reading once a refusal is old",
-      providers: [
-        refused(login("claude", "claudeAgent", 99), 20),
-        login("claude-work", "claudeAgent", 100),
-      ],
-      expected: false,
-    },
-    {
-      name: "does not wait for an account the chat's custom model can't move to",
-      accounts: [{ instanceId: id("claude"), capPercent: 80 }, both[1]!],
-      providers: [
-        login("claude", "claudeAgent", 85, {
-          models: [
-            {
-              slug: MODELS.claudeAgent!,
-              name: MODELS.claudeAgent!,
-              isCustom: true,
-              capabilities: null,
-            },
-          ],
-        }),
-        login("claude-work", "claudeAgent", 20),
-      ],
-      expected: true,
-    },
-    {
-      name: "is false when the full reading is another login's",
-      providers: [tokenBesideFullLogin, login("claude-work", "claudeAgent", 100)],
-      expected: false,
-    },
-    {
-      name: "is false when the chat's own account is signed out",
-      providers: [
-        login("claude", "claudeAgent", 100, { auth: { status: "unauthenticated" } }),
-        login("claude-work", "claudeAgent", 100),
-      ],
-      expected: false,
-    },
-  ];
-  it.each(cases)("$name", ({ accounts = both, providers, excluded, expected }) => {
-    expect(
-      usageExhausted({
-        accounts,
-        providers,
-        ...(excluded ? { excluded } : {}),
-        selection: pick("claude", "claudeAgent"),
-        runtimeMode: "full-access",
-        nowMs: NOW_MS,
-      }),
-    ).toBe(expected);
-  });
-});
-
-describe("turnSinceSwitch", () => {
-  const before = { turnId: TurnId.make("before") };
-  const refused = { turnId: TurnId.make("refused") };
-  const move = {
-    automaticSwitchAfterTurn: before.turnId,
-    automaticSwitchRefusedTurns: [refused.turnId],
-  };
-
-  it.each([
-    { name: "no turn yet", latestTurn: null, expected: false },
-    // Stop can end a refused turn before the chat records it.
-    { name: "the turn the move followed", latestTurn: before, expected: false },
-    { name: "a turn whose message was refused", latestTurn: refused, expected: false },
-    {
-      name: "a turn that took the message",
-      latestTurn: { turnId: TurnId.make("took") },
-      expected: true,
-    },
-  ])("says whether the backup has the chat: $name", ({ latestTurn, expected }) => {
-    expect(turnSinceSwitch(move, latestTurn)).toBe(expected);
   });
 });

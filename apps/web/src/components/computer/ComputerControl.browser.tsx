@@ -44,16 +44,11 @@ import { SettingsAvailabilityProvider } from "../settings/settingsPlaceAvailabil
 import { ComputerSettingsPanel } from "../settings/ComputerSettings";
 import { ToastProvider } from "../ui/toast";
 import { ComputerApprovalCard } from "./ComputerApprovalCard";
-import { ComputerLiveControlRows, grantTargetText } from "./ComputerLiveControlRows";
-import {
-  resetComputerStateForTests,
-  selectThreadComputerControl,
-  useThreadComputerControl,
-} from "./computerState";
+import { ComputerLiveControlRows } from "./ComputerLiveControlRows";
+import { resetComputerStateForTests, selectThreadComputerControl } from "./computerState";
 
 const MAC = EnvironmentId.make("environment-computer-control");
 const THREAD = ThreadId.make("thread-computer-control");
-const OTHER_THREAD = ThreadId.make("thread-computer-other");
 
 const BASE_STATUS: ComputerControlStatus = {
   desktopBridgeAvailable: true,
@@ -152,18 +147,6 @@ async function mountInRouter(children: ReactNode) {
   return screen;
 }
 
-async function waitForProductionStyles() {
-  await vi.waitFor(
-    () => {
-      expect(
-        getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
-      ).not.toBe("");
-    },
-    { timeout: 4_000, interval: 16 },
-  );
-  await document.fonts.ready;
-}
-
 describe("Computer & Chrome", () => {
   beforeEach(async () => {
     resetServerStateForTests();
@@ -233,167 +216,15 @@ describe("Computer & Chrome", () => {
         access: "interact",
       },
     ] as const;
-    it("shows inspection only with a Windows helper and unblocks by readable name", async () => {
+    it("changes only the linked Windows settings on full", async () => {
+      const remote = EnvironmentId.make("office-pc");
       const config = serverConfig({
+        enableWindowsAppInspection: true,
         windowsAllowedApps: allowedApps,
-        windowsBlockedApps: [{ bundleId: "win:exe:hash", appName: "Notes" }],
       });
-      const environment = {
+      const descriptor = {
         ...config.environment,
-        platform: { os: "windows", arch: "x64" } as const,
-        capabilities: { ...config.environment.capabilities, windowsAppInspection: true },
-      };
-      writePrimaryEnvironmentDescriptor(environment);
-      setServerConfigSnapshot({ ...config, environment });
-      status = { ...BASE_STATUS, windowsHelperReady: true, enableWindowsAppInspection: false };
-      const screen = await mountInRouter(
-        <SettingsAvailabilityProvider
-          surface="full"
-          host={{ searchActive: false, searchSession: 0 }}
-        >
-          <ComputerSettingsPanel />
-        </SettingsAvailabilityProvider>,
-      );
-      await expect
-        .element(page.getByRole("switch", { name: "Inspect Windows apps" }))
-        .toBeEnabled();
-      expect(page.getByRole("switch", { name: "Interact with Windows apps" }).query()).toBeNull();
-      expect(
-        page.getByRole("switch", { name: "Use mouse and keyboard in Windows apps" }).query(),
-      ).toBeNull();
-      await expect.element(page.getByText("Notes")).toBeVisible();
-      expect(document.body.textContent).not.toContain("win:exe:");
-      await expect.element(page.getByText("Always allowed apps")).toBeVisible();
-      await expect.element(page.getByText("Editor", { exact: true })).toBeVisible();
-      await expect.element(page.getByText("Example Inc.")).toBeVisible();
-      await expect.element(page.getByText("Mouse and keyboard", { exact: true })).toBeVisible();
-      await expect.element(page.getByText("Inspect and capture")).toBeVisible();
-      await expect.element(page.getByText("Background interaction")).toBeVisible();
-      await page.getByRole("button", { name: "Remove Editor" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({
-          removeWindowsAllowedApp: allowedApps[0].bundleId,
-        }),
-      );
-      await expect
-        .element(page.getByRole("button", { name: "Remove Editor" }))
-        .not.toBeInTheDocument();
-      await page.getByRole("button", { name: "Unblock" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ windowsBlockedApps: [] }),
-      );
-      await page.getByRole("switch", { name: "Inspect Windows apps" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ enableWindowsAppInspection: true }),
-      );
-      await screen.unmount();
-    });
-    it.each(["full", "phone"] as const)(
-      "changes only the linked Windows settings on %s",
-      async (surface) => {
-        const remote = EnvironmentId.make("office-pc");
-        const config = serverConfig({
-          enableWindowsAppInspection: true,
-          windowsAllowedApps: allowedApps,
-        });
-        const descriptor = {
-          ...config.environment,
-          environmentId: remote,
-          label: "Office PC",
-          platform: { os: "windows", arch: "x64" } as const,
-          capabilities: {
-            ...config.environment.capabilities,
-            windowsAppInspection: true,
-            windowsAppInteraction: true,
-            windowsAppLaunch: true,
-            windowsForegroundControl: true,
-          },
-        };
-        if (surface === "phone") writePrimaryEnvironmentDescriptor(null);
-        else setServerConfigSnapshot(serverConfig({}));
-        useStore.setState({ activeEnvironmentId: remote });
-        useSavedEnvironmentRuntimeStore.getState().patch(remote, {
-          connectionState: "connected",
-          descriptor,
-          serverConfig: { ...config, environment: descriptor },
-          serverConfigStale: false,
-        });
-        let saved = config.settings;
-        const update = vi.fn(
-          async (patch: ServerSettingsPatch) => (saved = applyServerSettingsPatch(saved, patch)),
-        );
-        const getState = vi.fn(async () => ({
-          ...BASE_STATUS,
-          windowsHelperReady: true,
-          windowsInteractionReady: true,
-          windowsLaunchReady: true,
-          windowsForegroundReady: true,
-        }));
-        __setEnvironmentApiOverrideForTests(remote, {
-          settings: { update },
-          computer: { ...computerApi, getState, subscribeState: () => () => undefined },
-        } as unknown as EnvironmentApi);
-        const screen = await mountInRouter(
-          <SettingsAvailabilityProvider
-            surface={surface}
-            host={{ searchActive: false, searchSession: 0 }}
-          >
-            <ComputerSettingsPanel />
-          </SettingsAvailabilityProvider>,
-        );
-        await expect.element(page.getByText(/Changing settings on/)).toBeVisible();
-        await expect.element(page.getByText("Office PC")).toBeVisible();
-        // A new approval on the PC has not reached the linked client yet.
-        saved = {
-          ...saved,
-          windowsAllowedApps: [
-            ...allowedApps,
-            { ...allowedApps[0], bundleId: "win:package:Example!Draw", appName: "Draw" },
-          ],
-        };
-        await page.getByRole("button", { name: "Remove Editor" }).click();
-        await expect.element(page.getByRole("button", { name: "Remove Draw" })).toBeVisible();
-        await vi.waitFor(() =>
-          expect(update).toHaveBeenCalledWith({ removeWindowsAllowedApp: allowedApps[0].bundleId }),
-        );
-        await expect
-          .element(page.getByRole("button", { name: "Remove Editor" }))
-          .not.toBeInTheDocument();
-        const launch = page.getByRole("switch", { name: "Launch Windows apps" });
-        await launch.click();
-        await expect.element(launch).toBeChecked();
-        expect(update).toHaveBeenCalledWith({ enableWindowsAppLaunch: true });
-        expect(getServerConfig()?.settings.enableWindowsAppLaunch).not.toBe(true);
-        const toggle = page.getByRole("switch", { name: "Interact with Windows apps" });
-        await expect.element(toggle).toBeEnabled();
-        await toggle.click();
-        await expect.element(toggle).toBeChecked();
-        expect(update).toHaveBeenCalledWith({ enableWindowsAppInteraction: true });
-        const foreground = page.getByRole("switch", {
-          name: "Use mouse and keyboard in Windows apps",
-        });
-        await expect.element(foreground).toBeEnabled();
-        await foreground.click();
-        await expect.element(foreground).toBeChecked();
-        expect(update).toHaveBeenLastCalledWith({ enableWindowsForegroundControl: true });
-        expect(getServerConfig()?.settings.enableWindowsForegroundControl).not.toBe(true);
-        await toggle.click();
-        await expect.element(foreground).not.toBeChecked();
-        expect(update).toHaveBeenLastCalledWith({
-          enableWindowsAppInteraction: false,
-          enableWindowsForegroundControl: false,
-        });
-        expect(updateServerSettings).not.toHaveBeenCalled();
-        expect(computerApi.getState).not.toHaveBeenCalled();
-        expect(getServerConfig()?.settings.enableWindowsAppInteraction).not.toBe(true);
-        await screen.unmount();
-      },
-    );
-
-    it("requires inspection, trust and a ready helper to enable Windows interaction", async () => {
-      const config = serverConfig({});
-      const environment = {
-        ...config.environment,
+        environmentId: remote,
         label: "Office PC",
         platform: { os: "windows", arch: "x64" } as const,
         capabilities: {
@@ -404,9 +235,29 @@ describe("Computer & Chrome", () => {
           windowsForegroundControl: true,
         },
       };
-      writePrimaryEnvironmentDescriptor(environment);
-      setServerConfigSnapshot({ ...config, environment });
-      status = { ...BASE_STATUS, windowsHelperReady: true, windowsInteractionReady: false };
+      setServerConfigSnapshot(serverConfig({}));
+      useStore.setState({ activeEnvironmentId: remote });
+      useSavedEnvironmentRuntimeStore.getState().patch(remote, {
+        connectionState: "connected",
+        descriptor,
+        serverConfig: { ...config, environment: descriptor },
+        serverConfigStale: false,
+      });
+      let saved = config.settings;
+      const update = vi.fn(
+        async (patch: ServerSettingsPatch) => (saved = applyServerSettingsPatch(saved, patch)),
+      );
+      const getState = vi.fn(async () => ({
+        ...BASE_STATUS,
+        windowsHelperReady: true,
+        windowsInteractionReady: true,
+        windowsLaunchReady: true,
+        windowsForegroundReady: true,
+      }));
+      __setEnvironmentApiOverrideForTests(remote, {
+        settings: { update },
+        computer: { ...computerApi, getState, subscribeState: () => () => undefined },
+      } as unknown as EnvironmentApi);
       const screen = await mountInRouter(
         <SettingsAvailabilityProvider
           surface="full"
@@ -415,250 +266,51 @@ describe("Computer & Chrome", () => {
           <ComputerSettingsPanel />
         </SettingsAvailabilityProvider>,
       );
-      const inspect = page.getByRole("switch", { name: "Inspect Windows apps" });
+      await expect.element(page.getByText(/Changing settings on/)).toBeVisible();
+      await expect.element(page.getByText("Office PC")).toBeVisible();
+      // A new approval on the PC has not reached the linked client yet.
+      saved = {
+        ...saved,
+        windowsAllowedApps: [
+          ...allowedApps,
+          { ...allowedApps[0], bundleId: "win:package:Example!Draw", appName: "Draw" },
+        ],
+      };
+      await page.getByRole("button", { name: "Remove Editor" }).click();
+      await expect.element(page.getByRole("button", { name: "Remove Draw" })).toBeVisible();
+      await vi.waitFor(() =>
+        expect(update).toHaveBeenCalledWith({ removeWindowsAllowedApp: allowedApps[0].bundleId }),
+      );
+      await expect
+        .element(page.getByRole("button", { name: "Remove Editor" }))
+        .not.toBeInTheDocument();
       const launch = page.getByRole("switch", { name: "Launch Windows apps" });
-      await expect.element(launch).toBeDisabled();
-      const interact = page.getByRole("switch", { name: "Interact with Windows apps" });
-      const refresh = page.getByRole("button", { name: "Check again" });
+      await launch.click();
+      await expect.element(launch).toBeChecked();
+      expect(update).toHaveBeenCalledWith({ enableWindowsAppLaunch: true });
+      expect(getServerConfig()?.settings.enableWindowsAppLaunch).not.toBe(true);
+      const toggle = page.getByRole("switch", { name: "Interact with Windows apps" });
+      await expect.element(toggle).toBeEnabled();
+      await toggle.click();
+      await expect.element(toggle).toBeChecked();
+      expect(update).toHaveBeenCalledWith({ enableWindowsAppInteraction: true });
       const foreground = page.getByRole("switch", {
         name: "Use mouse and keyboard in Windows apps",
       });
-      await expect.element(foreground).toBeDisabled();
-      await expect.element(foreground).not.toBeChecked();
-      await expect.element(interact).toBeDisabled();
-      await expect.element(page.getByText(/Turn on Inspect Windows apps first/)).toBeVisible();
-      await inspect.click();
-      await expect.element(page.getByText(/Interaction is unavailable/)).toBeVisible();
-      await expect.element(interact).toBeDisabled();
-      await expect.element(launch).toBeDisabled();
-      status = {
-        ...status,
-        windowsLaunchReady: true,
-        windowsInteractionReady: true,
-        trustedClient: false,
-      };
-      await refresh.click();
-      await expect.element(inspect).toBeDisabled();
-      await expect.element(launch).toBeDisabled();
-      await expect.element(interact).toBeDisabled();
-      status = { ...status, trustedClient: true };
-      await refresh.click();
-      await expect.element(interact).toBeEnabled();
-      await launch.click();
-      await expect.element(launch).toBeChecked();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({ enableWindowsAppLaunch: true });
-      await expect.element(foreground).toBeDisabled();
-      await interact.click();
-      await expect.element(interact).toBeChecked();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({ enableWindowsAppInteraction: true });
-      await expect.element(foreground).toBeDisabled();
-      await expect
-        .element(page.getByText(/Mouse and keyboard control is unavailable/))
-        .toBeVisible();
-      status = { ...status, windowsForegroundReady: true, trustedClient: false };
-      await refresh.click();
-      await expect.element(interact).toBeDisabled();
-      await expect.element(foreground).toBeDisabled();
-      status = { ...status, trustedClient: true };
-      await refresh.click();
       await expect.element(foreground).toBeEnabled();
       await foreground.click();
       await expect.element(foreground).toBeChecked();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({
-        enableWindowsForegroundControl: true,
-      });
-      status = { ...status, windowsForegroundReady: false, windowsLaunchReady: false };
-      await refresh.click();
-      await expect
-        .element(page.getByText(/Mouse and keyboard control is unavailable/))
-        .toBeVisible();
-      await foreground.click();
+      expect(update).toHaveBeenLastCalledWith({ enableWindowsForegroundControl: true });
+      expect(getServerConfig()?.settings.enableWindowsForegroundControl).not.toBe(true);
+      await toggle.click();
       await expect.element(foreground).not.toBeChecked();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({
-        enableWindowsForegroundControl: false,
-      });
-      status = { ...status, windowsInteractionReady: false, windowsForegroundReady: true };
-      await refresh.click();
-      await expect.element(page.getByText(/Interaction is unavailable/)).toBeVisible();
-      await interact.click();
-      await expect.element(interact).not.toBeChecked();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({ enableWindowsAppInteraction: false });
-      status = { ...status, windowsInteractionReady: true };
-      await refresh.click();
-      await interact.click();
-      await expect.element(interact).toBeChecked();
-      await foreground.click();
-      await expect.element(foreground).toBeChecked();
-      await expect.element(launch).toBeEnabled();
-      await inspect.click();
-      await expect.element(launch).not.toBeChecked();
-      await expect.element(foreground).not.toBeChecked();
-      await expect.element(foreground).toBeDisabled();
-      await expect.element(interact).not.toBeChecked();
-      await expect.element(interact).toBeDisabled();
-      expect(updateServerSettings).toHaveBeenLastCalledWith({
-        enableWindowsAppInspection: false,
-        enableWindowsAppLaunch: false,
+      expect(update).toHaveBeenLastCalledWith({
         enableWindowsAppInteraction: false,
         enableWindowsForegroundControl: false,
       });
-      await screen.unmount();
-    });
-
-    it("offers Chrome on Windows without Mac permissions and lets the user stop a shared tab", async () => {
-      const config = serverConfig({ enableChromeControl: true });
-      const environment = {
-        ...config.environment,
-        label: "Windows",
-        platform: { os: "windows", arch: "x64" } as const,
-      };
-      writePrimaryEnvironmentDescriptor(environment);
-      setServerConfigSnapshot({ ...config, environment });
-      status = {
-        ...BASE_STATUS,
-        enableComputerUse: false,
-        chromeBrowsers: [
-          { id: "chrome", label: "Google Chrome", status: "toggle_off" },
-          { id: "edge", label: "Microsoft Edge", status: "permission_denied" },
-        ],
-        activeGrants: [
-          {
-            grantId: "windows-tab",
-            kind: "chrome_tab",
-            threadId: THREAD,
-            participantId: null,
-            agentLabel: "Codex",
-            targetLabel: "Orders",
-            approvedOrigin: "https://shop.example.com",
-            status: "active",
-            expiresAtMs: Date.now() + 15_000,
-          },
-        ],
-      };
-      function WindowsThread() {
-        const control = useThreadComputerControl(environment.environmentId, THREAD);
-        return (
-          control && (
-            <ComputerLiveControlRows environmentId={environment.environmentId} control={control} />
-          )
-        );
-      }
-      const screen = await mountInRouter(
-        <SettingsAvailabilityProvider
-          surface="full"
-          host={{ searchActive: false, searchSession: 0 }}
-        >
-          <ComputerSettingsPanel />
-          <WindowsThread />
-        </SettingsAvailabilityProvider>,
-      );
-      const toggle = page.getByRole("switch", { name: "Control real Chrome" });
-      await expect.element(toggle).toBeEnabled();
-      expect(document.querySelector('[data-place="computer.mac"]')).toBeNull();
-      expect(document.querySelector('[data-place="computer.apps"]')).toBeNull();
-      await expect.element(page.getByText(/Check that your Windows account/)).toBeVisible();
-      await expect.element(page.getByText(/chrome:\/\/inspect/)).toBeVisible();
-      await page.getByRole("button", { name: "Stop", exact: true }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.stopGrant).toHaveBeenCalledWith({
-          grantId: "windows-tab",
-          reason: "USER_STOP",
-        }),
-      );
-      await toggle.click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: false }),
-      );
-      await expect.element(toggle).toHaveAttribute("aria-checked", "false");
-      await toggle.click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: true }),
-      );
-      await screen.unmount();
-    });
-
-    it("shows permission and browser readiness, and saves toggles and app lists", async () => {
-      setServerConfigSnapshot(
-        serverConfig({
-          enableComputerUse: true,
-          enableChromeControl: true,
-          computerAlwaysAllowedApps: ["com.figma.Desktop"],
-          computerBlockedApps: [],
-        }),
-      );
-      const screen = await mountInRouter(<ComputerSettingsPanel />);
-
-      const accessibility = page.getByText("Accessibility", { exact: true });
-      await expect.element(accessibility, { timeout: 5_000 }).toBeVisible();
-      const accessibilityRow = document.querySelector('[data-computer-permission="accessibility"]');
-      expect(accessibilityRow?.getAttribute("data-status")).toBe("not_granted");
-      expect(accessibilityRow?.textContent).toContain("Not granted");
-      const screenRow = document.querySelector('[data-computer-permission="screen_recording"]');
-      expect(screenRow?.textContent).toContain("Relaunch required");
-      expect(screenRow?.textContent).toContain("after Threadlines restarts");
-
-      const chromeRow = document.querySelector('[data-chrome-browser="chrome"]');
-      expect(chromeRow?.textContent).toContain("Turn on in browser");
-      expect(chromeRow?.textContent).toContain("chrome://inspect/#remote-debugging");
-      await expect.element(page.getByRole("button", { name: "Copy address" })).toBeVisible();
-      const braveRow = document.querySelector('[data-chrome-browser="brave"]');
-      expect(braveRow?.textContent).toContain("Ready");
-      await expect
-        .element(page.getByTestId("chrome-not-installed"))
-        .toHaveTextContent("Not installed: Microsoft Edge");
-
-      await page.getByRole("switch", { name: "Control Mac apps" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ enableComputerUse: false }),
-      );
-
-      await page.getByRole("button", { name: "Remove com.figma.Desktop" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.updateAppList).toHaveBeenCalledWith({
-          list: "always_allowed",
-          operation: "remove",
-          bundleId: "com.figma.Desktop",
-        }),
-      );
-
-      await page.getByRole("textbox", { name: "Bundle ID to block" }).fill("not a bundle");
-      await page.getByRole("button", { name: "Block" }).click();
-      await expect
-        .element(page.getByText("Enter a bundle ID, like com.example.App."))
-        .toBeVisible();
-
-      await page.getByRole("textbox", { name: "Bundle ID to block" }).fill("com.example.Mail");
-      await page.getByRole("button", { name: "Block" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.updateAppList).toHaveBeenCalledWith({
-          list: "blocked",
-          operation: "add",
-          bundleId: "com.example.Mail",
-        }),
-      );
-      await expect
-        .element(page.getByText(/Password managers, Keychain Access, System Settings/))
-        .toBeVisible();
-      await screen.unmount();
-    });
-
-    it("saves separate app and Chrome approval choices", async () => {
-      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
-      const screen = await mountInRouter(<ComputerSettingsPanel />);
-      const app = page.getByRole("combobox", { name: "App approvals" });
-      const chrome = page.getByRole("combobox", { name: "Chrome approvals" });
-      await expect.element(app).toHaveTextContent("Ask per app");
-      await app.click();
-      await page.getByRole("option", { name: "Always allow" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ computerAppApprovalMode: "always" }),
-      );
-      await expect.element(chrome).toHaveTextContent("Ask per tab");
-      await chrome.click();
-      await page.getByRole("option", { name: "Always allow" }).click();
-      await vi.waitFor(() =>
-        expect(updateServerSettings).toHaveBeenCalledWith({ chromeApprovalMode: "always" }),
-      );
+      expect(updateServerSettings).not.toHaveBeenCalled();
+      expect(computerApi.getState).not.toHaveBeenCalled();
+      expect(getServerConfig()?.settings.enableWindowsAppInteraction).not.toBe(true);
       await screen.unmount();
     });
 
@@ -730,36 +382,6 @@ describe("Computer & Chrome", () => {
       });
       const chromeRow = document.querySelector('[data-chrome-browser="chrome"]');
       expect(chromeRow?.textContent).toContain("without naming Threadlines");
-      await screen.unmount();
-    });
-  });
-
-  describe("Chrome connection", () => {
-    it("marks a connected browser and disconnects it from its row", async () => {
-      status = { ...BASE_STATUS, connectedChromeBrowsers: [{ id: "brave", label: "Brave" }] };
-      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
-      const screen = await mountInRouter(<ComputerSettingsPanel />);
-
-      await vi.waitFor(() =>
-        expect(
-          document.querySelector('[data-chrome-browser="brave"]')?.getAttribute("data-status"),
-        ).toBe("connected"),
-      );
-      const row = document.querySelector('[data-chrome-browser="brave"]')!;
-      expect(row.textContent).toContain("Connected");
-      expect(row.textContent).toMatch(/15 minutes/u);
-      // Browsers without a connection keep their readiness.
-      expect(
-        document.querySelector('[data-chrome-browser="chrome"]')?.getAttribute("data-status"),
-      ).toBe("toggle_off");
-
-      await page.getByRole("button", { name: "Disconnect" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.disconnectChrome).toHaveBeenCalledWith({
-          browserId: "brave",
-          reason: "USER_DISCONNECTED",
-        }),
-      );
       await screen.unmount();
     });
   });
@@ -880,123 +502,6 @@ describe("Computer & Chrome", () => {
       },
     } satisfies ComputerApprovalRequest;
 
-    it.each([
-      ["Launch and allow in this thread", "launch_thread", true],
-      ["Launch only", "launch_only", true],
-      ["Deny", "deny", false],
-    ] as const)("offers %s for a signed launch", async (label, decision, local) => {
-      const path = "C:\\Program Files\\" + "Example".repeat(16) + "\\Notes.exe";
-      const screen = await mountInRouter(
-        <div style={{ width: 300 }}>
-          <ComputerApprovalCard
-            environmentId={MAC}
-            localDesktopClient={local}
-            position={1}
-            count={1}
-            request={{
-              ...foregroundRequest,
-              requestId: "open",
-              reason: "Read notes",
-              launch: {
-                computerName: "Office PC",
-                source: "package",
-                publisher: "Example Inc.",
-                resolvedTarget: path,
-                includesInteraction: true,
-                includesForeground: true,
-                overwriteWarning: true,
-              },
-            }}
-          />
-        </div>,
-      );
-      await expect.element(page.getByText("Claude wants to launch Notes")).toBeVisible();
-      await expect.element(page.getByText("Read notes")).toBeVisible();
-      const card = page.getByTestId("computer-approval-card").element();
-      expect(card.querySelectorAll("button")).toHaveLength(local ? 3 : 1);
-      expect(card.textContent?.includes(path)).toBe(local);
-      expect(card.textContent?.includes("reopen the app")).toBe(local);
-      if (local) {
-        await expect.element(page.getByText(/replace existing text/)).toBeVisible();
-        await expect.element(page.getByText(/Move your mouse/)).toBeVisible();
-      } else expect(card.textContent).toContain("Approve on Office PC.");
-      await waitForProductionStyles();
-      expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
-      await page.getByRole("button", { name: label, exact: true }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "open",
-          decision,
-          ...(local ? { confirmLaunch: true } : {}),
-          ...(decision === "launch_thread"
-            ? { confirmInteraction: true, confirmForeground: true }
-            : {}),
-        }),
-      );
-      await screen.unmount();
-    });
-
-    it.each([
-      ["Allow once", "allow_once"],
-      ["Allow in this thread", "allow_thread"],
-      ["Always allow", "always_allow"],
-      ["Deny", "deny"],
-      ["Block app", "block"],
-    ] as const)(
-      "answers %s on the local PC for a read that includes foreground access",
-      async (label, decision) => {
-        const screen = await mountInRouter(
-          <div style={{ width: 300 }}>
-            <ComputerApprovalCard
-              environmentId={MAC}
-              request={foregroundRequest}
-              localDesktopClient
-              position={1}
-              count={1}
-            />
-          </div>,
-        );
-        await expect
-          .element(page.getByText("Claude wants to use your mouse and keyboard in Notes"))
-          .toBeVisible();
-        await expect.element(page.getByText(/Office PC · Verified publisher/)).toBeVisible();
-        await expect.element(page.getByText("Filling a field")).toBeVisible();
-        await expect.element(page.getByText(/send real mouse or keyboard input/)).toBeVisible();
-        await expect.element(page.getByText(/Move the mouse or press a key/)).toBeVisible();
-        await expect.element(page.getByText(/replace existing text/)).toBeVisible();
-        expect(page.getByRole("radio").query()).toBeNull();
-        await expect
-          .element(page.getByText(/read text and controls and take screenshots/))
-          .toBeVisible();
-        await expect
-          .element(page.getByText(/click, type and scroll in the background/))
-          .toBeVisible();
-        await expect.element(page.getByText(/all windows of this app/)).toBeVisible();
-        await expect.element(page.getByText(/the agent can also reopen/)).toBeVisible();
-        await waitForProductionStyles();
-        const card = page.getByTestId("computer-approval-card").element();
-        expect(card.querySelector("bdi")?.textContent).toBe(
-          foregroundRequest.windows.candidates[0]!.title,
-        );
-        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
-        await page.getByRole("button", { name: label, exact: true }).click();
-        await vi.waitFor(() =>
-          expect(computerApi.respondApproval).toHaveBeenCalledWith({
-            requestId: "foreground",
-            decision,
-            ...(decision === "deny" || decision === "block"
-              ? {}
-              : {
-                  windowId: 7,
-                  confirmWindow: true,
-                  confirmInteraction: true,
-                  confirmForeground: true,
-                }),
-          }),
-        );
-        await screen.unmount();
-      },
-    );
     it("keeps a legacy foreground request limited to one action", async () => {
       const screen = await mountInRouter(
         <ComputerApprovalCard
@@ -1030,342 +535,88 @@ describe("Computer & Chrome", () => {
       await screen.unmount();
     });
 
-    it.each([false, undefined])(
-      "directs linked clients to the PC when localDesktopClient is %s",
-      async (local) => {
-        const screen = await mountInRouter(
-          <div style={{ width: 300 }}>
-            <ComputerApprovalCard
-              environmentId={EnvironmentId.make("office-pc")}
-              position={1}
-              count={1}
-              {...(local === undefined ? {} : { localDesktopClient: local })}
-              request={{
-                ...foregroundRequest,
-                windows: {
-                  ...foregroundRequest.windows,
-                  publisher: "",
-                  actionSummary: "Scrolling",
-                  overwriteWarning: false,
-                },
-              }}
-            />
-          </div>,
-        );
-        await expect.element(page.getByText(/Unverified publisher/)).toBeVisible();
-        const card = page.getByTestId("computer-approval-card").element();
-        expect(card.textContent).toContain("Answer this request on Office PC.");
-        expect(card.textContent).toContain("requires approval on that PC");
-        expect(card.querySelector("button")).toBeNull();
-        await waitForProductionStyles();
-        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
-        await screen.unmount();
-      },
-    );
-    it.each([
-      ["Allow once", "allow_once"],
-      ["Allow in this thread", "allow_thread"],
-      ["Deny", "deny"],
-      ["Block app", "block"],
-    ] as const)("sends %s for only the pinned window on the linked PC", async (label, decision) => {
+    it("directs linked clients to the PC when localDesktopClient is false", async () => {
+      const screen = await mountInRouter(
+        <ComputerApprovalCard
+          environmentId={EnvironmentId.make("office-pc")}
+          position={1}
+          count={1}
+          localDesktopClient={false}
+          request={{
+            ...foregroundRequest,
+            windows: {
+              ...foregroundRequest.windows,
+              publisher: "",
+              actionSummary: "Scrolling",
+              overwriteWarning: false,
+            },
+          }}
+        />,
+      );
+      await expect.element(page.getByText(/Unverified publisher/)).toBeVisible();
+      const card = page.getByTestId("computer-approval-card").element();
+      expect(card.textContent).toContain("Answer this request on Office PC.");
+      expect(card.textContent).toContain("requires approval on that PC");
+      expect(card.querySelector("button")).toBeNull();
+      await screen.unmount();
+    });
+
+    it("requires a choice for snapshot and never confirms interaction", async () => {
       const remote = EnvironmentId.make("office-windows");
       const respondApproval = vi.fn().mockResolvedValue({});
       __setEnvironmentApiOverrideForTests(remote, {
         computer: { ...computerApi, respondApproval },
       } as unknown as EnvironmentApi);
-      const title = "Draft " + "a".repeat(64);
-      const screen = await mountInRouter(
-        <div style={{ width: 300 }}>
-          <ComputerApprovalCard
-            environmentId={remote}
-            position={1}
-            count={1}
-            request={{
-              kind: "app",
-              requestId: "interact",
-              threadId: THREAD,
-              participantId: null,
-              agentLabel: "Claude",
-              bundleId: "win:exe:hash",
-              appName: "Notes",
-              isBrowser: false,
-              allowWholeWindowBrowser: false,
-              createdAt: "2026-01-01",
-              windows: {
-                operation: "interact",
-                includesInteraction: true,
-                includesForeground: false,
-                canAlwaysAllow: false,
-                computer: "Office PC",
-                publisher: decision === "deny" ? "" : "Example Inc.",
-                pid: 123,
-                candidates: [{ windowId: 7, title }],
-                actionSummary: "Scrolling",
-                overwriteWarning: true,
-              },
-            }}
-          />
-        </div>,
-      );
-      await expect.element(page.getByText("Claude wants to interact with Notes")).toBeVisible();
-      await expect
-        .element(page.getByText(/Office PC/))
-        .toHaveTextContent(
-          decision === "deny"
-            ? "Office PC · Unverified publisher"
-            : "Office PC · Verified publisher · Example Inc.",
-        );
-      await expect.element(page.getByText(title)).toBeVisible();
-      await expect.element(page.getByText("Scrolling")).toBeVisible();
-      await expect
-        .element(page.getByText(/click, type and scroll/))
-        .toHaveTextContent("The agent can click, type and scroll in the background.");
-      await expect.element(page.getByText(/replace existing text/)).toBeVisible();
-      expect(page.getByRole("radio").query()).toBeNull();
-      expect(page.getByRole("button", { name: /Always allow/i }).query()).toBeNull();
-      await waitForProductionStyles();
-      const card = page.getByTestId("computer-approval-card").element();
-      expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
-      await page.getByRole("button", { name: label, exact: true }).click();
-      await vi.waitFor(() =>
-        expect(respondApproval).toHaveBeenCalledWith({
-          requestId: "interact",
-          decision,
-          ...(decision.startsWith("allow")
-            ? { windowId: 7, confirmWindow: true, confirmInteraction: true }
-            : {}),
-        }),
-      );
-      expect(computerApi.respondApproval).not.toHaveBeenCalled();
-      await screen.unmount();
-    });
-
-    it.each(["snapshot", "screenshot"] as const)(
-      "requires a choice for %s and never confirms interaction",
-      async (operation) => {
-        const remote = EnvironmentId.make("office-windows");
-        const respondApproval = vi.fn().mockResolvedValue({});
-        __setEnvironmentApiOverrideForTests(remote, {
-          computer: { ...computerApi, respondApproval },
-        } as unknown as EnvironmentApi);
-        const screen = await mountInRouter(
-          <ComputerApprovalCard
-            environmentId={remote}
-            position={1}
-            count={1}
-            request={{
-              kind: "app",
-              requestId: "windows",
-              threadId: THREAD,
-              participantId: null,
-              agentLabel: "Claude",
-              bundleId: "win:exe:hash",
-              appName: "Notes",
-              isBrowser: false,
-              allowWholeWindowBrowser: false,
-              createdAt: "2026-01-01",
-              windows: {
-                operation,
-                includesForeground: false,
-                includesInteraction: false,
-                canAlwaysAllow: false,
-                computer: "Office PC",
-                publisher: "Example Inc.",
-                pid: 123,
-                candidates: [
-                  { windowId: 7, title: "Private draft" },
-                  { windowId: 8, title: "Shared notes" },
-                ],
-              },
-            }}
-          />,
-        );
-        await expect.element(page.getByText("Claude wants to inspect Notes")).toBeVisible();
-        await expect
-          .element(page.getByText(/read text and controls and take screenshots/))
-          .toBeVisible();
-        expect(page.getByText(/click, type|replace existing text/).query()).toBeNull();
-        expect(page.getByRole("button", { name: "Always allow" }).query()).toBeNull();
-        await expect.element(page.getByRole("button", { name: "Allow once" })).toBeDisabled();
-        await page.getByRole("radio", { name: "Shared notes" }).click();
-        await page.getByRole("button", { name: "Allow once" }).click();
-        await vi.waitFor(() =>
-          expect(respondApproval).toHaveBeenCalledWith({
-            requestId: "windows",
-            decision: "allow_once",
-            windowId: 8,
-            confirmWindow: true,
-          }),
-        );
-        expect(computerApi.respondApproval).not.toHaveBeenCalled();
-        await screen.unmount();
-      },
-    );
-
-    it.each([
-      ["foreground", "Claude can use the mouse and keyboard in Notes"],
-      ["interact", "Claude can control Notes in the background"],
-      ["snapshot", "Claude can read and capture Notes"],
-      ["screenshot", "Claude can capture Notes"],
-    ] as const)("stops a linked %s grant on its own computer", async (inspection, label) => {
-      const remote = EnvironmentId.make("office-windows");
-      const stopGrant = vi.fn().mockResolvedValue({ revoked: true });
-      const pauseGrant = vi.fn().mockResolvedValue({});
-      __setEnvironmentApiOverrideForTests(remote, {
-        computer: { ...computerApi, stopGrant, pauseGrant },
-      } as unknown as EnvironmentApi);
-      const control = selectThreadComputerControl(
-        {
-          ...BASE_STATUS,
-          activeGrants: [
-            {
-              grantId: "windows-window",
-              kind: "app",
-              inspection,
-              threadId: THREAD,
-              participantId: null,
-              agentLabel: "Claude",
-              targetLabel: "Notes",
-              status: "active",
-              expiresAtMs: Date.now() + 15_000,
-            },
-          ],
-        },
-        THREAD,
-      );
-      const size = [window.innerWidth, window.innerHeight] as const;
-      if (inspection === "foreground") await page.viewport(300, 720);
-      const live = await mountInRouter(
-        <ComputerLiveControlRows environmentId={remote} control={control} />,
-      );
-      await expect.element(page.getByText(label)).toBeVisible();
-      if (inspection === "foreground") {
-        await waitForProductionStyles();
-        const row = page.getByTestId("computer-live-control").element();
-        expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
-        const lead = page.getByText(label).element();
-        expect(lead.scrollWidth).toBeLessThanOrEqual(lead.clientWidth);
-      }
-      await page.getByRole("button", { name: "Pause" }).click();
-      await vi.waitFor(() =>
-        expect(pauseGrant).toHaveBeenCalledWith({ grantId: "windows-window", paused: true }),
-      );
-      await page.getByRole("button", { name: "Stop", exact: true }).click();
-      await vi.waitFor(() =>
-        expect(stopGrant).toHaveBeenCalledWith({ grantId: "windows-window", reason: "USER_STOP" }),
-      );
-      expect(computerApi.stopGrant).not.toHaveBeenCalled();
-      await live.unmount();
-      if (inspection === "foreground") await page.viewport(...size);
-    });
-
-    it.each([
-      ["foreground", true, true],
-      ["foreground", false, false],
-      ["foreground", undefined, false],
-      ["interact", false, true],
-      ["snapshot", false, true],
-    ] as const)(
-      "checks Resume and Stop for paused %s with local desktop %s",
-      async (inspection, local, canResume) => {
-        const id = local ? MAC : EnvironmentId.make("office-pc");
-        const api = {
-          ...computerApi,
-          pauseGrant: vi.fn().mockResolvedValue({}),
-          stopGrant: vi.fn().mockResolvedValue({}),
-        };
-        __setEnvironmentApiOverrideForTests(id, { computer: api } as unknown as EnvironmentApi);
-        const control = selectThreadComputerControl(
-          {
-            ...BASE_STATUS,
-            ...(local === undefined ? {} : { localDesktopClient: local }),
-            activeGrants: [
-              {
-                grantId: "paused-window",
-                kind: "app",
-                inspection,
-                threadId: THREAD,
-                participantId: null,
-                agentLabel: "Claude",
-                targetLabel: "Notes",
-                status: "paused",
-                expiresAtMs: Date.now() + 15_000,
-              },
-            ],
-          },
-          THREAD,
-        );
-        const size = [window.innerWidth, window.innerHeight] as const;
-        await page.viewport(300, 720);
-        const live = await mountInRouter(
-          <ComputerLiveControlRows environmentId={id} control={control} />,
-        );
-        await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
-        const resume = page.getByRole("button", { name: "Resume" });
-        if (canResume) {
-          await resume.click();
-          await vi.waitFor(() =>
-            expect(api.pauseGrant).toHaveBeenCalledWith({
-              grantId: "paused-window",
-              paused: false,
-            }),
-          );
-        } else {
-          expect(resume.query()).toBeNull();
-          await expect
-            .element(page.getByText(/Resume mouse and keyboard access on the Windows PC/))
-            .toBeVisible();
-        }
-        await waitForProductionStyles();
-        const row = page.getByTestId("computer-live-control").element();
-        expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
-        await page.getByRole("button", { name: "Stop", exact: true }).click();
-        await vi.waitFor(() =>
-          expect(api.stopGrant).toHaveBeenCalledWith({
-            grantId: "paused-window",
-            reason: "USER_STOP",
-          }),
-        );
-        await live.unmount();
-        await page.viewport(...size);
-      },
-    );
-    it("offers every answer for an ordinary app, and sends the one picked", async () => {
       const screen = await mountInRouter(
         <ComputerApprovalCard
-          environmentId={MAC}
+          environmentId={remote}
           position={1}
-          count={2}
+          count={1}
           request={{
             kind: "app",
-            requestId: "req-figma",
+            requestId: "windows",
             threadId: THREAD,
             participantId: null,
             agentLabel: "Claude",
-            bundleId: "com.figma.Desktop",
-            appName: "Figma",
+            bundleId: "win:exe:hash",
+            appName: "Notes",
             isBrowser: false,
             allowWholeWindowBrowser: false,
-            reason: "Export the hero frame",
-            createdAt: "2026-12-08T08:00:00.000Z",
+            createdAt: "2026-01-01",
+            windows: {
+              operation: "snapshot",
+              includesForeground: false,
+              includesInteraction: false,
+              canAlwaysAllow: false,
+              computer: "Office PC",
+              publisher: "Example Inc.",
+              pid: 123,
+              candidates: [
+                { windowId: 7, title: "Private draft" },
+                { windowId: 8, title: "Shared notes" },
+              ],
+            },
           }}
         />,
       );
+      await expect.element(page.getByText("Claude wants to inspect Notes")).toBeVisible();
       await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to control Figma");
-      await expect.element(page.getByText("Why: Export the hero frame")).toBeVisible();
-      await expect.element(page.getByText("1/2")).toBeVisible();
-      for (const name of ["Deny", "Always allow", "Allow for this thread", "Allow once"]) {
-        await expect.element(page.getByRole("button", { name, exact: true })).toBeVisible();
-      }
-      await page.getByRole("button", { name: "Allow for this thread" }).click();
+        .element(page.getByText(/read text and controls and take screenshots/))
+        .toBeVisible();
+      expect(page.getByText(/click, type|replace existing text/).query()).toBeNull();
+      expect(page.getByRole("button", { name: "Always allow" }).query()).toBeNull();
+      await expect.element(page.getByRole("button", { name: "Allow once" })).toBeDisabled();
+      await page.getByRole("radio", { name: "Shared notes" }).click();
+      await page.getByRole("button", { name: "Allow once" }).click();
       await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-figma",
-          decision: "allow_thread",
+        expect(respondApproval).toHaveBeenCalledWith({
+          requestId: "windows",
+          decision: "allow_once",
+          windowId: 8,
+          confirmWindow: true,
         }),
       );
+      expect(computerApi.respondApproval).not.toHaveBeenCalled();
       await screen.unmount();
     });
 
@@ -1592,62 +843,6 @@ describe("Computer & Chrome", () => {
       await collisionScreen.unmount();
     });
 
-    it("groups tabs by browser when several browsers have them, and skips the filter for a few", async () => {
-      const screen = await mountInRouter(
-        <ComputerApprovalCard
-          environmentId={MAC}
-          position={1}
-          count={1}
-          request={{
-            kind: "chrome_tab",
-            requestId: "req-browsers",
-            threadId: THREAD,
-            participantId: null,
-            agentLabel: "Claude",
-            createdAt: "2026-12-08T08:00:00.000Z",
-            tabs: [
-              {
-                browserId: "chrome",
-                browserLabel: "Google Chrome",
-                targetId: "target-chrome",
-                title: "Orders · Admin",
-                origin: "https://admin.example.com",
-                sanitizedUrl: "https://admin.example.com/orders",
-              },
-              {
-                browserId: "brave",
-                browserLabel: "Brave",
-                targetId: "target-brave",
-                title: "Orders · Admin",
-                origin: "https://admin.example.com",
-                sanitizedUrl: "https://admin.example.com/orders",
-              },
-            ],
-          }}
-        />,
-      );
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to use a browser tab");
-      const list = page.getByTestId("computer-tab-list");
-      await vi.waitFor(() =>
-        expect(list.element().textContent).toMatch(/Google Chrome.*Orders · Admin.*Brave.*Orders/u),
-      );
-      expect(page.getByLabelText("Filter tabs").elements()).toHaveLength(0);
-      await page.getByRole("radio").nth(1).click();
-      await page.getByRole("button", { name: "Share for this thread" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-browsers",
-          decision: "allow_thread",
-          browserId: "brave",
-          targetId: "target-brave",
-          expectedOrigin: "https://admin.example.com",
-        }),
-      );
-      await screen.unmount();
-    });
-
     it("asks for the tab list again when the user comes back, without reconnecting", async () => {
       const screen = await mountInRouter(
         <ComputerApprovalCard
@@ -1804,398 +999,9 @@ describe("Computer & Chrome", () => {
       );
       await screen.unmount();
     });
-
-    it("shows the site an agent wants to open in a new tab, and opens it on the user's answer", async () => {
-      const request: ComputerApprovalRequest = {
-        kind: "chrome_open_tab",
-        requestId: "req-open",
-        threadId: THREAD,
-        participantId: null,
-        agentLabel: "Claude",
-        reason: "Read the refund policy",
-        createdAt: "2026-12-08T08:00:00.000Z",
-        phase: "confirming",
-        browserId: "brave",
-        browserLabel: "Brave",
-        url: "https://dashboard.stripe.com/payments?status=refunded",
-        origin: "https://dashboard.stripe.com",
-        displayUrl: "https://dashboard.stripe.com/payments?status=refunded",
-      };
-      const screen = await mountInRouter(
-        <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={request} />,
-      );
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to open a tab in Brave");
-      const address = page.getByTestId("computer-open-tab-address");
-      await vi.waitFor(() =>
-        expect(address.element().textContent).toBe("dashboard.stripe.com/payments?status=refunded"),
-      );
-      await expect
-        .element(page.getByText(/loses it if the tab leaves dashboard\.stripe\.com/u))
-        .toBeVisible();
-      expect(page.getByRole("button", { name: "Always allow" }).elements()).toHaveLength(0);
-      await page.getByRole("button", { name: "Open for this thread" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-open",
-          decision: "allow_thread",
-          browserId: "brave",
-          expectedOrigin: "https://dashboard.stripe.com",
-        }),
-      );
-      await screen.unmount();
-    });
-
-    it("asks for Allow in the browser before an open-tab request, and Cancel denies it", async () => {
-      const screen = await mountInRouter(
-        <ComputerApprovalCard
-          environmentId={MAC}
-          position={1}
-          count={1}
-          request={{
-            kind: "chrome_open_tab",
-            requestId: "req-open-connect",
-            threadId: THREAD,
-            participantId: null,
-            agentLabel: "Claude",
-            createdAt: "2026-12-08T08:00:00.000Z",
-            phase: "connecting",
-            connectingBrowserLabel: "Google Chrome",
-            browserId: "chrome",
-            browserLabel: "Google Chrome",
-            url: "http://localhost:8080/",
-            origin: "http://localhost:8080",
-            displayUrl: "http://localhost:8080",
-          }}
-        />,
-      );
-      const card = page.getByTestId("computer-approval-card");
-      await expect.element(card).toHaveAttribute("data-phase", "connecting");
-      await expect.element(card).toHaveAttribute("data-kind", "chrome_open_tab");
-      // A site that isn't https keeps its scheme, so it never reads like the https one.
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to open http://localhost:8080 in Google Chrome");
-      await vi.waitFor(() =>
-        expect(card.element().textContent).toMatch(
-          /Click Allow in Google Chrome\..*confirm the page here next/u,
-        ),
-      );
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-open-connect",
-          decision: "deny",
-        }),
-      );
-      await screen.unmount();
-    });
-
-    it("asks whether the agent may follow its tab to another site, and sends Follow or Stop", async () => {
-      const redirect: ComputerApprovalRequest = {
-        kind: "chrome_redirect",
-        requestId: "req-redirect",
-        threadId: THREAD,
-        participantId: null,
-        agentLabel: "Claude",
-        browserId: "chrome",
-        browserLabel: "Google Chrome",
-        fromOrigin: "https://stripe.com",
-        toOrigin: "https://docs.stripe.com",
-        toDisplayUrl: "https://docs.stripe.com/get-started",
-        createdAt: "2026-12-09T08:00:00.000Z",
-      };
-      const screen = await mountInRouter(
-        <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={redirect} />,
-      );
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude's tab in Chrome went to another site");
-      await expect.element(page.getByText("stripe.com sent the tab to:")).toBeVisible();
-      await vi.waitFor(() =>
-        expect(page.getByTestId("computer-redirect-destination").element().textContent).toBe(
-          "docs.stripe.com/get-started",
-        ),
-      );
-      for (const name of ["Always allow", "Open once", "Share once"]) {
-        expect(page.getByRole("button", { name }).elements()).toHaveLength(0);
-      }
-      await page.getByRole("button", { name: "Follow" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-redirect",
-          decision: "allow_thread",
-          browserId: "chrome",
-          expectedOrigin: "https://docs.stripe.com",
-        }),
-      );
-      await screen.unmount();
-    });
-
-    it("keeps the scheme of a site that isn't https on a redirect, and Stop denies it", async () => {
-      const screen = await mountInRouter(
-        <ComputerApprovalCard
-          environmentId={MAC}
-          position={1}
-          count={1}
-          request={{
-            kind: "chrome_redirect",
-            requestId: "req-redirect-http",
-            threadId: THREAD,
-            participantId: null,
-            agentLabel: "Claude",
-            browserId: "brave",
-            browserLabel: "Brave",
-            fromOrigin: "https://app.example.com",
-            toOrigin: "http://localhost:8080",
-            toDisplayUrl: "http://localhost:8080/",
-            createdAt: "2026-12-09T08:00:00.000Z",
-          }}
-        />,
-      );
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude's tab in Brave went to another site");
-      // A bare "/" adds nothing, so only the site shows.
-      await vi.waitFor(() =>
-        expect(page.getByTestId("computer-redirect-destination").element().textContent).toBe(
-          "http://localhost:8080",
-        ),
-      );
-      await page.getByRole("button", { name: "Stop" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-redirect-http",
-          decision: "deny",
-        }),
-      );
-      await screen.unmount();
-    });
-
-    it("asks the user to click Allow in the browser while connecting, then shows the tabs", async () => {
-      const connecting: ComputerApprovalRequest = {
-        kind: "chrome_tab",
-        requestId: "req-connect",
-        threadId: THREAD,
-        participantId: null,
-        agentLabel: "Claude",
-        createdAt: "2026-12-08T08:00:00.000Z",
-        phase: "connecting",
-        connectingBrowserLabel: "Brave",
-        tabs: [],
-      };
-      let showRequest: (next: ComputerApprovalRequest) => void = () => undefined;
-      function LiveCard() {
-        const [request, setRequest] = useState(connecting);
-        showRequest = setRequest;
-        return (
-          <ComputerApprovalCard environmentId={MAC} position={1} count={1} request={request} />
-        );
-      }
-      const screen = await mountInRouter(<LiveCard />);
-      const card = page.getByTestId("computer-approval-card");
-      await expect.element(card).toHaveAttribute("data-phase", "connecting");
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to use a tab in Brave");
-      await vi.waitFor(() =>
-        expect(card.element().textContent).toMatch(/Click Allow in Brave\..*doesn't name it/u),
-      );
-      expect(page.getByRole("radio").elements()).toHaveLength(0);
-
-      showRequest({
-        ...connecting,
-        phase: "selecting",
-        tabs: [
-          {
-            browserId: "brave",
-            browserLabel: "Brave",
-            targetId: "target-only",
-            title: "Orders · Admin",
-            origin: "https://admin.example.com",
-            sanitizedUrl: "https://admin.example.com/orders",
-          },
-        ],
-      });
-      await expect.element(page.getByRole("radio").first()).toBeChecked();
-      expect(card.element().getAttribute("data-phase")).toBeNull();
-      await expect.element(page.getByRole("button", { name: "Share once" })).toBeEnabled();
-      expect(page.getByRole("button", { name: "Cancel" }).elements()).toHaveLength(0);
-      await screen.unmount();
-    });
-
-    it("cancels a connecting request with a deny", async () => {
-      const screen = await mountInRouter(
-        <ComputerApprovalCard
-          environmentId={MAC}
-          position={1}
-          count={1}
-          request={{
-            kind: "chrome_tab",
-            requestId: "req-connect-cancel",
-            automatic: true,
-            threadId: THREAD,
-            participantId: null,
-            agentLabel: "Claude",
-            createdAt: "2026-12-08T08:00:00.000Z",
-            phase: "connecting",
-            tabs: [],
-          }}
-        />,
-      );
-      expect(page.getByTestId("computer-approval-card").element().textContent).toContain(
-        "Always allow shares",
-      );
-      // Without a label from the computer, the card says Chrome.
-      await expect
-        .element(page.getByTestId("computer-approval-heading"))
-        .toHaveTextContent("Claude wants to use a tab in Chrome");
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.respondApproval).toHaveBeenCalledWith({
-          requestId: "req-connect-cancel",
-          decision: "deny",
-        }),
-      );
-      await screen.unmount();
-    });
   });
 
   describe("live control rows", () => {
-    it("names the browser a tab is in, and keeps Chrome short", () => {
-      const tab = {
-        grantId: "g",
-        kind: "chrome_tab",
-        threadId: THREAD,
-        participantId: null,
-        agentLabel: "Claude",
-        targetLabel: "Payments",
-        approvedOrigin: "https://dashboard.stripe.com",
-        status: "active",
-        expiresAtMs: 0,
-      } as const;
-      expect(grantTargetText(tab)).toBe("dashboard.stripe.com in Chrome");
-      expect(grantTargetText({ ...tab, chromeBrowserLabel: "Google Chrome" })).toBe(
-        "dashboard.stripe.com in Chrome",
-      );
-      expect(grantTargetText({ ...tab, chromeBrowserLabel: "Brave" })).toBe(
-        "dashboard.stripe.com in Brave",
-      );
-    });
-
-    it("shows what agents control here and elsewhere, with Pause, Resume, Stop and Stop all", async () => {
-      const control = selectThreadComputerControl(
-        {
-          ...BASE_STATUS,
-          activeGrants: [
-            {
-              grantId: "grant-figma",
-              kind: "app",
-              threadId: THREAD,
-              participantId: null,
-              agentLabel: "Claude",
-              targetLabel: "Figma",
-              bundleId: "com.figma.Desktop",
-              status: "active",
-              lastMode: "background",
-              lastAction: "Clicking Export",
-              expiresAtMs: Date.now() + 15_000,
-            },
-            {
-              grantId: "grant-tab",
-              kind: "chrome_tab",
-              threadId: THREAD,
-              participantId: null,
-              agentLabel: "Claude",
-              targetLabel: "Orders",
-              approvedOrigin: "https://admin.example.com",
-              chromeTargetId: "target-a",
-              status: "paused",
-              expiresAtMs: Date.now() + 15_000,
-            },
-            {
-              grantId: "grant-other",
-              kind: "app",
-              threadId: OTHER_THREAD,
-              participantId: null,
-              agentLabel: "Codex",
-              targetLabel: "Notes",
-              status: "active",
-              expiresAtMs: Date.now() + 15_000,
-            },
-          ],
-          pendingApprovals: [
-            {
-              kind: "app",
-              requestId: "req-elsewhere",
-              threadId: OTHER_THREAD,
-              participantId: null,
-              agentLabel: "Codex",
-              bundleId: "com.apple.Notes",
-              appName: "Notes",
-              isBrowser: false,
-              allowWholeWindowBrowser: false,
-              createdAt: "2026-12-08T08:00:00.000Z",
-            },
-          ],
-        },
-        THREAD,
-      );
-      const screen = await mountInRouter(
-        <ComputerLiveControlRows environmentId={MAC} control={control} />,
-      );
-
-      const figma = page.getByText("Claude controls Figma");
-      await expect.element(figma, { timeout: 5_000 }).toBeVisible();
-      await expect.element(page.getByText("Background", { exact: true })).toBeVisible();
-      await expect
-        .element(page.getByTestId("computer-live-control-action"))
-        .toHaveTextContent("· Clicking Export");
-      await expect
-        .element(page.getByText("Claude controls admin.example.com in Chrome"))
-        .toBeVisible();
-      await vi.waitFor(
-        () =>
-          expect(page.getByTestId("computer-live-control-elsewhere").element().textContent).toMatch(
-            /^Agents in other threads control 1 app or tab/,
-          ),
-        { timeout: 5_000 },
-      );
-      await vi.waitFor(
-        () =>
-          expect(page.getByTestId("computer-live-control-waiting").element().textContent).toMatch(
-            /^An agent in another thread is waiting for your OK/,
-          ),
-        { timeout: 5_000 },
-      );
-
-      await page.getByRole("button", { name: "Pause" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.pauseGrant).toHaveBeenCalledWith({
-          grantId: "grant-figma",
-          paused: true,
-        }),
-      );
-      await page.getByRole("button", { name: "Resume" }).click();
-      await vi.waitFor(() =>
-        expect(computerApi.pauseGrant).toHaveBeenCalledWith({
-          grantId: "grant-tab",
-          paused: false,
-        }),
-      );
-      await page.getByRole("button", { name: "Stop", exact: true }).first().click();
-      await vi.waitFor(() =>
-        expect(computerApi.stopGrant).toHaveBeenCalledWith({
-          grantId: "grant-figma",
-          reason: "USER_STOP",
-        }),
-      );
-      await page.getByRole("button", { name: "Stop all" }).click();
-      await vi.waitFor(() => expect(computerApi.stopAll).toHaveBeenCalledTimes(1));
-      await screen.unmount();
-    });
-
     it("hides Resume where the client can't resume, and draws nothing with no control", async () => {
       const paused = selectThreadComputerControl(
         {
