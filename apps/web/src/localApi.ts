@@ -12,7 +12,6 @@ import {
   resetSavedEnvironmentRuntimeStoreForTests,
 } from "./environments/runtime";
 import { type WsRpcClient } from "./rpc/wsRpcClient";
-import { showContextMenuFallback } from "./contextMenuFallback";
 import {
   readBrowserClientSettings,
   readBrowserSavedEnvironmentRegistry,
@@ -25,6 +24,14 @@ import {
 } from "./clientPersistenceStorage";
 
 let cachedApi: LocalApi | undefined;
+
+/** The menu a browser gets. The desktop app has the system's own and never loads it. */
+const loadContextMenu = () => import("./contextMenuFallback");
+
+/** Fetches it ahead of the first right click or long press; never rejects. */
+export async function preloadContextMenu(): Promise<void> {
+  if (!window.desktopBridge) await loadContextMenu().catch(() => undefined);
+}
 
 function unavailableLocalBackendError(): Error {
   return new Error("Local backend API is unavailable before a backend is paired.");
@@ -87,6 +94,7 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
         if (window.desktopBridge) {
           return window.desktopBridge.showContextMenu(items, position) as Promise<T | null>;
         }
+        const { showContextMenuFallback } = await loadContextMenu();
         return showContextMenuFallback(items, position);
       },
     },

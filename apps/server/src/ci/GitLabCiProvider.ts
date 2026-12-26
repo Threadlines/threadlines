@@ -502,6 +502,7 @@ export const make = Effect.fn("makeGitLabCiProvider")(function* () {
     // Merge trains come with the merge request pipelines: GitLab has one name for both.
     events: { pullRequests: ["pull_request"], releases: ["release"] },
     logsPerStep: false,
+    history: { byTime: false, attempts: "uncounted", hasJobs: true },
 
     access: Effect.fn("GitLabCi.access")(function* (repository) {
       yield* checked("access", repository, []);

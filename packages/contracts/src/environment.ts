@@ -477,6 +477,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * and open a pull request's checks on the host as before.
    */
   ci: Schema.optionalKey(Schema.Boolean),
+  /** The CI page's Insights tab: `ci.insights` and `ci.insightJobs`. Older servers omit it. */
+  ciInsights: Schema.optionalKey(Schema.Boolean),
   /**
    * The server implements the Jujutsu (`jj`) VCS driver, repository detection,
    * checkpoints, workspaces, and optional `vcsKind`/`jj` status metadata.

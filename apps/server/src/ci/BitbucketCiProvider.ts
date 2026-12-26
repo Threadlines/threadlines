@@ -403,6 +403,7 @@ export const make = Effect.fn("makeBitbucketCiProvider")(function* () {
     // Bitbucket can list the pipelines under `pull-requests`, but others run for a pull request too.
     events: { pullRequests: [], releases: [] },
     logsPerStep: false,
+    history: { byTime: false, attempts: "counted", hasJobs: true },
 
     access: Effect.fn("BitbucketCi.access")(function* (repository) {
       const target = yield* checked("access", repository, []);

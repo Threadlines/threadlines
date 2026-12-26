@@ -90,6 +90,7 @@ export function CiRunPanel({
   justStarted,
   autoFocusTitle,
   change,
+  isChangePending,
   onSelectRun,
   onClose,
 }: {
@@ -102,6 +103,8 @@ export function CiRunPanel({
   readonly autoFocusTitle: boolean;
   /** What the run belongs to, when the list has it: its other runs are a press away. */
   readonly change: CiChange | null;
+  /** The list that may have it is still being read. */
+  readonly isChangePending: boolean;
   readonly onSelectRun: (runId: string) => void;
   readonly onClose: () => void;
 }) {
@@ -134,6 +137,12 @@ export function CiRunPanel({
           status={answer.data?.run.status ?? null}
           onSelect={onSelectRun}
         />
+      ) : isChangePending && answer.data && isPartOfChange(answer.data.run) ? (
+        // Keeps the place of the other runs above the title.
+        <div className="mb-3 flex h-6 items-center gap-3 pointer-coarse:h-7">
+          <Skeleton className="h-2.5 w-14 rounded-full" />
+          <Skeleton className="h-2.5 w-20 rounded-full" />
+        </div>
       ) : null}
       {answer.data ? (
         <CiRunBody
@@ -166,6 +175,9 @@ export function CiRunPanel({
     </CiPanelFrame>
   );
 }
+
+/** Whether a run usually has others beside it, as a pull request's checks do. */
+const isPartOfChange = ({ kind }: CiRun) => kind === "pull-request" || kind === "merge-queue";
 
 /** The runs of one change side by side, and the ones newer runs replaced on request. */
 function CiRunSwitcher({

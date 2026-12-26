@@ -179,6 +179,52 @@ describe("GitHubCiProvider", () => {
     }).pipe(Effect.provide(github.provide));
   });
 
+  it.effect("asks for the runs of one stretch of time, and for the jobs of one attempt", () => {
+    const github = fakeGitHub(({ path }) =>
+      path.includes("/actions/workflows")
+        ? WORKFLOWS
+        : path.includes("/jobs")
+          ? JSON.stringify({
+              total: 1,
+              jobs: [
+                {
+                  id: 1,
+                  name: "Build",
+                  status: "completed",
+                  conclusion: "failure",
+                  created_at: "2026-12-23T10:00:00Z",
+                  started_at: "2026-12-23T10:00:07Z",
+                  completed_at: "2026-12-23T10:03:00Z",
+                  steps: [],
+                },
+              ],
+            })
+          : JSON.stringify({ total: 250, runs: [run({})] }),
+    );
+    return Effect.gen(function* () {
+      const provider = (yield* CiProviderRegistry).get("github")!;
+      const listed = yield* provider.listRuns(REPOSITORY, ACCESS, {
+        page: 1,
+        perPage: 100,
+        createdSince: "2026-12-22T00:00:00Z",
+        createdUntil: "2026-12-23T00:00:00Z",
+      });
+      expect(listed.total).toBe(250);
+      const [job] = yield* provider.listJobs(REPOSITORY, "51", { attempt: 2, brief: true });
+      expect(job).toMatchObject({
+        queuedAt: "2026-12-23T10:00:00Z",
+        startedAt: "2026-12-23T10:00:07Z",
+      });
+      const paths = github.calls.map(({ path }) => decodeURIComponent(path));
+      expect(paths).toContainEqual(
+        expect.stringContaining("created=2026-12-22T00:00:00Z..2026-12-23T00:00:00Z"),
+      );
+      expect(paths).toContainEqual(expect.stringContaining("/actions/runs/51/attempts/2/jobs?"));
+      // Why a job never started is one more request for each.
+      expect(paths.filter((path) => path.includes("/annotations"))).toEqual([]);
+    }).pipe(Effect.provide(github.provide));
+  });
+
   it.effect("offers only workflows that can be started, with the choices from their file", () => {
     const release = `
 name: Desktop Release

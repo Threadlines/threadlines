@@ -65,6 +65,8 @@ export interface CiRunsQuery {
    * A host that can't filter by it stops at the first older run (`sinceCreated`).
    */
   readonly createdSince?: string;
+  /** Only runs created at or before this ISO time. Only a host with `history.byTime` knows it. */
+  readonly createdUntil?: string;
   /** Starts at 1. */
   readonly page: number;
   readonly perPage: number;
@@ -74,6 +76,8 @@ export interface CiRunsPage {
   /** Newest created first. `progress` and `failure` are never set here. */
   readonly runs: ReadonlyArray<CiRun>;
   readonly hasMore: boolean;
+  /** How many runs match in all, on a host with `history.byTime`. */
+  readonly total?: number;
 }
 
 /** A finished job's log, or its last part when it is very long. */
@@ -93,6 +97,13 @@ export interface CiLogQuery {
   readonly stepNumber?: number;
 }
 
+export interface CiJobsOptions {
+  /** Just this attempt's own jobs, where `history.attempts` is `readable`. */
+  readonly attempt?: number;
+  /** Leaves out what takes a further request for each job, such as why one never started. */
+  readonly brief?: boolean;
+}
+
 type Call<A> = Effect.Effect<A, CiProviderError>;
 
 export interface CiProviderShape {
@@ -107,6 +118,15 @@ export interface CiProviderShape {
   };
   /** The host keeps a log for each step rather than one for the job. */
   readonly logsPerStep: boolean;
+  /** What the Insights tab can be told of the past. */
+  readonly history: {
+    /** Lists the runs created between two times, and says how many there are. */
+    readonly byTime: boolean;
+    /** Whether a run's `attempt` counts its re-runs, and whether an earlier one's jobs can be read. */
+    readonly attempts: "uncounted" | "counted" | "readable";
+    /** A run's jobs are read all at once, not with a request for each. */
+    readonly hasJobs: boolean;
+  };
   readonly access: (repository: CiProviderRepository) => Call<CiAccess>;
   readonly listRuns: (
     repository: CiProviderRepository,
@@ -122,6 +142,7 @@ export interface CiProviderShape {
   readonly listJobs: (
     repository: CiProviderRepository,
     runId: string,
+    options?: CiJobsOptions,
   ) => Call<ReadonlyArray<CiJob>>;
   /** Fails with `log-not-ready` until the job has finished. */
   readonly jobLog: (repository: CiProviderRepository, query: CiLogQuery) => Call<CiRawLog>;

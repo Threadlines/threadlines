@@ -23,12 +23,15 @@ export function pageTabId(panelId: string, label: string): string {
 
 export function PageTabButton({
   label,
+  narrowLabel,
   count,
   active,
   panelId,
   onClick,
 }: {
   label: string;
+  /** Takes the label's place where the strip's `@container` is under 22rem wide. */
+  narrowLabel?: string;
   /** Shown after the label in mono; omit when the number is not known up front. */
   count?: number;
   active: boolean;
@@ -54,7 +57,14 @@ export function PageTabButton({
       onClick={onClick}
       onKeyDown={moveBetweenTabs}
     >
-      {label}
+      {narrowLabel === undefined ? (
+        label
+      ) : (
+        <>
+          <span className="@max-[22rem]:hidden">{label}</span>
+          <span className="@min-[22rem]:hidden">{narrowLabel}</span>
+        </>
+      )}
       {count === undefined ? null : (
         <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{count}</span>
       )}

@@ -58,6 +58,8 @@ const HISTORY_INTERVAL_MS = 15 * 60_000;
 const HISTORY_LIVE_INTERVAL_MS = 2 * 60_000;
 /** How many lines of a step's log are asked for at once. */
 const LOG_LINES = Math.min(200, CI_LOG_MAX_LINES);
+/** Kept long enough that coming back to the page shows its rows at once. */
+const RUNS_GC_TIME_MS = 30 * 60_000;
 /** Short, so a branch pushed just now is there when the list opens. */
 const REFS_STALE_TIME_MS = 10_000;
 
@@ -174,6 +176,8 @@ export interface CiRepositoriesSnapshot {
   readonly failures: readonly CiEnvironmentFailure[];
   /** No computer has answered yet and one still may. */
   readonly isPending: boolean;
+  /** Some computer's first answer is still to come, so there may be more of them. */
+  readonly isReading: boolean;
   readonly retry: () => void;
 }
 
@@ -207,6 +211,7 @@ export function useCiRepositories(): CiRepositoriesSnapshot {
     isPending:
       results.some((result) => result.isPending) &&
       !results.some((result) => (result.data?.repositories.length ?? 0) > 0),
+    isReading: results.some((result) => result.isLoading),
     retry: () => {
       for (const result of results) if (result.isError) void result.refetch();
     },
@@ -306,6 +311,7 @@ export function ciRunsQueryOptions(input: {
     enabled: input.enabled,
     retry: false,
     staleTime: isOverview ? OVERVIEW_INTERVAL_MS : READ_STALE_TIME_MS,
+    gcTime: RUNS_GC_TIME_MS,
     // What is known already stays up: the shorter list while an older page
     // loads, and the All tab's own rows on the way to another tab.
     placeholderData: () => {
