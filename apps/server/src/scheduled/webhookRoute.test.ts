@@ -102,6 +102,10 @@ it.layer(NodeServices.layer)("event tasks' local address", (it) => {
         }
         assert.deepEqual(new Set(statuses), new Set([202, 429]));
         assert.equal(statuses.at(-1), 429);
-      }).pipe(Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }))),
+      }).pipe(
+        Effect.provide(
+          NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+        ),
+      ),
   );
 });

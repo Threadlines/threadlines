@@ -123,6 +123,43 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Whether `/proc/<pid>/stat` shows a process that has ended and only waits for
+ * its parent to reap it. A main thread that ended before the other threads
+ * looks the same apart from the thread count. The name in the parentheses can
+ * hold anything, so this reads from the last one.
+ */
+export function hasEndedStat(stat: string): boolean {
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return /^[ZXx]$/u.test(fields[0]!) && Number(fields[17]) <= 1;
+}
+
+/**
+ * Whether any of these processes still runs, and so may be using a folder. One
+ * that has ended keeps answering signals until its parent reaps it, so this
+ * reads its state too. One whose state can't be read counts as running for as
+ * long as it answers.
+ */
+async function isAnyStillRunning(pids: ReadonlyArray<number>): Promise<boolean> {
+  const alive = pids.filter(isPidAlive);
+  if (alive.length === 0) return false;
+  if (process.platform === "linux") {
+    for (const pid of alive) {
+      const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+      if (stat === null ? isPidAlive(pid) : !hasEndedStat(stat)) return true;
+    }
+    return false;
+  }
+  const listed = await run("ps", ["-o", "pid=,stat=", "-p", alive.join(",")]);
+  const ended = new Set(
+    (listed ?? "").split("\n").flatMap((line) => {
+      const [pid, state] = line.trim().split(/\s+/u);
+      return state?.startsWith("Z") ? [Number(pid)] : [];
+    }),
+  );
+  return alive.some((pid) => !ended.has(pid) && isPidAlive(pid));
+}
+
 export interface StrictProcessCwdsResult {
   /** False when one or more live PIDs could not be inspected on this POSIX host. */
   readonly complete: boolean;
@@ -146,20 +183,18 @@ export async function readProcessCwdsStrict(
   }
   if (process.platform === "linux") {
     const cwds = new Map<number, string>();
-    let complete = true;
+    const unread: Array<number> = [];
     await Promise.all(
       uniquePids.map(async (pid) => {
         try {
           const target = await NodeFs.readlink(`/proc/${pid}/cwd`);
           cwds.set(pid, target);
         } catch {
-          if (isPidAlive(pid)) {
-            complete = false;
-          }
+          unread.push(pid);
         }
       }),
     );
-    return { complete, cwds };
+    return { complete: !(await isAnyStillRunning(unread)), cwds };
   }
   return new Promise((resolve) => {
     execFile(
@@ -173,14 +208,8 @@ export async function readProcessCwdsStrict(
           return;
         }
         const cwds = parseLsofCwds(stdout);
-        let complete = true;
-        for (const pid of uniquePids) {
-          if (!cwds.has(pid) && isPidAlive(pid)) {
-            complete = false;
-            break;
-          }
-        }
-        resolve({ complete, cwds });
+        const unread = uniquePids.filter((pid) => !cwds.has(pid));
+        resolve(isAnyStillRunning(unread).then((running) => ({ complete: !running, cwds })));
       },
     );
   });
@@ -225,7 +254,7 @@ async function isLinuxProcessWithoutProject(
   const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
   // Ended and not reaped yet, or the systemd that runs this user's services. It
   // may set wake-up alarms, and Linux hides it from programs that may not.
-  return stat === null || /\) [ZXx] /u.test(stat) || /^\d+ \(systemd\) \S 1 /u.test(stat);
+  return stat === null || hasEndedStat(stat) || /^\d+ \(systemd\) \S 1 /u.test(stat);
 }
 
 // Escaped, because the session prints in the PC's old code page, which has no
@@ -340,12 +369,8 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
     const [pid, state] = line.trim().split(/\s+/u);
     return pid && state && !state.startsWith("Z") ? [Number(pid)] : [];
   });
-  const complete =
-    rows.length > 0 &&
-    cwds.size > 0 &&
-    rows.every(
-      (pid) => cwds.has(pid) || ownGit.has(pid) || pid === process.pid || !isPidAlive(pid),
-    );
+  const unread = rows.filter((pid) => !cwds.has(pid) && !ownGit.has(pid) && pid !== process.pid);
+  const complete = rows.length > 0 && cwds.size > 0 && !(await isAnyStillRunning(unread));
   return { complete, cwds };
 }
 

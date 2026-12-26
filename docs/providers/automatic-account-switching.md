@@ -106,10 +106,16 @@ started the move, stays with the provider the thread went back to. **Continue at
 independent.
 
 If background work is still running when the limit stops the turn, the switch waits for it,
-because changing accounts would end that work. The thread switches when the work ends. It stays
-where it is if you press Stop, close the notice, move or archive the thread, or turn **Continue
-at reset** on or off before then, or if the reset time in the notice comes first. With **Continue
-at reset** off, a request from another thread fails right away instead of waiting for that work.
+because changing accounts would end that work. The notice above the message box says so. The
+thread switches when the work ends. Pressing Stop or **Cancel automatic switch**, or moving or
+archiving the thread before then, cancels the switch. The thread also stays on its current account
+if the limit resets first. With **Continue at reset** off, a request from another thread fails
+right away instead of waiting for that work.
+
+**Cancel automatic switch** leaves the background work running and **Continue at reset** as it
+was. If another account of the same agent has room, the notice then offers to move the thread
+there right away. Moving by hand ends the background work, so do it when that work never ends by
+itself, such as a dev server.
 
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the

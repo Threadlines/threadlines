@@ -13,6 +13,7 @@ import {
   ThreadId,
   type TurnId,
 } from "@threadlines/contracts";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -29,6 +30,12 @@ export const mockAgentPath = path.join(
   "../../../scripts/antigravity-mock-agent.ts",
 );
 export const isWindows = process.platform === "win32";
+export const TEST_SETTLE_MS = 200;
+export const TEST_BEYOND_SETTLE_MS = 500;
+export const TEST_CANCEL_DEADLINE_MS = 800;
+export const TEST_STOP_CHECK_MS = 100;
+export const TEST_OUTCOME_WATCH_MS = 250;
+const mockCompileCacheDir = path.join(os.tmpdir(), "threadlines-agy-mock-compile-cache");
 
 /** An `agy` stand-in playing `scenario`: the mock behind a wrapper the descriptor launches. */
 export async function makeAgyMock(scenario: string, options?: { readonly agentVersion?: string }) {
@@ -44,8 +51,8 @@ export async function makeAgyMock(scenario: string, options?: { readonly agentVe
   await writeFile(
     wrapper,
     isWindows
-      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\n${versionLineWin}"${process.execPath}" "${mockAgentPath}" %*\r\n`
-      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\n${versionLineUnix}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
+      ? `@echo off\r\nset "AGYMOCK_SCENARIO=${scenario}"\r\nset "AGYMOCK_LOG=${log}"\r\nset "AGYMOCK_SETTLE_MS=${TEST_SETTLE_MS}"\r\nset "NODE_COMPILE_CACHE=${mockCompileCacheDir}"\r\n${versionLineWin}"${process.execPath}" "${mockAgentPath}" %*\r\n`
+      : `#!/bin/sh\nexport AGYMOCK_SCENARIO=${JSON.stringify(scenario)}\nexport AGYMOCK_LOG=${JSON.stringify(log)}\nexport AGYMOCK_SETTLE_MS=${JSON.stringify(String(TEST_SETTLE_MS))}\nexport NODE_COMPILE_CACHE=${JSON.stringify(mockCompileCacheDir)}\n${versionLineUnix}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockAgentPath)} "$@"\n`,
     "utf8",
   );
   await chmod(wrapper, 0o755);
@@ -99,16 +106,27 @@ export const startAgy = (
       releases: undefined,
       signIn: { method: "oauth-personal", project: "", location: "", key: "" },
     });
+    const fastTurnMachineDescriptor: AgyDescriptor = baseDescriptor.turnMachine
+      ? {
+          ...baseDescriptor,
+          turnMachine: {
+            ...baseDescriptor.turnMachine,
+            settleLimit: Duration.millis(TEST_SETTLE_MS),
+            cancelDeadline: Duration.millis(TEST_CANCEL_DEADLINE_MS),
+            stopCheckInterval: Duration.millis(TEST_STOP_CHECK_MS),
+          },
+        }
+      : baseDescriptor;
     // `AntigravityAcpSupport` intentionally spawns shell-less (`shell: false`),
     // which rejects `.cmd` wrappers on Windows (Node EINVAL). Run the mock via
     // `process.execPath` directly on Windows while keeping the descriptor's own
     // args, env, and `shell: false`.
     const base: AgyDescriptor = isWindows
       ? {
-          ...baseDescriptor,
+          ...fastTurnMachineDescriptor,
           spawn: (settings, cwd, environment, launch) =>
             Effect.gen(function* () {
-              const planned = baseDescriptor.spawn(settings, cwd, environment, launch);
+              const planned = fastTurnMachineDescriptor.spawn(settings, cwd, environment, launch);
               const resolved = Effect.isEffect(planned) ? yield* planned : planned;
               return {
                 ...resolved,
@@ -118,6 +136,8 @@ export const startAgy = (
                   ...resolved.env,
                   AGYMOCK_SCENARIO: scenario,
                   AGYMOCK_LOG: mock.log,
+                  AGYMOCK_SETTLE_MS: String(TEST_SETTLE_MS),
+                  NODE_COMPILE_CACHE: mockCompileCacheDir,
                   ...(startOverrides?.agentVersion
                     ? { AGYMOCK_VERSION: startOverrides.agentVersion }
                     : {}),
@@ -125,7 +145,7 @@ export const startAgy = (
               };
             }),
         }
-      : baseDescriptor;
+      : fastTurnMachineDescriptor;
     const descriptor = adjust ? adjust(base) : base;
     const usage: Array<UsageLedgerEntry> = [];
     const events: Array<ProviderRuntimeEvent> = [];

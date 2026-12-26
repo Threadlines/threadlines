@@ -367,6 +367,25 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toMatchObject({ label: "Continues at reset", checkBackAt: "2026-03-09T19:21:00.000Z" });
+    // Another account takes over once the thread's own work ends. A dev server may never end.
+    const heldBehind = (awaitedBackgroundTaskCount: number) =>
+      resolveThreadStatusPill({
+        thread: {
+          ...limited,
+          session: {
+            ...limited.session,
+            lastErrorUsageLimit: {
+              window: "session",
+              resetsAt: "2026-03-09T19:20:00.000Z",
+              switchAfterWork: true,
+            },
+            pendingBackgroundTaskCount: 1,
+            awaitedBackgroundTaskCount,
+          },
+        },
+      });
+    expect(heldBehind(1)).toMatchObject({ label: "Waiting" });
+    expect(heldBehind(0)).toMatchObject({ label: "Failed" });
     const switchingThread = {
       ...limited,
       latestUserMessageAt: "2026-03-09T10:00:00.000Z",

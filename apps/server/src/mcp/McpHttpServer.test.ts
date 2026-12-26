@@ -273,7 +273,9 @@ const serve = <A, E>(routes: Layer.Layer<A, E, HttpRouter.HttpRouter>) =>
     return `http://127.0.0.1:${(server.address as NetAddress.InetAddress).port}`;
   });
 
-const onLoopback = Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }));
+const onLoopback = Effect.provide(
+  NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+);
 
 const post = (url: string, token: string, body: unknown, session?: string, signal?: AbortSignal) =>
   fetch(url, {

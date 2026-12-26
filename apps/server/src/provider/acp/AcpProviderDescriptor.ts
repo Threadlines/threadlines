@@ -359,6 +359,26 @@ export interface AcpTurnMachineOptions {
    * closing `usage_update` never comes (default 2 minutes).
    */
   readonly replyQuietLimit?: Duration.Duration;
+  /**
+   * How long a held turn waits after the agent's last output once nothing
+   * holds it (default 2 seconds). Configurable for fast deterministic tests.
+   */
+  readonly settleLimit?: Duration.Duration;
+  /**
+   * How long an unanswered `session/cancel` waits before recycling the agent
+   * process (default 15 seconds). Configurable for fast tests.
+   */
+  readonly cancelDeadline?: Duration.Duration;
+  /**
+   * How often Stop polls subagent records while waiting for a held turn to
+   * unwind (default 1 second). Configurable for fast tests.
+   */
+  readonly stopCheckInterval?: Duration.Duration;
+  /**
+   * How long reading a prompt's log baseline (`outcome.watch`) may hold back
+   * dispatch before proceeding without one (default 2 seconds).
+   */
+  readonly outcomeWatchTimeout?: Duration.Duration;
   /** How a prompt really ended, where the agent's answer can hide a failure. */
   readonly outcome?: AcpPromptOutcome;
 }

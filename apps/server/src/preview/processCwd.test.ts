@@ -1,13 +1,28 @@
+// @effect-diagnostics nodeBuiltinImport:off - starts a real process to read
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+
 import { describe, expect, it } from "vite-plus/test";
 
 import { findWindowsDeviceToolProcessIdsFromJson } from "./deviceToolPorts.ts";
 import {
+  hasEndedStat,
   isOwnGitStat,
   parseLsofCwds,
   parseLsofOwnGit,
   parseWindowsPrograms,
   rankLocalServers,
+  readProcessCwdsStrict,
 } from "./processCwd.ts";
+
+/** False for a process of another user, whose folder is hidden from this one. */
+function canSignal(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
 
 describe("parseLsofCwds", () => {
   it("parses cwd entries per pid and ignores non-cwd descriptors", () => {
@@ -29,6 +44,41 @@ describe("parseLsofCwds", () => {
       ]),
     );
   });
+});
+
+describe.skipIf(process.platform === "win32")("readProcessCwdsStrict", () => {
+  it("does not wait on a process that has ended but was never reaped", async () => {
+    // The shell becomes a `sleep`, which never reaps the child it inherits.
+    const parent = spawn("/bin/sh", ["-c", "sleep 0.2 & echo $!; exec sleep 60"], {
+      cwd: "/",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      const [printed] = await once(parent.stdout, "data");
+      const ended = Number(String(printed).trim());
+      await expect
+        .poll(() => readProcessCwdsStrict([parent.pid!, ended]), { timeout: 10_000 })
+        .toEqual({ complete: true, cwds: new Map([[parent.pid!, "/"]]) });
+      // Still there to answer, so it was left out for having ended.
+      expect(process.kill(ended, 0)).toBe(true);
+    } finally {
+      parent.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(canSignal(1))("is incomplete for a running process it can't read", async () => {
+    expect((await readProcessCwdsStrict([process.pid, 1])).complete).toBe(false);
+  });
+});
+
+it("tells an ended Linux process from a running one", () => {
+  const stat = (name: string, state: string, threads: number) =>
+    `42 (${name}) ${state} 7 42 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 ${threads} 0 99 0 0\n`;
+  expect(hasEndedStat(stat("git", "Z", 1))).toBe(true);
+  expect(hasEndedStat(stat("git", "S", 1))).toBe(false);
+  expect(hasEndedStat(stat("a) Z b", "S", 1))).toBe(false);
+  // Its main thread is gone, but others still work.
+  expect(hasEndedStat(stat("worker", "Z", 3))).toBe(false);
 });
 
 it("tells the server's own git from everyone else's", () => {

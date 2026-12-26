@@ -203,6 +203,7 @@ describe("startProviderReviewForThread", () => {
       cwd: "/tmp/review-project",
       modelSelection: MODEL_SELECTION,
       runtimeMode: "full-access",
+      suggestionReady: expect.anything(),
     });
     expect(threadShell?.session).toMatchObject({
       status: "running",

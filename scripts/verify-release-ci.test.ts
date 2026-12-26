@@ -235,8 +235,14 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   // Releases and reused PR results look jobs up by name, so the required names
   // must be exactly the ones the matrices produce.
   const { suite, include } = jobs.windows_test.strategy.matrix;
-  // An include row for a retired suite would schedule it as an extra job.
-  for (const row of include) assert.include(suite, row.suite);
+  // An extra include row would add a job. A missing one would install the
+  // whole workspace for a server suite. Desktop writes the full Windows cache.
+  assert.sameDeepMembers(include, [
+    { suite: "native", scope: "desktop" },
+    ...suite
+      .filter((name) => windowsServerFiles(name).length > 0)
+      .map((name) => ({ suite: name, scope: "server" })),
+  ]);
   assert.sameMembers(suite, [...WINDOWS_CI_SUITES]);
   const shardNames = ({ name, strategy: { matrix } }: ShardJob) =>
     matrix.shard.map((shard) =>

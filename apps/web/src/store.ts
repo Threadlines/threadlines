@@ -1397,6 +1397,7 @@ function threadSessionsEqual(
     left.lastErrorUsageLimit?.window === right.lastErrorUsageLimit?.window &&
     left.lastErrorUsageLimit?.resetsAt === right.lastErrorUsageLimit?.resetsAt &&
     left.lastErrorUsageLimit?.pendingSwitch === right.lastErrorUsageLimit?.pendingSwitch &&
+    left.lastErrorUsageLimit?.switchAfterWork === right.lastErrorUsageLimit?.switchAfterWork &&
     left.continueAtReset?.resetsAt === right.continueAtReset?.resetsAt &&
     left.continueAtReset?.at === right.continueAtReset?.at &&
     left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&

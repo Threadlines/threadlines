@@ -108,6 +108,10 @@ a browser or set an environment variable to enable an optional test. A cached
 run can replay a skip or omit the variable. Use `--no-cache` to check a flaky
 test too.
 
+When memory is tight, set `THREADLINES_BROWSER_LOW_MEMORY=1` for local browser
+tests. This uses one tab and up to two React Compiler workers. Startup takes
+longer. Set `THREADLINES_TEST_WORKERS` to override the tab count.
+
 ### On Windows
 
 - Clone outside folders that OneDrive syncs, which by default includes Desktop

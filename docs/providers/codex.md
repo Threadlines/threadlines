@@ -119,15 +119,17 @@ words with a button to the page. It needs Codex 0.169 or later.
 
 ## Suggested Next Message
 
-After Codex replies to a message you sent, the message box shows a suggestion of what you might
-send next, in gray. Tab takes it (`Use` on a phone), Escape hides it.
+When a Codex reply is waiting for you, the message box shows a suggestion of what you might send
+next, in gray. Tab takes it (`Use` on a phone), Escape hides it.
 
 Codex doesn't make these itself, so Threadlines asks it for one: a single extra answer from a
 hidden copy of the chat (Codex's experimental `thread/sample`, Codex 0.167 or later). It reuses the
 chat's cached context, so most of it is cheap cached input, but it does count toward your Codex
 usage. Threadlines only asks:
 
-- after a turn you started from the app, not one a task, another thread or another agent started
+- after a reply that waits for you, whoever started the turn: your message, a review you ran, a
+  scheduled task or a pull request fix. It doesn't ask when the reply goes back to another thread or
+  agent, or when a scheduled run has nothing to report
 - while no usage limit is 100% used
 - while `Codex suggestions` in `Settings -> Threads` is on (it is by default)
 
