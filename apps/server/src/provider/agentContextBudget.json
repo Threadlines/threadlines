@@ -19,7 +19,7 @@
     "show_page"
   ],
   "upFrontToolDefinitionBytes": 10652,
-  "onDemandToolDefinitionBytes": 29800,
+  "onDemandToolDefinitionBytes": 29780,
   "deviceToolDefinitionBytes": 4990,
   "computerUpFrontTools": [
     "chrome_connect",
