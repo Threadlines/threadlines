@@ -2292,7 +2292,7 @@ describe("ChatMarkdown code block commands", () => {
     dialect: "posix",
     cwdLabel: "~/repo",
     runs,
-    startRun: vi.fn(),
+    startRun: vi.fn(async () => undefined),
     sendOutput: vi.fn(),
     setRequestDismissed: vi.fn(),
     showTerminal: vi.fn(),

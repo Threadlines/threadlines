@@ -297,11 +297,8 @@ export function useCommandRunActions(input: {
 
   const insertingRef = useRef(new Set<string>());
   const startRun = useCallback<CommandRunActions["startRun"]>(
-    (run) => {
-      if (run.mode === "run") {
-        void beginRun(run, null);
-        return;
-      }
+    async (run) => {
+      if (run.mode === "run") return beginRun(run, null);
       // A second tap before the server has answered is the same request.
       const key = JSON.stringify([run.source, run.command]);
       const inserting = insertingRef.current;
@@ -309,9 +306,11 @@ export function useCommandRunActions(input: {
       inserting.add(key);
       // The shell has to know its width before the command is typed into it:
       // told after, it draws a wrapped line a second time below the first.
-      void measuredCols(measureTerminalCols)
-        .then((cols) => beginRun(run, cols))
-        .finally(() => inserting.delete(key));
+      try {
+        await beginRun(run, await measuredCols(measureTerminalCols));
+      } finally {
+        inserting.delete(key);
+      }
     },
     [beginRun, measureTerminalCols],
   );

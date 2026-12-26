@@ -6,7 +6,7 @@
  * output stream while it is mounted, and lazy-loads the xterm machinery.
  */
 import type { ResolvedKeybindingsConfig, ScopedThreadRef } from "@threadlines/contracts";
-import { lazy, memo, Suspense, useCallback, useMemo, useState } from "react";
+import { lazy, memo, useCallback, useMemo, useState } from "react";
 
 import { readEnvironmentApi } from "../../environmentApi";
 import { useSettings } from "../../hooks/useSettings";
@@ -20,6 +20,7 @@ import {
 } from "../../terminalStateStore";
 import { dropTerminalBuffer, useTerminalThreadStream } from "../../terminalStreams";
 import type { TerminalLaunch } from "../ThreadTerminalDrawer";
+import { TerminalCodeBoundary } from "./TerminalCodeBoundary";
 
 // Lazy so @xterm/xterm (and the drawer's terminal machinery) stays out of
 // the entry chunk; it only loads once a terminal is shown.
@@ -197,7 +198,12 @@ export const ManagedTerminalDrawer = memo(function ManagedTerminalDrawer({
         visible && layout === "page" && "flex min-h-0 flex-1 flex-col",
       )}
     >
-      <Suspense fallback={null}>
+      <TerminalCodeBoundary
+        layout={layout}
+        height={terminalState.terminalHeight}
+        hideLabel={hideShortcutLabel ? `Hide terminal (${hideShortcutLabel})` : "Hide terminal"}
+        onHide={onHideTerminal}
+      >
         <ThreadTerminalDrawer
           threadRef={threadRef}
           threadId={threadId}
@@ -240,7 +246,7 @@ export const ManagedTerminalDrawer = memo(function ManagedTerminalDrawer({
           onHeightChange={setTerminalHeight}
           onAddTerminalContext={onAddTerminalContext === null ? null : handleAddTerminalContext}
         />
-      </Suspense>
+      </TerminalCodeBoundary>
     </div>
   );
 });

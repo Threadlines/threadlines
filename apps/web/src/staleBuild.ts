@@ -9,9 +9,10 @@
  * build.
  *
  * Retrying the import cannot help (browsers remember a failed module), but a
- * reload fetches the current page and its files. The root error screen asks
- * {@link resolveStaleBuildRecovery} what to do: reload on its own, wait until
- * the app can be reached again, or leave the reload to the user.
+ * reload fetches the current page and its files. (Safari would remember the
+ * failure across reloads too; a script in index.html clears that.) The root
+ * error screen asks {@link resolveStaleBuildRecovery} what to do: reload on its
+ * own, wait until the app can be reached again, or leave the reload to the user.
  */
 
 /** How browsers and Vite word an import whose file is gone or isn't code. */

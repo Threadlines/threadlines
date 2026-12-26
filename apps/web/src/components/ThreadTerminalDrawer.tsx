@@ -24,7 +24,6 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -34,7 +33,7 @@ import {
 } from "react";
 import { Button } from "~/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "~/components/ui/tooltip";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
@@ -51,7 +50,14 @@ import {
   followTerminalTheme,
   TERMINAL_VIEWPORT_PADDING_CLASS,
 } from "./terminal/xtermSurface";
+import {
+  clampDrawerHeight,
+  maxDrawerHeight,
+  MIN_DRAWER_HEIGHT,
+  minDrawerHeight,
+} from "./terminal/drawerHeight";
 import { TerminalFindBar } from "./terminal/TerminalFindBar";
+import { TerminalHeaderIconButton } from "./terminal/TerminalHeaderIconButton";
 import { TerminalNotice } from "./terminal/TerminalNotice";
 import { TerminalPortNotice } from "./terminal/TerminalPortNotice";
 import { controlCodeFor, TerminalKeyRow } from "./terminal/TerminalKeyRow";
@@ -78,7 +84,6 @@ import {
   terminalNavigationShortcutData,
 } from "../keybindings";
 import {
-  DEFAULT_THREAD_TERMINAL_HEIGHT,
   DEFAULT_THREAD_TERMINAL_ID,
   MAX_TERMINALS_PER_GROUP,
   type ThreadTerminalGroup,
@@ -98,13 +103,6 @@ import {
   type TerminalThreadStreamState,
 } from "../terminalStreams";
 
-const MIN_DRAWER_HEIGHT = DEFAULT_THREAD_TERMINAL_HEIGHT;
-const MAX_DRAWER_HEIGHT_RATIO = 0.75;
-// Below this viewport width (Tailwind `sm`) the drawer floors at a viewport
-// fraction instead: the desktop pixel minimum leaves a few terminal rows on a
-// phone, and the on-screen keyboard would claim most of those.
-const NARROW_VIEWPORT_WIDTH = 640;
-const NARROW_MIN_DRAWER_HEIGHT_RATIO = 0.4;
 const MULTI_CLICK_SELECTION_ACTION_DELAY_MS = 260;
 const TERMINAL_SELECTION_ACTION_POPOVER_WIDTH_PX = 148;
 /** The popover with Copy alone (no chat to add the selection to). */
@@ -122,27 +120,6 @@ const DRAWER_KEYBOARD_RESIZE_STEP_PX = 24;
 const STREAM_READY_FALLBACK_MS = 1_500;
 /** Debounce backend PTY resize RPCs during drag-resize so ConPTY doesn't reflow every frame. */
 const TERMINAL_RESIZE_RPC_DEBOUNCE_MS = 80;
-
-function maxDrawerHeight(): number {
-  if (typeof window === "undefined") return DEFAULT_THREAD_TERMINAL_HEIGHT;
-  return Math.max(MIN_DRAWER_HEIGHT, Math.floor(window.innerHeight * MAX_DRAWER_HEIGHT_RATIO));
-}
-
-function minDrawerHeight(): number {
-  if (typeof window === "undefined" || window.innerWidth >= NARROW_VIEWPORT_WIDTH) {
-    return MIN_DRAWER_HEIGHT;
-  }
-  return Math.max(
-    MIN_DRAWER_HEIGHT,
-    Math.floor(window.innerHeight * NARROW_MIN_DRAWER_HEIGHT_RATIO),
-  );
-}
-
-function clampDrawerHeight(height: number): number {
-  const safeHeight = Number.isFinite(height) ? height : DEFAULT_THREAD_TERMINAL_HEIGHT;
-  const maxHeight = maxDrawerHeight();
-  return Math.min(Math.max(Math.round(safeHeight), minDrawerHeight()), maxHeight);
-}
 
 function writeSystemMessage(terminal: Terminal, message: string): void {
   terminal.write(`\r\n[terminal] ${message}\r\n`);
@@ -1511,33 +1488,6 @@ function withShortcut(label: string, shortcut: string | undefined): string {
   return shortcut ? `${label} (${shortcut})` : label;
 }
 
-/** A plain icon button in the drawer's header, named by its tooltip. */
-function HeaderIconButton({
-  label,
-  disabled = false,
-  onClick,
-  children,
-}: {
-  label: string;
-  disabled?: boolean;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <TooltipWrapper delay={0} side="bottom" tooltip={label}>
-      <button
-        type="button"
-        aria-label={label}
-        disabled={disabled}
-        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-ring disabled:pointer-events-none disabled:opacity-40 pointer-coarse:size-8"
-        onClick={onClick}
-      >
-        {children}
-      </button>
-    </TooltipWrapper>
-  );
-}
-
 export default function ThreadTerminalDrawer({
   threadRef,
   threadId,
@@ -1936,19 +1886,19 @@ export default function ThreadTerminalDrawer({
           newLabel={newTerminalActionLabel}
         />
         <div className="flex shrink-0 items-center gap-0.5 pb-1">
-          <HeaderIconButton
+          <TerminalHeaderIconButton
             label={findTerminalActionLabel}
             onClick={() => setFindTerminalId(resolvedActiveTerminalId)}
           >
             <Search className="size-3.5" aria-hidden="true" />
-          </HeaderIconButton>
-          <HeaderIconButton
+          </TerminalHeaderIconButton>
+          <TerminalHeaderIconButton
             label={splitTerminalActionLabel}
             disabled={hasReachedSplitLimit}
             onClick={onSplitTerminalAction}
           >
             <SquareSplitHorizontal className="size-3.5" aria-hidden="true" />
-          </HeaderIconButton>
+          </TerminalHeaderIconButton>
           <Menu>
             <MenuTrigger
               render={
@@ -1980,9 +1930,9 @@ export default function ThreadTerminalDrawer({
           {onHideTerminal && !isPage ? (
             <>
               <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-border" />
-              <HeaderIconButton label={hideTerminalActionLabel} onClick={onHideTerminal}>
+              <TerminalHeaderIconButton label={hideTerminalActionLabel} onClick={onHideTerminal}>
                 <ChevronDown className="size-3.5" aria-hidden="true" />
-              </HeaderIconButton>
+              </TerminalHeaderIconButton>
             </>
           ) : null}
         </div>
