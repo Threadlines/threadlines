@@ -234,9 +234,9 @@ export function FleetBatchReview({
                 {restarts.length > forcedRestarts.length
                   ? `Threadlines will restart on ${restarts.length} computers (${forcedRestarts.map((host) => host.label).join(", ")} while busy), closing terminals and briefly disconnecting.`
                   : `Force restarting ${forcedRestarts.length === 1 ? forcedRestarts[0]!.label : `${forcedRestarts.length} computers`} interrupts active work and closes terminals.`}{" "}
-                Turns you started pick back up where Continue after a restart is on. Background
-                tasks, side turns, unsent question drafts, turns waiting on approval or a question,
-                and running scheduled tasks stop.
+                Scheduled tasks and turns you started pick back up where Continue after a restart is
+                on. Background tasks, side turns, unsent question drafts, and turns waiting on
+                approval or a question stop.
                 {forcedRestartsWithoutContinue.length > 0
                   ? ` Continue after a restart is off on ${forcedRestartsWithoutContinue.map((host) => host.label).join(", ")}, so active threads there will stop.`
                   : ""}
