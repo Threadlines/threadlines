@@ -378,6 +378,27 @@ const isTransientRenameError = (cause: unknown) => {
   return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 };
 
+/**
+ * Atomic rename. Windows virus scanners and indexers briefly lock new files,
+ * so a lock error is retried. Windows also reports a directory rename onto an
+ * existing one as EPERM, so unless `to` is a file being replaced, that is
+ * only retried while the target is still free.
+ */
+export const managedRename = (
+  label: string,
+  from: string,
+  to: string,
+  options?: { readonly replacesFile?: boolean },
+) =>
+  managedFsTry(label, `move ${label}'s files`, () => NodeFS.rename(from, to)).pipe(
+    Effect.retry({
+      times: 10,
+      schedule: Schedule.spaced("100 millis"),
+      while: (error) =>
+        isTransientRenameError(error.cause) && (options?.replacesFile === true || !existsSync(to)),
+    }),
+  );
+
 const removeQuietly = (path: string) =>
   Effect.promise(() =>
     NodeFS.rm(path, { recursive: true, force: true, maxRetries: 3 }).then(
@@ -408,29 +429,11 @@ export function makeManagedRuntimeStore<Marker extends ManagedVersionMarker>(
   } as const;
   const fsTry = <A>(action: string, run: () => Promise<A>) => managedFsTry(label, action, run);
 
-  /**
-   * Atomic rename. Windows virus scanners and indexers briefly lock new files,
-   * so a lock error is retried. Windows also reports a directory rename onto an
-   * existing one as EPERM, so unless `to` is a file being replaced, that is
-   * only retried while the target is still free.
-   */
   const renamePath = (
     from: string,
     to: string,
     renameOptions?: { readonly replacesFile?: boolean },
-  ) =>
-    Effect.tryPromise({
-      try: () => NodeFS.rename(from, to),
-      catch: (cause) => managedIoError(label, `move ${label}'s files`, cause),
-    }).pipe(
-      Effect.retry({
-        times: 10,
-        schedule: Schedule.spaced("100 millis"),
-        while: (error) =>
-          isTransientRenameError(error.cause) &&
-          (renameOptions?.replacesFile === true || !existsSync(to)),
-      }),
-    );
+  ) => managedRename(label, from, to, renameOptions);
 
   /** The version in `versionDir` if its marker is there and its files are intact. */
   const readCompleteVersion = async (

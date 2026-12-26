@@ -147,7 +147,9 @@ export function AgentRow({
                 )}
               />
             )}
-            <span className={cn("min-w-0", !wrapStatus && "truncate")}>{status}</span>
+            <span className={cn("min-w-0", wrapStatus ? "wrap-anywhere" : "truncate")}>
+              {status}
+            </span>
           </div>
         </div>
         {actions ? (

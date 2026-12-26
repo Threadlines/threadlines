@@ -105,6 +105,7 @@ import {
 } from "./ProviderSuggestionsSection";
 import {
   agentDetectionLabel,
+  agentInstallFailure,
   agentStatusLine,
   deriveAgentStatus,
   offAgentAction,
@@ -1753,8 +1754,10 @@ export function ProviderInstanceCard({
     <FallbackIconComponent className="size-4 text-foreground/80" aria-hidden />
   ) : null;
 
+  const installFailure = agentInstallFailure(agentStatus);
+  const installBlocker = agentStatus.kind === "notInstalled" ? agentStatus.blocker : undefined;
   const tone: AgentRowTone =
-    agentStatus.kind === "problem"
+    agentStatus.kind === "problem" || installFailure
       ? "error"
       : agentStatus.kind === "needsSignIn" || agentStatus.kind === "notInstalled"
         ? "warning"
@@ -1787,6 +1790,10 @@ export function ProviderInstanceCard({
     agentStatus.kind === "installing" ||
     (agentStatus.kind === "needsSignIn" && showRowSignIn) ? (
       agentStatusLine({ status: agentStatus, needs, snapshot: liveProvider })
+    ) : installFailure ? (
+      installFailure
+    ) : installBlocker ? (
+      <LinkifiedText text={installBlocker} />
     ) : agentStatus.kind === "checking" ? (
       "Checking…"
     ) : hasAuthenticatedEmail ? (
@@ -1990,7 +1997,7 @@ export function ProviderInstanceCard({
       version={enabled ? versionLabel : null}
       versionExtra={versionExtraNode}
       status={statusNode}
-      wrapStatus={showFullGuide}
+      wrapStatus={showFullGuide || installFailure !== null}
       tone={enabled ? tone : "none"}
       dimmed={!enabled}
       actions={

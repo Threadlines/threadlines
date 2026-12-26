@@ -63,9 +63,8 @@ function offeredInstall(
 
 /**
  * The install action for one provider, or null when there is nothing to
- * offer: the provider is disabled, its CLI is installed and starts, or the
- * server could not derive a command for this machine (no npm), in which case
- * the surface falls back to the provider's install guide.
+ * offer: the provider is disabled, its CLI is installed and starts, or this
+ * computer lacks something the install needs, which `installBlocker` names.
  *
  * Progress rides on `updateState`, which the server writes for whichever
  * maintenance command is running. A provider that is missing or cannot start
@@ -101,34 +100,32 @@ export function deriveProviderInstallView(
   };
 }
 
+/** One line describing the run in progress. Sits beside the row's name, cut to fit. */
+export function providerInstallProgressText(view: ProviderInstallView): string {
+  // Some installers stay silent while they download (Cursor's takes about a
+  // minute); without output, say so rather than look stuck.
+  const doing = view.kind === "reinstall" ? "Reinstalling…" : "Installing…";
+  return view.lastOutputLine
+    ? `${doing} ${view.lastOutputLine}`
+    : `${doing} this can take a minute`;
+}
+
 /**
- * One line describing the run in progress or the one that failed, or null
- * when there is nothing to say. Every surface that shows it truncates.
+ * Why the last run failed, or null when it didn't. It is the row's status, in
+ * full: what to do about it is often at the end.
  */
-export function providerInstallStatusText(input: {
-  readonly view: ProviderInstallView;
-  readonly isStarting: boolean;
-}): string | null {
-  const reinstall = input.view.kind === "reinstall";
-  if (input.view.status === "running" || input.isStarting) {
-    // Some installers stay silent while they download (Cursor's takes about a
-    // minute); without output, say so rather than look stuck.
-    const doing = reinstall ? "Reinstalling…" : "Installing…";
-    return input.view.lastOutputLine
-      ? `${doing} ${input.view.lastOutputLine}`
-      : `${doing} this can take a minute`;
-  }
-  if (input.view.status === "failed") {
+export function providerInstallFailureText(view: ProviderInstallView): string | null {
+  if (view.status === "failed") {
     // The failed command may have been the update that broke the CLI, so a
     // reinstall says what is still true instead of naming a command.
-    const failed = reinstall ? "Still can't start." : "Install failed.";
-    const reason = input.view.lastOutputLine ?? input.view.message;
+    const failed = view.kind === "reinstall" ? "Still can't start." : "Install failed.";
+    const reason = view.lastOutputLine ?? view.message;
     return reason ? `${failed} ${reason}` : failed;
   }
-  if (input.view.status === "incomplete") {
+  if (view.status === "incomplete") {
     // The installer's own last line ("Happy Coding") is not the story here:
     // the CLI landed somewhere this server's PATH does not see yet.
-    return `${input.view.message ?? "Install finished, but the CLI is not visible yet."} Restart Threadlines and check again.`;
+    return `${view.message ?? "Install finished, but the CLI is not visible yet."} Restart Threadlines and check again.`;
   }
   return null;
 }

@@ -254,7 +254,7 @@ describe("AgentSetupScreen", () => {
     );
   }
 
-  const missing = (driver: string, canInstall = true) =>
+  const missing = (driver: string, canInstall = true, installBlocker?: string) =>
     provider(driver, {
       installed: false,
       status: "error",
@@ -267,6 +267,7 @@ describe("AgentSetupScreen", () => {
         canUpdate: false,
         installCommand: canInstall ? "npm install" : null,
         canInstall,
+        ...(installBlocker ? { installBlocker } : {}),
         checkedAt: null,
         message: null,
       },
@@ -348,6 +349,39 @@ describe("AgentSetupScreen", () => {
     await expect.element(page.getByRole("button", { name: "Turn on Grok Build" })).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Turn on Codex" })).toBeVisible();
     expect(updateSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("says what a computer needs before an install, and looks again when asked", async () => {
+    const blocker = "Needs curl to install. Run sudo apt install curl in a terminal.";
+    const updateProvider = vi.fn(async () => {});
+    const refreshProviders = vi.fn(async () => ({ providers: [missing("opencode")] }));
+    const { updateSettings } = stubServer({ updateProvider, refreshProviders });
+    const off = provider("opencode", {
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      auth: { status: "unknown" },
+      detection: { status: "notFound" },
+    });
+    setServerConfigSnapshot(serverConfig([off]));
+    mounted = await renderSetup().mounted;
+    const startFree = page.getByRole("button", { name: "Start free with OpenCode" });
+    await startFree.click();
+    await expect.element(page.getByText("Starting install…")).toBeVisible();
+    await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
+
+    // The first check of an agent that was off is where the server says what is missing.
+    setServerConfigSnapshot({
+      ...serverConfig([missing("opencode", false, blocker)]),
+      settings: switched(DEFAULT_SERVER_SETTINGS, "opencode", true),
+    });
+    await expect.element(page.getByText(blocker)).toBeVisible();
+    await expect.element(page.getByText("Starting install…")).not.toBeInTheDocument();
+
+    await page.getByRole("button", { name: "Check again for OpenCode" }).click();
+    expect(refreshProviders).toHaveBeenCalledWith({ instanceId: "opencode" });
+    await expect.element(startFree).toBeVisible();
+    expect(updateProvider).not.toHaveBeenCalled();
   });
 
   it("turns off what is missing at the end, but nothing someone tried to install", async () => {

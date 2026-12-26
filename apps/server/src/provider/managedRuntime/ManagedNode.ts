@@ -260,11 +260,12 @@ const layoutFor = (platform: NodeJS.Platform) =>
  * execFile answers an abort the moment it sends the stop, while the program
  * may still be running from a folder that is about to be moved or deleted.
  */
-const runOnce = (
+export const runOnce = (
   program: string,
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
+  timeoutMs: number = VALIDATE_TIMEOUT_MS,
 ) =>
   new Promise<string>((resolve, reject) => {
     let answer: { readonly error: Error | null; readonly stdout: string } | undefined;
@@ -280,7 +281,7 @@ const runOnce = (
     const child = execFile(
       program,
       [...args],
-      { env, signal, timeout: VALIDATE_TIMEOUT_MS, windowsHide: true },
+      { env, signal, timeout: timeoutMs, windowsHide: true },
       (error, stdout) => {
         answer = { error, stdout: String(stdout) };
         if (error && !exited) {

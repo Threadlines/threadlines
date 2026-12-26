@@ -57,8 +57,11 @@ export function ProviderUpdatePopover({
   if (!versionAdvisory) {
     return null;
   }
-  // A community agent is updated by Threadlines alone: it has no command to copy.
-  const updateCommand = liveProvider?.community ? null : versionAdvisory.updateCommand;
+  // An agent Threadlines downloads itself says so in words, which nobody can
+  // run: "Update Antigravity 1.2 (Threadlines downloads and checks it)".
+  const updateCommand = versionAdvisory.updateCommand?.includes("(Threadlines downloads")
+    ? null
+    : versionAdvisory.updateCommand;
   const updateState = liveProvider?.updateState ?? null;
   const updateMessage = updateState?.message?.trim() ?? "";
   const updateOutput = updateState?.output?.trim() ?? "";

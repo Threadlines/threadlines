@@ -29,11 +29,15 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { detectProviderBinary, withKnownCliDirsOnPath } from "../providerDetection.ts";
 import {
+  commandActionFrom,
   homebrewReinstallAction,
   makeProviderMaintenanceCapabilities,
+  makeUnixNativeInstaller,
   normalizeCommandPath,
   type ProviderMaintenanceCapabilities,
   type ProviderMaintenanceCommandAction,
+  type ProviderMaintenanceCommandDefinition,
+  resolveInstaller,
 } from "../providerMaintenance.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("muse");
@@ -131,10 +135,11 @@ function isHomebrewCask(realCommandPath: string): boolean {
   return normalizeCommandPath(realCommandPath).includes("/caskroom/muse-code/");
 }
 
-function installAction(platform: NodeJS.Platform): ProviderMaintenanceCommandAction {
+/** Meta's installer. Its script needs curl for its own downloads too. */
+function metaInstaller(platform: NodeJS.Platform): ProviderMaintenanceCommandDefinition {
   return platform === "win32"
     ? {
-        command: MUSE_WINDOWS_INSTALL_COMMAND,
+        displayCommand: MUSE_WINDOWS_INSTALL_COMMAND,
         executable: "powershell.exe",
         args: [
           "-NoProfile",
@@ -145,12 +150,11 @@ function installAction(platform: NodeJS.Platform): ProviderMaintenanceCommandAct
         ],
         lockKey: "muse-install",
       }
-    : {
-        command: MUSE_INSTALL_COMMAND,
-        executable: "bash",
-        args: ["-c", MUSE_INSTALL_COMMAND],
+    : makeUnixNativeInstaller({
+        url: "https://dev.meta.ai/install.sh",
+        shell: "bash",
         lockKey: "muse-install",
-      };
+      });
 }
 
 /**
@@ -181,8 +185,7 @@ function installerReinstall(input: {
     }),
   );
   return {
-    ...installAction(input.platform),
-    lockKey: input.lockKey,
+    ...commandActionFrom(metaInstaller(input.platform), input.lockKey),
     ...(Object.keys(environmentPatch).length > 0 ? { environmentPatch } : {}),
   };
 }
@@ -209,7 +212,7 @@ export function museMaintenanceCapabilities(input: {
   readonly platform?: NodeJS.Platform;
 }): ProviderMaintenanceCapabilities {
   const platform = input.platform ?? process.platform;
-  const install = installAction(platform);
+  const install = commandActionFrom(metaInstaller(platform));
   const channel = input.env.MUSE_CHANNEL?.trim();
   const channelPatch = channel ? { MUSE_CHANNEL: channel } : {};
   if (!input.installed) {
@@ -219,7 +222,7 @@ export function museMaintenanceCapabilities(input: {
       updateExecutable: null,
       updateArgs: [],
       updateLockKey: null,
-      install,
+      ...resolveInstaller(metaInstaller(platform), { platform, env: input.env }),
     });
   }
   if (platform === "win32") {
