@@ -75,6 +75,15 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.version != '' }}
         run: node scripts/update-release-package-versions.ts "${{ inputs.version }}"
 
+      - name: Restore web compiler cache for the dry run
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/web/node_modules/.vite/react-compiler-cache
+          key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
+          restore-keys: |
+            web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build server package
         env:
           THREADLINES_POSTHOG_KEY: ${{ secrets.THREADLINES_POSTHOG_KEY }}
