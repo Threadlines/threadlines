@@ -7,7 +7,7 @@
     "build": "tsc --noEmit",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "test": "vp exec vp test run --config ../../vite.config.ts",
+    "test": "node ./node_modules/vite-plus/bin/vp test run --config ../../vite.config.ts",
     "typecheck": "tsc --noEmit",
     "types": "wrangler types src/worker-configuration.d.ts"
   },

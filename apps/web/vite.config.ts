@@ -185,7 +185,7 @@ export default defineConfig({
       // reads-and-writes an input is never cacheable, so exclude those
       // artifacts from the input fingerprint.
       "test:browser": {
-        command: "vp exec vp test run --config vitest.browser.config.ts",
+        command: "node ./node_modules/vite-plus/bin/vp test run --config vitest.browser.config.ts",
         cache: {
           input: [
             { auto: true },
