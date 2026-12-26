@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -261,27 +262,34 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       process.platform === "win32" && input.shell === undefined && launch === null
         ? planCliSpawn(rawCommand, input.args, { ...process.env, ...env })
         : null;
-    return spawner.spawn(
-      makeCommandWithShell(
-        planned?.command ?? rawCommand,
-        planned?.args ?? input.args,
-        hideWindowsConsole({
-          ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
-          ...(env !== undefined
-            ? {
-                env,
-                extendEnv: true,
-              }
-            : {}),
-          ...(input.shell !== undefined
-            ? { shell: input.shell }
-            : planned?.options.shell
-              ? { shell: true }
+    return spawner
+      .spawn(
+        makeCommandWithShell(
+          planned?.command ?? rawCommand,
+          planned?.args ?? input.args,
+          hideWindowsConsole({
+            ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
+            ...(env !== undefined
+              ? {
+                  env,
+                  extendEnv: true,
+                }
               : {}),
-          ...(launch?.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
-        }),
-      ),
-    );
+            ...(input.shell !== undefined
+              ? { shell: input.shell }
+              : planned?.options.shell
+                ? { shell: true }
+                : {}),
+            ...(launch?.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
+          }),
+        ),
+      )
+      .pipe(
+        // NodeChildProcessSpawner sets up stdin before piping stdout/stderr into
+        // PassThrough buffers. Preventing a cooperative yield across spawn
+        // ensures fast children cannot exit and lose unread output before piping.
+        Effect.provideService(Scheduler.PreventSchedulerYield, true),
+      );
   };
   // Git and Jujutsu started directly (not through a shell) honor their custom
   // binary path settings and reject invalid relative/wrong-OS paths before spawn.

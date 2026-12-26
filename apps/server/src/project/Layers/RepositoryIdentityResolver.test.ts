@@ -1060,9 +1060,8 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
           yield* Deferred.await(entered);
           yield* Effect.yieldNow;
 
-          // Interrupting both waiters must interrupt the single shared check with no leaked worker.
-          yield* Fiber.interrupt(first);
-          yield* Fiber.interrupt(second);
+          // Interrupting both waiters together must interrupt the single shared check with no leaked worker.
+          yield* Fiber.interruptAll([first, second]);
           yield* Deferred.await(interrupted);
 
           expect(realPathCalls).toBe(1);

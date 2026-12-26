@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -5,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -450,6 +452,34 @@ describe("runProcess", () => {
         }
         expect(spawned).toEqual([validCustomJj]);
       });
+    },
+  );
+
+  it.live(
+    "does not drop fast child stdout when cooperative yielding pauses the event loop during spawn",
+    () => {
+      // Delay scheduled fiber resumptions by 30ms without spinning the CPU:
+      // if Effect yields between NodeChildProcess.spawn and stdout piping, a
+      // fast `git --version` exits first and Node discards its unread stdout.
+      const delayedScheduler = new Scheduler.MixedScheduler("async", (task) => {
+        const timer = setTimeout(task, 30);
+        return () => clearTimeout(timer);
+      });
+
+      return Effect.gen(function* () {
+        const runner = yield* ProcessRunner;
+        const result = yield* runner
+          .run({
+            command: "git",
+            args: ["--version"],
+          })
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, delayedScheduler),
+            Effect.provideService(Scheduler.MaxOpsBeforeYield, 3),
+          );
+        expect(result.code).toBe(0);
+        expect(result.stdout).toMatch(/^git version /);
+      }).pipe(Effect.provide(ProcessRunnerLive.pipe(Layer.provide(NodeServices.layer))));
     },
   );
 });
