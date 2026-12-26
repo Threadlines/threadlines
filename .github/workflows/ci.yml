@@ -48,7 +48,7 @@ jobs:
       reuse_pr_verdict: ${{ steps.check.outputs.reuse_pr_verdict }}
       warm_cache: ${{ steps.check.outputs.warm_cache }}
       warm_windows_native_cache: ${{ steps.check.outputs.warm_windows_native_cache }}
-      warm_web_rc_cache: ${{ steps.check.outputs.warm_web_rc_cache }}
+      warm_web_caches: ${{ steps.check.outputs.warm_web_caches }}
       reused_run_url: ${{ steps.check.outputs.reused_run_url }}
     steps:
       # On merge_group, always check out the verifier from the immutable queue
@@ -78,6 +78,7 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PNPM_CACHE_KEY_PREFIX: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
           PNPM_LOCK_HASH: ${{ hashFiles('pnpm-lock.yaml') }}
+          WEB_STORE_CACHE_KEY: web-pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
           WEB_RC_CACHE_KEY: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
         run: |
           if [ ! -f scripts/ci-precheck.mjs ]; then
@@ -87,7 +88,7 @@ jobs:
               echo "reuse_pr_verdict=false"
               echo "warm_cache=false"
               echo "warm_windows_native_cache=false"
-              echo "warm_web_rc_cache=false"
+              echo "warm_web_caches=false"
               echo "reused_run_url="
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -158,12 +159,12 @@ jobs:
           path: apps/desktop/dist-native
           key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
 
-  warm_web_rc_cache:
-    name: Warm web compiler cache
+  warm_web_caches:
+    name: Warm web dependency and compiler caches
     needs: [precheck]
-    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_web_rc_cache == 'true' }}
+    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_web_caches == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,7 +172,7 @@ jobs:
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
         with:
-          cache-mode: read
+          cache-mode: write
           install-scope: web
           skip-electron-download: "true"
 

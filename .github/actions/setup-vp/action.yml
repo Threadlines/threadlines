@@ -35,7 +35,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Validate inputs
+    - name: Validate inputs and select the pnpm store
+      id: store
       shell: bash
       env:
         CACHE_MODE: ${{ inputs.cache-mode }}
@@ -70,14 +71,33 @@ runs:
           all|web|server|desktop|oxlint-plugin-threadlines|scripts) ;;
           *) echo "::error::Expected install-scope to be all, web, server, desktop, oxlint-plugin-threadlines or scripts."; exit 1 ;;
         esac
-        if [[ "$CACHE_MODE" == "write" && "$INSTALL_SCOPE" != "all" ]]; then
-          echo "::error::Cache writers must install the whole workspace before saving the shared pnpm store."
+        if [[ "$CACHE_MODE" == "write" && "$INSTALL_SCOPE" != "all" && "$INSTALL_SCOPE" != "web" ]]; then
+          echo "::error::Only full and web installs can populate their respective pnpm stores."
           exit 1
         fi
         if [[ -z "$LOCKFILE_HASH" ]]; then
           echo "::error::pnpm-lock.yaml was not found in the workspace before setup-vp ran."
           exit 1
         fi
+
+        # Web and lint jobs don't need the server SDK binaries. Keep the two
+        # prefixes disjoint so a full install can never restore a partial store.
+        full="pnpm-store-v1-$RUNNER_OS-$RUNNER_ARCH-"
+        prefix="$full"
+        if [[ "$INSTALL_SCOPE" == "web" || "$INSTALL_SCOPE" == "oxlint-plugin-threadlines" ]]; then
+          prefix="web-pnpm-store-v1-$RUNNER_OS-$RUNNER_ARCH-"
+        fi
+        {
+          echo "key=$prefix$LOCKFILE_HASH"
+          echo "fallbacks<<END"
+          if [[ "$prefix" != "$full" ]]; then
+            # An exact full store avoids registry downloads while the web store warms.
+            echo "$full$LOCKFILE_HASH"
+            echo "$prefix"
+          fi
+          echo "$full"
+          echo "END"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Setup Vite+
       uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
@@ -104,9 +124,8 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.path }}
-        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-        restore-keys: |
-          pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
+        key: ${{ steps.store.outputs.key }}
+        restore-keys: ${{ steps.store.outputs.fallbacks }}
 
     - id: restore_write
       name: Restore pnpm store cache (exact key)
@@ -114,7 +133,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.path }}
-        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        key: ${{ steps.store.outputs.key }}
 
     - name: Clear pnpm store before clean write
       if: ${{ inputs.cache-mode == 'write' && steps.restore_write.outputs.cache-hit != 'true' }}
@@ -167,4 +186,4 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm_store.outputs.path }}
-        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        key: ${{ steps.store.outputs.key }}

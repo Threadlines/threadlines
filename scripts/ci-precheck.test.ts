@@ -1,4 +1,10 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { assert, describe, it } from "vite-plus/test";
+import { parse } from "yaml";
 
 import {
   CI_WORKFLOW_PATH,
@@ -724,7 +730,71 @@ describe("ci-precheck", () => {
     assert.equal(presentNative.warmWindowsNativeCache, false);
   });
 
-  it("warms the web React Compiler cache independently of pnpm cache hits", async () => {
+  // Web cache writes only run after a merge. Exercise the actual Bash step
+  // on Unix so a partial store cannot claim the full key on the first push.
+  it.skipIf(process.platform === "win32")(
+    "keeps partial installs out of the full pnpm store",
+    ({ onTestFinished }) => {
+      const dir = mkdtempSync(join(tmpdir(), "ci-store-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const file = new URL("../.github/actions/setup-vp/action.yml", import.meta.url);
+      const { runs } = parse(readFileSync(file, "utf8")) as {
+        runs: { steps: { id?: string; run?: string; uses?: string; with?: { key?: string } }[] };
+      };
+      const selectStore = runs.steps.find((step) => step.id === "store")?.run;
+      assert.isDefined(selectStore);
+      const cacheSteps = runs.steps.filter((step) => step.uses?.startsWith("actions/cache/"));
+      assert.lengthOf(cacheSteps, 3);
+      for (const step of cacheSteps) assert.equal(step.with?.key, "${{ steps.store.outputs.key }}");
+
+      const store = (scope: string, mode: "write" | "read") => {
+        const output = join(dir, `${scope}-${mode}`);
+        const result = spawnSync("bash", ["-c", selectStore], {
+          env: {
+            RUNNER_OS: "Linux",
+            RUNNER_ARCH: "X64",
+            LOCKFILE_HASH: PNPM_LOCK_HASH,
+            CACHE_MODE: mode,
+            INSTALL_SCOPE: scope,
+            RUN_INSTALL: "true",
+            IGNORE_SCRIPTS: "false",
+            SKIP_ELECTRON_DOWNLOAD: "true",
+            GITHUB_OUTPUT: output,
+          },
+          encoding: "utf8",
+        });
+        if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+        return readFileSync(output, "utf8").trim().split("\n");
+      };
+
+      const full = PNPM_CACHE_KEY_PREFIX + PNPM_LOCK_HASH;
+      const workflow = new URL(`../${CI_WORKFLOW_PATH}`, import.meta.url);
+      const { jobs } = parse(readFileSync(workflow, "utf8")) as {
+        jobs: { precheck: { steps: { id?: string; env?: { WEB_STORE_CACHE_KEY?: string } }[] } };
+      };
+      const key = jobs.precheck.steps.find((step) => step.id === "check")?.env?.WEB_STORE_CACHE_KEY;
+      assert.isDefined(key);
+      const web = key
+        .replace("${{ runner.os }}", "Linux")
+        .replace("${{ runner.arch }}", "X64")
+        .replace("${{ hashFiles('pnpm-lock.yaml') }}", PNPM_LOCK_HASH);
+      assert.equal(store("all", "write")[0], `key=${full}`);
+      assert.equal(store("web", "write")[0], `key=${web}`);
+      assert.throws(() => store("oxlint-plugin-threadlines", "write"), /Only full and web/);
+      assert.throws(() => store("server", "write"), /Only full and web/);
+      const read = store("web", "read");
+      assert.equal(read[0], `key=${web}`);
+      assert.deepEqual(read.slice(2, -1), [
+        full,
+        "web-pnpm-store-v1-Linux-X64-",
+        PNPM_CACHE_KEY_PREFIX,
+      ]);
+      assert.deepEqual(store("oxlint-plugin-threadlines", "read"), read);
+      assert.notMatch(store("all", "read").join("\n"), /web-pnpm-store/);
+    },
+  );
+
+  it("warms missing web caches even when the full pnpm store is available", async () => {
     const expectedPnpmKey = `${PNPM_CACHE_KEY_PREFIX}${PNPM_LOCK_HASH}`;
     const webRcKey = "web-rc-cache-v1-Linux-X64-abcdef0123456789";
     const basePushRoutes = {
@@ -751,45 +821,33 @@ describe("ci-precheck", () => {
         },
     };
 
-    const missingWebRc = await evaluatePrecheck({
-      api: makeStubApi({
-        ...basePushRoutes,
-        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(webRcKey)}&per_page=100`]:
-          { total_count: 0, actions_caches: [] },
-      }),
-      eventName: "push",
-      repository: REPO,
-      githubRef: "refs/heads/main",
-      githubSha: QUEUED_SHA,
-      pushBefore: BASE_SHA,
-      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
-      pnpmLockHash: PNPM_LOCK_HASH,
-      webRcCacheKey: webRcKey,
-      nowMs: NOW_MS,
-    });
-    assert.equal(missingWebRc.skipPushCi, true);
-    assert.equal(missingWebRc.warmCache, false);
-    assert.equal(missingWebRc.warmWebRcCache, true);
-
-    const presentWebRc = await evaluatePrecheck({
-      api: makeStubApi({
-        ...basePushRoutes,
-        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(webRcKey)}&per_page=100`]:
-          { total_count: 1, actions_caches: [{ key: webRcKey }] },
-      }),
-      eventName: "push",
-      repository: REPO,
-      githubRef: "refs/heads/main",
-      githubSha: QUEUED_SHA,
-      pushBefore: BASE_SHA,
-      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
-      pnpmLockHash: PNPM_LOCK_HASH,
-      webRcCacheKey: webRcKey,
-      nowMs: NOW_MS,
-    });
-    assert.equal(presentWebRc.skipPushCi, true);
-    assert.equal(presentWebRc.warmCache, false);
-    assert.equal(presentWebRc.warmWebRcCache, false);
+    const webStoreKey = `web-pnpm-store-v1-Linux-X64-${PNPM_LOCK_HASH}`;
+    const webCacheKeys = [webStoreKey, webRcKey];
+    for (const missing of [webStoreKey, webRcKey, undefined]) {
+      const result = await evaluatePrecheck({
+        api: makeStubApi({
+          ...basePushRoutes,
+          ...Object.fromEntries(
+            webCacheKeys.map((key) => [
+              `repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(key)}&per_page=100`,
+              { actions_caches: key === missing ? [] : [{ key }] },
+            ]),
+          ),
+        }),
+        eventName: "push",
+        repository: REPO,
+        githubRef: "refs/heads/main",
+        githubSha: QUEUED_SHA,
+        pushBefore: BASE_SHA,
+        pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+        pnpmLockHash: PNPM_LOCK_HASH,
+        webCacheKeys,
+        nowMs: NOW_MS,
+      });
+      assert.equal(result.skipPushCi, true);
+      assert.equal(result.warmCache, false);
+      assert.equal(result.warmWebCaches, missing !== undefined);
+    }
   });
 
   it("fails open and runs full CI when the GitHub API throws", async () => {
