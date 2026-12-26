@@ -1,8 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    // Each checker instantiates the generated Codex types separately.
-    "checkers": 1,
     "incremental": true,
     "types": ["node"]
   },
