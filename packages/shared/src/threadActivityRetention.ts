@@ -3,7 +3,8 @@
  *
  * The live thread feed carries only the newest `MAX_THREAD_ACTIVITIES` per
  * thread, plus a few older rows that still drive UI state: open approvals and
- * questions (so their prompts stay answerable), the latest thread action review
+ * questions (so their prompts stay answerable), the newest answered questions
+ * (so the answer in the chat keeps the question it answers), the latest thread action review
  * and its receipt (so a reload cannot revive a closed card), the latest prompt
  * suggestion (so the composer still offers it after a side agent or background
  * work fills the window), and plan updates from the
@@ -19,6 +20,7 @@ import {
   APPROVAL_ACTIVITY_KINDS,
   USER_INPUT_ACTIVITY_KINDS,
   collectOpenPendingRequests,
+  extractPendingRequestId,
   type PendingRequestActivityLike,
 } from "./pendingRequests.ts";
 import { THREAD_ACTION_ANSWERED, THREAD_ACTION_REQUESTED } from "./threadActionRequest.ts";
@@ -37,10 +39,26 @@ export const MAX_RETAINED_PLAN_UPDATES = 100;
 export const REQUESTER_QUESTION = "agent.requester-question";
 const MAX_RETAINED_REQUESTER_QUESTIONS = 16;
 
+/** At most this many answered questions outlive the window. An older turn's
+ *  come with its steps, so these are for the turn still running. */
+export const MAX_RETAINED_ANSWERED_QUESTIONS = 16;
+
+/** Whether a question's resolution carries answers: one closed because its turn
+ *  or session ended has a reason instead, and nothing to show. */
+function holdsAnswers(payload: unknown): boolean {
+  const { answers, reason } = payload as { answers?: unknown; reason?: unknown };
+  return (
+    reason === undefined &&
+    typeof answers === "object" &&
+    answers !== null &&
+    Object.keys(answers).length > 0
+  );
+}
+
 /**
  * Keeps the newest `recentLimit` of `orderedActivities` (callers pass them in
  * thread order) plus any older activity the UI still needs: open prompts, the
- * latest prompt suggestion, and the latest plan update, with the other plan
+ * newest answered questions, the latest prompt suggestion, and the latest plan update, with the other plan
  * updates of its turn.
  */
 export function retainThreadActivities<
@@ -53,6 +71,24 @@ export function retainThreadActivities<
       ...collectOpenPendingRequests(orderedActivities, USER_INPUT_ACTIVITY_KINDS),
     ].map(({ activity }) => activity),
   );
+  // An answered question is kept with its answer or not at all: alone, it would
+  // read as still open.
+  const answered = new Set<string>();
+  for (let index = orderedActivities.length - 1; index >= 0; index -= 1) {
+    const activity = orderedActivities[index]!;
+    const resolves = activity.kind === USER_INPUT_ACTIVITY_KINDS.resolved;
+    if (!resolves && activity.kind !== USER_INPUT_ACTIVITY_KINDS.requested) continue;
+    const requestId = extractPendingRequestId(activity.payload);
+    if (requestId === null) continue;
+    if (
+      resolves &&
+      answered.size < MAX_RETAINED_ANSWERED_QUESTIONS &&
+      holdsAnswers(activity.payload)
+    ) {
+      answered.add(requestId);
+    }
+    if (answered.has(requestId)) retained.add(activity);
+  }
   // A child may do a lot of work after asking. Its report still needs the
   // questions when it finishes, even if the recent window has moved on.
   let remaining = MAX_RETAINED_REQUESTER_QUESTIONS;

@@ -18,6 +18,7 @@ import {
   PENDING_REQUEST_USER_MESSAGE_REASON,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { unansweredQuestionText } from "@threadlines/shared/questionAnswers";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -29,6 +30,8 @@ export {
 } from "@threadlines/shared/queuedFollowUps";
 
 export { choiceActivityId };
+
+export { formatUserInputReply } from "@threadlines/shared/questionAnswers";
 
 /** Read durable questions so message replies survive a provider process restart. */
 export const readRequestedUserInput = decodeRequestedInput;
@@ -55,16 +58,6 @@ export function choiceRequestRefusal(
   }
   return undefined;
 }
-
-/** What the agent reads for a question left without an answer. */
-const UNANSWERED_TEXT = {
-  skipped: "The user skipped this question.",
-  dismissed: "The user closed the questions without answering.",
-} as const;
-const repliedInChatText = (reply: string) =>
-  `The user answered in the chat instead of choosing:\n\n${reply}`;
-const REPLIED_IN_CHAT_ELSEWHERE_TEXT =
-  "The user's chat reply, given as the answer to an earlier question, covers this one too.";
 
 /** Whether an answer holds anything the agent can read. */
 function hasAnswer(answer: unknown): boolean {
@@ -132,13 +125,13 @@ export function composeUserInputAnswers(input: {
     }
     marked[question.id] = reason;
     if (reason === "replied_in_chat") {
-      composed[question.id] =
-        replyPlaced || reply === undefined
-          ? REPLIED_IN_CHAT_ELSEWHERE_TEXT
-          : repliedInChatText(reply.text);
+      composed[question.id] = unansweredQuestionText(
+        reason,
+        replyPlaced ? null : (reply?.text ?? null),
+      );
       replyPlaced = true;
     } else {
-      composed[question.id] = UNANSWERED_TEXT[reason];
+      composed[question.id] = unansweredQuestionText(reason);
     }
   }
   return { _tag: "Composed", answers: composed, unanswered: marked };
@@ -172,43 +165,6 @@ export function unansweredResponseRefusal(
     reply: response.reply,
   });
   return composed._tag === "Invalid" ? composed.detail : undefined;
-}
-
-/** Include each question in the reply so later answers retain their context. */
-export function formatUserInputReply(
-  questions: UserInputRequestedPayload["questions"],
-  answers: ProviderUserInputAnswers,
-): string | undefined {
-  const replies: string[] = [];
-  for (const question of questions) {
-    const answer = answers[question.id];
-    const values: ReadonlyArray<unknown> =
-      typeof answer === "string" ? [answer] : Array.isArray(answer) ? answer : [];
-    const text = values.flatMap((value) =>
-      typeof value === "string" && value.trim() ? [value.trim()] : [],
-    );
-    if (text.length === 0 || text.length !== values.length) {
-      return undefined;
-    }
-    // Selections contain distinct option labels. Typed answers arrive as strings.
-    if (Array.isArray(answer) && question.options.length > 0) {
-      const labels = new Set(question.options.map((option) => option.label));
-      if (
-        (!question.multiSelect && text.length > 1) ||
-        new Set(text).size !== text.length ||
-        text.some((label) => !labels.has(label))
-      )
-        return undefined;
-    }
-    // Commas can belong to a label. Give each pick its own line and keep
-    // continuation lines inside the same item. Preserve typed replies as written.
-    const answerText =
-      question.multiSelect && Array.isArray(answer)
-        ? text.map((label) => `- ${label.replace(/\r\n?|\n/g, "\n  ")}`).join("\n")
-        : text.join(", ");
-    replies.push(`${question.question}\n${answerText}`);
-  }
-  return replies.length > 0 ? replies.join("\n\n") : undefined;
 }
 
 /** An agent's message questions end on a new user message or the agent leaving the room. */

@@ -73,6 +73,7 @@ import {
   THREAD_MOVED_IN_ACTIVITY_KIND,
 } from "./threadMove";
 
+import { workLogQuestion, type WorkLogQuestion } from "./questionReply";
 import type {
   ChatMessage,
   ProposedPlan,
@@ -243,6 +244,8 @@ export interface WorkLogEntry {
   redactedThinking?: boolean;
   turnId?: TurnId | null;
   modelFallback?: ModelFallbackState;
+  /** What the step says about a question to the user (questionReply.ts). */
+  question?: WorkLogQuestion;
 }
 
 /** Who turned a step down: the provider's auto-mode reviewer, one of its
@@ -3306,6 +3309,10 @@ function toDerivedWorkLogEntry(
   }
   if (modelFallback) {
     entry.modelFallback = modelFallback;
+  }
+  const question = workLogQuestion(activity);
+  if (question) {
+    entry.question = question;
   }
   const authReconnect = deriveAuthReconnectAction(activity, payload);
   if (authReconnect) {

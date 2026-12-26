@@ -885,6 +885,8 @@ export type UserInputRequestedPayload = typeof UserInputRequestedPayload.Type;
 const UserInputResolvedPayload = Schema.Struct({
   answers: UnknownRecordSchema,
   reason: Schema.optional(TrimmedNonEmptyStringSchema),
+  /** The agent outside Threadlines that gave the answers, when the user did not. */
+  answeredBy: Schema.optional(TrimmedNonEmptyStringSchema),
 });
 export type UserInputResolvedPayload = typeof UserInputResolvedPayload.Type;
 
