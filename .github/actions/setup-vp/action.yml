@@ -15,7 +15,7 @@ inputs:
     required: false
     default: "true"
   install-scope:
-    description: Install all projects or the packages needed for web, server or desktop tests.
+    description: Install all projects or the root and the workspaces needed for a check.
     required: false
     default: "all"
   ignore-scripts:
@@ -67,8 +67,8 @@ runs:
           exit 1
         fi
         case "$INSTALL_SCOPE" in
-          all|web|server|desktop) ;;
-          *) echo "::error::Expected install-scope to be all, web, server or desktop."; exit 1 ;;
+          all|web|server|desktop|oxlint-plugin-threadlines|scripts) ;;
+          *) echo "::error::Expected install-scope to be all, web, server, desktop, oxlint-plugin-threadlines or scripts."; exit 1 ;;
         esac
         if [[ "$CACHE_MODE" == "write" && "$INSTALL_SCOPE" != "all" ]]; then
           echo "::error::Cache writers must install the whole workspace before saving the shared pnpm store."

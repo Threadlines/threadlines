@@ -196,8 +196,7 @@ jobs:
           path: apps/web/node_modules/.vite/react-compiler-cache
           key: web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/web/vite.config.ts', 'apps/web/reactCompilerCache.ts') }}
 
-  # Full checkout (not *test-checkout) so format and lint cover docs/marketing
-  # TypeScript/TSX sources alongside the rest of the repository.
+  # Skip only images and videos so format and lint still cover docs/marketing sources.
   # scripts/verify-release-ci.ts requires this job by name.
   format_lint:
     name: Format and Lint
@@ -215,12 +214,23 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Keep every source file and the vendored Effect tree used by the build check.
+        with: &checks-checkout
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/docs/**/*.png
+            !/docs/**/*.mp4
+            !/apps/marketing/public/**/*.mp4
+            !/apps/marketing/public/**/*.webp
+            !/apps/marketing/public/**/*.png
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
+          install-scope: oxlint-plugin-threadlines
           skip-electron-download: "true"
 
       - name: Format
@@ -250,6 +260,7 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *checks-checkout
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -331,6 +342,7 @@ jobs:
           - name: Typecheck Web
             scope: web
             command: vp exec vp run --filter @threadlines/web typecheck
+          # The full install supplies scripts/lib and optional SDK types such as @types/node-fetch.
           - name: Typecheck Server
             command: vp exec vp run --filter @threadlines/server typecheck
           - name: Typecheck Packages
@@ -356,7 +368,7 @@ jobs:
             /*
             !/.repos/effect/
             !/docs/marketing/
-            !/docs/design/*.png
+            !/docs/**/*.png
             !/apps/marketing/public/
 
       - name: Setup Vite+ and install dependencies
@@ -717,6 +729,7 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *test-checkout
 
       # Single pnpm cache writer on full main runs (direct push,
       # workflow_dispatch, or non-skipped push CI where warm_cache is skipped).
@@ -725,6 +738,7 @@ jobs:
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: ${{ github.ref == 'refs/heads/main' && 'write' || 'read' }}
+          install-scope: ${{ github.ref == 'refs/heads/main' && 'all' || 'scripts' }}
           skip-electron-download: "true"
 
       - name: Exercise release-only workflow steps
