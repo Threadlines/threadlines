@@ -146,7 +146,11 @@ const withServer = <A>(test: (port: number) => Promise<A>) =>
         const port = (server.address as NetAddress.InetAddress).port;
         return yield* Effect.promise(() => test(port));
       }),
-    ).pipe(Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }))),
+    ).pipe(
+      Effect.provide(
+        NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+      ),
+    ),
   );
 
 describe("/mcp/connect", () => {

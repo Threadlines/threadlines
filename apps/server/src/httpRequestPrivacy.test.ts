@@ -103,7 +103,9 @@ describe("request privacy", () => {
       assert.equal(responses.length, 4);
       assert.isTrue(responses.every((line) => line.includes('"http.url":"/api/hooks/…"')));
     }).pipe(
-      Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 })),
+      Effect.provide(
+        NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+      ),
       Effect.scoped,
     ),
   );
@@ -216,7 +218,9 @@ describe("request privacy", () => {
         assert.notInclude(entry, WS_TOKEN);
       }
     }).pipe(
-      Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 })),
+      Effect.provide(
+        NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+      ),
       Effect.scoped,
     ),
   );

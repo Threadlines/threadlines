@@ -103,6 +103,7 @@ import { DictationLive } from "./dictation/DictationService.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { OutsideAgentConnections } from "./outsideAgents/OutsideAgentConnections.ts";
 import { OutsideAgentRequests } from "./outsideAgents/OutsideAgentRequests.ts";
+import { loopbackHttpServerLayerTest } from "./loopbackHttpServer.test-helper.ts";
 import {
   answerRequestsWhileStarting,
   disableLoopbackWebsocketCompression,
@@ -1612,7 +1613,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         Layer.unwrap(
           Effect.promise(async () => {
             const NodeHttp = await import("node:http");
-            return NodeHttpServer.layer(NodeHttp.createServer, { port: 0 });
+            return NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 });
           }),
         ),
       ),
@@ -1654,6 +1655,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           Effect.promise(async () => {
             const NodeHttp = await import("node:http");
             return NodeHttpServer.layer(NodeHttp.createServer, {
+              host: "127.0.0.1",
               port: 0,
               websocket: { perMessageDeflate: true },
             });
@@ -1724,7 +1726,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           Layer.unwrap(
             Effect.promise(async () => {
               const NodeHttp = await import("node:http");
-              return NodeHttpServer.layer(NodeHttp.createServer, { port: 0 });
+              return NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 });
             }),
           ),
         ),
@@ -1782,6 +1784,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               return NodeHttpServer.layer(
                 () => disableLoopbackWebsocketCompression(NodeHttp.createServer()),
                 {
+                  host: "127.0.0.1",
                   port: 0,
                   websocket: { perMessageDeflate: true },
                 },
@@ -1821,6 +1824,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             return NodeHttpServer.layer(
               () => answerRequestsWhileStarting(NodeHttp.createServer()),
               {
+                host: "127.0.0.1",
                 port: 0,
               },
             );
@@ -1846,7 +1850,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.include(yield* response.text, "router-static-ok");
       assert.equal(response.headers["cache-control"], "no-cache");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("answers a missing build file with 404 rather than the app page", () =>
@@ -1867,7 +1871,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const route = yield* HttpClient.get("/environment-1/thread-1");
       assert.equal(route.status, 200);
       assert.include(yield* route.text, "<html>app</html>");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("compresses and immutably caches hashed static assets for remote access", () =>
@@ -1898,7 +1902,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.headers.get("vary"), "Accept-Encoding");
       assert.equal(response.headers.get("cache-control"), "public, max-age=31536000, immutable");
       assert.include(yield* Effect.promise(() => response.text()), "threadlines-threadlines");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("keeps loopback static responses uncompressed", () =>
@@ -1920,7 +1924,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.equal(response.headers.get("content-encoding"), null);
       assert.equal(response.headers.get("cache-control"), "public, max-age=3600");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("redirects to dev URL when configured", () =>
@@ -1937,7 +1941,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         response.headers.get("location"),
         "http://127.0.0.1:5173/foo/bar?token=test-token",
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves project favicon requests before the dev URL redirect", () =>
@@ -1969,7 +1973,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(yield* response.text, "<svg>router-project-favicon</svg>");
       assert.equal(response.headers["x-content-type-options"], "nosniff");
       assert.equal(response.headers["content-security-policy"], "sandbox");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves the fallback project favicon when no icon exists", () =>
@@ -1997,7 +2001,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.headers["cache-control"], "no-store");
       assert.equal(response.headers["x-content-type-options"], "nosniff");
       assert.equal(response.headers["content-security-policy"], "sandbox");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("rejects plugin icon paths outside the current extension inventory", () =>
@@ -2023,7 +2027,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 404);
       assert.equal(yield* response.text, "Not Found");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves the public environment descriptor without requiring auth", () =>
@@ -2040,7 +2044,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.deepEqual(body, testEnvironmentDescriptor);
       assert.isNull(response.headers.get(DESKTOP_LAUNCH_ID_HEADER));
       assert.isNull(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER));
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("echoes the desktop launch id on the environment descriptor route", () =>
@@ -2055,7 +2059,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       // And where its start went, which the desktop app reports.
       const steps = JSON.parse(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER) ?? "{}");
       assert.containsAllKeys(steps, ["loadMs", "databaseMs", "chatsMs", "servicesMs"]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves the legacy T3 environment descriptor route for compatibility", () =>
@@ -2070,7 +2074,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.deepEqual(body, testEnvironmentDescriptor);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("includes CORS headers on public environment descriptor responses", () =>
@@ -2092,7 +2096,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assertBrowserApiCorsHeaders(response.headers);
       assert.deepEqual(body, testEnvironmentDescriptor);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("reports unauthenticated session state without requiring auth", () =>
@@ -2120,7 +2124,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         "bearer-session-token",
       ]);
       assert.isTrue(body.auth.sessionCookieName.startsWith("threadlines_session_"));
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("bootstraps a browser session and authenticates the session endpoint via cookie", () =>
@@ -2155,7 +2159,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(sessionResponse.status, 200);
       assert.equal(sessionBody.authenticated, true);
       assert.equal(sessionBody.sessionMethod, "browser-session-cookie");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -2189,7 +2193,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(sessionResponse.status, 200);
         assert.equal(sessionBody.authenticated, true);
         assert.equal(sessionBody.sessionMethod, "bearer-session-token");
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("issues short-lived websocket tokens for authenticated bearer sessions", () =>
@@ -2215,7 +2219,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(typeof wsTokenBody.token, "string");
       assert.isTrue(wsTokenBody.token.length > 0);
       assert.equal(typeof wsTokenBody.expiresAt, "string");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("keeps a client app's session off /peer, the linked computers' socket", () =>
@@ -2243,7 +2247,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(withOwnerToken.status, 403);
       assert.equal(withoutToken.status, 401);
       assert.equal(viaProxy.status, 403);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("includes CORS headers on remote auth success responses", () =>
@@ -2299,7 +2303,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(wsTokenResponse.status, 200);
       assertBrowserApiCorsHeaders(wsTokenResponse.headers);
       assert.equal(typeof wsTokenBody.token, "string");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -2322,7 +2326,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(response.status, 204);
         assertBrowserApiCorsHeaders(response.headers);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("includes CORS headers on remote websocket-token auth failures", () =>
@@ -2345,7 +2349,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 401);
       assertBrowserApiCorsHeaders(response.headers);
       assert.equal(body.error, "Authentication required.");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("issues authenticated one-time pairing credentials for additional clients", () =>
@@ -2372,7 +2376,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const reusedResult = yield* bootstrapBrowserSession(body.credential);
       assert.equal(reusedResult.response.status, 401);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("rejects unauthenticated pairing credential requests", () =>
@@ -2381,7 +2385,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const response = yield* HttpClient.post("/api/auth/pairing-token");
       assert.equal(response.status, 401);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("lists and revokes pairing links for owner sessions", () =>
@@ -2431,7 +2435,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.isTrue(listedLinks.some((entry) => entry.id === createdBody.id));
       assert.equal(revokeResponse.status, 200);
       assert.equal(revokedBootstrap.response.status, 401);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("rejects pairing credential requests from non-owner paired sessions", () =>
@@ -2464,7 +2468,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(pairedResponse.status, 403);
       assert.equal(pairedBody.error, "Only owner sessions can create pairing credentials.");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("lists paired clients and revokes other sessions while keeping the owner", () =>
@@ -2575,7 +2579,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(clientsAfter[0]?.current, true);
       assert.equal(pairedClientPairingResponse.status, 401);
       assert.equal(pairedClientPairingBody.error, "Unauthorized request.");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("revokes an individual paired client session", () =>
@@ -2630,7 +2634,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(revokeResponse.status, 200);
       assert.equal(pairedClientPairingResponse.status, 401);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("checks activity and the reviewed agent on a Fleet server without a desktop", () =>
@@ -2726,7 +2730,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -2953,7 +2957,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             ),
           ),
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -3204,7 +3208,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             ),
           ),
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("keeps device access management owner-only over the websocket", () =>
@@ -3273,7 +3277,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         ),
       );
       assert.equal(ownerInvite.code, "482913");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves the theme library to every paired device, phones included", () =>
@@ -3324,7 +3328,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.deepEqual(Option.getOrUndefined(snapshot)?.entries, [entry]);
       assert.equal(renamed.name, "Borealis");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("sends each PR once over the list stream and includes all rows on a cache hit", () =>
@@ -3391,7 +3395,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         { kind: "complete", result: { ...result, entries: [authored] } },
       ]);
       assert.deepEqual(yield* read, [{ kind: "complete", result }]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("closes the live websocket of a revoked paired client session", () =>
@@ -3478,7 +3482,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.isUndefined(exitBeforeRevoke, "the paired session stream ended before it was revoked");
       assertTrue(exitAfterRevoke, "revoked session websocket stayed open");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("keeps the desktop bootstrap credential available after browser sign-in", () =>
@@ -3492,7 +3496,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(bearerSession.response.status, 200);
       assert.equal(bearerSession.body.sessionMethod, "bearer-session-token");
       assert.equal(typeof bearerSession.body.sessionToken, "string");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -3515,7 +3519,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
 
         assert.equal(response.status, 401);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("records setup telemetry from the owner socket", () =>
@@ -3549,7 +3553,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           properties: { isFirstRun: true, destination: "general_chat", connectSkipped: true },
         },
       ]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("accepts websocket rpc handshake with a bootstrapped browser session cookie", () =>
@@ -3571,7 +3575,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.environment.environmentId, testEnvironmentDescriptor.environmentId);
       assert.equal(response.auth.policy, "desktop-managed-local");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -3591,7 +3595,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(error._tag, "RpcClientError");
         assertInclude(String(error), "SocketOpenError");
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -3621,7 +3625,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(response.environment.environmentId, testEnvironmentDescriptor.environmentId);
         assert.equal(response.auth.policy, "desktop-managed-local");
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves attachment files from state dir", () =>
@@ -3647,7 +3651,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       });
       assert.equal(response.status, 200);
       assert.equal(yield* response.text, "attachment-ok");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves an attached page only as a download, and pictures sandboxed", () =>
@@ -3693,7 +3697,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(svgResponse.headers["content-type"], "image/svg+xml");
       assert.equal(svgResponse.headers["content-security-policy"], "sandbox");
       assert.isUndefined(svgResponse.headers["content-disposition"]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("serves attachment files for URL-encoded paths", () =>
@@ -3721,7 +3725,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.equal(response.status, 200);
       assert.equal(yield* response.text, "attachment-encoded-ok");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("proxies browser OTLP trace exports through the server", () =>
@@ -3909,7 +3913,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           contentType: "application/json",
         },
       ]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("responds to browser OTLP trace preflight requests with CORS headers", () =>
@@ -3941,7 +3945,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         "content-type",
         "traceparent",
       ]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -4014,7 +4018,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.deepEqual(record.scope.attributes, {});
         assert.equal(record.resourceAttributes["service.name"], "threadlines-web");
         assert.equal(record.status?.code, String(span.status.code));
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("returns 404 for missing attachment id lookups", () =>
@@ -4030,7 +4034,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         },
       );
       assert.equal(response.status, 404);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -4070,7 +4074,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.deepEqual(response.issues, []);
         assert.deepEqual(response.keybindings, [resolved]);
         assert.deepEqual(response.allKeybindings, [newer, resolved]);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc server.removeKeybinding", () =>
@@ -4106,7 +4110,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.deepEqual(response.issues, []);
       assert.deepEqual(response.keybindings, [resolved]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("rejects websocket rpc handshake when session authentication is missing", () =>
@@ -4141,7 +4145,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         failureMessage.includes("Unauthorized") ||
           failureMessage.includes("An error occurred during Open"),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc subscribeServerConfig streams snapshot then update", () =>
@@ -4222,7 +4226,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         payload: { keybindings: [], issues: [] },
       });
       assert.equal(providerRefreshCalls, 0);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc subscribeServerConfig emits provider status updates", () =>
@@ -4276,7 +4280,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         type: "providerStatuses",
         payload: { providers: nextProviders },
       });
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc subscribeServerConfig sends a rename as a new snapshot", () =>
@@ -4320,7 +4324,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       if (third?.type === "settingsUpdated") {
         assert.equal(third.payload.settings.enableRooms, false);
       }
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -4373,7 +4377,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(first?.payload.environment.label, testEnvironmentDescriptor.label);
         assert.equal(second?.type, "ready");
         assert.equal(second?.sequence, 2);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc projects.searchEntries", () =>
@@ -4402,7 +4406,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.isAtLeast(response.entries.length, 1);
       assert.isTrue(response.entries.some((entry) => entry.path === "needle-file.ts"));
       assert.equal(response.truncated, false);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc projects.searchEntries excludes gitignored files", () =>
@@ -4459,7 +4463,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.entries.length, 0);
       assert.equal(response.truncated, false);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc projects.searchEntries errors", () =>
@@ -4490,7 +4494,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         result.failure.message,
         `Workspace root does not exist: ${missingWorkspaceRoot}`,
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc projects.writeFile", () =>
@@ -4515,7 +4519,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.relativePath, "nested/created.txt");
       const persisted = yield* fs.readFileString(path.join(workspaceDir, "nested", "created.txt"));
       assert.equal(persisted, "written-by-rpc");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("creates a missing workspace root during websocket project.create dispatch", () =>
@@ -4549,7 +4553,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.isAtLeast(response.sequence, 0);
       assert.equal(stat.type, "Directory");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("initializes git on project.create only when it creates a fresh workspace root", () =>
@@ -4606,7 +4610,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
 
       assert.deepEqual(initializedCwds, [freshRoot]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("says why the http dispatch route refused a first send that needs setup", () =>
@@ -4647,7 +4651,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 400);
       assert.include(body.error, "needs the app's connection");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -4706,7 +4710,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
         yield* send(yield* getWsServerUrl("/ws"));
         assert.deepEqual(commands, [decision.type, decision.type]);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc projects.writeFile errors", () =>
@@ -4734,7 +4738,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         result.failure.message,
         "Files outside the project can be saved only if they already exist.",
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc shell.openInEditor errors", () =>
@@ -4761,7 +4765,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
 
       assertFailure(result, externalLauncherError);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc git methods", () =>
@@ -5027,7 +5031,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc git.pull errors after starting a status refresh", () =>
@@ -5115,7 +5119,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(refreshCalls, 1);
       assert.equal(invalidationCalls, 0);
       assert.equal(statusCalls, 0);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc git.runStackedAction errors after refreshing git status", () =>
@@ -5197,7 +5201,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assertFailure(result, gitError);
       assert.equal(invalidationCalls, 0);
       assert.equal(statusCalls, 0);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   // The refresh stays held for the whole call. A call that waits for it fails
@@ -5252,7 +5256,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assertTrue(Option.isSome(result), "git.pull waited for the background status refresh");
       assert.equal(result.value.status, "pulled");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -5329,7 +5333,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           Option.isSome(events),
           "git.runStackedAction waited for the background status refresh",
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -5408,7 +5412,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
 
         yield* Deferred.await(localRefreshStarted);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc orchestration methods", () =>
@@ -5579,7 +5583,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         ),
       );
       assert.deepEqual(replayResult, []);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc orchestration shell snapshot errors", () =>
@@ -5607,7 +5611,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assertTrue(result.failure._tag === "OrchestrationGetSnapshotError");
       assertTrue(result.failure.cause instanceof Error);
       assert.include(result.failure.cause.message, projectionError.message);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("reads only messages from an archived thread and refuses a stale archive result", () =>
@@ -5637,7 +5641,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.deepStrictEqual(yield* read(thread.id), { messages: thread.messages });
       const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
       assert.equal(stale._tag, "Failure");
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("releases suggestion retry eligibility when the empty composer leaves", () =>
@@ -5661,7 +5665,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("hands an open Choice draft to a paired device and clears it on resolution", () =>
@@ -5798,7 +5802,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest), TestClock.withLive),
   );
 
   it.effect("sends repeated payload values once, only to clients that restore them", () =>
@@ -5871,7 +5875,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         (wholeSnapshot?.thread.activities ?? []).map((activity) => activity.payload),
         threadDetail.activities.map((activity) => activity.payload),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -5971,7 +5975,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
         assert.equal(read.mimeType, "image/png");
         assert.equal(read.base64, bytes.toString("base64"));
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("tells only the apps that know about removed pictures that one was removed", () =>
@@ -6022,7 +6026,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       ]);
       // One it can't read would end an older app's whole stream.
       assert.deepEqual(yield* firstEvent({}), ["thread.message-sent"]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("resumes threads that missed few events and snapshots ones that missed many", () =>
@@ -6163,7 +6167,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.deepEqual(readEventCursors, [590, 99, 50, 70, 80, 95]);
       assert.equal(threadDetailReads, 3);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("enriches replayed project events with repository identity metadata", () =>
@@ -6231,7 +6235,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           : null,
         repositoryIdentity,
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("rechecks a thread action before closing only the approved session", () =>
@@ -6440,7 +6444,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.deepEqual(effects, []);
       yield* send("delete", "confirmed");
       assert.deepEqual(effects, ["thread.action.respond"]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("stops the provider session and closes thread terminals after archive", () =>
@@ -6511,7 +6515,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       if (sessionStopCommand?.type === "thread.session.stop") {
         assert.equal(sessionStopCommand.threadId, threadId);
       }
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("checks session status before archiving removes the thread from active lookups", () =>
@@ -6589,7 +6593,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         dispatchedCommands.map((command) => command.type),
         ["thread.archive", "thread.session.stop"],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("archives without dispatching session stop when the thread has no session", () =>
@@ -6640,7 +6644,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         dispatchedCommands.map((command) => command.type),
         ["thread.archive"],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -6708,7 +6712,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           dispatchedCommands.map((command) => command.type),
           ["thread.archive"],
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("archives and still closes terminals when session stop fails", () =>
@@ -6785,7 +6789,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         dispatchedCommands.map((command) => command.type),
         ["thread.archive", "thread.session.stop"],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("archives and still closes terminals when session stop defects", () =>
@@ -6857,7 +6861,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         dispatchedCommands.map((command) => command.type),
         ["thread.archive", "thread.session.stop"],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("cleans up every thread an archive took with it, not only the one named", () =>
@@ -6967,7 +6971,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         `terminal.close:${liveChildId}`,
         `terminal.close:${idleChildId}`,
       ]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   /** A project whose setup script runs on every new worktree. */
@@ -7142,7 +7146,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           started?.type === "thread.activity.append" &&
             started.activity.kind === "setup-script.started",
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("passes on what the client says the user typed, and claims nothing for it", () =>
@@ -7219,7 +7223,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ["thread.follow-up.submit", undefined],
         ],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("captures one checkout diff for a user review with multiple reviewers", () =>
@@ -7343,7 +7347,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.strictEqual(command.reviewInput.diff, diff);
       assert.strictEqual(command.reviewInput.batchId, commandId);
       assert.strictEqual(command.reviewers.length, 2);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -7468,7 +7472,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             ["thread.turn.interrupt", undefined],
           ],
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("moves a thread's browser to the desktop socket that sends a chat message", () =>
@@ -7545,7 +7549,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -7632,7 +7636,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             undefined,
           ],
         );
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("stamps a phone's messages with the name it was just given, without reconnecting", () =>
@@ -7720,7 +7724,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         ),
         ["iPhone", "Kitchen phone", "iPhone"],
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("records setup-script failures without aborting bootstrap turn start", () =>
@@ -7817,7 +7821,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         worktreePath: "/tmp/bootstrap-worktree",
       });
       assertTrue(dispatchedCommands.every((command) => command.type !== "thread.delete"));
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect(
@@ -7988,7 +7992,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ),
         );
         assert.deepEqual(status?.blockers, []);
-      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("does not misattribute setup activity dispatch failures as setup launch failures", () =>
@@ -8102,7 +8106,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         ["thread.start"],
       );
       assertTrue(dispatchedCommands.every((command) => command.type !== "thread.delete"));
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("makes no thread when cutting its worktree fails, and says why", () =>
@@ -8176,7 +8180,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.include(result.failure.message, "worktree exploded");
       // Nothing was made: no half-made thread for the user to clean up.
       assert.deepEqual(dispatchedCommands, []);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc terminal methods", () =>
@@ -8273,7 +8277,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }),
         ),
       );
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
   it.effect("routes websocket rpc terminal.write errors", () =>
@@ -8302,6 +8306,6 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
 
       assertFailure(result, terminalError);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 });

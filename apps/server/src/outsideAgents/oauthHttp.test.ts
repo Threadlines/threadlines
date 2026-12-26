@@ -253,7 +253,7 @@ const withServer = <A, E>(test: (server: SignInServer) => Effect.Effect<A, E>) =
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
-        NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }),
+        NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
         NodeServices.layer,
       ),
     ),

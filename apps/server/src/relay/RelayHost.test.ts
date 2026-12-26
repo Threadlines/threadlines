@@ -238,7 +238,9 @@ function makeFakeRelay(knownHosts: ReadonlyArray<string>) {
       ),
     ),
     { disableLogger: true, disableListenLog: true },
-  ).pipe(Layer.provideMerge(NodeHttpServer.layer(() => createServer(), { port: 0 })));
+  ).pipe(
+    Layer.provideMerge(NodeHttpServer.layer(() => createServer(), { host: "127.0.0.1", port: 0 })),
+  );
   return { state, layer };
 }
 
