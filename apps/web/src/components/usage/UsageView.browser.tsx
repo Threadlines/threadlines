@@ -249,6 +249,19 @@ describe("UsageView", () => {
     await expect.element(page.getByText("/code/notes")).toBeVisible();
   });
 
+  it("says what a bar on the Overview held while the mouse is on it", async () => {
+    await renderUsage();
+
+    const bars = page.getByTestId("usage-chart-day");
+    const card = page.getByTestId("usage-chart-card");
+    await userEvent.hover(bars.last());
+    await expect.element(card).toMatchTextContent("today so fargpt-6.3-astra10.5K100%Total10.5K");
+    await userEvent.hover(bars.first());
+    await expect.element(card).toMatchTextContent("No activity");
+    await userEvent.hover(page.getByRole("tab", { name: "Overview" }));
+    await expect.element(card).not.toBeInTheDocument();
+  });
+
   it("says when a computer isn't counted, and why", async () => {
     useSavedEnvironmentRegistryStore.setState({
       byId: {
