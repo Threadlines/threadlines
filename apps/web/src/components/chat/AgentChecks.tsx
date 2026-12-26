@@ -104,7 +104,11 @@ export function AgentChecks({
   const [open, setOpen] = useState(false);
   const result = agentChecksResult(checks);
   return (
-    <div data-agent-checks="true" className={cn(besideReceipt && "border-t border-group-divider")}>
+    <div
+      data-agent-checks="true"
+      data-open-fold={open ? "header" : undefined}
+      className={cn(besideReceipt && "border-t border-group-divider")}
+    >
       <button
         type="button"
         aria-expanded={open}

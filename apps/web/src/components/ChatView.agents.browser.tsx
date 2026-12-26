@@ -2007,6 +2007,8 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       targetText: "linked child target",
     });
     const reads: Array<Record<string, unknown>> = [];
+    const wholeAnswer = `The Windows build passes.\n\n${"Every test ran twice.\n\n".repeat(200)}`;
+    let answeredAgain = false;
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: {
@@ -2038,6 +2040,22 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       resolveRpc: (body) => {
         if (body._tag !== WS_METHODS.linksReadThread) return undefined;
         reads.push(body);
+        const answer = {
+          messageId: "m-answer",
+          sequence: 2,
+          at: isoAt(302),
+          role: "assistant",
+          author: "Codex",
+          origin: "agent",
+        };
+        if (body.messageId === answer.messageId) {
+          return {
+            outcome: "ok",
+            messages: [{ ...answer, text: wholeAnswer }],
+            next: 2,
+            more: false,
+          };
+        }
         return {
           outcome: "ok",
           messages: [
@@ -2051,14 +2069,22 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               text: "Check the Windows build.",
             },
             {
-              messageId: "m-answer",
-              sequence: 2,
-              at: isoAt(302),
-              role: "assistant",
-              author: "Codex",
-              origin: "agent",
+              ...answer,
               text: "The Windows build passes.",
+              clipped: true,
+              length: wholeAnswer.length,
             },
+            ...(answeredAgain
+              ? [
+                  {
+                    ...answer,
+                    messageId: "m-answer-2",
+                    sequence: 3,
+                    at: isoAt(303),
+                    text: "Packaging it now.",
+                  },
+                ]
+              : []),
           ],
           next: 2,
           more: false,
@@ -2091,6 +2117,27 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         threadId: childId,
         limit: 50,
       });
+      // A long message is read whole on request, and closed again from anywhere in it.
+      const answer = () =>
+        document.querySelector<HTMLElement>('[data-linked-message-role="assistant"]')!;
+      await page.getByRole("button", { name: /^Show all/ }).click();
+      await vi.waitFor(() => expect(answer().textContent).toContain("Every test ran twice."));
+      // The next answer does not pull the reader away from the one they opened.
+      answeredAgain = true;
+      window.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Packaging it now."), {
+        timeout: 10_000,
+      });
+      await nextFrames(2);
+      expect(page.getByTestId("linked-thread-messages").element().scrollTop).toBe(0);
+      const showLess = await waitForElement(
+        () => document.querySelector<HTMLElement>("[data-show-less]"),
+        "Show less should float over the open message.",
+      );
+      showLess.click();
+      await vi.waitFor(() => expect(answer().textContent).not.toContain("Every test ran twice."));
+      expect(document.activeElement?.textContent).toMatch(/^Show all/);
+
       // The family row stays, with this thread's tab open.
       await vi.waitFor(() =>
         expect(page.getByTestId(`family-tab-${childKey}`).element()).toHaveAttribute(

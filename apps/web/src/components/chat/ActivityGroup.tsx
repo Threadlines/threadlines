@@ -169,7 +169,7 @@ function ListedStep({
   onToggle: (id: string) => void;
 }) {
   return (
-    <div data-activity-listed-step="true">
+    <div data-activity-listed-step="true" data-open-fold={open ? "header" : undefined}>
       <button
         type="button"
         className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
@@ -207,7 +207,11 @@ function StepLine({
       ? formatDuration(step.durationMs)
       : null;
   return (
-    <div data-activity-line="true" data-activity-tone={step.tone}>
+    <div
+      data-activity-line="true"
+      data-activity-tone={step.tone}
+      data-open-fold={open ? "header" : undefined}
+    >
       <button
         type="button"
         className={cn(
@@ -270,7 +274,11 @@ function EditRunLine({
   onToggleStep: (id: string) => void;
 }) {
   return (
-    <div data-activity-line="true" data-activity-edit-run="true">
+    <div
+      data-activity-line="true"
+      data-activity-edit-run="true"
+      data-open-fold={open ? "header" : undefined}
+    >
       <button
         type="button"
         className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
@@ -452,7 +460,7 @@ function SettledStretch({
   const lines = (
     <>
       {summary !== null ? (
-        <div data-activity-summary="true">
+        <div data-activity-summary="true" data-open-fold={summaryExpanded ? "header" : undefined}>
           <button
             type="button"
             className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
@@ -484,7 +492,7 @@ function SettledStretch({
         </div>
       ) : null}
       {earlier !== null ? (
-        <div data-activity-earlier="true">
+        <div data-activity-earlier="true" data-open-fold={earlierOpen ? "header" : undefined}>
           <FoldedLine
             parts={earlier}
             durationMs={null}
@@ -504,7 +512,7 @@ function SettledStretch({
     return lines;
   }
   return (
-    <>
+    <div data-open-fold={foldOpen ? "header" : undefined}>
       <FoldedLine
         parts={stretch}
         durationMs={durationMs}
@@ -512,7 +520,7 @@ function SettledStretch({
         onToggle={() => setFoldOpen((value) => !value)}
       />
       {foldOpen ? <div className="ml-[19px]">{lines}</div> : null}
-    </>
+    </div>
   );
 }
 

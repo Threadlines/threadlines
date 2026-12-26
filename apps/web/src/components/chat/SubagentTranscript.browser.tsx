@@ -66,6 +66,7 @@ function renderTranscript(options?: { cwd?: string; objective?: string }) {
           cwd={options?.cwd}
           objective={options?.objective}
           scrollable
+          className="min-w-0"
         />
       </div>
     </QueryClientProvider>,
@@ -259,6 +260,84 @@ describe("SubagentTranscript drill-in", () => {
     expect(
       instructionBlock!.compareDocumentPosition(loadEarlier) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).not.toBe(0);
+  });
+
+  it("opens a long message at the end on its first lines, and Show less closes it", async () => {
+    const entries = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        id: `p${index}`,
+        role: "assistant",
+        text: LONG_PROSE,
+        toolUses: [],
+      })),
+      { id: "long", role: "user", text: `${LONG_PROSE}\n\n`.repeat(30), toolUses: [] },
+    ];
+    transcriptRpcMock.mockResolvedValue({
+      entries,
+      truncated: false,
+      offset: 0,
+      totalEntries: entries.length,
+    });
+    renderTranscript();
+    const label = page.getByRole("button", { name: "Instruction" });
+    await expect.element(label).toBeVisible();
+    const transcript = document.querySelector<HTMLElement>("[data-subagent-transcript]")!;
+    const labelTop = () =>
+      label.element().getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+    const showLess = page.getByRole("button", { name: "Show less" });
+    // All of the prose is drawn, and the end is in view under it.
+    await vi.waitFor(() => {
+      expect(transcript.scrollHeight).toBeGreaterThan(1_200);
+      expect(labelTop()).toBeLessThan(transcript.clientHeight);
+    });
+
+    await label.click();
+    await vi.waitFor(() => expect(labelTop()).toBeLessThan(transcript.clientHeight / 4));
+    expect(labelTop()).toBeGreaterThan(0);
+    await expect.element(showLess).not.toBeInTheDocument();
+
+    transcript.scrollTop += 800;
+    await showLess.click();
+    await expect.element(label).toHaveAttribute("aria-expanded", "false");
+    expect(labelTop()).toBeGreaterThan(0);
+    expect(labelTop()).toBeLessThan(transcript.clientHeight);
+    await expect.element(showLess).not.toBeInTheDocument();
+  });
+
+  it("shows all of what opens low in a transcript that did not fill the view", async () => {
+    const entries = [
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: `p${index}`,
+        role: "assistant",
+        text: LONG_PROSE,
+        toolUses: [],
+      })),
+      { id: "low", role: "user", text: `${LONG_PROSE}\n\n`.repeat(3), toolUses: [] },
+    ];
+    transcriptRpcMock.mockResolvedValue({
+      entries,
+      truncated: false,
+      offset: 0,
+      totalEntries: entries.length,
+    });
+    renderTranscript();
+    const label = page.getByRole("button", { name: "Instruction" });
+    await expect.element(label).toBeVisible();
+    const transcript = document.querySelector<HTMLElement>("[data-subagent-transcript]")!;
+    const view = transcript.getBoundingClientRect();
+    await vi.waitFor(() =>
+      expect(label.element().getBoundingClientRect().top).toBeGreaterThan(view.top + 350),
+    );
+    expect(transcript.scrollHeight, "nothing to scroll yet").toBe(transcript.clientHeight);
+
+    await label.click();
+    await vi.waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-open-fold] [data-subagent-transcript-message="true"]')!
+          .getBoundingClientRect().bottom,
+      ).toBeLessThanOrEqual(view.bottom),
+    );
   });
 
   it("wraps a long first line under the timestamp instead of into it", async () => {

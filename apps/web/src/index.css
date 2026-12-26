@@ -2158,6 +2158,19 @@ label:has(> select#reasoning-effort) select {
   animation: loading-reveal 160ms ease-out 120ms both;
 }
 
+/* "Show less" floating over a transcript (ShowLessButton). The scroll-to-bottom
+   button keeps the middle of the chat, so this sits just left of it, or above
+   it while it is wide with new replies. */
+[data-show-less] {
+  animation: loading-reveal 160ms ease-out both;
+}
+[data-chat-timeline]:has(~ [data-side-bottom-anchor]) [data-show-less] {
+  translate: calc(-50% - 1.375rem) 0;
+}
+[data-chat-timeline]:has(~ [data-side-bottom-anchor] [data-unseen-replies]) [data-show-less] {
+  translate: 0 -2.5rem;
+}
+
 /* Drill-in entrance for the diff panel body when it replaces source control. */
 @keyframes diff-panel-enter {
   from {
@@ -2904,6 +2917,7 @@ label:has(> select#reasoning-effort) select {
 @media (prefers-reduced-motion: reduce) {
   .diff-file-flash,
   .loading-reveal,
+  [data-show-less],
   .diff-panel-enter,
   .terminal-context-attachment-updated {
     animation: none;

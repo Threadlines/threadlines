@@ -7,6 +7,7 @@ import {
 } from "@threadlines/contracts";
 import {
   memo,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -24,6 +25,8 @@ import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { ActivityGroup } from "./ActivityGroup";
 import { AgentStatusDot, RowLeadSlot } from "./AgentStatusPrimitives";
+import { keepFoldInView, scrollToFoldStart } from "./openFolds";
+import { ShowLessButton } from "./ShowLessButton";
 import { readSubagentTranscriptPage } from "./subagentTranscriptClient";
 import {
   buildSubagentTranscriptView,
@@ -508,6 +511,22 @@ export function SubagentTranscript({
     }
   }, []);
 
+  // Whatever the reader opens stays in view: following the end would push it
+  // off the top. Following goes on if the end is still in view after it.
+  const handleTranscriptClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    const onEndShown = () => {
+      sticksToBottomRef.current = true;
+      setHasUnseenUpdates(false);
+    };
+    if (keepFoldInView(event.target, event.currentTarget, onEndShown)) {
+      sticksToBottomRef.current = false;
+    }
+  }, []);
+  const getScroller = useCallback(() => scrollElementRef.current, []);
+  const onScrollToFold = useCallback((fold: HTMLElement) => {
+    if (scrollElementRef.current) scrollToFoldStart(scrollElementRef.current, fold);
+  }, []);
+
   const jumpToLatest = useCallback(() => {
     const element = scrollElementRef.current;
     if (!element) {
@@ -762,6 +781,7 @@ export function SubagentTranscript({
         className={cn(scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain")}
         data-subagent-transcript="true"
         onScroll={scrollable ? handleTranscriptScroll : undefined}
+        onClickCapture={scrollable ? handleTranscriptClick : undefined}
       >
         <div
           ref={contentElementRef}
@@ -779,8 +799,15 @@ export function SubagentTranscript({
           ))}
         </div>
       </div>
-      {hasUnseenUpdates ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
+      <div className="pointer-events-none absolute inset-x-0 bottom-2 flex items-center justify-center gap-1.5">
+        {scrollable ? (
+          <ShowLessButton
+            containerRef={scrollElementRef}
+            getScroller={getScroller}
+            onScrollToFold={onScrollToFold}
+          />
+        ) : null}
+        {hasUnseenUpdates ? (
           <Button
             type="button"
             variant="outline"
@@ -790,8 +817,8 @@ export function SubagentTranscript({
           >
             Jump to latest
           </Button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -868,7 +895,11 @@ const ThinkingBlock = memo(function ThinkingBlock({
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div className="min-w-0" data-subagent-transcript-entry="thinking">
+    <div
+      className="min-w-0"
+      data-subagent-transcript-entry="thinking"
+      data-open-fold={expanded ? "header" : undefined}
+    >
       <div className="flex min-w-0 items-center gap-2 leading-5">
         <span className="min-w-0 flex-1 truncate text-[12px] leading-5 text-muted-foreground italic">
           {item.text}
@@ -918,7 +949,11 @@ const TranscriptMessage = memo(function TranscriptMessage({
   const folded = foldable && !expanded;
 
   return (
-    <div className="min-w-0" data-subagent-transcript-entry={item.role}>
+    <div
+      className="min-w-0"
+      data-subagent-transcript-entry={item.role}
+      data-open-fold={foldable && expanded ? "header" : undefined}
+    >
       {/* A labelled role keeps its meta row: the label is the row's first line,
           and the time sits at the end of it. The agent's own prose has no label,
           so the time rides the first line of the prose instead. */}
@@ -1040,6 +1075,7 @@ const TranscriptInstruction = memo(function TranscriptInstruction({
       className="min-w-0 surface-group px-2.5 py-2"
       data-subagent-transcript-instruction="true"
       data-subagent-transcript-entry={instruction.label === "System" ? "system" : "user"}
+      data-open-fold={foldable && expanded ? "header" : undefined}
     >
       <div className="flex min-w-0 items-baseline gap-2">
         <span className="shrink-0 text-[12px] leading-4 text-muted-foreground select-none">
