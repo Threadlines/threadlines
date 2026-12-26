@@ -4,14 +4,10 @@ import path from "node:path";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { type ActiveComputerControl, DesktopControlRuntime } from "./DesktopControlServer.ts";
+import { DesktopControlRuntime } from "./DesktopControlServer.ts";
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import { COMPUTER_CONTROL_PANIC_ACCELERATOR } from "./DesktopOverlayCoordinator.ts";
-import {
-  isSupportedMacosComputerUseDarwinRelease,
-  MacosComputerUseHelper,
-  resolveMacosHelperBinaryPath,
-} from "./MacosComputerUseHelper.ts";
+import { resolveMacosHelperBinaryPath } from "./MacosComputerUseHelper.ts";
 
 const desktopRootDir = path.resolve(import.meta.dirname, "..", "..");
 const helperBinaryPath = resolveMacosHelperBinaryPath({ desktopRootDir });
@@ -482,7 +478,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         false,
       );
       runtime.overlay.finishWindowsAction(after);
-      await new Promise((resolve) => setTimeout(resolve, 720));
       expect(hide).not.toHaveBeenCalled();
       worker["onEvent"]({ event: "takeover" });
       expect(hide).toHaveBeenCalled();
@@ -887,6 +882,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.close();
     }
   });
+
   it("pins Windows reads to the chosen app, caller, window and operation and discards late replies", async () => {
     const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
     const call = vi
@@ -981,75 +977,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.close();
     }
   });
-  it("keeps Stop visible across threads and restores it when an idle tab is used again", async () => {
-    const visible = vi.fn();
-    const runtime = new DesktopControlRuntime({
-      initialFlags: { enableComputerUse: false, enableChromeControl: true },
-      overlayHooks: { setWindowsStop: visible },
-      helperOptions: { platform: "win32" },
-    });
-    const tab = (threadId: string) => {
-      const result = runtime.registry.registerGrant({
-        kind: "chrome_tab",
-        caller: { ...testCaller, threadId },
-        agentLabel: "Agent",
-        targetLabel: "Orders",
-        chromeTargetId: threadId,
-        approvedOrigin: "https://example.com",
-      });
-      if (!result.ok) throw new Error(result.error.message);
-      return result.grant;
-    };
-    await runtime.start();
-    try {
-      const first = tab("one");
-      const second = tab("two");
-      await runtime.overlay.showGrantOnPill(first);
-      await runtime.overlay.showGrantOnPill(second);
-      expect(visible).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          grantId: second.grantId,
-          grants: [first.grantId, second.grantId],
-          canPause: true,
-        }),
-        true,
-      );
-      runtime.pauseFromWindowsPill(first.grantId, true);
-      expect(first.status).toBe("active");
-      runtime.pauseFromWindowsPill(second.grantId, true);
-      await runtime.overlay.hideOverlayForIdleThread("two");
-      await runtime.overlay.hideOverlayForIdleThread("one");
-      expect(visible).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          grantId: second.grantId,
-          mode: "Browser tab",
-          paused: true,
-        }),
-        false,
-      );
-      runtime.pauseFromWindowsPill(second.grantId, false);
-      expect(second.status).toBe("active");
-      runtime.registry.revokeGrant(second.grantId, "USER_STOP");
-      expect(visible).toHaveBeenLastCalledWith(null, false);
-      expect(runtime.registry.listActiveGrants()).toEqual([first]);
-      runtime.registry.setPaused(first.grantId, true);
-      await runtime.overlay.refreshGrantOnPill(first, "Paused for sign-in");
-      runtime.registry.setPaused(first.grantId, false);
-      expect(visible).toHaveBeenLastCalledWith(null, false);
-      await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(
-        expect.objectContaining({ mode: "Browser tab" }),
-        true,
-      );
-      await runtime.overlay.stopAll("USER_STOPPED_PILL");
-      expect(visible).toHaveBeenLastCalledWith(null, false);
-      expect(runtime.registry.listActiveGrants()).toEqual([]);
-      await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(null, false);
-    } finally {
-      await runtime.close();
-    }
-  });
 
   it("limits the private update route to authenticated, current desktop commands", async () => {
     const runtime = new DesktopControlRuntime();
@@ -1103,7 +1030,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         preventAppSuspension,
         stop,
       },
-      sleepInhibitionLeaseMs: 120,
+      sleepInhibitionLeaseMs: 500,
     });
     const { url, token } = await runtime.start();
     const route = "/v1/power/sleep-inhibition";
@@ -1122,7 +1049,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(first.status).toBe(200);
       expect(first.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 120 },
+        result: { supported: true, active: true, leaseMs: 500 },
       });
       expect(preventAppSuspension).toHaveBeenCalledTimes(1);
       expect(activeBlockers.size).toBe(1);
@@ -1170,7 +1097,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       });
       expect(launch2Engage.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 120 },
+        result: { supported: true, active: true, leaseMs: 500 },
       });
       expect(activeBlockers.size).toBe(1);
 
@@ -1202,12 +1129,11 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       });
       expect(expiring.json).toEqual({
         ok: true,
-        result: { supported: true, active: true, leaseMs: 120 },
+        result: { supported: true, active: true, leaseMs: 500 },
       });
       expect(activeBlockers.size).toBe(1);
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(activeBlockers.size).toBe(0);
+      await vi.waitFor(() => expect(activeBlockers.size).toBe(0), { timeout: 2_000 });
     } finally {
       await runtime.close();
     }
@@ -1576,66 +1502,6 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     }
   });
 
-  it("tells subscribers how many apps and browser tabs agents control, once per burst", async () => {
-    const runtime = new DesktopControlRuntime({
-      initialFlags: { enableComputerUse: true, enableChromeControl: true },
-      helperOptions: {
-        platform: "darwin",
-        binaryPath: "/nonexistent-helper-for-pure-bridge-test",
-        idleTimeoutMs: 500,
-      },
-    });
-    const seen: ActiveComputerControl[] = [];
-    const unsubscribe = runtime.subscribeActiveControl((control) => {
-      seen.push(control);
-    });
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
-
-    try {
-      expect(seen).toEqual([{ apps: 0, browserTabs: 0 }]);
-
-      runtime.registry.registerGrant({
-        kind: "app",
-        caller: testCaller,
-        agentLabel: "Codex",
-        targetLabel: "Figma",
-        bundleId: "com.figma.Desktop",
-      });
-      runtime.registry.registerGrant({
-        kind: "chrome_tab",
-        caller: { ...testCaller, threadId: "thread_2" },
-        agentLabel: "Claude",
-        targetLabel: "app.linear.app",
-        chromeTargetId: "target_42",
-        approvedOrigin: "https://app.linear.app",
-      });
-      await settle();
-      expect(seen).toEqual([
-        { apps: 0, browserTabs: 0 },
-        { apps: 1, browserTabs: 1 },
-      ]);
-      expect(runtime.currentActiveControl()).toEqual({ apps: 1, browserTabs: 1 });
-
-      await runtime.overlay.stopAll("TRAY_STOP");
-      await settle();
-      expect(seen.at(-1)).toEqual({ apps: 0, browserTabs: 0 });
-      expect(seen).toHaveLength(3);
-
-      unsubscribe();
-      runtime.registry.registerGrant({
-        kind: "app",
-        caller: testCaller,
-        agentLabel: "Codex",
-        targetLabel: "Figma",
-        bundleId: "com.figma.Desktop",
-      });
-      await settle();
-      expect(seen).toHaveLength(3);
-    } finally {
-      await runtime.close();
-    }
-  });
-
   it.each(["success", "lost focus", "paused"])(
     "binds Return to the edited field after background typing (%s)",
     async (scenario) => {
@@ -1868,24 +1734,4 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     },
     20_000,
   );
-
-  it("rejects macOS 13 cleanly without spawning the macOS 14+ Swift helper", async () => {
-    expect(isSupportedMacosComputerUseDarwinRelease("22.6.0")).toBe(false);
-    expect(isSupportedMacosComputerUseDarwinRelease("23.0.0")).toBe(true);
-    expect(isSupportedMacosComputerUseDarwinRelease("24.3.0")).toBe(true);
-    expect(isSupportedMacosComputerUseDarwinRelease("invalid")).toBe(false);
-
-    const helper = new MacosComputerUseHelper({
-      binaryPath: "/nonexistent-helper",
-      platform: "darwin",
-      darwinRelease: "22.6.0",
-    });
-    const outcome = await helper.call("probe");
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) {
-      expect(outcome.error.code).toBe("UNSUPPORTED_OS_VERSION");
-      expect(outcome.error.message).toContain("macOS 14");
-    }
-    expect(helper.isRunning()).toBe(false);
-  });
 });

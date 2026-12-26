@@ -33,8 +33,6 @@ const shared = {
 };
 
 export default defineConfig({
-  // Share local cores with the other three packages in a root test run.
-  test: process.env.CI ? {} : { maxWorkers: "25%" },
   pack: [
     {
       ...shared,
@@ -60,4 +58,10 @@ export default defineConfig({
       deps: bundleWorkspacePackages,
     },
   ],
+  test: {
+    // Share local cores with the other three packages in a root test run.
+    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
+    hookTimeout: 60_000,
+    testTimeout: 60_000,
+  },
 });

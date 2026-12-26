@@ -656,6 +656,74 @@ describe("ci-precheck", () => {
     assert.equal(apiFallback.warmCache, false);
   });
 
+  it("warms the Windows native helper cache independently of pnpm cache hits", async () => {
+    const expectedPnpmKey = `${PNPM_CACHE_KEY_PREFIX}${PNPM_LOCK_HASH}`;
+    const nativePrefix = "windows-computer-use-v1-0123456789abcdef-";
+    const basePushRoutes = {
+      [`repos/${REPO}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${QUEUED_SHA}&per_page=20`]:
+        {
+          workflow_runs: [
+            {
+              id: 47291728346,
+              status: "completed",
+              conclusion: "success",
+              head_branch: `gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+              created_at: "2026-12-04T07:45:00Z",
+              html_url: "https://github.com/Threadlines/threadlines/actions/runs/47291728346",
+            },
+          ],
+        },
+      [`repos/${REPO}/actions/runs/47291728346/jobs?filter=latest&per_page=100`]: {
+        jobs: passingJobs(),
+      },
+      [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedPnpmKey)}&per_page=100`]:
+        {
+          total_count: 1,
+          actions_caches: [{ key: expectedPnpmKey }],
+        },
+    };
+
+    const missingNative = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(nativePrefix)}&per_page=100`]:
+          { total_count: 0, actions_caches: [] },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      windowsNativeCacheKeyPrefix: nativePrefix,
+      nowMs: NOW_MS,
+    });
+    assert.equal(missingNative.skipPushCi, true);
+    assert.equal(missingNative.warmCache, false);
+    assert.equal(missingNative.warmWindowsNativeCache, true);
+
+    const presentNative = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(nativePrefix)}&per_page=100`]:
+          { total_count: 1, actions_caches: [{ key: `${nativePrefix}deadbeef` }] },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      windowsNativeCacheKeyPrefix: nativePrefix,
+      nowMs: NOW_MS,
+    });
+    assert.equal(presentNative.skipPushCi, true);
+    assert.equal(presentNative.warmCache, false);
+    assert.equal(presentNative.warmWindowsNativeCache, false);
+  });
+
   it("fails open and runs full CI when the GitHub API throws", async () => {
     const result = await evaluatePrecheck({
       ...baseMergeGroupInput(),

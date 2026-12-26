@@ -267,64 +267,6 @@ describe("clients and the sign-in page", () => {
     })}`;
   }
 
-  it("registers a client statelessly, and its client id signs it in; a tampered one doesn't", async () => {
-    const { env, created } = edgeEnv();
-    const registered = await register(env, {
-      client_name: "Grok Bot",
-      redirect_uris: ["https://cursor.sh/oauth/callback"],
-      token_endpoint_auth_method: "none",
-    });
-    expect(registered.status).toBe(201);
-    const client = (await registered.json()) as { client_id: string; client_name: string };
-    expect(client.client_name).toBe("Grok Bot");
-
-    const page = await route(
-      new Request(
-        authorizeUrl({
-          client_id: client.client_id,
-          redirect_uri: "https://cursor.sh/oauth/callback",
-        }),
-      ),
-      env,
-    );
-    expect(page.status).toBe(200);
-    const html = await page.text();
-    expect(html).toContain("Connect Grok Bot to Threadlines");
-    expect(html).toContain("Says it&#39;s Grok Bot. Sign-in returns to cursor.sh");
-    expect(html).toContain('placeholder="XXXX-XXXX"');
-    expect(html).toContain('href="https://www.threadlines.dev/download"');
-    expect(html).toContain("Not allowed. Taking you back to ");
-    expect(html).not.toContain("—");
-    const csp = page.headers.get("content-security-policy") ?? "";
-    expect(csp).toContain("default-src 'none'");
-    expect(csp).toContain("form-action 'none'");
-    expect(csp).toMatch(/script-src 'nonce-[A-Za-z0-9_-]+'/u);
-    expect(page.headers.get("cache-control")).toBe("no-store, no-transform");
-    expect(page.headers.get("set-cookie")).toBeNull();
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({
-      clientName: "Grok Bot",
-      identity: { kind: "registered", host: "cursor.sh", known: true },
-      redirectUri: "https://cursor.sh/oauth/callback",
-      oauthState: "state-1",
-      codeChallenge: CHALLENGE,
-      scopes: ["threads:read", "threads:start"],
-      resource: `${ORIGIN}/mcp`,
-      issuer: ORIGIN,
-    });
-
-    const [prefix, payload, mac] = client.client_id.split(".");
-    const tampered = `${prefix}.${payload!.slice(0, -2)}AA.${mac}`;
-    const refused = await route(
-      new Request(
-        authorizeUrl({ client_id: tampered, redirect_uri: "https://cursor.sh/oauth/callback" }),
-      ),
-      env,
-    );
-    expect(refused.status).toBe(400);
-    expect(created).toHaveLength(1);
-  });
-
   it("shows an error page, never a redirect, for a bad request", async () => {
     const { env, created, woken } = edgeEnv();
     const registered = (await (

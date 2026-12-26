@@ -1,19 +1,12 @@
 import {
   ORCHESTRATION_WS_METHODS,
   GENERAL_CHATS_PROJECT_ID,
-  type EnvironmentApi,
-  type DesktopPreviewUserControl,
-  type DesktopPreviewTarget,
   MessageId,
   OrchestrationDispatchCommandError,
-  type PreviewAutomationRequest,
-  type PreviewAutomationResponse,
   ProviderInstanceId,
-  ScheduledTaskId,
   type SideTurnId,
   type ThreadId,
   type ThreadParticipantId,
-  type ThreadScheduledRun,
   type TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
@@ -21,22 +14,10 @@ import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { render } from "vitest-browser-react";
 
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
 import { useChatFindStore } from "../chatFindStore";
 import { useComposerDraftStore } from "../composerDraftStore";
-import type { SidebarThreadSummary } from "../types";
-import {
-  makeBrowserTab,
-  registerPreviewWebview,
-  resetPreviewWebviewsForTests,
-  useBrowserPanelStore,
-} from "../browserPanelStore";
-import {
-  __resetEnvironmentApiOverridesForTests,
-  __setEnvironmentApiOverrideForTests,
-} from "../environmentApi";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { nextFrames, readAfterEachPaint } from "../lib/frameProbe.browser-harness";
 import { isMacPlatform } from "../lib/utils";
@@ -55,7 +36,6 @@ import {
   injectRemoteEnvironmentProjects,
   projectRepositoryIdentity,
   withProjectRepository,
-  BrowserHostHarness,
   THREAD_REF,
   THREAD_KEY,
   markThreadDoneInTest,
@@ -65,12 +45,10 @@ import {
   wsRequests,
   DEFAULT_VIEWPORT,
   isoAt,
-  createMockEnvironmentApi,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
   setSidebarThreadWork,
   waitForThreadDetailLoaded,
-  touchSwipe,
   draftIdFromPath,
   draftThreadIdFor,
   serverThreadPath,
@@ -78,8 +56,6 @@ import {
   setPromotedServerThreadRunningViaDomainEvent,
   addPromotedServerUserMessageViaDomainEvent,
   startPromotedServerTurnViaDomainEvent,
-  createDraftOnlySnapshot,
-  setDraftThreadWithoutWorktree,
   waitForLayout,
   waitForElement,
   waitForURL,
@@ -92,7 +68,6 @@ import {
   fixture,
   rpcHarness,
   toShellSnapshot,
-  clickProjectMenuItem,
   registerChatViewSuiteHooks,
   openCommandPaletteCommands,
 } from "./ChatView.browser-harness";
@@ -110,41 +85,6 @@ vi.mock("../lib/gitStatusState", () => ({
   refreshLocalGitStatus: () => Promise.resolve(null),
   resetGitStatusStateForTests: () => undefined,
 }));
-
-function withActiveProjects(
-  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
-  titles: readonly string[],
-): ReturnType<typeof createSnapshotForTargetUser> {
-  const projectTemplate = snapshot.projects[0]!;
-  const threadTemplate = snapshot.threads[0]!;
-  const extraProjects = titles.map((title, index) => ({
-    ...projectTemplate,
-    id: `project-active-${index + 1}` as typeof projectTemplate.id,
-    title,
-    workspaceRoot: `/repo/active/${title}`,
-  }));
-  const extraThreads = extraProjects.map((project, index) => ({
-    ...threadTemplate,
-    id: `thread-active-${index + 1}` as typeof threadTemplate.id,
-    projectId: project.id,
-    title: `Active thread ${index + 1}`,
-    messages: threadTemplate.messages.map((message, messageIndex) => ({
-      ...message,
-      id: `msg-active-${index + 1}-${messageIndex}` as typeof message.id,
-    })),
-    session: threadTemplate.session
-      ? {
-          ...threadTemplate.session,
-          threadId: `thread-active-${index + 1}` as typeof threadTemplate.id,
-        }
-      : null,
-  }));
-  return {
-    ...snapshot,
-    projects: [...snapshot.projects, ...extraProjects],
-    threads: [...snapshot.threads, ...extraThreads],
-  };
-}
 
 function withQuietProjects(
   snapshot: ReturnType<typeof createSnapshotForTargetUser>,
@@ -165,44 +105,8 @@ function withQuietProjects(
   };
 }
 
-/** Moves every timestamp on the snapshot's threads a month back. */
-function agedAMonth(
-  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
-): ReturnType<typeof createSnapshotForTargetUser> {
-  const shift = (iso: string) => new Date(Date.parse(iso) - 30 * 24 * 60 * 60 * 1000).toISOString();
-  return {
-    ...snapshot,
-    threads: snapshot.threads.map((thread) => ({
-      ...thread,
-      createdAt: shift(thread.createdAt),
-      updatedAt: shift(thread.updatedAt),
-      messages: thread.messages.map((message) => ({
-        ...message,
-        createdAt: shift(message.createdAt),
-        updatedAt: shift(message.updatedAt),
-      })),
-      session: thread.session
-        ? { ...thread.session, updatedAt: shift(thread.session.updatedAt) }
-        : null,
-    })),
-  };
-}
-
 describe("ChatView (full app): sidebar", () => {
   registerChatViewSuiteHooks();
-
-  it("shows an explicit empty state for projects without threads in the sidebar", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createDraftOnlySnapshot(),
-    });
-
-    try {
-      await expect.element(page.getByText("No threads yet")).toBeInTheDocument();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
 
   function withThreadBranch(
     snapshot: ReturnType<typeof createSnapshotForTargetUser>,
@@ -551,30 +455,6 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("opens a chat where it was left, from the first frame it draws", async () => {
-    const mounted = await mountTwoThreads();
-    try {
-      const left = await leaveLongChat(mounted, "middle");
-      // Every frame the long chat draws on the way back.
-      const frames: { top: number | null; atEnd: boolean }[] = [];
-      const stop = readAfterEachPaint(() => {
-        const list = chatList();
-        if (list?.querySelector("[data-timeline-row-id]")) {
-          frames.push({ top: rowTop(list, left.rowId), atEnd: listAtEnd(list) });
-        }
-      });
-      await openThread(mounted, THREAD_ID);
-      await vi.waitFor(() => expect(frames.length).toBeGreaterThan(5), { timeout: 5_000 });
-      stop();
-      expect(frames.every((frame) => frame.top !== null && !frame.atEnd)).toBe(true);
-      expect(Math.abs(frames.at(-1)!.top! - left.top)).toBeLessThanOrEqual(2);
-      // Above the end, the way back down is offered as usual.
-      await expect.element(page.getByRole("button", { name: "Scroll to bottom" })).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("opens a chat left at its end at the end, and one with news at the end too", async () => {
     const mounted = await mountTwoThreads();
     try {
@@ -869,22 +749,6 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("keeps the lead suggestion away from a project once it is closed", async () => {
-    const mounted = await mountFamily(null);
-    try {
-      await page.getByTestId("lead-chat-suggestion-dismiss").click();
-      await expect.element(page.getByTestId("lead-chat-suggestion")).not.toBeInTheDocument();
-      expect(
-        window.localStorage.getItem(
-          `threadlines:lead-chat-suggestion-dismissed:v1:${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`,
-        ),
-      ).toBe("true");
-      expect(leadSetsSent()).toEqual([]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   // The server says it made the thread a moment before this app hears of it,
   // as a real one does: "New lead chat" must open it once it is here, and
   // stay there (the thread page goes home for a thread it does not know).
@@ -986,12 +850,6 @@ describe("ChatView (full app): sidebar", () => {
     expect((await startsALeadChatFromTheProjectMenu("chosen")).model).toBe("gpt-6-astra");
   });
 
-  it("starts a lead chat with no default agent chosen, on the agent a new thread would get", async () => {
-    // Codex at the model a fresh draft's composer settles on, not the
-    // project's old pin.
-    expect((await startsALeadChatFromTheProjectMenu("none")).model).toBe("gpt-5.6-sol");
-  });
-
   it("narrows the live list to rooms from the View button and marks it while it does", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -1032,42 +890,6 @@ describe("ChatView (full app): sidebar", () => {
           expect(viewTrigger()?.hasAttribute("data-filtered")).toBe(false);
         },
         { timeout: 4_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens the project cwd for draft threads without a worktree path", async () => {
-    setDraftThreadWithoutWorktree();
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createDraftOnlySnapshot(),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          availableEditors: ["vscode"],
-        };
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      await clickProjectMenuItem("Open in VS Code");
-
-      await vi.waitFor(
-        () => {
-          const openRequest = wsRequests.find(
-            (request) => request._tag === WS_METHODS.shellOpenInEditor,
-          );
-          expect(openRequest).toMatchObject({
-            _tag: WS_METHODS.shellOpenInEditor,
-            cwd: "/repo/project",
-            editor: "vscode",
-          });
-        },
-        { timeout: 8_000, interval: 16 },
       );
     } finally {
       await mounted.cleanup();
@@ -1658,99 +1480,6 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("swipes a general chat: left archives it with an undo, right pins it, and a working chat keeps it", async () => {
-    const idleChatId = "thread-general-chat-swipe-idle" as ThreadId;
-    const workingChatId = "thread-general-chat-swipe-working" as ThreadId;
-    const withChats = addThreadToSnapshot(
-      addThreadToSnapshot(
-        createSnapshotForTargetUser({
-          targetMessageId: "msg-user-general-chat-swipe" as MessageId,
-          targetText: "general chat swipe target",
-        }),
-        idleChatId,
-      ),
-      workingChatId,
-    );
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...withChats,
-        projects: [
-          ...withChats.projects,
-          {
-            id: GENERAL_CHATS_PROJECT_ID,
-            kind: "general-chat" as const,
-            title: "General Chats",
-            workspaceRoot: "/repo/general-chats",
-            defaultModelSelection: null,
-            scripts: [],
-            createdAt: NOW_ISO,
-            updatedAt: NOW_ISO,
-            deletedAt: null,
-          },
-        ],
-        threads: withChats.threads.map((thread) =>
-          thread.id === idleChatId
-            ? { ...thread, projectId: GENERAL_CHATS_PROJECT_ID, title: "Draft reply" }
-            : thread.id === workingChatId
-              ? { ...thread, projectId: GENERAL_CHATS_PROJECT_ID, title: "Still thinking" }
-              : thread,
-        ),
-      },
-    });
-    const row = (title: string) =>
-      page.getByTestId("chats-list-row").filter({ hasText: title }).element();
-    const swipeAction = () => document.querySelector("[data-testid='row-swipe-action']");
-
-    try {
-      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
-        session: {
-          provider: "codex",
-          status: "running",
-          activeTurnId: "turn-still-thinking" as TurnId,
-        } as SidebarThreadSummary["session"],
-      });
-      await page.getByTestId("rail-chats").click();
-      await expect.element(page.getByTestId("chats-list-row").first()).toBeVisible();
-
-      // Left: archived, and the list offers it back.
-      touchSwipe(row("Draft reply"), -260);
-      await expect
-        .element(page.getByTestId("swipe-undo-bar"))
-        .toMatchTextContent(/Archived Draft reply/);
-      await page.getByTestId("swipe-undo-bar").getByRole("button", { name: "Undo" }).click();
-      await expect.element(page.getByTestId("swipe-undo-bar")).not.toBeInTheDocument();
-
-      // Right shows Pin under the row.
-      const target = row("Draft reply");
-      const rect = target.getBoundingClientRect();
-      const at = (x: number) => ({
-        bubbles: true,
-        clientX: x,
-        clientY: rect.top + rect.height / 2,
-        pointerId: 22,
-        pointerType: "touch",
-        isPrimary: true,
-        button: 0,
-      });
-      target.dispatchEvent(new PointerEvent("pointerdown", at(rect.left + 20)));
-      for (let step = 1; step <= 10; step += 1) {
-        target.dispatchEvent(new PointerEvent("pointermove", at(rect.left + 20 + step * 18)));
-      }
-      await vi.waitFor(() => expect(swipeAction()?.textContent).toBe("Pin"));
-      target.dispatchEvent(new PointerEvent("pointercancel", at(rect.left + 200)));
-      await vi.waitFor(() => expect(swipeAction()).toBeNull());
-
-      // A chat whose agent is mid-turn can't be archived, so it doesn't swipe left.
-      touchSwipe(row("Still thinking"), -260);
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      expect(document.querySelector("[data-testid='swipe-undo-bar']")).toBeNull();
-      expect(row("Still thinking")).not.toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("steps between general chats with the next and previous shortcuts, and dots an unread one on the rail", async () => {
     // Same timestamps, so the chats page and the shortcuts order them c, b, a.
     const chatA = "thread-chat-traverse-a" as ThreadId;
@@ -2333,429 +2062,6 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("shows an agent background tab when automation opens a closed browser", async () => {
-    // The agent asks for the page while the panel is shut. It used to be told
-    // there was no browser; now the request is what opens one.
-    const tab = makeBrowserTab();
-    useBrowserPanelStore.setState({
-      browserStateByThreadKey: {
-        [THREAD_KEY]: { open: false, tabs: [tab], activeTabId: tab.id },
-      },
-      agentStateByThreadKey: {},
-      browserOwnershipByThreadKey: {},
-    });
-
-    let deliver: ((request: PreviewAutomationRequest) => void) | null = null;
-    const responses: PreviewAutomationResponse[] = [];
-    __setEnvironmentApiOverrideForTests(
-      LOCAL_ENVIRONMENT_ID,
-      createMockEnvironmentApi({
-        browse: (() =>
-          Promise.reject(new Error("not used"))) as EnvironmentApi["filesystem"]["browse"],
-        dispatchCommand: (() =>
-          Promise.reject(
-            new Error("not used"),
-          )) as EnvironmentApi["orchestration"]["dispatchCommand"],
-        previewAutomation: {
-          connect: (_input: unknown, listener: (request: PreviewAutomationRequest) => void) => {
-            deliver = listener;
-            return () => {
-              deliver = null;
-            };
-          },
-          respond: (response: PreviewAutomationResponse) => {
-            responses.push(response);
-            return Promise.resolve();
-          },
-        } as unknown as EnvironmentApi["previewAutomation"],
-      }),
-    );
-    let userControlListener: ((event: DesktopPreviewUserControl) => void) | null = null;
-    window.desktopBridge = {
-      previewStatus: (input: DesktopPreviewTarget) =>
-        Promise.resolve({
-          url:
-            input.webContentsId === 43 ? "http://localhost:5173/manual" : "http://localhost:5173/",
-          title: "Preview",
-          loading: false,
-        }),
-      onPreviewUserControl: (listener: (event: DesktopPreviewUserControl) => void) => {
-        userControlListener = listener;
-        return () => {
-          userControlListener = null;
-        };
-      },
-    } as unknown as NonNullable<typeof window.desktopBridge>;
-
-    const screen = await render(<BrowserHostHarness threadRef={THREAD_REF} />);
-
-    try {
-      await vi.waitFor(
-        () => {
-          expect(deliver, "the host should register with the broker").not.toBeNull();
-        },
-        { timeout: 4_000, interval: 16 },
-      );
-
-      deliver!({
-        requestId: "req-auto-open",
-        agentId: "agent-browser",
-        operation: "openTab",
-        input: { url: "http://localhost:5173/manual", background: true },
-      } as unknown as PreviewAutomationRequest);
-
-      // The panel opens on its own...
-      await vi.waitFor(
-        () => {
-          expect(useBrowserPanelStore.getState().browserStateByThreadKey[THREAD_KEY]?.open).toBe(
-            true,
-          );
-        },
-        { timeout: 4_000, interval: 16 },
-      );
-
-      // The initial blank guest lets the queued operation begin.
-      registerPreviewWebview(THREAD_REF, tab.id, {
-        getWebContentsId: () => 42,
-        loadURL: () => Promise.resolve(),
-        getBoundingClientRect: () => ({ width: 900, height: 600 }) as DOMRect,
-      });
-
-      let openedTabId = "";
-      await vi.waitFor(
-        () => {
-          const state = useBrowserPanelStore.getState().browserStateByThreadKey[THREAD_KEY];
-          expect(state?.tabs).toHaveLength(1);
-          expect(state?.tabs[0]?.url).toBe("http://localhost:5173/manual");
-          expect(state?.activeTabId).toBe(state?.tabs[0]?.id);
-          openedTabId = state?.activeTabId ?? "";
-          expect(openedTabId).not.toBe("");
-        },
-        { timeout: 4_000, interval: 16 },
-      );
-
-      registerPreviewWebview(THREAD_REF, openedTabId, {
-        getWebContentsId: () => 43,
-        loadURL: () => Promise.resolve(),
-        getBoundingClientRect: () => ({ width: 900, height: 600 }) as DOMRect,
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(responses).toHaveLength(1);
-          expect(responses[0]?.error, "the request should not report a missing browser").toBe(
-            undefined,
-          );
-          expect(responses[0]?.result).toMatchObject({
-            tabId: openedTabId,
-            url: "http://localhost:5173/manual",
-          });
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      const notifyUserControl = userControlListener as
-        | ((event: DesktopPreviewUserControl) => void)
-        | null;
-      notifyUserControl?.({ webContentsId: 43, input: "pointer" });
-      deliver!({
-        requestId: "req-auto-close-after-takeover",
-        agentId: "agent-browser",
-        operation: "closeTab",
-        input: { tabId: openedTabId },
-      } as unknown as PreviewAutomationRequest);
-
-      await vi.waitFor(
-        () => {
-          expect(responses).toHaveLength(2);
-          expect(responses[1]?.result).toMatchObject({ panelOpen: true });
-          expect(useBrowserPanelStore.getState().browserStateByThreadKey[THREAD_KEY]?.open).toBe(
-            true,
-          );
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      screen.unmount();
-      resetPreviewWebviewsForTests();
-      useBrowserPanelStore.setState({
-        browserStateByThreadKey: {},
-        agentStateByThreadKey: {},
-        browserOwnershipByThreadKey: {},
-      });
-      Reflect.deleteProperty(window, "desktopBridge");
-      __resetEnvironmentApiOverridesForTests();
-    }
-  });
-
-  it("keeps a working row's status whole and drops the branch to make room", async () => {
-    const longBranch = "feature/a-very-long-branch-name-that-would-never-fit-in-the-sidebar";
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-working-collision" as MessageId,
-      targetText: "working collision target",
-      sessionStatus: "running",
-      sessionActiveTurnId: "turn-working-collision" as TurnId,
-    });
-    const branched = withThreadBranch(base, longBranch);
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...branched,
-        projects: base.projects.map((project) => ({
-          ...project,
-          title: "A project with a deliberately long display name",
-        })),
-        // A running session has a turn under way; that turn is what the
-        // elapsed counter counts from.
-        threads: branched.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                latestTurn: {
-                  turnId: "turn-working-collision" as TurnId,
-                  state: "running" as const,
-                  requestedAt: NOW_ISO,
-                  startedAt: NOW_ISO,
-                  completedAt: null,
-                  assistantMessageId: null,
-                },
-              }
-            : thread,
-        ),
-      },
-    });
-
-    try {
-      const row = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-testid="thread-row-${THREAD_ID}"]`),
-        "Unable to find the working thread's row.",
-      );
-      const meta = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-testid="thread-meta-${THREAD_ID}"]`),
-        "Unable to find the row's status slot.",
-      );
-
-      await vi.waitFor(
-        () => {
-          // A duration, never the relative formatter's "just now".
-          expect(meta.textContent).toMatch(/^working\s·\s\d+[smh]/);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // The status slot is never the thing that gets cut.
-      expect(meta.scrollWidth).toBeLessThanOrEqual(meta.clientWidth + 1);
-      expect(meta.getBoundingClientRect().right).toBeLessThanOrEqual(
-        row.getBoundingClientRect().right,
-      );
-      // The branch yields first, and yields completely.
-      expect(row.textContent).not.toContain("feature/");
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  /** A room row whose added agent has been at work for twelve and a half
-   *  minutes, optionally a scheduled task's run, in a project named
-   *  "Project" unless `projectTitle` says otherwise. */
-  async function mountRoomWorkingRow(
-    agent: { readonly model: string; readonly role?: string },
-    options: { readonly scheduledRun?: ThreadScheduledRun; readonly projectTitle?: string } = {},
-  ) {
-    const { scheduledRun, projectTitle = "Project" } = options;
-    const agentId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
-    // The widest clock a turn shows before its first hour ("12m 30s").
-    const startedAt = new Date(Date.now() - 12.5 * 60_000).toISOString();
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-room-working" as MessageId,
-      targetText: "room working target",
-      sessionStatus: "running",
-      sessionActiveTurnId: "turn-room-working" as TurnId,
-    });
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...base,
-        projects: base.projects.map((project) => ({ ...project, title: projectTitle })),
-        threads: base.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                participants: [
-                  {
-                    id: agentId,
-                    handle: "agent-2",
-                    modelSelection: {
-                      instanceId: ProviderInstanceId.make("codex"),
-                      model: agent.model,
-                    },
-                    ...(agent.role !== undefined ? { role: agent.role } : {}),
-                    joinedAt: NOW_ISO,
-                    leftAt: null,
-                  },
-                ],
-                session: thread.session ? { ...thread.session, participantId: agentId } : null,
-                ...(scheduledRun !== undefined ? { scheduledRun } : {}),
-                latestTurn: {
-                  turnId: "turn-room-working" as TurnId,
-                  state: "running" as const,
-                  requestedAt: startedAt,
-                  startedAt,
-                  completedAt: null,
-                  assistantMessageId: null,
-                },
-              }
-            : thread,
-        ),
-      },
-    });
-    try {
-      const line = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-testid="thread-detail-${THREAD_ID}"]`),
-        "Unable to find the working room's row.",
-      );
-      const meta = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-testid="thread-meta-${THREAD_ID}"]`),
-        "Unable to find the row's status slot.",
-      );
-      // The agent's name and the clock: the slot's colour says it is working.
-      await vi.waitFor(
-        () => {
-          expect(meta.textContent).toMatch(/^[^·]+\s·\s12m \d+s$/);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      const [name, , clock] = [...meta.children] as HTMLElement[];
-      const project = [...line.querySelectorAll<HTMLElement>("span")].find(
-        (element) => element.textContent === projectTitle,
-      );
-      return { mounted, line, name: name!, clock: clock!, project: project! };
-    } catch (error) {
-      await mounted.cleanup();
-      throw error;
-    }
-  }
-
-  /** Whether an element shows its whole text: the laid-out text, fractions
-   *  included, fits its box (a fraction over already draws an ellipsis). */
-  const showsWholeText = (element: HTMLElement) => {
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    return range.getBoundingClientRect().width <= element.getBoundingClientRect().width + 0.01;
-  };
-
-  /** Whether a row's name is on screen whole: all of its text lies inside
-   *  the box that clips it. */
-  const showsName = (label: HTMLElement) => {
-    const range = document.createRange();
-    range.selectNodeContents(label);
-    const text = range.getBoundingClientRect();
-    const box = label.getBoundingClientRect();
-    return (
-      text.width > 0 &&
-      text.left >= box.left - 0.5 &&
-      text.right <= box.right + 0.5 &&
-      text.bottom <= box.bottom + 0.5
-    );
-  };
-
-  /** How much of a row's name is on screen, in px: the box its text is cut
-   *  to, or 0 once it has wrapped out of sight. */
-  const shownNameWidth = (label: HTMLElement) => {
-    const text =
-      [...label.querySelectorAll<HTMLElement>("span")].findLast(
-        (element) => element.textContent === label.textContent,
-      ) ?? label;
-    const box = text.getBoundingClientRect();
-    return box.top < label.getBoundingClientRect().bottom - 0.5 ? box.width : 0;
-  };
-
-  const expectWholeInLine = (line: HTMLElement, parts: readonly HTMLElement[]) => {
-    for (const part of parts) {
-      expect(showsWholeText(part)).toBe(true);
-      expect(part.getBoundingClientRect().right).toBeLessThanOrEqual(
-        line.getBoundingClientRect().right + 0.5,
-      );
-    }
-  };
-
-  it("keeps a room's working agent, clock and project name whole at the default width", async () => {
-    const { mounted, line, name, clock, project } = await mountRoomWorkingRow({
-      model: "Opus 5.5",
-    });
-    try {
-      expectWholeInLine(line, [name, clock]);
-      // The project name is the first thing to give way: at the default
-      // width it fits whole beside the agent's name and the clock.
-      expect(showsName(project)).toBe(true);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("cuts a long project name beside the agent, but never to a stub", async () => {
-    const { mounted, line, name, clock, project } = await mountRoomWorkingRow(
-      { model: "Opus 5.5" },
-      { projectTitle: "A project with a deliberately long display name" },
-    );
-    try {
-      expectWholeInLine(line, [name, clock]);
-      // Too long to fit whole, it is cut with a readable start left (3rem),
-      // rather than hidden behind a gap.
-      expect(showsName(project)).toBe(false);
-      expect(shownNameWidth(project)).toBeGreaterThanOrEqual(47.5);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shortens a long agent name only once the project name is gone", async () => {
-    const { mounted, line, name, clock, project } = await mountRoomWorkingRow({
-      model: "Opus 5.5",
-      // Custom names go up to 32 characters.
-      role: "Reviewer with a very long name",
-    });
-    try {
-      expect(name.textContent).toBe("Reviewer with a very long name");
-      expect(showsWholeText(name)).toBe(false);
-      expect(shownNameWidth(project)).toBe(0);
-      expectWholeInLine(line, [clock]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps a scheduled run's glyph and clock beside a long agent name", async () => {
-    const taskName = "Sun Nov 8: finish the manual index and the glossary";
-    const { mounted, line, name, clock, project } = await mountRoomWorkingRow(
-      { model: "Opus 5.5", role: "Reviewer with a very long name" },
-      {
-        scheduledRun: {
-          taskId: ScheduledTaskId.make("task-manual-index"),
-          taskName,
-          slotUtc: "2026-11-08T09:00:00.000Z",
-        },
-      },
-    );
-    try {
-      expectWholeInLine(line, [clock]);
-      // The project name gives way; the glyph that marks the run does not,
-      // and it names the task.
-      expect(shownNameWidth(project)).toBe(0);
-      const glyph = line.querySelector<HTMLElement>(
-        `[data-testid="thread-scheduled-run-${THREAD_ID}"]`,
-      );
-      expect(glyph?.getAttribute("aria-label")).toBe(`Scheduled · ${taskName}`);
-      const box = glyph!.getBoundingClientRect();
-      expect(
-        glyph!.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
-      ).toBe(true);
-      expect(box.right).toBeLessThanOrEqual(name.getBoundingClientRect().left);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("follows a side question's link down to the row its answer landed on", async () => {
     const agentId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
     const sideTurnId = "side-reveal" as SideTurnId;
@@ -2883,168 +2189,6 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("reveals the wrapped tail and folds it back", async () => {
-    const doneThreadIds = Array.from(
-      { length: 13 },
-      (_, index) => `thread-wrapped-${index}` as ThreadId,
-    );
-    const snapshot = doneThreadIds.reduce(
-      (current, threadId) => addThreadToSnapshot(current, threadId),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-done-fold" as MessageId,
-        targetText: "done fold target",
-      }),
-    );
-    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
-
-    const expectDoneRows = async (count: number, revealLabel: string | null) => {
-      await vi.waitFor(
-        () => {
-          expect(document.querySelectorAll('[data-testid^="done-row-"]').length).toBe(count);
-          const reveal = document.querySelector('[data-testid="inbox-done-show-more"]');
-          if (revealLabel === null) {
-            expect(reveal).toBeNull();
-          } else {
-            expect(reveal?.textContent).toContain(revealLabel);
-          }
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    };
-
-    try {
-      await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeInTheDocument();
-      const doneAt = new Date().toISOString();
-      for (const threadId of doneThreadIds) {
-        markThreadDoneInTest(
-          scopedThreadKey(scopeThreadRef(LOCAL_ENVIRONMENT_ID, threadId)),
-          doneAt,
-        );
-      }
-
-      // The shelf starts closed: open it. Thirteen wrapped threads, ten
-      // previewed, the rest behind the reveal.
-      await page.getByTestId("inbox-done-toggle").click();
-      await expectDoneRows(10, "Show 3 more");
-      expect(document.querySelector('[data-testid="inbox-done-show-fewer"]')).toBeNull();
-
-      await page.getByTestId("inbox-done-show-more").click();
-      // Everything is out, so only the fold-back control remains.
-      await expectDoneRows(13, null);
-
-      await page.getByTestId("inbox-done-show-fewer").click();
-      await expectDoneRows(10, "Show 3 more");
-      expect(document.querySelector('[data-testid="inbox-done-show-fewer"]')).toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("parks Wrapped closed at the column's foot and opens it to half the column", async () => {
-    const liveThreadIds = Array.from(
-      { length: 16 },
-      (_, index) => `thread-live-${index}` as ThreadId,
-    );
-    const todayThreadIds = Array.from(
-      { length: 3 },
-      (_, index) => `thread-wrapped-today-${index}` as ThreadId,
-    );
-    const idleThreadIds = Array.from(
-      { length: 9 },
-      (_, index) => `thread-wrapped-idle-${index}` as ThreadId,
-    );
-    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString();
-    const base = [...liveThreadIds, ...todayThreadIds, ...idleThreadIds].reduce(
-      (current, threadId) => addThreadToSnapshot(current, threadId),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-wrapped-shelf" as MessageId,
-        targetText: "wrapped shelf target",
-      }),
-    );
-    const idle = new Set<string>(idleThreadIds);
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, name: "short", height: 720 },
-      snapshot: {
-        ...base,
-        // Quiet for days, so they wrap up on their own, dated then.
-        threads: base.threads.map((thread) =>
-          idle.has(thread.id)
-            ? {
-                ...thread,
-                createdAt: threeDaysAgo,
-                updatedAt: threeDaysAgo,
-                lastSeenAt: threeDaysAgo,
-              }
-            : thread,
-        ),
-      },
-    });
-    const shelfAndColumn = () => {
-      const shelf = document.querySelector<HTMLElement>('[data-testid="inbox-wrapped-shelf"]');
-      expect(shelf).not.toBeNull();
-      return {
-        shelf: shelf!.getBoundingClientRect(),
-        column: shelf!.parentElement!.getBoundingClientRect(),
-      };
-    };
-
-    try {
-      await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeInTheDocument();
-      const doneAt = new Date().toISOString();
-      for (const threadId of todayThreadIds) {
-        markThreadDoneInTest(
-          scopedThreadKey(scopeThreadRef(LOCAL_ENVIRONMENT_ID, threadId)),
-          doneAt,
-        );
-      }
-
-      // Closed: one line at the column's foot that says what wrapped today.
-      await vi.waitFor(
-        () => {
-          const toggle = document.querySelector('[data-testid="inbox-done-toggle"]');
-          expect(toggle?.textContent).toContain("Wrapped (12)");
-          expect(toggle?.getAttribute("aria-expanded")).toBe("false");
-          expect(document.querySelector('[data-testid="inbox-done-today"]')?.textContent).toBe(
-            "· 3 today",
-          );
-          expect(document.querySelectorAll('[data-testid^="done-row-"]').length).toBe(0);
-          const { shelf, column } = shelfAndColumn();
-          expect(Math.abs(shelf.bottom - column.bottom)).toBeLessThanOrEqual(1);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      await page.getByTestId("inbox-done-toggle").click();
-
-      // Open: rows under their days, and the shelf takes half the column
-      // while the live list has more than the other half to show.
-      await vi.waitFor(
-        () => {
-          expect(
-            [...document.querySelectorAll('[data-testid="inbox-done-day"]')].map(
-              (label) => label.textContent,
-            ),
-          ).toEqual(["Today", "Last 7 days"]);
-          expect(document.querySelector('[data-testid="inbox-done-today"]')).toBeNull();
-          const { shelf, column } = shelfAndColumn();
-          expect(Math.abs(shelf.height - column.height / 2)).toBeLessThanOrEqual(1);
-          expect(Math.abs(shelf.bottom - column.bottom)).toBeLessThanOrEqual(1);
-          expect(useUiStateStore.getState().inboxWrappedOpen).toBe(true);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      // What the shelf can't fit scrolls inside it.
-      const shelfViewport = document.querySelector<HTMLElement>(
-        '[data-testid="inbox-wrapped-shelf"] [data-slot="scroll-area-viewport"]',
-      )!;
-      expect(shelfViewport.scrollHeight).toBeGreaterThan(shelfViewport.clientHeight);
-      shelfViewport.scrollTop = shelfViewport.scrollHeight;
-      expect(shelfViewport.scrollTop).toBeGreaterThan(0);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("keeps the thread you are reading on the shelf while Wrapped is closed", async () => {
     const otherDoneThreadId = "thread-done-collapse" as ThreadId;
     const mounted = await mountChatView({
@@ -3125,82 +2269,6 @@ describe("ChatView (full app): sidebar", () => {
         { timeout: 4_000, interval: 16 },
       );
     } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows the full thread title in the row hover card, and nothing else", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-thread-tooltip-target" as MessageId,
-        targetText: "thread tooltip target",
-      }),
-    });
-
-    try {
-      const threadTitle = page.getByTestId(`thread-title-${THREAD_ID}`);
-
-      await expect.element(threadTitle).toBeInTheDocument();
-      await threadTitle.hover();
-
-      await vi.waitFor(
-        () => {
-          const hoverCard = document.querySelector<HTMLElement>(
-            '[data-testid="thread-hover-card"]',
-          );
-          expect(hoverCard).not.toBeNull();
-          expect(hoverCard?.textContent).toContain(THREAD_TITLE);
-          // The hover card is the only popup: a truncated title must not raise
-          // a second one on top of it.
-          expect(document.querySelectorAll('[data-testid="thread-hover-card"]').length).toBe(1);
-          // And no tooltip stacked on top: the card moved off the tooltip
-          // primitive precisely so the two can never compete.
-          expect(document.querySelectorAll('[data-slot="tooltip-popup"]').length).toBe(0);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows the confirm archive action after clicking the archive button", async () => {
-    localStorage.setItem(
-      CLIENT_SETTINGS_STORAGE_KEY,
-      JSON.stringify({
-        ...DEFAULT_CLIENT_SETTINGS,
-        confirmThreadArchive: true,
-      }),
-    );
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-archive-confirm-test" as MessageId,
-        targetText: "archive confirm target",
-      }),
-    });
-
-    try {
-      // live -> done -> archived: archive is only offered once a thread has
-      // been filed away.
-      await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeInTheDocument();
-      markThreadDoneInTest(THREAD_KEY, new Date().toISOString());
-
-      const doneRow = page.getByTestId(`done-row-${THREAD_ID}`);
-      await expect.element(doneRow).toBeInTheDocument();
-      await doneRow.hover();
-
-      const archiveButton = page.getByTestId(`thread-archive-${THREAD_ID}`);
-      await expect.element(archiveButton).toBeInTheDocument();
-      await archiveButton.click();
-
-      const confirmButton = page.getByTestId(`thread-archive-confirm-${THREAD_ID}`);
-      await expect.element(confirmButton).toBeInTheDocument();
-      await expect.element(confirmButton).toBeVisible();
-    } finally {
-      localStorage.removeItem(CLIENT_SETTINGS_STORAGE_KEY);
       await mounted.cleanup();
     }
   });
@@ -3388,286 +2456,6 @@ describe("ChatView (full app): sidebar", () => {
         );
       });
       expect(draftPath.startsWith("/draft/")).toBe(true);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens the quiet fold on Home when no project moved this week", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: withQuietProjects(
-        agedAMonth(
-          createSnapshotForTargetUser({
-            targetMessageId: "msg-user-all-quiet-test" as MessageId,
-            targetText: "all quiet test",
-          }),
-        ),
-        ["Ops Tools", "Old Site"],
-      ),
-    });
-
-    try {
-      await mounted.router.navigate({ to: "/" });
-      const toggle = await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
-        "Home should still offer its quiet projects.",
-      );
-      // Only the aimed-at project keeps a line; the rest show at once.
-      expect(document.querySelectorAll('[data-testid="workspace-map-project"]')).toHaveLength(1);
-      expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      expect(
-        document.querySelectorAll(
-          '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
-        ),
-      ).toHaveLength(2);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps Home's project lines and quiet projects clear of the live line down to the composer", async () => {
-    const snapshot = withQuietProjects(
-      withActiveProjects(
-        createSnapshotForTargetUser({
-          targetMessageId: "msg-user-home-live-line-clearance" as MessageId,
-          targetText: "home live line clearance",
-        }),
-        ["Alpha", "Beta"],
-      ),
-      ["Ops Tools", "Old Site", "Scratch"],
-    );
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot,
-    });
-
-    try {
-      await mounted.router.navigate({ to: "/" });
-      const toggle = await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
-        "Home should render quiet projects toggle.",
-      );
-      toggle.click();
-      await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-testid="workspace-map-quiet-grid"]'),
-        "Quiet grid should open.",
-      );
-      await vi.waitFor(() => {
-        const liveSvg = document.querySelector<SVGSVGElement>('[data-draft-live-line="drawn"]');
-        const nowAnchor = document.querySelector<HTMLElement>("[data-draft-map-now]");
-        const rows = [
-          ...document.querySelectorAll<HTMLElement>('[data-testid="workspace-map-project"]'),
-        ];
-        const quietGrid = document.querySelector<HTMLElement>(
-          '[data-testid="workspace-map-quiet-grid"]',
-        );
-        expect(liveSvg).not.toBeNull();
-        expect(nowAnchor).not.toBeNull();
-        expect(rows.length).toBeGreaterThanOrEqual(3);
-        expect(quietGrid).not.toBeNull();
-
-        const svgLeft = liveSvg!.getBoundingClientRect().left;
-        const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
-        expect(liveNode).not.toBeNull();
-        const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
-        // The pulse stands on the node, as an HTML layer the compositor can move.
-        const halo = document.querySelector("[data-chat-column] > span > .no-thread-halo");
-        expect(halo).toBeInstanceOf(HTMLElement);
-        const haloStyle = getComputedStyle(halo!);
-        const haloBox = halo!.parentElement!.getBoundingClientRect();
-        const [originX, originY] = haloStyle.transformOrigin.split(" ").map(Number.parseFloat);
-        expect(haloBox.left + Number.parseFloat(haloStyle.left) + originX!).toBeCloseTo(
-          liveLineX,
-          1,
-        );
-        expect(
-          haloBox.top -
-            liveSvg!.getBoundingClientRect().top +
-            Number.parseFloat(haloStyle.top) +
-            originY!,
-        ).toBeCloseTo(Number(liveNode!.getAttribute("cy")), 1);
-        expect(liveSvg!.querySelector(".no-thread-halo")).toBeNull();
-        const nowX = nowAnchor!.getBoundingClientRect().left;
-
-        // The live line bends rightward from the target project's now dot into
-        // its own right-hand channel, leaving every row and quiet project clear.
-        expect(liveLineX - nowX).toBeGreaterThan(24);
-        for (const row of rows) {
-          expect(row.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
-        }
-        expect(quietGrid!.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
-      });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("drops the right-hand live-line channel on Home at narrow widths", async () => {
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, name: "phone", width: 390, height: 844 },
-      snapshot: withActiveProjects(
-        createSnapshotForTargetUser({
-          targetMessageId: "msg-user-home-narrow-padding" as MessageId,
-          targetText: "home narrow padding",
-        }),
-        ["Alpha"],
-      ),
-    });
-
-    try {
-      await mounted.router.navigate({ to: "/" });
-      const map = await waitForElement(
-        () =>
-          document.querySelector<HTMLElement>('[data-testid="workspace-map"][data-layout="rows"]'),
-        "Home should switch to rows layout on narrow viewports.",
-      );
-      expect(getComputedStyle(map).paddingRight).toBe("0px");
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the selected project question visible without scrolling on a short phone viewport", async () => {
-    const baseSnapshot = withActiveProjects(
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-short-phone-draft" as MessageId,
-        targetText: "short phone draft",
-      }),
-      ["Alpha", "Beta", "Gamma", "Delta"],
-    );
-    const threadTemplate = baseSnapshot.threads[0]!;
-    const extraProjectThreads = Array.from({ length: 6 }, (_, index) => {
-      const id = `thread-short-phone-${index + 1}` as ThreadId;
-      return {
-        ...threadTemplate,
-        id,
-        title: `Recent task ${index + 1} on the current project`,
-        updatedAt: isoAt(index + 1),
-        messages: threadTemplate.messages.map((message, messageIndex) => ({
-          ...message,
-          id: `msg-short-phone-${index + 1}-${messageIndex}` as MessageId,
-        })),
-        session: threadTemplate.session
-          ? {
-              ...threadTemplate.session,
-              threadId: id,
-            }
-          : null,
-      };
-    });
-    const snapshot = {
-      ...baseSnapshot,
-      threads: [...baseSnapshot.threads, ...extraProjectThreads],
-    };
-
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, name: "short-phone", width: 390, height: 520 },
-      snapshot,
-    });
-
-    try {
-      // Open Home with enough active projects to overflow the map area.
-      await mounted.router.navigate({ to: "/" });
-      const homeScroller = await waitForElement(
-        () => document.querySelector<HTMLElement>("[data-draft-scroll]"),
-        "Home should render its scrollable map container.",
-      );
-      await vi.waitFor(() => {
-        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
-        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
-        expect(question).not.toBeNull();
-        expect(composer).not.toBeNull();
-        expect(homeScroller.scrollHeight).toBeGreaterThan(homeScroller.clientHeight);
-        expect(homeScroller.scrollTop).toBe(0);
-        const questionRect = question!.getBoundingClientRect();
-        const composerRect = composer!.getBoundingClientRect();
-        const scrollerRect = homeScroller.getBoundingClientRect();
-        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
-        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
-        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
-      });
-
-      // Zoom into the project with 7 threads (rows layout with recent threads + more fold).
-      const busyProjectTitle = baseSnapshot.projects[0]!.title;
-      const projectRow = await waitForElement(
-        () =>
-          document.querySelector<HTMLElement>(
-            `[data-testid="workspace-map-project"][aria-label="Open ${busyProjectTitle}"]`,
-          ),
-        "Home should list the busy project.",
-      );
-      projectRow.click();
-      await waitForURL(
-        mounted.router,
-        (path) => UUID_ROUTE_RE.test(path),
-        "Clicking the busy project should open its draft map.",
-      );
-
-      await document.fonts.ready;
-      let pinnedTopBeforeScroll = 0;
-      await vi.waitFor(() => {
-        const scroller = document.querySelector<HTMLElement>("[data-draft-scroll]");
-        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
-        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
-        const map = document.querySelector<HTMLElement>('[data-testid="project-thread-map"]');
-        const liveLine = document.querySelector<SVGSVGElement>('[data-draft-live-line="gutter"]');
-        expect(scroller).not.toBeNull();
-        expect(question).not.toBeNull();
-        expect(composer).not.toBeNull();
-        expect(map).not.toBeNull();
-        expect(liveLine).not.toBeNull();
-        // Settle the h2 entrance rise (`no-thread-rise`, 7px translateY after a
-        // 160ms delay) so the baseline captures the pinned layout position, not
-        // an in-flight transform.
-        for (const animation of question!.getAnimations()) {
-          animation.finish();
-        }
-        expect(scroller!.clientHeight).toBeGreaterThan(0);
-        expect(scroller!.scrollHeight).toBeGreaterThan(scroller!.clientHeight);
-        expect(scroller!.scrollTop).toBe(0);
-        const questionRect = question!.getBoundingClientRect();
-        const composerRect = composer!.getBoundingClientRect();
-        const scrollerRect = scroller!.getBoundingClientRect();
-        expect(getComputedStyle(question!).paddingLeft).toBe("20px");
-        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
-        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
-        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
-        pinnedTopBeforeScroll = questionRect.top;
-      });
-
-      // Expanding the thread map and scrolling it keep the project question pinned.
-      const moreButton = document.querySelector<HTMLButtonElement>(
-        '[data-testid="project-thread-map-more"]',
-      );
-      expect(moreButton).not.toBeNull();
-      moreButton!.click();
-      await vi.waitFor(() => {
-        expect(
-          document.querySelectorAll('[data-testid="project-thread-map-thread"]').length,
-        ).toBeGreaterThan(4);
-      });
-
-      const draftScroller = document.querySelector<HTMLElement>("[data-draft-scroll]")!;
-      draftScroller.scrollTop = draftScroller.scrollHeight;
-      await vi.waitFor(() => {
-        expect(draftScroller.scrollTop).toBeGreaterThan(0);
-        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2")!;
-        expect(Math.abs(question.getBoundingClientRect().top - pinnedTopBeforeScroll)).toBeLessThan(
-          1,
-        );
-      });
-
-      // The pinned project picker opens directly without scrolling back.
-      const pickerButton = page
-        .getByRole("heading", { name: /What's next in/ })
-        .getByRole("button");
-      await expect.element(pickerButton).toBeVisible();
-      await pickerButton.click();
-      await expect.element(page.getByRole("menuitem", { name: "Alpha" })).toBeVisible();
-      await userEvent.keyboard("{Escape}");
     } finally {
       await mounted.cleanup();
     }

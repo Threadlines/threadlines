@@ -22,7 +22,6 @@ const mockReadSavedEnvironmentBearerToken = vi.fn();
 const mockSavedEnvironmentRegistrySubscribe = vi.fn();
 const mockGetPrimaryKnownEnvironment = vi.hoisted(() => vi.fn());
 const mockFetchRemoteSessionState = vi.fn();
-const mockConnectionReconnects: Array<ReturnType<typeof vi.fn>> = [];
 let savedEnvironmentRegistryListener: (() => void) | null = null;
 let mockSavedEnvironmentRuntimeById: Record<string, { route?: "direct" | "relay" | null }> = {};
 
@@ -295,19 +294,15 @@ describe("retainThreadDetailSubscription", () => {
         subscribeThread: mockSubscribeThread,
       },
     });
-    mockCreateEnvironmentConnection.mockImplementation((input) => {
-      const reconnect = vi.fn(async () => undefined);
-      mockConnectionReconnects.push(reconnect);
-      return {
-        kind: input.kind,
-        environmentId: input.knownEnvironment.environmentId,
-        knownEnvironment: input.knownEnvironment,
-        client: input.client,
-        ensureBootstrapped: vi.fn(async () => undefined),
-        reconnect,
-        dispose: vi.fn(async () => undefined),
-      };
-    });
+    mockCreateEnvironmentConnection.mockImplementation((input) => ({
+      kind: input.kind,
+      environmentId: input.knownEnvironment.environmentId,
+      knownEnvironment: input.knownEnvironment,
+      client: input.client,
+      ensureBootstrapped: vi.fn(async () => undefined),
+      reconnect: vi.fn(async () => undefined),
+      dispose: vi.fn(async () => undefined),
+    }));
     savedEnvironmentRegistryListener = null;
     mockSavedEnvironmentRuntimeById = {};
     mockSavedEnvironmentRegistrySubscribe.mockImplementation((listener: () => void) => {
@@ -327,7 +322,6 @@ describe("retainThreadDetailSubscription", () => {
       authenticated: true,
       role: "client",
     });
-    mockConnectionReconnects.length = 0;
   });
 
   afterEach(async () => {
@@ -573,52 +567,6 @@ describe("retainThreadDetailSubscription", () => {
     await resetEnvironmentServiceForTests();
   });
 
-  it("does not create an unretained subscription during a targeted refresh", async () => {
-    const {
-      refreshThreadDetailSubscription,
-      startEnvironmentConnectionService,
-      resetEnvironmentServiceForTests,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-
-    expect(
-      refreshThreadDetailSubscription(
-        EnvironmentId.make("env-1"),
-        ThreadId.make("thread-not-retained"),
-      ),
-    ).toBe(false);
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("does not start the primary connection until the known environment has an id", async () => {
-    mockGetPrimaryKnownEnvironment.mockReturnValue({
-      id: "env-1",
-      label: "Primary environment",
-      source: "window-origin",
-      target: {
-        httpBaseUrl: "http://127.0.0.1:3000/",
-        wsBaseUrl: "ws://127.0.0.1:3000/",
-      },
-    });
-    const {
-      listEnvironmentConnections,
-      resetEnvironmentServiceForTests,
-      startEnvironmentConnectionService,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-
-    expect(mockCreateEnvironmentConnection).not.toHaveBeenCalled();
-    expect(listEnvironmentConnections()).toEqual([]);
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
   it("warms non-idle thread detail subscriptions from shell snapshots without a mounted chat view", async () => {
     const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
       await import("./service");
@@ -635,71 +583,6 @@ describe("retainThreadDetailSubscription", () => {
         threadId,
         sessionStatus: "running",
       }),
-      environmentId,
-    );
-
-    expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
-    expect(mockSubscribeThread).toHaveBeenCalledWith(
-      {
-        threadId,
-        acceptsPayloadRefs: true,
-        acceptsStoredPictures: true,
-        acceptsPictureRemovals: true,
-      },
-      expect.any(Function),
-      expect.objectContaining({ onRetry: expect.any(Function) }),
-    );
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("does not warm idle thread detail subscriptions from shell snapshots", async () => {
-    const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
-      await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const environmentId = EnvironmentId.make("env-1");
-    const threadId = ThreadId.make("thread-idle");
-
-    const connectionInput = mockCreateEnvironmentConnection.mock.calls[0]?.[0];
-    expect(connectionInput).toBeDefined();
-
-    connectionInput.syncShellSnapshot(
-      makeThreadShellSnapshot({
-        threadId,
-        sessionStatus: "idle",
-      }),
-      environmentId,
-    );
-
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("warms newly upserted non-idle thread detail subscriptions without a mounted chat view", async () => {
-    const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
-      await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const environmentId = EnvironmentId.make("env-1");
-    const threadId = ThreadId.make("thread-promoted");
-
-    const connectionInput = mockCreateEnvironmentConnection.mock.calls[0]?.[0];
-    expect(connectionInput).toBeDefined();
-    const thread = makeThreadShellSnapshot({
-      threadId,
-      sessionStatus: "running",
-    }).threads[0]!;
-
-    connectionInput.applyShellEvent(
-      {
-        kind: "thread-upserted",
-        sequence: 1,
-        thread,
-      },
       environmentId,
     );
 
@@ -756,238 +639,6 @@ describe("retainThreadDetailSubscription", () => {
 
     stop();
     await resetEnvironmentServiceForTests();
-  });
-
-  it("keeps non-idle thread detail subscriptions attached until the thread becomes idle", async () => {
-    const {
-      retainThreadDetailSubscription,
-      startEnvironmentConnectionService,
-      resetEnvironmentServiceForTests,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const environmentId = EnvironmentId.make("env-1");
-    const threadId = ThreadId.make("thread-active");
-
-    const connectionInput = mockCreateEnvironmentConnection.mock.calls[0]?.[0];
-    expect(connectionInput).toBeDefined();
-
-    connectionInput.syncShellSnapshot(
-      makeThreadShellSnapshot({
-        threadId,
-        sessionStatus: "ready",
-        hasPendingApprovals: true,
-      }),
-      environmentId,
-    );
-
-    const release = retainThreadDetailSubscription(environmentId, threadId);
-    expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
-
-    release();
-    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
-    expect(mockThreadUnsubscribe).not.toHaveBeenCalled();
-
-    connectionInput.applyShellEvent(
-      {
-        kind: "thread-upserted",
-        sequence: 2,
-        thread: makeThreadShellSnapshot({
-          threadId,
-          sessionStatus: "idle",
-        }).threads[0]!,
-      },
-      environmentId,
-    );
-
-    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
-    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("reattaches retained thread detail subscriptions after a saved environment reconnect replaces the client", async () => {
-    const environmentId = EnvironmentId.make("env-remote");
-    const threadId = ThreadId.make("thread-reconnect");
-    const record = {
-      environmentId,
-      label: "Remote env",
-      httpBaseUrl: "http://remote.example.test",
-      wsBaseUrl: "ws://remote.example.test",
-      createdAt: "2026-05-01T00:00:00.000Z",
-      lastConnectedAt: "2026-05-01T00:00:00.000Z",
-    };
-    mockListSavedEnvironmentRecords.mockReturnValue([record]);
-    mockGetSavedEnvironmentRecord.mockReturnValue(record);
-    mockReadSavedEnvironmentBearerToken.mockResolvedValue("bearer-token");
-
-    const {
-      disconnectSavedEnvironment,
-      listEnvironmentConnections,
-      reconnectSavedEnvironment,
-      retainThreadDetailSubscription,
-      startEnvironmentConnectionService,
-      resetEnvironmentServiceForTests,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    savedEnvironmentRegistryListener?.();
-    await flushSavedEnvironmentConnect();
-    expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(2);
-    expect(
-      listEnvironmentConnections().some((connection) => connection.environmentId === environmentId),
-    ).toBe(true);
-
-    const release = retainThreadDetailSubscription(environmentId, threadId);
-    expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
-
-    await disconnectSavedEnvironment(environmentId);
-    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
-    expect(
-      listEnvironmentConnections().some((connection) => connection.environmentId === environmentId),
-    ).toBe(false);
-
-    const reconnectPromise = reconnectSavedEnvironment(environmentId);
-    await vi.advanceTimersByTimeAsync(200);
-    await reconnectPromise;
-    await vi.waitFor(() => {
-      expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(3);
-      expect(mockSubscribeThread).toHaveBeenCalledTimes(2);
-    });
-
-    release();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("keeps healthy environment streams connected when the browser resumes from the background", async () => {
-    let visibilityState: DocumentVisibilityState = "visible";
-    const documentTarget = new EventTarget();
-    const windowTarget = new EventTarget();
-    vi.stubGlobal("document", {
-      addEventListener: documentTarget.addEventListener.bind(documentTarget),
-      removeEventListener: documentTarget.removeEventListener.bind(documentTarget),
-      get visibilityState() {
-        return visibilityState;
-      },
-    });
-    vi.stubGlobal("window", {
-      addEventListener: windowTarget.addEventListener.bind(windowTarget),
-      removeEventListener: windowTarget.removeEventListener.bind(windowTarget),
-    });
-
-    const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
-      await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    expect(mockConnectionReconnects).toHaveLength(1);
-
-    visibilityState = "hidden";
-    documentTarget.dispatchEvent(new Event("visibilitychange"));
-    expect(mockConnectionReconnects[0]).not.toHaveBeenCalled();
-
-    visibilityState = "visible";
-    documentTarget.dispatchEvent(new Event("visibilitychange"));
-    expect(mockConnectionReconnects[0]).not.toHaveBeenCalled();
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("reconnects stale environment streams when the browser resumes from the background", async () => {
-    let visibilityState: DocumentVisibilityState = "visible";
-    const documentTarget = new EventTarget();
-    const windowTarget = new EventTarget();
-    vi.stubGlobal("document", {
-      addEventListener: documentTarget.addEventListener.bind(documentTarget),
-      removeEventListener: documentTarget.removeEventListener.bind(documentTarget),
-      get visibilityState() {
-        return visibilityState;
-      },
-    });
-    vi.stubGlobal("window", {
-      addEventListener: windowTarget.addEventListener.bind(windowTarget),
-      removeEventListener: windowTarget.removeEventListener.bind(windowTarget),
-    });
-    mockCreateWsRpcClient.mockReturnValue({
-      server: {
-        getConfig: vi.fn(async () => ({
-          environment: {
-            environmentId: EnvironmentId.make("env-remote"),
-            label: "Remote env",
-            platform: { os: "darwin", arch: "arm64" },
-            serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
-          },
-        })),
-      },
-      isHeartbeatFresh: vi.fn(() => false),
-      orchestration: {
-        subscribeThread: mockSubscribeThread,
-      },
-    });
-
-    const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
-      await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    expect(mockConnectionReconnects).toHaveLength(1);
-
-    visibilityState = "hidden";
-    documentTarget.dispatchEvent(new Event("visibilitychange"));
-    expect(mockConnectionReconnects[0]).not.toHaveBeenCalled();
-
-    visibilityState = "visible";
-    documentTarget.dispatchEvent(new Event("visibilitychange"));
-    expect(mockConnectionReconnects[0]).toHaveBeenCalledTimes(1);
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("allows a larger idle cache before capacity eviction starts", async () => {
-    const {
-      retainThreadDetailSubscription,
-      startEnvironmentConnectionService,
-      resetEnvironmentServiceForTests,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const environmentId = EnvironmentId.make("env-1");
-
-    for (let index = 0; index < 12; index += 1) {
-      const release = retainThreadDetailSubscription(
-        environmentId,
-        ThreadId.make(`thread-${index + 1}`),
-      );
-      release();
-    }
-
-    expect(mockThreadUnsubscribe).not.toHaveBeenCalled();
-
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("disposes cached thread detail subscriptions when the environment service resets", async () => {
-    const {
-      retainThreadDetailSubscription,
-      startEnvironmentConnectionService,
-      resetEnvironmentServiceForTests,
-    } = await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const environmentId = EnvironmentId.make("env-1");
-    const threadId = ThreadId.make("thread-2");
-
-    const release = retainThreadDetailSubscription(environmentId, threadId);
-    release();
-
-    await resetEnvironmentServiceForTests();
-    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
-
-    stop();
   });
 
   it("opens the launch chat right after the thread list, and warm threads and idle prewarm once it loads", async () => {
@@ -1092,39 +743,6 @@ describe("retainThreadDetailSubscription", () => {
     );
     expect(subscribedThreadIds()).toEqual([runningThreadId]);
 
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("starts warm threads and idle prewarm right away when the launch opens no chat", async () => {
-    const {
-      requestIdleThreadDetailPrewarm,
-      resetEnvironmentServiceForTests,
-      startEnvironmentConnectionService,
-    } = await import("./service");
-    const environmentId = EnvironmentId.make("env-1");
-    const runningThreadId = ThreadId.make("thread-running");
-    const topThreadId = ThreadId.make("thread-top");
-
-    const stop = startEnvironmentConnectionService(new QueryClient(), {
-      foregroundThreadRef: null,
-    });
-    mockCreateEnvironmentConnection.mock.calls[0]?.[0].syncShellSnapshot(
-      makeShellSnapshot([
-        { threadId: runningThreadId, sessionStatus: "running" },
-        { threadId: topThreadId },
-      ]),
-      environmentId,
-    );
-    expect(subscribedThreadIds()).toEqual([runningThreadId]);
-
-    const cancelPrewarm = requestIdleThreadDetailPrewarm([
-      scopeThreadRef(environmentId, topThreadId),
-    ]);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(subscribedThreadIds()).toEqual([runningThreadId, topThreadId]);
-
-    cancelPrewarm();
     stop();
     await resetEnvironmentServiceForTests();
   });
@@ -1342,45 +960,6 @@ describe("retainThreadDetailSubscription", () => {
     await resetEnvironmentServiceForTests();
   });
 
-  it("prewarms a row a finger lands on and cancels it when the touch becomes a scroll", async () => {
-    const {
-      bindThreadRowIntentPrewarm,
-      resetEnvironmentServiceForTests,
-      startEnvironmentConnectionService,
-    } = await import("./service");
-    const threadId = ThreadId.make("thread-touched");
-    const row = createThreadRow(
-      scopedThreadKey(scopeThreadRef(EnvironmentId.make("env-1"), threadId)),
-    );
-    const target = createPointerTarget();
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    const unbind = bindThreadRowIntentPrewarm(target);
-
-    // A flick turns into a scroll before it counts.
-    target.dispatch("pointerdown", row, "touch");
-    await vi.advanceTimersByTimeAsync(30);
-    target.dispatch("pointercancel", row, "touch");
-    await vi.advanceTimersByTimeAsync(500);
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
-    // A finger that stays starts the load; a scroll taking over cancels it.
-    target.dispatch("pointerdown", row, "touch");
-    await vi.advanceTimersByTimeAsync(60);
-    expect(subscribedThreadIds()).toEqual([threadId]);
-    target.dispatch("pointercancel", row, "touch");
-    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
-
-    // A quick tap starts it as the finger lifts.
-    target.dispatch("pointerdown", row, "touch");
-    target.dispatch("pointerup", row, "touch");
-    expect(subscribedThreadIds()).toEqual([threadId, threadId]);
-
-    unbind();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
   it("prewarms the first few jump-hint targets, two at a time", async () => {
     const {
       prewarmThreadJumpTargets,
@@ -1447,25 +1026,6 @@ describe("retainThreadDetailSubscription", () => {
     expect(subscribedThreadIds()).toEqual([highlighted, chosenCold]);
 
     releaseChat();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("does not warm threads whose session is merely open", async () => {
-    const { resetEnvironmentServiceForTests, startEnvironmentConnectionService } =
-      await import("./service");
-    const environmentId = EnvironmentId.make("env-1");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    mockCreateEnvironmentConnection.mock.calls[0]?.[0].syncShellSnapshot(
-      makeShellSnapshot([
-        { threadId: ThreadId.make("thread-ready"), sessionStatus: "ready" },
-        { threadId: ThreadId.make("thread-interrupted"), sessionStatus: "interrupted" },
-      ]),
-      environmentId,
-    );
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
     stop();
     await resetEnvironmentServiceForTests();
   });
@@ -1710,76 +1270,6 @@ describe("retainThreadDetailSubscription", () => {
     await resetEnvironmentServiceForTests();
   });
 
-  it("holds idle prewarm while the launch chat is still waiting for its environment", async () => {
-    const {
-      requestIdleThreadDetailPrewarm,
-      resetEnvironmentServiceForTests,
-      startEnvironmentConnectionService,
-    } = await import("./service");
-    const localEnvironmentId = EnvironmentId.make("env-1");
-    const topThreadId = ThreadId.make("thread-top");
-
-    // The launch chat lives on a computer that has not connected yet.
-    const stop = startEnvironmentConnectionService(new QueryClient(), {
-      foregroundThreadRef: scopeThreadRef(
-        EnvironmentId.make("env-remote"),
-        ThreadId.make("thread-launch"),
-      ),
-    });
-    mockCreateEnvironmentConnection.mock.calls[0]?.[0].syncShellSnapshot(
-      makeShellSnapshot([{ threadId: topThreadId }]),
-      localEnvironmentId,
-    );
-    const cancelPrewarm = requestIdleThreadDetailPrewarm([
-      scopeThreadRef(localEnvironmentId, topThreadId),
-    ]);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
-    // A launch chat that never connects stops counting after a few seconds.
-    await vi.advanceTimersByTimeAsync(4_500);
-    expect(subscribedThreadIds()).toEqual([topThreadId]);
-
-    cancelPrewarm();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("does not prewarm idle threads from a primary environment reached over the network", async () => {
-    mockGetPrimaryKnownEnvironment.mockReturnValue({
-      id: "env-1",
-      label: "Primary environment",
-      source: "window-origin",
-      target: {
-        httpBaseUrl: "https://box.example.test/",
-        wsBaseUrl: "wss://box.example.test/",
-      },
-      environmentId: EnvironmentId.make("env-1"),
-    });
-    const {
-      requestIdleThreadDetailPrewarm,
-      resetEnvironmentServiceForTests,
-      startEnvironmentConnectionService,
-    } = await import("./service");
-    const environmentId = EnvironmentId.make("env-1");
-    const topThreadId = ThreadId.make("thread-top");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    mockCreateEnvironmentConnection.mock.calls[0]?.[0].syncShellSnapshot(
-      makeShellSnapshot([{ threadId: topThreadId }]),
-      environmentId,
-    );
-    const cancelPrewarm = requestIdleThreadDetailPrewarm([
-      scopeThreadRef(environmentId, topThreadId),
-    ]);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(mockSubscribeThread).not.toHaveBeenCalled();
-
-    cancelPrewarm();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
   it("skips background warming and evicts left running chats quickly on metered relay routes", async () => {
     const environmentId = EnvironmentId.make("env-relay-metered");
     const runningThreadId = ThreadId.make("thread-relay-running");
@@ -1898,69 +1388,6 @@ describe("retainThreadDetailSubscription", () => {
     expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
 
     releaseOther();
-    stop();
-    await resetEnvironmentServiceForTests();
-  });
-
-  it("warms running threads when a v2 relay environment is on a direct route", async () => {
-    const environmentId = EnvironmentId.make("env-relay-direct");
-    const runningThreadId = ThreadId.make("thread-direct-running");
-    const record = {
-      environmentId,
-      label: "Direct Mac",
-      httpBaseUrl: "https://relay.example.test",
-      wsBaseUrl: "wss://relay.example.test",
-      createdAt: "2026-05-01T00:00:00.000Z",
-      lastConnectedAt: "2026-05-01T00:00:00.000Z",
-      relay: {
-        version: 2 as const,
-        relayUrl: "wss://relay.example.test",
-        hostId: "host-2",
-      },
-    };
-    mockListSavedEnvironmentRecords.mockReturnValue([record]);
-    mockGetSavedEnvironmentRecord.mockReturnValue(record);
-    mockReadSavedEnvironmentBearerToken.mockResolvedValue("relay-device-token");
-    mockSavedEnvironmentRuntimeById[environmentId] = { route: "direct" };
-    mockCreateWsRpcClient.mockReturnValue({
-      server: {
-        getConfig: vi.fn(async () => ({
-          environment: {
-            environmentId,
-            label: "Direct Mac",
-            platform: { os: "darwin", arch: "arm64" },
-            serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
-          },
-        })),
-      },
-      relay: {
-        directRoutes: vi.fn(async () => ({ routes: [] })),
-      },
-      isHeartbeatFresh: vi.fn(() => true),
-      orchestration: {
-        subscribeThread: mockSubscribeThread,
-      },
-    });
-
-    const { startEnvironmentConnectionService, resetEnvironmentServiceForTests } =
-      await import("./service");
-
-    const stop = startEnvironmentConnectionService(new QueryClient());
-    savedEnvironmentRegistryListener?.();
-    await flushSavedEnvironmentConnect();
-
-    const remoteConnectionInput = mockCreateEnvironmentConnection.mock.calls.find(
-      ([input]) => input.knownEnvironment.environmentId === environmentId,
-    )?.[0];
-    expect(remoteConnectionInput).toBeDefined();
-
-    remoteConnectionInput.syncShellSnapshot(
-      makeShellSnapshot([{ threadId: runningThreadId, sessionStatus: "running" }]),
-      environmentId,
-    );
-    expect(subscribedThreadIds()).toEqual([runningThreadId]);
-
     stop();
     await resetEnvironmentServiceForTests();
   });

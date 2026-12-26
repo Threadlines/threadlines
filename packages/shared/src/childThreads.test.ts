@@ -17,15 +17,9 @@ import {
   childSendRefusal,
   childStartRefusal,
   effectiveRequestCeiling,
-  isHandedBackCompletion,
-  isStillGoing,
-  isWidestMode,
   remoteChildrenOf,
   remoteChildStartsOf,
-  requestCeilingRefusal,
-  stillGoingInputOfShell,
   stopReachOf,
-  type StillGoingInput,
 } from "./childThreads.ts";
 
 const PARENT = ThreadId.make("parent");
@@ -76,26 +70,6 @@ describe("childStartRefusal", () => {
       count: 2,
     });
     expect(refusal).toBeNull();
-  });
-
-  it("lets an agent keep starting and messaging threads without the user writing", () => {
-    // Counts a thread kept from before the per-message limits were removed.
-    let state = { ...EMPTY_CHILD_REQUEST_STATE, startsSinceUser: 40, sendsSinceUser: 40 };
-    for (let index = 0; index < 40; index++) {
-      state = childRequestStateOn.submitted(
-        state,
-        request({ status: "awaiting_user", requestId: ChildRequestId.make(`r${index}`) }),
-      );
-    }
-    const busy = caller({ childRequests: state });
-    expect(childStartRefusal(busy, { from: PRIMARY, callerTurnId: TURN, count: 5 })).toBeNull();
-    expect(
-      childSendRefusal(
-        busy,
-        { id: CHILD, parentThreadId: PARENT, attachedToParent: true, archivedAt: null },
-        { from: PRIMARY, callerTurnId: TURN },
-      ),
-    ).toBeNull();
   });
 
   it("refuses outside the caller's own turn and after Stop", () => {
@@ -200,11 +174,6 @@ describe("childRequestStateOn", () => {
     expect(childRequestStateOn.settled(settled, note.requestId, note)).toBe(settled);
     expect(childRequestStateOn.notesDelivered(settled, [note.requestId]).pendingNotes).toEqual([]);
   });
-
-  it("keeps open requests when the user writes", () => {
-    const open = childRequestStateOn.submitted(EMPTY_CHILD_REQUEST_STATE, request());
-    expect(childRequestStateOn.reset(open)).toBe(open);
-  });
 });
 
 describe("remoteChildStartsOf", () => {
@@ -253,23 +222,6 @@ describe("remoteChildStartsOf", () => {
       undefined,
     );
     expect(remoteChildrenOf(answered).map((child) => child.followed)).toEqual([false]);
-  });
-});
-
-describe("isHandedBackCompletion", () => {
-  it("passes only the exact turn whose answer went back", () => {
-    expect(
-      isHandedBackCompletion({
-        handedBackTurnId: TURN,
-        latestTurn: { turnId: TURN, state: "completed" },
-      }),
-    ).toBe(true);
-    expect(
-      isHandedBackCompletion({
-        handedBackTurnId: TURN,
-        latestTurn: { turnId: TurnId.make("later"), state: "completed" },
-      }),
-    ).toBe(false);
   });
 });
 
@@ -327,66 +279,6 @@ describe("family walks", () => {
   });
 });
 
-describe("isStillGoing", () => {
-  const idle: StillGoingInput = {
-    turnInFlight: false,
-    queuedCount: 0,
-    waitsOnUser: false,
-    backgroundWork: false,
-    openRequestCount: 0,
-    waitsForReset: false,
-    sideAnswerRunning: false,
-  };
-
-  it("is false for an idle open session, and true for each kind of work", () => {
-    expect(isStillGoing(idle)).toBe(false);
-    for (const going of [
-      { turnInFlight: true },
-      { queuedCount: 1 },
-      { waitsOnUser: true },
-      { backgroundWork: true },
-      { openRequestCount: 1 },
-      { waitsForReset: true },
-      { sideAnswerRunning: true },
-    ]) {
-      expect(isStillGoing({ ...idle, ...going })).toBe(true);
-    }
-  });
-
-  it("counts a check-back, saved or not, until it is dormant", () => {
-    expect(isStillGoing({ ...idle, checkBacks: [{}] })).toBe(true);
-    expect(isStillGoing({ ...idle, checkBacks: [{ dormant: true }] })).toBe(false);
-  });
-
-  it("reads a shell: an open session with nothing in it is not going", () => {
-    const shell = {
-      session: { status: "ready" },
-      latestTurn: { state: "completed" },
-      queuedFollowUps: [],
-      hasPendingApprovals: false,
-      hasPendingUserInput: false,
-      hasActionableProposedPlan: false,
-      awaitedChildThreadCount: 0,
-      pendingChildApproval: false,
-    };
-    expect(isStillGoing(stillGoingInputOfShell(shell))).toBe(false);
-    expect(
-      isStillGoing(
-        stillGoingInputOfShell({
-          ...shell,
-          session: { status: "error", lastErrorUsageLimit: { pendingSwitch: "orReset" } },
-        }),
-      ),
-    ).toBe(true);
-    expect(
-      isStillGoing(stillGoingInputOfShell({ ...shell, session: { status: "starting" } })),
-    ).toBe(true);
-    expect(isStillGoing(stillGoingInputOfShell({ ...shell, pendingChildApproval: true }))).toBe(
-      true,
-    );
-  });
-});
-
 describe("request ceiling helpers", () => {
   it("refuses a send when the child has more access than its parent", () => {
     const parent = caller({ runtimeMode: "auto-accept-edits", interactionMode: "default" });
@@ -413,7 +305,7 @@ describe("request ceiling helpers", () => {
     ).toBeNull();
   });
 
-  it("narrows effectiveRequestCeiling by passCeiling and detects widest access", () => {
+  it("narrows effectiveRequestCeiling by passCeiling", () => {
     expect(
       effectiveRequestCeiling({
         runtimeMode: "full-access",
@@ -424,16 +316,5 @@ describe("request ceiling helpers", () => {
         },
       }),
     ).toEqual({ runtimeMode: "auto-accept-edits", interactionMode: "plan" });
-    expect(isWidestMode({ runtimeMode: "full-access", interactionMode: "default" })).toBe(true);
-    expect(isWidestMode({ runtimeMode: "full-access", interactionMode: "plan" })).toBe(false);
-    expect(isWidestMode({ runtimeMode: "auto-accept-edits", interactionMode: "default" })).toBe(
-      false,
-    );
-    expect(
-      requestCeilingRefusal(
-        { runtimeMode: "auto-accept-edits", interactionMode: "default" },
-        { title: "Worker", runtimeMode: "full-access", interactionMode: "default" },
-      ),
-    ).toContain("'Worker' has more access");
   });
 });

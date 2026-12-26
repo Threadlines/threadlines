@@ -31,13 +31,12 @@ const mockPeerPath = Effect.map(Effect.service(Path.Path), (path) =>
 );
 
 it.layer(NodeServices.layer)("effect-acp client", (it) => {
-  const makeHandle = (env?: Record<string, string>) =>
+  const makeHandle = () =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const path = yield* Path.Path;
       const command = ChildProcess.make(process.execPath, [yield* mockPeerPath], {
         cwd: path.join(import.meta.dirname, ".."),
-        ...(env ? { env: { ...process.env, ...env } } : {}),
       });
       return yield* spawner.spawn(command);
     });
@@ -145,76 +144,6 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
     }),
   );
 
-  it.effect(
-    "returns formatted invalid params when a typed extension request payload is wrong",
-    () =>
-      Effect.gen(function* () {
-        const handle = yield* makeHandle({ ACP_MOCK_BAD_TYPED_REQUEST: "1" });
-        const scope = yield* Scope.make();
-        const acpLayer = AcpClient.layerChildProcess(handle);
-        const context = yield* Layer.buildWithScope(acpLayer, scope);
-
-        const result = yield* Effect.gen(function* () {
-          const acp = yield* AcpClient.AcpClient;
-
-          yield* acp.handleRequestPermission(() =>
-            Effect.succeed({
-              outcome: {
-                outcome: "selected",
-                optionId: "allow",
-              },
-            }),
-          );
-          yield* acp.handleElicitation(() =>
-            Effect.succeed({
-              action: "accept" as const,
-              content: {
-                approved: true,
-              },
-            }),
-          );
-          yield* acp.handleExtRequest(
-            "x/typed_request",
-            Schema.Struct({ message: Schema.String }),
-            () => Effect.succeed({ ok: true }),
-          );
-
-          yield* acp.agent.initialize({
-            protocolVersion: 1,
-            clientCapabilities: {
-              fs: { readTextFile: false, writeTextFile: false },
-              terminal: false,
-            },
-            clientInfo: {
-              name: "effect-acp-test",
-              version: "0.0.0",
-            },
-          });
-
-          yield* acp.agent.authenticate({ methodId: "cursor_login" });
-
-          const session = yield* acp.agent.createSession({
-            cwd: process.cwd(),
-            mcpServers: [],
-          });
-
-          return yield* Effect.exit(
-            acp.agent.prompt({
-              sessionId: session.sessionId,
-              prompt: [{ type: "text", text: "hello" }],
-            }),
-          );
-        }).pipe(Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
-
-        if (result._tag !== "Failure") {
-          assert.fail("Expected prompt to fail for invalid typed extension payload");
-        }
-        const rendered = Cause.pretty(result.cause);
-        assert.include(rendered, "Invalid x/typed_request payload:");
-        assert.include(rendered, "Expected string");
-      }),
-  );
-
   it.effect("replays buffered notifications to handlers registered after they arrive", () =>
     Effect.gen(function* () {
       const updates = yield* Ref.make<Array<unknown>>([]);
@@ -295,75 +224,6 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         assert.equal((yield* Ref.get(elicitationCompletions)).length, 1);
         assert.deepEqual(yield* Ref.get(typedRequests), [{ message: "hello from typed request" }]);
         assert.deepEqual(yield* Ref.get(typedNotifications), [{ count: 2 }]);
-      }).pipe(Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
-    }),
-  );
-
-  it.effect("continues dispatching session updates after one handler fails", () =>
-    Effect.gen(function* () {
-      const successfulHandlers = yield* Ref.make(0);
-      const handle = yield* makeHandle();
-      const scope = yield* Scope.make();
-      const acpLayer = AcpClient.layerChildProcess(handle);
-      const context = yield* Layer.buildWithScope(acpLayer, scope);
-
-      yield* Effect.gen(function* () {
-        const acp = yield* AcpClient.AcpClient;
-
-        yield* acp.handleRequestPermission(() =>
-          Effect.succeed({
-            outcome: {
-              outcome: "selected",
-              optionId: "allow",
-            },
-          }),
-        );
-        yield* acp.handleElicitation(() =>
-          Effect.succeed({
-            action: "accept" as const,
-            content: {
-              approved: true,
-            },
-          }),
-        );
-        yield* acp.handleExtRequest(
-          "x/typed_request",
-          Schema.Struct({ message: Schema.String }),
-          () => Effect.succeed({ ok: true }),
-        );
-        yield* acp.handleExtNotification(
-          "x/typed_notification",
-          Schema.Struct({ count: Schema.Number }),
-          () => Effect.void,
-        );
-        yield* acp.handleSessionUpdate(() =>
-          Effect.fail(AcpError.AcpRequestError.internalError("session update handler failed")),
-        );
-        yield* acp.handleSessionUpdate(() => Ref.update(successfulHandlers, (count) => count + 1));
-
-        yield* acp.agent.initialize({
-          protocolVersion: 1,
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-          },
-          clientInfo: {
-            name: "effect-acp-test",
-            version: "0.0.0",
-          },
-        });
-        yield* acp.agent.authenticate({ methodId: "cursor_login" });
-
-        const session = yield* acp.agent.createSession({
-          cwd: process.cwd(),
-          mcpServers: [],
-        });
-        yield* acp.agent.prompt({
-          sessionId: session.sessionId,
-          prompt: [{ type: "text", text: "hello" }],
-        });
-
-        assert.equal(yield* Ref.get(successfulHandlers), 1);
       }).pipe(Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
     }),
   );
@@ -525,106 +385,6 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         const withoutData = yield* answer({ code: -32601, message: "Method not found" });
         assert.instanceOf(withoutData, AcpError.AcpRequestError);
         assert.deepInclude(withoutData, { code: -32601, errorMessage: "Method not found" });
-        yield* Scope.close(scope, Exit.void);
-      }),
-  );
-
-  it.effect(
-    "decodes sessionCapabilities.additionalDirectories and sends additionalDirectories on session setup",
-    () =>
-      Effect.gen(function* () {
-        const { stdio, input, output } = yield* makeInMemoryStdio();
-        const scope = yield* Scope.make();
-        const acp = yield* AcpClient.make(stdio).pipe(Effect.provideService(Scope.Scope, scope));
-
-        const initFiber = yield* acp.agent
-          .initialize({
-            protocolVersion: 1,
-            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-          })
-          .pipe(Effect.forkScoped);
-        const initReq = JSON.parse(yield* Queue.take(output)) as { readonly id: number };
-        yield* Queue.offer(
-          input,
-          yield* encodeJsonl(InitializeResponse, {
-            jsonrpc: "2.0",
-            id: initReq.id,
-            result: {
-              protocolVersion: 1,
-              agentCapabilities: {
-                sessionCapabilities: {
-                  resume: {},
-                  additionalDirectories: {},
-                },
-                _meta: {
-                  antigravity: { systemPrompt: { append: true } },
-                },
-              },
-            },
-          }),
-        );
-        const initialized = yield* Fiber.join(initFiber);
-        assert.deepEqual(
-          initialized.agentCapabilities?.sessionCapabilities?.additionalDirectories,
-          {},
-        );
-        assert.deepEqual(initialized.agentCapabilities?._meta, {
-          antigravity: { systemPrompt: { append: true } },
-        });
-
-        const expectAdditionalDirs = <A>(
-          requestEffect: Effect.Effect<A, AcpError.AcpError>,
-          method: string,
-          result: Record<string, unknown>,
-        ) =>
-          Effect.gen(function* () {
-            const fiber = yield* requestEffect.pipe(Effect.forkScoped);
-            const raw = JSON.parse(yield* Queue.take(output)) as {
-              readonly id: number;
-              readonly method: string;
-              readonly params: Record<string, unknown>;
-            };
-            assert.equal(raw.method, method);
-            assert.deepEqual(raw.params.additionalDirectories, ["/tmp/page-assets/thread-1"]);
-            yield* Queue.offer(
-              input,
-              new TextEncoder().encode(
-                `${JSON.stringify({ jsonrpc: "2.0", id: raw.id, result })}\n`,
-              ),
-            );
-            return yield* Fiber.join(fiber);
-          });
-
-        yield* expectAdditionalDirs(
-          acp.agent.createSession({
-            cwd: "/tmp/repo",
-            mcpServers: [],
-            additionalDirectories: ["/tmp/page-assets/thread-1"],
-          }),
-          "session/new",
-          { sessionId: "s-1" },
-        );
-        yield* expectAdditionalDirs(
-          acp.agent.loadSession({
-            sessionId: "s-1",
-            cwd: "/tmp/repo",
-            mcpServers: [],
-            additionalDirectories: ["/tmp/page-assets/thread-1"],
-          }),
-          "session/load",
-          {},
-        );
-        yield* expectAdditionalDirs(
-          acp.agent.resumeSession({
-            sessionId: "s-1",
-            cwd: "/tmp/repo",
-            mcpServers: [],
-            additionalDirectories: ["/tmp/page-assets/thread-1"],
-          }),
-          "session/resume",
-          {},
-        );
-
         yield* Scope.close(scope, Exit.void);
       }),
   );

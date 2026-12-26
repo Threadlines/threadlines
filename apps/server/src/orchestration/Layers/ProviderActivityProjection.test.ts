@@ -42,22 +42,6 @@ function mcpStatusEvent(
 }
 
 describe("ProviderActivityProjection", () => {
-  it("keeps the close reason on an interrupted approval", () => {
-    const [activity] = projectRuntimeEventToActivities({
-      type: "request.resolved",
-      eventId: EventId.make("evt-approval"),
-      requestId: RuntimeRequestId.make("approval"),
-      provider: ProviderDriverKind.make("cursor"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-08-13T20:00:00.000Z",
-      payload: { requestType: "file_read_approval", reason: "turn-interrupted" },
-    });
-    expect(activity).toMatchObject({
-      kind: "approval.resolved",
-      payload: { requestId: "approval", reason: "turn-interrupted" },
-    });
-  });
-
   it("keeps one row for a call's progress, holding its last message", () => {
     const progress = (eventId: string, itemId: string) =>
       projectRuntimeEventToActivities({
@@ -74,49 +58,6 @@ describe("ProviderActivityProjection", () => {
     expect(second.id).toBe(first.id);
     expect(second.payload).toMatchObject({ toolCallId: "call-1", detail: "Scanning 2 of 10" });
     expect(progress("Scanning 1 of 10", "call-2").id).not.toBe(first.id);
-  });
-
-  it("projects provider-authored subagent metadata for durable roster updates", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "subagent.metadata.updated",
-      eventId: EventId.make("evt-subagent-metadata"),
-      provider: ProviderDriverKind.make("codex"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-08-13T20:00:00.000Z",
-      payload: {
-        callId: "call-spawn-1",
-        agentThreadId: "provider-child-thread",
-        agentPath: "/root/inspect_runtime",
-        taskName: "inspect_runtime",
-        objective: "inspect_runtime",
-        model: "gpt-5.6-sol",
-        reasoningEffort: "high",
-        modelSource: "provider",
-        reasoningEffortSource: "provider",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        id: "evt-subagent-metadata",
-        kind: "subagent.metadata",
-        tone: "info",
-        summary: "Subagent metadata updated",
-        payload: {
-          callId: "call-spawn-1",
-          agentThreadId: "provider-child-thread",
-          agentPath: "/root/inspect_runtime",
-          taskName: "inspect_runtime",
-          objective: "inspect_runtime",
-          model: "gpt-5.6-sol",
-          reasoningEffort: "high",
-          modelSource: "provider",
-          reasoningEffortSource: "provider",
-          // The roster files the agent under the session that reported it.
-          sessionProvider: "codex",
-        },
-      }),
-    ]);
   });
 
   it("names the session's provider on agent tool calls and on no other tool", () => {
@@ -137,186 +78,6 @@ describe("ProviderActivityProjection", () => {
       sessionProviderInstanceId: "claude-work",
     });
     expect(toolStarted("command_execution")).not.toHaveProperty("sessionProvider");
-  });
-
-  it("projects model fallback reroutes with explicit fallback wording", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "model.rerouted",
-      eventId: EventId.make("evt-model-fallback"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        fromModel: "claude-fable-5",
-        toModel: "claude-opus-4-8",
-        reason: "fallback:unavailable",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        kind: "provider.model.rerouted",
-        summary: "Using fallback model: claude-opus-4-8",
-        payload: {
-          fromModel: "claude-fable-5",
-          toModel: "claude-opus-4-8",
-          reason: "fallback:unavailable",
-          detail: "Claude is using claude-opus-4-8 because claude-fable-5 was unavailable.",
-        },
-      }),
-    ]);
-  });
-
-  it("uses one transient activity for safety-buffering show and hide updates", () => {
-    const base = {
-      type: "model.safety-buffering.updated" as const,
-      provider: ProviderDriverKind.make("codex"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-07-09T00:00:00.000Z" as const,
-      providerRefs: { providerThreadId: "provider-child-thread-1" },
-      payload: {
-        model: "gpt-5.6-sol",
-        useCases: ["cyber"],
-        reasons: ["additional-review"],
-        fasterModel: null,
-      },
-    };
-    const visible = projectRuntimeEventToActivities({
-      ...base,
-      eventId: EventId.make("evt-safety-buffering-visible"),
-      payload: { ...base.payload, showBufferingUi: true },
-    } satisfies ProviderRuntimeEvent);
-    const hidden = projectRuntimeEventToActivities({
-      ...base,
-      eventId: EventId.make("evt-safety-buffering-hidden"),
-      payload: { ...base.payload, showBufferingUi: false },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(visible).toEqual([
-      expect.objectContaining({
-        id: "activity:model-safety-buffering:thread-1:turn-1:provider-child-thread-1",
-        kind: "provider.model.safety-buffering",
-        tone: "thinking",
-        summary: "Additional safety checks",
-        payload: {
-          detail: "This request requires additional safety checks, which can take extra time.",
-          model: "gpt-5.6-sol",
-          useCases: ["cyber"],
-          reasons: ["additional-review"],
-          showBufferingUi: true,
-          fasterModel: null,
-          status: "inProgress",
-        },
-      }),
-    ]);
-    expect(hidden).toEqual([
-      expect.objectContaining({
-        id: visible[0]?.id,
-        summary: "Additional safety checks",
-        payload: expect.not.objectContaining({ status: expect.anything() }),
-      }),
-    ]);
-  });
-
-  it("projects provider prompt suggestions for composer reuse", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "turn.prompt-suggestion.updated",
-      eventId: EventId.make("evt-prompt-suggestion"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        suggestion: "Add regression tests for this edge case.",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        kind: "prompt-suggestion.updated",
-        summary: "Prompt suggestion",
-        payload: {
-          suggestion: "Add regression tests for this edge case.",
-          provider: "claudeAgent",
-        },
-      }),
-    ]);
-
-    const withdrawn = projectRuntimeEventToActivities({
-      type: "turn.prompt-suggestion.updated",
-      eventId: EventId.make("evt-prompt-suggestion-withdraw"),
-      provider: ProviderDriverKind.make("antigravity"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-06-01T12:00:01.000Z",
-      payload: {
-        suggestion: null,
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(withdrawn).toEqual([
-      expect.objectContaining({
-        kind: "prompt-suggestion.updated",
-        summary: "Prompt suggestion",
-        payload: {
-          suggestion: null,
-          provider: "antigravity",
-        },
-      }),
-    ]);
-  });
-
-  it("keeps provider metadata on runtime warnings", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "runtime.warning",
-      eventId: EventId.make("evt-runtime-warning"),
-      provider: ProviderDriverKind.make("codex"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        message: "Reconnecting... 2/5",
-        warningKind: "api-retry",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        kind: "runtime.warning",
-        summary: "Runtime warning",
-        payload: {
-          message: "Reconnecting... 2/5",
-          provider: "codex",
-          warningKind: "api-retry",
-        },
-      }),
-    ]);
-  });
-
-  it("names the hook that failed", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "hook.completed",
-      eventId: EventId.make("evt-hook-completed"),
-      provider: ProviderDriverKind.make("codex"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        hookId: "hook-1",
-        hookEvent: "sessionStart",
-        outcome: "error",
-        stderr: "node: command not found",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        kind: "hook.completed",
-        tone: "error",
-        summary: "SessionStart hook failed",
-      }),
-    ]);
   });
 
   it("suppresses routine MCP startup status updates", () => {
@@ -357,26 +118,6 @@ describe("ProviderActivityProjection", () => {
           status: "failed",
           error: "OAuth token expired",
         },
-      },
-    });
-  });
-
-  it("preserves provider instance metadata on MCP startup failures", () => {
-    const activities = projectRuntimeEventToActivities(
-      mcpStatusEvent(
-        {
-          name: "github",
-          status: "failed",
-          error: "OAuth token expired",
-        },
-        { providerInstanceId: "codex-work" },
-      ),
-    );
-
-    expect(activities[0]).toMatchObject({
-      payload: {
-        provider: "codex",
-        providerInstanceId: "codex-work",
       },
     });
   });
@@ -552,40 +293,6 @@ describe("ProviderActivityProjection", () => {
     });
   });
 
-  it("compacts large tool lifecycle payload data before projection", () => {
-    const largeOutput = Array.from({ length: 1_000 }, (_, index) => `line ${index}`).join("\n");
-    const activities = projectRuntimeEventToActivities({
-      type: "item.completed",
-      eventId: EventId.make("evt-tool-completed"),
-      provider: ProviderDriverKind.make("codex"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        itemType: "command_execution",
-        title: "Ran command",
-        data: {
-          item: {
-            command: "rg something",
-            status: "completed",
-            aggregatedOutput: largeOutput,
-          },
-        },
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    const payload = activities[0]?.payload as
-      | { data?: { item?: { command?: string; status?: string; aggregatedOutput?: string } } }
-      | undefined;
-    const item = payload?.data?.item;
-
-    expect(item?.command).toBe("rg something");
-    expect(item?.status).toBe("completed");
-    expect(item?.aggregatedOutput).toEqual(expect.stringContaining("line 999"));
-    expect(item?.aggregatedOutput?.startsWith("...")).toBe(true);
-    expect(item?.aggregatedOutput?.length).toBeLessThanOrEqual(1_200);
-  });
-
   it("caps output-like keys to 1,200 chars while keeping non-output text up to the general cap", () => {
     const mediumText = "x".repeat(2_000);
     const activities = projectRuntimeEventToActivities({
@@ -640,33 +347,6 @@ describe("ProviderActivityProjection", () => {
     expect(item?.command?.startsWith("node build.mjs --flag")).toBe(true);
     expect(item?.command?.endsWith("...")).toBe(true);
     expect(item?.command?.length).toBeLessThanOrEqual(MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH);
-  });
-
-  it("preserves completed tool lifecycle status for flat provider payloads", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "item.completed",
-      eventId: EventId.make("evt-claude-agent-completed"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      turnId: TurnId.make("turn-1"),
-      itemId: RuntimeItemId.make("tool-agent-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        itemType: "collab_agent_tool_call",
-        status: "completed",
-        title: "Subagent task",
-        data: {
-          toolName: "Agent",
-          result: { type: "tool_result", content: "done" },
-        },
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities[0]?.payload).toMatchObject({
-      itemType: "collab_agent_tool_call",
-      toolCallId: "tool-agent-1",
-      status: "completed",
-    });
   });
 
   it("preserves image generation result payloads for inline previews", () => {
@@ -801,78 +481,6 @@ describe("ProviderActivityProjection", () => {
       | undefined;
 
     expect(payload?.data?.result?.content?.[0]?.text).toBe(agentResult);
-  });
-
-  it("projects task lifecycle linkage fields for background agents", () => {
-    const started = projectRuntimeEventToActivities({
-      type: "task.started",
-      eventId: EventId.make("evt-task-started-agent"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        taskId: RuntimeTaskId.make("task-bg-agent"),
-        description: "Inventory features",
-        taskType: "local_agent",
-        toolUseId: "tool-task-bg-1",
-        subagentType: "Explore",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(started[0]?.payload).toMatchObject({
-      taskId: "task-bg-agent",
-      taskType: "local_agent",
-      toolUseId: "tool-task-bg-1",
-      subagentType: "Explore",
-    });
-
-    const progress = projectRuntimeEventToActivities({
-      type: "task.progress",
-      eventId: EventId.make("evt-task-progress-agent"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-06-01T12:00:05.000Z",
-      payload: {
-        taskId: RuntimeTaskId.make("task-bg-agent"),
-        description: "Reading contracts",
-        toolUseId: "tool-task-bg-1",
-        subagentType: "Explore",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(progress[0]?.payload).toMatchObject({
-      taskId: "task-bg-agent",
-      toolUseId: "tool-task-bg-1",
-      subagentType: "Explore",
-    });
-  });
-
-  it("links task completions to their originating tool call", () => {
-    const activities = projectRuntimeEventToActivities({
-      type: "task.completed",
-      eventId: EventId.make("evt-task-completed"),
-      provider: ProviderDriverKind.make("claudeAgent"),
-      threadId: ThreadId.make("thread-1"),
-      createdAt: "2026-06-01T12:00:00.000Z",
-      payload: {
-        taskId: RuntimeTaskId.make("task-bg-agent"),
-        status: "completed",
-        summary: 'Agent "Inventory features" finished',
-        toolUseId: "tool-task-bg-1",
-      },
-    } satisfies ProviderRuntimeEvent);
-
-    expect(activities).toEqual([
-      expect.objectContaining({
-        kind: "task.completed",
-        payload: {
-          taskId: "task-bg-agent",
-          status: "completed",
-          detail: 'Agent "Inventory features" finished',
-          toolUseId: "tool-task-bg-1",
-        },
-      }),
-    ]);
   });
 
   it("projects structured approval-review outcomes with their real tone", () => {

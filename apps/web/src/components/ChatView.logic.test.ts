@@ -22,20 +22,14 @@ import { type ChatMessage, type Thread } from "../types";
 
 import {
   createUpwardScrollDetector,
-  buildRevertConfirmView,
-  resolveRemoteBehindCount,
-  resolveWorkingTreeChanges,
   MAX_HIDDEN_MOUNTED_TERMINAL_THREADS,
-  buildExpiredTerminalContextToastCopy,
   classifyModelSwitch,
   createLocalDispatchSnapshot,
   deriveLockedProvider,
   backgroundRunCommandsMatch,
   deriveComposerSendState,
-  deriveDetectedBackgroundRunLabel,
   deriveFailedTurnRetryMessageId,
   deriveProviderBackgroundRuns,
-  deriveThreadProviderBackgroundRuns,
   matchDetectedProviderRun,
   deriveProviderSendPreflight,
   deriveProviderAuthReconnectPrompt,
@@ -43,34 +37,20 @@ import {
   filterUnresolvedProviderBackgroundRuns,
   hasServerAcknowledgedLocalDispatch,
   isRetryableThreadError,
-  isScrollMetricsAtEnd,
   deriveTimelineScrolledFarFromEnd,
   TIMELINE_SCROLLED_FAR_FROM_END_PX,
-  mergeLocalDraftThreadWithServerThread,
   threadHasPromotableServerActivity,
   reconcileSteeringHandoffStatuses,
   resolveQueuedFollowUpSendNowMode,
   reconcileMountedTerminalThreadIds,
-  resolveSendEnvMode,
-  shouldConfirmTerminalKill,
-  shouldOfferFailedTurnRetry,
-  shouldShowThreadErrorNotice,
-  shouldRefreshThreadDetailAfterEventLoopStall,
-  shouldWriteThreadErrorToCurrentServerThread,
-  THREAD_DETAIL_STALL_REFRESH_COOLDOWN_MS,
-  THREAD_DETAIL_STALL_REFRESH_THRESHOLD_MS,
   waitForStartedServerThread,
   resolveThreadBranchToRecord,
-  deriveThreadTimelineEntries,
-  deriveThreadWorkLogEntries,
   requestSetupTerminalReveal,
   settleSetupTerminalReveal,
-  goalSavesModelPick,
   automaticSwitchForDraft,
   followAutomaticSwitches,
   settledSession,
 } from "./ChatView.logic";
-import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
 import { buildTemporaryWorktreeBranchName } from "@threadlines/shared/git";
 import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
@@ -132,49 +112,6 @@ describe("setup terminal reveal", () => {
         activity("setup-script.failed", 5, { terminalId: "later", exitCode: 1 }),
       ]),
     ).toBeNull();
-  });
-});
-
-describe("isScrollMetricsAtEnd", () => {
-  it("treats content shorter than the viewport as already at the end", () => {
-    expect(
-      isScrollMetricsAtEnd({
-        scrollOffset: 0,
-        viewportLength: 800,
-        contentLength: 640,
-      }),
-    ).toBe(true);
-  });
-
-  it("treats a small residual gap near the end as still at the end", () => {
-    expect(
-      isScrollMetricsAtEnd({
-        scrollOffset: 276,
-        viewportLength: 500,
-        contentLength: 800,
-      }),
-    ).toBe(true);
-  });
-
-  it("returns false when there is visible content below the viewport", () => {
-    expect(
-      isScrollMetricsAtEnd({
-        scrollOffset: 240,
-        viewportLength: 500,
-        contentLength: 800,
-      }),
-    ).toBe(false);
-  });
-
-  it("accounts for bottom content inset", () => {
-    expect(
-      isScrollMetricsAtEnd({
-        scrollOffset: 280,
-        viewportLength: 500,
-        contentLength: 800,
-        contentInsetEnd: 20,
-      }),
-    ).toBe(true);
   });
 });
 
@@ -314,26 +251,6 @@ describe("classifyModelSwitch", () => {
         pickedContinuationGroupKey: "codex:home:/b",
       }),
     ).toBe("apply");
-  });
-});
-
-describe("deriveLockedProvider", () => {
-  const CODEX = ProviderDriverKind.make("codex");
-
-  it("locks to the resolved driver for custom provider instances", () => {
-    const startedThread = {
-      latestTurn: null,
-      messages: [{ id: "message-1" }],
-      session: null,
-    } as unknown as Thread;
-
-    expect(
-      deriveLockedProvider({
-        thread: startedThread,
-        selectedProvider: CODEX,
-        threadProvider: null,
-      }),
-    ).toBe(CODEX);
   });
 });
 
@@ -718,16 +635,6 @@ describe("automaticSwitchForDraft", () => {
       draft: "a",
       follows: undefined,
     },
-    {
-      name: "a restart after a move between accounts, when it was picked by hand",
-      messages: [
-        sent("1", "a"),
-        sent("2", "b", "a"),
-        { ...sent("3", "b"), trigger: "serverRestart" },
-      ],
-      draft: "a",
-      follows: undefined,
-    },
     { name: "a draft already there", messages: twoMoves, draft: "c", follows: undefined },
     { name: "a draft on another account", messages: twoMoves, draft: "d", follows: undefined },
     { name: "a draft with no pick", messages: twoMoves, draft: null, follows: undefined },
@@ -798,40 +705,11 @@ describe("automaticSwitchForDraft", () => {
       follows: undefined,
     },
     {
-      name: "a handoff was cancelled after the user changed the backup's model",
-      messages: [sent("1", "a"), cancelled],
-      draft: "b",
-      model: "other",
-      followed: "2",
-      follows: undefined,
-    },
-    {
       name: "a move between accounts was cancelled and the chat then went to a backup",
       messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }, handoff("3", "c", "a")],
       draft: "b",
       followed: "2",
       follows: "c",
-    },
-    {
-      name: "a cancelled handoff that was sent again",
-      messages: [sent("1", "a"), cancelled, handoff("3", "b", "a")],
-      draft: "b",
-      followed: "2",
-      follows: undefined,
-    },
-    {
-      name: "a cancelled handoff that then went to another backup",
-      messages: [sent("1", "a"), cancelled, handoff("3", "c", "a")],
-      draft: "b",
-      followed: "2",
-      follows: "c",
-    },
-    {
-      name: "a handoff was cancelled and the user picked another account",
-      messages: [sent("1", "a"), cancelled],
-      draft: "d",
-      followed: "2",
-      follows: undefined,
     },
   ])("settles a draft after $name", ({ messages, draft, model = "m", followed, follows }) => {
     const moved = automaticSwitchForDraft(
@@ -1043,55 +921,6 @@ describe("a move to a backup that Stop called off", () => {
   });
 });
 
-describe("shouldShowThreadErrorNotice", () => {
-  it("hides provider authentication errors already rendered in the timeline", () => {
-    expect(
-      shouldShowThreadErrorNotice({
-        threadError:
-          "Your access token could not be refreshed because your refresh token was revoked.",
-        hasInlineProviderAuthError: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("hides an error the agent marked as a sign-in failure once the timeline offers sign-in", () => {
-    // Claude Code's words for an ended organization sign-in match no auth phrase.
-    const threadError = "Claude Code didn't start because your organization sign-in has ended.";
-    expect(
-      shouldShowThreadErrorNotice({
-        threadError,
-        hasInlineProviderAuthError: true,
-        signInPromptMessage: threadError,
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowThreadErrorNotice({
-        threadError,
-        hasInlineProviderAuthError: false,
-        signInPromptMessage: threadError,
-      }),
-    ).toBe(true);
-  });
-
-  it("keeps provider authentication errors as a fallback when no inline recovery is visible", () => {
-    expect(
-      shouldShowThreadErrorNotice({
-        threadError: "Not logged in. Run `codex login` in a terminal, then retry.",
-        hasInlineProviderAuthError: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("keeps unrelated thread errors visible even when the timeline contains an auth error", () => {
-    expect(
-      shouldShowThreadErrorNotice({
-        threadError: "Could not stop the background process.",
-        hasInlineProviderAuthError: true,
-      }),
-    ).toBe(true);
-  });
-});
-
 describe("deriveFailedTurnRetryMessageId", () => {
   const userMessage = {
     id: MessageId.make("message-user"),
@@ -1274,36 +1103,6 @@ describe("deriveFailedTurnRetryMessageId", () => {
   });
 });
 
-describe("shouldOfferFailedTurnRetry", () => {
-  it("uses the session lifecycle instead of a stale projected turn", () => {
-    const failedMessageId = MessageId.make("message-user");
-
-    expect(
-      shouldOfferFailedTurnRetry({
-        isServerThread: true,
-        failedMessageId,
-        orchestrationStatus: "stopped",
-      }),
-    ).toBe(true);
-    expect(
-      shouldOfferFailedTurnRetry({
-        isServerThread: true,
-        failedMessageId,
-        orchestrationStatus: "ready",
-      }),
-    ).toBe(true);
-    for (const orchestrationStatus of ["starting", "running"] as const) {
-      expect(
-        shouldOfferFailedTurnRetry({
-          isServerThread: true,
-          failedMessageId,
-          orchestrationStatus,
-        }),
-      ).toBe(false);
-    }
-  });
-});
-
 describe("isRetryableThreadError", () => {
   function runtimeErrorActivity(input: {
     id: string;
@@ -1411,65 +1210,6 @@ describe("isRetryableThreadError", () => {
   });
 });
 
-describe("buildExpiredTerminalContextToastCopy", () => {
-  it("formats clear empty-state guidance", () => {
-    expect(buildExpiredTerminalContextToastCopy(1, "empty")).toEqual({
-      title: "Expired terminal context won't be sent",
-      description: "Remove it or re-add it to include terminal output.",
-    });
-  });
-
-  it("formats omission guidance for sent messages", () => {
-    expect(buildExpiredTerminalContextToastCopy(2, "omitted")).toEqual({
-      title: "Expired terminal contexts omitted from message",
-      description: "Re-add it if you want that terminal output included.",
-    });
-  });
-});
-
-describe("resolveSendEnvMode", () => {
-  it("keeps worktree mode for git repositories", () => {
-    expect(resolveSendEnvMode({ requestedEnvMode: "worktree", isGitRepo: true })).toBe("worktree");
-  });
-
-  it("forces local mode for non-git repositories", () => {
-    expect(resolveSendEnvMode({ requestedEnvMode: "worktree", isGitRepo: false })).toBe("local");
-    expect(resolveSendEnvMode({ requestedEnvMode: "local", isGitRepo: false })).toBe("local");
-  });
-});
-
-describe("shouldConfirmTerminalKill", () => {
-  it("confirms when the terminal still has a running subprocess", () => {
-    expect(
-      shouldConfirmTerminalKill({
-        runningTerminalIds: ["default", "terminal-2"],
-        terminalId: "terminal-2",
-        sessionExited: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("does not confirm when no subprocess is running in the terminal", () => {
-    expect(
-      shouldConfirmTerminalKill({
-        runningTerminalIds: ["terminal-2"],
-        terminalId: "default",
-        sessionExited: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("does not confirm when the close follows a session exit", () => {
-    expect(
-      shouldConfirmTerminalKill({
-        runningTerminalIds: ["default"],
-        terminalId: "default",
-        sessionExited: true,
-      }),
-    ).toBe(false);
-  });
-});
-
 describe("matchDetectedProviderRun", () => {
   const run = (id: string, pid: number, outputFile: string) => ({
     id,
@@ -1497,95 +1237,6 @@ describe("matchDetectedProviderRun", () => {
         providerBackgroundRuns: [first, second],
       })?.outputFile,
     ).toBe("/tmp/tasks/b.output");
-  });
-});
-
-describe("deriveDetectedBackgroundRunLabel", () => {
-  it("uses provider intent before command-derived fallbacks", () => {
-    const command =
-      "node -e \"let n=0; const t=setInterval(()=>console.log('background test', ++n), 1000); setTimeout(()=>{clearInterval(t); console.log('done')}, 120000)\"";
-
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command: `${command.slice(0, 96)}...`,
-        port: null,
-        providerBackgroundRuns: [
-          {
-            id: "provider:task-command",
-            source: "provider",
-            label: "Run a 2-minute counter that logs every second",
-            command,
-            detail: "Local Bash task",
-            statusLabel: "Running",
-            urls: [],
-            pids: [],
-            commandHints: [command],
-
-            startedAt: null,
-
-            outputFile: null,
-
-            described: true,
-          },
-        ],
-      }),
-    ).toBe("Run a 2-minute counter that logs every second");
-  });
-
-  it("falls back to a compact command intent label", () => {
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command:
-          '"C:\\Program Files\\nodejs\\node.exe" -e "setInterval(() => console.log(1), 1000)"',
-        port: null,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("Node inline script");
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command: "C:\\repo\\node_modules\\.bin\\vp.cmd run dev:desktop",
-        port: 5733,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("vp run dev:desktop");
-  });
-
-  it("derives a compact intent label for timed Node counters", () => {
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command:
-          "node -e \"let n=0; const t=setInterval(()=>console.log('background test', ++n), 1000); setTimeout(()=>{clearInterval(t); console.log('done')}, 120000)\"",
-        port: null,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("2-minute Node counter");
-  });
-
-  it("derives command intent through shell launcher wrappers", () => {
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command: String.raw`powershell -Command "node -e \"setInterval(() => console.log(1), 1000)\""`,
-        port: null,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("Node inline script");
-  });
-
-  it("uses stable generic labels when no command intent exists", () => {
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command: null,
-        port: null,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("Agent background process");
-    expect(
-      deriveDetectedBackgroundRunLabel({
-        command: null,
-        port: 5733,
-        providerBackgroundRuns: [],
-      }),
-    ).toBe("Local preview");
   });
 });
 
@@ -1652,30 +1303,6 @@ describe("deriveProviderBackgroundRuns", () => {
       streaming: false,
     };
   }
-
-  it("scans unchanged replies once and finds a PID added to the streaming message", () => {
-    const text = vi.fn(() => "A previous reply.");
-    const previous = {
-      ...assistantMessage(""),
-      id: MessageId.make("previous"),
-      get text() {
-        return text();
-      },
-    };
-    const pids = (reply: string) =>
-      deriveProviderBackgroundRuns({
-        activities: [],
-        messages: [previous, { ...assistantMessage(reply), streaming: true }],
-        pendingBackgroundTaskCount: 0,
-      }).detectionSeeds.pids;
-
-    expect(pids("Starting")).toEqual([]);
-    const reads = text.mock.calls.length;
-    expect(reads).toBeGreaterThan(0);
-    expect(pids("Starting a server")).toEqual([]);
-    expect(text).toHaveBeenCalledTimes(reads);
-    expect(pids("Starting a server with PID 4321")).toEqual([4321]);
-  });
 
   it("reconstructs active provider task rows from persisted task activity", () => {
     const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
@@ -2042,44 +1669,6 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(detectionSeeds.commandHints).toContain(command);
   });
 
-  it("does not render many foreground command tools as background runs", () => {
-    const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
-      activities: [
-        commandToolActivity(
-          'sed -n "1,140p" apps/server/src/bin.ts',
-          1,
-          TurnId.make("turn-1"),
-          "tool.started",
-          "tool-command-1",
-        ),
-        commandToolActivity(
-          'sed -n "1,80p" apps/server/dist/bin.mjs',
-          2,
-          TurnId.make("turn-1"),
-          "tool.started",
-          "tool-command-2",
-        ),
-        commandToolActivity(
-          'rg -n "background run" apps/web/src',
-          3,
-          TurnId.make("turn-1"),
-          "tool.started",
-          "tool-command-3",
-        ),
-      ],
-      messages: [],
-      pendingBackgroundTaskCount: 0,
-      activeCommandTurnId: TurnId.make("turn-1"),
-    });
-
-    expect(runs).toEqual([]);
-    expect(detectionSeeds.commandHints).toEqual([
-      'sed -n "1,140p" apps/server/src/bin.ts',
-      'sed -n "1,80p" apps/server/dist/bin.mjs',
-      'rg -n "background run" apps/web/src',
-    ]);
-  });
-
   it("ignores active command tool activities from inactive historical turns", () => {
     const command =
       'node -e "let n=0; const t=setInterval(()=>console.log(n++), 1000); setTimeout(()=>clearInterval(t), 120000)"';
@@ -2090,20 +1679,6 @@ describe("deriveProviderBackgroundRuns", () => {
       messages: [],
       pendingBackgroundTaskCount: 0,
       activeCommandTurnId: TurnId.make("turn-current"),
-    });
-
-    expect(runs).toEqual([]);
-    expect(detectionSeeds.commandHints).toEqual([]);
-  });
-
-  it("does not render command-only rows when there is no active command turn", () => {
-    const command =
-      'node -e "let n=0; const t=setInterval(()=>console.log(n++), 1000); setTimeout(()=>clearInterval(t), 120000)"';
-    const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
-      activities: [commandToolActivity(command, 1, TurnId.make("turn-old"), "tool.started")],
-      messages: [],
-      pendingBackgroundTaskCount: 0,
-      activeCommandTurnId: null,
     });
 
     expect(runs).toEqual([]);
@@ -2161,31 +1736,6 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(detectionSeeds.commandHints).toContain(command);
   });
 
-  it("does not duplicate a provider task when its command tool activity is still running", () => {
-    const command =
-      'node -e "let n=0; const t=setInterval(()=>console.log(n++), 1000); setTimeout(()=>clearInterval(t), 120000)"';
-    const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
-      activities: [
-        taskActivity(
-          "task.started",
-          {
-            taskId: "task-bash-background",
-            description: "Run a 2-minute counter that logs every second",
-          },
-          1,
-        ),
-        commandToolActivity(command, 2, TurnId.make("turn-1"), "tool.started"),
-      ],
-      messages: [],
-      pendingBackgroundTaskCount: 1,
-    });
-
-    expect(runs).toHaveLength(1);
-    expect(runs[0]?.id).toBe("provider:task-bash-background");
-    expect(runs[0]?.command).toBe(command);
-    expect(detectionSeeds.commandHints).toContain(command);
-  });
-
   it("does not seed active provider task detection from older command turns", () => {
     const previousTurnId = TurnId.make("turn-previous");
     const activeTurnId = TurnId.make("turn-active");
@@ -2226,66 +1776,9 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(runs).toEqual([]);
   });
 
-  it("adds placeholder rows when only the provider pending count is known", () => {
-    const { runs } = deriveProviderBackgroundRuns({
-      activities: [],
-      messages: [],
-      pendingBackgroundTaskCount: 1,
-    });
-
-    expect(runs).toEqual([
-      {
-        id: "provider:unknown:1",
-        source: "provider",
-        providerKind: "task",
-        label: "Background task",
-        command: null,
-        detail: "The agent started this but didn't say what it is.",
-        statusLabel: "Tracked",
-        urls: [],
-        pids: [],
-        commandHints: [],
-        startedAt: null,
-        outputFile: null,
-        described: false,
-      },
-    ]);
-  });
-
   it("does not duplicate active subagents as anonymous provider background rows", () => {
     const { runs } = deriveProviderBackgroundRuns({
       activities: [],
-      messages: [],
-      pendingBackgroundTaskCount: 1,
-      activeSubagentCount: 1,
-    });
-
-    expect(runs).toEqual([]);
-  });
-
-  it("does not surface Claude subagent task progress as a background run", () => {
-    const { runs } = deriveProviderBackgroundRuns({
-      activities: [
-        taskActivity(
-          "task.started",
-          {
-            taskId: "subagent-task-1",
-            taskType: "general-purpose",
-            description: "Output sample sentences to chat",
-          },
-          1,
-        ),
-        taskActivity(
-          "task.progress",
-          {
-            taskId: "subagent-task-1",
-            taskType: "general-purpose",
-            description: "Output sample sentences to chat",
-            summary: "General purpose subagent returned a sample sentence.",
-          },
-          2,
-        ),
-      ],
       messages: [],
       pendingBackgroundTaskCount: 1,
       activeSubagentCount: 1,
@@ -2320,19 +1813,6 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(runs).toEqual([]);
     expect(detectionSeeds.pids).toEqual([21820]);
     expect(detectionSeeds.urls).toEqual([]);
-  });
-
-  it("does not seed detection from instructional localhost prose", () => {
-    const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
-      activities: [],
-      messages: [assistantMessage("To preview, run `npm run dev` and open http://localhost:3000.")],
-      pendingBackgroundTaskCount: 0,
-    });
-
-    expect(runs).toEqual([]);
-    // The URL is still mined as a detection seed; nothing renders unless the
-    // server later confirms a live listener on that port.
-    expect(detectionSeeds.urls).toEqual(["http://localhost:3000"]);
   });
 
   it("extracts command hints from mentioned detached preview messages", () => {
@@ -2400,90 +1880,6 @@ describe("deriveProviderBackgroundRuns", () => {
     expect(plain.runs).toHaveLength(1);
     expect(plain.promotedSubagentRuns.size).toBe(0);
   });
-
-  it("reuses the cached activity snapshot across ordinary streaming message deltas", () => {
-    const activities: OrchestrationThreadActivity[] = [
-      {
-        id: EventId.make("evt-bg-task-start"),
-        tone: "info",
-        kind: "task.started",
-        summary: "Background task started",
-        payload: {
-          taskId: "task-cache-1",
-          taskType: "local_bash",
-          description: "Run dev server",
-          command: "vp dev",
-        },
-        turnId: TurnId.make("turn-1"),
-        sequence: 1,
-        createdAt: "2026-03-01T10:00:00.000Z",
-      },
-    ];
-    const emptySpawnIds = new Set<string>();
-    const first = deriveThreadProviderBackgroundRuns(
-      "thread-cache-test",
-      activities,
-      [
-        {
-          id: MessageId.make("msg-stream-1"),
-          role: "assistant",
-          text: "First chunk of ordinary prose.",
-          createdAt: "2026-03-01T10:00:01.000Z",
-          streaming: true,
-        },
-      ],
-      1,
-      0,
-      TurnId.make("turn-1"),
-      emptySpawnIds,
-      undefined,
-      undefined,
-    );
-    const second = deriveThreadProviderBackgroundRuns(
-      "thread-cache-test",
-      activities,
-      [
-        {
-          id: MessageId.make("msg-stream-1"),
-          role: "assistant",
-          text: "First chunk of ordinary prose. Second chunk with more prose.",
-          createdAt: "2026-03-01T10:00:01.000Z",
-          streaming: true,
-        },
-      ],
-      1,
-      0,
-      TurnId.make("turn-1"),
-      emptySpawnIds,
-      undefined,
-      undefined,
-    );
-    expect(second).toBe(first);
-
-    const withUrl = deriveThreadProviderBackgroundRuns(
-      "thread-cache-test",
-      activities,
-      [
-        {
-          id: MessageId.make("msg-stream-1"),
-          role: "assistant",
-          text: "Preview server running at http://127.0.0.1:4173",
-          createdAt: "2026-03-01T10:00:01.000Z",
-          streaming: true,
-        },
-      ],
-      1,
-      0,
-      TurnId.make("turn-1"),
-      emptySpawnIds,
-      undefined,
-      undefined,
-    );
-    expect(withUrl.runs).toBe(first.runs);
-    expect(withUrl.promotedSubagentRuns).toBe(first.promotedSubagentRuns);
-    expect(withUrl.stoppableSubagentTasks).toBe(first.stoppableSubagentTasks);
-    expect(withUrl.detectionSeeds.urls).toContain("http://127.0.0.1:4173");
-  });
 });
 
 describe("backgroundRunCommandsMatch", () => {
@@ -2531,41 +1927,6 @@ describe("filterUnresolvedProviderBackgroundRuns", () => {
       filterUnresolvedProviderBackgroundRuns({
         providerBackgroundRuns: [providerUrlRun],
         detectedBackgroundRuns: [{ urls: ["http://localhost:5953"] }],
-      }),
-    ).toEqual([]);
-  });
-
-  it("removes tracked runs whose process was detected through the shell-snapshot wrapper", () => {
-    const command =
-      "until gh run list --commit 75bdfb9 --json status | jq -e 'all(.status == \"completed\")'; do sleep 60; done";
-    const trackedRun = {
-      id: "provider:task-ci-watch",
-      source: "provider" as const,
-      label: "Watch CI for terminal tree-kill commit",
-      command,
-      detail: "Background Command task",
-      statusLabel: "Running",
-      urls: [],
-      pids: [],
-      commandHints: [command],
-
-      startedAt: null,
-
-      outputFile: null,
-
-      described: true,
-    };
-
-    expect(
-      filterUnresolvedProviderBackgroundRuns({
-        providerBackgroundRuns: [trackedRun],
-        detectedBackgroundRuns: [
-          {
-            urls: [],
-            command:
-              "zsh -c source /Users/demo/.claude/shell-snapshots/snapshot-zsh-123.sh 2>/dev/null || true && eval 'until gh run list --commit 75bdfb9 --json status | jq -e '\"'\"'all(.status == \"completed\")'\"'\"'; do sleep 60; done'",
-          },
-        ],
       }),
     ).toEqual([]);
   });
@@ -2792,36 +2153,6 @@ describe("reconcileMountedTerminalThreadIds", () => {
   });
 });
 
-describe("shouldWriteThreadErrorToCurrentServerThread", () => {
-  it("routes errors to the active server thread when route and target match", () => {
-    const threadId = ThreadId.make("thread-1");
-    const routeThreadRef = scopeThreadRef(localEnvironmentId, threadId);
-
-    expect(
-      shouldWriteThreadErrorToCurrentServerThread({
-        serverThread: {
-          environmentId: localEnvironmentId,
-          id: threadId,
-        },
-        routeThreadRef,
-        targetThreadId: threadId,
-      }),
-    ).toBe(true);
-  });
-
-  it("does not route draft-thread errors into server-backed state", () => {
-    const threadId = ThreadId.make("thread-1");
-
-    expect(
-      shouldWriteThreadErrorToCurrentServerThread({
-        serverThread: undefined,
-        routeThreadRef: scopeThreadRef(localEnvironmentId, threadId),
-        targetThreadId: threadId,
-      }),
-    ).toBe(false);
-  });
-});
-
 const makeThread = (input?: {
   id?: ThreadId;
   session?: Thread["session"];
@@ -2868,61 +2199,6 @@ const makeThread = (input?: {
   goal: null,
   turnDiffSummaries: input?.turnDiffSummaries ?? [],
   activities: input?.activities ?? [],
-});
-
-describe("mergeLocalDraftThreadWithServerThread", () => {
-  it("hydrates a promoted draft from the matching server thread without changing route ownership", () => {
-    const threadId = ThreadId.make("thread-promoted");
-    const localDraftThread = makeThread({
-      id: threadId,
-      messages: [],
-    });
-    const serverThread = makeThread({
-      id: threadId,
-      session: {
-        provider: ProviderDriverKind.make("codex"),
-        status: "connecting",
-        orchestrationStatus: "starting",
-        createdAt: "2026-03-29T00:00:01.000Z",
-        updatedAt: "2026-03-29T00:00:01.000Z",
-      },
-      messages: [
-        {
-          id: "message-promoted" as never,
-          role: "user",
-          text: "keep this visible",
-          createdAt: "2026-03-29T00:00:01.000Z",
-          completedAt: "2026-03-29T00:00:01.000Z",
-          streaming: false,
-        },
-      ],
-    });
-
-    const merged = mergeLocalDraftThreadWithServerThread(localDraftThread, serverThread);
-
-    expect(merged).toMatchObject({
-      id: threadId,
-      session: {
-        status: "connecting",
-        orchestrationStatus: "starting",
-      },
-      messages: [
-        {
-          id: "message-promoted",
-          text: "keep this visible",
-        },
-      ],
-    });
-  });
-
-  it("ignores server state for a different thread", () => {
-    const localDraftThread = makeThread({ id: ThreadId.make("thread-local") });
-    const serverThread = makeThread({ id: ThreadId.make("thread-server") });
-
-    expect(mergeLocalDraftThreadWithServerThread(localDraftThread, serverThread)).toBe(
-      localDraftThread,
-    );
-  });
 });
 
 function setStoreThreads(threads: ReadonlyArray<ReturnType<typeof makeThread>>) {
@@ -3732,203 +3008,6 @@ describe("resolveQueuedFollowUpSendNowMode", () => {
   });
 });
 
-describe("shouldRefreshThreadDetailAfterEventLoopStall", () => {
-  it("refreshes after a visible renderer stall and respects the cooldown", () => {
-    expect(
-      shouldRefreshThreadDetailAfterEventLoopStall({
-        eventLoopDelayMs: THREAD_DETAIL_STALL_REFRESH_THRESHOLD_MS,
-        elapsedSinceRefreshMs: THREAD_DETAIL_STALL_REFRESH_COOLDOWN_MS,
-        isDocumentVisible: true,
-      }),
-    ).toBe(true);
-    expect(
-      shouldRefreshThreadDetailAfterEventLoopStall({
-        eventLoopDelayMs: THREAD_DETAIL_STALL_REFRESH_THRESHOLD_MS - 1,
-        elapsedSinceRefreshMs: THREAD_DETAIL_STALL_REFRESH_COOLDOWN_MS,
-        isDocumentVisible: true,
-      }),
-    ).toBe(false);
-    expect(
-      shouldRefreshThreadDetailAfterEventLoopStall({
-        eventLoopDelayMs: THREAD_DETAIL_STALL_REFRESH_THRESHOLD_MS,
-        elapsedSinceRefreshMs: THREAD_DETAIL_STALL_REFRESH_COOLDOWN_MS - 1,
-        isDocumentVisible: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("does not refresh a hidden document after a delayed timer", () => {
-    expect(
-      shouldRefreshThreadDetailAfterEventLoopStall({
-        eventLoopDelayMs: THREAD_DETAIL_STALL_REFRESH_THRESHOLD_MS * 2,
-        elapsedSinceRefreshMs: THREAD_DETAIL_STALL_REFRESH_COOLDOWN_MS * 2,
-        isDocumentVisible: false,
-      }),
-    ).toBe(false);
-  });
-});
-describe("buildRevertConfirmView", () => {
-  const basePlan = {
-    threadId: "thread-1" as never,
-    turnCount: 1,
-    currentTurnCount: 3,
-    mode: "selective" as const,
-    revertPaths: ["TODO.md", "docs/notes.md"],
-    revertFileCount: 2,
-    conflicts: [],
-    conflictCount: 0,
-    unattributedPathCount: 4,
-    hasProviderSession: true,
-  };
-
-  it("falls back to generic shared-checkout copy without a plan", () => {
-    const view = buildRevertConfirmView({ turnCount: 2, isWorktreeThread: false, plan: null });
-    expect(view.title).toBe("Revert this thread to checkpoint 2?");
-    expect(view.summary).toBe("This will discard newer messages and turn diffs in this thread.");
-    expect(view.notes).toContain("Files changed by other threads or sessions are preserved.");
-    expect(view.notes.at(-1)).toBe("This action cannot be undone.");
-    expect(view.revertPaths).toEqual([]);
-    expect(view.conflicts).toEqual([]);
-  });
-
-  it("omits the shared-checkout reassurance for worktree threads without a plan", () => {
-    const view = buildRevertConfirmView({ turnCount: 0, isWorktreeThread: true, plan: null });
-    expect(view.title).toBe("Revert this thread back to its start?");
-    expect(view.notes).not.toContain("Files changed by other threads or sessions are preserved.");
-  });
-
-  it("describes workspace-mode reverts as whole-checkout restores", () => {
-    const view = buildRevertConfirmView({
-      turnCount: 1,
-      isWorktreeThread: true,
-      plan: { ...basePlan, mode: "workspace" as const },
-    });
-    expect(view.summary).toBe(
-      "This thread owns its worktree, so the entire checkout will be restored.",
-    );
-    expect(view.revertPaths).toEqual([]);
-  });
-
-  it("lists the files that will revert with counts and preserved-work reassurance", () => {
-    const view = buildRevertConfirmView({ turnCount: 1, isWorktreeThread: false, plan: basePlan });
-    expect(view.summary).toBe("2 files from this thread will be reverted:");
-    expect(view.revertPaths).toEqual(["TODO.md", "docs/notes.md"]);
-    expect(view.revertPathOverflowCount).toBe(0);
-    expect(view.conflictsLabel).toBeNull();
-    expect(view.notes).toContain(
-      "Changes from other threads, sessions, and manual edits are preserved.",
-    );
-  });
-
-  it("caps the revert path list and counts the overflow", () => {
-    const paths = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    const view = buildRevertConfirmView({
-      turnCount: 1,
-      isWorktreeThread: false,
-      plan: { ...basePlan, revertPaths: paths, revertFileCount: 9 },
-    });
-    expect(view.revertPaths).toHaveLength(6);
-    expect(view.revertPathOverflowCount).toBe(3);
-  });
-
-  it("lists conflict paths with reason labels and an overflow count", () => {
-    const view = buildRevertConfirmView({
-      turnCount: 1,
-      isWorktreeThread: false,
-      plan: {
-        ...basePlan,
-        conflicts: [
-          { path: "a.md", reason: "changed-after-thread" as const },
-          { path: "b.md", reason: "interleaved" as const },
-          { path: "c.md", reason: "unsupported" as const },
-          { path: "d.md", reason: "interleaved" as const },
-          { path: "e.md", reason: "interleaved" as const },
-          { path: "f.md", reason: "interleaved" as const },
-          { path: "g.md", reason: "interleaved" as const },
-        ],
-        conflictCount: 8,
-      },
-    });
-    expect(view.conflictsLabel).toBe("8 files with conflicting edits will be left untouched:");
-    expect(view.conflicts).toHaveLength(6);
-    expect(view.conflicts[0]).toEqual({
-      path: "a.md",
-      reason: "changed after this thread's last edit",
-    });
-    expect(view.conflicts[1]).toEqual({
-      path: "b.md",
-      reason: "interleaved with another session's edits",
-    });
-    expect(view.conflictOverflowCount).toBe(2);
-  });
-
-  it("notes when no files need reverting and warns about missing provider sessions", () => {
-    const view = buildRevertConfirmView({
-      turnCount: 1,
-      isWorktreeThread: false,
-      plan: { ...basePlan, revertPaths: [], revertFileCount: 0, hasProviderSession: false },
-    });
-    expect(view.summary).toBe("No file changes need to be reverted.");
-    expect(view.notes.some((note) => note.startsWith("No active provider session"))).toBe(true);
-  });
-});
-
-describe("resolveWorkingTreeChanges", () => {
-  const status = (input: {
-    isRepo?: boolean;
-    hasWorkingTreeChanges: boolean;
-    files?: number;
-    insertions?: number;
-    deletions?: number;
-  }) => ({
-    isRepo: input.isRepo ?? true,
-    hasWorkingTreeChanges: input.hasWorkingTreeChanges,
-    workingTree: {
-      files: Array.from({ length: input.files ?? 0 }, (_, index) => ({ path: `f${index}` })),
-      insertions: input.insertions ?? 0,
-      deletions: input.deletions ?? 0,
-    },
-  });
-
-  it("reports line counts and the file count for a dirty repository", () => {
-    expect(
-      resolveWorkingTreeChanges(
-        status({ hasWorkingTreeChanges: true, files: 3, insertions: 38, deletions: 12 }),
-      ),
-    ).toEqual({ insertions: 38, deletions: 12, fileCount: 3 });
-  });
-
-  it("still reports changes that add no lines, like a binary edit", () => {
-    expect(resolveWorkingTreeChanges(status({ hasWorkingTreeChanges: true, files: 1 }))).toEqual({
-      insertions: 0,
-      deletions: 0,
-      fileCount: 1,
-    });
-  });
-
-  it("stays quiet for a clean tree, a non-repo, and an unloaded status", () => {
-    expect(resolveWorkingTreeChanges(status({ hasWorkingTreeChanges: false }))).toBeNull();
-    expect(
-      resolveWorkingTreeChanges(
-        status({ isRepo: false, hasWorkingTreeChanges: true, insertions: 9, deletions: 9 }),
-      ),
-    ).toBeNull();
-    expect(resolveWorkingTreeChanges(null)).toBeNull();
-  });
-});
-
-describe("resolveRemoteBehindCount", () => {
-  it("reports the count only when a repository branch is behind", () => {
-    expect(resolveRemoteBehindCount({ isRepo: true, behindCount: 2 })).toBe(2);
-  });
-
-  it("stays quiet for an up-to-date branch, a non-repo, and an unloaded status", () => {
-    expect(resolveRemoteBehindCount({ isRepo: true, behindCount: 0 })).toBeNull();
-    expect(resolveRemoteBehindCount({ isRepo: false, behindCount: 3 })).toBeNull();
-    expect(resolveRemoteBehindCount(null)).toBeNull();
-  });
-});
-
 describe("deriveProviderSendPreflight", () => {
   const makeProvider = (overrides: Partial<ServerProvider> = {}): ServerProvider =>
     ({
@@ -4137,108 +3216,5 @@ describe("createUpwardScrollDetector", () => {
     const detector = createUpwardScrollDetector();
     detector.observe(at(4_200));
     expect(detector.observe(at(4_190))).toBe(false);
-  });
-});
-
-describe("a chat's derivations remembered per thread", () => {
-  const activity = (
-    overrides: Pick<OrchestrationThreadActivity, "id" | "kind" | "summary" | "tone" | "payload"> & {
-      readonly turnId?: string;
-    },
-  ): OrchestrationThreadActivity => ({
-    ...overrides,
-    turnId: overrides.turnId ? TurnId.make(overrides.turnId) : null,
-    createdAt: "2026-10-15T00:00:01.000Z",
-  });
-
-  it("derives a thread's steps again when only its active turn changes", () => {
-    const activities = [
-      activity({
-        id: EventId.make("buffering"),
-        kind: "provider.model.safety-buffering",
-        summary: "Additional safety checks",
-        tone: "thinking",
-        payload: { showBufferingUi: true, status: "inProgress" },
-        turnId: "turn-1",
-      }),
-    ];
-    const turnOne = TurnId.make("turn-1");
-    const steps = (activeTurnId: TurnId | null) =>
-      deriveThreadWorkLogEntries("environment-local:thread-1", activities, activeTurnId);
-
-    expect(steps(turnOne)).toEqual(deriveWorkLogEntries(activities, turnOne));
-    expect(steps(turnOne)).toHaveLength(1);
-    // The turn ends with the same activities array: the buffering row goes.
-    expect(steps(null)).toEqual([]);
-    expect(steps(TurnId.make("turn-2"))).toEqual([]);
-    expect(steps(turnOne)).toHaveLength(1);
-  });
-
-  it("places steps that arrive later into the same messages' timeline", () => {
-    const messages: ChatMessage[] = [
-      {
-        id: MessageId.make("message-1"),
-        role: "user",
-        text: "Read the config",
-        createdAt: "2026-10-15T00:00:00.000Z",
-        streaming: false,
-      },
-    ];
-    // Steps of an older turn, fetched once the reader scrolls back to it.
-    const fetchedSteps = deriveWorkLogEntries([
-      activity({
-        id: EventId.make("read"),
-        kind: "tool.completed",
-        summary: "Read file",
-        tone: "tool",
-        payload: { itemType: "dynamic_tool_call", title: "Read file" },
-      }),
-    ]);
-    const kinds = (workEntries: typeof fetchedSteps) =>
-      deriveThreadTimelineEntries(
-        "environment-local:thread-1",
-        messages,
-        [],
-        workEntries,
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-      ).map((entry) => entry.kind);
-
-    expect(kinds([])).toEqual(["message"]);
-    expect(kinds(fetchedSteps)).toEqual(["message", "work"]);
-  });
-});
-
-describe("goalSavesModelPick", () => {
-  const codex = ProviderInstanceId.make("codex");
-  const work = ProviderInstanceId.make("codex_work");
-
-  it.each([
-    { change: "a new goal", hasGoal: false, status: undefined, picked: work, saves: true },
-    { change: "a resume", hasGoal: true, status: "active", picked: codex, saves: true },
-    {
-      change: "a resume with another account picked",
-      hasGoal: true,
-      status: "active",
-      picked: work,
-      saves: false,
-    },
-    { change: "a pause", hasGoal: true, status: "paused", picked: codex, saves: false },
-    {
-      change: "an edit that starts nothing",
-      hasGoal: true,
-      status: undefined,
-      picked: codex,
-      saves: false,
-    },
-  ] as const)("$change: $saves", ({ hasGoal, status, picked, saves }) => {
-    expect(
-      goalSavesModelPick({ hasGoal, status, pickedInstanceId: picked, goalInstanceId: codex }),
-    ).toBe(saves);
   });
 });

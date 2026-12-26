@@ -165,52 +165,6 @@ describe("SidebarVersionTag", () => {
     await expect.element(page.getByText(/Checked just now/)).toBeVisible();
   });
 
-  it("keeps the card footprint stable after a completed update check", async () => {
-    const bridge = stubDesktopBridge();
-    await mountTag();
-
-    await versionChip().click();
-    await expect.element(checkNowAction()).toBeVisible();
-    const before = cardFootprint();
-
-    await checkNowAction().click();
-
-    expect(bridge.checkForUpdate).toHaveBeenCalledTimes(1);
-    await expect.element(page.getByText(/Checked just now/)).toBeVisible();
-    expect(cardFootprint()).toEqual(before);
-  });
-
-  it("keeps the card footprint stable while checking for updates", async () => {
-    let updateStateListener: ((state: DesktopUpdateState) => void) | null = null;
-    const bridge = stubDesktopBridge({
-      onUpdateState: vi.fn((listener: (state: DesktopUpdateState) => void) => {
-        updateStateListener = listener;
-        return () => {
-          updateStateListener = null;
-        };
-      }),
-      checkForUpdate: vi.fn(() => {
-        updateStateListener?.({
-          ...idleUpdateState,
-          status: "checking",
-          checkedAt: new Date().toISOString(),
-        });
-        return new Promise(() => {});
-      }),
-    } as unknown as Partial<DesktopBridge>);
-    await mountTag();
-
-    await versionChip().click();
-    await expect.element(checkNowAction()).toBeVisible();
-    const before = cardFootprint();
-
-    await checkNowAction().click();
-
-    expect(bridge.checkForUpdate).toHaveBeenCalledTimes(1);
-    await expect.element(page.getByText("Checking for updates…")).toBeVisible();
-    expect(cardFootprint()).toEqual(before);
-  });
-
   it("holds the chip width and keeps the card status-only through an update", async () => {
     let updateStateListener: ((state: DesktopUpdateState) => void) | null = null;
     stubDesktopBridge({

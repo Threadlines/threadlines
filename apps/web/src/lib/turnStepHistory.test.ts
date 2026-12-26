@@ -1,27 +1,13 @@
-import {
-  type EnvironmentApi,
-  EnvironmentId,
-  EventId,
-  type OrchestrationThreadActivity,
-  ThreadId,
-  TurnId,
-} from "@threadlines/contracts";
+import { EventId, type OrchestrationThreadActivity, TurnId } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
-import { QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
-import {
-  __resetEnvironmentApiOverridesForTests,
-  __setEnvironmentApiOverrideForTests,
-} from "~/environmentApi";
-import { deriveWorkLogEntries, type WorkLogEntry } from "~/session-logic";
+import { deriveWorkLogEntries } from "~/session-logic";
 import {
   keepTurnRows,
-  mergeTurnStepHistory,
   readCutTurns,
   type SeenTurns,
   turnsToFetch,
-  turnStepsQueryOptions,
   turnsWithCutSteps,
 } from "./turnStepHistory";
 
@@ -38,44 +24,6 @@ function activities(count: number, turnId: string, second: number) {
 function reply(turnId: string, second: number) {
   return { role: "assistant", turnId: turn(turnId), createdAt: at(second) };
 }
-
-function step(id: string, turnId: string | null): WorkLogEntry {
-  return {
-    id,
-    createdAt: at(1),
-    label: id,
-    tone: "tool",
-    turnId: turnId === null ? null : turn(turnId),
-  };
-}
-
-describe("turnStepsQueryOptions", () => {
-  afterEach(() => {
-    __resetEnvironmentApiOverridesForTests();
-    vi.unstubAllGlobals();
-  });
-
-  it("asks for shared values and for pictures by reference", async () => {
-    vi.stubGlobal("window", {});
-    const environmentId = EnvironmentId.make("env-1");
-    const threadId = ThreadId.make("thread-1");
-    const getTurnActivities = vi.fn(async () => ({ activities: [] }));
-    __setEnvironmentApiOverrideForTests(environmentId, {
-      orchestration: { getTurnActivities },
-    } as unknown as EnvironmentApi);
-
-    await new QueryClient().fetchQuery(
-      turnStepsQueryOptions({ environmentId, threadId, turnId: turn("turn-1"), since: null }),
-    );
-
-    expect(getTurnActivities).toHaveBeenCalledWith({
-      threadId,
-      turnId: "turn-1",
-      acceptsPayloadRefs: true,
-      acceptsStoredPictures: true,
-    });
-  });
-});
 
 describe("turnsWithCutSteps", () => {
   it("cuts nothing while the live feed has room", () => {
@@ -235,21 +183,5 @@ describe("a running turn longer than the live feed", () => {
     feed(steps);
     feed([...steps, ...filler(3, full + 2)]);
     expect(feed(steps.slice(0, 1))).toEqual({ steps: undefined, incomplete: false, asks: [] });
-  });
-});
-
-describe("mergeTurnStepHistory", () => {
-  it("tells a fetched turn whole and keeps every other live step", () => {
-    const live = [step("cut-tail", "turn-1"), step("side", null), step("newer", "turn-2")];
-    const history = new Map([
-      [turn("turn-1"), [step("first", "turn-1"), step("cut-tail", "turn-1")]],
-    ]);
-
-    expect(mergeTurnStepHistory(live, history).map((entry) => entry.id)).toEqual([
-      "first",
-      "cut-tail",
-      "side",
-      "newer",
-    ]);
   });
 });

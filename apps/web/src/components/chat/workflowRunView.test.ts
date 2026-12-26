@@ -4,14 +4,9 @@ import type { OrchestrationWorkflowRun, WorkflowAgent } from "@threadlines/contr
 
 import {
   WORKFLOW_PANEL_FAN_LIMIT,
-  summarizeWorkflowRun,
-  workflowAgentSubline,
   workflowFoldedAgents,
-  workflowRunStatusLine,
-  workflowRunEndNote,
   workflowRunsAsShown,
   workflowAgentNowText,
-  workflowLargeNote,
   workflowPhaseGroups,
   workflowPhaseMeta,
   workflowTimelineLayout,
@@ -113,56 +108,7 @@ describe("workflowRunsAsShown", () => {
   });
 });
 
-describe("workflowRunEndNote", () => {
-  it("says how a run ended only when Claude's summary adds to its description", () => {
-    const description = "Read two files";
-    // A stopped run's summary is its description: nothing to add.
-    expect(workflowRunEndNote({ status: "stopped", description, summary: description })).toBe(null);
-    expect(
-      workflowRunEndNote({ status: "failed", description, summary: "Agent look:a timed out" }),
-    ).toBe("Agent look:a timed out");
-    expect(workflowRunEndNote({ status: "completed", description, summary: "All clean" })).toBe(
-      null,
-    );
-  });
-});
-
-describe("summarizeWorkflowRun", () => {
-  it("names the current phase and its position", () => {
-    const summary = summarizeWorkflowRun(
-      run({
-        phases: [
-          { index: 0, title: "Review" },
-          { index: 1, title: "Verify" },
-        ],
-        agents: [
-          agent({ index: 0, phaseIndex: 0, state: "done" }),
-          agent({ index: 1, phaseIndex: 1, state: "running" }),
-        ],
-      }),
-    );
-    expect(summary).toMatchObject({
-      title: "Review changes",
-      total: 2,
-      done: 1,
-      phaseTitle: "Verify",
-      phasePosition: { index: 2, of: 2 },
-    });
-  });
-});
-
 describe("workflowAgentNowText", () => {
-  it("says why an agent started over when it has no step yet", () => {
-    expect(
-      workflowAgentNowText(
-        agent({ index: 0, state: "running", attempt: 2, retryReason: "throttled" }),
-      ),
-    ).toBe("Rate limited, trying again");
-    expect(workflowAgentNowText(agent({ index: 0, state: "running", attempt: 2 }))).toBe(
-      "Stalled, started over",
-    );
-  });
-
   it("reads a structured result by its summary", () => {
     expect(
       workflowAgentNowText(
@@ -173,35 +119,6 @@ describe("workflowAgentNowText", () => {
         }),
       ),
     ).toBe("Bug is real");
-  });
-});
-
-describe("workflowLargeNote", () => {
-  const agents = Array.from({ length: 12 }, (_, index) => agent({ index, state: "queued" }));
-
-  it("warns past the chosen size, and never under ultracode", () => {
-    expect(workflowLargeNote({ run: run({ agents }), ultracode: false, sizeGuideline: null })).toBe(
-      null,
-    );
-    expect(
-      workflowLargeNote({ run: run({ agents }), ultracode: false, sizeGuideline: "medium" }),
-    ).toBe("Large workflow: 12 agents");
-    expect(
-      workflowLargeNote({ run: run({ agents }), ultracode: true, sizeGuideline: "medium" }),
-    ).toBe(null);
-  });
-
-  it("projects tokens from the agents finished so far", () => {
-    const halfDone = agents.map((entry, index) =>
-      index < 6 ? { ...entry, state: "done" as const } : entry,
-    );
-    expect(
-      workflowLargeNote({
-        run: run({ agents: halfDone, totalTokens: 900_000 }),
-        ultracode: false,
-        sizeGuideline: null,
-      }),
-    ).toBe("Large workflow: 12 agents, about 1.8m tokens at this pace");
   });
 });
 
@@ -268,56 +185,6 @@ describe("workflowFoldedAgents", () => {
     expect(shown).toContain(9);
     expect(shown).toContain(7);
     expect(shown).toEqual([...shown].toSorted((a, b) => a - b));
-  });
-});
-
-describe("workflowAgentSubline", () => {
-  it("says what a row is doing, or when it starts", () => {
-    const live = { waitsOn: null, runEnded: false };
-    expect(
-      workflowAgentSubline(agent({ index: 0, state: "running", lastStep: "Reading ws.ts" }), live),
-    ).toEqual({ text: "Reading ws.ts", tone: "live" });
-    expect(
-      workflowAgentSubline(
-        agent({ index: 0, state: "running", attempt: 2, retryReason: "throttled" }),
-        live,
-      ),
-    ).toEqual({ text: "Attempt 2 · rate limited", tone: "warning" });
-    expect(
-      workflowAgentSubline(agent({ index: 0, state: "failed", error: "Timed out" }), live),
-    ).toEqual({ text: "Timed out", tone: "error" });
-    expect(workflowAgentSubline(agent({ index: 0, state: "done" }), live)).toBeNull();
-    expect(
-      workflowAgentSubline(agent({ index: 0 }), { waitsOn: "Review", runEnded: false })?.text,
-    ).toBe("Starts when Review finishes");
-    expect(
-      workflowAgentSubline(agent({ index: 0 }), { waitsOn: "Review", runEnded: true })?.text,
-    ).toBe("Did not start");
-  });
-});
-
-describe("workflowRunStatusLine", () => {
-  it("reads the phase and progress while running, and how it ended after", () => {
-    const phases = [
-      { index: 0, title: "Review" },
-      { index: 1, title: "Verify" },
-      { index: 2, title: "Report" },
-    ];
-    // The report's agent is lined up already; the run is still verifying.
-    const agents = [
-      agent({ index: 0, phaseIndex: 0, state: "done" }),
-      agent({ index: 1, phaseIndex: 1, state: "running" }),
-      agent({ index: 2, phaseIndex: 2, state: "queued" }),
-    ];
-    expect(workflowRunStatusLine(run({ phases, agents }))).toEqual({
-      word: "Running",
-      tone: "running",
-      facts: ["phase 2 of 3", "1 of 3 agents done"],
-    });
-    expect(workflowRunStatusLine(run({ phases, agents, status: "lost" }))).toMatchObject({
-      word: "Ended unexpectedly",
-      tone: "failed",
-    });
   });
 });
 

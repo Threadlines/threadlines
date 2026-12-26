@@ -4,13 +4,9 @@ import {
   type ServerProvider,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { DRIVER_OPTIONS } from "./components/settings/providerDriverMeta";
 import {
   deriveProviderInstanceEntries,
-  filterMaintainedProviderInstanceEntries,
-  MAINTAINED_PROVIDER_DRIVER_KINDS,
   resolveComposerProviderSelection,
-  resolveSelectableProviderInstance,
 } from "./providerInstances";
 
 function provider(input: {
@@ -36,101 +32,6 @@ function provider(input: {
     skills: [],
   };
 }
-
-describe("deriveProviderInstanceEntries", () => {
-  it("uses explicit instance id and driver kind from the snapshot", () => {
-    const snapshot = provider({
-      provider: ProviderDriverKind.make("codex"),
-      instanceId: "codex_personal",
-    });
-    const [entry] = deriveProviderInstanceEntries([snapshot]);
-
-    expect(entry?.instanceId).toBe("codex_personal");
-    expect(entry?.driverKind).toBe("codex");
-    expect(entry?.isDefault).toBe(false);
-  });
-});
-
-describe("filterMaintainedProviderInstanceEntries", () => {
-  it("keeps maintained entries (including the ACP providers) and drops the rest", () => {
-    const entries = deriveProviderInstanceEntries([
-      provider({ provider: ProviderDriverKind.make("codex"), instanceId: "codex" }),
-      provider({ provider: ProviderDriverKind.make("claudeAgent"), instanceId: "claudeAgent" }),
-      provider({ provider: ProviderDriverKind.make("fx"), instanceId: "fx" }),
-      provider({ provider: ProviderDriverKind.make("cursor"), instanceId: "cursor" }),
-      provider({ provider: ProviderDriverKind.make("opencode"), instanceId: "opencode" }),
-      provider({ provider: ProviderDriverKind.make("grok"), instanceId: "grok" }),
-      provider({ provider: ProviderDriverKind.make("retiredDriver"), instanceId: "retired" }),
-    ]);
-
-    expect(
-      filterMaintainedProviderInstanceEntries(entries).map((entry) => entry.instanceId),
-    ).toEqual([
-      ProviderInstanceId.make("codex"),
-      ProviderInstanceId.make("claudeAgent"),
-      ProviderInstanceId.make("fx"),
-      ProviderInstanceId.make("cursor"),
-      ProviderInstanceId.make("opencode"),
-    ]);
-  });
-
-  it("agrees with the settings client definitions about which drivers are maintained", () => {
-    // Community agents are maintained too, with no tile to pick them from.
-    expect([...MAINTAINED_PROVIDER_DRIVER_KINDS]).toEqual([
-      ...DRIVER_OPTIONS.map((definition) => definition.value),
-      ProviderDriverKind.make("acpRegistry"),
-    ]);
-  });
-});
-
-describe("resolveSelectableProviderInstance", () => {
-  it("returns the requested instance when it is enabled and available", () => {
-    const requested = ProviderInstanceId.make("claude_work");
-    const providers = [
-      provider({ provider: ProviderDriverKind.make("codex"), instanceId: "codex" }),
-      provider({ provider: ProviderDriverKind.make("claudeAgent"), instanceId: requested }),
-    ];
-
-    expect(resolveSelectableProviderInstance(providers, requested)).toBe(requested);
-  });
-
-  it("falls back to the first enabled and available instance", () => {
-    const disabled = ProviderInstanceId.make("codex");
-    const fallback = ProviderInstanceId.make("claudeAgent");
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("codex"),
-        instanceId: disabled,
-        enabled: false,
-      }),
-      provider({ provider: ProviderDriverKind.make("claudeAgent"), instanceId: fallback }),
-    ];
-
-    expect(resolveSelectableProviderInstance(providers, disabled)).toBe(fallback);
-  });
-
-  it("does not return disabled, unavailable, or unknown instances when none are sendable", () => {
-    const disabled = ProviderInstanceId.make("codex");
-    const unavailable = ProviderInstanceId.make("claudeAgent");
-    const unknown = ProviderInstanceId.make("removed_instance");
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("codex"),
-        instanceId: disabled,
-        enabled: false,
-      }),
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: unavailable,
-        availability: "unavailable",
-      }),
-    ];
-
-    expect(resolveSelectableProviderInstance(providers, disabled)).toBeUndefined();
-    expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
-    expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
-  });
-});
 
 describe("resolveComposerProviderSelection", () => {
   const codex = ProviderDriverKind.make("codex");

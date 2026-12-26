@@ -411,6 +411,62 @@ describe("the Feed in the chat", () => {
     expect(note("note-2")).toBeNull();
   });
 
+  it("counts only its own files in each part of a turn you wrote in the middle of", async () => {
+    const edited = (path: string, second: number): TimelineEntry => ({
+      id: path,
+      kind: "work",
+      createdAt: at(second),
+      entry: {
+        id: path,
+        createdAt: at(second),
+        label: "File change",
+        tone: "tool",
+        itemType: "file_change",
+        executionState: "completed",
+        turnId: TURN_ID,
+        changedFiles: [path],
+      },
+    });
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const answer = message("answer", "assistant", "All three are done.", 6);
+    await render(
+      chat(
+        [
+          message("request", "user", "Change these.", 1),
+          edited(paths[0]!, 2),
+          message("steer", "user", "And two more.", 3),
+          edited(paths[1]!, 4),
+          edited(paths[2]!, 5),
+          answer,
+        ],
+        {
+          isWorking: false,
+          activeTurnInProgress: false,
+          turnDiffSummaryByAssistantMessageId: new Map([
+            [
+              answer.message.id,
+              {
+                turnId: TURN_ID,
+                completedAt: at(7),
+                files: paths.map((path) => ({
+                  path,
+                  kind: "modified",
+                  additions: 1,
+                  deletions: 0,
+                })),
+              },
+            ],
+          ]),
+        },
+      ),
+    );
+    await settle();
+    const words = [...document.querySelectorAll("[data-feed]")].map(
+      (element) => /Edited \d+ files?/u.exec(element.textContent ?? "")?.[0],
+    );
+    expect(words).toEqual(["Edited 1 file", "Edited 2 files"]);
+  });
+
   it("keeps every note in the chat with the setting off", async () => {
     updateSettings({ foldProgressNotes: false });
     await render(chat(turn(2)));

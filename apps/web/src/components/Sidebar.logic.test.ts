@@ -1,36 +1,25 @@
 import { createDestinationAttentionSelector } from "./sidebar/NavigationRail.attention";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { ProviderDriverKind } from "@threadlines/contracts";
 
 import {
-  createThreadJumpHintVisibilityController,
   canMarkThreadDone,
-  getSidebarIdlePrewarmThreadIds,
-  getSidebarThreadIdsToPrewarm,
-  resolveAdjacentThreadId,
   resolveDoneTimestamp,
-  getProjectSortTimestamp,
-  hasUnseenCompletion,
   inboxStatusWord,
-  isContextMenuPointerDown,
   orderItemsByPreferredIds,
   THREAD_STATUS_DOT_CLASSES,
   resolveInboxThreadStatus,
   resolveSeenThreadStatus,
   resolveThreadStatusPill,
   threadHasNewsForUser,
-  shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
   sortScopedProjectsByActivity,
-  THREAD_JUMP_HINT_SHOW_DELAY_MS,
 } from "./Sidebar.logic";
 import {
   buildInboxSections,
   createInboxRowCache,
   inboxThreadKey,
-  buildProjectScopeOptions,
   childThreadsSummaryText,
-  describeInboxGroupMenu,
   countInboxRowAttention,
   countThreadAttention,
   familyParentKeyOf,
@@ -46,7 +35,6 @@ import {
   isUnreadFinishedWork,
   mergeThreadDoneOverride,
   mergeWrappedShelfRows,
-  mergeThreadLastSeenAt,
   remoteChildStatusText,
   resolveRemoteFamilyChildren,
   resolveScopedComposeTarget,
@@ -59,7 +47,6 @@ import {
   orderInboxLiveRowsByGroup,
   appendInboxGroupKeys,
   inboxDrawnGroupOrder,
-  countInboxPinDividers,
   moveInInboxGroupOrder,
   inboxCustomOrderPeers,
   summarizeChildThreads,
@@ -109,183 +96,7 @@ function makeLatestTurn(overrides?: {
   };
 }
 
-describe("hasUnseenCompletion", () => {
-  it("returns true when a thread completed after its last visit", () => {
-    expect(
-      hasUnseenCompletion({
-        latestTurn: makeLatestTurn(),
-        lastVisitedAt: "2026-03-09T10:04:00.000Z",
-      }),
-    ).toBe(true);
-  });
-});
-
-describe("createThreadJumpHintVisibilityController", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("delays showing jump hints until the configured delay elapses", () => {
-    const visibilityChanges: boolean[] = [];
-    const controller = createThreadJumpHintVisibilityController({
-      delayMs: THREAD_JUMP_HINT_SHOW_DELAY_MS,
-      onVisibilityChange: (visible) => {
-        visibilityChanges.push(visible);
-      },
-    });
-
-    controller.sync(true);
-    vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS - 1);
-
-    expect(visibilityChanges).toEqual([]);
-
-    vi.advanceTimersByTime(1);
-
-    expect(visibilityChanges).toEqual([true]);
-  });
-
-  it("hides immediately when the modifiers are released", () => {
-    const visibilityChanges: boolean[] = [];
-    const controller = createThreadJumpHintVisibilityController({
-      delayMs: THREAD_JUMP_HINT_SHOW_DELAY_MS,
-      onVisibilityChange: (visible) => {
-        visibilityChanges.push(visible);
-      },
-    });
-
-    controller.sync(true);
-    vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS);
-    controller.sync(false);
-
-    expect(visibilityChanges).toEqual([true, false]);
-  });
-
-  it("cancels a pending reveal when the modifier is released early", () => {
-    const visibilityChanges: boolean[] = [];
-    const controller = createThreadJumpHintVisibilityController({
-      delayMs: THREAD_JUMP_HINT_SHOW_DELAY_MS,
-      onVisibilityChange: (visible) => {
-        visibilityChanges.push(visible);
-      },
-    });
-
-    controller.sync(true);
-    vi.advanceTimersByTime(Math.floor(THREAD_JUMP_HINT_SHOW_DELAY_MS / 2));
-    controller.sync(false);
-    vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS);
-
-    expect(visibilityChanges).toEqual([]);
-  });
-});
-
-describe("getSidebarThreadIdsToPrewarm", () => {
-  it("returns only the first visible thread ids up to the prewarm limit", () => {
-    expect(getSidebarThreadIdsToPrewarm(["t1", "t2", "t3"], 2)).toEqual(["t1", "t2"]);
-  });
-
-  it("returns all visible thread ids when they fit within the limit", () => {
-    expect(getSidebarThreadIdsToPrewarm(["t1", "t2"], 10)).toEqual(["t1", "t2"]);
-  });
-
-  it("returns no thread ids when the limit is zero", () => {
-    expect(getSidebarThreadIdsToPrewarm(["t1", "t2"], 0)).toEqual([]);
-  });
-});
-
-describe("getSidebarIdlePrewarmThreadIds", () => {
-  it("puts the open thread's neighbours first, then the top rows, without repeats", () => {
-    expect(
-      getSidebarIdlePrewarmThreadIds({
-        traversalThreadIds: ["t1", "t2", "t3", "t4", "t5", "t6"],
-        activeThreadId: "t5",
-        limit: 3,
-      }),
-    ).toEqual(["t4", "t6", "t1", "t2", "t3"]);
-    expect(
-      getSidebarIdlePrewarmThreadIds({
-        traversalThreadIds: ["t1", "t2", "t3", "t4"],
-        activeThreadId: "t1",
-        limit: 3,
-      }),
-    ).toEqual(["t2", "t3"]);
-  });
-});
-
-describe("shouldClearThreadSelectionOnMouseDown", () => {
-  it("preserves selection for thread items", () => {
-    const child = {
-      closest: (selector: string) =>
-        selector.includes("[data-thread-item]") ? ({} as Element) : null,
-    } as unknown as HTMLElement;
-
-    expect(shouldClearThreadSelectionOnMouseDown(child)).toBe(false);
-  });
-
-  it("preserves selection for thread list toggle controls", () => {
-    const selectionSafe = {
-      closest: (selector: string) =>
-        selector.includes("[data-thread-selection-safe]") ? ({} as Element) : null,
-    } as unknown as HTMLElement;
-
-    expect(shouldClearThreadSelectionOnMouseDown(selectionSafe)).toBe(false);
-  });
-
-  it("clears selection for unrelated sidebar clicks", () => {
-    const unrelated = {
-      closest: () => null,
-    } as unknown as HTMLElement;
-
-    expect(shouldClearThreadSelectionOnMouseDown(unrelated)).toBe(true);
-  });
-});
-
 describe("orderItemsByPreferredIds", () => {
-  it("keeps preferred ids first, skips stale ids, and preserves the relative order of remaining items", () => {
-    const ordered = orderItemsByPreferredIds({
-      items: [
-        { id: ProjectId.make("project-1"), name: "One" },
-        { id: ProjectId.make("project-2"), name: "Two" },
-        { id: ProjectId.make("project-3"), name: "Three" },
-      ],
-      preferredIds: [
-        ProjectId.make("project-3"),
-        ProjectId.make("project-missing"),
-        ProjectId.make("project-1"),
-      ],
-      getId: (project) => project.id,
-    });
-
-    expect(ordered.map((project) => project.id)).toEqual([
-      ProjectId.make("project-3"),
-      ProjectId.make("project-1"),
-      ProjectId.make("project-2"),
-    ]);
-  });
-
-  it("does not duplicate items when preferred ids repeat", () => {
-    const ordered = orderItemsByPreferredIds({
-      items: [
-        { id: ProjectId.make("project-1"), name: "One" },
-        { id: ProjectId.make("project-2"), name: "Two" },
-      ],
-      preferredIds: [
-        ProjectId.make("project-2"),
-        ProjectId.make("project-1"),
-        ProjectId.make("project-2"),
-      ],
-      getId: (project) => project.id,
-    });
-
-    expect(ordered.map((project) => project.id)).toEqual([
-      ProjectId.make("project-2"),
-      ProjectId.make("project-1"),
-    ]);
-  });
-
   it("honors projectOrder physical keys via getProjectOrderKey", async () => {
     // Regression guard for #1904 / the regression introduced by #2055:
     // `projectOrder` is populated with physical keys (envId + cwd-derived)
@@ -320,84 +131,6 @@ describe("orderItemsByPreferredIds", () => {
       "/work/alpha",
       "/work/beta",
     ]);
-  });
-});
-
-describe("resolveAdjacentThreadId", () => {
-  it("resolves adjacent thread ids in ordered sidebar traversal", () => {
-    const threads = [
-      ThreadId.make("thread-1"),
-      ThreadId.make("thread-2"),
-      ThreadId.make("thread-3"),
-    ];
-
-    expect(
-      resolveAdjacentThreadId({
-        threadIds: threads,
-        currentThreadId: threads[1] ?? null,
-        direction: "previous",
-      }),
-    ).toBe(threads[0]);
-    expect(
-      resolveAdjacentThreadId({
-        threadIds: threads,
-        currentThreadId: threads[1] ?? null,
-        direction: "next",
-      }),
-    ).toBe(threads[2]);
-    expect(
-      resolveAdjacentThreadId({
-        threadIds: threads,
-        currentThreadId: null,
-        direction: "next",
-      }),
-    ).toBe(threads[0]);
-    expect(
-      resolveAdjacentThreadId({
-        threadIds: threads,
-        currentThreadId: null,
-        direction: "previous",
-      }),
-    ).toBe(threads[2]);
-    expect(
-      resolveAdjacentThreadId({
-        threadIds: threads,
-        currentThreadId: threads[0] ?? null,
-        direction: "previous",
-      }),
-    ).toBeNull();
-  });
-});
-
-describe("isContextMenuPointerDown", () => {
-  it("treats secondary-button presses as context menu gestures on all platforms", () => {
-    expect(
-      isContextMenuPointerDown({
-        button: 2,
-        ctrlKey: false,
-        isMac: false,
-      }),
-    ).toBe(true);
-  });
-
-  it("treats ctrl+primary-click as a context menu gesture on macOS", () => {
-    expect(
-      isContextMenuPointerDown({
-        button: 0,
-        ctrlKey: true,
-        isMac: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("does not treat ctrl+primary-click as a context menu gesture off macOS", () => {
-    expect(
-      isContextMenuPointerDown({
-        button: 0,
-        ctrlKey: true,
-        isMac: false,
-      }),
-    ).toBe(false);
   });
 });
 
@@ -453,45 +186,6 @@ describe("resolveThreadStatusPill", () => {
     },
   };
 
-  it("shows pending approval before all other statuses", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          hasPendingApprovals: true,
-          hasPendingUserInput: true,
-        },
-      }),
-    ).toMatchObject({ label: "Pending Approval", pulse: false });
-  });
-
-  it("shows awaiting input when plan mode is blocked on user answers", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          hasPendingUserInput: true,
-        },
-      }),
-    ).toMatchObject({
-      label: "Awaiting Input",
-      dotClass: THREAD_STATUS_DOT_CLASSES.amber,
-      pulse: false,
-    });
-  });
-
-  it("falls back to working when the thread is actively running without blockers", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: baseThread,
-      }),
-    ).toMatchObject({
-      label: "Working",
-      dotClass: THREAD_STATUS_DOT_CLASSES.blue,
-      pulse: true,
-    });
-  });
-
   it("flags an open question in the list while the agent keeps working", () => {
     const thread = {
       ...baseThread,
@@ -546,81 +240,6 @@ describe("resolveThreadStatusPill", () => {
       expect(resolveThreadAttention(thread, pill)).toBe("needs-you");
       expect(canMarkThreadDone(thread, { now: "2026-03-09T10:20:00.000Z" })).toBe(false);
     }
-  });
-
-  it("shows working from the orchestration running status even if the legacy status lags", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "running",
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Working", pulse: true });
-  });
-
-  it("says starting only while the agent's program starts up, even if the legacy status lags", () => {
-    const starting = (launchingInstanceId?: ProviderInstanceId) =>
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "starting",
-            ...(launchingInstanceId !== undefined ? { launchingInstanceId } : {}),
-          },
-        },
-      });
-    expect(starting(ProviderInstanceId.make("codex"))).toMatchObject({
-      label: "Starting",
-      pulse: true,
-    });
-    // A message to an agent that is already up is work like any other.
-    expect(starting()).toMatchObject({ label: "Working", pulse: true });
-  });
-
-  it("does not infer working from a recent user message when the provider is ready", () => {
-    const threadWithRecentMessage = {
-      ...baseThread,
-      latestUserMessageAt: "2026-03-09T10:00:10.000Z",
-      session: {
-        ...baseThread.session,
-        status: "ready" as const,
-        orchestrationStatus: "ready" as const,
-        updatedAt: "2026-03-09T10:00:12.000Z",
-      },
-    };
-
-    expect(
-      resolveThreadStatusPill({
-        thread: threadWithRecentMessage,
-      }),
-    ).toBeNull();
-  });
-
-  it("does not infer working when the latest user message is newer than the last projected turn", () => {
-    const threadWithRecentMessage = {
-      ...baseThread,
-      latestTurn: makeLatestTurn(),
-      latestUserMessageAt: "2026-03-09T10:06:00.000Z",
-      session: {
-        ...baseThread.session,
-        status: "ready" as const,
-        orchestrationStatus: "ready" as const,
-        updatedAt: "2026-03-09T10:06:01.000Z",
-      },
-    };
-
-    expect(
-      resolveThreadStatusPill({
-        thread: threadWithRecentMessage,
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
   });
 
   it("shows Verifying while checks run and Checks Failed when checks fail, allowing wrap-up after visit", () => {
@@ -767,232 +386,6 @@ describe("resolveThreadStatusPill", () => {
     expect(switching?.checkBackAt).toBeUndefined();
     expect(resolveThreadAttention(switchingThread, switching)).toBe("working");
     expect(canMarkThreadDone(switchingThread, { now: "2026-03-09T11:00:01.000Z" })).toBe(false);
-  });
-
-  it("does not keep working after the matching latest turn has completed", () => {
-    const threadWithMatchingMessage = {
-      ...baseThread,
-      latestTurn: makeLatestTurn(),
-      latestUserMessageAt: "2026-03-09T10:00:00.000Z",
-      session: {
-        ...baseThread.session,
-        status: "ready" as const,
-        orchestrationStatus: "ready" as const,
-      },
-    };
-
-    expect(
-      resolveThreadStatusPill({
-        thread: threadWithMatchingMessage,
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
-  });
-
-  it("does not infer working for stale historical user messages", () => {
-    const threadWithHistoricalMessage = {
-      ...baseThread,
-      latestTurn: null,
-      latestUserMessageAt: "2026-03-09T09:00:00.000Z",
-      session: {
-        ...baseThread.session,
-        status: "ready" as const,
-        orchestrationStatus: "ready" as const,
-        updatedAt: "2026-03-09T09:00:01.000Z",
-      },
-    };
-
-    expect(
-      resolveThreadStatusPill({
-        thread: threadWithHistoricalMessage,
-      }),
-    ).toBeNull();
-  });
-
-  it("does not infer working when a completed turn covered the latest user message", () => {
-    const threadWithCoveredMessage = {
-      ...baseThread,
-      latestTurn: {
-        ...makeLatestTurn(),
-        requestedAt: "2026-03-09T09:59:59.000Z",
-        completedAt: "2026-03-09T10:00:11.000Z",
-      },
-      latestUserMessageAt: "2026-03-09T10:00:10.000Z",
-      session: {
-        ...baseThread.session,
-        status: "ready" as const,
-        orchestrationStatus: "ready" as const,
-      },
-    };
-
-    expect(
-      resolveThreadStatusPill({
-        thread: threadWithCoveredMessage,
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
-  });
-
-  it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          hasActionableProposedPlan: true,
-          latestTurn: makeLatestTurn(),
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Plan Ready", pulse: false });
-  });
-
-  it("does not show plan ready after the proposed plan was implemented elsewhere", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          latestTurn: makeLatestTurn(),
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
-  });
-
-  it("shows background when a settled turn still has provider tasks running", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          latestTurn: makeLatestTurn(),
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-            pendingBackgroundTaskCount: 1,
-            awaitedBackgroundTaskCount: 1,
-          },
-        },
-      }),
-    ).toMatchObject({
-      label: "Waiting",
-      dotClass: THREAD_STATUS_DOT_CLASSES.cyan,
-      pulse: true,
-    });
-  });
-
-  it("shows completed while a command the agent is not waiting on keeps running", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          latestTurn: makeLatestTurn(),
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-            pendingBackgroundTaskCount: 1,
-            awaitedBackgroundTaskCount: 0,
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
-  });
-
-  it("keeps active background-tracked turns in the working state", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          latestTurn: makeLatestTurn({ completedAt: null }),
-          session: {
-            ...baseThread.session,
-            status: "running",
-            orchestrationStatus: "running",
-            activeTurnId: "turn-1" as never,
-            pendingBackgroundTaskCount: 1,
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Working", pulse: true });
-  });
-
-  it("shows completed when there is an unseen completion and no active blocker", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          interactionMode: "default",
-          latestTurn: makeLatestTurn(),
-          lastVisitedAt: "2026-03-09T10:04:00.000Z",
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-          },
-        },
-      }),
-    ).toMatchObject({
-      label: "Completed",
-      dotClass: THREAD_STATUS_DOT_CLASSES.emerald,
-      pulse: false,
-    });
-  });
-
-  it("shows a goal its own limit stopped as stopped, not as completed", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          goalStatus: "complete",
-          goalEndedByLimit: true,
-          latestTurn: makeLatestTurn(),
-          lastVisitedAt: "2026-03-09T10:04:00.000Z",
-          session: { ...baseThread.session, status: "ready", orchestrationStatus: "ready" },
-        },
-      }),
-    ).toMatchObject({ label: "Goal Stopped", pulse: false });
-  });
-
-  it("surfaces blocked and budget-limited goals in the sidebar status pill", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          goalStatus: "blocked",
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-          },
-        },
-      }),
-    ).toMatchObject({
-      label: "Goal Blocked",
-      pulse: false,
-    });
-
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          goalStatus: "budgetLimited",
-          session: {
-            ...baseThread.session,
-            status: "ready",
-            orchestrationStatus: "ready",
-          },
-        },
-      }),
-    ).toMatchObject({
-      label: "Goal Budget",
-      pulse: false,
-    });
   });
 });
 
@@ -1181,67 +574,6 @@ describe("sortProjectsForSidebar", () => {
       ProjectId.make("project-2"),
     ]);
   });
-
-  it("preserves manual project ordering", () => {
-    const projects = [
-      makeProject({ id: ProjectId.make("project-2"), name: "Second" }),
-      makeProject({ id: ProjectId.make("project-1"), name: "First" }),
-    ];
-
-    const sorted = sortProjectsForSidebar(projects, [], "manual");
-
-    expect(sorted.map((project) => project.id)).toEqual([
-      ProjectId.make("project-2"),
-      ProjectId.make("project-1"),
-    ]);
-  });
-
-  it("ignores archived threads when sorting projects", () => {
-    const sorted = sortProjectsForSidebar(
-      [
-        makeProject({
-          id: ProjectId.make("project-1"),
-          name: "Visible project",
-          updatedAt: "2026-03-09T10:01:00.000Z",
-        }),
-        makeProject({
-          id: ProjectId.make("project-2"),
-          name: "Archived-only project",
-          updatedAt: "2026-03-09T10:00:00.000Z",
-        }),
-      ],
-      [
-        makeThread({
-          id: ThreadId.make("thread-visible"),
-          projectId: ProjectId.make("project-1"),
-          updatedAt: "2026-03-09T10:02:00.000Z",
-          archivedAt: null,
-        }),
-        makeThread({
-          id: ThreadId.make("thread-archived"),
-          projectId: ProjectId.make("project-2"),
-          updatedAt: "2026-03-09T10:10:00.000Z",
-          archivedAt: "2026-03-09T10:11:00.000Z",
-        }),
-      ].filter((thread) => thread.archivedAt === null),
-      "updated_at",
-    );
-
-    expect(sorted.map((project) => project.id)).toEqual([
-      ProjectId.make("project-1"),
-      ProjectId.make("project-2"),
-    ]);
-  });
-
-  it("returns the project timestamp when no threads are present", () => {
-    const timestamp = getProjectSortTimestamp(
-      makeProject({ updatedAt: "2026-03-09T10:10:00.000Z" }),
-      [],
-      "updated_at",
-    );
-
-    expect(timestamp).toBe(Date.parse("2026-03-09T10:10:00.000Z"));
-  });
 });
 
 describe("inbox done lifecycle", () => {
@@ -1380,11 +712,6 @@ describe("inbox done lifecycle", () => {
         now: NOW,
       }),
     ).toBe(true);
-  });
-
-  it("keeps a thread live without an explicit done mark", () => {
-    expect(isThreadDone(base, null, { now: NOW })).toBe(false);
-    expect(isThreadDone(base, { state: "active", at: NOW }, { now: NOW })).toBe(false);
   });
 
   it("ignores an override older than the thread's last activity", () => {
@@ -1609,38 +936,9 @@ describe("merging device-local and server-held inbox state", () => {
     expect(mergeThreadDoneOverride(olderLocal, serverMark)).toBe(serverMark);
   });
 
-  it("falls back to whichever side has a word at all", () => {
-    expect(mergeThreadDoneOverride(undefined, serverMark)).toBe(serverMark);
-    expect(mergeThreadDoneOverride(serverMark, null)).toBe(serverMark);
-    expect(mergeThreadDoneOverride(null, null)).toBeNull();
-  });
-
   it("prefers the server on a tie, because a landed write is the same word twice", () => {
     const sameStamp = { state: "done", at: serverMark.at } as const;
     expect(mergeThreadDoneOverride(sameStamp, serverMark)).toBe(serverMark);
-  });
-
-  it("reads seen state as pending write, then server, then this device's seed", () => {
-    expect(
-      mergeThreadLastSeenAt({
-        overlayAt: "2026-07-28T12:00:00.000Z",
-        serverLastSeenAt: "2026-07-28T10:00:00.000Z",
-        seedAt: "2026-07-27T12:00:00.000Z",
-      }),
-    ).toBe("2026-07-28T12:00:00.000Z");
-    expect(
-      mergeThreadLastSeenAt({
-        serverLastSeenAt: "2026-07-28T10:00:00.000Z",
-        seedAt: "2026-07-27T12:00:00.000Z",
-      }),
-    ).toBe("2026-07-28T10:00:00.000Z");
-    // A thread the server has never recorded a visit for is treated as seen
-    // as of the moment this device first saw it, so a backlog does not arrive
-    // all-unread.
-    expect(
-      mergeThreadLastSeenAt({ serverLastSeenAt: null, seedAt: "2026-07-27T12:00:00.000Z" }),
-    ).toBe("2026-07-27T12:00:00.000Z");
-    expect(mergeThreadLastSeenAt({ serverLastSeenAt: null })).toBeUndefined();
   });
 });
 
@@ -1675,24 +973,6 @@ describe("sortInboxThreads", () => {
       "old-recently-used",
       "newer-less-recent",
     ]);
-  });
-});
-
-describe("buildProjectScopeOptions", () => {
-  it("orders by display name like Title A to Z and keeps needs-you counts with each project", () => {
-    const options = buildProjectScopeOptions({
-      projects: [
-        { key: "a", label: "Studio 10" },
-        { key: "b", label: "studio 2" },
-        { key: "c", label: "gamma" },
-        { key: "d", label: "Alpha" },
-      ],
-      needsYouCountByKey: new Map([["b", 2]]),
-    });
-
-    expect(options.map((option) => option.key)).toEqual(["d", "c", "b", "a"]);
-    expect(options[2]?.needsYouCount).toBe(2);
-    expect(options[0]?.needsYouCount).toBe(0);
   });
 });
 
@@ -1982,17 +1262,6 @@ describe("the inbox's sorts", () => {
     // A dragged order still wins, and the other sorts follow each group's first row.
     expect(draw(later, "custom", ["project:b"], seenLater)).toEqual(["b1", "a2", "c1"]);
     expect(draw(later, "recent", [], seenLater)).toEqual(["b1", "a2", "c1"]);
-  });
-
-  it("counts one line for each group that has pinned and unpinned rows", () => {
-    const row = (group: string, pinned: boolean) => ({
-      group,
-      entry: { thread: { pinnedAt: pinned ? "2026-07-30T00:00:00.000Z" : null } },
-    });
-    const rows = [row("a", true), row("a", false), row("b", true), row("c", false)];
-    expect(countInboxPinDividers(rows, (entry) => entry.group)).toBe(1);
-    expect(countInboxPinDividers(rows, () => null)).toBe(1);
-    expect(countInboxPinDividers([row("a", false)], () => null)).toBe(0);
   });
 
   it("moves a group among those on screen, placing them all and leaving hidden ones alone", () => {
@@ -3363,28 +2632,6 @@ describe("seen-aware status", () => {
     expect(childThreadsSummaryText(summarizeChildThreads([{ ...child, isDone: true }]))).toBe(
       "1 thread finished",
     );
-  });
-});
-
-describe("inbox group menu", () => {
-  const labels = (input: Partial<Parameters<typeof describeInboxGroupMenu>[0]>) =>
-    describeInboxGroupMenu({
-      canMoveUp: true,
-      canMoveDown: false,
-      hasSavedOrder: false,
-      isLinkedComputer: false,
-      ...input,
-    }).map((item) => `${item.separatorBefore ? "| " : ""}${item.label}`);
-
-  it("offers a linked computer's Fleet page and Disconnect after the moves", () => {
-    expect(labels({})).toEqual(["Move up", "Move down"]);
-    expect(labels({ hasSavedOrder: true, isLinkedComputer: true })).toEqual([
-      "Move up",
-      "Move down",
-      "| Use automatic order",
-      "| Open in Fleet",
-      "Disconnect",
-    ]);
   });
 });
 

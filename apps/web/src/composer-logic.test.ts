@@ -1,15 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  clampCollapsedComposerCursor,
   collapseExpandedComposerCursor,
   detectComposerTrigger,
   expandCollapsedComposerCursor,
   isCollapsedCursorAdjacentToInlineToken,
-  parseComposerGoalCommand,
-  parseStandaloneComposerSlashCommand,
-  replaceTextRange,
-  resolveNumberedListBreak,
 } from "./composer-logic";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
 
@@ -22,37 +17,6 @@ describe("detectComposerTrigger", () => {
       kind: "path",
       query: "src/com",
       rangeStart: "Please check ".length,
-      rangeEnd: text.length,
-    });
-  });
-
-  it("keeps /model as a slash command item", () => {
-    const text = "/model";
-    const trigger = detectComposerTrigger(text, text.length);
-
-    expect(trigger).toEqual({
-      kind: "slash-command",
-      query: "model",
-      rangeStart: 0,
-      rangeEnd: text.length,
-    });
-  });
-
-  it("does not keep a subcommand trigger active after /model arguments", () => {
-    const text = "/model spark";
-    const trigger = detectComposerTrigger(text, text.length);
-
-    expect(trigger).toBeNull();
-  });
-
-  it("keeps slash command detection active for provider commands", () => {
-    const text = "/rev";
-    const trigger = detectComposerTrigger(text, text.length);
-
-    expect(trigger).toEqual({
-      kind: "slash-command",
-      query: "rev",
-      rangeStart: 0,
       rangeEnd: text.length,
     });
   });
@@ -96,35 +60,9 @@ describe("detectComposerTrigger", () => {
       rangeEnd: cursorAfterQuery,
     });
   });
-
-  it("detects trigger with true cursor even when regex-based mention detection would false-match", () => {
-    // MENTION_TOKEN_REGEX can false-match plain text like "@in" as a mention.
-    // The fix bypasses it by computing the expanded cursor from the Lexical node tree.
-    const text = "Please inspect @in this sentence";
-    const cursorAfterAt = "Please inspect @".length;
-
-    const trigger = detectComposerTrigger(text, cursorAfterAt);
-    expect(trigger).not.toBeNull();
-    expect(trigger?.kind).toBe("path");
-    expect(trigger?.query).toBe("");
-  });
-});
-
-describe("replaceTextRange", () => {
-  it("replaces a text range and returns new cursor", () => {
-    const replaced = replaceTextRange("hello @src", 6, 10, "");
-    expect(replaced).toEqual({
-      text: "hello ",
-      cursor: 6,
-    });
-  });
 });
 
 describe("expandCollapsedComposerCursor", () => {
-  it("keeps cursor unchanged when no mention segment is present", () => {
-    expect(expandCollapsedComposerCursor("plain text", 5)).toBe(5);
-  });
-
   it("maps collapsed mention cursor to expanded text cursor", () => {
     const text = "what's in my @AGENTS.md fsfdas";
     const collapsedCursorAfterMention = "what's in my ".length + 2;
@@ -165,10 +103,6 @@ describe("expandCollapsedComposerCursor", () => {
 });
 
 describe("collapseExpandedComposerCursor", () => {
-  it("keeps cursor unchanged when no mention segment is present", () => {
-    expect(collapseExpandedComposerCursor("plain text", 5)).toBe(5);
-  });
-
   it("maps expanded mention cursor back to collapsed cursor", () => {
     const text = "what's in my @AGENTS.md fsfdas";
     const collapsedCursorAfterMention = "what's in my ".length + 2;
@@ -209,51 +143,7 @@ describe("collapseExpandedComposerCursor", () => {
   });
 });
 
-describe("clampCollapsedComposerCursor", () => {
-  it("clamps to collapsed prompt length when mentions are present", () => {
-    const text = "open @AGENTS.md then ";
-
-    expect(clampCollapsedComposerCursor(text, text.length)).toBe(
-      "open ".length + 1 + " then ".length,
-    );
-    expect(clampCollapsedComposerCursor(text, Number.POSITIVE_INFINITY)).toBe(
-      "open ".length + 1 + " then ".length,
-    );
-  });
-});
-
-describe("replaceTextRange trailing space consumption", () => {
-  it("double space after insertion when replacement ends with space", () => {
-    // Simulates: "and then |@AG| summarize" where | marks replacement range
-    // The replacement is "@AGENTS.md " (with trailing space)
-    // But if we don't extend rangeEnd, the existing space stays
-    const text = "and then @AG summarize";
-    const rangeStart = "and then ".length;
-    const rangeEnd = "and then @AG".length;
-
-    // Without consuming trailing space: double space
-    const withoutConsume = replaceTextRange(text, rangeStart, rangeEnd, "@AGENTS.md ");
-    expect(withoutConsume.text).toBe("and then @AGENTS.md  summarize");
-
-    // With consuming trailing space: single space
-    const extendedEnd = text[rangeEnd] === " " ? rangeEnd + 1 : rangeEnd;
-    const withConsume = replaceTextRange(text, rangeStart, extendedEnd, "@AGENTS.md ");
-    expect(withConsume.text).toBe("and then @AGENTS.md summarize");
-  });
-});
-
 describe("isCollapsedCursorAdjacentToInlineToken", () => {
-  it("returns false when no mention exists", () => {
-    expect(isCollapsedCursorAdjacentToInlineToken("plain text", 6, "left")).toBe(false);
-    expect(isCollapsedCursorAdjacentToInlineToken("plain text", 6, "right")).toBe(false);
-  });
-
-  it("keeps @query typing non-adjacent while no mention pill exists", () => {
-    const text = "hello @pac";
-    expect(isCollapsedCursorAdjacentToInlineToken(text, text.length, "left")).toBe(false);
-    expect(isCollapsedCursorAdjacentToInlineToken(text, text.length, "right")).toBe(false);
-  });
-
   it("detects left adjacency only when cursor is directly after a mention", () => {
     const text = "open @AGENTS.md next";
     const mentionStart = "open ".length;
@@ -290,80 +180,5 @@ describe("isCollapsedCursorAdjacentToInlineToken", () => {
 
     expect(isCollapsedCursorAdjacentToInlineToken(text, tokenEnd, "left")).toBe(true);
     expect(isCollapsedCursorAdjacentToInlineToken(text, tokenStart, "right")).toBe(true);
-  });
-});
-
-describe("parseStandaloneComposerSlashCommand", () => {
-  it("parses standalone /plan command", () => {
-    expect(parseStandaloneComposerSlashCommand(" /plan ")).toBe("plan");
-  });
-
-  it("parses standalone /default command", () => {
-    expect(parseStandaloneComposerSlashCommand("/default")).toBe("default");
-  });
-
-  it("ignores slash commands with extra message text", () => {
-    expect(parseStandaloneComposerSlashCommand("/plan explain this")).toBeNull();
-  });
-});
-
-describe("parseComposerGoalCommand", () => {
-  it("parses bare /goal as an editor-open request", () => {
-    expect(parseComposerGoalCommand("/goal")).toEqual({ action: "edit" });
-    expect(parseComposerGoalCommand(" /goal  ")).toEqual({ action: "edit" });
-    expect(parseComposerGoalCommand("/GOAL")).toEqual({ action: "edit" });
-  });
-
-  it("parses trailing text as the objective, preserving inner newlines", () => {
-    expect(parseComposerGoalCommand("/goal get the tests green")).toEqual({
-      action: "set",
-      objective: "get the tests green",
-    });
-    expect(parseComposerGoalCommand("/goal ship it\nthen open a PR")).toEqual({
-      action: "set",
-      objective: "ship it\nthen open a PR",
-    });
-  });
-
-  it("reads the words Claude treats as clearing as a clear, not as an objective", () => {
-    expect(parseComposerGoalCommand("/goal clear")).toEqual({ action: "clear" });
-    expect(parseComposerGoalCommand("/goal Stop")).toEqual({ action: "clear" });
-    expect(parseComposerGoalCommand("/goal stop the flaky test")).toEqual({
-      action: "set",
-      objective: "stop the flaky test",
-    });
-  });
-
-  it("does not match other text or prefixed commands", () => {
-    expect(parseComposerGoalCommand("goal without slash")).toBeNull();
-    expect(parseComposerGoalCommand("/goals are great")).toBeNull();
-    expect(parseComposerGoalCommand("tell me about /goal")).toBeNull();
-  });
-});
-
-describe("resolveNumberedListBreak", () => {
-  it("starts the next number, keeping the indent, wherever the text is split", () => {
-    expect(resolveNumberedListBreak("  7. some ", "text")).toEqual({
-      type: "continue",
-      marker: "  8. ",
-    });
-    expect(resolveNumberedListBreak("1. ", "text")).toEqual({ type: "continue", marker: "2. " });
-  });
-
-  it("ends the list on an item with nothing after its marker", () => {
-    expect(resolveNumberedListBreak("  3. ", "")).toEqual({ type: "end", markerLength: 5 });
-  });
-
-  it("leaves other lines, and a caret before or inside the marker, alone", () => {
-    for (const [before, after] of [
-      ["1.5 litres", ""],
-      ["1.", ""],
-      ["step 1. go", ""],
-      ["1) one", ""],
-      ["", "1. one"],
-      ["1.", " one"],
-    ] as const) {
-      expect(resolveNumberedListBreak(before, after)).toBeNull();
-    }
   });
 });

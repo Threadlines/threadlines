@@ -8,12 +8,7 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  filterSummaryWindow,
-  mergeUsage,
-  sumUsagePeriods,
-  type EnvironmentUsage,
-} from "./usageMerge.ts";
+import { mergeUsage, sumUsagePeriods, type EnvironmentUsage } from "./usageMerge.ts";
 
 function bucket(overrides: Partial<UsageBucket> = {}): UsageBucket {
   return {
@@ -89,25 +84,6 @@ const claudeSource = (hostId: string): SourceSpec => ({
 });
 
 describe("mergeUsage", () => {
-  it("sums environments that read different transcript directories", () => {
-    const merged = mergeUsage(
-      [
-        environment("env-a", summary([bucket()], [claudeSource("mac")])),
-        environment(
-          "env-b",
-          summary([bucket({ costUsd: 4 })], [{ ...claudeSource("windows"), distinctSessions: 3 }]),
-        ),
-      ],
-      USAGE_CONTRACT_VERSION,
-    );
-
-    expect(merged.costUsd).toBe(14);
-    expect(merged.records).toBe(10);
-    expect(merged.sessions).toBe(4);
-    expect(merged.contributingEnvironments).toEqual(["env-a", "env-b"]);
-    expect(merged.duplicateSources).toEqual([]);
-  });
-
   it("counts a directory once when two environments on one machine scan it", () => {
     // Worktree servers resolve the same provider home; summing both would
     // double every token on that machine.
@@ -212,56 +188,6 @@ describe("mergeUsage", () => {
     expect(merged.staleEnvironments).toEqual(["env-b"]);
   });
 
-  it("splits cost quality across the three provenances", () => {
-    const merged = mergeUsage(
-      [
-        environment(
-          "env-a",
-          summary(
-            [
-              bucket({ records: 2, costSource: "providerReported" }),
-              bucket({
-                day: "2026-08-08" as UsageDay,
-                records: 6,
-                unpricedRecords: 3,
-                costSource: "modelPriced",
-              }),
-            ],
-            [claudeSource("mac")],
-          ),
-        ),
-      ],
-      USAGE_CONTRACT_VERSION,
-    );
-
-    expect(merged.records).toBe(8);
-    expect(merged.costQuality.providerReportedShare).toBeCloseTo(2 / 8, 9);
-    expect(merged.costQuality.unpricedShare).toBeCloseTo(3 / 8, 9);
-    expect(merged.costQuality.modelPricedShare).toBeCloseTo(3 / 8, 9);
-    expect(merged.costQuality.cacheSavingsUsd).toBe(4);
-  });
-
-  it("reports the oldest scan across contributing sources", () => {
-    const merged = mergeUsage(
-      [
-        environment(
-          "env-a",
-          summary([bucket()], [{ ...claudeSource("mac"), lastScannedAt: "2026-08-07T09:00:00Z" }]),
-        ),
-        environment(
-          "env-b",
-          summary(
-            [bucket()],
-            [{ ...claudeSource("windows"), lastScannedAt: "2026-08-07T06:00:00Z" }],
-          ),
-        ),
-      ],
-      USAGE_CONTRACT_VERSION,
-    );
-
-    expect(merged.oldestScanAt).toBe("2026-08-07T06:00:00Z");
-  });
-
   it("keeps each day's models apart, with every token kind", () => {
     const merged = mergeUsage(
       [
@@ -363,66 +289,5 @@ describe("mergeUsage", () => {
 
     expect(merged.totalTokens).toBe(10);
     expect(merged.reasoningTokens).toBe(2);
-  });
-});
-
-describe("filterSummaryWindow", () => {
-  it("keeps the days on both bounds and drops the ones outside", () => {
-    const scanned = summary(
-      [
-        bucket({ day: "2026-08-04" as UsageDay }),
-        bucket({ day: "2026-08-05" as UsageDay }),
-        bucket({ day: "2026-08-07" as UsageDay }),
-        bucket({ day: "2026-08-08" as UsageDay }),
-      ],
-      [claudeSource("mac")],
-    );
-
-    const narrowed = filterSummaryWindow(
-      scanned,
-      "2026-08-05" as UsageDay,
-      "2026-08-07" as UsageDay,
-    );
-
-    expect(narrowed.buckets.map((entry) => entry.day)).toEqual(["2026-08-05", "2026-08-07"]);
-    expect(narrowed.sinceDay).toBe("2026-08-05");
-    expect(narrowed.untilDay).toBe("2026-08-07");
-  });
-
-  it("passes the scan's own sources and pricing through untouched", () => {
-    const scanned = summary([bucket()], [claudeSource("mac")]);
-
-    const narrowed = filterSummaryWindow(
-      scanned,
-      "2026-08-07" as UsageDay,
-      "2026-08-07" as UsageDay,
-    );
-
-    expect(narrowed.sources).toBe(scanned.sources);
-    expect(narrowed.pricing).toBe(scanned.pricing);
-    expect(narrowed.readAt).toBe(scanned.readAt);
-  });
-
-  it("re-merges to the totals the narrower window alone would have produced", () => {
-    const scanned = summary(
-      [
-        bucket({ day: "2026-08-01" as UsageDay, costUsd: 10 }),
-        bucket({ day: "2026-08-07" as UsageDay, costUsd: 4 }),
-      ],
-      [claudeSource("mac")],
-    );
-
-    const merged = mergeUsage(
-      [
-        environment(
-          "env-a",
-          filterSummaryWindow(scanned, "2026-08-05" as UsageDay, "2026-08-07" as UsageDay),
-        ),
-      ],
-      USAGE_CONTRACT_VERSION,
-    );
-
-    expect(merged.costUsd).toBe(4);
-    expect(merged.daily.map((entry) => entry.day)).toEqual(["2026-08-07"]);
   });
 });

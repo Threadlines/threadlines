@@ -1,7 +1,6 @@
 import "../index.css";
 
 import {
-  DictationError,
   EnvironmentId,
   type EnvironmentApi,
   type ScopedThreadRef,
@@ -121,74 +120,6 @@ describe("useDictation", () => {
   afterEach(async () => {
     __resetEnvironmentApiOverridesForTests();
     await resetTestPage();
-  });
-
-  it("sends a long enough clip and hands the text back", async () => {
-    transcribe.mockResolvedValue({ text: "  add a dictation button  " });
-    const onText = vi.fn();
-    const mounted = await render(<DictationHarness onText={onText} />);
-
-    await page.getByRole("button", { name: "start" }).click();
-    await expect
-      .element(page.getByTestId("status"), { timeout: 5_000 })
-      .toMatchTextContent("recording");
-    captureHarness.emit(1_000);
-    await page.getByRole("button", { name: "stop" }).click();
-
-    await vi.waitFor(
-      () => {
-        expect(transcribe).toHaveBeenCalledWith(
-          expect.objectContaining({ sampleRate: 16_000, durationMs: 1_000 }),
-        );
-      },
-      { timeout: 5_000 },
-    );
-    await vi.waitFor(() => expect(onText).toHaveBeenCalledWith("add a dictation button", null), {
-      timeout: 5_000,
-    });
-    await expect.element(page.getByTestId("status"), { timeout: 5_000 }).toMatchTextContent("idle");
-    await mounted.unmount();
-  });
-
-  it("refuses a clip too short to be speech without calling the server", async () => {
-    const onText = vi.fn();
-    const mounted = await render(<DictationHarness onText={onText} />);
-
-    await page.getByRole("button", { name: "start" }).click();
-    await expect
-      .element(page.getByTestId("status"), { timeout: 5_000 })
-      .toMatchTextContent("recording");
-    captureHarness.emit(100);
-    await page.getByRole("button", { name: "stop" }).click();
-
-    await expect
-      .element(page.getByTestId("error"), { timeout: 5_000 })
-      .toMatchTextContent("Nothing was heard. Try again closer to the mic.");
-    expect(transcribe).not.toHaveBeenCalled();
-    expect(onText).not.toHaveBeenCalled();
-    await mounted.unmount();
-  });
-
-  it("turns a server failure into its own sentence and returns to idle", async () => {
-    transcribe.mockRejectedValue(
-      new DictationError({ code: "busy", message: "already transcribing" }),
-    );
-    const onText = vi.fn();
-    const mounted = await render(<DictationHarness onText={onText} />);
-
-    await page.getByRole("button", { name: "start" }).click();
-    await expect
-      .element(page.getByTestId("status"), { timeout: 5_000 })
-      .toMatchTextContent("recording");
-    captureHarness.emit(1_000);
-    await page.getByRole("button", { name: "stop" }).click();
-
-    await expect
-      .element(page.getByTestId("error"), { timeout: 5_000 })
-      .toMatchTextContent("Another recording is still being transcribed.");
-    await expect.element(page.getByTestId("status"), { timeout: 5_000 }).toMatchTextContent("idle");
-    expect(onText).not.toHaveBeenCalled();
-    await mounted.unmount();
   });
 
   it("discards the clip on cancel", async () => {

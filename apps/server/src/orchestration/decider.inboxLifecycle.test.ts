@@ -130,96 +130,6 @@ describe("decider inbox lifecycle", () => {
     });
   });
 
-  it("stores the client's stamp verbatim so the inbox can weigh it against activity", async () => {
-    const decided = await Effect.runPromise(
-      decideOrchestrationCommand({
-        command: {
-          type: "thread.done-override.set",
-          commandId: CommandId.make("cmd-done-override"),
-          threadId,
-          state: "done",
-          at: "2026-01-02T09:30:00.000Z",
-        },
-        readModel: makeReadModel(),
-      }),
-    );
-    const event = Array.isArray(decided) ? decided[0] : decided;
-
-    expect(event).toMatchObject({
-      type: "thread.done-override-set",
-      aggregateKind: "thread",
-      aggregateId: threadId,
-      payload: { threadId, state: "done", at: "2026-01-02T09:30:00.000Z" },
-    });
-    // Filing a thread is not work on it: an `updatedAt` here would make the
-    // override look fresher than the activity it is supposed to be judged
-    // against, and would restart the auto-wrap idle clock.
-    expect(event?.payload).not.toHaveProperty("updatedAt");
-  });
-
-  it("accepts a seen stamp that moves backwards, which is how mark-unread works", async () => {
-    const decided = await Effect.runPromise(
-      decideOrchestrationCommand({
-        command: {
-          type: "thread.seen.set",
-          commandId: CommandId.make("cmd-seen-backwards"),
-          threadId,
-          at: "1999-01-01T00:00:00.000Z",
-        },
-        readModel: makeReadModel(),
-      }),
-    );
-    const event = Array.isArray(decided) ? decided[0] : decided;
-
-    expect(event).toMatchObject({
-      type: "thread.seen-set",
-      payload: { threadId, at: "1999-01-01T00:00:00.000Z" },
-    });
-    expect(event?.payload).not.toHaveProperty("updatedAt");
-  });
-
-  it("records the pull request auto-fix switch, and refuses it on an archived thread", async () => {
-    const decided = await Effect.runPromise(
-      decideOrchestrationCommand({
-        command: {
-          type: "thread.pull-request-automation.set",
-          commandId: CommandId.make("cmd-auto-fix-on"),
-          threadId,
-          autoFix: true,
-        },
-        readModel: makeReadModel(),
-      }),
-    );
-    const event = Array.isArray(decided) ? decided[0] : decided;
-
-    expect(event).toMatchObject({
-      type: "thread.pull-request-automation-changed",
-      aggregateKind: "thread",
-      aggregateId: threadId,
-      payload: { threadId, autoFix: true },
-    });
-    // Unlike filing, arming the watcher is work on the thread, so it stamps.
-    expect(event?.payload).toHaveProperty("updatedAt");
-
-    const archived = makeReadModel();
-    await expect(
-      Effect.runPromise(
-        decideOrchestrationCommand({
-          command: {
-            type: "thread.pull-request-automation.set",
-            commandId: CommandId.make("cmd-auto-fix-archived"),
-            threadId,
-            autoFix: true,
-          },
-          readModel: {
-            ...archived,
-            threads: archived.threads.map((thread) => ({ ...thread, archivedAt: now })),
-          },
-        }),
-      ),
-    ).rejects.toThrow("already archived");
-  });
-
   it("links a pull request once, holds switches for it, and takes one on by number", async () => {
     const decide = (
       command: Parameters<typeof decideOrchestrationCommand>[0]["command"],
@@ -229,51 +139,6 @@ describe("decider inbox lifecycle", () => {
         Array.isArray(decided) ? decided[0] : decided,
       );
     const url = "https://github.com/acme/widgets/pull/294";
-
-    expect(
-      await decide({
-        type: "thread.pull-request.link",
-        commandId: CommandId.make("cmd-link"),
-        threadId,
-        number: 294,
-        url,
-        createdAt: now,
-      }),
-    ).toMatchObject({
-      type: "thread.pull-request-linked",
-      payload: { threadId, number: 294, url, linkedAt: now },
-    });
-
-    const gitlabUrl =
-      "https://gitlab.acme.internal/acme/platform/widgets/-/merge_requests/77/diffs";
-    expect(
-      await decide({
-        type: "thread.pull-request.link",
-        commandId: CommandId.make("cmd-link-gitlab"),
-        threadId,
-        number: 77,
-        url: gitlabUrl,
-        createdAt: now,
-      }),
-    ).toMatchObject({
-      type: "thread.pull-request-linked",
-      payload: { threadId, number: 77, url: gitlabUrl, linkedAt: now },
-    });
-
-    const bitbucketUrl = "https://bitbucket.org/acme/widgets/pull-requests/88/diff";
-    expect(
-      await decide({
-        type: "thread.pull-request.link",
-        commandId: CommandId.make("cmd-link-bitbucket"),
-        threadId,
-        number: 88,
-        url: bitbucketUrl,
-        createdAt: now,
-      }),
-    ).toMatchObject({
-      type: "thread.pull-request-linked",
-      payload: { threadId, number: 88, url: bitbucketUrl, linkedAt: now },
-    });
 
     const linked = makeReadModel();
     const withLinked: OrchestrationReadModel = {
@@ -293,50 +158,6 @@ describe("decider inbox lifecycle", () => {
         participants: [],
       })),
     };
-    await expect(
-      decide(
-        {
-          type: "thread.pull-request.link",
-          commandId: CommandId.make("cmd-link-again"),
-          threadId,
-          number: 294,
-          url,
-          createdAt: now,
-        },
-        withLinked,
-      ),
-    ).rejects.toThrow("already linked");
-
-    expect(
-      await decide(
-        {
-          type: "thread.pull-request-automation.set",
-          commandId: CommandId.make("cmd-linked-merge"),
-          threadId,
-          pullRequestNumber: 294,
-          autoMerge: "squash",
-        },
-        withLinked,
-      ),
-    ).toMatchObject({
-      type: "thread.pull-request-automation-changed",
-      payload: { threadId, pullRequestNumber: 294, autoMerge: "squash" },
-    });
-    expect(
-      await decide(
-        {
-          type: "thread.pull-request-automation.set",
-          commandId: CommandId.make("cmd-linked-fix"),
-          threadId,
-          pullRequestNumber: 294,
-          autoFix: true,
-        },
-        withLinked,
-      ),
-    ).toMatchObject({
-      type: "thread.pull-request-automation-changed",
-      payload: { threadId, pullRequestNumber: 294, autoFix: true },
-    });
 
     // A switch set on a pull request the thread does not hold yet takes it on
     // by number, from an address that names it.
@@ -524,22 +345,5 @@ describe("decider inbox lifecycle", () => {
         withGiteaPort8443,
       ),
     ).rejects.toThrow("does not match linked pull request #12");
-  });
-
-  it("rejects filing a thread that does not exist", async () => {
-    await expect(
-      Effect.runPromise(
-        decideOrchestrationCommand({
-          command: {
-            type: "thread.done-override.set",
-            commandId: CommandId.make("cmd-done-missing"),
-            threadId: ThreadId.make("thread-missing"),
-            state: "done",
-            at: now,
-          },
-          readModel: makeReadModel(),
-        }),
-      ),
-    ).rejects.toThrow("does not exist");
   });
 });

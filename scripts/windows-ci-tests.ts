@@ -151,7 +151,15 @@ function runStep(label: string, args: ReadonlyArray<string>, cwd: string, env = 
 }
 
 function runServerTests(label: string, files: ReadonlyArray<string>): void {
-  runStep(`${label} (${files.length} files)`, ["exec", "vp", "test", "run", ...files], serverRoot);
+  // Each curated Windows server test creates its own isolated temp directory;
+  // overriding `apps/server`'s global `fileParallelism: false` with 3 forked
+  // workers keeps CPU utilization healthy on 4-core Windows runners without
+  // starving real git.exe subprocesses.
+  runStep(
+    `${label} (${files.length} files)`,
+    ["exec", "vp", "test", "run", "--fileParallelism=true", "--maxWorkers=3", ...files],
+    serverRoot,
+  );
 }
 
 const helperTest = "src/computerUse/WindowsComputerUseHelper.test.ts";

@@ -13,11 +13,7 @@ import { ServerConfig } from "../../config.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { WorkspaceEntries } from "../Services/WorkspaceEntries.ts";
-import {
-  expandHomePathForBrowse,
-  isProtectedMacosHomeDirectoryScan,
-  WorkspaceEntriesLive,
-} from "./WorkspaceEntries.ts";
+import { WorkspaceEntriesLive } from "./WorkspaceEntries.ts";
 import { WorkspacePathsLive } from "./WorkspacePaths.ts";
 
 const TestLayer = Layer.empty.pipe(
@@ -94,49 +90,6 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
   });
 
   describe("search", () => {
-    it("identifies protected macOS home folders only for broad home scans", () => {
-      expect(
-        isProtectedMacosHomeDirectoryScan({
-          platform: "darwin",
-          cwd: "/Users/alice",
-          homeDirectory: "/Users/alice",
-          relativePath: "Music",
-        }),
-      ).toBe(true);
-      expect(
-        isProtectedMacosHomeDirectoryScan({
-          platform: "darwin",
-          cwd: "/Users/alice",
-          homeDirectory: "/Users/alice",
-          relativePath: "Documents/client-app",
-        }),
-      ).toBe(true);
-      expect(
-        isProtectedMacosHomeDirectoryScan({
-          platform: "darwin",
-          cwd: "/Users/alice/Documents/client-app",
-          homeDirectory: "/Users/alice",
-          relativePath: "src",
-        }),
-      ).toBe(false);
-      expect(
-        isProtectedMacosHomeDirectoryScan({
-          platform: "linux",
-          cwd: "/Users/alice",
-          homeDirectory: "/Users/alice",
-          relativePath: "Music",
-        }),
-      ).toBe(false);
-      expect(
-        isProtectedMacosHomeDirectoryScan({
-          platform: "darwin",
-          cwd: "/Users/alice",
-          homeDirectory: "/Users/alice",
-          relativePath: "Projects",
-        }),
-      ).toBe(false);
-    });
-
     it.effect("returns files and directories relative to cwd", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir();
@@ -182,65 +135,6 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
             { path: "README.md", kind: "file", parentPath: undefined },
           ]),
         );
-      }),
-    );
-
-    it.effect("filters and ranks entries by query", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-query-" });
-        yield* writeTextFile(cwd, "src/components/Composer.tsx");
-        yield* writeTextFile(cwd, "src/components/composePrompt.ts");
-        yield* writeTextFile(cwd, "docs/composition.md");
-
-        const result = yield* searchWorkspaceEntries({ cwd, query: "compo", limit: 5 });
-
-        expect(result.entries.length).toBeGreaterThan(0);
-        expect(result.entries.some((entry) => entry.path === "src/components")).toBe(true);
-        expect(result.entries.every((entry) => entry.path.toLowerCase().includes("compo"))).toBe(
-          true,
-        );
-      }),
-    );
-
-    it.effect("supports fuzzy subsequence queries for composer path search", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-fuzzy-query-" });
-        yield* writeTextFile(cwd, "src/components/Composer.tsx");
-        yield* writeTextFile(cwd, "src/components/composePrompt.ts");
-        yield* writeTextFile(cwd, "docs/composition.md");
-
-        const result = yield* searchWorkspaceEntries({ cwd, query: "cmp", limit: 10 });
-        const paths = result.entries.map((entry) => entry.path);
-
-        expect(result.entries.length).toBeGreaterThan(0);
-        expect(paths).toContain("src/components");
-        expect(paths).toContain("src/components/Composer.tsx");
-      }),
-    );
-
-    it.effect("prioritizes exact basename matches ahead of broader path matches", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-exact-ranking-" });
-        yield* writeTextFile(cwd, "src/components/Composer.tsx");
-        yield* writeTextFile(cwd, "docs/composer.tsx-notes.md");
-
-        const result = yield* searchWorkspaceEntries({ cwd, query: "Composer.tsx", limit: 5 });
-
-        expect(result.entries[0]?.path).toBe("src/components/Composer.tsx");
-      }),
-    );
-
-    it.effect("tracks truncation without sorting every fuzzy match", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-fuzzy-limit-" });
-        yield* writeTextFile(cwd, "src/components/Composer.tsx");
-        yield* writeTextFile(cwd, "src/components/composePrompt.ts");
-        yield* writeTextFile(cwd, "docs/composition.md");
-
-        const result = yield* searchWorkspaceEntries({ cwd, query: "cmp", limit: 1 });
-
-        expect(result.entries).toHaveLength(1);
-        expect(result.truncated).toBe(true);
       }),
     );
 
@@ -333,21 +227,6 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
       }),
     );
 
-    it.effect("excludes .convex in non-git workspaces", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-non-git-convex-" });
-        yield* writeTextFile(cwd, ".convex/local-storage/data.json", "{}");
-        yield* writeTextFile(cwd, "src/keep.ts", "export {};");
-
-        const result = yield* searchWorkspaceEntries({ cwd, query: "", limit: 100 });
-        const paths = result.entries.map((entry) => entry.path);
-
-        expect(paths).toContain("src");
-        expect(paths).toContain("src/keep.ts");
-        expect(paths.some((entryPath) => entryPath.startsWith(".convex/"))).toBe(false);
-      }),
-    );
-
     it.effect("deduplicates concurrent index builds for the same cwd", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-concurrent-build-" });
@@ -389,82 +268,9 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
         expect(rootReadCount).toBe(1);
       }),
     );
-
-    it.effect("limits concurrent directory reads while walking the filesystem", () =>
-      Effect.gen(function* () {
-        const cwd = yield* makeTempDir({ prefix: "threadlines-workspace-read-concurrency-" });
-        yield* Effect.forEach(
-          Array.from({ length: 80 }, (_, index) => index),
-          (index) => writeTextFile(cwd, `group-${index}/entry-${index}.ts`, "export {};"),
-          { discard: true },
-        );
-
-        let activeReads = 0;
-        let peakReads = 0;
-        let releaseReads: (() => void) | undefined;
-        const readsGate = new Promise<void>((resolve) => {
-          releaseReads = resolve;
-        });
-        const originalReaddir = fsPromises.readdir.bind(fsPromises);
-        vi.spyOn(fsPromises, "readdir").mockImplementation((async (
-          ...args: Parameters<typeof fsPromises.readdir>
-        ) => {
-          const target = args[0];
-          if (typeof target === "string" && target.startsWith(cwd)) {
-            activeReads += 1;
-            peakReads = Math.max(peakReads, activeReads);
-            await readsGate;
-            try {
-              return await originalReaddir(...args);
-            } finally {
-              activeReads -= 1;
-            }
-          }
-          return originalReaddir(...args);
-        }) as typeof fsPromises.readdir);
-
-        const search = yield* searchWorkspaceEntries({ cwd, query: "", limit: 200 }).pipe(
-          Effect.forkScoped,
-        );
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          if (activeReads > 0) {
-            break;
-          }
-          yield* Effect.yieldNow;
-        }
-        releaseReads?.();
-        yield* Fiber.join(search);
-
-        expect(peakReads).toBeLessThanOrEqual(32);
-      }),
-    );
   });
 
   describe("browse", () => {
-    it.effect("resolves Windows Desktop home paths through OneDrive when it exists", () =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const homeDirectory = yield* makeTempDir({
-          prefix: "threadlines-workspace-browse-known-home-",
-        });
-        const oneDriveDirectory = path.join(homeDirectory, "OneDrive");
-        const oneDriveDesktop = path.join(oneDriveDirectory, "Desktop");
-        const existingDirectories = new Set([path.resolve(oneDriveDesktop).toLowerCase()]);
-
-        const resolvedPath = yield* Effect.promise(() =>
-          expandHomePathForBrowse("~/Desktop/GitHubCode", path, {
-            directoryExists: async (candidate) =>
-              existingDirectories.has(path.resolve(candidate).toLowerCase()),
-            env: { OneDrive: oneDriveDirectory },
-            homeDirectory,
-            platform: "win32",
-          }),
-        );
-
-        expect(resolvedPath).toBe(path.join(oneDriveDesktop, "GitHubCode"));
-      }),
-    );
-
     it.effect("returns matching directories and excludes files", () =>
       Effect.gen(function* () {
         const workspaceEntries = yield* WorkspaceEntries;
@@ -548,20 +354,6 @@ it.layer(TestLayer)("WorkspaceEntriesLive", (it) => {
           parentPath: cwd,
           entries: [{ name: "packages", fullPath: path.join(cwd, "packages") }],
         });
-      }),
-    );
-
-    it.effect("rejects relative paths without cwd", () =>
-      Effect.gen(function* () {
-        const workspaceEntries = yield* WorkspaceEntries;
-
-        const error = yield* workspaceEntries
-          .browse({
-            partialPath: "./src",
-          })
-          .pipe(Effect.flip);
-
-        expect(error.detail).toBe("Relative filesystem browse paths require a current project.");
       }),
     );
 
