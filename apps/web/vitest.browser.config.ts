@@ -10,12 +10,14 @@ import viteConfig, { createWebPlugins } from "./vite.config";
 import shardWeights from "./vitest.browser.shard-weights.json" with { type: "json" };
 
 const srcPath = fileURLToPath(new URL("./src", import.meta.url));
+const lowMemory = !process.env.CI && process.env.THREADLINES_BROWSER_LOW_MEMORY === "1";
+const defaultTabLimit = lowMemory ? 1 : "25%";
 const browserViteConfig = {
   ...viteConfig,
   // Eager routes in tests: route code-splitting is a production-bundle
   // concern, and split routes turn the first full-app mount into a cold
   // chunk load that can outlive waitFor timeouts on shared CI runners.
-  plugins: createWebPlugins({ routerAutoCodeSplitting: false }),
+  plugins: createWebPlugins({ routerAutoCodeSplitting: false, lowMemory }),
   test: undefined,
 };
 
@@ -67,7 +69,7 @@ export default mergeConfig(
         : {
             maxWorkers: process.env.THREADLINES_TEST_WORKERS
               ? Number(process.env.THREADLINES_TEST_WORKERS)
-              : "25%",
+              : defaultTabLimit,
           }),
       browser: {
         enabled: true,

@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
@@ -165,6 +166,7 @@ function reactCompilerWorkerPreset(): RolldownBabelPreset {
 
 export function createWebPlugins(options?: {
   readonly routerAutoCodeSplitting?: boolean;
+  readonly lowMemory?: boolean;
 }): PluginOption[] {
   return [
     // autoCodeSplitting keeps route components (settings panels, pairing,
@@ -181,9 +183,9 @@ export function createWebPlugins(options?: {
       // This caused our packages/ directory to fail to parse, as they are not relative to the CWD.
       parserOpts: { plugins: ["typescript", "jsx"] },
       presets: [reactCompilerWorkerPreset()],
-      // Babel (the React Compiler) is most of a build's time; run it on up
-      // to four worker threads.
-      parallel: true,
+      // Each React Compiler worker has its own heap. The default pool uses
+      // up to four workers. Local browser tests can opt into a smaller pool.
+      parallel: options?.lowMemory ? Math.min(2, availableParallelism()) : true,
       exclude: [
         // The plugin's default, which an explicit exclude replaces.
         /[/\\]node_modules[/\\]|^\0rolldown\/runtime\.js$/,
@@ -221,7 +223,11 @@ export default defineConfig({
                 ],
                 // Reuse the verdict without restoring old preview screenshots.
                 output: [],
-                env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
+                env: [
+                  "THREADLINES_TEST_WORKERS",
+                  "THREADLINES_BROWSER_LOW_MEMORY",
+                  "XDG_CACHE_HOME",
+                ],
               },
       },
     },
