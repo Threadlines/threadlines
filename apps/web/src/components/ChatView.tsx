@@ -463,6 +463,13 @@ import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 const syncedAutoSwitchByThread = new Map<string, FollowedSwitches>();
 const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
 
+// Visiting Usage rebuilds the chat view. Keep explicit picks for that trip,
+// separate from drafts that may predate the failure or follow an automatic switch.
+type RetryAccount = NonNullable<
+  Extract<ClientOrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
+>;
+const retryPicks = new Map<string, RetryAccount>();
+
 const LazyPullRequestThreadDialog = lazy(() =>
   import("./PullRequestThreadDialog").then((module) => ({
     default: module.PullRequestThreadDialog,
@@ -8490,12 +8497,6 @@ export default function ChatView(props: ChatViewProps) {
     activeThread.goal?.status !== "active" &&
     activeThread.goal?.status !== "usageLimited" &&
     !activeThread.latestTurn?.providerInitiated;
-  // The draft may predate the failure or follow an automatic switch. Only a fresh pick
-  // in the model picker can change which account either Retry button asks for.
-  type RetryAccount = NonNullable<
-    Extract<ClientOrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
-  >;
-  const retryPicks = useRef(new Map<string, RetryAccount>());
   const onRetryFailedTurn = useCallback(async () => {
     if (!activeThread || isRetiredGrokThreadLocked) {
       return;
@@ -8507,7 +8508,7 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const threadId = activeThread.id;
-    const pick = activeThreadKey && retryPicks.current.get(activeThreadKey);
+    const pick = activeThreadKey && retryPicks.get(activeThreadKey);
     const retryAccount =
       pick &&
       canPickRetryAccount &&
@@ -8518,6 +8519,14 @@ export default function ChatView(props: ChatViewProps) {
         : null;
     setTurnRetryDispatchingThreadId(threadId);
     try {
+      // The composer can show a fallback if the user disabled the pick in Settings.
+      if (
+        retryAccount &&
+        (selectedProviderEntry?.instanceId !== retryAccount.instanceId ||
+          !selectedProviderEntry.enabled)
+      ) {
+        throw new Error("That account is off or missing. Pick an available account to retry.");
+      }
       // An older server could ignore the pick and retry on the wrong account.
       if (retryAccount && !readConnectedComputerCapability(environmentId, "retryAccount")) {
         throw new Error(
@@ -8531,8 +8540,8 @@ export default function ChatView(props: ChatViewProps) {
         ...(retryAccount ? { retryAccount } : {}),
         createdAt: new Date().toISOString(),
       });
-      if (activeThreadKey && retryPicks.current.get(activeThreadKey) === retryAccount) {
-        retryPicks.current.delete(activeThreadKey);
+      if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
+        retryPicks.delete(activeThreadKey);
       }
     } catch (error) {
       toastManager.add(
@@ -8551,6 +8560,7 @@ export default function ChatView(props: ChatViewProps) {
     composerActiveModelSelection,
     environmentId,
     isRetiredGrokThreadLocked,
+    selectedProviderEntry,
   ]);
 
   const retryThreadId = activeThread?.id ?? null;
@@ -10358,7 +10368,7 @@ export default function ChatView(props: ChatViewProps) {
       setStickyComposerModelSelection(nextModelSelection);
       // Keep stopped turns, room agents, automatic continuations and unfinished handoffs
       // on their existing retry paths. The server owns the original model options.
-      if (activeThreadKey) retryPicks.current.delete(activeThreadKey);
+      if (activeThreadKey) retryPicks.delete(activeThreadKey);
       if (
         switchingAccount &&
         canPickRetryAccount &&
@@ -10383,7 +10393,11 @@ export default function ChatView(props: ChatViewProps) {
                 sent.automaticSwitchFromModel.instanceId)) &&
           resolvedModel === (sent?.modelSelection.model ?? activeThread.modelSelection.model)
         ) {
-          retryPicks.current.set(activeThreadKey, {
+          if (retryPicks.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
+            const oldestKey = retryPicks.keys().next().value;
+            if (oldestKey !== undefined) retryPicks.delete(oldestKey);
+          }
+          retryPicks.set(activeThreadKey, {
             instanceId,
             model: resolvedModel,
             lastErrorAt: activeSessionLastErrorAt,

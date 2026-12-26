@@ -10,6 +10,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   type TurnId,
+  WS_METHODS,
 } from "@threadlines/contracts";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import { formatUserInputReply, unansweredQuestionText } from "@threadlines/shared/questionAnswers";
@@ -29,6 +30,7 @@ import {
   THREAD_KEY,
   NOW_ISO,
   fixture,
+  encodeServerConfig,
   rpcHarness,
   wsRequests,
   DEFAULT_VIEWPORT,
@@ -1452,8 +1454,57 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     },
   );
 
+  it("keeps a pick when visiting Usage and returning before Retry", async () => {
+    const threadId = ThreadId.make("retry-after-usage");
+    const mounted = await mountFailedTurnWithTwoAccounts({ id: threadId });
+    try {
+      await pickTeamAccount();
+      const threadPath = mounted.router.state.location.pathname;
+      await mounted.router.navigate({ to: "/usage" });
+      await vi.waitFor(() => expect(findComposerProviderModelPicker()).toBeNull());
+      await mounted.router.navigate({ to: threadPath });
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          threadId,
+          retryAccount: { ...alternate, lastErrorAt: NOW_ISO },
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks for a new pick if the chosen account is turned off before Retry", async () => {
+    const mounted = await mountFailedTurnWithTwoAccounts({ id: ThreadId.make("retry-disabled") });
+    try {
+      await pickTeamAccount();
+      rpcHarness.emitStreamValue(WS_METHODS.subscribeServerConfig, {
+        version: 1,
+        type: "snapshot",
+        config: encodeServerConfig({
+          ...fixture.serverConfig,
+          providers: fixture.serverConfig.providers.map((entry) =>
+            entry.instanceId === alternate.instanceId ? { ...entry, enabled: false } : entry,
+          ),
+        }),
+      });
+      await waitForLayout();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await expect.element(page.getByText(/Pick an available account/)).toBeVisible();
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("does not send a picked retry to an older server that could ignore the account", async () => {
-    const mounted = await mountFailedTurnWithTwoAccounts({}, false);
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      { id: ThreadId.make("retry-old-server") },
+      false,
+    );
     try {
       await pickTeamAccount();
       await page.getByRole("button", { name: "Retry last message" }).click();
