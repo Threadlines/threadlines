@@ -177,7 +177,7 @@ import {
   savedComputerConnection,
   savedComputerStatusLabels,
 } from "./fleet/savedComputerConnection";
-import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
+import type { EnvironmentScopeOption } from "./sidebar/InboxViewButton";
 import {
   InboxLiveList,
   InboxReorderGroup,
@@ -187,7 +187,7 @@ import {
 import { PLACEMENT_REFUSALS } from "@threadlines/shared/threadPlacement";
 import { environmentSupportsThreadPlacement, placementCheck } from "../threadPlacement";
 import { GettingStartedList } from "./sidebar/GettingStartedList";
-import { ProjectScopeMenu } from "./sidebar/ProjectScopeMenu";
+import { ProjectScopeBar } from "./sidebar/ProjectScopeBar";
 import {
   useHeldRequests,
   useHeldValue,
@@ -2822,7 +2822,7 @@ export default function Sidebar() {
                   floats over its foot, so it never covers the shelf. */}
                 <div data-inbox-list-frame className="relative flex min-h-0 flex-1 flex-col">
                   <SidebarContent ref={inboxLiveContentRef} className="gap-0 pb-3">
-                    <ProjectScopeMenu
+                    <ProjectScopeBar
                       options={scopeOptions}
                       projectByKey={sidebarProjectByKey}
                       scopedProjectKeys={scopedProjectKeys}

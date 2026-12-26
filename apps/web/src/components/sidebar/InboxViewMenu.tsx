@@ -12,7 +12,6 @@ import {
   MonitorSmartphoneIcon,
   PlugIcon,
   RotateCcwIcon,
-  SlidersHorizontalIcon,
   UsersRoundIcon,
 } from "lucide-react";
 import React, { memo } from "react";
@@ -29,14 +28,11 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "../ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-
-/** One computer the inbox can be narrowed to. */
-export interface EnvironmentScopeOption {
-  environmentId: EnvironmentId;
-  label: string;
-  isPrimary: boolean;
-}
+import {
+  type EnvironmentScopeOption,
+  findScopedEnvironment,
+  InboxViewButton,
+} from "./InboxViewButton";
 
 /** The radio value for every computer: no environment id is empty. */
 const ALL_COMPUTERS = "";
@@ -45,22 +41,6 @@ const OPTION_ICON_CLASS_NAME = "size-3.5 shrink-0 text-muted-foreground/70";
 
 /** An action among the choices, lined up with their icons and text. */
 const ACTION_ITEM_CLASS_NAME = "grid grid-cols-[1rem_1fr] gap-x-1.5 pe-4 [&>svg]:mx-0";
-
-/**
- * What the button says while it hides part of the list, or null while it shows
- * everything. Grouping is not a filter: it hides nothing, and the list's own
- * headers already show it.
- */
-export function describeInboxViewFilters(input: {
-  readonly scopedEnvironment: EnvironmentScopeOption | null;
-  readonly roomsOnly: boolean;
-}): string | null {
-  const parts = [
-    ...(input.scopedEnvironment ? [input.scopedEnvironment.label] : []),
-    ...(input.roomsOnly ? ["rooms only"] : []),
-  ];
-  return parts.length === 0 ? null : `Showing ${parts.join(", ")}`;
-}
 
 export interface InboxViewMenuProps {
   /** The computers whose threads can be in the list. One or none is not a choice. */
@@ -82,6 +62,7 @@ export interface InboxViewMenuProps {
   onSortChange: (sort: InboxSort) => void;
   /** Starts the custom order over. Offered only while it's the sort in use. */
   onResetCustomOrder: () => void;
+  buttonRef: React.Ref<HTMLButtonElement>;
 }
 
 const SORT_OPTIONS: readonly {
@@ -102,10 +83,7 @@ const SORT_OPTIONS: readonly {
  *
  * These are set once and left, unlike the projects you switch between all day,
  * so they sit behind their own small button instead of lengthening the project
- * menu. While one of them hides part of the list the button carries a small
- * dot, so a narrowed list never looks like a short one. The dot is the
- * foreground color, not blue: blue dots on the rows below mean an agent is
- * working.
+ * menu.
  */
 export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuProps) {
   const {
@@ -122,19 +100,13 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
     sort,
     onSortChange,
     onResetCustomOrder,
+    buttonRef,
   } = props;
   // One computer is not a choice: its section only appears once there is
   // somewhere else the work could be.
   const choosesComputer = environmentOptions.length > 1;
   const showComputers = choosesComputer || disconnectedComputers.length > 0;
-  const scopedEnvironment =
-    choosesComputer && scopedEnvironmentId !== null
-      ? (environmentOptions.find((option) => option.environmentId === scopedEnvironmentId) ?? null)
-      : null;
-  const activeFilters = describeInboxViewFilters({
-    scopedEnvironment,
-    roomsOnly: roomsOnly === true,
-  });
+  const scopedEnvironment = findScopedEnvironment(environmentOptions, scopedEnvironmentId);
 
   const sections: { readonly key: string; readonly node: React.ReactNode }[] = [];
   if (showComputers) {
@@ -280,34 +252,12 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
 
   return (
     <Menu>
-      <Tooltip>
-        <TooltipTrigger
-          delay={0}
-          render={
-            <MenuTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label={activeFilters ? `View options: ${activeFilters}` : "View options"}
-                  data-testid="inbox-view-trigger"
-                  data-filtered={activeFilters ? "true" : undefined}
-                  className="relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring phone:size-8"
-                />
-              }
-            />
-          }
-        >
-          <SlidersHorizontalIcon className="size-3.5 phone:size-4" />
-          {activeFilters ? (
-            <span
-              aria-hidden
-              data-testid="inbox-view-filter-dot"
-              className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-foreground phone:top-1.5 phone:right-1.5"
-            />
-          ) : null}
-        </TooltipTrigger>
-        <TooltipPopup side="bottom">{activeFilters ?? "View options"}</TooltipPopup>
-      </Tooltip>
+      <InboxViewButton
+        ref={buttonRef}
+        scopedEnvironment={scopedEnvironment}
+        roomsOnly={roomsOnly === true}
+        renderTrigger={(button) => <MenuTrigger render={button} />}
+      />
       <MenuPopup align="end" side="bottom" className="min-w-52">
         {sections.map((section, index) => (
           <React.Fragment key={section.key}>
