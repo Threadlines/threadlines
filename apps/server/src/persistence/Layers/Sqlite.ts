@@ -266,9 +266,39 @@ export const makeSqlitePersistenceLive = Effect.fn("makeSqlitePersistenceLive")(
   );
 }, Layer.unwrap);
 
-export const SqlitePersistenceMemory = Layer.provideMerge(
-  setup({ filename: ":memory:" }),
-  makeRuntimeSqliteLayer({ filename: ":memory:" }),
+// Tests build this layer many times per file. Save only the empty, migrated
+// database, before the first consumer can write to it. Each build still owns
+// its connection, applies its pragmas and checks for pending migrations.
+let migratedMemory: Uint8Array | undefined;
+
+export const SqlitePersistenceMemory = Layer.unwrap(
+  Effect.gen(function* () {
+    const initialize = setup({ filename: ":memory:" });
+    if (process.versions.bun !== undefined) {
+      return Layer.provideMerge(initialize, makeRuntimeSqliteLayer({ filename: ":memory:" }));
+    }
+
+    const client = yield* Effect.promise(() => import("../NodeSqliteClient.ts"));
+    let snapshot: (() => Uint8Array) | undefined;
+    const memory = client.layerMemory({
+      onOpen(db) {
+        // Older supported Node releases lack both methods.
+        if (typeof db.deserialize !== "function" || typeof db.serialize !== "function") return;
+        if (migratedMemory) {
+          db.deserialize(migratedMemory);
+        } else {
+          snapshot = () => db.serialize();
+        }
+      },
+    });
+    return Layer.provideMerge(initialize, memory).pipe(
+      Layer.tap(() =>
+        Effect.sync(() => {
+          if (snapshot) migratedMemory ??= snapshot();
+        }),
+      ),
+    );
+  }),
 );
 
 export const layerConfig = Layer.unwrap(
