@@ -1,6 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "incremental": true,
     "types": ["node", "bun"],
     "lib": ["ESNext", "esnext.disposable"]
   },
