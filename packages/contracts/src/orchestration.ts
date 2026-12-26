@@ -2450,6 +2450,8 @@ export const OrchestrationSessionUsageLimit = Schema.Struct({
   resetsAt: Schema.NullOr(IsoDateTime),
   /** Server-owned. Never put a switch in continueAtReset: older servers would retry the spent account. */
   pendingSwitch: Schema.optionalKey(UsageSwitchMode),
+  /** Server-owned. Another account had room at the stop: the switch waits for background work to end. */
+  switchAfterWork: Schema.optionalKey(Schema.Literal(true)),
   /** Server-owned. The reset can belong to the previous account after an unsent switch. */
   retryInstanceId: Schema.optionalKey(ProviderInstanceId),
 });

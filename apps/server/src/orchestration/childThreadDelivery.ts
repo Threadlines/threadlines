@@ -286,6 +286,9 @@ export function reportFailureText(child: OrchestrationThread, error: string): st
   if (child.session?.lastErrorUsageLimit?.pendingSwitch) {
     return `${failed} It will try another eligible account.`;
   }
+  if (child.session?.lastErrorUsageLimit?.switchAfterWork) {
+    return `${failed} It will try another eligible account when its background work ends.`;
+  }
   if (child.session?.continueAtReset != null) {
     return `${failed} It continues by itself when the limit resets.`;
   }

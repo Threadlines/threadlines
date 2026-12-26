@@ -178,6 +178,21 @@ it.layer(ProjectionThreadSessionRepositoryLive.pipe(Layer.provideMerge(SqlitePer
       }),
     );
 
+    it.effect("drops a switch still held back by background work with the user's choice", () =>
+      Effect.gen(function* () {
+        const repository = yield* ProjectionThreadSessionRepository;
+        const held = { ...usageLimit, switchAfterWork: true } as const;
+        yield* repository.upsert({ ...session, lastErrorUsageLimit: held });
+        const stored = Option.getOrThrow(yield* repository.getByThreadId({ threadId }));
+        assert.deepEqual(stored.lastErrorUsageLimit, held);
+        // Nothing is due while the work runs.
+        assert.deepEqual(yield* repository.listContinueAtReset(), []);
+        yield* repository.setContinueAtReset({ threadId, lastErrorAt, continueAtReset: null });
+        const row = Option.getOrThrow(yield* repository.getByThreadId({ threadId }));
+        assert.deepEqual(row.lastErrorUsageLimit, usageLimit);
+      }),
+    );
+
     it.effect("cancels only the named failure and preserves its usage limit", () =>
       Effect.gen(function* () {
         const repository = yield* ProjectionThreadSessionRepository;

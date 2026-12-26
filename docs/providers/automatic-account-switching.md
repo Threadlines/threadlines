@@ -105,6 +105,12 @@ go to a backup again if that account still has no room. **Retry**, shown when a 
 started the move, stays with the provider the thread went back to. **Continue at reset** stays
 independent.
 
+If background work is still running when the limit stops the turn, the switch waits for it,
+because changing accounts would end that work. The thread switches when the work ends. It stays
+where it is if you press Stop, close the notice, move or archive the thread, or turn **Continue
+at reset** on or off before then, or if the reset time in the notice comes first. With **Continue
+at reset** off, a request from another thread fails right away instead of waiting for that work.
+
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the
 error with **Retry** instead. Retry, or a new message to the same backup, checks that the backup
