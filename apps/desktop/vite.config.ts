@@ -59,6 +59,8 @@ export default defineConfig({
     },
   ],
   test: {
+    // Give each test file an isolated worker without starting another Node process.
+    pool: "threads",
     // Share local cores with the other three packages in a root test run.
     ...(process.env.CI ? {} : { maxWorkers: "25%" }),
     hookTimeout: 60_000,
