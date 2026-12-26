@@ -24,6 +24,7 @@ import {
 import { buildServerProvider } from "./providerSnapshot.ts";
 import { resolveClaudeMaintenanceCapabilities } from "./Drivers/ClaudeMaintenance.ts";
 import { CODEX_MAINTENANCE_RESOLVER } from "./Drivers/CodexDriver.ts";
+import { museMaintenanceCapabilities } from "./muse/MuseBinary.ts";
 
 const driver = (value: string) => ProviderDriverKind.make(value);
 const noInstallOrManualUpdate = {
@@ -374,7 +375,10 @@ describe("providerMaintenance", () => {
       const curl = writeCommandShim(path.join(tempDir, "curl"), "curl");
       const bash = writeCommandShim(path.join(tempDir, "bash"), "bash");
       const npm = writeCommandShim(path.join(tempDir, "npm"), "npm");
+      const wget = writeCommandShim(path.join(tempDir, "wget"), "wget");
+      const apt = writeCommandShim(path.join(tempDir, "apt-get"), "apt-get");
       const configDir = path.join(tempDir, "claude-config");
+      let blockers: ReadonlyArray<string | undefined> = [];
       const installs = (folders: ReadonlyArray<string>, extraEnv: NodeJS.ProcessEnv = {}) =>
         Effect.gen(function* () {
           const options = {
@@ -385,10 +389,9 @@ describe("providerMaintenance", () => {
             ...options,
             binaryPath: "claude",
           });
-          return [
-            claude.install,
-            CODEX_MAINTENANCE_RESOLVER.resolve({ ...options, binaryPath: "codex" }).install,
-          ];
+          const codex = CODEX_MAINTENANCE_RESOLVER.resolve({ ...options, binaryPath: "codex" });
+          blockers = [claude.installBlocker, codex.installBlocker];
+          return [claude.install, codex.install];
         });
 
       expect(yield* installs([curl, bash])).toEqual([
@@ -411,9 +414,32 @@ describe("providerMaintenance", () => {
         "npm",
         "npm",
       ]);
-      expect(yield* installs([bash])).toEqual([null, null]);
+      // A new Ubuntu has wget and no curl. Both scripts can work with that.
+      expect((yield* installs([wget, bash])).map((install) => install?.command)).toEqual([
+        "wget -qO- https://claude.ai/install.sh | bash -s latest",
+        "wget -qO- https://chatgpt.com/codex/install.sh | sh",
+      ]);
+      expect(blockers).toEqual([undefined, undefined]);
+
+      // With neither, the user hears what to install and how.
+      expect(yield* installs([bash, apt])).toEqual([null, null]);
+      const needsCurl =
+        "Needs curl to install. Run sudo apt install curl in a terminal, then check again.";
+      expect(blockers).toEqual([needsCurl, needsCurl]);
+      // Meta's script needs curl itself, so wget is no help to Muse Code.
+      const muse = museMaintenanceCapabilities({
+        commandPath: "muse",
+        realCommandPath: "muse",
+        isLauncher: false,
+        installed: false,
+        env: { PATH: [wget, bash, apt].join(":") },
+        platform: "linux",
+      });
+      expect([muse.install, muse.installBlocker]).toEqual([null, needsCurl]);
+
       // An npm prefix says where installs belong, so npm is waited for.
       expect(yield* installs([curl, bash], { NPM_CONFIG_PREFIX: tempDir })).toEqual([null, null]);
+      expect(blockers[0]).toContain("Needs Node.js to install.");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

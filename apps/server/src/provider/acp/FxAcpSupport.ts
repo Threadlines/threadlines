@@ -48,6 +48,7 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 import { undetectableProvider } from "../providerDetection.ts";
 import {
   makeProviderMaintenanceCapabilities,
+  makeUnixNativeInstaller,
   type ProviderMaintenanceCommandDefinition,
 } from "../providerMaintenance.ts";
 import {
@@ -83,12 +84,12 @@ const FX_PROBE_TIMEOUT_MS = 30_000;
 const FX_USAGE_PROBE_TIMEOUT_MS = 15_000;
 const FX_MODEL_DISCOVERY_TIMEOUT_MS = 45_000;
 const FX_INSTALL_LINE = "curl -fsSL https://fx.sh/setup.sh | bash";
-const FX_SHELL_INSTALL: ProviderMaintenanceCommandDefinition = {
-  executable: "bash",
-  args: ["-c", FX_INSTALL_LINE],
+const FX_SHELL_INSTALL = makeUnixNativeInstaller({
+  url: "https://fx.sh/setup.sh",
+  shell: "bash",
+  acceptsWget: true,
   lockKey: "fx",
-  displayCommand: FX_INSTALL_LINE,
-};
+});
 const FX_WSL_INSTALL_COMMAND = wslShellCommand(FX_INSTALL_LINE);
 const FX_WSL_INSTALL: ProviderMaintenanceCommandDefinition = {
   executable: FX_WSL_INSTALL_COMMAND.file,

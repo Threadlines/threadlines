@@ -5,7 +5,7 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveAgentStatus } from "./agentStatus";
+import { agentStatusLine, deriveAgentStatus } from "./agentStatus";
 
 const CODEX = ProviderDriverKind.make("codex");
 const CURSOR = ProviderDriverKind.make("cursor");
@@ -67,6 +67,27 @@ describe("deriveAgentStatus", () => {
     ).toBe("installing");
     expect(status(snapshot({ status: "error", message: "OpenCode 1.0 is too old." }))).toBe(
       "problem",
+    );
+  });
+
+  it("says why an install failed, with the end of the reason", () => {
+    const reason = "Couldn't reach registry.npmjs.org. Check your connection, then try again.";
+    const failed = snapshot({
+      installed: false,
+      status: "error",
+      auth: { status: "unknown" },
+      versionAdvisory: INSTALL_ADVISORY,
+      updateState: {
+        status: "failed",
+        startedAt: null,
+        finishedAt: null,
+        message: "Install command failed.",
+        output: `Downloading\n${reason}`,
+      },
+    });
+    const status = deriveAgentStatus({ enabled: true, driverKind: CODEX, snapshot: failed });
+    expect(agentStatusLine({ status, needs: "Uses your ChatGPT plan.", snapshot: failed })).toBe(
+      `Install failed. ${reason}`,
     );
   });
 

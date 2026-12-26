@@ -46,6 +46,16 @@ const upcomingNote =
         <p class="dl-hint" id="dl-linux-hint" hidden>
           Linux builds are currently x64 (x86_64) AppImage only. ARM Linux isn't packaged yet.
         </p>
+        <div id="dl-linux-open" hidden>
+          <p class="dl-hint">
+            Before you open it, right-click the file, choose Properties, and allow it to run as a
+            program. Or run <code>chmod +x</code> on the file in a terminal.
+          </p>
+          <p class="dl-hint" id="dl-linux-fuse">
+            On Ubuntu 24.04 and later, also run <code>sudo apt install libfuse2t64</code>, or it
+            won't open.
+          </p>
+        </div>
         <p class="dl-hint" id="dl-mobile-hint" hidden>
           <button class="dl-link" id="dl-show-installers" type="button">Show the installers anyway</button>
         </p>
@@ -163,12 +173,17 @@ const upcomingNote =
   const primarySize = document.getElementById("dl-primary-size")!;
   const macHint = document.getElementById("dl-mac-hint")!;
   const linuxHint = document.getElementById("dl-linux-hint")!;
+  const linuxOpen = document.getElementById("dl-linux-open")!;
+  const linuxFuse = document.getElementById("dl-linux-fuse")!;
+  /** From this release on, the AppImage brings the FUSE that opens it. */
+  const FIRST_WITHOUT_FUSE2 = "0.15.3";
   const list = document.getElementById("dl-list")!;
   const fallback = document.getElementById("dl-fallback")!;
 
   const device = detectDevice(navigator, isTouchOnly(window));
   const isMobile = device === "mobile";
   const stableVersion = inner.dataset.stableVersion;
+  if (stableVersion) linuxFuse.hidden = isReleaseAtLeast(stableVersion, FIRST_WITHOUT_FUSE2);
   let primarySlot: InstallerSlot | undefined;
 
   primary.addEventListener("click", () => {
@@ -271,10 +286,13 @@ const upcomingNote =
               : "Download for macOS (Intel)";
       primarySize.textContent = formatAssetSize(primaryAsset.size);
       primary.hidden = false;
+      linuxOpen.hidden = device !== "linux";
       macHint.hidden = !chipUnknown;
       linuxHint.hidden = true;
     } else {
       primary.hidden = true;
+      // Whoever picks the x64 file from the list has to allow it too.
+      linuxOpen.hidden = device !== "linux" || arch === "arm64";
       macHint.hidden = true;
       linuxHint.textContent =
         arch === "arm64"
@@ -304,6 +322,7 @@ const upcomingNote =
     if (isReleaseAtLeast(release.tag_name, stableVersion)) {
       const installers = classifyAssets(release.assets);
       if (!applyInstallers(installers, arch)) throw new Error("No installers in release");
+      linuxFuse.hidden = isReleaseAtLeast(release.tag_name, FIRST_WITHOUT_FUSE2);
       if (!isMobile) versionEl.textContent = `Latest release: ${release.tag_name}`;
     }
   } catch {
@@ -312,6 +331,7 @@ const upcomingNote =
       primary.hidden = true;
       macHint.hidden = true;
       linuxHint.hidden = true;
+      linuxOpen.hidden = true;
       list.hidden = true;
       fallback.hidden = false;
     }
@@ -388,6 +408,17 @@ const upcomingNote =
     color: var(--fg-muted);
     font-size: var(--k-s);
     text-wrap: pretty;
+  }
+
+  .dl-hint + .dl-hint {
+    margin-top: 8px;
+  }
+
+  .dl-hint code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    color: var(--fg);
+    white-space: nowrap;
   }
 
   /* Phones and tablets: installers stay out of the way until asked for. */

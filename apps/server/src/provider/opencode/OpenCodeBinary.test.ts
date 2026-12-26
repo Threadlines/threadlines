@@ -1,9 +1,15 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
-import { openCodeMaintenanceResolver, openCodeOneMigrationCapabilities } from "./OpenCodeBinary.ts";
+import {
+  openCodeDownloadTarget,
+  openCodeMaintenanceResolver,
+  openCodeOneMigrationCapabilities,
+} from "./OpenCodeBinary.ts";
 import { openCodeDatabaseLocation } from "./OpenCodeDataPaths.ts";
 
 describe("openCodeMaintenanceResolver", () => {
@@ -56,11 +62,6 @@ describe("openCodeMaintenanceResolver", () => {
 
   it.each([
     [
-      "OpenCode's installer",
-      { commandPath: "/Users/me/.opencode/bin/opencode", platform: "darwin" },
-      "curl -fsSL https://opencode.ai/v2/install | bash",
-    ],
-    [
       "npm",
       {
         commandPath: "/usr/local/bin/opencode",
@@ -99,10 +100,6 @@ describe("openCodeMaintenanceResolver", () => {
 
   it.each([
     [
-      "OpenCode's installer on Windows",
-      { commandPath: "C:/Users/me/.opencode/bin/opencode.exe", platform: "win32" },
-    ],
-    [
       "a download the npm fallback guessed at",
       { commandPath: "/srv/tools/opencode", platform: "linux", resolvedAs: "opencode" },
     ],
@@ -120,6 +117,85 @@ describe("openCodeMaintenanceResolver", () => {
     ],
   ] as const)("offers no move for %s", (_case, input) => {
     expect(move(input)).toBeNull();
+  });
+
+  const downloads = {
+    command: "Install OpenCode (Threadlines downloads it)",
+    run: expect.anything(),
+  };
+  const updates = {
+    command: "Update OpenCode (Threadlines downloads it)",
+    run: expect.anything(),
+  };
+
+  it("downloads OpenCode itself on Windows without npm, and updates that copy the same way", () => {
+    const env = { PATH: "", USERPROFILE: "C:/Users/me" };
+    const resolver = openCodeMaintenanceResolver(env, "opencode");
+    const missing = resolver.resolve({ binaryPath: "opencode", platform: "win32", env });
+    expect(missing.install).toMatchObject(downloads);
+    expect(missing.installBlocker).toBeUndefined();
+
+    const commandPath = "C:/Users/me/.opencode/bin/opencode.exe";
+    const installed = resolver.resolve({ binaryPath: commandPath, platform: "win32", env });
+    // OpenCode's own upgrade runs a bash script, which Windows doesn't have.
+    expect(installed.update).toMatchObject({ ...updates, lockKey: "opencode-native" });
+    expect(installed.repair).toMatchObject({ ...downloads, lockKey: "opencode-native" });
+    // The same download moves a 1.x copy to OpenCode 2.
+    expect(move({ commandPath, platform: "win32", env })).toMatchObject(updates);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "runs OpenCode's script only where it can, and downloads OpenCode itself elsewhere",
+    () => {
+      const tools = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "opencode-tools-"));
+      const addTool = (dir: string, name: string) => {
+        const folder = NodePath.join(tools, dir);
+        NodeFS.mkdirSync(folder, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(folder, name), "#!/bin/sh\n", { mode: 0o755 });
+        return folder;
+      };
+      const bash = addTool("bash", "bash");
+      const withCurl = { PATH: `${bash}:${addTool("curl", "curl")}`, HOME: process.env.HOME };
+      // A new Ubuntu: OpenCode's script calls curl itself, so wget doesn't do.
+      const withWget = { PATH: `${bash}:${addTool("wget", "wget")}`, HOME: process.env.HOME };
+      const install = (env: NodeJS.ProcessEnv) =>
+        openCodeMaintenanceResolver(env, "opencode").resolve({
+          binaryPath: "opencode",
+          platform: "linux",
+          env,
+        }).install;
+      const script = {
+        command: "curl -fsSL https://opencode.ai/v2/install | bash",
+        executable: "bash",
+        // A download that fails must not read as an install that worked.
+        args: ["-c", "set -o pipefail; curl -fsSL https://opencode.ai/v2/install | bash"],
+      };
+      expect(install(withCurl)).toMatchObject(script);
+      expect(install(withWget)).toMatchObject(downloads);
+
+      const commandPath = "/home/me/.opencode/bin/opencode";
+      expect(move({ commandPath, platform: "linux", env: withCurl })).toMatchObject(script);
+      expect(move({ commandPath, platform: "linux", env: withWget })).toMatchObject(updates);
+    },
+  );
+
+  it("downloads over the copy in use, also in another home folder, and never over another install", () => {
+    const root = NodeFS.realpathSync(
+      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "opencode-target-")),
+    );
+    const program = process.platform === "win32" ? "opencode.exe" : "opencode";
+    const makeCopy = (...folders: ReadonlyArray<string>) => {
+      const folder = NodePath.join(root, ...folders);
+      NodeFS.mkdirSync(folder, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(folder, program), "", { mode: 0o755 });
+      return NodePath.join(folder, program);
+    };
+    const home = NodePath.join(root, "home");
+    const env = { HOME: home, PATH: "" };
+    const inHome = NodePath.join(home, ".opencode", "bin", program);
+    const elsewhere = makeCopy("tools", ".opencode", "bin");
+    expect(openCodeDownloadTarget(elsewhere, env)).toBe(elsewhere);
+    expect(openCodeDownloadTarget(makeCopy("scoop"), env)).toBe(inHome);
   });
 
   it("runs the move with the instance's own PATH", () => {

@@ -5,7 +5,7 @@ import {
   type ServerProviderVersionAdvisory,
 } from "@threadlines/contracts";
 import { compareSemverVersions } from "@threadlines/shared/semver";
-import { resolveCommandPath } from "@threadlines/shared/shell";
+import { isCommandAvailable, resolveCommandPath } from "@threadlines/shared/shell";
 import { win32 as WindowsPath } from "node:path";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -40,9 +40,11 @@ export interface ProviderMaintenanceCapabilities {
   /**
    * How Threadlines would put this provider's CLI on the machine when it is
    * missing. Uses the platform installer when available, otherwise npm.
-   * `null` means the UI falls back to the provider's install guide.
+   * `null` means the user has to: see `installBlocker`.
    */
   readonly install: ProviderMaintenanceCommandAction | null;
+  /** Why `install` is null: the program this computer lacks, and how to get it. */
+  readonly installBlocker?: string;
   /**
    * The command that puts the whole CLI back when it is there but cannot
    * start (an update that left a file out). Only where reinstalling is known
@@ -113,6 +115,21 @@ export interface ProviderMaintenanceCommandDefinition {
   readonly advisoryMessage?: string | null | undefined;
   readonly environmentPatch?: Readonly<Record<string, string>>;
   readonly latestVersionSource?: ProviderLatestVersionSource;
+  /** Done in-process instead of by spawning `executable`. */
+  readonly run?: ProviderMaintenanceCommandAction["run"];
+  /**
+   * Set by `makeUnixNativeInstaller`: the command needs `bash` and `curl`, or
+   * without curl, `withWget` and `wget`.
+   */
+  readonly unixScript?: {
+    readonly withWget: Pick<ProviderMaintenanceCommandDefinition, "args" | "displayCommand"> | null;
+  };
+}
+
+/** The computer an installer would run on. */
+export interface InstallerHost {
+  readonly platform: NodeJS.Platform;
+  readonly env: NodeJS.ProcessEnv;
 }
 
 export interface ProviderMaintenanceCapabilityResolutionOptions {
@@ -188,7 +205,9 @@ export function makeProviderMaintenanceCapabilities(input: {
   readonly updateLockKey: string | null;
   readonly updateDisplayCommand?: string | null | undefined;
   readonly updateEnvironmentPatch?: Readonly<Record<string, string>> | undefined;
+  readonly updateRun?: ProviderMaintenanceCommandAction["run"] | undefined;
   readonly install?: ProviderMaintenanceCommandAction | null | undefined;
+  readonly installBlocker?: string | undefined;
   readonly repair?: ProviderMaintenanceCommandAction | undefined;
   /** The update command reinstalls the whole CLI, so it is the repair too. */
   readonly updateAlsoRepairs?: boolean | undefined;
@@ -208,6 +227,7 @@ export function makeProviderMaintenanceCapabilities(input: {
           ...(input.updateEnvironmentPatch
             ? { environmentPatch: input.updateEnvironmentPatch }
             : {}),
+          ...(input.updateRun ? { run: input.updateRun } : {}),
         };
   return {
     provider: input.provider,
@@ -215,6 +235,7 @@ export function makeProviderMaintenanceCapabilities(input: {
     ...(input.latestVersionSource ? { latestVersionSource: input.latestVersionSource } : {}),
     update,
     install: input.install ?? null,
+    ...(!input.install && input.installBlocker ? { installBlocker: input.installBlocker } : {}),
     ...(input.repair
       ? { repair: input.repair }
       : input.updateAlsoRepairs && update
@@ -298,17 +319,83 @@ export function makeUnixNativeInstaller(input: {
   readonly url: string;
   readonly shell: "bash" | "sh";
   readonly shellArgs?: string;
+  /** The script itself downloads with `wget` when there is no `curl`. */
+  readonly acceptsWget?: boolean;
   readonly lockKey: string;
   readonly environmentPatch?: Readonly<Record<string, string>>;
 }): ProviderMaintenanceCommandDefinition {
-  const command = `curl -fsSL ${input.url} | ${input.shell}${input.shellArgs ? ` ${input.shellArgs}` : ""}`;
+  const { url } = input;
+  const shell = `${input.shell}${input.shellArgs ? ` ${input.shellArgs}` : ""}`;
+  const command = `curl -fsSL ${url} | ${shell}`;
   return {
     executable: "bash",
     args: ["-c", `set -o pipefail; ${command}`],
     lockKey: input.lockKey,
     displayCommand: command,
     ...(input.environmentPatch ? { environmentPatch: input.environmentPatch } : {}),
+    unixScript: {
+      withWget: input.acceptsWget
+        ? {
+            args: [
+              "-c",
+              // Quiet wget says nothing when it fails either.
+              `set -o pipefail; { wget -qO- ${url} || { echo "Couldn't download ${url}. Check your internet connection and try again." >&2; exit 1; }; } | ${shell}`,
+            ],
+            displayCommand: `wget -qO- ${url} | ${shell}`,
+          }
+        : null,
+    },
   };
+}
+
+const hasCommand = (name: string, host: InstallerHost) => isCommandAvailable(name, host);
+
+/** The installer as this computer can run it: through wget where there is no curl. */
+function installerFor(
+  definition: ProviderMaintenanceCommandDefinition,
+  host: InstallerHost,
+): ProviderMaintenanceCommandDefinition {
+  const withWget = definition.unixScript?.withWget;
+  return withWget && !hasCommand("curl", host) && hasCommand("wget", host)
+    ? { ...definition, ...withWget }
+    : definition;
+}
+
+/** The program an installer needs and this computer doesn't have. */
+export function missingInstallerTool(
+  definition: ProviderMaintenanceCommandDefinition,
+  host: InstallerHost,
+): "bash" | "curl" | null {
+  if (!definition.unixScript) return null;
+  if (!hasCommand("bash", host)) return "bash";
+  const canDownload =
+    hasCommand("curl", host) || (definition.unixScript.withWget && hasCommand("wget", host));
+  return canDownload ? null : "curl";
+}
+
+const PACKAGE_INSTALL_COMMANDS = [
+  ["apt-get", "sudo apt install"],
+  ["dnf", "sudo dnf install"],
+  ["pacman", "sudo pacman -S"],
+  ["zypper", "sudo zypper install"],
+] as const;
+
+function missingToolMessage(tool: "bash" | "curl", host: InstallerHost): string {
+  const command = PACKAGE_INSTALL_COMMANDS.find(([manager]) => hasCommand(manager, host))?.[1];
+  return command
+    ? `Needs ${tool} to install. Run ${command} ${tool} in a terminal, then check again.`
+    : `Install ${tool} first, then check again.`;
+}
+
+/** The installer as an action, or what this computer needs before it can run. */
+export function resolveInstaller(
+  definition: ProviderMaintenanceCommandDefinition,
+  host: InstallerHost,
+): Pick<ProviderMaintenanceCapabilities, "install" | "installBlocker"> {
+  const missing = missingInstallerTool(definition, host);
+  return missing
+    ? { install: null, installBlocker: missingToolMessage(missing, host) }
+    : { install: commandActionFrom(installerFor(definition, host)) };
 }
 
 /** A command definition as a runnable action, under `lockKey` when it must share another command's lock. */
@@ -322,6 +409,7 @@ export function commandActionFrom(
     lockKey,
     command: definition.displayCommand ?? [definition.executable, ...definition.args].join(" "),
     ...(definition.environmentPatch ? { environmentPatch: definition.environmentPatch } : {}),
+    ...(definition.run ? { run: definition.run } : {}),
   };
 }
 
@@ -335,7 +423,8 @@ export function installerReinstallAction(
   lockKey: string,
   env: NodeJS.ProcessEnv | undefined,
 ): ProviderMaintenanceCommandAction {
-  const action = commandActionFrom(installer, lockKey);
+  const host = { platform: process.platform, env: env ?? process.env };
+  const action = commandActionFrom(installerFor(installer, host), lockKey);
   const home = env?.HOME;
   return home && home !== process.env.HOME && !action.environmentPatch?.HOME
     ? { ...action, environmentPatch: { ...action.environmentPatch, HOME: home } }
@@ -390,27 +479,35 @@ export function npmGlobalReinstallAction(input: {
  * Prefer a native platform installer, preserving an explicitly configured npm
  * prefix. Everywhere else npm installs, or the vendor's script without npm.
  */
-function resolveDefaultInstallAction(
+function resolveDefaultInstall(
   definition: PackageManagedProviderMaintenanceDefinition,
   options?: ProviderMaintenanceCapabilityResolutionOptions,
-): ProviderMaintenanceCommandAction | null {
+): Pick<ProviderMaintenanceCapabilities, "install" | "installBlocker"> {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? process.platform;
+  const host = { platform, env };
   const nativeInstall = definition.nativeInstall?.[platform];
   // An explicit npm prefix is a user's installation choice.
   const prefix = nonEmptyString(env.NPM_CONFIG_PREFIX);
   if (nativeInstall && !prefix) {
-    return commandActionFrom(nativeInstall);
+    return resolveInstaller(nativeInstall, host);
   }
-  if (!resolveCommandPath("npm", { platform, env })) {
+  if (!hasCommand("npm", host)) {
     const installer = definition.installWithoutNpm?.[platform];
-    const canRun = ["bash", "curl"].every((tool) => resolveCommandPath(tool, { platform, env }));
-    return installer && canRun && !prefix ? commandActionFrom(installer) : null;
+    return installer && !prefix
+      ? resolveInstaller(installer, host)
+      : {
+          install: null,
+          installBlocker:
+            "Needs Node.js to install. Get it from https://nodejs.org, then check again.",
+        };
   }
-  return makeNpmGlobalCommandAction({
-    packageName: definition.npmPackageName,
-    ...(prefix ? { prefix } : {}),
-  });
+  return {
+    install: makeNpmGlobalCommandAction({
+      packageName: definition.npmPackageName,
+      ...(prefix ? { prefix } : {}),
+    }),
+  };
 }
 
 function makeNpmGlobalProviderMaintenanceCapabilities(
@@ -418,6 +515,7 @@ function makeNpmGlobalProviderMaintenanceCapabilities(
   options?: {
     readonly prefix?: string | undefined;
     readonly install?: ProviderMaintenanceCommandAction | null | undefined;
+    readonly installBlocker?: string | undefined;
     /** The CLI was found in npm's global folder, so the update also reinstalls that copy. */
     readonly foundInNpmGlobal?: boolean | undefined;
   },
@@ -434,7 +532,8 @@ function makeNpmGlobalProviderMaintenanceCapabilities(
     updateLockKey: update.lockKey,
     updateDisplayCommand: update.command,
     ...(update.environmentPatch ? { updateEnvironmentPatch: update.environmentPatch } : {}),
-    ...(options?.install ? { install: options.install } : {}),
+    install: options?.install,
+    installBlocker: options?.installBlocker,
     // A missing CLI that npm is about to install is repaired by that same
     // command, prefix included; one found in npm's folder by its update.
     ...(options?.foundInNpmGlobal
@@ -618,7 +717,8 @@ function makeNativeProviderMaintenanceCapabilities(
   if (!definition.nativeUpdate) {
     return null;
   }
-  const update = updateOverride ?? definition.nativeUpdate;
+  const updateDefinition = updateOverride ?? definition.nativeUpdate;
+  const update = installerFor(updateDefinition, { platform, env: env ?? process.env });
   // The copy was found where the vendor's installer puts it, so running that
   // installer again replaces it. The update often runs the CLI itself, which
   // a CLI that cannot start cannot do.
@@ -626,7 +726,7 @@ function makeNativeProviderMaintenanceCapabilities(
   const repair = installer ? installerReinstallAction(installer, update.lockKey, env) : undefined;
   // An update that is the installer goes to the same HOME as the repair.
   const environmentPatch =
-    update === installer ? repair?.environmentPatch : update.environmentPatch;
+    updateDefinition === installer ? repair?.environmentPatch : update.environmentPatch;
 
   return makeProviderMaintenanceCapabilities({
     provider: definition.provider,
@@ -636,6 +736,7 @@ function makeNativeProviderMaintenanceCapabilities(
     updateLockKey: update.lockKey,
     updateDisplayCommand: update.displayCommand,
     ...(environmentPatch ? { updateEnvironmentPatch: environmentPatch } : {}),
+    updateRun: update.run,
     ...(repair ? { repair } : {}),
     advisoryMessage: update.advisoryMessage ?? definition.nativeUpdate.advisoryMessage,
     latestVersionSource: update.latestVersionSource ?? definition.nativeUpdate.latestVersionSource,
@@ -745,7 +846,7 @@ export function resolvePackageManagedProviderMaintenance(
   const platform = options?.platform ?? process.platform;
   if (!binaryPath) {
     return makeNpmGlobalProviderMaintenanceCapabilities(definition, {
-      install: resolveDefaultInstallAction(definition, options),
+      ...resolveDefaultInstall(definition, options),
     });
   }
 
@@ -820,10 +921,10 @@ export function resolvePackageManagedProviderMaintenance(
   // did resolve but matched no known manager falls through here too, and
   // there is nothing to install for it.
   if (!hasPathSeparator(binaryPath)) {
-    return makeNpmGlobalProviderMaintenanceCapabilities(definition, {
-      install:
-        resolvedCommandPath === null ? resolveDefaultInstallAction(definition, options) : null,
-    });
+    return makeNpmGlobalProviderMaintenanceCapabilities(
+      definition,
+      resolvedCommandPath === null ? resolveDefaultInstall(definition, options) : {},
+    );
   }
 
   return makeManualOnlyProviderMaintenanceCapabilities({
@@ -938,6 +1039,9 @@ export function createProviderVersionAdvisory(input: {
       : {}),
     installCommand: capabilities.install?.command ?? null,
     canInstall: capabilities.install !== null,
+    ...(capabilities.install === null && capabilities.installBlocker
+      ? { installBlocker: capabilities.installBlocker }
+      : {}),
     ...(capabilities.repair ? { canRepair: true, repairCommand: capabilities.repair.command } : {}),
     checkedAt: input.checkedAt ?? null,
     message: advisoryMessage,

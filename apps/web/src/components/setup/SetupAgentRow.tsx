@@ -12,8 +12,10 @@ import {
 } from "@threadlines/shared/providerAuthCommands";
 import { Link } from "@tanstack/react-router";
 import { CheckIcon, ExternalLinkIcon, LoaderIcon } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
+import { refreshProviderStatus } from "../../environments/providerStatusRefresh";
+import { LinkifiedText } from "../../lib/linkifiedText";
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -23,7 +25,12 @@ import {
   toProviderSignInFlowView,
 } from "../chat/providerSignIn";
 import { AgentRow, AgentUpdateTag, type AgentRowTone } from "../settings/AgentRow";
-import { agentStatusLine, offAgentAction, type AgentStatus } from "../settings/agentStatus";
+import {
+  agentInstallFailure,
+  agentStatusLine,
+  offAgentAction,
+  type AgentStatus,
+} from "../settings/agentStatus";
 import { ProviderAuthQuestionForm } from "../settings/ProviderAuthQuestionForm";
 import { BrowserRedirectField, ProviderDeviceCode } from "../settings/ProviderConnectFlow";
 import { ProviderDataSharingSetupChoice } from "../settings/ProviderDataSharing";
@@ -34,6 +41,7 @@ import { ProviderUpdatePopover } from "../settings/ProviderUpdatePopover";
 import { useProviderConnectFlow } from "../settings/useProviderConnectFlow";
 import type { ProviderUpdateControls } from "../settings/useProviderUpdateRunner";
 import { Button } from "../ui/button";
+import { failureNotice, toastManager } from "../ui/toast";
 import { hasOpenSetupChoice, type SetupAgent } from "./agentSetup.logic";
 import type { PendingAgentStep } from "./useSetupAgents";
 
@@ -55,8 +63,10 @@ function AgentIcon({ agent, className }: { agent: SetupAgent; className?: string
 }
 
 function agentRowTone(status: AgentStatus): AgentRowTone {
-  if (status.kind === "problem") return "error";
-  if (status.kind === "needsSignIn") return "warning";
+  if (status.kind === "problem" || agentInstallFailure(status)) return "error";
+  if (status.kind === "needsSignIn" || (status.kind === "notInstalled" && status.blocker)) {
+    return "warning";
+  }
   return "none";
 }
 
@@ -64,9 +74,10 @@ function agentRowTone(status: AgentStatus): AgentRowTone {
 export function hasSetupAction(agent: SetupAgent): boolean {
   switch (agent.status.kind) {
     case "off":
-    case "notInstalled":
     case "needsSignIn":
       return true;
+    case "notInstalled":
+      return agent.status.install !== null;
     default:
       return false;
   }
@@ -80,6 +91,31 @@ function OpenInSettingsButton({ agent, label }: { agent: SetupAgent; label: stri
       render={<Link to="/settings/providers" search={{ instance: String(agent.row.instanceId) }} />}
     >
       {label}
+    </Button>
+  );
+}
+
+/** For an agent that needs something installed first: looks again once it is. */
+function CheckAgainButton({ agent }: { readonly agent: SetupAgent }) {
+  const [isChecking, setIsChecking] = useState(false);
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      disabled={isChecking}
+      aria-label={`Check again for ${agent.definition.label}`}
+      onClick={() => {
+        setIsChecking(true);
+        void refreshProviderStatus({ environmentId: null, instanceId: agent.row.instanceId })
+          .catch((error: unknown) => {
+            toastManager.add(
+              failureNotice({ title: `Couldn't check ${agent.definition.label}`, error }),
+            );
+          })
+          .finally(() => setIsChecking(false));
+      }}
+    >
+      {isChecking ? "Checking…" : "Check again"}
     </Button>
   );
 }
@@ -161,7 +197,10 @@ export function SetupAgentRow(props: SetupAgentRowProps) {
     case "notInstalled":
       actions = pendingStep ? (
         <BusyLabel>Starting install…</BusyLabel>
+      ) : status.blocker ? (
+        <CheckAgainButton agent={agent} />
       ) : status.install === null ? (
+        // A server from before it said what is missing.
         <OpenInSettingsButton agent={agent} label="Install guide" />
       ) : status.install.status === "idle" ? (
         installButton
@@ -365,13 +404,17 @@ function SetupAgentRowFrame({
           />
         ) : null
       }
-      status={agentStatusLine({
-        status: agent.status,
-        needs: agent.definition.needs,
-        snapshot: agent.snapshot,
-      })}
+      status={
+        <LinkifiedText
+          text={agentStatusLine({
+            status: agent.status,
+            needs: agent.definition.needs,
+            snapshot: agent.snapshot,
+          })}
+        />
+      }
       // What an agent needs is the one thing to know here, so a phone shows all of it.
-      wrapStatus={agent.status.kind !== "problem"}
+      wrapStatus={agent.status.kind !== "problem" || agentInstallFailure(agent.status) !== null}
       tone={agentRowTone(agent.status)}
       actions={actions}
     >

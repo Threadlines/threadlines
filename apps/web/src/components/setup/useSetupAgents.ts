@@ -138,12 +138,12 @@ export function useSetupAgents(options: {
         !agent ||
         status?.kind === "off" ||
         status?.kind === "checking" ||
-        (status?.kind === "notInstalled" && !status.install)
+        (status?.kind === "notInstalled" && !status.install && !status.blocker)
       ) {
         continue;
       }
       awaitedInstalls.current.delete(kind);
-      if (status?.kind === "notInstalled") startInstall(agent);
+      if (status?.kind === "notInstalled" && status.install) startInstall(agent);
       else setStep([kind], null);
     }
   }, [agents, setStep, startInstall]);

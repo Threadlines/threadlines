@@ -1123,6 +1123,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   }
 
   if (platform === "linux") {
+    // The default launcher needs FUSE 2 (libfuse.so.2), which Ubuntu 24.04 and
+    // later don't install, so opening the file did nothing there. This one
+    // brings its own.
+    buildConfig.toolsets = { appimage: "1.0.3" };
     buildConfig.linux = {
       target: [target],
       executableName: "threadlines",

@@ -8,11 +8,13 @@
  * on PATH first and in the installer's directory second. Everything that
  * runs `opencode` (sessions, the status probe, sign-in, update) resolves it
  * here, at the time it runs: a one-click install must work without
- * restarting Threadlines.
+ * restarting Threadlines. Where the installer can't run (Windows without npm,
+ * a computer without curl), Threadlines puts the same program in the same
+ * folder itself: see OpenCodeDownload.
  *
  * @module provider/opencode/OpenCodeBinary
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import { ProviderDriverKind, type ServerProviderDetection } from "@threadlines/contracts";
@@ -20,26 +22,31 @@ import { resolveCommandPath } from "@threadlines/shared/shell";
 
 import { detectProviderBinary, withKnownCliDirsOnPath } from "../providerDetection.ts";
 import {
+  commandActionFrom,
+  makeUnixNativeInstaller,
+  missingInstallerTool,
   normalizeCommandPath,
   type PackageManagedProviderMaintenanceDefinition,
   type ProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilitiesResolver,
   type ProviderMaintenanceCommandAction,
+  type ProviderMaintenanceCommandDefinition,
   resolvePackageManagedProviderMaintenance,
 } from "../providerMaintenance.ts";
+import { installOpenCodeDownload } from "./OpenCodeDownload.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
 
-function openCodeInstallerBinary(env: NodeJS.ProcessEnv): string | undefined {
+/** Where OpenCode's installer puts the program, there or not. */
+function openCodeInstallerPath(env: NodeJS.ProcessEnv): string | undefined {
   const home = env.HOME ?? env.USERPROFILE;
   if (!home) return undefined;
-  const candidate = join(
-    home,
-    ".opencode",
-    "bin",
-    process.platform === "win32" ? "opencode.exe" : "opencode",
-  );
-  return existsSync(candidate) ? candidate : undefined;
+  return join(home, ".opencode", "bin", process.platform === "win32" ? "opencode.exe" : "opencode");
+}
+
+function openCodeInstallerBinary(env: NodeJS.ProcessEnv): string | undefined {
+  const candidate = openCodeInstallerPath(env);
+  return candidate && existsSync(candidate) ? candidate : undefined;
 }
 
 export function isOpenCodeInstallerCommandPath(commandPath: string): boolean {
@@ -97,13 +104,63 @@ export function openCodeMaintenanceBinaryPath(binaryPath: string, env: NodeJS.Pr
 
 export const OPENCODE_INSTALL_COMMAND = "curl -fsSL https://opencode.ai/v2/install | bash";
 
+const INSTALL_LOCK = "opencode-install";
+const NATIVE_UPDATE_LOCK = "opencode-native";
+
+/** OpenCode's own script. It needs curl for its downloads too. */
+const openCodeScript = (env: NodeJS.ProcessEnv): ProviderMaintenanceCommandDefinition =>
+  makeUnixNativeInstaller({
+    url: "https://opencode.ai/v2/install",
+    shell: "bash",
+    lockKey: INSTALL_LOCK,
+    // The installer writes under HOME, and the binary is looked up under the
+    // instance's HOME; an instance that overrides it installs there too.
+    ...(env.HOME && env.HOME !== process.env.HOME ? { environmentPatch: { HOME: env.HOME } } : {}),
+  });
+
+/**
+ * The installer's copy that `binaryPath` runs, also when that is a link to it
+ * or a copy under another home folder. Undefined for any other install.
+ */
+function installerCopyInUse(binaryPath: string, env: NodeJS.ProcessEnv): string | undefined {
+  const command = resolveOpenCodeBinary(binaryPath, env);
+  try {
+    const real = realpathSync(command);
+    return isOpenCodeInstallerCommandPath(real) ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Where Threadlines' own download goes: over the installer's copy in use, or where it makes the first one. */
+export const openCodeDownloadTarget = (binaryPath: string, env: NodeJS.ProcessEnv) =>
+  installerCopyInUse(binaryPath, env) ?? openCodeInstallerPath(env);
+
+/** Threadlines' own download, for a computer where neither npm nor the script can run. */
+const openCodeDownload = (
+  env: NodeJS.ProcessEnv,
+  binaryPath: string,
+): ProviderMaintenanceCommandDefinition | undefined => {
+  const target = openCodeDownloadTarget(binaryPath, env);
+  return target
+    ? {
+        executable: "threadlines",
+        args: [],
+        lockKey: INSTALL_LOCK,
+        displayCommand: "Install OpenCode (Threadlines downloads it)",
+        run: installOpenCodeDownload({ target, env }),
+      }
+    : undefined;
+};
+
 /**
  * Install: OpenCode's v2 installer on macOS and Linux (the plain
- * `opencode.ai/install` script still ships 1.x); npm `@opencode/cli`
- * elsewhere, since OpenCode publishes no Windows script for v2.
+ * `opencode.ai/install` script still ships 1.x); npm `@opencode/cli` on
+ * Windows, since OpenCode publishes no Windows script for v2; Threadlines'
+ * own download on a computer that can't run those.
  * Update: `opencode upgrade --method curl` for installer installs, run by full
- * path so it works before the shell profile is read; npm and Homebrew for
- * those installs. Homebrew carries OpenCode 2 under two names: core's
+ * path so it works before the shell profile is read, or the download again
+ * where that script can't run; npm and Homebrew for those installs. Homebrew carries OpenCode 2 under two names: core's
  * `opencode` and OpenCode's own `anomalyco/tap/opencode-v2`. The keg the
  * binary links into says which one to upgrade.
  */
@@ -111,44 +168,60 @@ export function openCodeMaintenanceResolver(
   env: NodeJS.ProcessEnv,
   binaryPath: string,
 ): ProviderMaintenanceCapabilitiesResolver {
-  // The installer writes under HOME, and the binary is looked up under the
-  // instance's HOME; an instance that overrides it installs there too.
-  const environmentPatch =
-    env.HOME && env.HOME !== process.env.HOME ? { environmentPatch: { HOME: env.HOME } } : {};
-  const install = {
-    executable: "bash",
-    args: ["-c", OPENCODE_INSTALL_COMMAND],
-    lockKey: "opencode-install",
-    displayCommand: OPENCODE_INSTALL_COMMAND,
-    ...environmentPatch,
-  };
-  const definition: PackageManagedProviderMaintenanceDefinition = {
-    provider: DRIVER_KIND,
-    // OpenCode 2 ships as `@opencode/cli`; `opencode-ai` is the 1.x line.
-    npmPackageName: "@opencode/cli",
-    homebrewFormula: "opencode",
-    nativeInstall: { darwin: install, linux: install },
-    nativeUpdate: {
-      // Only chosen when this path (or what it links to) is the installer's,
-      // so running it by full path updates the binary Threadlines runs.
-      executable: resolveOpenCodeBinary(binaryPath, env),
-      // Without `--method`, `opencode upgrade` can fail to tell how it was
-      // installed; this path is only ever the installer's.
-      args: ["upgrade", "--method", "curl"],
-      lockKey: "opencode-native",
-      isCommandPath: isOpenCodeInstallerCommandPath,
-      ...environmentPatch,
-    },
+  const script = openCodeScript(env);
+  const download = openCodeDownload(env, binaryPath);
+  const definitionFor = (
+    platform: NodeJS.Platform,
+  ): PackageManagedProviderMaintenanceDefinition => {
+    const usesDownload =
+      download !== undefined &&
+      (platform === "win32" || missingInstallerTool(script, { platform, env }) !== null);
+    return {
+      provider: DRIVER_KIND,
+      // OpenCode 2 ships as `@opencode/cli`; `opencode-ai` is the 1.x line.
+      npmPackageName: "@opencode/cli",
+      homebrewFormula: "opencode",
+      ...(platform === "win32"
+        ? {
+            installWithoutNpm: download ? { win32: download } : {},
+            nativeRepair: download ? { win32: download } : {},
+          }
+        : { nativeInstall: { [platform]: usesDownload ? download : script } }),
+      nativeUpdate: {
+        // Only chosen when this path (or what it links to) is the installer's,
+        // so running it by full path updates the binary Threadlines runs.
+        executable: resolveOpenCodeBinary(binaryPath, env),
+        // Without `--method`, `opencode upgrade` can fail to tell how it was
+        // installed; this path is only ever the installer's.
+        args: ["upgrade", "--method", "curl"],
+        lockKey: NATIVE_UPDATE_LOCK,
+        isCommandPath: isOpenCodeInstallerCommandPath,
+        ...(script.environmentPatch ? { environmentPatch: script.environmentPatch } : {}),
+        ...(usesDownload
+          ? {
+              platformUpdateOverrides: {
+                [platform]: {
+                  ...download,
+                  lockKey: NATIVE_UPDATE_LOCK,
+                  displayCommand: "Update OpenCode (Threadlines downloads it)",
+                },
+              },
+            }
+          : {}),
+      },
+    };
   };
   return {
-    resolve: (options) =>
-      resolvePackageManagedProviderMaintenance(
+    resolve: (options) => {
+      const definition = definitionFor(options?.platform ?? process.platform);
+      return resolvePackageManagedProviderMaintenance(
         options?.realCommandPath &&
           normalizeCommandPath(options.realCommandPath).includes("/cellar/opencode-v2/")
           ? { ...definition, homebrewFormula: "anomalyco/tap/opencode-v2" }
           : definition,
         options,
-      ),
+      );
+    },
   };
 }
 
@@ -219,7 +292,8 @@ function shellAction(input: {
  * package, so moving to it swaps the install rather than upgrading it, using
  * the method the regular resolution found for this binary.
  *
- * - OpenCode's installer: the v2 installer replaces the binary in place.
+ * - OpenCode's installer: the v2 installer, or Threadlines' download where
+ *   that can't run, replaces the binary in place.
  * - npm, pnpm, bun: remove `opencode-ai`, then add `@opencode/cli` (npm
  *   refuses to put one over the other's `opencode`).
  * - Homebrew: the tap's `opencode-v2` conflicts with `opencode`, so the 1.x
@@ -230,8 +304,8 @@ function shellAction(input: {
  * The command path must be a link the manager recreates: a path inside the
  * package or keg (or Homebrew's per-formula `opt` link) is deleted by the
  * move. Anything else (Scoop, Chocolatey, a
- * download, a 1.x installer binary on Windows) gets no action, and the status
- * message says how to install OpenCode 2 by hand.
+ * download) gets no action, and the status message says how to install
+ * OpenCode 2 by hand.
  *
  * OpenCode 2 migrates its own database in place on first start and 1.x chats
  * carry over; 1.x still reads the migrated database (checked 2026-10-02).
@@ -257,16 +331,13 @@ export function openCodeOneMigrationCapabilities(
   };
   const action = ((): ProviderMaintenanceCommandAction | null => {
     if (!update) return null;
-    if (update.lockKey === "opencode-native") {
-      return platform === "win32"
-        ? null
-        : shellAction({
-            steps: [OPENCODE_INSTALL_COMMAND],
-            display: OPENCODE_INSTALL_COMMAND,
-            lockKey: update.lockKey,
-            platform,
-            environmentPatch,
-          });
+    if (update.lockKey === NATIVE_UPDATE_LOCK) {
+      return update.run
+        ? update
+        : {
+            ...commandActionFrom(openCodeScript(input.env), update.lockKey),
+            ...(Object.keys(environmentPatch).length > 0 ? { environmentPatch } : {}),
+          };
     }
     if (commandPath.includes("/cellar/") || commandPath.includes("/node_modules/")) return null;
     if (update.lockKey === "homebrew") {

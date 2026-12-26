@@ -20,7 +20,11 @@ import type {
 import { serverProviderCanSignIn } from "@threadlines/shared/providerAuth";
 
 import { getModelPickerProviderAvailability } from "../chat/modelPickerEmptyState";
-import { deriveProviderInstallView, type ProviderInstallView } from "./providerInstall";
+import {
+  deriveProviderInstallView,
+  providerInstallFailureText,
+  type ProviderInstallView,
+} from "./providerInstall";
 import { firstSentenceOf, getProviderSummary } from "./providerStatus";
 
 export type AgentStatus =
@@ -30,7 +34,12 @@ export type AgentStatus =
    * `installed: false` (Codex) or `true` (ACP) before anything was checked.
    */
   | { readonly kind: "checking" }
-  | { readonly kind: "notInstalled"; readonly install: ProviderInstallView | null }
+  | {
+      readonly kind: "notInstalled";
+      readonly install: ProviderInstallView | null;
+      /** What this computer needs before Threadlines can install the agent. */
+      readonly blocker?: string;
+    }
   | { readonly kind: "installing"; readonly install: ProviderInstallView }
   | { readonly kind: "needsSignIn"; readonly canSignIn: boolean }
   | { readonly kind: "ready" }
@@ -73,7 +82,8 @@ export function deriveAgentStatus(input: {
     return { kind: "installing", install };
   }
   if (!snapshot.installed) {
-    return { kind: "notInstalled", install };
+    const blocker = install ? undefined : snapshot.versionAdvisory?.installBlocker;
+    return { kind: "notInstalled", install, ...(blocker ? { blocker } : {}) };
   }
   if (snapshot.runnable === false) {
     // Before sign-in: a CLI that cannot start has no account state to read.
@@ -135,6 +145,17 @@ export function thisComputerLabel(os: ExecutionEnvironmentPlatformOs | null | un
   }
 }
 
+/** Why the agent's last install or reinstall failed, when that is what its row is about. */
+export function agentInstallFailure(status: AgentStatus): string | null {
+  const view =
+    status.kind === "notInstalled"
+      ? status.install
+      : status.kind === "problem"
+        ? status.repair
+        : null;
+  return view ? providerInstallFailureText(view) : null;
+}
+
 /**
  * The plain line under an agent's name for surfaces without account detail
  * (setup). Settings draws richer account lines for ready agents itself.
@@ -145,11 +166,13 @@ export function agentStatusLine(input: {
   readonly snapshot: ServerProvider | undefined;
 }): string {
   const { status, needs, snapshot } = input;
+  const installFailure = agentInstallFailure(status);
+  if (installFailure) return installFailure;
   switch (status.kind) {
     case "checking":
       return needs;
     case "notInstalled":
-      return `Not installed · ${needs}`;
+      return status.blocker ?? `Not installed · ${needs}`;
     case "installing":
       return needs;
     case "needsSignIn":

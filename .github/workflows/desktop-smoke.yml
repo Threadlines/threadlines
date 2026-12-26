@@ -133,11 +133,15 @@ jobs:
         timeout-minutes: 3
         run: |
           command -v xvfb-run >/dev/null || (sudo apt-get update && sudo apt-get install -y xvfb)
+          # Opened the way a person opens it, on a computer without FUSE 2:
+          # Ubuntu 24.04 and later don't install it, and an AppImage that needs
+          # it does nothing there. --appimage-extract-and-run would hide that.
+          ldconfig -p | awk '/libfuse\.so\.2 / {print $NF}' | xargs -r sudo rm -f
           appimage="$(ls release/*.AppImage | head -1)"
           echo "Booting $appimage"
           chmod +x "$appimage"
           export THREADLINES_HOME="$RUNNER_TEMP/threadlines-home"
-          xvfb-run -a "$appimage" --appimage-extract-and-run --no-sandbox > "$RUNNER_TEMP/app.log" 2>&1 &
+          xvfb-run -a "$appimage" --no-sandbox > "$RUNNER_TEMP/app.log" 2>&1 &
           app_pid=$!
 
           cleanup() {
@@ -301,6 +305,15 @@ jobs:
               $proc.WaitForExit(10000) | Out-Null
             }
           }
+
+      # "Start free" on a computer without npm: the real download from npm's
+      # registry, started and replaced on real Windows.
+      - name: Install OpenCode the way Threadlines does without npm
+        timeout-minutes: 10
+        shell: bash
+        env:
+          THREADLINES_LIVE_OPENCODE_DOWNLOAD: "1"
+        run: vp run --no-cache '@threadlines/server#test' src/provider/opencode/OpenCodeDownload.test.ts
 
       - name: Dump app logs on failure
         if: failure()

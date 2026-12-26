@@ -39,8 +39,8 @@ import {
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
 import {
-  commandActionFrom,
   installerReinstallAction,
+  resolveInstaller,
   normalizeCommandPath,
   type ProviderMaintenanceCapabilitiesResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -120,7 +120,10 @@ export function makeAcpProviderMaintenanceResolver<Settings extends AcpProviderS
         return maintenance;
       }
       if (isBareName && !resolves) {
-        return { ...maintenance, install: commandActionFrom(install) };
+        return {
+          ...maintenance,
+          ...resolveInstaller(install, { platform, env: options?.env ?? process.env }),
+        };
       }
       // Found, by name or by a configured path: the installer's own copy is
       // the installer's to put back.
@@ -245,20 +248,23 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           enabled,
           binaryPath: resolveAcpBinaryPath(descriptor, config.binaryPath, processEnv),
         };
-        let maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
+        const resolveStandardMaintenance = resolveProviderMaintenanceCapabilitiesEffect(
           maintenanceResolver,
           { binaryPath: config.binaryPath, env: processEnv },
-        );
+        ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+        let maintenanceCapabilities = yield* resolveStandardMaintenance;
+        // Again with every check: what an install needs (curl, npm) can have
+        // been added since.
         const refreshMaintenance = (options?: { readonly allowNetworkWait?: boolean }) =>
-          descriptor.resolveMaintenance
-            ? descriptor.resolveMaintenance(effectiveConfig, options).pipe(
-                Effect.tap((capabilities) =>
-                  Effect.sync(() => {
-                    maintenanceCapabilities = capabilities;
-                  }),
-                ),
-              )
-            : Effect.void;
+          (
+            descriptor.resolveMaintenance?.(effectiveConfig, options) ?? resolveStandardMaintenance
+          ).pipe(
+            Effect.tap((capabilities) =>
+              Effect.sync(() => {
+                maintenanceCapabilities = capabilities;
+              }),
+            ),
+          );
 
         const serverConfig = yield* ServerConfig;
         const usageLedger = descriptor.usageLedger;
