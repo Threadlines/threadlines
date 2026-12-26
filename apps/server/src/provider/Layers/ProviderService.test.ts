@@ -9,7 +9,6 @@ import type {
   ProviderRuntimeEvent,
   ProviderSendTurnInput,
   ProviderSession,
-  ProviderStartReviewInput,
   ProviderStartReviewResult,
   ProviderTurnStartResult,
   RuntimeThreadGoalSnapshot,
@@ -268,7 +267,7 @@ function makeFakeCodexAdapter(
 
   const startReview = vi.fn(
     (
-      input: ProviderStartReviewInput,
+      input: Parameters<NonNullable<ProviderAdapterShape<ProviderAdapterError>["startReview"]>>[0],
     ): Effect.Effect<ProviderStartReviewResult, ProviderAdapterError> =>
       Effect.succeed({
         threadId: input.threadId,
@@ -2626,6 +2625,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
       const provider = yield* ProviderService;
       const threadId = asThreadId("thread-review-new");
       const modelSelection = createModelSelection(codexInstanceId, "gpt-5.5");
+      const suggestionReady = Effect.succeed(true);
       routing.codex.startSession.mockClear();
       routing.codex.startReview.mockClear();
 
@@ -2636,6 +2636,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
         runtimeMode: "full-access",
         target: { type: "uncommittedChanges" },
         delivery: "inline",
+        suggestionReady,
       });
 
       assert.equal(review.turnId, asTurnId("review-turn-1"));
@@ -2655,6 +2656,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
         runtimeMode: "full-access",
         target: { type: "uncommittedChanges" },
         delivery: "inline",
+        suggestionReady,
       });
     }),
   );

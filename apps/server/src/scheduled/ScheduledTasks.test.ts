@@ -514,6 +514,8 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
         );
         const turnId = TurnId.make("run-turn");
         yield* computer.turnRuns(threadId, turnId);
+        const messageId = scheduledRunMessageId(task.id, run.slotUtc);
+        assert.isFalse(yield* service.nothingToReport(threadId, messageId));
 
         assert.equal(
           yield* service.recordFinish({
@@ -533,13 +535,16 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
           }),
           "recorded",
         );
+        // Known before the turn ends, so nothing is suggested in a thread nobody opens.
+        assert.isTrue(yield* service.nothingToReport(threadId, messageId));
         yield* service.onTurnEnd({
           threadId,
           turnId,
           outcome: "completed",
           error: undefined,
-          pendingMessageId: scheduledRunMessageId(task.id, run.slotUtc),
+          pendingMessageId: messageId,
         });
+        assert.isTrue(yield* service.nothingToReport(threadId, messageId));
 
         const ended = (yield* computer.runs(task.id))[0];
         assert.equal(ended?.status, "nothing_to_report");

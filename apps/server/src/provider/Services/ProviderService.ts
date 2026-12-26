@@ -203,7 +203,10 @@ export interface ProviderServiceShape {
    * Start a native provider review on an active provider session.
    */
   readonly startReview: (
-    input: ProviderStartReviewInput,
+    input: ProviderStartReviewInput & {
+      /** Server-only: suggest a next message after the review if this still holds when it ends. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderStartReviewResult, ProviderServiceError>;
 
   /**

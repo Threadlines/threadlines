@@ -22,6 +22,7 @@ import { claimsServerLineage } from "../orchestration/childThreadDecisions.ts";
 import type { OrchestrationEngineShape } from "../orchestration/Services/OrchestrationEngine.ts";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { ProviderCommandReactorShape } from "../orchestration/Services/ProviderCommandReactor.ts";
+import { waitsForNextMessage } from "../orchestration/turnOrigin.ts";
 import type { ProviderServiceShape } from "./Services/ProviderService.ts";
 
 interface ProviderReviewCoordinatorServices {
@@ -421,6 +422,8 @@ export function startProviderReviewForThread(
         cwd: input.cwd,
         modelSelection: effectiveModelSelection,
         runtimeMode: effectiveRuntimeMode,
+        // The user asked for it, so what it found waits for their word.
+        suggestionReady: waitsForNextMessage(services.projectionSnapshotQuery, input.threadId),
       })
       .pipe(
         Effect.tapError((cause) =>

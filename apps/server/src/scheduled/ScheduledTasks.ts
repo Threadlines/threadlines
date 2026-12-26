@@ -341,6 +341,11 @@ export interface ScheduledTasksShape {
   }) => Effect.Effect<
     "recorded" | "recorded_with_problems" | "not_a_run" | "not_this_turn" | "already_ended"
   >;
+  /**
+   * Whether the run `messageId` started has nothing to report, which its
+   * agent can say before the turn ends. False on a failed read.
+   */
+  readonly nothingToReport: (threadId: ThreadId, messageId: MessageId) => Effect.Effect<boolean>;
   readonly onTurnEnd: ScheduledRunTurnEndsShape["onTurnEnd"];
   // Event tasks ---------------------------------
   /** An event task's addresses: through the relay (once it gave one), and on this computer. */
@@ -2063,6 +2068,10 @@ const make = Effect.gen(function* () {
       return `${providerNotReadySentence(notReady, providerAgentName(provider, instanceId), computer)} ${PROVIDER_NOT_READY_FIX[notReady]}, then run it again.`;
     });
 
+  /** A run that reported a problem has something to report, whatever else it said. */
+  const saysNothingToReport = (finish: ScheduledRunRow["finish"]) =>
+    finish?.nothingToReport === true && (finish.problems?.length ?? 0) === 0;
+
   const endRun = (
     run: ScheduledRunRow,
     end: {
@@ -2076,10 +2085,9 @@ const make = Effect.gen(function* () {
         run.finish !== null && end.turnId !== null && run.finish.turnId === end.turnId
           ? run.finish
           : null;
-      const hasProblems = (finish?.problems?.length ?? 0) > 0;
       const status =
         end.outcome === "completed"
-          ? finish?.nothingToReport === true && !hasProblems
+          ? saysNothingToReport(finish)
             ? "nothing_to_report"
             : "finished"
           : end.outcome === "failed"
@@ -2315,6 +2323,19 @@ const make = Effect.gen(function* () {
           cause: Cause.pretty(cause),
         }),
       ),
+    );
+
+  const nothingToReport: ScheduledTasksShape["nothingToReport"] = (threadId, messageId) =>
+    repo.listRunsByThread(threadId).pipe(
+      Effect.map((runs) =>
+        runs.some(
+          (run) =>
+            run.messageId === messageId &&
+            (run.status === "nothing_to_report" ||
+              (isWorkingRun(run) && saysNothingToReport(run.finish))),
+        ),
+      ),
+      Effect.orElseSucceed(() => false),
     );
 
   const recordFinish: ScheduledTasksShape["recordFinish"] = (input) =>
@@ -2770,6 +2791,7 @@ const make = Effect.gen(function* () {
     respondRequest,
     getTask,
     recordFinish,
+    nothingToReport,
     onTurnEnd,
     webhookAddress,
     rotateWebhookAddress,

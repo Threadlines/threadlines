@@ -288,6 +288,7 @@ describe("ProviderCommandReactor", () => {
     readonly remoteRequestGate?: RemoteRequestGateShape;
     /** Optional scheduled-task warm-up hints stream consumed on reactor start. */
     readonly scheduledWarmUpHints?: Stream.Stream<ScheduledWarmUpHint>;
+    readonly scheduledNothingToReport?: () => boolean;
     /** Outside agents' live grants (their queued messages, their answers). */
     readonly outsideConnections?: OutsideAgentConnectionsShape;
     /** Scheduled tasks' answers for agents. */
@@ -882,11 +883,13 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(
         Layer.mergeAll(
-          input?.scheduledWarmUpHints
+          input?.scheduledWarmUpHints || input?.scheduledNothingToReport
             ? Layer.mock(ScheduledTasks)({
                 changes: Stream.empty,
                 waitingThreadIds: Effect.succeed(new Set<ThreadId>()),
-                upcomingWarmUps: input.scheduledWarmUpHints,
+                upcomingWarmUps: input.scheduledWarmUpHints ?? Stream.empty,
+                nothingToReport: () =>
+                  Effect.sync(() => input.scheduledNothingToReport?.() ?? false),
               })
             : Layer.empty,
           input?.getProviders
@@ -1734,7 +1737,7 @@ describe("ProviderCommandReactor", () => {
     expect(steered.input).not.toContain(role);
   });
 
-  it("passes suggestNextMessage on human follow-up steers, not on automated or plan-mode steers", async () => {
+  it("passes suggestNextMessage on follow-up steers, not on plan-mode steers", async () => {
     const harness = await createHarness();
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -1782,7 +1785,7 @@ describe("ProviderCommandReactor", () => {
     expect(humanSteer.suggestionReady).toBeDefined();
     expect(await Effect.runPromise(humanSteer.suggestionReady!)).toBe(true);
 
-    // 2. Unmarked automated steer -> not eligible for prompt suggestion.
+    // 2. Unmarked automated steer: the reply still waits for the user.
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.follow-up.submit",
@@ -1804,8 +1807,8 @@ describe("ProviderCommandReactor", () => {
       readonly suggestNextMessage?: boolean;
       readonly suggestionReady?: Effect.Effect<boolean>;
     };
-    expect(autoSteer.suggestNextMessage).toBeUndefined();
-    expect(autoSteer.suggestionReady).toBeUndefined();
+    expect(autoSteer.suggestNextMessage).toBe(true);
+    expect(autoSteer.suggestionReady).toBeDefined();
 
     // 3. Switching thread to plan mode disables suggestionReady and subsequent human steers.
     await Effect.runPromise(
@@ -3245,7 +3248,7 @@ describe("ProviderCommandReactor", () => {
     );
 
     // Recurring thread hint starts an early session even when startAgentsWhileTyping is false,
-    // clamps runtimeMode to the thread's safer mode, and sets initialSuggestNextMessage: false.
+    // clamps runtimeMode to the thread's safer mode, and leaves suggestions on for the run's turn.
     await Effect.runPromise(
       Queue.offer(hintsQueue, {
         kind: "thread",
@@ -3262,10 +3265,10 @@ describe("ProviderCommandReactor", () => {
     );
     await waitFor(() => harness.startEarlySession.mock.calls.length === 1);
     expect(harness.startEarlySession.mock.calls[0]?.[0]).toBe(recurringThreadId);
-    expect(harness.startEarlySession.mock.calls[0]?.[1]).toMatchObject({
-      runtimeMode: "auto",
-      initialSuggestNextMessage: false,
-    });
+    expect(harness.startEarlySession.mock.calls[0]?.[1]).toMatchObject({ runtimeMode: "auto" });
+    expect(harness.startEarlySession.mock.calls[0]?.[1]).not.toHaveProperty(
+      "initialSuggestNextMessage",
+    );
 
     // New-thread worktree hint warms the pool only (never a per-cwd standby on project root).
     const newThreadId = ThreadId.make("thread-scheduled-warmup-new-wt");
@@ -10150,7 +10153,7 @@ describe("ProviderCommandReactor", () => {
     expect(harness.sendTurn.mock.calls[3]?.[0]).toMatchObject({
       input: expect.stringContaining(quietNote),
     });
-    // Only a person's messages ask the agent to suggest their next one.
+    // Nothing is suggested while the thread carries an outside agent's work.
     expect(
       harness.sendTurn.mock.calls.map(
         (call) =>
@@ -16028,6 +16031,63 @@ describe("ProviderCommandReactor", () => {
     expect(started).not.toMatchObject({ promptSuggestions: false });
     await waitFor(() => harness.sendTurn.mock.calls.length > 0);
     expect(harness.sendTurn.mock.calls[0]?.[0]).not.toMatchObject({ suggestNextMessage: true });
+  });
+
+  it("suggests the next message after a scheduled run, unless it has nothing to report", async () => {
+    let quiet = false;
+    const harness = await createHarness({ scheduledNothingToReport: () => quiet });
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-scheduled-suggestion");
+    const taskId = ScheduledTaskId.make("task-suggestion");
+    const modelSelection = createModelSelection(
+      ProviderInstanceId.make("antigravity"),
+      "gemini-4-neon",
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-create-scheduled-suggestion"),
+        threadId,
+        projectId: asProjectId("project-1"),
+        title: "Morning review",
+        modelSelection,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        scheduledRun: { taskId, taskName: "Morning review", slotUtc: "2026-01-01T09:00:00.000Z" },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-scheduled-suggestion"),
+        threadId,
+        message: {
+          messageId: asMessageId("message-scheduled-suggestion"),
+          role: "user",
+          text: "Scheduled task: Morning review.",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        scheduledTaskId: taskId,
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    // Agents that agree on suggestions when they start keep them for the whole thread.
+    expect(harness.startSession.mock.calls[0]?.[1]).not.toMatchObject({ promptSuggestions: false });
+    const request = harness.sendTurn.mock.calls[0]![0] as Parameters<
+      ProviderServiceShape["sendTurn"]
+    >[0];
+    expect(request).toMatchObject({ origin: "task", suggestNextMessage: true });
+    expect(await Effect.runPromise(request.suggestionReady!)).toBe(true);
+    quiet = true;
+    expect(await Effect.runPromise(request.suggestionReady!)).toBe(false);
   });
 
   it("never renames the branch of a worktree another thread lent", async () => {
