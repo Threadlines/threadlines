@@ -12,6 +12,7 @@
 import {
   ApprovalRequestId,
   OutsideAgentConnectionId,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationThreadActivity,
   type OutsideAgentRef,
   type ThreadParticipantId,
@@ -23,7 +24,10 @@ import {
   readUnansweredQuestionText,
   unansweredQuestionText,
 } from "@threadlines/shared/questionAnswers";
-import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
+import {
+  isQuestionAnswerMessageId,
+  questionAnswerMessageId,
+} from "@threadlines/shared/queuedFollowUps";
 
 import type { WorkLogEntry } from "./session-logic";
 import { parseUserInputQuestions } from "./sessionShellLogic";
@@ -306,7 +310,11 @@ function foldsQuestion(question: string): boolean {
  * first, so a long one shows the sentence that asks.
  */
 export function foldedQuestion(question: string): string {
-  if (!foldsQuestion(question)) return question;
+  return foldsQuestion(question) ? askingSentence(question) : question;
+}
+
+/** The sentence of a question that asks, or all of it when none ends in a question mark. */
+export function askingSentence(question: string): string {
   const asks = question.split(/(?<=[.!?])\s+|\n+/u).find((sentence) => sentence.endsWith("?"));
   return asks ?? question;
 }
@@ -357,6 +365,18 @@ function sentAnswers(
     : answersInText(asked.questions, text);
 }
 
+/** The reply in the text of a message sent to answer `asked`, or null when it reads otherwise. */
+function sentReply(
+  asked: AskedQuestion,
+  answered: AnsweredQuestion | undefined,
+  text: string,
+): QuestionReply | null {
+  const answers = asked.byMessage ? sentAnswers(asked, answered, text) : null;
+  return answers === null
+    ? null
+    : questionReply(asked.questions, answers, { agentWaited: false, standIn: false });
+}
+
 function repliedMessage(
   message: ChatMessage,
   asked: AskedQuestion,
@@ -364,12 +384,9 @@ function repliedMessage(
 ): ChatMessage {
   const known = repliedMessages.get(message);
   if (known?.asked === asked && known.answered === answered) return known.message;
-  const answers = asked.byMessage ? sentAnswers(asked, answered, message.text) : null;
-  const reply = !asked.byMessage
-    ? chatReplyInstead(asked, answered, message.text)
-    : answers !== null
-      ? questionReply(asked.questions, answers, { agentWaited: false, standIn: false })
-      : null;
+  const reply = asked.byMessage
+    ? sentReply(asked, answered, message.text)
+    : chatReplyInstead(asked, answered, message.text);
   const next = reply === null ? message : { ...message, questionReply: reply };
   repliedMessages.set(message, { asked, answered, message: next });
   return next;
@@ -409,17 +426,10 @@ function standInMessage(
   return message;
 }
 
-/**
- * The thread's messages with the user's answers readable: a message that
- * answers a question carries the question's reply, and an answer no message
- * holds gets one. The same array when the steps hold no question.
- */
-export function withQuestionReplies(
-  messages: ChatMessage[],
-  workEntries: ReadonlyArray<
-    Pick<WorkLogEntry, "question" | "createdAt" | "eventSequence" | "turnId">
-  >,
-): ChatMessage[] {
+type QuestionStep = Pick<WorkLogEntry, "question" | "createdAt" | "eventSequence" | "turnId">;
+
+/** The questions the steps hold and what was answered to them. */
+function questionsIn(workEntries: ReadonlyArray<Pick<QuestionStep, "question">>) {
   const askedByMessageId = new Map<string, AskedQuestion>();
   const answeredByRequestId = new Map<string, AnsweredQuestion>();
   const outsideByRequestId = new Map<string, OutsideAgentRef>();
@@ -433,6 +443,19 @@ export function withQuestionReplies(
       outsideByRequestId.set(question.requestId, question.by);
     }
   }
+  return { askedByMessageId, answeredByRequestId, outsideByRequestId };
+}
+
+/**
+ * The thread's messages with the user's answers readable: a message that
+ * answers a question carries the question's reply, and an answer no message
+ * holds gets one. The same array when the steps hold no question.
+ */
+export function withQuestionReplies(
+  messages: ChatMessage[],
+  workEntries: ReadonlyArray<QuestionStep>,
+): ChatMessage[] {
+  const { askedByMessageId, answeredByRequestId, outsideByRequestId } = questionsIn(workEntries);
   if (askedByMessageId.size === 0) return messages;
   const messageIds = new Set<string>();
   const shown = messages.map((message) => {
@@ -459,6 +482,52 @@ export function withQuestionReplies(
     shown.push(message);
   }
   return shown;
+}
+
+type QueuedAnswer = Pick<OrchestrationQueuedFollowUp, "messageId" | "text">;
+
+/** Kept by queued message and answer, so a step that changes neither keeps the reply. */
+const queuedReplies = new WeakMap<
+  QueuedAnswer,
+  {
+    readonly asked: AskedQuestion;
+    readonly answered: AnsweredQuestion | undefined;
+    readonly reply: QuestionReply | null;
+  }
+>();
+
+const NO_QUEUED_REPLIES: ReadonlyMap<string, QuestionReply> = new Map();
+
+/** The replies in the answers still waiting in the queue, by message id. */
+export function queuedQuestionReplies(
+  queued: ReadonlyArray<QueuedAnswer>,
+  workEntries: ReadonlyArray<Pick<QuestionStep, "question">>,
+): ReadonlyMap<string, QuestionReply> {
+  const answers = queued.filter(({ messageId }) => isQuestionAnswerMessageId(messageId));
+  if (answers.length === 0) return NO_QUEUED_REPLIES;
+  const { askedByMessageId, answeredByRequestId } = questionsIn(workEntries);
+  const replies = new Map<string, QuestionReply>();
+  for (const followUp of answers) {
+    const asked = askedByMessageId.get(followUp.messageId);
+    if (asked === undefined) continue;
+    const answered = answeredByRequestId.get(asked.requestId);
+    const known = queuedReplies.get(followUp);
+    const reply =
+      known?.asked === asked && known.answered === answered
+        ? known.reply
+        : sentReply(asked, answered, followUp.text);
+    queuedReplies.set(followUp, { asked, answered, reply });
+    if (reply !== null) replies.set(followUp.messageId, reply);
+  }
+  return replies;
+}
+
+/** Whether both hold the same replies, so the queue has nothing to draw again. */
+export function sameQueuedReplies(
+  kept: ReadonlyMap<string, QuestionReply>,
+  next: ReadonlyMap<string, QuestionReply>,
+): boolean {
+  return kept.size === next.size && [...next].every(([id, reply]) => kept.get(id) === reply);
 }
 
 const stepsWithoutQuestion = new WeakMap<WorkLogEntry, WorkLogEntry>();

@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   EventId,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
@@ -10,6 +11,8 @@ import {
   type TurnId,
 } from "@threadlines/contracts";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
+import { formatUserInputReply, unansweredQuestionText } from "@threadlines/shared/questionAnswers";
+import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
 import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -1993,6 +1996,90 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       ]);
     } finally {
       updateSettings({ followUpDelivery: "steer" });
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows what you answered in a queued answer, and puts your own words back in the box", async () => {
+    const turnId = "turn-queued-answers" as TurnId;
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-queued-answers" as MessageId,
+      targetText: "queued answers target",
+      sessionStatus: "running",
+      sessionActiveTurnId: turnId,
+    });
+    const answered = (id: string, question: string, answer: string) => {
+      const requestId = ApprovalRequestId.make(id);
+      const questions = [
+        {
+          id: "choice",
+          header: "Choice",
+          question,
+          options: [
+            { label: "Alder", description: "Short." },
+            { label: "Birch", description: "Light." },
+          ],
+          multiSelect: false,
+        },
+      ];
+      const answers = { choice: answer };
+      const step = (kind: string, payload: Record<string, unknown>) => ({
+        id: EventId.make(`${kind}:${id}`),
+        kind,
+        tone: "info" as const,
+        summary: kind,
+        payload: { requestId, ...payload },
+        turnId,
+        createdAt: NOW_ISO,
+      });
+      return {
+        activities: [
+          step("user-input.requested", { questions, responseMode: "message" }),
+          step("user-input.resolved", { answers }),
+        ],
+        followUp: {
+          messageId: questionAnswerMessageId(requestId),
+          text: formatUserInputReply(questions, answers)!,
+          attachments: [],
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          createdAt: NOW_ISO,
+        },
+      };
+    };
+    const picked = answered("request-picked", "Which name should it have?", "Alder");
+    const replied = answered(
+      "request-replied",
+      "Which color should it be?",
+      unansweredQuestionText("replied_in_chat", "Who is it for?"),
+    );
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                activities: [...thread.activities, ...picked.activities, ...replied.activities],
+                queuedFollowUps: [picked.followUp, replied.followUp],
+              }
+            : thread,
+        ),
+      },
+    });
+    const queued = page.getByRole("listitem");
+    try {
+      await expect
+        .element(queued.filter({ hasText: "Alder" }), { timeout: 5_000 })
+        .toMatchTextContent("Alder Which name should it have?");
+      const reply = queued.filter({ hasText: "Who is it for?" });
+      await expect.element(reply).toMatchTextContent("Who is it for? Which color should it be?");
+
+      await reply.getByLabelText("Edit queued message").click({ timeout: 5_000 });
+      // Not the line that tells the agent the question wasn't answered.
+      await waitForComposerText("Which color should it be?\n\nWho is it for?");
+    } finally {
       await mounted.cleanup();
     }
   });

@@ -205,7 +205,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
 import { usePendingUserInputDraft } from "../hooks/usePendingUserInputDraft";
-import { questionReplyText } from "../questionReply";
+import { queuedQuestionReplies, questionReplyText, sameQueuedReplies } from "../questionReply";
 import {
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
@@ -3268,6 +3268,13 @@ export default function ChatView(props: ChatViewProps) {
       timelineWorkEntries,
       derivationThreadKey,
     ],
+  );
+  const queuedReplies = useKept(
+    useMemo(
+      () => queuedQuestionReplies(queuedFollowUps, timelineWorkEntries),
+      [queuedFollowUps, timelineWorkEntries],
+    ),
+    sameQueuedReplies,
   );
   const timelineEntriesRef = useRef(timelineEntries);
   timelineEntriesRef.current = timelineEntries;
@@ -7700,6 +7707,11 @@ export default function ChatView(props: ChatViewProps) {
         .choose(scopeThreadRef(environmentId, threadId), lastTaken.participantId ?? null);
     }
 
+    // An answer comes back in the user's words, without what was only for the agent.
+    const restoredText = (followUp: OrchestrationQueuedFollowUp) => {
+      const reply = queuedReplies.get(followUp.messageId);
+      return reply ? questionReplyText(reply) : followUp.text;
+    };
     const nextPrompt = appendRestoredFollowUpText(
       useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "",
       taken
@@ -7707,7 +7719,7 @@ export default function ChatView(props: ChatViewProps) {
           (followUp) =>
             !(followUp.attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(followUp.text)),
         )
-        .map((followUp) => followUp.text),
+        .map(restoredText),
     );
     setComposerDraftPrompt(
       target,
@@ -11051,6 +11063,7 @@ export default function ChatView(props: ChatViewProps) {
       <ComposerFollowUpQueue
         steering={queuedSteeringMessages}
         queued={visibleQueuedFollowUps}
+        questionReplies={queuedReplies}
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
@@ -11068,6 +11081,7 @@ export default function ChatView(props: ChatViewProps) {
       getQueuedFollowUpSendNowMode,
       isWorking,
       visibleQueuedFollowUps,
+      queuedReplies,
       queuedSteeringMessages,
       sendingQueuedFollowUpIds,
       agentModelLabeler,
