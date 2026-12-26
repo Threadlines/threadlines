@@ -2,6 +2,8 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "composite": true,
+    // Keep some parallelism for cold checks of the larger web project.
+    "checkers": 2,
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "erasableSyntaxOnly": false,
