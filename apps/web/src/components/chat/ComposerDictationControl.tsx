@@ -28,6 +28,7 @@ import { ChevronDownIcon, LoaderCircleIcon, MicIcon, Settings2Icon } from "lucid
 import {
   memo,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -92,12 +93,14 @@ export function useDictationGestures(input: {
   environmentId: EnvironmentId | null | undefined;
   /** Dictation can't run right now (pending approval, blocking question, offline). */
   disabled: boolean;
+  /** Off the page, nothing would show that it records. */
+  micShown: boolean;
   dictation: DictationControl;
   keybindings: ResolvedKeybindingsConfig;
   terminalOpen: boolean;
   modelPickerOpen: boolean;
 }) {
-  const { environmentId, disabled, dictation } = input;
+  const { environmentId, disabled, micShown, dictation } = input;
   const status = useDictationStatus(environmentId);
   const holdToRecord = useSettings((settings) => settings.dictationHoldToRecord);
   const selectedModel: DictationModelId = useSettings((settings) => settings.dictationModel);
@@ -130,7 +133,7 @@ export function useDictationGestures(input: {
   // Until the first status lands there is no way to tell "download needed"
   // from "not connected yet", so the mic waits rather than guessing.
   const statusUnknown = status === undefined;
-  const blocked = disabled || platformUnsupported || statusUnknown;
+  const blocked = disabled || !micShown || platformUnsupported || statusUnknown;
   const modelReady = selectedModelReady(status, selectedModel);
 
   const showHoldHint = () => {
@@ -183,6 +186,20 @@ export function useDictationGestures(input: {
     }
     dictation.stop();
   };
+
+  // Keys still held end the recording when they come up. Nothing else can once the mic is gone.
+  const endUnseenRecording = useEffectEvent(() => {
+    if (!isRecording || holdRef.current?.source === "keyboard") {
+      return;
+    }
+    holdRef.current = null;
+    dictation.stop();
+  });
+  useEffect(() => {
+    if (!micShown) {
+      endUnseenRecording();
+    }
+  }, [micShown]);
 
   const forgetKeyUp = () => {
     const keyUp = keyUpRef.current;

@@ -113,10 +113,12 @@ function useFakeDictation(): DictationControl {
 
 function Harness({
   disabled = false,
+  micShown = true,
   mobile = false,
   keybindings = DEFAULT_RESOLVED_KEYBINDINGS,
 }: {
   disabled?: boolean;
+  micShown?: boolean;
   mobile?: boolean;
   keybindings?: ResolvedKeybindingsConfig;
 }) {
@@ -124,6 +126,7 @@ function Harness({
   const gestures = useDictationGestures({
     environmentId: ENVIRONMENT_ID,
     disabled,
+    micShown,
     dictation,
     keybindings,
     terminalOpen: false,
@@ -478,6 +481,59 @@ describe("ComposerDictationControl", () => {
       } finally {
         updateSettings({ dictationHoldToRecord: true });
       }
+    });
+
+    it("never records with the mic off the page, unless the keys are still held", async () => {
+      function LosesMic() {
+        const [micShown, setMicShown] = useState(true);
+        return (
+          <>
+            <button type="button" onClick={() => setMicShown((shown) => !shown)}>
+              Cover
+            </button>
+            <Harness micShown={micShown} />
+          </>
+        );
+      }
+      installEnvironmentApi(makeStatus("ready"));
+      const cover = page.getByRole("button", { name: "Cover" });
+      const held = await renderInApp(<LosesMic />);
+      await expect
+        .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+        .toBeEnabled();
+      key("keydown", "D");
+      await recording();
+      await cover.click();
+      expect(calls.stop).not.toHaveBeenCalled();
+      now += 1_000;
+      key("keyup", "D");
+      await vi.waitFor(() => expect(calls.stop).toHaveBeenCalledTimes(1));
+      await held.unmount();
+
+      updateSettings({ dictationHoldToRecord: false });
+      try {
+        const toggled = await renderInApp(<LosesMic />);
+        await expect
+          .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+          .toBeEnabled();
+        key("keydown", "D");
+        key("keyup", "D");
+        await recording();
+        await cover.click();
+        await vi.waitFor(() => expect(calls.stop).toHaveBeenCalledTimes(2));
+        await toggled.unmount();
+      } finally {
+        updateSettings({ dictationHoldToRecord: true });
+      }
+
+      calls.start.mockClear();
+      const covered = await renderInApp(<Harness micShown={false} />);
+      await expect
+        .element(page.getByRole("button", { name: "Dictate" }), { timeout: 5_000 })
+        .toBeDisabled();
+      expect(key("keydown", "D").defaultPrevented).toBe(true);
+      expect(calls.start).not.toHaveBeenCalled();
+      await covered.unmount();
     });
 
     it("toggles once through release and press pairs when hold-to-record is off", async () => {

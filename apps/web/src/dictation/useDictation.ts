@@ -12,9 +12,10 @@ import type {
   DictationErrorCode,
   DictationTranscribeResult,
   EnvironmentId,
+  ScopedThreadRef,
 } from "@threadlines/contracts";
 import { DICTATION_MAX_CLIP_MS, DICTATION_SAMPLE_RATE } from "@threadlines/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { readEnvironmentApi } from "../environmentApi";
 import { getClientSettings } from "../hooks/useSettings";
@@ -81,7 +82,10 @@ function concatSamples(chunks: ReadonlyArray<Int16Array>, maxSamples: number): I
 
 export function useDictation(input: {
   readonly environmentId: EnvironmentId | null | undefined;
-  readonly onText: (text: string) => void;
+  /** The chat on screen. Leaving it ends the recording. */
+  readonly chat: ScopedThreadRef;
+  /** `leftChat` is the chat the words belong to once it is no longer on screen. */
+  readonly onText: (text: string, leftChat: ScopedThreadRef | null) => void;
 }): DictationControl {
   const [status, setStatusState] = useState<DictationRecordingStatus>("idle");
   // What start and stop go by. A caller holding one from an earlier render, as a
@@ -100,7 +104,19 @@ export function useDictation(input: {
   // Bumped by every start/stop/cancel so a capture that finishes opening after
   // the user let go is thrown away instead of recording into the next clip.
   const generationRef = useRef(0);
-  const onText = input.onText;
+  /** The chat and computer the current clip belongs to, wherever the user goes meanwhile. */
+  const clipRef = useRef<{ environmentId: EnvironmentId; chat: ScopedThreadRef } | null>(null);
+  /** The chat on screen, or null once the composer is gone. */
+  const openChatRef = useRef<ScopedThreadRef | null>(null);
+  const onTextRef = useRef(input.onText);
+  useLayoutEffect(() => {
+    onTextRef.current = input.onText;
+    openChatRef.current = input.chat;
+    // A new chat can move to another computer, and its draft goes along.
+    if (clipRef.current?.chat.threadId === input.chat.threadId) {
+      clipRef.current.chat = input.chat;
+    }
+  });
 
   const releaseCapture = useCallback(() => {
     generationRef.current += 1;
@@ -126,6 +142,7 @@ export function useDictation(input: {
 
     releaseCapture();
     const generation = generationRef.current;
+    clipRef.current = { environmentId: input.environmentId, chat: input.chat };
     chunksRef.current = [];
     setError(null);
     setElapsedMs(0);
@@ -168,7 +185,7 @@ export function useDictation(input: {
         setElapsedMs(0);
         setError(describeMicrophoneError(cause));
       });
-  }, [input.environmentId, releaseCapture, setStatus]);
+  }, [input.chat, input.environmentId, releaseCapture, setStatus]);
 
   const cancel = useCallback(() => {
     releaseCapture();
@@ -178,7 +195,8 @@ export function useDictation(input: {
   }, [releaseCapture, setStatus]);
 
   const stop = useCallback(() => {
-    if (statusRef.current !== "recording") {
+    const clip = clipRef.current;
+    if (statusRef.current !== "recording" || !clip) {
       return;
     }
     releaseCapture();
@@ -195,7 +213,7 @@ export function useDictation(input: {
       return;
     }
 
-    const api = input.environmentId ? readEnvironmentApi(input.environmentId) : undefined;
+    const api = readEnvironmentApi(clip.environmentId);
     if (!api) {
       setStatus("idle");
       setError("This environment is not connected.");
@@ -220,7 +238,8 @@ export function useDictation(input: {
           setError(NOTHING_HEARD_MESSAGE);
           return;
         }
-        onText(text);
+        const left = openChatRef.current?.threadId !== clip.chat.threadId;
+        onTextRef.current(text, left ? clip.chat : null);
       })
       .catch((cause: unknown) => {
         if (generationRef.current !== generation) {
@@ -229,9 +248,23 @@ export function useDictation(input: {
         setStatus("idle");
         setError(describeDictationErrorCode(readDictationErrorCode(cause)));
       });
-  }, [input.environmentId, onText, releaseCapture, setStatus]);
+  }, [releaseCapture, setStatus]);
 
-  useEffect(() => releaseCapture, [releaseCapture]);
+  const threadId = input.chat.threadId;
+  useEffect(() => {
+    if (clipRef.current?.chat.threadId !== threadId) {
+      stop();
+    }
+  }, [stop, threadId]);
+
+  // Opening a page without this composer, such as a new chat, leaves the chat too.
+  useEffect(
+    () => () => {
+      openChatRef.current = null;
+      stop();
+    },
+    [stop],
+  );
 
   return { status, elapsedMs, error, start, stop, cancel, clearError };
 }

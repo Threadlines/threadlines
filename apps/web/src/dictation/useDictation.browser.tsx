@@ -1,6 +1,12 @@
 import "../index.css";
 
-import { DictationError, EnvironmentId, type EnvironmentApi } from "@threadlines/contracts";
+import {
+  DictationError,
+  EnvironmentId,
+  type EnvironmentApi,
+  type ScopedThreadRef,
+  ThreadId,
+} from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
@@ -13,6 +19,8 @@ import { useDictation } from "./useDictation";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-dictation");
+const CHAT = { environmentId: ENVIRONMENT_ID, threadId: ThreadId.make("thread-spoken-in") };
+const OTHER_CHAT = { environmentId: ENVIRONMENT_ID, threadId: ThreadId.make("thread-next") };
 
 /**
  * The capture is the only browser API the hook cannot exercise for real here:
@@ -30,6 +38,7 @@ const captureHarness = vi.hoisted(() => {
     failNextStart(error: unknown) {
       startRejection = error;
     },
+    isOpen: () => onChunk !== null,
     /** Feeds the hook one chunk worth `durationMs` of 16 kHz audio. */
     emit(durationMs: number) {
       onChunk?.(new Int16Array(Math.round((durationMs / 1_000) * 16_000)));
@@ -75,8 +84,14 @@ function installEnvironmentApi() {
   } as unknown as EnvironmentApi);
 }
 
-function DictationHarness({ onText }: { onText: (text: string) => void }) {
-  const dictation = useDictation({ environmentId: ENVIRONMENT_ID, onText });
+function DictationHarness({
+  onText,
+  chat = CHAT,
+}: {
+  onText: (text: string, leftChat: ScopedThreadRef | null) => void;
+  chat?: ScopedThreadRef;
+}) {
+  const dictation = useDictation({ environmentId: ENVIRONMENT_ID, chat, onText });
   return (
     <div>
       <output data-testid="status">{dictation.status}</output>
@@ -128,7 +143,7 @@ describe("useDictation", () => {
       },
       { timeout: 5_000 },
     );
-    await vi.waitFor(() => expect(onText).toHaveBeenCalledWith("add a dictation button"), {
+    await vi.waitFor(() => expect(onText).toHaveBeenCalledWith("add a dictation button", null), {
       timeout: 5_000,
     });
     await expect.element(page.getByTestId("status"), { timeout: 5_000 }).toMatchTextContent("idle");
@@ -203,5 +218,53 @@ describe("useDictation", () => {
       { timeout: 5_000 },
     );
     await mounted.unmount();
+  });
+
+  it.each([
+    { to: "another chat", inComposer: true },
+    { to: "a page without this composer", inComposer: false },
+  ])(
+    "ends the recording and keeps its words for the chat when the user leaves for $to",
+    async (row) => {
+      transcribe.mockResolvedValue({ text: "for the first chat" });
+      const onText = vi.fn();
+      const mounted = await render(<DictationHarness onText={onText} />);
+
+      await page.getByRole("button", { name: "start" }).click();
+      await expect
+        .element(page.getByTestId("status"), { timeout: 5_000 })
+        .toMatchTextContent("recording");
+      captureHarness.emit(1_000);
+      if (row.inComposer) {
+        await mounted.rerender(<DictationHarness onText={onText} chat={OTHER_CHAT} />);
+      } else {
+        await mounted.unmount();
+      }
+
+      await vi.waitFor(() => expect(onText).toHaveBeenCalledWith("for the first chat", CHAT), {
+        timeout: 5_000,
+      });
+      expect(captureHarness.isOpen()).toBe(false);
+      await mounted.unmount();
+    },
+  );
+
+  it("keeps the words with a new chat that moved to another computer before the user left", async () => {
+    transcribe.mockResolvedValue({ text: "for the moved chat" });
+    const onText = vi.fn();
+    const mounted = await render(<DictationHarness onText={onText} />);
+    const moved = { ...CHAT, environmentId: EnvironmentId.make("environment-next") };
+
+    await page.getByRole("button", { name: "start" }).click();
+    await expect
+      .element(page.getByTestId("status"), { timeout: 5_000 })
+      .toMatchTextContent("recording");
+    captureHarness.emit(1_000);
+    await mounted.rerender(<DictationHarness onText={onText} chat={moved} />);
+    await mounted.unmount();
+
+    await vi.waitFor(() => expect(onText).toHaveBeenCalledWith("for the moved chat", moved), {
+      timeout: 5_000,
+    });
   });
 });

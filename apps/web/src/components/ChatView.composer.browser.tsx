@@ -1,5 +1,6 @@
 import {
   ChildRequestId,
+  type DictationStatus,
   EventId,
   ORCHESTRATION_WS_METHODS,
   MessageId,
@@ -27,6 +28,7 @@ import {
 import { PROMPT_STASH_STORAGE_KEY, usePromptStashStore } from "../promptStashStore";
 import { useRoomRecipientStore } from "../rooms";
 import { pictureDragProps } from "../lib/pictureDrag";
+import { updateClientSettingsAndPersist } from "../hooks/useSettings";
 import { isMacPlatform } from "../lib/utils";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { chooseTheme, readThemeState } from "../theme/themeStore";
@@ -89,6 +91,21 @@ vi.mock("../lib/gitStatusState", () => ({
   refreshGitStatus: () => Promise.resolve(null),
   refreshLocalGitStatus: () => Promise.resolve(null),
   resetGitStatusStateForTests: () => undefined,
+}));
+
+/** Headless Chromium has no microphone, so this hands dictation the sound itself. */
+const microphone = vi.hoisted(() => ({
+  hear: null as ((samples: Int16Array) => void) | null,
+}));
+
+vi.mock("../realtimeAudio", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../realtimeAudio")>()),
+  RealtimeMicCapture: {
+    start: async (listener: (samples: Int16Array) => void) => {
+      microphone.hear = listener;
+      return { setEnabled: () => undefined, stop: () => undefined };
+    },
+  },
 }));
 
 /** Opens the settings under the composer's model button (effort, mode, access). */
@@ -2865,6 +2882,76 @@ describe("ChatView (full app): composer", () => {
     } finally {
       fetchSpy.mockRestore();
       await clearAttachmentBlobsForTest();
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { opened: "another chat", holds: "second chat" },
+    { opened: "a new chat", holds: "" },
+  ])("puts dictated words in the chat they were spoken in after $opened opens", async (next) => {
+    const otherThreadId = "thread-dictation-other" as ThreadId;
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "first chat");
+    useComposerDraftStore
+      .getState()
+      .setPrompt({ ...THREAD_REF, threadId: otherThreadId }, "second chat");
+    await updateClientSettingsAndPersist({ dictationHoldToRecord: false });
+    let answer = (_text: string) => {};
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-dictation" as MessageId,
+          targetText: "dictation",
+        }),
+        otherThreadId,
+      ),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.dictationTranscribe
+          ? new Promise((resolve) => {
+              answer = (text) => resolve({ text });
+            })
+          : undefined,
+    });
+    const shown = () =>
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.textContent;
+
+    try {
+      await waitForComposerText("first chat");
+      const model = { bytesDownloaded: 0, bytesTotal: 1, error: null };
+      const speechReady: DictationStatus = {
+        runtime: { ...model, supported: true, state: "ready" },
+        models: [
+          { ...model, id: "parakeet", state: "ready" },
+          { ...model, id: "moonshine", state: "missing" },
+        ],
+        engine: "idle",
+        loadedModel: null,
+        modelsDir: "/models",
+      };
+      rpcHarness.emitStreamValue(WS_METHODS.dictationSubscribeStatus, speechReady);
+      await page.getByRole("button", { name: "Dictate" }).click();
+      await expect
+        .element(page.getByRole("button", { name: "Stop recording" }), { timeout: 5_000 })
+        .toBeVisible();
+      microphone.hear?.(new Int16Array(16_000));
+
+      if (next.holds) {
+        await mounted.router.navigate({ to: serverThreadPath(otherThreadId) });
+      } else {
+        await page.getByTestId("new-thread-button").click();
+      }
+      await expect.poll(shown).toBe(next.holds);
+      await vi.waitFor(() =>
+        expect(wsRequests.some(({ _tag }) => _tag === WS_METHODS.dictationTranscribe)).toBe(true),
+      );
+      answer("and more");
+
+      const firstDraft = () =>
+        useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt;
+      await expect.poll(firstDraft).toBe("first chat and more");
+      expect(shown()).toBe(next.holds);
+    } finally {
       await mounted.cleanup();
     }
   });
