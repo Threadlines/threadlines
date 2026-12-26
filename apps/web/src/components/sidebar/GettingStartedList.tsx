@@ -8,7 +8,7 @@
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import type { GettingStartedStep } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { CheckIcon, CircleIcon, XIcon } from "lucide-react";
+import { CheckIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -78,6 +78,7 @@ export function GettingStartedList({
           : true),
   );
   const isComplete = record !== null && steps.every((step) => record.done.includes(step));
+  const nextStep = steps.find((step) => !record?.done.includes(step));
   // The last tick stays on screen until the app closes; it isn't pulled away.
   const [wasOpen, setWasOpen] = useState(false);
   if (record !== null && loaded && !isComplete && !wasOpen) setWasOpen(true);
@@ -144,20 +145,23 @@ export function GettingStartedList({
       <ul>
         {steps.map((step) => {
           const isDone = record.done.includes(step);
-          const Icon = isDone ? CheckIcon : CircleIcon;
           const row = (
             <>
-              <Icon
-                aria-hidden="true"
-                className={cn("size-3.5 shrink-0", !isDone && "opacity-60")}
-              />
+              <StepNode state={isDone ? "done" : step === nextStep ? "next" : "later"} />
               <span className="min-w-0 flex-1 truncate">{STEP_LABEL[step]}</span>
             </>
           );
           const rowClassName =
             "flex h-7 w-full items-center gap-2 px-3 text-left text-xs pointer-coarse:h-11";
           return (
-            <li key={step}>
+            <li
+              key={step}
+              // The thread from this step's node to the next one's.
+              className={cn(
+                "relative not-last:after:pointer-events-none not-last:after:absolute not-last:after:top-[calc(50%+9px)] not-last:after:left-[19px] not-last:after:h-[calc(100%-18px)] not-last:after:w-px",
+                isDone ? "after:bg-primary-graph/60" : "after:bg-muted-foreground/30",
+              )}
+            >
               {isDone ? (
                 <span className={cn(rowClassName, "text-muted-foreground")}>
                   {row}
@@ -180,6 +184,23 @@ export function GettingStartedList({
         })}
       </ul>
     </section>
+  );
+}
+
+/** A step's node on the list's thread: walked, the one to take now, or still ahead. */
+function StepNode({ state }: { readonly state: "done" | "next" | "later" }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "flex size-3.5 shrink-0 items-center justify-center rounded-full",
+        state === "done" && "bg-primary-graph/20 text-primary-readable",
+        state === "next" && "border-[1.5px] border-primary-graph",
+        state === "later" && "border border-muted-foreground/45",
+      )}
+    >
+      {state === "done" ? <CheckIcon className="size-2.5" strokeWidth={3} /> : null}
+    </span>
   );
 }
 

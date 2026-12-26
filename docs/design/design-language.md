@@ -45,6 +45,7 @@ Applies to the app (web, desktop, phone view). Check both light and dark modes b
 - Sign-in, error, and connection screens keep a centered floating card.
 - Vendor plugin/app artwork may carry its own tile; our fallback glyphs stay plain.
 - Pull Request label pills are an approved exception to the "no pills" rule.
+- The start screen draws each agent's thread in that agent's own color (`AgentThreads`, `--provider-*`), and only while the agent is ready. The threads draw once and then hold still.
 
 ## Marketing site and sign-in pages
 

@@ -24,6 +24,7 @@ import {
   fallbackNewThreadInstanceId,
   fallbackNewThreadModelSelection,
   moveEmptyDraftsOutOfWorktree,
+  offeredModelSelection,
   placeDraftFromSettings,
   readComputerConfig,
   resolveNewThreadDefaults,
@@ -37,7 +38,7 @@ function provider(input: {
   driver: string;
   instanceId: ProviderInstanceId;
   enabled?: boolean;
-  models?: ReadonlyArray<{ slug: string; name: string }>;
+  models?: ReadonlyArray<{ slug: string; name: string; isDefault?: boolean }>;
 }): ServerProvider {
   return {
     instanceId: input.instanceId,
@@ -174,6 +175,27 @@ describe("fallbackNewThreadModelSelection", () => {
     const offline = { instanceId: CODEX, model: DEFAULT_MODEL };
     expect(fallbackNewThreadModelSelection({ settings, providers: [] })).toEqual(offline);
     expect(fallbackNewThreadModelSelection(null)).toEqual(offline);
+  });
+});
+
+describe("offeredModelSelection", () => {
+  it("moves a pick to its agent's default model once its own isn't offered", () => {
+    const config = {
+      settings: DEFAULT_SERVER_SETTINGS,
+      providers: [
+        provider({
+          driver: "claudeAgent",
+          instanceId: CLAUDE,
+          models: [
+            { slug: "claude-haiku-5-5", name: "Haiku 5.5" },
+            { slug: "claude-opus-5-5", name: "Opus 5.5", isDefault: true },
+          ],
+        }),
+      ],
+    };
+    const haiku = { instanceId: CLAUDE, model: "claude-haiku-5-5" };
+    expect(offeredModelSelection(config, haiku)).toEqual(haiku);
+    expect(offeredModelSelection(config, { ...haiku, model: "claude-gone" })).toEqual(opus);
   });
 });
 

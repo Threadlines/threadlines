@@ -141,6 +141,8 @@ export function AgentRow({
                 aria-hidden
                 className={cn(
                   "size-1.5 shrink-0 rounded-full",
+                  // Beside the first line of a status that wraps.
+                  wrapStatus && "mt-1.5",
                   tone === "warning" ? "bg-warning" : "bg-destructive",
                 )}
               />

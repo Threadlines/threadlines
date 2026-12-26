@@ -9,7 +9,7 @@ import {
   type ThreadId,
 } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
-import { createModelSelection } from "@threadlines/shared/model";
+import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import { page, userEvent } from "vite-plus/test/browser";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -34,6 +34,7 @@ import {
   DEFAULT_VIEWPORT,
   createDraftOnlySnapshot,
   createSnapshotForTargetUser,
+  findComposerProviderModelPicker,
   waitForThreadDetailSubscription,
   composerDraftFor,
   draftIdFromPath,
@@ -366,13 +367,30 @@ describe("ChatView (full app): new threads and drafts", () => {
               ...codex,
               driver: ProviderDriverKind.make("claudeAgent"),
               instanceId: ProviderInstanceId.make("claudeAgent"),
+              models: [
+                {
+                  slug: "claude-test-model",
+                  name: "Test model",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
             },
           ],
         };
       },
     });
-    await page.getByRole("combobox", { name: "Agent" }).click();
-    await page.getByRole("option", { name: "Claude" }).click();
+    await vi.waitFor(() => {
+      const picker = findComposerProviderModelPicker();
+      expect(picker).not.toBeNull();
+      picker!.click();
+    });
+    await vi.waitFor(() => {
+      const tab = document.querySelector<HTMLElement>('[data-model-picker-tab="claudeAgent"]');
+      expect(tab).not.toBeNull();
+      tab!.click();
+    });
+    await page.getByRole("option", { name: "Test model" }).click();
     await page.getByRole("textbox", { name: "Your first message" }).fill("Fix the login page");
     await userEvent.keyboard("{Enter}");
 
@@ -382,7 +400,7 @@ describe("ChatView (full app): new threads and drafts", () => {
       expect(turns()).toMatchObject([
         {
           message: { text: "Fix the login page" },
-          modelSelection: { instanceId: "claudeAgent" },
+          modelSelection: { instanceId: "claudeAgent", model: "claude-test-model" },
           bootstrap: { createThread: { projectId: PROJECT_ID } },
         },
       ]),

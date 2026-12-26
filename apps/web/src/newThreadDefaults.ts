@@ -276,18 +276,39 @@ export function fallbackNewThreadModelSelection(config: ComputerConfig | null): 
   return defaultModelSelectionFor(config, fallbackNewThreadInstanceId(config.providers));
 }
 
+/** The model the composer runs for a pick: it, or the agent's default when it isn't offered. */
+function resolveModel(
+  config: ComputerConfig,
+  instanceId: ProviderInstanceId,
+  picked: string | null,
+): string | null {
+  return resolveAppModelSelectionForInstance(
+    instanceId,
+    { ...config.settings, ...getClientSettings() },
+    config.providers,
+    picked,
+  );
+}
+
 /** An agent at its default model. */
 export function defaultModelSelectionFor(
   config: ComputerConfig,
   instanceId: ProviderInstanceId,
 ): ModelSelection {
-  const model = resolveAppModelSelectionForInstance(
-    instanceId,
-    { ...config.settings, ...getClientSettings() },
-    config.providers,
-    null,
-  );
-  return { instanceId, model: model ?? DEFAULT_MODEL };
+  return { instanceId, model: resolveModel(config, instanceId, null) ?? DEFAULT_MODEL };
+}
+
+/**
+ * A saved selection as a thread would run it. Its agent may have stopped
+ * offering the model since, and a screen that shows the pick must not name
+ * one model and start another.
+ */
+export function offeredModelSelection(
+  config: ComputerConfig,
+  selection: ModelSelection,
+): ModelSelection {
+  const model = resolveModel(config, selection.instanceId, selection.model);
+  return model === null || model === selection.model ? selection : { ...selection, model };
 }
 
 /** The model last picked on this device, if any. */
