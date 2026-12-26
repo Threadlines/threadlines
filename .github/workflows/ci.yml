@@ -233,7 +233,7 @@ jobs:
       # One failing shard still lets the others report their own failures.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -358,7 +358,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -391,7 +391,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./apps/web/node_modules/.bin/playwright install chromium
+          ./apps/web/node_modules/.bin/playwright install --only-shell chromium
           probe_chromium() {
             node --input-type=module -e '
               import { chromium } from "./apps/web/node_modules/playwright/index.mjs";

@@ -7,17 +7,11 @@ import { fileURLToPath } from "node:url";
 export const REQUIRED_CI_CHECKS = [
   "Checks and Build",
   "Unit Test",
-  "Server Test (1/5)",
-  "Server Test (2/5)",
-  "Server Test (3/5)",
-  "Server Test (4/5)",
-  "Server Test (5/5)",
+  ...Array.from({ length: 11 }, (_, i) => `Server Test (${i + 1}/11)`),
   "Windows Test (desktop)",
   "Windows Test (packages)",
   "Windows Test (git)",
-  "Browser Test (1/3)",
-  "Browser Test (2/3)",
-  "Browser Test (3/3)",
+  ...Array.from({ length: 8 }, (_, i) => `Browser Test (${i + 1}/8)`),
   "Release Smoke",
 ];
 
