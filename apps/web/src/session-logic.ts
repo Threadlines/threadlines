@@ -5700,14 +5700,17 @@ function pushChangedFile(target: string[], seen: Set<string>, value: unknown) {
   target.push(normalized);
 }
 
+/** Plenty for one step, while a payload that lists a whole folder stays cheap. */
+const MAX_CHANGED_FILES = 200;
+
 function collectChangedFiles(value: unknown, target: string[], seen: Set<string>, depth: number) {
-  if (depth > 4 || target.length >= 12) {
+  if (depth > 4 || target.length >= MAX_CHANGED_FILES) {
     return;
   }
   if (Array.isArray(value)) {
     for (const entry of value) {
       collectChangedFiles(entry, target, seen, depth + 1);
-      if (target.length >= 12) {
+      if (target.length >= MAX_CHANGED_FILES) {
         return;
       }
     }
@@ -5745,7 +5748,7 @@ function collectChangedFiles(value: unknown, target: string[], seen: Set<string>
       continue;
     }
     collectChangedFiles(record[nestedKey], target, seen, depth + 1);
-    if (target.length >= 12) {
+    if (target.length >= MAX_CHANGED_FILES) {
       return;
     }
   }
@@ -5814,7 +5817,7 @@ function extractChangedFileStats(payload: Record<string, unknown> | null): FileC
     }
     seenPaths.add(stat.path);
     stats.push(stat);
-    if (stats.length >= 12) {
+    if (stats.length >= MAX_CHANGED_FILES) {
       break;
     }
   }

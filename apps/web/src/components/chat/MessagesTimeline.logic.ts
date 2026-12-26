@@ -62,10 +62,15 @@ import {
 import { checkKindsOfKey } from "./shellCommands";
 import { NO_LIVE_AGENT_TRACKER_KEYS, type LiveAgentTrackerKeys } from "./agentsPanel.logic";
 import {
-  foldsAsProgressNote,
-  sameProgressNotesView,
-  type ProgressNotesView,
-} from "./progressNotes";
+  feedTailEntries,
+  placeFeeds,
+  type FeedGroup,
+  type FeedRowData,
+  type FeedTail,
+  type FeedUpdateRowData,
+} from "./feed";
+import { sameFeedView, type FeedView } from "./feedView";
+import { isAgentRow, isAnswerPanel, rowTurnId, startsExchange } from "./timelineRowKinds";
 import type { LiveCommandOutput } from "./backgroundRunOutput";
 import {
   deriveTimelineRowsShared,
@@ -139,33 +144,6 @@ export interface TimelineRowPlacement {
 
 const UNPLACED: TimelineRowPlacement = { padTop: false };
 
-/**
- * The user writing starts an exchange. A message one room agent wrote to
- * another (a hand-off, its reply) happens inside the exchange: it neither
- * splits the turn that wrote it nor ends the user's exchange. A message from
- * another thread (child threads: a parent's request, a child's answer) or
- * from an agent outside Threadlines starts a turn of its own, so it starts an
- * exchange the way the user's would, unless it was steered into the turn
- * already running (isTurnAside).
- */
-const startsExchange = (
-  message: Pick<
-    ChatMessage,
-    | "role"
-    | "fromAgent"
-    | "fromThread"
-    | "fromOutside"
-    | "turnId"
-    | "sideTurnId"
-    | "requestKind"
-    | "requestOutcome"
-  >,
-) =>
-  isUserWrittenMessage(message) ||
-  (message.role === "user" &&
-    (message.fromThread !== undefined || message.fromOutside !== undefined) &&
-    !isTurnAside(message));
-
 export type TimelineWorkEntry = Extract<
   MessagesTimelineRow,
   { kind: "work" }
@@ -210,6 +188,10 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         /** The agent has written since this stretch, or its exchange is over:
          *  the stretch reads as one line that opens into its steps. */
         folded: boolean;
+        /** Set on the steps of the update a Feed's agent is on. */
+        feedTail?: FeedTail | undefined;
+        /** Steps a Feed never takes out of the chat, so none of them folds. */
+        kept?: boolean | undefined;
       }
     | {
         kind: "message";
@@ -234,19 +216,22 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         /** Your side question, with its link or note in the next row: that row
          *  takes most of the gap under the bubble. */
         noteBelow?: boolean | undefined;
+        /** A line above it: another update of its Feed ends there. */
+        divided?: boolean | undefined;
+        /** Its Feed says what the turn changed and how its checks went, so the
+         *  footer does not. */
+        underFeed?: boolean | undefined;
       }
-    | {
-        /** The notes a stretch's agent has written past, above its steps
-         *  (foldProgressNotes). Open, they follow it in their places. */
-        kind: "progress";
+    | ({
+        kind: "feed";
         id: string;
         createdAt: string;
-        turnId: TurnId | null;
-        participantId: ThreadParticipantId | null;
-        /** The notes it holds, oldest first. */
-        noteIds: ReadonlyArray<MessageId>;
-        open: boolean;
-      }
+      } & FeedRowData)
+    | ({
+        kind: "feed-update";
+        id: string;
+        createdAt: string;
+      } & FeedUpdateRowData)
     | {
         kind: "proposed-plan";
         id: string;
@@ -557,7 +542,8 @@ export const deriveRememberedMessagesTimelineRows = threadMemoOfInput(
   (input: Parameters<typeof deriveMessagesTimelineRows>[0]) => deriveMessagesTimelineRows(input),
   {
     roomAgentNames: (left, right) => shallow(left, right),
-    progressNotes: sameProgressNotesView,
+    feed: sameFeedView,
+    incompleteTurnIds: (left, right) => shallow(left, right),
   },
 );
 
@@ -600,8 +586,10 @@ type TimelineRowsInput = {
   roomAgentNames?: RoomAgentNames | null | undefined;
   /** Notes agents suggested in this thread, still waiting for the user. */
   noteSuggestions?: ReadonlyArray<ProjectNoteSuggestion> | undefined;
-  /** How progress notes fold; absent when every note stays in the chat. */
-  progressNotes?: ProgressNotesView | null | undefined;
+  /** How the chat's Feeds stand; absent when every update stays in the chat. */
+  feed?: FeedView | null | undefined;
+  /** Turns whose older steps are not here yet. */
+  incompleteTurnIds?: ReadonlySet<TurnId> | undefined;
 };
 
 interface CompletedPrefix {
@@ -650,7 +638,8 @@ function samePrefix(prefix: CompletedPrefix, input: TimelineRowsInput, userIndex
     prefix.userIndex !== userIndex ||
     prior.activeTurnId !== input.activeTurnId ||
     prior.workingParticipantId !== input.workingParticipantId ||
-    !sameProgressNotesView(prior.progressNotes, input.progressNotes) ||
+    !sameFeedView(prior.feed, input.feed) ||
+    !shallow(prior.incompleteTurnIds, input.incompleteTurnIds) ||
     !shallow(
       prior.turnDiffSummaryByAssistantMessageId,
       input.turnDiffSummaryByAssistantMessageId,
@@ -812,6 +801,7 @@ function deriveRows(
   const visibleTimelineEntries = settleTurnsAboveResponse(
     deriveVisibleTimelineEntries(input),
     input.isWorking ? (input.activeTurnId ?? null) : null,
+    { inPlace: input.feed != null },
   );
   const sidePlans =
     (input.sideAnswers?.length ?? 0) === 0
@@ -1078,11 +1068,13 @@ function deriveRows(
     input.isWorking || liveAgentCount > 0
       ? takeLiveAgentTrackers(settledRows, input.liveAgentTrackerKeys ?? NO_LIVE_AGENT_TRACKER_KEYS)
       : { rows: settledRows, tracker: NO_TAKEN_TRACKER };
+  let waits = false;
   if (input.isWorking) {
     // The working row is the turn's one fixed anchor: it renders for the whole
     // turn, whatever the tail is, so the live node, the timer, and the agent
     // tracker never teleport between homes. Its word is the step running now.
     const anchor = resolveLiveAnchor(nextRows, visibleTimelineEntries, input, sidePlans);
+    waits = WAITS_FOR_SOMEONE_RE.test(anchor.label);
     rows.push({
       ...UNPLACED,
       kind: "working",
@@ -1153,38 +1145,18 @@ function deriveRows(
     input.noteSuggestions ?? [],
   );
   return placeRows(
-    input.progressNotes ? foldProgressNotes(placed, input.progressNotes) : placed,
+    input.feed
+      ? placeFeeds(placed, input.feed, {
+          isWorking: input.isWorking,
+          waits,
+          sideAnswers: input.sideAnswers ?? [],
+          incompleteTurnIds: input.incompleteTurnIds,
+          workingParticipantId: input.workingParticipantId ?? null,
+        })
+      : placed,
     input.isWorking,
     input.workingParticipantId ?? null,
   );
-}
-
-/** The turn a row shows, for placing what belongs after it; null when it names none. */
-function rowTurnId(row: MessagesTimelineRow): TurnId | null {
-  switch (row.kind) {
-    case "message":
-      return row.message.turnId ?? null;
-    case "work":
-      return row.groupedEntries.find((entry) => entry.turnId != null)?.turnId ?? null;
-    case "proposed-plan":
-      return row.proposedPlan.turnId ?? null;
-    case "subagent-result":
-      return row.result.turnId ?? null;
-    case "workflow-run":
-      return row.run.turnId;
-    case "mcp-app":
-      return row.app.turnId;
-    case "page":
-      return row.page.turnId;
-    case "command-request":
-      return row.request.turnId;
-    case "note-suggestion":
-      return row.suggestion.turnId;
-    case "progress":
-      return row.turnId;
-    default:
-      return null;
-  }
 }
 
 /**
@@ -1285,6 +1257,9 @@ function takeLiveAgentTrackers(
 
 const NO_OPENED_SIDE_TURNS: ReadonlyMap<SideTurnId, boolean> = new Map();
 
+/** The working row says it stopped for you, or for another agent. */
+const WAITS_FOR_SOMEONE_RE = /(?:^W| is w)aiting for (?!model$)/;
+
 /** How long a stretch of work took: its first step's start to its last
  *  finished step's end. Null while nothing in it has finished. */
 export function stretchDurationMs(entries: ReadonlyArray<WorkLogEntry>): number | null {
@@ -1344,213 +1319,7 @@ function foldFinishedStretches(
   return folded;
 }
 
-type WorkRow = Extract<MessagesTimelineRow, { kind: "work" }>;
-
-/**
- * Folds the notes an agent has written past under one Progress row at the top
- * of its stretch. The last message of a stretch always stays: the newest note
- * while the agent works, its answer once it is done, or what it last said if
- * it stopped without one. So a turn ending folds nothing, and neither does an
- * answer turning out to be one. Your message ends a stretch, which keeps the
- * reply you wrote back to above it, and so does a step that waited for you.
- *
- * With the notes gone, the steps on either side of them read as one line.
- * Opening the row puts the notes back between their steps.
- */
-function foldProgressNotes(
-  rows: MessagesTimelineRow[],
-  view: ProgressNotesView,
-): MessagesTimelineRow[] {
-  interface Stretch {
-    first: number;
-    readonly notes: number[];
-    readonly turnId: TurnId | null;
-    readonly participantId: ThreadParticipantId | null;
-  }
-  const byFirstRow = new Map<number, Stretch>();
-  let stretch: Stretch | null = null;
-  const close = () => {
-    if (stretch !== null && stretch.notes.length > 0) {
-      stretch.notes.reverse();
-      byFirstRow.set(stretch.first, stretch);
-    }
-    stretch = null;
-  };
-  // Back from the end, so each stretch is met at its last message.
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index]!;
-    if (isSideRow(row)) continue;
-    if (row.kind === "fork-context" || row.kind === "moved-in") {
-      close();
-      continue;
-    }
-    if (row.kind === "work" && row.groupedEntries.some(waitedForReader)) {
-      close();
-      continue;
-    }
-    const open = stretch as Stretch | null;
-    if (row.kind !== "message") {
-      if (open !== null && (isAgentRow(row) || isAnswerPanel(row))) {
-        const turnId = rowTurnId(row);
-        if (turnId === null || open.turnId === null || turnId === open.turnId) open.first = index;
-      }
-      continue;
-    }
-    const { message } = row;
-    if (message.role !== "assistant") {
-      if (startsExchange(message) || message.fromAgent !== undefined) close();
-      continue;
-    }
-    // One with no words yet has not arrived, nor has one the reader is away for.
-    if (
-      message.text.trim().length === 0 ||
-      (view.through !== null && compareTranscriptPosition(message, view.through) > 0)
-    ) {
-      continue;
-    }
-    const turnId = message.turnId ?? null;
-    const participantId = message.participantId ?? null;
-    if (
-      open === null ||
-      open.turnId !== turnId ||
-      open.participantId !== participantId ||
-      row.turnSummary !== null
-    ) {
-      close();
-      stretch = { first: index, notes: [], turnId, participantId };
-      continue;
-    }
-    open.first = index;
-    if (row.assistantTurnDiffSummary === undefined && foldsAsProgressNote(message.text)) {
-      open.notes.push(index);
-    }
-  }
-  close();
-  if (byFirstRow.size === 0) return rows;
-
-  const result: MessagesTimelineRow[] = [];
-  const folded = new Set<number>();
-  // Step groups with only folded notes between them, joined once all are met.
-  let run: WorkRow[] = [];
-  let afterFoldedNote = false;
-  const endRun = () => {
-    if (run.length > 0) result.push(joinWork(run));
-    run = [];
-  };
-  rows.forEach((row, index) => {
-    const starts = byFirstRow.get(index);
-    if (starts !== undefined) {
-      endRun();
-      const firstNote = rows[starts.notes[0]!]!;
-      const id = `progress:${firstNote.id}`;
-      const open = view.opened.has(id);
-      result.push({
-        ...UNPLACED,
-        kind: "progress",
-        id,
-        createdAt: firstNote.createdAt!,
-        turnId: starts.turnId,
-        participantId: starts.participantId,
-        noteIds: starts.notes.map((note) => (rows[note] as MessageRow).message.id),
-        open,
-      });
-      if (!open) starts.notes.forEach((note) => folded.add(note));
-    }
-    if (folded.has(index)) {
-      afterFoldedNote = true;
-      return;
-    }
-    if (row.kind === "work") {
-      const above = run.at(-1);
-      if (!afterFoldedNote || (above && !joins(above, row))) endRun();
-      run.push(row);
-    } else {
-      endRun();
-      result.push(row);
-    }
-    afterFoldedNote = false;
-  });
-  endRun();
-  return result;
-}
-
-/** Whether a step stopped for the reader: a question, or a sign-in. What the
- *  agent said before it stays, and what it says after comes after it. */
-function waitedForReader(entry: WorkLogEntry): boolean {
-  return (
-    entry.authReconnect !== undefined ||
-    entry.mcpAuthReconnect !== undefined ||
-    entry.activityKind === "user-input.requested" ||
-    activityStepLook(entry).icon === "question"
-  );
-}
-
-const stepLooks = new WeakMap<WorkLogEntry, Pick<ActivityStep, "icon" | "tone">>();
-
-/** A step's icon and tone. Kept by entry: rows are derived with every chunk. */
-function activityStepLook(entry: WorkLogEntry): Pick<ActivityStep, "icon" | "tone"> {
-  let look = stepLooks.get(entry);
-  if (look === undefined) {
-    look = activityStepFromWorkLogEntry(entry) ?? { icon: "info", tone: "neutral" };
-    stepLooks.set(entry, look);
-  }
-  return look;
-}
-
-/** Whether two groups of steps read as one. One that shows a picture, a
- *  warning or an error of the agent's own keeps to itself: a lone step shows
- *  those in full, a longer line only names them. */
-function joins(above: WorkRow, below: WorkRow): boolean {
-  const keepsToItself = (row: WorkRow) =>
-    row.sideTurnId !== undefined ||
-    row.groupedEntries.some(
-      (entry) =>
-        (entry.images?.length ?? 0) > 0 ||
-        (entry.tone === "error" && entry.itemType === undefined && entry.command === undefined) ||
-        waitedForReader(entry) ||
-        activityStepLook(entry).tone === "warning",
-    );
-  return !keepsToItself(above) && !keepsToItself(below);
-}
-
-function joinWork(run: ReadonlyArray<WorkRow>): WorkRow {
-  const first = run[0]!;
-  if (run.length === 1) return first;
-  const last = run.at(-1)!;
-  return {
-    ...first,
-    groupedEntries: run.flatMap((row) => row.groupedEntries),
-    agentAnchorEntries: run.flatMap((row) => row.agentAnchorEntries),
-    trackerTurnIds: run.flatMap((row) => row.trackerTurnIds),
-    trackerAgentSpawnIds: run.flatMap((row) => row.trackerAgentSpawnIds),
-    isLive: last.isLive,
-    liveStartedAt: last.liveStartedAt,
-    inActiveExchange: run.some((row) => row.inActiveExchange),
-    folded: run.every((row) => row.folded),
-  };
-}
-
 type MessageRow = Extract<MessagesTimelineRow, { kind: "message" }>;
-
-/** Rows the agent produced, as opposed to your messages and the page between
- *  turns. */
-function isAgentRow(row: MessagesTimelineRow): boolean {
-  return (
-    row.kind === "work" ||
-    row.kind === "subagent-result" ||
-    row.kind === "workflow-run" ||
-    row.kind === "mcp-app" ||
-    row.kind === "working" ||
-    row.kind === "progress" ||
-    (row.kind === "message" && row.message.role === "assistant")
-  );
-}
-
-/** A page or a command card: part of the agent's answer, on a quiet panel of
- *  its own between the steps and the reply. */
-function isAnswerPanel(row: MessagesTimelineRow): boolean {
-  return row.kind === "page" || row.kind === "command-request";
-}
 
 /** A step group with nothing to draw (only running steps, which the working
  *  row names, or agent plumbing whose tracker moved to the footer) takes no
@@ -1565,9 +1334,11 @@ function drawsNothing(row: MessagesTimelineRow, isWorking: boolean): boolean {
     !(isWorking && row.inActiveExchange);
   return (
     !showsTracker &&
-    row.groupedEntries.every(
-      (entry) => entry.executionState === "running" || isSilentWorkLogEntry(entry),
-    )
+    (row.feedTail
+      ? feedTailEntries(row.groupedEntries, row.feedTail).length === 0
+      : row.groupedEntries.every(
+          (entry) => entry.executionState === "running" || isSilentWorkLogEntry(entry),
+        ))
   );
 }
 
@@ -1630,7 +1401,8 @@ function placeRows(
     }
     const padTop =
       (row.kind === "message" && row.message.role === "assistant") || isAnswerPanel(row)
-        ? true
+        ? // The line above an update's note keeps the room instead.
+          !(row.kind === "message" && row.divided === true)
         : agentsOwn(row)
           ? above === undefined ||
             !agentsOwn(above) ||
@@ -1696,7 +1468,7 @@ function placeAgentLines(
                 ? row.page.turnId
                 : row.kind === "command-request"
                   ? row.request.turnId
-                  : row.kind === "progress"
+                  : row.kind === "feed" || row.kind === "feed-update"
                     ? row.turnId
                     : null;
   // The agent whose own row this is; undefined for rows that are not one
@@ -1710,7 +1482,7 @@ function placeAgentLines(
     if (row.kind === "command-request") {
       return row.request.participantId;
     }
-    if (row.kind === "progress") {
+    if (row.kind === "feed" || row.kind === "feed-update") {
       return row.participantId;
     }
     // Asking for a review is a step of the agent that asked, and can be its first.
@@ -1894,7 +1666,10 @@ function placeAgentLines(
     let stretchStamp: MessageAgentModel | null = null;
     for (let index = first; index <= last && stretchStamp === null; index += 1) {
       const row = rows[index]!;
-      if (
+      // A Feed has read them all: some of its notes may be folded away.
+      if (row.kind === "feed") {
+        stretchStamp = row.asWritten;
+      } else if (
         row.kind === "message" &&
         !isSideRow(row) &&
         row.message.role === "assistant" &&
@@ -1979,6 +1754,20 @@ function placeAgentLines(
           last = cursor;
         }
         if (isAnswer(row)) {
+          // What its turn did after it (a Feed leaves those steps there).
+          const answerTurn = turnOf(row);
+          for (let after = cursor + 1; after < rows.length; after += 1) {
+            const later = rows[after]!;
+            if (
+              answerTurn === null ||
+              (later.kind !== "work" && later.kind !== "feed-update") ||
+              isSideRow(later) ||
+              turnOf(later) !== answerTurn
+            ) {
+              break;
+            }
+            if (visible[after]) last = after;
+          }
           break;
         }
       }
@@ -2125,16 +1914,33 @@ function settleFinishedTurns(
       continue;
     }
 
-    const span = result.slice(spanStart, index);
+    // In a Feed, what the turn did after its last words is still under them.
+    let end = index + 1;
+    while (
+      row.message.turnId &&
+      result[end]?.kind === "work" &&
+      rowTurnId(result[end]!) === row.message.turnId
+    ) {
+      end += 1;
+    }
+    const span = [...result.slice(spanStart, index), ...result.slice(index + 1, end)];
+    const placeInResult = (offset: number) => {
+      const at = spanStart + offset;
+      return at < index ? at : at + 1;
+    };
     const work = summarizeTurnWork(span);
     span.forEach((spanRow, offset) => {
       if (spanRow.kind === "message" && spanRow.message.role === "assistant") {
-        result[spanStart + offset] = { ...spanRow, settledNote: true };
+        result[placeInResult(offset)] = { ...spanRow, settledNote: true };
       } else if (
         spanRow.kind === "work" &&
         (spanRow.trackerTurnIds.length > 0 || spanRow.trackerAgentSpawnIds.length > 0)
       ) {
-        result[spanStart + offset] = { ...spanRow, trackerTurnIds: [], trackerAgentSpawnIds: [] };
+        result[placeInResult(offset)] = {
+          ...spanRow,
+          trackerTurnIds: [],
+          trackerAgentSpawnIds: [],
+        };
       }
     });
     const startedAtMs =
@@ -2154,7 +1960,7 @@ function settleFinishedTurns(
         trackerAgentSpawnIds: work.trackerAgentSpawnIds,
       },
     };
-    spanStart = index + 1;
+    spanStart = end;
     userMessageAt = null;
     previousAnswerEndMs = Date.parse(row.message.completedAt ?? row.message.createdAt);
   }
@@ -2595,6 +2401,10 @@ function deriveTrackerAgentSpawnIds(
  * side exchange) falls where it was asked, above the pair, never between a
  * page and its reply.
  *
+ * With `inPlace` (a Feed) steps stay where they happened, under the note they
+ * came with: a turn that stops keeps the steps in view that were. Only a page
+ * after the reply moves, since the ones before it are between their updates.
+ *
  * The turn named by `activeTurnId` keeps raw order. While it is still
  * working, activity that starts after a streamed commentary segment really
  * is the newest thing and belongs below it, a page shows where it was
@@ -2605,6 +2415,7 @@ function deriveTrackerAgentSpawnIds(
 function settleTurnsAboveResponse(
   entries: TimelineEntry[],
   activeTurnId: TurnId | null,
+  { inPlace }: { readonly inPlace: boolean },
 ): TimelineEntry[] {
   const lastAssistantIndexByTurn = new Map<TurnId, number>();
   for (let index = 0; index < entries.length; index += 1) {
@@ -2643,7 +2454,7 @@ function settleTurnsAboveResponse(
     }
     // Pages and command cards are part of the answer: they go right above it.
     if (entry.kind !== "page" && entry.kind !== "command-request") {
-      if (index > anchorIndex) {
+      if (index > anchorIndex && !inPlace) {
         const trailing = trailingWorkByAnchorIndex.get(anchorIndex) ?? [];
         trailing.push(entry);
         trailingWorkByAnchorIndex.set(anchorIndex, trailing);
@@ -2652,7 +2463,7 @@ function settleTurnsAboveResponse(
       continue;
     }
     const reply = entries[anchorIndex]!;
-    if (reply.kind === "message" && reply.message.streaming) {
+    if ((reply.kind === "message" && reply.message.streaming) || (inPlace && index < anchorIndex)) {
       continue;
     }
     const pages = pagesByAnchorIndex.get(anchorIndex) ?? [];
@@ -2804,7 +2615,8 @@ function timelineRowTurnId(row: MessagesTimelineRow): TurnId | null | undefined 
       return row.run.turnId;
     case "mcp-app":
       return row.app.turnId;
-    case "progress":
+    case "feed":
+    case "feed-update":
       return row.turnId;
     default:
       return null;
@@ -2991,13 +2803,39 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       );
     }
 
-    case "progress": {
-      const bp = b as typeof a;
+    case "feed": {
+      const bf = b as typeof a;
       return (
-        a.open === bp.open &&
-        a.turnId === bp.turnId &&
-        a.participantId === bp.participantId &&
-        sameIds(a.noteIds, bp.noteIds)
+        a.turnId === bf.turnId &&
+        a.participantId === bf.participantId &&
+        a.asWritten === bf.asWritten &&
+        a.updateCount === bf.updateCount &&
+        a.live === bf.live &&
+        a.runningGroupId === bf.runningGroupId &&
+        a.incomplete === bf.incomplete &&
+        a.diff === bf.diff &&
+        a.wholeTurn === bf.wholeTurn &&
+        a.open === bf.open &&
+        a.listEndId === bf.listEndId &&
+        a.part === bf.part &&
+        sameIds(a.noteIds, bf.noteIds) &&
+        sameIds(a.foldedAskIds, bf.foldedAskIds) &&
+        a.groups.length === bf.groups.length &&
+        a.groups.every((group, index) => sameFeedGroup(group, bf.groups[index]!))
+      );
+    }
+
+    case "feed-update": {
+      const bu = b as typeof a;
+      return (
+        a.turnId === bu.turnId &&
+        a.participantId === bu.participantId &&
+        a.partId === bu.partId &&
+        a.note === bu.note &&
+        a.open === bu.open &&
+        a.under === bu.under &&
+        a.durationMs === bu.durationMs &&
+        sameWorkLogEntries(a.entries, bu.entries)
       );
     }
 
@@ -3074,6 +2912,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.liveStartedAt === bw.liveStartedAt &&
         a.inActiveExchange === bw.inActiveExchange &&
         a.folded === bw.folded &&
+        a.kept === bw.kept &&
+        (a.feedTail === undefined) === (bw.feedTail === undefined) &&
+        a.feedTail?.from === bw.feedTail?.from &&
         sameIds(a.trackerTurnIds, bw.trackerTurnIds) &&
         sameIds(a.trackerAgentSpawnIds, bw.trackerAgentSpawnIds) &&
         sameWorkLogEntries(a.groupedEntries, bw.groupedEntries) &&
@@ -3095,10 +2936,21 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.revertTurnCount === bm.revertTurnCount &&
         a.sideDetail === bm.sideDetail &&
         a.sideReview === bm.sideReview &&
-        a.noteBelow === bm.noteBelow
+        a.noteBelow === bm.noteBelow &&
+        a.divided === bm.divided &&
+        a.underFeed === bm.underFeed
       );
     }
   }
+}
+
+function sameFeedGroup(a: FeedGroup, b: FeedGroup): boolean {
+  return (
+    a.id === b.id &&
+    a.review?.state === b.review?.state &&
+    a.review?.answer?.id === b.review?.answer?.id &&
+    sameWorkLogEntries(a.entries, b.entries)
+  );
 }
 
 function isTurnSummaryUnchanged(a: TurnSummary | null, b: TurnSummary | null): boolean {
@@ -3406,6 +3258,7 @@ function estimateRowContentHeight(
         const bottomPadding = footer ? 8 : 4;
         return (
           4 +
+          (row.divided ? 8 : 0) +
           bottomPadding +
           authorLineHeight +
           estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 8)) +
@@ -3463,6 +3316,11 @@ function estimateRowContentHeight(
       return 0;
     }
     case "work": {
+      if (row.feedTail) {
+        const lines = feedTailEntries(row.groupedEntries, row.feedTail).length;
+        const pictures = row.groupedEntries.some((entry) => (entry.images?.length ?? 0) > 0);
+        return lines === 0 ? 0 : 10 + STEP_LINE_PX * lines + (pictures ? 59 : 0);
+      }
       // A running step shows on the working row, not here. A folded stretch
       // is one line. The one the agent is on shows its newest steps, each on a
       // line, under one line for whatever came before them; a finished thought
@@ -3487,8 +3345,24 @@ function estimateRowContentHeight(
         : Math.min(steps, OPEN_TAIL_LINES) + (steps > OPEN_TAIL_LINES || thoughts > 0 ? 1 : 0);
       return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX * lines;
     }
-    case "progress":
-      return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX;
+    case "feed": {
+      const bars = !row.incomplete && row.groups.length > 0;
+      return 2 + AUTHOR_LINE_PX + 4 + (bars ? 46 + 24 : 0);
+    }
+    case "feed-update": {
+      const lines =
+        row.note === null
+          ? 0
+          : Math.min(2, estimateTextLines(row.note.text, Math.max(100, contentWidth - 88)));
+      const steps = row.entries.filter((entry) => entry.executionState !== "running").length;
+      return (
+        9 +
+        (row.under === "note" ? 0 : 9) +
+        21 * lines +
+        (steps > 0 ? 18 : 0) +
+        (row.open ? 6 + STEP_LINE_PX * steps : 0)
+      );
+    }
     case "working":
       return row.thought || row.commands.length > 0 ? 46 : 30;
     case "check-back":

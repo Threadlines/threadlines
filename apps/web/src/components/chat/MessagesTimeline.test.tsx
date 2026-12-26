@@ -11,7 +11,7 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ComponentProps, createRef, type ReactElement, type ReactNode, type Ref } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { LegendListRef } from "@legendapp/list/react";
 
 import type { ChatMessage } from "../../types";
@@ -37,6 +37,25 @@ vi.mock("@legendapp/list/react", async () => {
   );
 
   return { LegendList };
+});
+
+/** The "Fold agent updates" setting. Off, every stretch of steps is a group of
+ *  its own (ActivityGroup); on, a Feed draws them. */
+const notes = vi.hoisted(() => ({ fold: true }));
+vi.mock("../../hooks/useSettings", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../hooks/useSettings")>();
+  type Settings = ReturnType<typeof original.useSettings>;
+  return {
+    ...original,
+    useSettings: (selector?: (settings: Settings) => unknown) =>
+      original.useSettings((settings) => {
+        const current = { ...settings, foldProgressNotes: notes.fold };
+        return selector ? selector(current) : current;
+      }),
+  };
+});
+afterEach(() => {
+  notes.fold = true;
 });
 
 function matchMedia() {
@@ -292,6 +311,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("folds looking-around commands into one plain sentence", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderTimeline(
       <MessagesTimeline
@@ -359,6 +379,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("shows the newest lines of a long open stretch and folds the earlier ones above them", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderTimeline(
       <MessagesTimeline
@@ -389,6 +410,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("shows looking around as it happens in the stretch the agent is on", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderTimeline(
       <MessagesTimeline
@@ -420,6 +442,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("shows a file edited again as the newest step of the stretch the agent is on", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const edit = {
       label: "File change",
@@ -460,6 +483,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("folds a finished stretch into one line that says what it did", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const markup = renderTimeline(
       <MessagesTimeline
@@ -895,8 +919,8 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    // The agent is still on this stretch, so each finished step has its line.
-    expect(markup.match(/data-activity-line="true"/gu)).toHaveLength(4);
+    // The agent is still on this update, so its newest finished steps show.
+    expect(markup.match(/data-activity-line="true"/gu)).toHaveLength(3);
     expect(markup).toContain("Searched for isWorking");
     expect(markup).toContain("Read session-logic.ts");
     expect(markup).not.toContain("git status --short");
@@ -1151,8 +1175,8 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("subagent tasks");
     expect(markup).not.toContain("Inspect timeline rendering");
     expect(markup).not.toContain("Reading the timeline");
-    // The summary is recomputed from what is left.
-    expect(markup).toContain("Used 3 tools");
+    // The steps are counted from what is left.
+    expect(markup).toContain(">3 steps<");
     expect(markup).not.toContain("Used Used");
   });
 
@@ -1462,6 +1486,7 @@ describe("MessagesTimeline", () => {
   });
 
   it("coalesces duplicate completed file change rows for the same turn and file", async () => {
+    notes.fold = false;
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const turnId = TurnId.make("turn-1");
     const markup = renderTimeline(
@@ -1737,7 +1762,7 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("Get-Content -Path");
   });
 
-  it("folds a finished turn's notes and puts its summary under the answer", async () => {
+  it("keeps a finished turn's Feed above the answer, and how it ended under it", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const turnId = TurnId.make("turn-1");
     const message = (
@@ -1792,24 +1817,86 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).not.toContain("Checking the two PRs first.");
+    expect(markup).toContain("Checking the two PRs first.");
     expect(markup).toContain("Typecheck passed");
     // The footer sits under the answer, where the working row was.
-    const progressAt = markup.indexOf('data-progress-notes="true"');
+    const feedAt = markup.indexOf("data-feed=");
     const answerAt = markup.indexOf("Fixed both.");
     const footerAt = markup.indexOf('data-turn-footer="true"');
-    expect(progressAt).toBeGreaterThan(-1);
-    expect(answerAt).toBeGreaterThan(progressAt);
+    expect(feedAt).toBeGreaterThan(-1);
+    expect(answerAt).toBeGreaterThan(feedAt);
     expect(footerAt).toBeGreaterThan(answerAt);
     expect(markup).toContain("Worked for 1m 15s");
-    expect(markup).toContain('data-turn-footer-checks="passed"');
-    // Progress starts the agent's line, and the line bends into the answer.
+    // The words above say how the checks went, so the footer does not again.
+    expect(markup).toContain("Last checks passed");
+    expect(markup).not.toContain("data-turn-footer-checks");
+    // The Feed starts the agent's line, and the line bends into the answer.
     expect(markup.match(/data-agent-line="[a-z]+"/gu)).toEqual([
       'data-agent-line="start"',
       'data-agent-line="through"',
+      'data-agent-line="through"',
       'data-agent-line="end"',
     ]);
-    expect(markup.lastIndexOf('data-agent-line="end"', answerAt)).toBeGreaterThan(progressAt);
+    expect(markup.lastIndexOf('data-agent-line="end"', answerAt)).toBeGreaterThan(feedAt);
+  });
+
+  it("counts only its own files in each part of a turn you wrote in the middle of", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const turnId = TurnId.make("turn-1");
+    const at = (second: number) => `2026-03-17T19:12:0${second}.000Z`;
+    const message = (id: string, role: "user" | "assistant", second: number) => ({
+      id: `${id}-entry`,
+      kind: "message" as const,
+      createdAt: at(second),
+      message: {
+        id: MessageId.make(id),
+        role,
+        text: `The words of ${id}`,
+        turnId: role === "assistant" ? turnId : null,
+        createdAt: at(second),
+        ...(role === "assistant" ? { completedAt: at(second) } : {}),
+        streaming: false,
+      },
+    });
+    const editing = (path: string, second: number) => ({
+      id: `${path}-entry`,
+      kind: "work" as const,
+      createdAt: at(second),
+      entry: {
+        id: path,
+        createdAt: at(second),
+        label: "File change",
+        tone: "tool" as const,
+        itemType: "file_change" as const,
+        executionState: "completed" as const,
+        turnId,
+        changedFiles: [path],
+      },
+    });
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts"].map((path) => ({
+      path,
+      kind: "modified",
+      additions: 1,
+      deletions: 0,
+    }));
+    const markup = renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          message("user", "user", 0),
+          editing("src/a.ts", 1),
+          message("steer", "user", 2),
+          editing("src/b.ts", 3),
+          editing("src/c.ts", 4),
+          message("answer", "assistant", 5),
+        ]}
+        turnDiffSummaryByAssistantMessageId={
+          new Map([[MessageId.make("answer"), { turnId, completedAt: at(6), files }]])
+        }
+      />,
+    );
+
+    expect(markup.match(/Edited \d+ files?</gu)).toEqual(["Edited 1 file<", "Edited 2 files<"]);
   });
 
   it("names each turn's stretch by the model it ran on", async () => {

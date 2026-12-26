@@ -1964,6 +1964,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       tone: "warning",
       label: "Auto-review blocked a step",
       note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { output: entry.detail } : {},
     };
   }
 
@@ -2127,6 +2128,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       tone: "fail",
       label: label || "Something failed",
       note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { output: entry.detail } : {},
     };
   }
 
@@ -2137,6 +2139,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       tone: "warning",
       label: label || "Warning",
       note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { output: entry.detail } : {},
     };
   }
 

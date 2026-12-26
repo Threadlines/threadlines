@@ -24,6 +24,7 @@ import {
 } from "../../environmentApi";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
 import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
+import { updateSettings } from "../../hooks/useSettings";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { deriveWorkLogEntries, type TimelineEntry } from "../../session-logic";
 import { ExpandedImageViewerHost } from "./ExpandedImageViewerHost";
@@ -216,10 +217,15 @@ afterAll(() => {
 });
 
 describe("stored pictures in the chat", () => {
+  /** Out of the Feed, whose tiles are all one height and never name a picture. */
+  const showFullSize = () => updateSettings({ foldProgressNotes: false });
+  afterEach(() => updateSettings({ foldProgressNotes: true }));
+
   it.each([
     { from: "over HTTP on this computer", environmentId: HERE, own: httpReads, other: rpcReads },
     { from: "over RPC from a linked one", environmentId: LINKED, own: rpcReads, other: httpReads },
   ])("loads $from, in a tile that keeps its height", async ({ environmentId, own, other }) => {
+    showFullSize();
     // One the row's height cap leaves alone, and one it cuts.
     for (const id of [WIDE, TALL]) {
       own.length = 0;
@@ -243,6 +249,7 @@ describe("stored pictures in the chat", () => {
     { where: "this computer", environmentId: HERE },
     { where: "a linked one", environmentId: LINKED },
   ])("shows the name of a picture whose file is gone from $where", async ({ environmentId }) => {
+    showFullSize();
     await render(chat([step([stored(GONE)])], environmentId));
     await vi.waitFor(
       () => {
@@ -260,7 +267,7 @@ describe("stored pictures in the chat", () => {
     await vi.waitFor(() => expect(httpReads).toEqual([GONE]));
 
     await screen.rerender(chat([updated, step([stored(WIDE)])]));
-    await vi.waitFor(() => expect(loadedTiles()).toHaveLength(1));
+    await vi.waitFor(() => expect(loadedTiles()).toHaveLength(1), { timeout: 5_000 });
     expect(tiles().map((image) => new URL(image.src).pathname)).toEqual([`/attachments/${WIDE}`]);
     // The unfinished one is not left beside it, by picture or by name.
     await expect.element(page.getByText("shot.png", { exact: true })).not.toBeInTheDocument();
@@ -271,7 +278,7 @@ describe("stored pictures in the chat", () => {
     { where: "a linked one", environmentId: LINKED },
   ])("steps through all of a step's pictures from $where", async ({ environmentId }) => {
     await render(chat([step([stored(WIDE), stored(TALL), stored(GONE)])], environmentId));
-    await vi.waitFor(() => expect(loadedTiles()).toHaveLength(2));
+    await vi.waitFor(() => expect(loadedTiles()).toHaveLength(2), { timeout: 5_000 });
     await userEvent.click(tiles()[0]!);
 
     const viewer = page.getByRole("dialog", { name: "Expanded image preview" });

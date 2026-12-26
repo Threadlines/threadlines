@@ -10,7 +10,7 @@ import { render } from "vitest-browser-react";
 
 import { useChatFindStore } from "../../chatFindStore";
 import { updateSettings } from "../../hooks/useSettings";
-import { nextFrames } from "../../lib/frameProbe.browser-harness";
+import { nextFrames, readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import type { TimelineEntry } from "../../session-logic";
 import { forgetThreadScroll } from "../../threadScrollMemory";
@@ -57,15 +57,34 @@ function step(id: string, file: string, second: number): TimelineEntry {
   };
 }
 
+function failedCommand(id: string, command: string, second: number): TimelineEntry {
+  return {
+    id,
+    kind: "work",
+    createdAt: at(second),
+    entry: {
+      id,
+      createdAt: at(second),
+      completedAt: at(second),
+      label: "Command run",
+      tone: "error",
+      itemType: "command_execution",
+      command,
+      executionState: "failed",
+      turnId: TURN_ID,
+    },
+  };
+}
+
 const FILLER = "Enough words to wrap onto a second line in a narrow list, so the chat scrolls. ";
 
 /** Your message, then notes with two steps each. */
-function turn(notes: number): TimelineEntry[] {
+function turn(notes: number, words = FILLER.repeat(2)): TimelineEntry[] {
   const entries: TimelineEntry[] = [message("request", "user", FILLER.repeat(8), 1)];
   for (let index = 1; index <= notes; index += 1) {
     const second = index * 10;
     entries.push(
-      message(`note-${index}`, "assistant", `Note number ${index}. ${FILLER.repeat(2)}`, second),
+      message(`note-${index}`, "assistant", `Note number ${index}. ${words}`, second),
       step(`read-${index}-a`, `src/first-${index}.ts`, second + 1),
       step(`read-${index}-b`, `src/second-${index}.ts`, second + 2),
     );
@@ -115,7 +134,13 @@ const list = () => document.querySelector<HTMLElement>('[data-chat-messages-list
 const fromEnd = () => list().scrollHeight - list().clientHeight - list().scrollTop;
 const note = (id: string) => document.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
 const top = (element: HTMLElement | null) => element?.getBoundingClientRect().top ?? Number.NaN;
-const progress = () => document.querySelector<HTMLElement>("[data-progress-notes]");
+/** Two lines of an update's note, once the agent is past it. */
+const short = (id: string) => document.querySelector<HTMLElement>(`[data-feed-update-of="${id}"]`);
+/** What is left empty under the last row while the agent works. */
+const room = () =>
+  document.querySelector<HTMLElement>("[data-chat-end-room]")!.getBoundingClientRect().height;
+const feed = () => document.querySelector<HTMLElement>("[data-feed]");
+const listToggle = () => document.querySelector<HTMLElement>("[data-feed-toggle]")!;
 
 /** The scroll position and content height unchanged for 300 ms. */
 async function settle() {
@@ -138,9 +163,17 @@ async function scrollBy(distance: number) {
   await settle();
 }
 
-describe("progress notes", () => {
-  beforeEach(() => {
-    threadKey = `environment-local:progress-notes-${(threads += 1)}`;
+/** Styles arrive after the first import, and every position here needs them. */
+async function waitForProductionStyles() {
+  await vi.waitFor(() =>
+    expect(getComputedStyle(document.body).getPropertyValue("--background").trim()).not.toBe(""),
+  );
+}
+
+describe("the Feed in the chat", () => {
+  beforeEach(async () => {
+    threadKey = `environment-local:feed-${(threads += 1)}`;
+    await waitForProductionStyles();
   });
   afterEach(async () => {
     updateSettings({ foldProgressNotes: true });
@@ -150,32 +183,86 @@ describe("progress notes", () => {
     await resetTestPage();
   });
 
-  it("folds a note as the next message lands, and nothing as the turn ends", async () => {
+  it("shortens an update as the next one's first step lands, and nothing as the answer does", async () => {
     const screen = await render(chat(turn(1)));
     await settle();
     expect(note("note-1")).not.toBeNull();
-    expect(progress()).toBeNull();
+    expect(short("note-1")).toBeNull();
 
     for (const count of [2, 3, 4]) {
       await screen.rerender(chat(turn(count)));
       await settle();
       expect(note(`note-${count - 1}`)).toBeNull();
+      expect(short(`note-${count - 1}`)).not.toBeNull();
       expect(note(`note-${count}`)).not.toBeNull();
       expect(fromEnd()).toBeLessThanOrEqual(1);
     }
+    expect(short("note-1")).toBeNull();
 
     const answered = [...turn(4), message("answer", "assistant", FILLER.repeat(3), 60)];
     await screen.rerender(chat(answered));
     await settle();
-    const answerTop = top(note("answer"));
-    const progressTop = top(progress());
+    const places = () => [note("note-4"), short("note-3"), note("answer")].map(top);
+    const before = places();
+    expect(before.every(Number.isFinite)).toBe(true);
     await screen.rerender(chat(answered, { isWorking: false, activeTurnInProgress: false }));
     await settle();
-    expect(Math.abs(top(note("answer")) - answerTop)).toBeLessThanOrEqual(12);
-    expect(top(note("answer")) - answerTop).toBeCloseTo(top(progress()) - progressTop, 0);
+    // The answer's last line is a little taller than the working line it replaces.
+    const [moved, ...others] = places().map((place, index) => place - before[index]!);
+    expect(Math.abs(moved!)).toBeLessThanOrEqual(2);
+    for (const other of others) expect(other).toBeCloseTo(moved!, 0);
   });
 
-  it("folds nothing while the reader is scrolled up, and comes back to the same place", async () => {
+  it("keeps its bars where they are as updates come and go", async () => {
+    const steps = turn(8);
+    const upTo = (count: number) => steps.slice(0, count);
+    const before = turn(4).length;
+    const screen = await render(chat(upTo(before)));
+    await settle();
+    // The first new note takes room at the end of the chat, like any other.
+    await screen.rerender(chat(upTo(before + 1)));
+    await settle();
+    const tops: number[] = [];
+    const stop = readAfterEachPaint(() => tops.push(top(feed())));
+    for (let count = before + 2; count <= steps.length; count += 1) {
+      await screen.rerender(chat(upTo(count)));
+      // On a slow computer the list hears of its last scroll before it has
+      // measured the room left under it, and scrolls to where that ended.
+      list().dispatchEvent(new Event("scroll"));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    await vi.waitFor(() => expect(short("note-7")).not.toBeNull(), { timeout: 10_000 });
+    stop();
+    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(1);
+    expect(room()).toBeGreaterThan(0);
+
+    // Your next message folds the updates away, and leaves no room behind.
+    const asked = [...steps, message("request-2", "user", "Now the next thing.", 90)];
+    await screen.rerender(chat(asked));
+    await vi.waitFor(() => expect(short("note-7")).toBeNull(), { timeout: 10_000 });
+    await settle();
+    expect(note("note-8")).not.toBeNull();
+    expect(room()).toBe(0);
+    expect(fromEnd()).toBeLessThanOrEqual(1);
+  });
+
+  it("leaves no room under your next message when none was held", async () => {
+    const screen = await render(chat(turn(2)));
+    await settle();
+    // Words alone take nothing from the chat, so no room is held under them.
+    const upTo = turn(3).slice(0, -2);
+    await screen.rerender(chat(upTo));
+    await settle();
+    expect(room()).toBe(0);
+
+    await screen.rerender(chat([...upTo, message("request-2", "user", "Next.", 90)]));
+    await settle();
+    expect(short("note-2")).toBeNull();
+    expect(room()).toBe(0);
+    expect(fromEnd()).toBeLessThanOrEqual(1);
+  });
+
+  it("shortens nothing while the reader is scrolled up, and comes back to the same place", async () => {
     const memory = { scrollMemory: { threadKey, hasNews: false } };
     const screen = await render(chat(turn(2), memory));
     await settle();
@@ -193,35 +280,56 @@ describe("progress notes", () => {
     await settle();
     expect(Math.abs(top(note("note-2")) - readingAt)).toBeLessThanOrEqual(1);
 
-    // Back at the end nothing vanishes by itself; the next message folds them.
+    // Back at the end nothing changes by itself; the next step shortens them.
     await scrollBy(4_000);
     expect(fromEnd()).toBeLessThanOrEqual(1);
     expect(note("note-3")).not.toBeNull();
     await again.rerender(chat(turn(5), memory));
     await settle();
-    expect(note("note-3")).toBeNull();
-    expect(note("note-4")).toBeNull();
+    expect(short("note-2")).toBeNull();
+    expect(short("note-3")).not.toBeNull();
+    expect(short("note-4")).not.toBeNull();
     expect(note("note-5")).not.toBeNull();
   });
 
-  it("opens under the pointer, and stays open as the agent writes on", async () => {
-    const screen = await render(chat(turn(4)));
+  it("lists every update under the pointer, and keeps them open as the agent writes on", async () => {
+    const screen = await render(chat(turn(4, "")));
     await settle();
-    const before = top(progress());
-    await userEvent.click(page.getByRole("button", { name: "Progress" }));
+    const before = top(feed());
+    expect(before).toBeGreaterThan(0);
+    await userEvent.click(page.getByRole("button", { name: "4 updates" }));
     await settle();
-    expect(Math.abs(top(progress()) - before)).toBeLessThanOrEqual(1);
-    expect(progress()!.getAttribute("aria-expanded")).toBe("true");
+    expect(Math.abs(top(feed()) - before)).toBeLessThanOrEqual(1);
+    expect(listToggle().getAttribute("aria-expanded")).toBe("true");
     expect(top(note("note-1"))).toBeGreaterThan(before);
 
-    await screen.rerender(chat(turn(5)));
+    await screen.rerender(chat(turn(5, "")));
     await settle();
-    expect(Math.abs(top(progress()) - before)).toBeLessThanOrEqual(1);
+    expect(Math.abs(top(feed()) - before)).toBeLessThanOrEqual(1);
     expect(note("note-1")).not.toBeNull();
+    expect(note("note-4")).not.toBeNull();
 
-    await userEvent.click(page.getByRole("button", { name: "Progress" }));
+    await userEvent.click(page.getByRole("button", { name: "5 updates" }));
     await settle();
     expect(note("note-1")).toBeNull();
+  });
+
+  it("opens an older update from its bars, and what failed from the words", async () => {
+    const entries = turn(4, "");
+    const failed = failedCommand("read-1-b", "deploy preview", 12);
+    await render(chat(entries.map((entry) => (entry.id === failed.id ? failed : entry))));
+    await settle();
+    expect(page.getByText("first-1.ts").query()).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Update 1, 2 steps" }));
+    await settle();
+    expect(note("note-1")).not.toBeNull();
+    await expect.element(page.getByText("first-1.ts")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "1 step failed" }));
+    await settle();
+    expect(note("note-1")).toBeNull();
+    expect(document.querySelector('[data-feed-list="failed"]')?.textContent).toContain("deploy");
+    expect(page.getByText("first-1.ts").query()).toBeNull();
   });
 
   it("leaves the text the reader selected alone", async () => {
@@ -241,8 +349,8 @@ describe("progress notes", () => {
     expect(note("note-2")).toBeNull();
   });
 
-  it("opens for a match from find in chat and from search", async () => {
-    const answered = [...turn(3), message("answer", "assistant", FILLER, 60)];
+  it("opens an update for a match from find in chat and from search", async () => {
+    const answered = [...turn(5), message("answer", "assistant", FILLER, 60)];
     const done = { isWorking: false, activeTurnInProgress: false };
     const screen = await render(chat(answered, done));
     await settle();
@@ -254,7 +362,7 @@ describe("progress notes", () => {
     await expect.element(page.getByTestId("chat-find-tally")).toHaveTextContent("1 of 1");
 
     await userEvent.keyboard("{Escape}");
-    await userEvent.click(page.getByRole("button", { name: "Progress" }));
+    await userEvent.click(page.getByRole("button", { name: "Update 2, 2 steps" }));
     await settle();
     expect(note("note-2")).toBeNull();
     const searchTarget = { messageId: "note-2" as never, query: "number 2.", requestKey: "jump-1" };
@@ -273,32 +381,32 @@ describe("progress notes", () => {
     await settle();
     expect(top(note("answer-2"))).toBeLessThan(420);
     await scrollBy(-10_000);
-    // High enough in the chat for its notes to open in view.
-    await scrollBy(200);
-    const before = top(progress());
-    await userEvent.click(page.getByRole("button", { name: "Progress" }));
+    // High enough in the chat for its updates to open in view.
+    await scrollBy(top(feed()) - 200);
+    const before = top(feed());
+    expect(before).toBeCloseTo(200, -1);
+    await userEvent.click(page.getByRole("button", { name: "4 updates" }));
     await settle();
     expect(note("note-1")).not.toBeNull();
-    expect(Math.abs(top(progress()) - before)).toBeLessThanOrEqual(1);
+    expect(Math.abs(top(feed()) - before)).toBeLessThanOrEqual(1);
   });
 
-  it("folds nothing while a step the reader opened is on screen", async () => {
-    const oneStep = (notes: number) => turn(notes).filter((entry) => !entry.id.endsWith("-b"));
+  it("shortens nothing while a step the reader opened is on screen", async () => {
     const openStep = () =>
       document.querySelector<HTMLElement>('[data-activity-group] [aria-expanded="true"]');
-    const screen = await render(chat(oneStep(2)));
+    const screen = await render(chat(turn(2)));
     await settle();
-    await userEvent.click(page.getByRole("button", { name: /second-2|first-2/ }));
+    await userEvent.click(page.getByRole("button", { name: /second-2/ }));
     await settle();
     expect(openStep()).not.toBeNull();
-    await screen.rerender(chat(oneStep(3)));
+    await screen.rerender(chat(turn(3)));
     await settle();
     expect(openStep()).not.toBeNull();
     expect(note("note-2")).not.toBeNull();
 
     await userEvent.click(openStep()!);
     await scrollBy(4_000);
-    await screen.rerender(chat(oneStep(4)));
+    await screen.rerender(chat(turn(4)));
     await settle();
     expect(note("note-2")).toBeNull();
   });
@@ -307,7 +415,7 @@ describe("progress notes", () => {
     updateSettings({ foldProgressNotes: false });
     await render(chat(turn(2)));
     await settle();
-    expect(progress()).toBeNull();
+    expect(feed()).toBeNull();
     expect(note("note-1")).not.toBeNull();
     expect(note("note-2")).not.toBeNull();
   });

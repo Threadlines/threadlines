@@ -1642,10 +1642,15 @@ describe("ChatView (full app): right panel and header actions", () => {
       sequence: index + 1,
       createdAt: newestAt,
     }));
-    const stepText = () =>
-      Array.from(document.querySelectorAll('[data-activity-group="true"]'))
+    /** What the steps on screen say, once the turns that folded them are open. */
+    const stepText = () => {
+      document
+        .querySelectorAll<HTMLElement>('[data-feed-toggle][aria-expanded="false"]')
+        .forEach((toggle) => toggle.click());
+      return Array.from(document.querySelectorAll('[data-activity-group="true"]'))
         .map((group) => group.textContent ?? "")
         .join("\n");
+    };
     const requestedTurnIds = () =>
       wsRequests
         .filter((request) => request._tag === ORCHESTRATION_WS_METHODS.getTurnActivities)

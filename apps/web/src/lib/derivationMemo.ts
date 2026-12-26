@@ -57,6 +57,22 @@ export function threadMemo<A extends readonly unknown[], R>(
   };
 }
 
+/**
+ * `threadMemo` for a value built on the one before it: `reduce` also gets what
+ * it last gave for the thread, if that is still remembered. Giving it the same
+ * inputs twice must change nothing.
+ */
+export function threadReduce<I, R>(
+  reduce: (previous: R | undefined, input: I) => R,
+): (threadKey: string, input: I) => R {
+  const results = new RecentThreads<R>();
+  return (threadKey, input) => {
+    const value = reduce(results.get(threadKey), input);
+    results.set(threadKey, value);
+    return value;
+  };
+}
+
 type FieldComparisons<I> = {
   readonly [F in keyof I]?: (left: I[F], right: I[F]) => boolean;
 };

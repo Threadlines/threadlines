@@ -3565,6 +3565,8 @@ describe("side arrivals on the real list", () => {
     };
   }
   const arrival = '[data-timeline-row-kind="review-arrival"]';
+  /** The row right above the reviews that land. */
+  const lastStep = () => document.querySelector<HTMLElement>('[data-feed-tail="true"]')!;
   const box = () => document.querySelector<HTMLElement>("[data-side-box]");
   const line = () => box()?.querySelector<HTMLButtonElement>("[data-side-line]") ?? null;
   /** Opens the one line into a row for each, then moves the pointer off it. */
@@ -3656,8 +3658,7 @@ describe("side arrivals on the real list", () => {
     const test = await start();
     const long = "The first timer is set again before the second one has been cleared ".repeat(5);
     const height = () => box()!.getBoundingClientRect().height;
-    const lastRow = () =>
-      document.querySelector('[data-timeline-row-id="work-land"]')!.getBoundingClientRect().top;
+    const lastRow = () => lastStep().getBoundingClientRect().top;
     try {
       const folded = height();
       await test.show(0, { said: [long + "and fires twice.", ""], waiting: true });
@@ -3910,7 +3911,7 @@ describe("side arrivals on the real list", () => {
   // Measuring a descendant alone misses a transform cropped by the list's
   // paint containment. Check the clip, hit target and composer seam every frame.
   function watchLanding(list: HTMLElement) {
-    const work = document.querySelector<HTMLElement>('[data-timeline-row-id="work-land"]')!;
+    const work = lastStep();
     const composer = document.querySelector<HTMLElement>("[data-test-composer]")!;
     const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]');
     const initialLower = lower?.getBoundingClientRect().top ?? 0;

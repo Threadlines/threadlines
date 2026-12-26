@@ -3761,6 +3761,22 @@ describe("deriveWorkLogEntries", () => {
     expect(entry?.turnId).toBe(TurnId.make("turn-file-change"));
   });
 
+  it("counts every file one step changed", () => {
+    const paths = Array.from({ length: 40 }, (_, index) => `src/file-${index}.ts`);
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        id: "wide-edit",
+        kind: "tool.completed",
+        summary: "File change",
+        payload: {
+          itemType: "file_change",
+          data: { item: { changes: paths.map((path) => ({ path })) } },
+        },
+      }),
+    ]);
+    expect(entry?.changedFiles).toEqual(paths);
+  });
+
   it("drops duplicated tool detail when it only repeats the title", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

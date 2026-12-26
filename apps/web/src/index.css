@@ -2227,6 +2227,26 @@ label:has(> select#reasoning-effort) select {
   border-bottom-left-radius: 6px;
 }
 
+/* The bar of the step running now (FeedBars). */
+.feed-bar-running {
+  --loop-fps: 30;
+  transform: scaleY(0.65);
+  transform-origin: bottom;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .feed-bar-running {
+    animation: feed-bar-running 0.9s ease-in-out infinite alternate;
+  }
+}
+@keyframes feed-bar-running {
+  from {
+    transform: scaleY(0.3);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
 /* The working anchor's status word: a soft sheen sweeps through it, then
    rests for the second half of the cycle. Rides next to the dots below.
    Animated strictly via compositor `transform` on a feathered mask and
