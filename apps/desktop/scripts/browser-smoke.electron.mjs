@@ -221,16 +221,8 @@ async function checkBrowser() {
   assert.equal(await guest.executeJavaScript("upload.files[0].text()"), "upload payload");
 
   // A cold webview can answer DOM queries while Chromium still drops presses.
-  // Wait for the fixture to paint before sending the first click.
-  await guest.executeJavaScript(`new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("The download page never painted.")), 5000);
-    new PerformanceObserver((entries, observer) => {
-      if (!entries.getEntriesByName("first-contentful-paint").length) return;
-      observer.disconnect();
-      clearTimeout(timer);
-      resolve();
-    }).observe({ type: "paint", buffered: true });
-  })`);
+  // Element capture waits for two frames and checks that the link is in view.
+  await Effect.runPromise(auto.screenshot({ webContentsId, target: { selector: "#download" } }));
 
   const saved = join(app.getPath("userData"), "saved.txt");
   const downloaded = Promise.withResolvers();
