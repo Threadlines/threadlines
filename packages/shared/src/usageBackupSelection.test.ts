@@ -427,6 +427,15 @@ describe("selectUsageBackup", () => {
       expected: CARBON,
     },
     {
+      name: "passes over a pool login whose model takes no pictures, though it resets sooner",
+      change: {
+        withPicture: true,
+        accounts: [...base.accounts, { instanceId: id("codex") }, { instanceId: id("codex-work") }],
+        providers: having(login("codex-work", "codex", 40, { models: wordsOnly.models }, 12)),
+      },
+      expected: CODEX,
+    },
+    {
       name: "moves words to a model that takes no pictures",
       change: { providers: having(wordsOnly) },
       expected: CODEX,
@@ -499,6 +508,12 @@ describe("usageBackupReady", () => {
     {
       name: "refuses once the chat's own login is on neither list",
       change: { accounts: [] },
+      target: CODEX,
+      expected: false,
+    },
+    {
+      name: "refuses a picture once the model takes none",
+      change: { withPicture: true, providers: having(wordsOnly) },
       target: CODEX,
       expected: false,
     },

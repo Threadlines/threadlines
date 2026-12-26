@@ -1172,59 +1172,6 @@ describe("decider continue at reset", () => {
       });
     });
 
-    describe("whose model takes no pictures", () => {
-      const picture = {
-        type: "image",
-        id: "picture",
-        name: "image.png",
-        mimeType: "image/png",
-        sizeBytes: 256,
-      } as const;
-      const chat = makeThread();
-      const withPicture = makeReadModel(
-        typed({
-          ...chat,
-          messages: chat.messages.map((message) =>
-            message.role === "user" ? { ...message, attachments: [picture] } : message,
-          ),
-        }),
-      );
-      const wordsOnly: UsageRoutingSnapshot = {
-        ...withBackup(),
-        providers: withBackup().providers.map((provider) =>
-          provider.instanceId === codex
-            ? {
-                ...provider,
-                models: provider.models.map((model) => ({
-                  ...model,
-                  capabilities: { inputModalities: ["text"] },
-                })),
-              }
-            : provider,
-        ),
-      };
-
-      it("takes no send with a picture", async () => {
-        const message = { ...send.message, attachments: [picture] };
-
-        const sent = run(existing, { ...send, message }, wordsOnly);
-
-        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
-      });
-
-      it("takes no message with a picture that hit the limit", async () => {
-        const { session } = await run(withPicture, limitHit(false), wordsOnly);
-
-        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
-      });
-
-      it("takes new words after a picture", async () => {
-        const { events } = await run(withPicture, send, wordsOnly);
-
-        expect(startOf(events)).toMatchObject({ modelSelection: backup });
-      });
-    });
-
     const opencode = { instanceId: ProviderInstanceId.make("opencode"), model: "big-pickle" };
     const unlisted = { ...original, instanceId: ProviderInstanceId.make("claude-unlisted") };
     const waiting = (
@@ -1306,6 +1253,128 @@ describe("decider continue at reset", () => {
       expect(events.filter(({ type }) => type === "thread.follow-up-queued")).toMatchObject([
         { payload: { redirected: true, followUp: { messageId: "waiting" } } },
       ]);
+    });
+
+    const picture = {
+      type: "image",
+      id: "picture",
+      name: "image.png",
+      mimeType: "image/png",
+      sizeBytes: 256,
+    } as const;
+    /** The backup, on a model that says it takes no pictures. */
+    const wordsOnly: UsageRoutingSnapshot = {
+      ...withBackup(),
+      providers: withBackup().providers.map((provider) =>
+        provider.instanceId === codex
+          ? {
+              ...provider,
+              models: provider.models.map((model) => ({
+                ...model,
+                capabilities: { inputModalities: ["text"] },
+              })),
+            }
+          : provider,
+      ),
+    };
+
+    describe("whose model takes no pictures", () => {
+      const { messages } = makeThread();
+      const withPicture = messages.map((message) =>
+        message.role === "user" ? { ...message, attachments: [picture] } : message,
+      );
+      /** The chat, whose latest message is the user's first one with `change`. */
+      const chatWith = (
+        earlier: typeof messages,
+        ...changes: readonly Partial<OrchestrationThread["messages"][number]>[]
+      ) =>
+        makeReadModel(
+          typed(
+            makeThread({
+              messages: [
+                ...earlier,
+                ...changes.map((change, index) => ({
+                  ...messages[0]!,
+                  id: MessageId.make(`later-${index}`),
+                  ...change,
+                })),
+              ],
+            }),
+          ),
+        );
+      const holdingWaiting = (modelSelection: ModelSelection) =>
+        makeReadModel(
+          typed(
+            makeThread({
+              queuedFollowUps: [waiting("waiting", modelSelection, { attachments: [picture] })],
+            }),
+          ),
+        );
+
+      it("takes no send with a picture", async () => {
+        const message = { ...send.message, attachments: [picture] };
+
+        const sent = run(existing, { ...send, message }, wordsOnly);
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("takes no send while a picture waits to go along", async () => {
+        const sent = run(holdingWaiting(original), send, wordsOnly);
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("takes a send while a picture waits for another provider", async () => {
+        const { events } = await run(holdingWaiting(opencode), send, wordsOnly);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+
+      it("takes new words after a picture", async () => {
+        const { events } = await run(chatWith(withPicture), send, wordsOnly);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+
+      it.each([
+        { came: "with the message", chat: chatWith(withPicture) },
+        {
+          came: "into its turn",
+          chat: chatWith(messages, {
+            turnId: TurnId.make("turn-failed"),
+            attachments: [picture],
+          }),
+        },
+        {
+          came: "before a continue",
+          chat: chatWith(withPicture, { trigger: "usageLimitReset" }),
+        },
+      ])("takes no message at the limit when a picture came $came", async ({ chat }) => {
+        const { session } = await run(chat, limitHit(false), wordsOnly);
+
+        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      });
+
+      it.each([
+        { turn: "a check's retry", start: { trigger: "verificationRetry" as const } },
+        {
+          turn: "a child thread's report",
+          start: {
+            fromThread: {
+              threadId: ThreadId.make("child"),
+              requestId: ChildRequestId.make("request"),
+              kind: "report" as const,
+            },
+          },
+        },
+      ])("takes $turn at the limit, though an earlier message had a picture", async ({ start }) => {
+        const chat = chatWith(withPicture, start);
+
+        const { session } = await run(chat, limitHit(false), wordsOnly);
+
+        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe("only");
+      });
     });
 
     it("gives waiting messages their account back when the user cancels the move", async () => {
@@ -1930,6 +1999,15 @@ describe("decider continue at reset", () => {
         const failed = started(await sendMoves(), refusedStart);
 
         await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
+      });
+
+      it("refuses Retry of a picture once the backup's model takes none", async () => {
+        const message = { ...movedBySend.message, attachments: [picture] };
+        const moved = await run(existing, { ...movedBySend, message }, withBackup());
+
+        const retried = run(started(moved, refusedStart), retry, wordsOnly);
+
+        await expect(retried).rejects.toThrow("backup");
       });
 
       it("asks for a fresh reading when Retry finds a capped backup's reading old", async () => {

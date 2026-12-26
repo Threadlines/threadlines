@@ -652,6 +652,41 @@ function formatWaitingPlanEntry(
   };
 }
 
+/** The plan a recap ends on, while it still waits for the user's decision. */
+function waitingPlanEntry(thread: OrchestrationThread) {
+  const plan =
+    Array.isArray(thread.proposedPlans) && thread.proposedPlans.length > 0
+      ? waitingPlanOf(thread)
+      : null;
+  return plan !== null ? formatWaitingPlanEntry(plan) : undefined;
+}
+
+/** Whether a recap tells this message: an agent was given it, and it still says something. */
+function isRecapped(
+  message: OrchestrationMessage,
+  thread: OrchestrationThread,
+  excludeMessageId: string | undefined,
+): boolean {
+  if (
+    message.id !== undefined &&
+    (message.id === excludeMessageId || !reachedAgent(message, thread))
+  ) {
+    return false;
+  }
+  return message.text.trim().length > 0 || (message.attachments ?? []).length > 0;
+}
+
+/** Whether a recap of the chat before `excludeMessageId` would have anything to tell. */
+export function hasRecap(thread: OrchestrationThread, excludeMessageId?: string): boolean {
+  return (
+    thread.messages.some((message) => isRecapped(message, thread, excludeMessageId)) ||
+    waitingPlanEntry(thread) !== undefined ||
+    deduplicateToolActivities(thread.activities).some((tool) =>
+      formatToolEntryText(tool, { knownRoots: [], includeCommandOutput: false }),
+    )
+  );
+}
+
 const isRegularAttachmentFile = (attachmentsDir: string, attachment: ChatAttachment) =>
   Effect.promise(async () => {
     const resolved = resolveAttachmentPath({ attachmentsDir, attachment });
@@ -714,17 +749,11 @@ export const makeThreadContextSeedBuilder = (deps: {
       let lastAssistantCreatedAt: string | undefined;
 
       for (const message of thread.messages) {
-        if (message.id !== undefined && message.id === input.excludeMessageId) {
-          continue;
-        }
-        if (message.id !== undefined && !reachedAgent({ ...message, id: message.id }, thread)) {
+        if (!isRecapped(message, thread, input.excludeMessageId)) {
           continue;
         }
         const trimmed = message.text.trim();
         const attachments = message.attachments ?? [];
-        if (trimmed.length === 0 && attachments.length === 0) {
-          continue;
-        }
         const baseText =
           attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(trimmed) ? "" : trimmed;
         if (message.role === "user") {
@@ -761,11 +790,7 @@ export const makeThreadContextSeedBuilder = (deps: {
         });
       }
 
-      const waitingPlan =
-        Array.isArray(thread.proposedPlans) && thread.proposedPlans.length > 0
-          ? waitingPlanOf(thread)
-          : null;
-      const planEntry = waitingPlan !== null ? formatWaitingPlanEntry(waitingPlan) : undefined;
+      const planEntry = waitingPlanEntry(thread);
       if (planEntry !== undefined) {
         messageItems.push({
           kind: "message",

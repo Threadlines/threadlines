@@ -300,6 +300,15 @@ export function isAutomaticContinue(
   );
 }
 
+/** Whether the message only picks an earlier turn back up, by itself or because the user switched accounts. */
+export function continuesEarlierTurn(
+  message: Pick<OrchestrationMessage, "trigger" | "imported">,
+): boolean {
+  const trigger = triggerHere(message);
+  // A failed check's retry says what to fix.
+  return trigger !== undefined && trigger !== "verificationRetry";
+}
+
 /**
  * The continues whose turn `start` begins: its own, and for a restart the one it cut off, with
  * any restarts in between. A message that overtook one of these goes ahead of `start`, or into

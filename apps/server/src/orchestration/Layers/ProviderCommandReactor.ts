@@ -207,6 +207,7 @@ import {
 } from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import {
+  continuesEarlierTurn,
   continuesTakenOver,
   isAutomaticContinue,
   latestTurnStartFor,
@@ -215,6 +216,7 @@ import {
 } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
 import {
+  answersPicture,
   attemptedLogins,
   awaitingUsageProbe,
   STARTUP_PROBE_GRACE_NS,
@@ -251,7 +253,10 @@ import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
-import { ThreadContextSeedBuilder } from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
+import {
+  hasRecap,
+  ThreadContextSeedBuilder,
+} from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadSubagentRepositoryLive } from "../../persistence/Layers/ProjectionThreadSubagents.ts";
@@ -3873,18 +3878,11 @@ const make = Effect.gen(function* () {
           thread,
         }));
     // "Continue where you left off." says nothing by itself, so an account needs the chat or a
-    // recap of it first.
-    const continues =
-      storedMessage?.trigger !== undefined && storedMessage.trigger !== "verificationRetry";
-    // The user's own words can go to a backup without one when the chat holds nothing to tell:
-    // a message is left empty once its only picture is removed.
-    const saysSomething = thread.messages.some(
-      (message) =>
-        message.id !== input.messageId &&
-        reachedAgent(message, thread) &&
-        (message.text.trim() !== "" || !!message.attachments?.length),
-    );
-    const recapRequired = (continues || (input.usageHandoff && saysSomething)) && !turnThread.first;
+    // recap of it first. A backup gets any other message without one only when there is nothing
+    // to tell, as in a chat whose one picture was removed.
+    const recapRequired =
+      (storedMessage !== undefined && continuesEarlierTurn(storedMessage) && !turnThread.first) ||
+      (input.usageHandoff && hasRecap(thread, input.messageId));
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
@@ -5224,6 +5222,7 @@ const make = Effect.gen(function* () {
     binding: UsageRoute["binding"],
     selection: ModelSelection | undefined,
     runtimeMode: RuntimeMode,
+    thread: OrchestrationThread,
   ) {
     if (!binding || !selection || Option.isNone(providerRegistry)) return false;
     const sourceId = binding.sourceInstanceId;
@@ -5242,6 +5241,7 @@ const make = Effect.gen(function* () {
             providers,
             current: sourceId,
             runtimeMode,
+            withPicture: answersPicture(thread),
             nowMs: yield* Clock.currentTimeMillis,
           },
           selection,
@@ -6528,6 +6528,7 @@ const make = Effect.gen(function* () {
             event.payload.usageBinding,
             turnRequest.modelSelection,
             preparedTurn.sendTurnRequest.runtimeMode,
+            thread,
           ))
         ) {
           yield* checkpointHandover.dropPreTurn(event.payload.threadId);

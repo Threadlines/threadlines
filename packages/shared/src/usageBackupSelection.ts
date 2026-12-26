@@ -32,6 +32,8 @@ interface UsageBackupInput extends UsageBackupLists {
   /** Logins this chain already used. */
   readonly excluded?: readonly ProviderInstanceId[];
   readonly runtimeMode: RuntimeMode;
+  /** The move takes a picture along. */
+  readonly withPicture?: boolean;
 }
 
 /** Two logins with one id leave it unclear which a pick means, so neither is used. */
@@ -145,7 +147,10 @@ function withRoom(
   onlyCurrent: boolean,
 ): ModelSelection | null {
   const { accounts, providers, runtimeMode, nowMs } = input;
-  const excluded = usedLogins(input);
+  const wordsOnly = input.withPicture
+    ? providers.filter((provider) => takesNoPictures(provider, backup.model))
+    : [];
+  const excluded = [...usedLogins(input), ...wordsOnly.map(({ instanceId }) => instanceId)];
   // An included login keeps its caps, and its pool picks the soonest reset.
   if (included(accounts, backup.instanceId)) {
     const selected = selectUsageAccount({
@@ -180,20 +185,14 @@ function withRoom(
 }
 
 /** The first listed backup with room, or null when the chat should stay where it is. */
-export function selectUsageBackup(
-  input: UsageBackupInput & {
-    /** The words that need an answer came with a picture. */
-    readonly withPicture?: boolean;
-  },
-): ModelSelection | null {
-  const { backups, providers, current, withPicture } = input;
+export function selectUsageBackup(input: UsageBackupInput): ModelSelection | null {
+  const { backups, providers, current } = input;
   if (!mayLeave(input)) return null;
   const source = onlyProvider(providers, current);
   for (const backup of backups) {
     const listed = onlyProvider(providers, backup.instanceId);
     // Logins that share this chat's history are the account pool's to choose from.
     if (backup.instanceId === current || sharesUsageHistory(source, listed)) continue;
-    if (withPicture && listed && takesNoPictures(listed, backup.model)) continue;
     const ready = withRoom(input, backup, false);
     if (ready) return ready;
   }

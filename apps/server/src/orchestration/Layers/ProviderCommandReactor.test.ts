@@ -6047,17 +6047,10 @@ describe("ProviderCommandReactor", () => {
       expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
     });
 
-    it("sends new words to a backup when all the chat held was a picture since removed", async () => {
-      const providers = [reading(primary), backupReading()];
-      const harness = await createHarness({
-        serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
-        getProviders: () => providers,
-        seedUnavailable: () => "empty",
-      });
+    describe("a send that moves the chat to a backup", () => {
+      type Harness = Awaited<ReturnType<typeof createHarness>>;
       const threadId = ThreadId.make("thread-1");
       const createdAt = "2026-01-01T00:00:00.000Z";
-      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
-        Effect.runPromise(harness.engine.dispatch(command));
       const picture: ChatAttachment = {
         type: "image",
         id: "thread-1-00000000-0000-4000-8000-000000000001",
@@ -6065,40 +6058,160 @@ describe("ProviderCommandReactor", () => {
         mimeType: "image/png",
         sizeBytes: 256,
       };
-      const messageId = asMessageId("only-a-picture");
-      await dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.make("send-only-a-picture"),
-        threadId,
-        message: { messageId, role: "user", text: "", attachments: [picture] },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt,
-      });
-      await harness.drain();
-      await dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.make("stopped-before-a-reply"),
-        threadId,
-        session: { ...(await projectedSession(harness))!, status: "ready", activeTurnId: null },
-        createdAt,
-      });
-      await dispatch({
-        type: "thread.message.picture.remove",
-        commandId: CommandId.make("remove-the-picture"),
-        threadId,
-        messageId,
-        attachmentId: picture.id,
-        createdAt,
-      });
-      harness.sendTurn.mockClear();
-      providers[0] = reading(primary, 100);
+      const dispatch = (
+        { engine }: Harness,
+        command: Parameters<Harness["engine"]["dispatch"]>[0],
+      ) => Effect.runPromise(engine.dispatch(command));
+      const sendPicture = async (harness: Harness) => {
+        await dispatch(harness, {
+          type: "thread.turn.start",
+          commandId: CommandId.make("send-only-a-picture"),
+          threadId,
+          message: {
+            messageId: asMessageId("only-a-picture"),
+            role: "user",
+            text: "",
+            attachments: [picture],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        });
+        await harness.drain();
+      };
+      /** Leaves the chat on its own account with nothing running. */
+      const settle = (harness: Harness) =>
+        dispatch(harness, {
+          type: "thread.session.set",
+          commandId: CommandId.make("settled"),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            providerInstanceId: primary,
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        });
+      const removedPicture = async (harness: Harness) => {
+        await sendPicture(harness);
+        await settle(harness);
+        await dispatch(harness, {
+          type: "thread.message.picture.remove",
+          commandId: CommandId.make("remove-the-picture"),
+          threadId,
+          messageId: asMessageId("only-a-picture"),
+          attachmentId: picture.id,
+          createdAt,
+        });
+      };
+      /** Sends new words once the chat's account is out, where no recap can be built. */
+      const sendWithoutRecap = async (before: (harness: Harness) => Promise<unknown>) => {
+        const providers = [reading(primary), backupReading()];
+        const harness = await createHarness({
+          serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
+          getProviders: () => providers,
+          seedUnavailable: () => "empty",
+        });
+        await before(harness);
+        harness.sendTurn.mockClear();
+        providers[0] = reading(primary, 100);
+        await startTurn(harness, "Start with the tests", { composer: "typed" });
+        await harness.drain();
+        return harness;
+      };
 
-      await startTurn(harness, "Start with the tests", { composer: "typed" });
-      await harness.drain();
+      it("goes without a recap when all the chat held was a picture since removed", async () => {
+        const { sendTurn } = await sendWithoutRecap(removedPicture);
 
-      expect(harness.sendTurn).toHaveBeenCalledOnce();
-      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
+        expect(sendTurn).toHaveBeenCalledOnce();
+        expect(sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
+      });
+
+      it.each<{
+        readonly holds: string;
+        readonly before: (harness: Harness) => Promise<unknown>;
+      }>([
+        {
+          holds: "an earlier message",
+          before: async (harness) => {
+            await startTurn(harness, "earlier");
+            await harness.drain();
+            await settle(harness);
+          },
+        },
+        {
+          holds: "work done for a picture since removed",
+          before: async (harness) => {
+            await removedPicture(harness);
+            await dispatch(harness, {
+              type: "thread.activity.append",
+              commandId: CommandId.make("edited-a-file"),
+              threadId,
+              activity: {
+                id: EventId.make("edited-a-file"),
+                kind: "tool.completed",
+                summary: "Edited tests.ts",
+                tone: "tool",
+                turnId: null,
+                createdAt,
+                payload: {},
+              },
+              createdAt,
+            });
+          },
+        },
+        {
+          holds: "a goal's reply from before the first message",
+          before: async (harness) => {
+            await settle(harness);
+            const reply = { threadId, messageId: asMessageId("goal-reply"), createdAt };
+            await dispatch(harness, {
+              ...reply,
+              type: "thread.message.assistant.delta",
+              commandId: CommandId.make("goal-reply"),
+              delta: "The tests pass.",
+            });
+            await dispatch(harness, {
+              ...reply,
+              type: "thread.message.assistant.complete",
+              commandId: CommandId.make("goal-reply-done"),
+              completesTurn: true,
+            });
+          },
+        },
+      ])("waits for a recap when the chat holds $holds", async ({ before }) => {
+        const harness = await sendWithoutRecap(before);
+
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await projectedSession(harness))?.lastError).toContain("recap");
+      });
+
+      it("keeps a picture from a backup whose model stops taking them during startup", async () => {
+        const providers = [reading(primary, 100), backupReading()];
+        const harness = await createHarness({
+          serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: [backup] },
+          getProviders: () => providers,
+        });
+        const start = harness.startSession.getMockImplementation()!;
+        harness.startSession.mockImplementationOnce((key, input) => {
+          const [model] = providers[1]!.models;
+          const capabilities = { inputModalities: ["text" as const] };
+          providers[1] = { ...providers[1]!, models: [{ ...model!, capabilities }] };
+          return start(key, input);
+        });
+
+        await sendPicture(harness);
+
+        expect(harness.startSession).toHaveBeenCalledOnce();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+      });
     });
 
     it("aborts a preparing automatic switch on Cancel or Stop-and-move-now after alternate binds, while Move-when-done lets turns finish", async () => {

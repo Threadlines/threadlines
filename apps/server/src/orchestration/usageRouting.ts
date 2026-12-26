@@ -37,6 +37,7 @@ import {
   usedLogins,
 } from "@threadlines/shared/usageBackupSelection";
 import { usageWorkspace } from "@threadlines/shared/usageLimits";
+import { reachedAgent } from "@threadlines/shared/messageAuthor";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
@@ -51,6 +52,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { continuesEarlierTurn } from "./continueTurns.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { sentAgentModel } from "./messageAgentModels.ts";
 import { hasBackgroundWork } from "./sessionBackgroundTasks.ts";
@@ -176,30 +178,39 @@ export function returnWaiting(
   );
 }
 
+/** Whether a waiting message goes along when the chat leaves `login`, since it would take the chat straight back. */
+function goesAlong(
+  { accounts, providers }: UsageRoutingSnapshot,
+  login: ProviderInstanceId,
+  { modelSelection, automaticSwitchFromModel: own = modelSelection }: PickedFollowUp,
+): boolean {
+  return [modelSelection, own].some(
+    ({ instanceId }) =>
+      instanceId === login ||
+      (accounts.some((account) => account.instanceId === instanceId) &&
+        sharedHistoryBetween(providers, login, instanceId)),
+  );
+}
+
 /** A listed backup keeps no history of the chat, so it starts from a recap of it. */
 function handoffRoute(
-  { accounts, providers }: UsageRoutingSnapshot,
+  snapshot: UsageRoutingSnapshot,
   thread: OrchestrationThread,
   leaves: ModelSelection,
   modelSelection: ModelSelection,
 ): UsageRoute {
-  // A message waiting for one of these would take the chat straight back.
-  const left = (login: ProviderInstanceId) =>
-    login === leaves.instanceId ||
-    (accounts.some((account) => account.instanceId === login) &&
-      sharedHistoryBetween(providers, leaves.instanceId, login));
   return {
     modelSelection,
     switched: true,
     binding: {
-      ...usageBinding(providers, leaves.instanceId, modelSelection.instanceId),
+      ...usageBinding(snapshot.providers, leaves.instanceId, modelSelection.instanceId),
       handoff: true,
     },
     leaves,
     redirected: pickedWaiting(thread).flatMap((queued) => {
       const waitsFor = queued.modelSelection;
       const own = queued.automaticSwitchFromModel ?? waitsFor;
-      if (left(waitsFor.instanceId) || left(own.instanceId))
+      if (goesAlong(snapshot, leaves.instanceId, queued))
         return { ...queued, modelSelection, automaticSwitchFromModel: own };
       // One the user picked this backup for is marked too, so that calling the move off leaves it.
       return waitsFor.instanceId === modelSelection.instanceId
@@ -389,6 +400,7 @@ export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
   thread: OrchestrationThread,
   { leaves, backup }: UnsentHandoff,
   commandType: OrchestrationCommand["type"],
+  start?: TurnStart,
 ): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
   const snapshot = yield* yield* UsageRouting;
   const refuse = (detail: string) =>
@@ -403,7 +415,12 @@ export const routeHandoffRetry = Effect.fn("routeHandoffRetry")(function* (
   }
   if (
     !usageBackupReady(
-      { ...snapshot, current: leaves.instanceId, runtimeMode: thread.runtimeMode },
+      {
+        ...snapshot,
+        current: leaves.instanceId,
+        runtimeMode: thread.runtimeMode,
+        withPicture: answersPicture(thread, start),
+      },
       backup,
     )
   ) {
@@ -482,13 +499,26 @@ export function isRoomAccountSwitch(command: OrchestrationCommand | undefined): 
   );
 }
 
-/** Whether the words that need an answer came with a picture. A continue answers the message before it. */
-function answersPicture(thread: OrchestrationThread, start?: TurnStart): boolean {
-  const message =
-    start && start.trigger === undefined
-      ? start.message
-      : steeringMessages(thread).findLast(({ trigger }) => trigger === undefined);
-  return message?.attachments?.some(({ type }) => type === "image") ?? false;
+function hasPicture({ attachments = [] }: Pick<OrchestrationMessage, "attachments">): boolean {
+  return attachments.some(({ type }) => type === "image");
+}
+
+/** Whether the turn to answer came with a picture: the one `start` asks for, or else the chat's latest. */
+export function answersPicture(thread: OrchestrationThread, start?: TurnStart): boolean {
+  if (start && !continuesEarlierTurn(start)) return hasPicture(start.message);
+  const sent = thread.messages.filter(
+    (message) =>
+      message.role === "user" &&
+      message.participantId == null &&
+      message.sideTurnId === undefined &&
+      message.requestOutcome !== "cancelled" &&
+      reachedAgent(message, thread),
+  );
+  // What was sent into the turn while it ran needs an answer too.
+  const opening = sent.findLastIndex(
+    (message) => !isTurnAside(message) && !continuesEarlierTurn(message),
+  );
+  return sent.slice(Math.max(opening, 0)).some(hasPicture);
 }
 
 function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boolean {
@@ -628,7 +658,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   const route =
     move && continuesMove
       ? {
-          ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type)),
+          ...(yield* routeHandoffRetry(thread, { ...move, backup: pick }, command.type, command)),
           switched: true,
           leaves: move.leaves,
         }
@@ -812,7 +842,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
             ...snapshot,
             current: selection.instanceId,
             runtimeMode: subject.runtimeMode,
-            withPicture: answersPicture(thread, start),
+            withPicture:
+              answersPicture(thread, start) ||
+              pickedWaiting(thread).some(
+                (queued) => hasPicture(queued) && goesAlong(snapshot, selection.instanceId, queued),
+              ),
             ...(used ? { excluded: used } : {}),
           })
         : null;

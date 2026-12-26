@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ProjectionSnapshotQueryShape } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import {
+  hasRecap,
   makeThreadContextSeedBuilder,
   type ThreadHandoffSummarize,
 } from "./ThreadContextSeedBuilder.ts";
@@ -149,6 +150,66 @@ function build(input: {
     }),
   );
 }
+
+describe("hasRecap", () => {
+  const createdAt = "2026-01-01T00:00:00Z";
+  const message = { id: "earlier", role: "user" as const, text: "Hi", createdAt };
+  const current = { ...message, id: "current" };
+  const picture = { id: "picture", type: "image", name: "image.png" };
+  const step = { id: "step", kind: "tool.completed", tone: "tool", summary: "Edited", createdAt };
+  const plan = {
+    id: "plan",
+    turnId: null,
+    planMarkdown: "# Plan",
+    implementedAt: null,
+    dismissedAt: null,
+    createdAt,
+    updatedAt: createdAt,
+  };
+  const chat = (parts: object) =>
+    ({
+      messages: [current],
+      activities: [],
+      proposedPlans: [],
+      latestTurn: null,
+      ...parts,
+    }) as unknown as OrchestrationThread;
+
+  // Each row: a chat about to send the message "current".
+  it.each([
+    { holds: "nothing else", parts: {}, expected: false },
+    { holds: "an earlier message", parts: { messages: [message, current] }, expected: true },
+    {
+      holds: "a picture without words",
+      parts: { messages: [{ ...message, text: "", attachments: [picture] }, current] },
+      expected: true,
+    },
+    {
+      holds: "a message left empty",
+      parts: { messages: [{ ...message, text: "", attachments: [] }, current] },
+      expected: false,
+    },
+    {
+      holds: "a message still waiting",
+      parts: { messages: [message, current], queuedFollowUps: [{ messageId: "earlier" }] },
+      expected: false,
+    },
+    { holds: "a finished step", parts: { activities: [step] }, expected: true },
+    {
+      holds: "a step's passing output",
+      parts: { activities: [{ ...step, kind: "tool.progress" }] },
+      expected: false,
+    },
+    {
+      holds: "a notice of the app",
+      parts: { activities: [{ ...step, kind: "setup-script.finished", tone: "info" }] },
+      expected: false,
+    },
+    { holds: "a plan awaiting a decision", parts: { proposedPlans: [plan] }, expected: true },
+  ])("is $expected for a chat with $holds", ({ parts, expected }) => {
+    expect(hasRecap(chat(parts), "current")).toBe(expected);
+  });
+});
 
 describe("ThreadContextSeedBuilder", () => {
   it("keeps turn IDs only for the receiving agent's replies", async () => {
