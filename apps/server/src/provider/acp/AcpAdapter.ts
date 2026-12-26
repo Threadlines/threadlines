@@ -5564,10 +5564,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
     const machineOptions = descriptor.turnMachine;
 
-    /** How the machine's quiet timers last; the cancel deadline is `ACP_CANCEL_DEADLINE`. */
+    /** How the machine's quiet timers last; defaults live in module constants. */
     const quietLimit = (timer: Exclude<AcpTurnTimer, "cancelDeadline" | "noticeExpiry">) =>
       timer === "settle"
-        ? ACP_HELD_TURN_SETTLE
+        ? (machineOptions?.settleLimit ?? ACP_HELD_TURN_SETTLE)
         : timer === "replyQuiet"
           ? (machineOptions?.replyQuietLimit ?? ACP_HELD_REPLY_QUIET_LIMIT)
           : (machineOptions?.silentLimit ?? ACP_AGENT_TURN_QUIET_LIMIT);
@@ -5687,11 +5687,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           timer !== "cancelDeadline" && timer !== "noticeExpiry" && timer !== "stopCheck";
         const limit =
           timer === "cancelDeadline"
-            ? ACP_CANCEL_DEADLINE
+            ? (machineOptions?.cancelDeadline ?? ACP_CANCEL_DEADLINE)
             : timer === "noticeExpiry"
               ? ACP_NOTICE_EXPIRY
               : timer === "stopCheck"
-                ? ACP_STOP_CHECK_INTERVAL
+                ? (machineOptions?.stopCheckInterval ?? ACP_STOP_CHECK_INTERVAL)
                 : quietLimit(timer);
         const limitMs = Duration.toMillis(limit);
         const wait = (ms: number): Effect.Effect<void> =>
@@ -5766,7 +5766,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     .watch(ctx.acpSessionId, sent.resolvedModel ?? sent.model)
                     .pipe(
                       // A stalled file system must not hold every prompt behind this one.
-                      Effect.timeoutOption(ACP_OUTCOME_WATCH_TIMEOUT),
+                      Effect.timeoutOption(
+                        machineOptions?.outcomeWatchTimeout ?? ACP_OUTCOME_WATCH_TIMEOUT,
+                      ),
                       Effect.map(Option.getOrUndefined),
                       Effect.catchCause((cause) =>
                         Effect.logWarning("acp.prompt-outcome.watch-failed", {
@@ -7193,7 +7195,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : undefined;
         if (turnId !== undefined && settled !== undefined) {
           yield* settled.pipe(
-            Effect.timeoutOption(ACP_CANCEL_DEADLINE),
+            Effect.timeoutOption(machineOptions?.cancelDeadline ?? ACP_CANCEL_DEADLINE),
             Effect.flatMap((outcome) =>
               Option.isSome(outcome) ? Effect.void : recycleStuckTurn(ctx, turnId),
             ),

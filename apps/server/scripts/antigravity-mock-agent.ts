@@ -100,6 +100,17 @@ import type * as AcpSchema from "effect-acp/schema";
 const scenario = process.env.AGYMOCK_SCENARIO ?? "simple";
 const logPath = process.env.AGYMOCK_LOG;
 const profileDir = process.env.GEMINI_HOME;
+const parsedSettleMs = Number(process.env.AGYMOCK_SETTLE_MS);
+const settleMs =
+  Number.isFinite(parsedSettleMs) && parsedSettleMs > 0 ? Math.round(parsedSettleMs) : 2_000;
+const beyondSettleMs =
+  settleMs === 2_000 ? 3_000 : Math.max(Math.round(settleMs * 5.5), settleMs + 900);
+const subagentWaitMs =
+  settleMs === 2_000 ? 2_500 : Math.max(Math.round(settleMs * 2.5), settleMs + 300);
+const firstReportMs = settleMs === 2_000 ? 1_000 : Math.max(150, Math.round(settleMs * 0.75));
+// Keep the original 400 ms delay before subagent record reports so tests that
+// hold generation-1 record reads always observe the pre-report alive state.
+const recordsFirstReportMs = 400;
 let sessionCount = 0;
 
 const QUOTA_ERROR =
@@ -1426,7 +1437,7 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Timer set.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("3000 millis");
+          yield* Effect.sleep(`${beyondSettleMs} millis`);
           yield* update(sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId: timer.toolCallId,
@@ -1458,11 +1469,11 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Subagents are on it.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("1000 millis");
+          yield* Effect.sleep(`${firstReportMs} millis`);
           yield* say(sessionId, "The researcher reported.");
           if (scenario === "subagent-quiet") return;
           yield* modelCallEnds(sessionId);
-          yield* Effect.sleep("3000 millis");
+          yield* Effect.sleep(`${beyondSettleMs} millis`);
           yield* say(sessionId, "The tester reported.");
           yield* modelCallEnds(sessionId);
         }).pipe(Effect.forkDetach);
@@ -1606,7 +1617,7 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "A researcher is on it.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("2500 millis");
+          yield* Effect.sleep(`${subagentWaitMs} millis`);
           yield* say(sessionId, "The researcher found it.");
           yield* modelCallEnds(sessionId);
         }).pipe(Effect.forkDetach);
@@ -1638,7 +1649,7 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Two agents are on it.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("400 millis");
+          yield* Effect.sleep(`${recordsFirstReportMs} millis`);
           recordReport(sessionId, "child-research", "The flaky test is api.test.ts.");
           if (scenario === "records-one-reply") {
             recordReport(sessionId, "child-review", "The fix looks right.");
@@ -1685,12 +1696,12 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Two agents are on it.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("400 millis");
+          yield* Effect.sleep(`${recordsFirstReportMs} millis`);
           recordReport(sessionId, "child-research", "The flaky test is api.test.ts.");
           yield* say(sessionId, " The researcher found it.");
           yield* modelCallEnds(sessionId);
           // Longer than a held turn's settle: only the records hold it.
-          yield* Effect.sleep("3000 millis");
+          yield* Effect.sleep(`${beyondSettleMs} millis`);
           recordReport(sessionId, "child-review", "The fix looks right.");
           yield* say(sessionId, " The reviewer agreed.");
           yield* modelCallEnds(sessionId);
@@ -1768,7 +1779,7 @@ const program = Effect.gen(function* () {
           yield* modelCallEnds(sessionId);
           yield* Effect.gen(function* () {
             // Longer than settle delay so only reopened shard-1 holds the turn.
-            yield* Effect.sleep("3000 millis");
+            yield* Effect.sleep(`${beyondSettleMs} millis`);
             writeMembers("mentions", "mentions");
             writeBrainRecord(
               [sessionId, ".system_generated", "swarm", "board.jsonl"],
@@ -1817,7 +1828,7 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Swarm started.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("400 millis");
+          yield* Effect.sleep(`${recordsFirstReportMs} millis`);
           writeMembers("mentions", "working");
           writeBrainRecord(
             [sessionId, ".system_generated", "swarm", "board.jsonl"],
@@ -1826,7 +1837,7 @@ const program = Effect.gen(function* () {
           yield* say(sessionId, " Shard 1 finished.");
           yield* modelCallEnds(sessionId);
           // Longer than settle delay so only shard-2 still working holds the turn.
-          yield* Effect.sleep("3000 millis");
+          yield* Effect.sleep(`${beyondSettleMs} millis`);
           writeMembers("mentions", "mentions");
           writeBrainRecord(
             [sessionId, ".system_generated", "swarm", "board.jsonl"],
@@ -1889,7 +1900,7 @@ const program = Effect.gen(function* () {
         yield* say(sessionId, "Timer set.");
         yield* modelCallEnds(sessionId);
         yield* Effect.gen(function* () {
-          yield* Effect.sleep("3000 millis");
+          yield* Effect.sleep(`${beyondSettleMs} millis`);
           yield* say(sessionId, "Woke up by myself.");
           yield* modelCallEnds(sessionId);
         }).pipe(Effect.forkDetach);

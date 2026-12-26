@@ -94,11 +94,12 @@ export default mergeConfig(
       },
     ],
     test: {
-      // The server suite exercises sqlite, git, temp worktrees, and orchestration
-      // runtimes heavily; running files in parallel brings load-sensitive flakes.
-      // CI splits it across `--shard` jobs instead.
-      fileParallelism: false,
-      sequence: { sequencer: createWeightedShardSequencer(shardWeights) },
+      // Run server test files in parallel with bounded workers: 3 on 4-core CI
+      // runners (matching Windows CI) and 25% of cores locally (inherited from
+      // the root config) so concurrent root package runs do not oversubscribe.
+      fileParallelism: true,
+      ...(process.env.CI ? { maxWorkers: 3 } : {}),
+      sequence: { sequencer: createWeightedShardSequencer(shardWeights, { parallelFiles: true }) },
       ...shardTimingsConfig(),
       hookTimeout: 120_000,
       testTimeout: 120_000,

@@ -230,8 +230,10 @@ jobs:
         include:
           - name: Typecheck Web
             command: vp exec vp run --filter @threadlines/web typecheck
+          - name: Typecheck Server
+            command: vp exec vp run --filter @threadlines/server typecheck
           - name: Typecheck Packages
-            command: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' typecheck
+            command: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' --filter '!@threadlines/server' typecheck
           - name: Web Unit Test
             command: vp exec vp run --filter @threadlines/web test
     steps:
@@ -292,12 +294,11 @@ jobs:
         # depends on.
         run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/server' --filter '!@threadlines/web' --filter '!@threadlines/monorepo' test
 
-  # apps/server runs its test files one at a time (`fileParallelism: false`):
-  # side by side they hit load-sensitive flakes. Sharding spreads the files over
-  # separate runners instead, so no two of them ever share a machine. The shards
-  # split files by recorded time (scripts/lib/test-shards.ts). Release
-  # verification requires each shard by name: when the shard count changes,
-  # update DEFAULT_REQUIRED_CHECKS in scripts/verify-release-ci.ts.
+  # apps/server runs files with bounded worker parallelism (`maxWorkers: 3` on
+  # 4-core CI runners) and splits files across shards by recorded time
+  # (scripts/lib/test-shards.ts). Release verification requires each shard by
+  # name: when the shard count changes, update DEFAULT_REQUIRED_CHECKS in
+  # scripts/verify-release-ci.ts.
   server_test:
     name: Server Test (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [precheck]
@@ -308,7 +309,7 @@ jobs:
       # One failing shard still lets the others report their own failures.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}

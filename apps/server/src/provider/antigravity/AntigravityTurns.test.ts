@@ -16,8 +16,10 @@ import {
   replyTo,
   startAgy,
   subagentStatuses,
+  TEST_BEYOND_SETTLE_MS,
   testServices,
 } from "./AntigravityTurns.test-harness.ts";
+import { makeAntigravityDescriptor } from "../acp/AntigravityAcpSupport.ts";
 
 describe("Antigravity turns", () => {
   it.live(
@@ -82,7 +84,7 @@ describe("Antigravity turns", () => {
       yield* agy.adapter.interruptTurn(agy.threadId);
       yield* agy.waitFor((events) => completedTurns(events).length === 1);
       // Long enough for a second settle to show if there were one.
-      yield* Effect.sleep("2500 millis");
+      yield* Effect.sleep(Duration.millis(TEST_BEYOND_SETTLE_MS));
       expect(completedTurns(agy.events)).toEqual([
         expect.objectContaining({
           turnId,
@@ -125,7 +127,7 @@ describe("Antigravity turns", () => {
       });
       // The first report and the reply to it leave the second subagent at work.
       yield* agy.waitFor((events) => replyTo(events, turnId).includes("The researcher found it."));
-      yield* Effect.sleep("2500 millis");
+      yield* Effect.sleep(Duration.millis(TEST_BEYOND_SETTLE_MS));
       expect(completedTurns(agy.events)).toHaveLength(0);
       expect(subagentStatuses(agy.events)).toEqual({
         call_research: "completed",
@@ -216,7 +218,7 @@ describe("Antigravity turns", () => {
 
         // Shard 1 parks on the board while shard 2 is still working: turn stays held.
         yield* agy.waitFor((events) => replyTo(events, turnId).includes("Shard 1 finished."));
-        yield* Effect.sleep("2500 millis");
+        yield* Effect.sleep(Duration.millis(TEST_BEYOND_SETTLE_MS));
         expect(completedTurns(agy.events)).toHaveLength(0);
         expect(subagentStatuses(agy.events)).toEqual({
           "call_swarm_batch::swarm::shard-1": "completed",
@@ -285,7 +287,7 @@ describe("Antigravity turns", () => {
           attachments: [],
         });
         yield* agy.waitFor((events) => replyTo(events, turnTwoId).includes("Woke shard 1."));
-        yield* Effect.sleep("2500 millis");
+        yield* Effect.sleep(Duration.millis(TEST_BEYOND_SETTLE_MS));
         expect(completedTurns(agy.events)).toHaveLength(1);
         expect(subagentStatuses(agy.events)).toEqual({
           "call_swarm_batch::swarm::shard-1": "running",
@@ -553,7 +555,7 @@ describe("Antigravity turns, the hard cases", () => {
         attachments: [],
       });
       yield* agy.waitFor((events) => replyTo(events, turnId).includes("Timer set."));
-      yield* Effect.sleep("2500 millis");
+      yield* Effect.sleep(Duration.millis(TEST_BEYOND_SETTLE_MS));
       expect(completedTurns(agy.events)).toHaveLength(0);
       yield* agy.waitFor((events) => completedTurns(events).length === 1);
       expect(replyTo(agy.events, turnId)).toContain("Timer fired.");
@@ -614,7 +616,7 @@ describe("Antigravity turns, the hard cases", () => {
         .pipe(Effect.exit, Effect.forkScoped);
       yield* Effect.sleep("100 millis");
       yield* agy.adapter.interruptTurn(agy.threadId);
-      // The cancel deadline (15 seconds) passes and the agent is restarted.
+      // The cancel deadline passes and the agent is restarted.
       yield* agy.waitFor((events) => completedTurns(events).length === 1, 2_500);
       expect(completedTurns(agy.events)[0]).toMatchObject({
         turnId,
@@ -847,7 +849,7 @@ describe("Antigravity turns, the hard cases", () => {
     Effect.gen(function* () {
       const agy = yield* startAgy("subagent-quiet", (descriptor) => ({
         ...descriptor,
-        turnMachine: { ...descriptor.turnMachine!, replyQuietLimit: Duration.seconds(1) },
+        turnMachine: { ...descriptor.turnMachine!, replyQuietLimit: Duration.millis(250) },
       }));
       const { turnId } = yield* agy.adapter.sendTurn({
         threadId: agy.threadId,
@@ -859,4 +861,17 @@ describe("Antigravity turns, the hard cases", () => {
       expect(replyTo(agy.events, turnId)).toContain("The researcher reported.");
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
+
+  it("keeps production turn-machine timer defaults unset on the Antigravity descriptor", () => {
+    const prod = makeAntigravityDescriptor({
+      paths: { profileDir: "/tmp/agy-prod-profile", tempRoot: "/tmp/agy-prod-tmp" },
+      runtime: undefined,
+      releases: undefined,
+      signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+    });
+    expect(prod.turnMachine?.settleLimit).toBeUndefined();
+    expect(prod.turnMachine?.cancelDeadline).toBeUndefined();
+    expect(prod.turnMachine?.stopCheckInterval).toBeUndefined();
+    expect(prod.turnMachine?.outcomeWatchTimeout).toBeUndefined();
+  });
 });
