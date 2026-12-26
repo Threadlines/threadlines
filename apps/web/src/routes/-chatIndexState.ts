@@ -130,7 +130,7 @@ export function deriveHostedStaticThreadRouteState(input: {
 export type ChatIndexLanding = "redirecting" | "first-run" | "home";
 
 /**
- * The launch visit redirects into work, and shows nothing while that redirect
+ * The launch visit redirects into work, and keeps loading while that redirect
  * is on its way. Only while it is: a launch that ended without redirecting
  * (no project to open then) is settled, so a project that arrives later shows
  * Home instead of leaving the panel blank. Without projects `/` is the first

@@ -98,6 +98,11 @@ function useSidebar() {
   return context;
 }
 
+/** Whether this is drawn inside the app's frame, for what may be drawn without it. */
+function useHasSidebar(): boolean {
+  return React.use(SidebarContext) !== null;
+}
+
 /**
  * For a list that can cover the page (the phone's sheet, or the list floating
  * over a narrow window's page): call it when the user picks something there,
@@ -1254,5 +1259,6 @@ export {
   SidebarSeparator,
   SidebarTrigger,
   useCloseSidebarSheet,
+  useHasSidebar,
   useSidebar,
 };

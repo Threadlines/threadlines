@@ -18,10 +18,12 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { useComposerDraftStore } from "../composerDraftStore";
+import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { isMacPlatform } from "../lib/utils";
 import { useOptimisticThreadMessagesStore } from "../optimisticThreadMessages";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { useUiStateStore } from "../uiStateStore";
+import { Route as ThreadRoute } from "../routes/_chat.$environmentId.$threadId";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
@@ -93,8 +95,136 @@ const SIDEBAR_TOGGLE_KEYBINDING = {
   whenAst: { type: "not", node: { type: "identifier", name: "terminalFocus" } },
 } as const;
 
+/** Holds back the thread page's code, as a slow download would. */
+function holdThreadPageCode() {
+  const component = ThreadRoute.options.component as { preload?: () => Promise<void> };
+  let release = () => {};
+  const arrived = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  component.preload = () => arrived;
+  return {
+    release,
+    [Symbol.dispose]: () => {
+      release();
+      delete component.preload;
+    },
+  };
+}
+
 describe("ChatView (full app): app shell", () => {
   registerChatViewSuiteHooks();
+
+  it("lists the threads while the chat's code downloads, and opens the one picked meanwhile", async () => {
+    const pickedId = "thread-picked-while-loading" as ThreadId;
+    using threadPage = holdThreadPageCode();
+    await using mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-code-downloads" as MessageId,
+          targetText: "code downloads",
+        }),
+        pickedId,
+      ),
+    });
+    const row = (threadId: ThreadId) => page.getByTestId(`thread-row-${threadId}`);
+    const loading = page.getByTestId("chat-loading");
+    const composer = page.getByTestId("composer-editor");
+
+    await expect.element(row(THREAD_ID)).toHaveAttribute("data-active", "true");
+    await expect.element(loading).toBeInTheDocument();
+    await expect.element(composer).not.toBeInTheDocument();
+
+    await row(pickedId).click();
+    await expect.element(row(pickedId)).toHaveAttribute("data-active", "true");
+    await expect.element(loading).toBeInTheDocument();
+    // The next launch reopens what was on screen, not a thread left while it loaded.
+    expect(readLastVisitedThreadRoute(LOCAL_ENVIRONMENT_ID)).toBeNull();
+
+    threadPage.release();
+    await expect.element(composer).toBeInTheDocument();
+    await expect.element(loading).not.toBeInTheDocument();
+    expect(mounted.router.state.location.pathname).toBe(`/${LOCAL_ENVIRONMENT_ID}/${pickedId}`);
+    await expect
+      .poll(() => readLastVisitedThreadRoute(LOCAL_ENVIRONMENT_ID))
+      .toEqual({ kind: "server", threadId: pickedId });
+  });
+
+  it("leaves a rename begun while the chat's code downloads alone when the chat arrives", async () => {
+    using threadPage = holdThreadPageCode();
+    await using _mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-rename-meanwhile" as MessageId,
+        targetText: "rename meanwhile",
+      }),
+    });
+    const row = page.getByTestId(`thread-row-${THREAD_ID}`);
+    await row.click({ button: "right" });
+    await page.getByRole("button", { name: "Rename", exact: true }).click();
+    const input = row.getByRole("textbox");
+    await expect.element(input).toHaveFocus();
+    await userEvent.keyboard("Half a na");
+
+    threadPage.release();
+    await expect.element(page.getByTestId("composer-editor")).toBeInTheDocument();
+    await nextFrames(5);
+    await userEvent.keyboard("me");
+    await expect.element(input).toHaveFocus();
+    await expect.element(input).toHaveValue("Half a name");
+    expect(wsRequests.some((request) => request.type === "thread.meta.update")).toBe(false);
+  });
+
+  it("puts the message box where its outline was, beside a right panel that opens with the chat", async () => {
+    using threadPage = holdThreadPageCode();
+    await using _mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      initialPath: `/${LOCAL_ENVIRONMENT_ID}/${THREAD_ID}?sourceControl=1`,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-outline-place" as MessageId,
+        targetText: "outline place",
+      }),
+    });
+    const outline = page.getByTestId("chat-loading-message-box");
+    await expect.element(outline).toBeInTheDocument();
+    const before = outline.element().getBoundingClientRect();
+
+    threadPage.release();
+    await expect.element(page.getByTestId("composer-editor")).toBeInTheDocument();
+    const box = document.querySelector('[data-chat-composer-form="true"]')!;
+    await vi.waitFor(() => {
+      const after = box.getBoundingClientRect();
+      expect(Math.abs(after.left - before.left)).toBeLessThanOrEqual(1.5);
+      expect(Math.abs(after.right - before.right)).toBeLessThanOrEqual(1.5);
+      expect(Math.abs(after.bottom - before.bottom)).toBeLessThanOrEqual(1.5);
+    });
+  });
+
+  it("keeps the open thread up until the next one's page is ready", async () => {
+    const nextId = "thread-next" as ThreadId;
+    await using mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-stays-up" as MessageId,
+          targetText: "stays up",
+        }),
+        nextId,
+      ),
+    });
+    await expect.element(page.getByTestId("composer-editor")).toBeInTheDocument();
+
+    using threadPage = holdThreadPageCode();
+    const opened = mounted.router.navigate({ href: `/${LOCAL_ENVIRONMENT_ID}/${nextId}` });
+    await nextFrames(3);
+    expect(document.querySelector('[data-testid="chat-loading"]')).toBeNull();
+    expect(document.querySelector('[data-testid="composer-editor"]')).not.toBeNull();
+
+    threadPage.release();
+    await opened;
+    await expect.element(page.getByTestId("composer-editor")).toBeInTheDocument();
+  });
 
   it("keeps an optimistic follow-up after acknowledged history despite an earlier timestamp", async () => {
     const initial = createSnapshotForTargetUser({

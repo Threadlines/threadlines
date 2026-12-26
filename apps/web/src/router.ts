@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRouter, RouterHistory } from "@tanstack/react-router";
 
+import { PageLoading, SplashUntilFrame } from "./components/PageLoading";
 import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
 import { evictIssueQueriesForEnvironment } from "./lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "./lib/pullRequestsReactQuery";
@@ -26,12 +27,17 @@ export function getRouter(history: RouterHistory) {
     );
   }
 
-  return createRouter({
+  const router = createRouter({
     routeTree,
     history,
     context: {
       queryClient,
     },
+    // The app opens with its frame drawn while the page's own code downloads.
+    defaultPendingComponent: PageLoading,
+    defaultPendingMs: 0,
+    defaultPendingMinMs: 0,
+    InnerWrap: SplashUntilFrame,
     Wrap: ({ children }) =>
       createElement(
         QueryClientProvider,
@@ -39,6 +45,13 @@ export function getRouter(history: RouterHistory) {
         createElement(AppAtomRegistryProvider, undefined, children),
       ),
   });
+  // From then on a page stays up until the next one is ready, so moving between
+  // threads never shows a loading view.
+  const stopWaitingForFirstPage = router.subscribe("onResolved", () => {
+    stopWaitingForFirstPage();
+    router.update({ ...router.options, defaultPendingMs: Number.POSITIVE_INFINITY });
+  });
+  return router;
 }
 
 export type AppRouter = ReturnType<typeof getRouter>;

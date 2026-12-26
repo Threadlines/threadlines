@@ -2,34 +2,18 @@ import { scopedProjectKey, scopeThreadRef } from "@threadlines/client-runtime";
 import type { ThreadId } from "@threadlines/contracts";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useState } from "react";
-import { useShallow } from "zustand/react/shallow";
 
-import {
-  ComputersDisconnectedState,
-  HostedStaticConnectionErrorState,
-  HostedStaticLoadingState,
-  HostedStaticOnboardingState,
-  WorkspaceLoadingState,
-} from "../components/ConnectionStatusStates";
+import { ChatIndexLoading, useChatIndexState } from "../components/ChatLoading";
 import { usePickUps } from "../components/chat/PickUp";
 import { HomeDraftView } from "../components/HomeDraftView";
 import { NoActiveThreadState } from "../components/NoActiveThreadState";
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
 import {
-  useSavedEnvironmentRegistryStore,
-  useSavedEnvironmentRuntimeStore,
-} from "../environments/runtime";
-import {
   readLastVisitedThreadRoute,
   resolveRestorableThreadRoute,
 } from "../lastVisitedThreadRoute";
 import { isLaunchVisitConsumed, markLaunchVisitConsumed, readLaunchFolder } from "../launchVisit";
-import {
-  selectBootstrapCompleteForActiveEnvironment,
-  selectProjectsAcrossEnvironments,
-  selectThreadShellByRef,
-  useStore,
-} from "../store";
+import { selectThreadShellByRef, useStore } from "../store";
 import { isElectron } from "../env";
 import { getPrimaryKnownEnvironment } from "../environments/primary";
 import { useServerWelcome } from "../rpc/serverState";
@@ -38,48 +22,21 @@ import { isFirstLaunchOfLaterDay, noteOpenedOn, today } from "../gettingStarted"
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { getClientSettings, useClientSettingsHydrated } from "../hooks/useSettings";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "../components/setup/firstRunGateState";
-import { deriveChatIndexState, resolveChatIndexLanding } from "./-chatIndexState";
+import { resolveChatIndexLanding } from "./-chatIndexState";
 
 const LAUNCH_WAIT_MS = 1_000;
 
 function ChatIndexRouteView() {
-  const { authGateState } = Route.useRouteContext();
-  const savedEnvironments = useSavedEnvironmentRegistryStore(
-    useShallow((state) => Object.values(state.byId)),
-  );
-  const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
-  const environmentStateById = useStore((state) => state.environmentStateById);
-  const projectCount = useStore((state) => selectProjectsAcrossEnvironments(state).length);
-  const bootstrapComplete = useStore(selectBootstrapCompleteForActiveEnvironment);
+  const indexState = useChatIndexState();
   const setupGate = useFirstRunSetupGate(useSetupEnvironmentId());
 
-  const indexState = deriveChatIndexState({
-    hostedStatic: authGateState.status === "hosted-static",
-    bootstrapComplete,
-    savedEnvironments,
-    savedEnvironmentRuntimeById,
-    environmentStateById,
-    projectCount,
-  });
-
-  switch (indexState.kind) {
-    case "unpaired":
-      return <HostedStaticOnboardingState />;
-    case "disconnected":
-      return <ComputersDisconnectedState environmentIds={indexState.environmentIds} />;
-    case "loading":
-      return <HostedStaticLoadingState label={indexState.label} />;
-    case "workspace-loading":
-      return <WorkspaceLoadingState />;
-    case "connection-error":
-      return (
-        <HostedStaticConnectionErrorState label={indexState.label} message={indexState.message} />
-      );
-    case "ready":
-      // A first run goes to setup (the chat layout's redirect) instead of
-      // opening a draft it would only leave again.
-      return setupGate === "pending" ? <WorkspaceLoadingState /> : <DefaultProjectDraftRedirect />;
-  }
+  // A first run goes to setup (the chat layout's redirect) instead of opening
+  // a draft it would only leave again.
+  return indexState.kind === "ready" && setupGate !== "pending" ? (
+    <DefaultProjectDraftRedirect />
+  ) : (
+    <ChatIndexLoading />
+  );
 }
 
 /**
@@ -195,8 +152,8 @@ function DefaultProjectDraftRedirect() {
     openLastVisitedOrDefaultDraft();
   }, [activeEnvironmentId, canLaunch, defaultProjectKey]);
 
-  // The launch visit renders nothing while its redirect resolves; a deliberate
-  // visit, or a launch that had nowhere to go, is Home.
+  // The launch visit keeps the loading view up while its redirect resolves; a
+  // deliberate visit, or a launch that had nowhere to go, is Home.
   switch (
     resolveChatIndexLanding({
       isLaunchVisit,
@@ -205,7 +162,7 @@ function DefaultProjectDraftRedirect() {
     })
   ) {
     case "redirecting":
-      return null;
+      return <ChatIndexLoading />;
     case "first-run":
       return <NoActiveThreadState />;
     case "home":

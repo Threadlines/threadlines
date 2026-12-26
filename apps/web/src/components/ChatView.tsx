@@ -107,7 +107,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useNavigate, useSearch } from "@tanstack/react-router";
+import { useNavigate, useRouter, useSearch } from "@tanstack/react-router";
 import { useShallow } from "zustand/react/shallow";
 import { useGitStatus } from "~/lib/gitStatusState";
 import { shouldShowCheckoutPicker } from "~/lib/checkoutRecovery";
@@ -272,6 +272,7 @@ import {
   chatAttachmentPreviewQueryOptions,
   loadChatAttachmentBlob,
 } from "~/lib/attachmentPreviewQuery";
+import { isEditableEventTarget } from "~/lib/editableTarget";
 import { cn, randomUUID } from "~/lib/utils";
 import { CommandRunActionsContext } from "./chat/CommandRuns";
 import { useCommandRunActions } from "./chat/useCommandRunActions";
@@ -5756,7 +5757,16 @@ export default function ChatView(props: ChatViewProps) {
     enabled: !isCoarsePointer,
     focus: scheduleComposerFocus,
   });
+  // The app opened on this thread, with its frame already working while the
+  // chat's code downloaded: a rename or a search may be under way by now.
+  const router = useRouter();
+  const threadOpenedWithAppRef = useRef(
+    router.state.resolvedLocation === undefined ? activeThread?.id : undefined,
+  );
   useEffect(() => {
+    if (activeThread?.id !== threadOpenedWithAppRef.current) {
+      threadOpenedWithAppRef.current = undefined;
+    }
     if (
       !activeThread?.id ||
       skipEntryComposerFocus ||
@@ -5767,6 +5777,12 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const frame = window.requestAnimationFrame(() => {
+      if (
+        threadOpenedWithAppRef.current !== undefined &&
+        isEditableEventTarget(document.activeElement)
+      ) {
+        return;
+      }
       focusComposer();
     });
     return () => {

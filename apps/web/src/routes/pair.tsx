@@ -24,6 +24,8 @@ export const Route = createFileRoute("/pair")({
   },
   component: PairRouteView,
   pendingComponent: PairRoutePendingView,
+  pendingMs: 1_000,
+  pendingMinMs: 500,
 });
 
 function PairRouteView() {
