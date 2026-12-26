@@ -302,7 +302,7 @@ describe("AgentSetupScreen", () => {
   const heading = (name: string) => page.getByRole("heading", { name, level: 1 });
   const modelPicker = () =>
     page.getByRole("group", { name: "Agent" }).getByRole("button", { name: / model/ });
-  const pickModelOf = async (driver: string) => {
+  const pickModelOf = async (driver: string, shown = `${driver} model`) => {
     await modelPicker().click();
     await vi.waitFor(() => {
       const tab = document.querySelector<HTMLElement>(`[data-model-picker-tab="${driver}"]`);
@@ -310,7 +310,7 @@ describe("AgentSetupScreen", () => {
       tab!.click();
     });
     await page.getByRole("option", { name: `${driver} model` }).click();
-    await expect.element(modelPicker()).toHaveTextContent(`${driver} model`);
+    await expect.element(modelPicker()).toHaveTextContent(shown);
   };
   const agentRows = () =>
     page
@@ -653,9 +653,23 @@ describe("AgentSetupScreen", () => {
       instanceId: ProviderInstanceId.make("codex"),
       model: "codex-model",
     });
-    setServerConfigSnapshot(serverConfig([provider("codex"), provider("claudeAgent")]));
+    const effort = {
+      id: "effort",
+      label: "Effort",
+      type: "select" as const,
+      options: [
+        { id: "medium", label: "Medium", isDefault: true },
+        { id: "high", label: "High" },
+      ],
+    };
+    const claude = provider("claudeAgent");
+    const models = claude.models.map((model) => ({
+      ...model,
+      capabilities: createModelCapabilities({ optionDescriptors: [effort] }),
+    }));
+    setServerConfigSnapshot(serverConfig([provider("codex"), { ...claude, models }]));
     mounted = await renderSetup().mounted;
-    await pickModelOf("claudeAgent");
+    await pickModelOf("claudeAgent", "claudeAgent model·High");
     await page.getByRole("button", { name: "Explain this project" }).click();
     await vi.waitFor(() => {
       const store = useComposerDraftStore.getState();

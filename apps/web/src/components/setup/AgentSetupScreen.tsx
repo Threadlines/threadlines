@@ -21,6 +21,7 @@ import {
   type RuntimeMode,
   type SetupTelemetryEvent,
 } from "@threadlines/contracts";
+import { createModelSelection } from "@threadlines/shared/model";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
@@ -290,11 +291,13 @@ export function AgentSetupScreen() {
       : chosenSelection
         ? offeredModelSelection(config, chosenSelection)
         : defaultModelSelectionFor(config, agent.instanceId);
-  // Remembered for the next thread too, as a pick in the chat is. Read back, so
-  // this thread starts with the reasoning a pick without its own was given.
+  // Remembered for the next thread too, as a pick in the chat is. This thread
+  // takes its reasoning from there: a pick without its own keeps the agent's last.
   const pickModelSelection = (selection: ModelSelection) => {
     useComposerDraftStore.getState().setStickyModelSelection(selection);
-    setPickedSelection(lastUsedSelection());
+    setPickedSelection(
+      createModelSelection(selection.instanceId, selection.model, lastUsedSelection()?.options),
+    );
   };
   const runtimeMode = pickedRuntimeMode ?? config?.settings.newThreadRuntimeMode;
   const generalChatsProject = useStore((state) =>
