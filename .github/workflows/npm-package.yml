@@ -55,6 +55,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the changelog for the web build. Only CI verifies vendored Effect.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/.repos/effect/
+            !/docs/marketing/
+            !/docs/design/**/*.png
+            !/apps/marketing/public/
 
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
@@ -71,7 +80,14 @@ jobs:
           THREADLINES_POSTHOG_KEY: ${{ secrets.THREADLINES_POSTHOG_KEY }}
           THREADLINES_POSTHOG_HOST: ${{ vars.THREADLINES_POSTHOG_HOST }}
           THREADLINES_TELEMETRY_ENABLED: ${{ vars.THREADLINES_TELEMETRY_ENABLED }}
-        run: vp exec vp run --filter @threadlines/server build
+        shell: bash
+        run: |
+          # npm ships the regular server. The second bundle is for Windows
+          # desktop, and the brand step below replaces the development icons.
+          vp exec vp run --filter @threadlines/web build
+          cd apps/server
+          vp exec vp pack --filter server --no-report
+          mv ../web/dist dist/client
 
       - name: Prepare npm package
         run: node scripts/prepare-server-npm-package.ts
@@ -85,17 +101,9 @@ jobs:
           fi
           node scripts/apply-web-brand-assets.ts "$brand" release/npm-server/dist/client
 
-      - name: Dry-run npm package
-        working-directory: release/npm-server
-        shell: bash
-        run: |
-          npm pack --dry-run 2>&1 | tee /tmp/npm-pack-dry-run.log
-          grep -q "dist/client/index.html" /tmp/npm-pack-dry-run.log
-
       # Install the packed tarball the way a real `npx @threadlines/server` user
       # would (fresh tree, registry-resolved transitive deps) and require it to
-      # boot. Catches what the tarball grep cannot: dependency skew like the
-      # 0.3.1 release, where a peer range resolved to a second copy of effect
+      # boot. In the 0.3.1 release a peer range resolved to a second copy of effect
       # and the server exited 1 before printing anything. Telemetry is off so
       # each throwaway boot doesn't count as a new installation in PostHog.
       - id: smoke_pack
@@ -117,6 +125,8 @@ jobs:
           smoke_dir="$(mktemp -d)"
           cd "$smoke_dir"
           npm install --no-audit --no-fund --loglevel=error "$pack_dir/$tarball"
+          # Check the installed tarball instead of compressing it again for a dry run.
+          test -s node_modules/@threadlines/server/dist/client/index.html
           effect_copies="$(find node_modules -path '*node_modules/effect/package.json' | wc -l)"
           if [ "$effect_copies" -ne 1 ]; then
             echo "Expected exactly one installed copy of effect, found $effect_copies:"
@@ -148,6 +158,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-server-tarball
+          compression-level: 0
           path: release/npm-server/${{ steps.smoke_pack.outputs.tarball }}
           retention-days: 7
           if-no-files-found: error
