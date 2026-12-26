@@ -47,6 +47,8 @@ export interface UsageLimitNoticeState {
   /** When the thread continues by itself, or null if it needs the user. */
   readonly continueAt: string | null;
   readonly switchingOnLimit?: boolean;
+  /** Another account had room at the stop: the switch to it waits for the thread's background work. */
+  readonly switchAfterWork?: boolean;
   /** Whether the switch is offered: the reset time is known. */
   readonly canContinue: boolean;
   readonly isSaving: boolean;
@@ -76,6 +78,27 @@ export function formatResetMoment(iso: string, nowMs: number): string {
 function ResetMoment({ iso }: { iso: string }) {
   const nowMs = useRelativeTimeTick(60_000);
   return <>{formatResetMoment(iso, nowMs)}</>;
+}
+
+/** Cancels an account switch that hasn't happened yet. */
+function CancelSwitchButton({
+  usageLimit,
+  waitForReset,
+}: {
+  usageLimit: UsageLimitNoticeState;
+  /** Whether the thread still continues at the reset afterwards. */
+  waitForReset: boolean;
+}) {
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      disabled={usageLimit.isSaving}
+      onClick={() => usageLimit.onContinueChange(waitForReset)}
+    >
+      Cancel automatic switch
+    </Button>
+  );
 }
 
 export function buildThreadErrorNotice({
@@ -118,16 +141,33 @@ export function buildThreadErrorNotice({
       severity: "warning",
       lead: "Checking for another account…",
       wrapActions: true,
-      actions: (
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={usageLimit.isSaving}
-          onClick={() => usageLimit.onContinueChange(false)}
-        >
-          Cancel automatic switch
-        </Button>
-      ),
+      actions: <CancelSwitchButton usageLimit={usageLimit} waitForReset={false} />,
+    };
+  }
+
+  // Cancel is the only action, and the row can't be closed. Closing it or
+  // flipping Continue at reset would drop the switch without saying so, and
+  // moving accounts by hand would end the work it waits for. The ordinary
+  // notice offers all three again after Cancel.
+  if (usageLimit?.switchAfterWork) {
+    const { continueAt, resetsAt } = usageLimit;
+    return {
+      id: "thread-error-usage-limit",
+      severity: "warning",
+      lead: "Switches after background work.",
+      detail:
+        continueAt !== null ? (
+          <>
+            Or continues <ResetMoment iso={continueAt} />.
+          </>
+        ) : resetsAt !== null ? (
+          <>
+            Limit resets <ResetMoment iso={resetsAt} />.
+          </>
+        ) : undefined,
+      wrapActions: true,
+      // A wait for the reset stays on: only the switch is cancelled.
+      actions: <CancelSwitchButton usageLimit={usageLimit} waitForReset={continueAt !== null} />,
     };
   }
 

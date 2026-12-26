@@ -1466,6 +1466,125 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  /** A usage limit stopped the agent while a command ran on, and "Team" had room to take over. */
+  function mountHeldSwitch(input: {
+    resetsAt: string;
+    continueAtReset?: { resetsAt: string; at: string };
+  }) {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-held-switch"),
+      targetText: "continue this work",
+      sessionStatus: "error",
+    });
+    return mountChatView({
+      viewport: PHONE_VIEWPORT,
+      configureFixture(next) {
+        const account = {
+          ...next.serverConfig.providers[0]!,
+          continuation: { groupKey: "shared" },
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("alternate"), displayName: "Team" },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID && thread.session
+            ? {
+                ...thread,
+                latestTurn: {
+                  turnId: "turn-held-switch" as TurnId,
+                  state: "error" as const,
+                  requestedAt: NOW_ISO,
+                  startedAt: NOW_ISO,
+                  completedAt: NOW_ISO,
+                  assistantMessageId: null,
+                },
+                session: {
+                  ...thread.session,
+                  activeTurnId: null,
+                  lastError: "You've hit your session limit",
+                  lastErrorAt: NOW_ISO,
+                  lastErrorUsageLimit: {
+                    window: "session" as const,
+                    resetsAt: input.resetsAt,
+                    switchAfterWork: true as const,
+                  },
+                  ...(input.continueAtReset ? { continueAtReset: input.continueAtReset } : {}),
+                  pendingBackgroundTaskCount: 1,
+                  awaitedBackgroundTaskCount: 1,
+                  awaitedBackgroundTasks: [
+                    { kind: "command" as const, description: "Run the tests" },
+                  ],
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+  }
+
+  it.each([
+    { name: "alone", waitsForReset: false },
+    { name: "with Continue at reset on", waitsForReset: true },
+  ])(
+    "says a switch waits for background work, and cancels only the switch ($name)",
+    async ({ waitsForReset }) => {
+      const resetsAt = isoAt(3_600);
+      const wait = { resetsAt, at: isoAt(3_660) };
+      const mounted = await mountHeldSwitch({
+        resetsAt,
+        ...(waitsForReset ? { continueAtReset: wait } : {}),
+      });
+      try {
+        const held = page.getByText("Switches after background work.");
+        const cancel = page.getByRole("button", { name: "Cancel automatic switch" });
+        const manual = page.getByRole("button", { name: /Use .*Team/ });
+        const continueSwitch = page.getByRole("switch", { name: "Continue at reset" });
+        await expect.element(held).toBeVisible();
+        // Moving by hand would end the work the switch waits for, and the
+        // Continue at reset switch would drop it: both come back after Cancel.
+        await expect.element(manual).not.toBeInTheDocument();
+        await expect.element(continueSwitch).not.toBeInTheDocument();
+        await cancel.click();
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.continue-at-reset.set",
+            ),
+          ).toMatchObject({ threadId: THREAD_ID, lastErrorAt: NOW_ISO, enabled: waitsForReset });
+        });
+        emitContinueAtReset(waitsForReset ? wait : null);
+        await expect.element(held).not.toBeInTheDocument();
+        await expect.element(cancel).not.toBeInTheDocument();
+        await expect.element(continueSwitch).toHaveAttribute("aria-checked", String(waitsForReset));
+        await expect.element(manual).toBeVisible();
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("stops announcing a waiting switch once the limit has reset", async () => {
+    // The work outlasted the limit, so the server will drop the switch.
+    const mounted = await mountHeldSwitch({ resetsAt: isoAt(0) });
+    try {
+      await expect.element(page.getByRole("button", { name: /Use .*Team/ })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Cancel automatic switch" }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("offers the first account's other logins once Stop ends a move to a backup", async () => {
     const snapshot = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-stopped-move"),
