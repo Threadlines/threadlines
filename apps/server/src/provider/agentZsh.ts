@@ -26,7 +26,6 @@ const USER_ZDOTDIR = "THREADLINES_USER_ZDOTDIR";
 const ZSHENV = `# Written by Threadlines when it starts, for the shells its agents run.
 # Your own zsh files still load.
 threadlines_folder="$ZDOTDIR"
-threadlines_yours="\${${USER_ZDOTDIR}:-}"
 if [[ -n "\${${USER_ZDOTDIR}:-}" ]]; then
   export ZDOTDIR="$${USER_ZDOTDIR}"
 else
@@ -50,12 +49,12 @@ if [[ -z "\${ZSH_SCRIPT:-}" ]]; then
 fi
 # Codex starts a second zsh for the command itself. That one starts here too.
 if [[ "\${ZSH_EXECUTION_STRING:-}" == *shell_snapshots*"exec '"*"' -c '"* ]]; then
-  export ZDOTDIR="$threadlines_folder"
-  if [[ -n "$threadlines_yours" ]]; then
-    export ${USER_ZDOTDIR}="$threadlines_yours"
+  if [[ -n "\${ZDOTDIR:-}" ]]; then
+    export ${USER_ZDOTDIR}="$ZDOTDIR"
   fi
+  export ZDOTDIR="$threadlines_folder"
 fi
-unset threadlines_folder threadlines_yours
+unset threadlines_folder
 `;
 
 /** Writes the `.zshenv` agents' shells start from. */

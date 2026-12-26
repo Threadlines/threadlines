@@ -58,31 +58,50 @@ describe("agentZsh", () => {
   );
 
   it.skipIf(!fs.existsSync(ZSH))("reaches the second zsh Codex runs a command in", () => {
-    const [state, own, work] = [folder(), folder(), folder()];
+    const [state, home, own, work] = [folder(), folder(), folder(), folder()];
     const ours = path.join(state, "agent-zsh");
     writeAgentZsh(ours);
-    fs.writeFileSync(path.join(own, ".zshenv"), "export FROM=own\n");
+    fs.writeFileSync(path.join(home, ".zshenv"), `export ZDOTDIR=${own}\n`);
+    fs.writeFileSync(path.join(own, ".zshenv"), "FROM=own\n");
     // Codex 0.180's wrapper: a saved copy of the user's shell, then the
     // variables its settings name, then the command in a zsh of its own.
     const saved = path.join(work, "shell_snapshots", "thread.sh");
     fs.mkdirSync(path.dirname(saved));
     fs.writeFileSync(saved, `export ZDOTDIR=${own}\n`);
-    const env = { HOME: work, PATH: "/usr/bin:/bin", ZDOTDIR: own };
-    const started = { ...env, ...agentZshEnvironment(ours, env) };
-    const named = `shell_environment_policy.set.ZDOTDIR="${ours}"`;
-    expect(codexAppServerArgs({ environment: started })).toContain(named);
-    expect(codexSideAnswerAppServerArgs({ environment: started, kind: "ask" })).toContain(named);
-    const run = (command: string) =>
+    const run = (command: string, base: NodeJS.ProcessEnv) =>
       execFileSync(
         ZSH,
         [
           "-c",
           `kept="$ZDOTDIR"\n. '${saved}'\nexport ZDOTDIR="$kept"\n\nexec '${ZSH}' -c '${command}'`,
         ],
-        { cwd: work, encoding: "utf8", env: started },
+        {
+          cwd: work,
+          encoding: "utf8",
+          env: { ...base, ...agentZshEnvironment(ours, base) },
+        },
       ).trim();
-    expect(run('echo docs/*.md "$FROM $ZDOTDIR"')).toBe(`docs/*.md own ${own}`);
-    expect(run(`${ZSH} -c "[[ -o nomatch ]] && echo as zsh has it"`)).toBe("as zsh has it");
+    // The user's folder, named by their own ~/.zshenv or before anything starts.
+    const base = { HOME: home, PATH: "/usr/bin:/bin" };
+    for (const env of [base, { ...base, ZDOTDIR: own }]) {
+      expect(run('echo docs/*.md "$FROM $ZDOTDIR"', env)).toBe(`docs/*.md own ${own}`);
+      expect(run(`${ZSH} -c "[[ -o nomatch ]] && echo as zsh has it"`, env)).toBe("as zsh has it");
+    }
+  });
+
+  it("names our folder in Codex's settings, unless the user's settings name one", () => {
+    const [state, home] = [folder(), folder()];
+    const ours = path.join(state, "agent-zsh");
+    writeAgentZsh(ours);
+    const environment = { CODEX_HOME: home, ...agentZshEnvironment(ours, {}) };
+    const named = `shell_environment_policy.set.ZDOTDIR="${ours}"`;
+    expect(codexAppServerArgs({ environment })).toContain(named);
+    expect(codexSideAnswerAppServerArgs({ environment, kind: "ask" })).toContain(named);
+    fs.writeFileSync(
+      path.join(home, "config.toml"),
+      '[shell_environment_policy.set]\nZDOTDIR = "/home/sam/codex-zsh"\n',
+    );
+    expect(codexAppServerArgs({ environment }).join(" ")).not.toContain("ZDOTDIR");
   });
 
   it("changes nothing once its file is gone, so the user's own files still load", () => {

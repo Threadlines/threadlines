@@ -1,3 +1,7 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+
 import * as Duration from "effect/Duration";
 
 import { planCliSpawn } from "../cliSpawn.ts";
@@ -226,13 +230,23 @@ export function codexSideAnswerAppServerArgs(input: {
 /**
  * Codex loads a saved copy of the user's shell before each command, and that
  * copy can set `ZDOTDIR` back to the user's own folder. Codex restores the
- * variables its settings name after loading it, so this names ours.
+ * variables its settings name after loading it, so this names ours. A user
+ * whose own settings name a folder keeps theirs.
  */
 function codexShellArgs(environment: NodeJS.ProcessEnv | undefined): ReadonlyArray<string> {
   const folder = environment && agentZshFolder(environment);
-  return folder === undefined
+  return folder === undefined || codexConfigNamesZdotdir(environment)
     ? []
     : ["-c", `shell_environment_policy.set.ZDOTDIR=${JSON.stringify(folder)}`];
+}
+
+function codexConfigNamesZdotdir(environment: NodeJS.ProcessEnv | undefined): boolean {
+  const home = environment?.CODEX_HOME || nodePath.join(os.homedir(), ".codex");
+  try {
+    return fs.readFileSync(nodePath.join(home, "config.toml"), "utf8").includes("ZDOTDIR");
+  } catch {
+    return false;
+  }
 }
 
 /**
