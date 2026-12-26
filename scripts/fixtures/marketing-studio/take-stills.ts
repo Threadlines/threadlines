@@ -2,7 +2,7 @@
 // @effect-diagnostics globalConsole:off globalTimers:off nodeBuiltinImport:off
 /**
  * The marketing site's app pictures (apps/marketing/public/Screenshots/app),
- * each in its showcase theme, taken in the running Marketing Capture Studio:
+ * each in its scene's theme, taken in the running Marketing Capture Studio:
  *
  *   node scripts/fixtures/marketing-studio/take-stills.ts            # every picture
  *   node scripts/fixtures/marketing-studio/take-stills.ts picker-fx  # some of them
@@ -275,8 +275,17 @@ async function useStudioFolders(page: Page): Promise<void> {
   })()`);
 }
 
+/** A new install hasn't picked a model: the first message box shows the agent's default, not the studio's last pick. */
+async function forgetLastModel(page: Page): Promise<void> {
+  await page.evaluate(`(async () => {
+    const { useComposerDraftStore } = await import("/src/composerDraftStore.ts");
+    useComposerDraftStore.setState({ stickyModelSelectionByProvider: {}, stickyActiveProvider: null });
+  })()`);
+}
+
 async function openSetup(page: Page): Promise<void> {
   await useStudioFolders(page);
+  await forgetLastModel(page);
   await page.evaluate(`location.hash = "#/settings/providers"`);
   await page.locator('button:has-text("Open setup"), a:has-text("Open setup")').first().click();
   await page.locator('text="What should we work on?"').first().waitFor({ timeout: 10_000 });
@@ -289,7 +298,7 @@ async function openSetup(page: Page): Promise<void> {
     throw new Error("An agent on the setup screen isn't ready; fix it in the studio first.");
   // The list names the accounts, and pushes the projects and the first message off the page.
   await page.locator('button:has-text("Hide agents")').first().click();
-  // The branch drawing at the top draws itself in.
+  // The agents' threads at the top draw themselves in.
   await page.waitForTimeout(3_000);
   // A reload since useStudioFolders would have read the real history.
   const studioOnly = await page.evaluate<boolean>(

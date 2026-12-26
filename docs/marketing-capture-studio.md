@@ -213,8 +213,9 @@ renderer (`vp run marketing:studio`), whose modules the scripts load in the page
 
 ### The site's app pictures
 
-The pictures in `apps/marketing/public/Screenshots/app` are `still-*` scenes, each in its
-showcase theme at Glass 80. Two more scene fields cover what they show: `screen: "setup"` for
+The pictures in `apps/marketing/public/Screenshots/app` are `still-*` scenes, most in a
+showcase theme at Glass 80. The start screen is in the app's own dark theme: it covers a theme's
+art, so a showcase theme would only look like the wrong colors. Two more scene fields cover what they show: `screen: "setup"` for
 the start screen (no thread to select), and `stagedStory: "rooms"` for a thread the
 Rooms story (`docs/marketing/rooms-launch/source/take.ts`) creates with no agent running, so
 preparation leaves the thread to the story. The steps preparation can't express (holding the
@@ -233,7 +234,8 @@ one by keyboard position, and in a room it carries a "Switch … to this" chip; 
 over a row and out of the list clears it) and refuses a frame that still has one, refuses a picker picture unless the picker is open on the wanted agent's tab with models listed, both just before and just after the still (the still is taken by another process), takes the master with `still`, and writes the 2400px WebP. A picture with an
 email address in it is refused too. The start screen would list the folders this computer's own
 Claude and Codex were used in, so its picture gets the studio's projects instead, and is refused
-if any other folder could be on it or any agent isn't ready. No agent runs and no message is sent: the story's turns come from its stand-in server. Look at every master before
+if any other folder could be on it or any agent isn't ready. It shows the agent's default model, as
+a new install does, not the one last picked in the studio. No agent runs and no message is sent: the story's turns come from its stand-in server. Look at every master before
 publishing; one that shows anything personal is deleted, not cropped.
 
 Preflight fails unless all of the following are true:
