@@ -192,23 +192,37 @@ describe("useCommandRunActions", () => {
     const width = new Promise<number>((resolve) => void (measured = () => resolve(63)));
     const focusTerminal = vi.fn();
     const other = { ...REQUEST, requestId: CommandRequestId.make("other"), command: "gh pr list" };
-    const screen = await render(
+    const chat = (requests: ReadonlyArray<OrchestrationCommandRequest>) => (
       <Harness
         runs={[]}
-        requests={[REQUEST, other]}
+        requests={requests}
         focusTerminal={focusTerminal}
         measureTerminalCols={() => width}
-      />,
+      />
     );
+    const screen = await render(chat([REQUEST, other]));
     try {
       const buttons = page.getByRole("button", { name: "Put in terminal" });
+      // Taps the first card, whose button then goes away, and taps it again
+      // once the chat has scrolled it out and back.
+      const scrollAwayAndBack = async () => {
+        await screen.rerender(chat([]));
+        await screen.rerender(chat([REQUEST, other]));
+        await expect.poll(() => buttons.elements()).toHaveLength(2);
+      };
+      const tapFirst = async () => {
+        await buttons.nth(0).click();
+        await expect.poll(() => buttons.elements()).toHaveLength(1);
+      };
       // Before the width is known, and while the server has yet to answer.
-      await buttons.nth(0).click();
-      await buttons.nth(0).click();
-      await buttons.nth(1).click();
+      await tapFirst();
+      await scrollAwayAndBack();
+      await tapFirst();
+      await buttons.click();
       measured();
       await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
-      await buttons.nth(0).click();
+      await scrollAwayAndBack();
+      await tapFirst();
       answer();
       await vi.waitFor(() => expect(focusTerminal).toHaveBeenCalledTimes(2));
       expect(start.mock.calls.map(([input]) => input.command)).toEqual([
