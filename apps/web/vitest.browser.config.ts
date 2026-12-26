@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { playwright } from "vite-plus/test/browser-playwright";
 import "vite-plus/test/config";
@@ -20,6 +22,26 @@ const browserViteConfig = {
 export default mergeConfig(
   browserViteConfig,
   defineConfig({
+    plugins: [
+      {
+        name: "threadlines:browser-dependency-maps",
+        enforce: "post",
+        // Link the hidden maps on disk so Vitest can still resolve dependency
+        // frames. Adding the link here also makes Vite honor the empty inline
+        // map for files with no imports to rewrite.
+        transform(code, id) {
+          const env = this.environment;
+          if (env.mode !== "dev") return;
+          const path = id.split("?", 1)[0] ?? id;
+          // Vitest excludes MSW from prebundling. Its JS has adjacent maps too.
+          if (!env.depsOptimizer?.isOptimizedDepFile(id) && !path.includes("/node_modules/msw/")) {
+            return;
+          }
+          if (!path.endsWith(".js") || !existsSync(`${path}.map`)) return;
+          return `${code}\n//# sourceMappingURL=${basename(path)}.map`;
+        },
+      },
+    ],
     resolve: {
       alias: {
         "~": srcPath,
@@ -57,6 +79,8 @@ export default mergeConfig(
           },
         ],
         headless: true,
+        // Avoid sending the full maps to every headless test tab.
+        dependencySourcemaps: false,
         // The specs were written for Vitest 4, where text locators match part
         // of an element's text. Vitest 5 matches the whole text by default,
         // which would quietly weaken checks that a fragment is absent, such
