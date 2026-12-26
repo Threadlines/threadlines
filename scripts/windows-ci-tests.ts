@@ -233,8 +233,12 @@ const serverGroups = {
   "providers-cleanup": [...serverSuites.providers, ...serverSuites.cleanup],
 } as const;
 
+function isServerSuite(name: string): name is keyof typeof serverGroups {
+  return Object.hasOwn(serverGroups, name);
+}
+
 export function windowsServerFiles(suite: string): ReadonlyArray<string> {
-  return Object.hasOwn(serverGroups, suite) ? serverGroups[suite as keyof typeof serverGroups] : [];
+  return isServerSuite(suite) ? serverGroups[suite] : [];
 }
 
 const otherSuites = {
@@ -258,10 +262,10 @@ function main(): void {
     );
   }
   for (const suite of suites) {
-    if (suite === "desktop" || suite === "native" || suite === "packages") {
-      otherSuites[suite]();
+    if (isServerSuite(suite)) {
+      runServerTests(`Windows server tests (${suite})`, serverGroups[suite]);
     } else {
-      runServerTests(`Windows server tests (${suite})`, windowsServerFiles(suite));
+      otherSuites[suite]();
     }
   }
 
