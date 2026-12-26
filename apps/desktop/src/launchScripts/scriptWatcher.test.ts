@@ -41,8 +41,10 @@ if (manner === "supervisor") {
 `;
 
 /**
- * Loaded into a watcher, it has every attempt to stop a script fail, though not
- * at once, while the file "stuck" exists. It leaves the file "tried" behind.
+ * Loaded into a watcher, it has every attempt to stop a script fail while the
+ * file "stuck" exists. While the file "hold" also exists, Windows `taskkill`
+ * waits until the test removes "hold" so a queued edit arrives deterministically
+ * during the in-flight stop. It leaves the file "tried" behind.
  */
 const STUCK = `
 import childProcess from "node:child_process";
@@ -56,10 +58,14 @@ const failsToStop = () => {
 const { kill } = process;
 process.kill = (pid, signal) => (signal !== 0 && failsToStop()) || kill.call(process, pid, signal);
 const { execFile } = childProcess;
-childProcess.execFile = (file, args, options, done) =>
-  file.endsWith("taskkill.exe") && failsToStop()
-    ? setTimeout(done, 3_000, new Error("taskkill failed"), "")
-    : execFile(file, args, options, done);
+childProcess.execFile = (file, args, options, done) => {
+  if (!(file.endsWith("taskkill.exe") && failsToStop())) return execFile(file, args, options, done);
+  const finish = () => done(new Error("taskkill failed"), "");
+  if (!existsSync("hold")) return setTimeout(finish, 20);
+  const deadline = Date.now() + 10_000;
+  const poll = () => (!existsSync("hold") || Date.now() >= deadline ? finish() : setTimeout(poll, 20));
+  poll();
+};
 syncBuiltinESMExports();
 `;
 
@@ -149,6 +155,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const owner of owners) owner.kill("SIGKILL");
+  fs.rmSync(path.join(folder, "hold"), { force: true });
   fs.rmSync(path.join(folder, "stuck"), { force: true });
   await Promise.all(watchers.map((watcher) => watcher.stop()));
   for (const pid of runs().map(Number).filter(Number.isInteger)) {
@@ -231,11 +238,14 @@ describe("the script watcher", () => {
     "says so instead of starting an edited script when the old one can't be stopped",
     async () => {
       const { watcher, reports } = await startStuckScript();
+      const hold = path.join(folder, "hold");
+      fs.writeFileSync(hold, "");
       watcher.send([{ id: "mistyped", command: "echo mistyped" }]);
       const tried = path.join(folder, "tried");
       await vi.waitFor(() => expect(fs.existsSync(tried)).toBe(true), WAIT);
 
       watcher.send([{ id: "new", command: programCommand() }]);
+      fs.rmSync(hold, { force: true });
 
       await vi.waitFor(() => expect(reports.at(-1)?.id).toBe("new"), WAIT);
       expect(reports.slice(1)).toEqual([

@@ -34,6 +34,7 @@ type CheckRunEvaluation = {
 // gate the same way. Keep these in step with the `server_test`, `windows_test`
 // and `browser` matrices in .github/workflows/ci.yml.
 export const DEFAULT_REQUIRED_CHECKS = [
+  "Format and Lint",
   "Checks and Build",
   "Typecheck Web",
   "Typecheck Server",
@@ -46,6 +47,7 @@ export const DEFAULT_REQUIRED_CHECKS = [
   "Server Test (4/5)",
   "Server Test (5/5)",
   "Windows Test (desktop)",
+  "Windows Test (browsers)",
   "Windows Test (native)",
   "Windows Test (packages)",
   "Windows Test (server)",
@@ -54,16 +56,14 @@ export const DEFAULT_REQUIRED_CHECKS = [
   "Windows Test (index)",
   "Windows Test (cleanup)",
   "Windows Test (git)",
-  "Browser Test (1/10)",
-  "Browser Test (2/10)",
-  "Browser Test (3/10)",
-  "Browser Test (4/10)",
-  "Browser Test (5/10)",
-  "Browser Test (6/10)",
-  "Browser Test (7/10)",
-  "Browser Test (8/10)",
-  "Browser Test (9/10)",
-  "Browser Test (10/10)",
+  "Browser Test (1/8)",
+  "Browser Test (2/8)",
+  "Browser Test (3/8)",
+  "Browser Test (4/8)",
+  "Browser Test (5/8)",
+  "Browser Test (6/8)",
+  "Browser Test (7/8)",
+  "Browser Test (8/8)",
   "Release Smoke",
 ];
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 15 * 60;

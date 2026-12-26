@@ -132,11 +132,15 @@ async function mountWithTwoComputers(
  */
 async function openProjectMenuItem(label: string): Promise<void> {
   await page.getByTestId("inbox-scope-trigger").click();
-  const manageButton = await vi.waitFor(() => {
-    const button = document.querySelector<HTMLElement>('button[aria-label="Manage Project"]');
-    expect(button).not.toBeNull();
-    return button!;
-  });
+  await expect.element(page.getByTestId("inbox-scope-all")).toBeVisible();
+  const manageButton = await vi.waitFor(
+    () => {
+      const button = document.querySelector<HTMLElement>('button[aria-label="Manage Project"]');
+      expect(button).not.toBeNull();
+      return button!;
+    },
+    { timeout: 5_000 },
+  );
   await userEvent.hover(manageButton.closest<HTMLElement>('[role="menuitemcheckbox"]')!);
   await page.getByRole("button", { name: "Manage Project" }).click();
   await page.getByRole("button", { name: label }).click();
