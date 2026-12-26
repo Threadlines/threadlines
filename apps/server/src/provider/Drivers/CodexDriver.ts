@@ -493,6 +493,7 @@ const WINDOWS_NATIVE_INSTALL = makeWindowsNativeInstaller({
 const UNIX_NATIVE_INSTALL = makeUnixNativeInstaller({
   url: "https://chatgpt.com/codex/install.sh",
   shell: "sh",
+  acceptsWget: true,
   lockKey: "codex-native",
   environmentPatch: { CODEX_NON_INTERACTIVE: "1" },
 });

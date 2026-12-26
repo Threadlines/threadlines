@@ -5,6 +5,8 @@ import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as EffectAcpErrors from "effect-acp/errors";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -13,12 +15,16 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@threadlines/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { NoOpProviderEventLoggers, ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import { checkAcpProviderStatus, enrichAcpSnapshot, makeAcpCatalogCache } from "./AcpProvider.ts";
 import {
   groupSessionCommands,
   withSessionCommands,
+  makeAcpProviderDriver,
   makeAcpProviderMaintenanceResolver,
   resolveAcpBinaryPath,
 } from "./AcpProviderDriver.ts";
@@ -122,11 +128,22 @@ describe("resolveAcpBinaryPath", () => {
 describe("makeAcpProviderMaintenanceResolver", () => {
   it("offers the platform install only while the bare binary is missing from PATH", () => {
     const resolver = makeAcpProviderMaintenanceResolver(FX_ACP_DESCRIPTOR);
-    const missing = resolver.resolve({ binaryPath: "fx", platform: "linux", env: { PATH: "" } });
-    expect(missing.install).toMatchObject({
-      executable: "bash",
-      command: "curl -fsSL https://fx.sh/setup.sh | bash",
-    });
+    // A Linux PATH can't be looked through on Windows.
+    if (process.platform !== "win32") {
+      const tools = mkdtempSync(path.join(os.tmpdir(), "acp-install-tools-"));
+      for (const tool of ["bash", "curl"]) {
+        writeFileSync(path.join(tools, tool), "#!/bin/sh\n", { mode: 0o755 });
+      }
+      const missing = resolver.resolve({
+        binaryPath: "fx",
+        platform: "linux",
+        env: { PATH: tools },
+      });
+      expect(missing.install).toMatchObject({
+        executable: "bash",
+        command: "curl -fsSL https://fx.sh/setup.sh | bash",
+      });
+    }
 
     const resolved = resolver.resolve({
       binaryPath: "fx",
@@ -252,6 +269,74 @@ it("reads ACP quota with the model catalog when the probe has no usage", async (
   expect(status.planUpgradeUrl).toBe("https://example.org/manage");
   expect(status.accountUsage?.limits[0]?.primary?.usedPercent).toBe(42);
 });
+
+it.skipIf(process.platform === "win32")(
+  "offers the install once what it needs was added and the agent is checked again",
+  async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "acp-install-needs-"));
+    const addTool = (name: string) =>
+      writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
+    addTool("bash");
+    const driver = makeAcpProviderDriver({
+      ...FX_ACP_DESCRIPTOR,
+      probe: () =>
+        Effect.succeed({
+          installed: false,
+          version: null,
+          status: "error" as const,
+          auth: { status: "unknown" as const },
+          message: "fx is not installed.",
+        }),
+    });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { snapshot } = yield* driver.create({
+          instanceId: ProviderInstanceId.make("fx"),
+          displayName: undefined,
+          accentColor: undefined,
+          environment: ["PATH", "HOME"].map((name) => ({ name, value: dir, sensitive: false })),
+          enabled: true,
+          config: { enabled: true, binaryPath: "fx", customModels: [] },
+        });
+        // The install half of the status follows the check itself.
+        const checkAgain = snapshot.refresh.pipe(
+          Effect.andThen(
+            snapshot.getSnapshot.pipe(
+              Effect.map(({ versionAdvisory }) => versionAdvisory),
+              Effect.repeat({
+                until: (advisory) => advisory?.canInstall || advisory?.installBlocker !== undefined,
+                schedule: Schedule.spaced("5 millis"),
+              }),
+            ),
+          ),
+        );
+        expect((yield* checkAgain)?.installBlocker).toBe("Install curl first, then check again.");
+
+        addTool("curl");
+        // A tool that wasn't there is looked for again after three seconds.
+        const realNow = Date.now;
+        vi.spyOn(Date, "now").mockImplementation(() => realNow() + 5_000);
+        expect((yield* checkAgain)?.canInstall).toBe(true);
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => vi.restoreAllMocks())),
+        Effect.scoped,
+        Effect.provide(
+          ServerConfig.layerTest(dir, { prefix: "acp-install-needs-state-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make(() => Effect.die("no network expected")),
+              ),
+            ),
+            Layer.provideMerge(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+            Layer.provideMerge(ServerSettingsService.layerTest()),
+          ),
+        ),
+      ),
+    );
+  },
+);
 
 describe("checkAcpProviderStatus while turned off", () => {
   it("looks for the agent on disk without starting it, and leaves fx inside WSL alone", async () => {

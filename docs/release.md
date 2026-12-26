@@ -458,6 +458,13 @@ vp run dist:desktop:artifact -- --platform linux --target AppImage --arch x64 --
 Stable and nightly GitHub Releases include the Linux x64 AppImage. The release
 workflow performs a repeatable headless boot check before it publishes the asset.
 
+The file starts with a small launcher that mounts the rest of it. The build asks
+electron-builder for the one that brings its own FUSE (`toolsets.appimage` in
+`scripts/build-desktop-artifact.ts`). Its default launcher needs FUSE 2, which
+Ubuntu 24.04 and later don't install, so up to 0.15.2 opening the file did
+nothing there. The boot check deletes FUSE 2 from the build machine and opens the
+AppImage without `--appimage-extract-and-run`, which would skip the launcher.
+
 ### Oldest supported Linux
 
 The AppImage runs on systems with glibc 2.34 or newer: Ubuntu 22.04, Debian 12,

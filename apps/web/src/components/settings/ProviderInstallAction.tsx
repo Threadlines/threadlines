@@ -7,9 +7,9 @@
  * cannot start). Everything after that arrives on the
  * provider snapshot, so both surfaces render progress from
  * `deriveProviderInstallView` and neither has to poll or hold its own copy of
- * the run. While the command is running the button gives way to the status
- * line, because the row already says what is happening and a second click
- * would only be refused.
+ * the run. While the command is running the button gives way to what it is
+ * doing, because a second click would only be refused. Why a run failed is the
+ * row's own status line (`providerInstallFailureText`), which has the room.
  *
  * @module ProviderInstallAction
  */
@@ -27,7 +27,7 @@ import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
 import {
   isProviderInstallInFlight,
-  providerInstallStatusText,
+  providerInstallProgressText,
   type ProviderInstallView,
 } from "./providerInstall";
 
@@ -120,38 +120,29 @@ export function ProviderInstallAction({
   });
   const verb = view.kind === "reinstall" ? "Reinstall" : "Install";
   const name = displayName ?? PROVIDER_DISPLAY_NAMES[driverKind] ?? String(driverKind);
-  const statusText = providerInstallStatusText({ view, isStarting });
-  const inFlight = isProviderInstallInFlight({ view, isStarting });
 
+  if (isProviderInstallInFlight({ view, isStarting })) {
+    return (
+      <span
+        className={cn(
+          "flex min-w-0 items-center gap-1.5 text-[12px] text-muted-foreground",
+          statusClassName,
+        )}
+      >
+        <LoaderIcon className="size-3 shrink-0 animate-spin" aria-hidden />
+        <span className="min-w-0 truncate">{providerInstallProgressText(view)}</span>
+      </span>
+    );
+  }
+  const retries = view.status !== "idle" && view.kind === "install";
   return (
-    <>
-      {statusText === null ? null : (
-        <span
-          className={cn(
-            "flex min-w-0 items-center gap-1.5 text-[12px]",
-            inFlight ? "text-muted-foreground" : "text-destructive",
-            statusClassName,
-          )}
-          data-provider-install-status={inFlight ? "running" : "failed"}
-        >
-          {inFlight ? <LoaderIcon className="size-3 shrink-0 animate-spin" aria-hidden /> : null}
-          <span className="min-w-0 truncate">{statusText}</span>
-        </span>
-      )}
-      {inFlight ? null : (
-        <Button
-          size="xs"
-          variant={buttonVariant ?? "default"}
-          aria-label={
-            view.status === "idle" || view.kind === "reinstall"
-              ? `${verb} ${name}`
-              : `Retry installing ${name}`
-          }
-          onClick={start}
-        >
-          {view.status === "idle" || view.kind === "reinstall" ? verb : "Retry"}
-        </Button>
-      )}
-    </>
+    <Button
+      size="xs"
+      variant={buttonVariant ?? "default"}
+      aria-label={retries ? `Retry installing ${name}` : `${verb} ${name}`}
+      onClick={start}
+    >
+      {retries ? "Retry" : verb}
+    </Button>
   );
 }

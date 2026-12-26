@@ -532,6 +532,11 @@ export const ServerProviderVersionAdvisory = Schema.Struct({
   ),
   canInstall: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
+   * What this computer needs before Threadlines can install the provider, and
+   * how to get it, in the user's words. Only sent while `canInstall` is false.
+   */
+  installBlocker: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
    * True when Threadlines can reinstall this provider's CLI in place, for one
    * that is there but cannot start (`ServerProvider.runnable` false). Absent
    * means it cannot.

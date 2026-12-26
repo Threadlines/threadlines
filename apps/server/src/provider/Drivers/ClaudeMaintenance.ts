@@ -162,6 +162,7 @@ function makeClaudeMaintenanceResolver(channel: ClaudeUpdateChannel) {
     url: "https://claude.ai/install.sh",
     shell: "bash",
     shellArgs: `-s ${channel}`,
+    acceptsWget: true,
     lockKey: "claude-native",
   });
   // Downloads and swaps in the release itself, without running the old one.
