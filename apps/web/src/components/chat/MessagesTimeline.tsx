@@ -353,6 +353,7 @@ import {
 import {
   foldedSideExchanges,
   sideLive,
+  cutByRestart,
   sideResult,
   sideRowId,
   sideStatus,
@@ -379,7 +380,7 @@ import {
   COMPACT_FEED_PX,
   useFeedWidth,
 } from "./FeedRow";
-import { feedStep, isCheckpointFileList, readFeedFacts } from "./feedSteps";
+import { feedStep, isCheckpointFileList, isRestartStop, readFeedFacts } from "./feedSteps";
 import {
   feedPartId,
   type FeedView,
@@ -6341,7 +6342,7 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
   const { roomAgents, agentModelLabeler, onRevealMessage } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
-  const name = labels?.get(roomAgentKey(row.participantId))?.name ?? "The agent";
+  const name = labels?.get(roomAgentKey(row.participantId))?.name;
   if (row.state === "answered-below") {
     // The main agent went on while this was answered: the answer landed where
     // the chat had got to, and this link leads down to its row.
@@ -6362,13 +6363,17 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
     <p
       className={cn(
         "pr-1 text-right text-xs leading-4",
-        row.state === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
+        row.state === "failed" && !cutByRestart(row.error)
+          ? "text-destructive-foreground"
+          : "text-muted-foreground",
       )}
       data-side-answer-status={row.state}
     >
-      {row.state === "failed"
-        ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
-        : `Stopped before ${name} finished.`}
+      {row.state !== "failed"
+        ? `Stopped before ${name ?? "the agent"} finished.`
+        : cutByRestart(row.error)
+          ? `Threadlines restarted before ${name ?? "the agent"} finished.`
+          : `${name ?? "The agent"} couldn't answer${row.error ? `: ${row.error}` : "."}`}
     </p>
   );
 }
@@ -6563,9 +6568,9 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
     () =>
       readFeedFacts(
         row.groups.flatMap(({ entries, review }) => (review === null ? [entries] : [])),
-        { live: row.live, diff: row.wholeTurn ? row.diff : undefined, workspaceRoot },
+        { diff: row.wholeTurn ? row.diff : undefined, workspaceRoot },
       ),
-    [row.diff, row.groups, row.live, row.wholeTurn, workspaceRoot],
+    [row.diff, row.groups, row.wholeTurn, workspaceRoot],
   );
   const own = row.groups.filter(({ review }) => review === null);
   const logoOf = (label: RoomAgentLabel | undefined) =>
@@ -6655,6 +6660,7 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
                 <FeedWords
                   facts={facts}
                   live={row.live}
+                  endsChat={row.endsChat}
                   compact={compact}
                   open={list}
                   onOpen={(part) => onToggleFeed(feedPartId(row.id, part), list !== part)}
@@ -6761,7 +6767,9 @@ function FeedSteps({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
   } = use(TimelineRowCtx);
   const steps = useMemo(() => {
     const listed = entries
-      .filter((entry) => !isCheckpointFileList(entry) && !isRecordedCall(entry))
+      .filter(
+        (entry) => !isCheckpointFileList(entry) && !isRecordedCall(entry) && !isRestartStop(entry),
+      )
       .map((entry) => withInferredFileChangePaths(entry, turnDiffSummaryByTurnId));
     const editsByPath = new Map<string, number>();
     for (const entry of listed) {

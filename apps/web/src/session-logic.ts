@@ -198,6 +198,9 @@ export interface WorkLogEntry {
    *  carries one; it is optional here only so hand-built entries (tests,
    *  synthesized summary rows) do not have to invent an activity. */
   activityKind?: OrchestrationThreadActivity["kind"];
+  /** What a finished task was, in the provider's words: `local_bash` for a
+   *  shell command. */
+  taskType?: string;
   itemType?: ToolLifecycleItemType;
   /** Whether a subagent tool row creates an agent or only coordinates one.
    *  Coordination calls stay in the transcript without inflating delegation
@@ -3471,6 +3474,10 @@ function toDerivedWorkLogEntry(
   if (activity.kind === "task.completed") {
     const taskToolUseId = asTrimmedString(payload?.toolUseId);
     const taskStatus = asTrimmedString(payload?.status);
+    const taskType = asTrimmedString(payload?.taskType);
+    if (taskType) {
+      entry.taskType = taskType;
+    }
     if (taskToolUseId) {
       entry.taskToolUseId = taskToolUseId;
     }
@@ -3565,37 +3572,55 @@ function endsInBackground(output: string): boolean {
  * task fails it, a stopped one leaves it unfinished): its own reply came back
  * at once. A command that ran in the foreground already reported how it ended,
  * and its task can disagree (a final `grep -c` that counts nothing fails the
- * task, not the command).
+ * task, not the command). Commands that run side by side share a title, so one
+ * can take over another's row while they run. The other then starts a new row
+ * when it ends, right after its task.
  */
 function foldCommandTaskCompletions(
   entries: ReadonlyArray<DerivedWorkLogEntry>,
 ): DerivedWorkLogEntry[] {
+  const commandIds = new Set(
+    entries.flatMap(({ itemType, toolCallId }) =>
+      itemType === "command_execution" && toolCallId ? [toolCallId] : [],
+    ),
+  );
   const commandIndexByToolCallId = new Map<string, number>();
+  const taskBeforeCommand = new Map<string, DerivedWorkLogEntry>();
   const folded: DerivedWorkLogEntry[] = [];
   for (const entry of entries) {
-    const owner =
-      entry.activityKind === "task.completed" && entry.taskToolUseId
-        ? commandIndexByToolCallId.get(entry.taskToolUseId)
-        : undefined;
-    const command = owner === undefined ? undefined : folded[owner];
-    if (owner !== undefined && command) {
-      if (command.unfinished) {
-        const { unfinished: _unfinished, ...ended } = command;
-        folded[owner] = {
-          ...ended,
-          completedAt: entry.createdAt,
-          ...(entry.taskStatus === "failed" ? { executionState: "failed" as const } : {}),
-          ...(entry.taskStatus === "stopped" ? { unfinished: "stopped" as const } : {}),
-        };
-      }
+    if (
+      entry.activityKind === "task.completed" &&
+      entry.taskToolUseId &&
+      commandIds.has(entry.taskToolUseId)
+    ) {
+      const owner = commandIndexByToolCallId.get(entry.taskToolUseId);
+      if (owner === undefined) taskBeforeCommand.set(entry.taskToolUseId, entry);
+      else folded[owner] = settledByTask(folded[owner]!, entry);
       continue;
     }
     if (entry.itemType === "command_execution" && entry.toolCallId) {
       commandIndexByToolCallId.set(entry.toolCallId, folded.length);
+      const task = taskBeforeCommand.get(entry.toolCallId);
+      folded.push(task ? settledByTask(entry, task) : entry);
+      continue;
     }
     folded.push(entry);
   }
   return folded;
+}
+
+function settledByTask(
+  command: DerivedWorkLogEntry,
+  task: DerivedWorkLogEntry,
+): DerivedWorkLogEntry {
+  if (!command.unfinished) return command;
+  const { unfinished: _unfinished, ...ended } = command;
+  return {
+    ...ended,
+    completedAt: task.createdAt > command.createdAt ? task.createdAt : command.createdAt,
+    ...(task.taskStatus === "failed" ? { executionState: "failed" as const } : {}),
+    ...(task.taskStatus === "stopped" ? { unfinished: "stopped" as const } : {}),
+  };
 }
 
 function collapseDerivedWorkLogEntries(

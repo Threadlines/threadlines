@@ -24,6 +24,7 @@ import {
   sideOpen,
   sideExchangeRows,
   type SideAnswerView,
+  sideResult,
 } from "./sideAnswers";
 
 const astra = ThreadParticipantId.make("agent-astra");
@@ -102,6 +103,22 @@ describe("deriveSideAnswers", () => {
     expect(stateOf({ outcome: { outcome: "completed" } })).toEqual([
       ["failed", "it ended without a reply."],
     ]);
+  });
+
+  it("does not call an answer failed when Threadlines restarted under it", () => {
+    const id = SideTurnId.make("side-1");
+    const endedWith = (error: string) =>
+      sideResult(
+        deriveSideAnswers({
+          messages: [question(id, "2026-01-01T00:00:01Z")],
+          activities: [outcome(id, { outcome: "failed", error })],
+          sideTurns: [],
+        })[0]!,
+      );
+    expect(endedWith("The server restarted before this finished.")).toBe(
+      "Stopped when Threadlines restarted",
+    );
+    expect(endedWith("Codex is signed out.")).toBe("Failed · Codex is signed out.");
   });
 
   it("explains an older empty review using the denied read, whatever its batch did after it", () => {

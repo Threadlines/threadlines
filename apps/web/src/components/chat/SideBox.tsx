@@ -12,6 +12,7 @@ import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { RoomReviewTag } from "./RoomReviewTag";
 import { WorkingAnchorDots } from "./WorkingAnchorDots";
 import {
+  cutByRestart,
   sideLive,
   sideLiveNote,
   sideAnswerLiveWork,
@@ -96,7 +97,11 @@ function SideStep({ step }: { step: string | null | undefined }) {
 }
 
 function sideFailed(view: SideAnswerView) {
-  return view.state === "failed" && (view.outcome ?? view.question.requestOutcome) !== "timeout";
+  return (
+    view.state === "failed" &&
+    (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
+    !cutByRestart(view.error)
+  );
 }
 
 const sideTone = (view: SideAnswerView) =>

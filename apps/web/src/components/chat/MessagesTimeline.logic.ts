@@ -2842,6 +2842,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.incomplete === bf.incomplete &&
         a.diff === bf.diff &&
         a.wholeTurn === bf.wholeTurn &&
+        a.endsChat === bf.endsChat &&
         a.open === bf.open &&
         a.listEndId === bf.listEndId &&
         a.part === bf.part &&

@@ -47,8 +47,11 @@ import { detailEntranceRef } from "./timelineEntrance";
 const SHOW_DURATION_FROM_MS = 10_000;
 const OUTPUT_TAIL_LINES = 20;
 
+/** What stopped the agent reads red. A step that failed on the way keeps the
+ *  red to its icon, since the agent goes on from it. */
 function toneTextClass(step: ActivityStep): string {
-  if (step.tone === "fail") return "text-destructive-foreground";
+  if (step.icon === "error") return "text-destructive-foreground";
+  if (step.tone === "fail") return "text-foreground";
   if (step.tone === "warning") return "text-warning-foreground";
   return "text-muted-foreground";
 }
@@ -239,7 +242,10 @@ function StepLine({
           className={cn(
             "ml-[19px] truncate text-[11px] leading-4",
             step.tone === "fail"
-              ? "font-mono text-destructive-foreground"
+              ? cn(
+                  "font-mono",
+                  step.icon === "error" ? "text-destructive-foreground" : "text-muted-foreground",
+                )
               : step.tone === "warning"
                 ? "text-warning-foreground"
                 : "text-muted-foreground",
@@ -310,13 +316,11 @@ function EditRunLine({
 }
 
 function partToneClass(part: StretchPart): string | undefined {
-  if (part.tone === "fail") return "text-destructive-foreground";
-  if (part.tone === "warning") return "text-warning-foreground";
-  return undefined;
+  return part.tone === "fail" || part.tone === "warning" ? "text-foreground" : undefined;
 }
 
 /** A stretch the agent has moved on from, as one line: what it looked at,
- *  changed, and ran, with failures still red. */
+ *  changed, and ran, with failures brighter than the rest. */
 function FoldedLine({
   parts,
   durationMs,

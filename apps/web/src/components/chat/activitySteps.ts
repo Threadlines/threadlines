@@ -236,6 +236,16 @@ function withOutcome(
   };
 }
 
+/** The end of a command that ran in the background, when the chat has no step
+ *  for the command itself. */
+export function isBackgroundCommandEnd(entry: WorkLogEntry): boolean {
+  return (
+    entry.activityKind === "task.completed" &&
+    entry.taskType === "local_bash" &&
+    entry.subagentTask === undefined
+  );
+}
+
 /** A reasoning row that says nothing beyond "Thinking". */
 function isContentFreeThinking(entry: WorkLogEntry): boolean {
   const label = entry.label.trim();
@@ -2120,6 +2130,33 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       liveLabel: "Compacting context",
       note: entry.detail ? truncate(entry.detail, 200) : null,
       detail: entry.detail ? { call: entry.detail } : {},
+    };
+  }
+
+  // The agent did nothing wrong, but it waits for a message to go on.
+  if (entry.activityKind === "provider.session.restart-interrupted") {
+    return {
+      routine: false,
+      icon: "warning",
+      tone: "warning",
+      label: "Stopped when Threadlines restarted",
+      note: entry.detail?.includes("Send a message to continue")
+        ? "Send a message to continue."
+        : entry.detail
+          ? truncate(entry.detail, 200)
+          : null,
+      detail: entry.detail ? { output: entry.detail } : {},
+    };
+  }
+
+  if (isBackgroundCommandEnd(entry) && entry.tone === "error") {
+    return {
+      routine: false,
+      icon: "command",
+      tone: "fail",
+      label: "Background command failed",
+      note: label ? truncate(label, 200) : null,
+      detail: label ? { command: label } : {},
     };
   }
 
