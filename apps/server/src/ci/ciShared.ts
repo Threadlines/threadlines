@@ -1,5 +1,10 @@
 /** What more than one host's provider needs to answer in the CI page's own shapes. No calls here. */
-import type { CiRunKind, CiWorkflowInput, CiWorkflowInputType } from "@threadlines/contracts";
+import type {
+  CiRunKind,
+  CiStatus,
+  CiWorkflowInput,
+  CiWorkflowInputType,
+} from "@threadlines/contracts";
 import { fromYaml } from "@threadlines/shared/schemaYaml";
 import {
   type ChangeRequestProviderKind,
@@ -30,6 +35,20 @@ export function runKind(event: string, branch: string | null, defaultBranch: str
   if (branch === defaultBranch) return "main";
   return RELEASE_BRANCH.test(branch) || VERSION_NAME.test(branch) ? "release" : "other";
 }
+
+export const isFinished = (status: CiStatus): boolean =>
+  status !== "queued" && status !== "waiting" && status !== "running";
+export const isFailure = (status: CiStatus): boolean =>
+  status === "failure" || status === "timed-out";
+
+/** The title without what changes from run to run: versions, dates and numbers. */
+export const steadyTitle = (title: string): string =>
+  title
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((word) => word.length > 0)
+    .map((word) => (/\d/.test(word) ? "#" : word))
+    .join(" ");
 
 /** A name out of an address, such as "My%20Platform". One that isn't encoded stays as it is. */
 export function decodeUrlPart(part: string): string {

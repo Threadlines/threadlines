@@ -204,6 +204,7 @@ import * as IssuesSeenStore from "./issue/IssuesSeenStore.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as JiraApi from "./issue/JiraApi.ts";
 import * as CiFailureAlerts from "./ci/CiFailureAlerts.ts";
+import * as CiInsights from "./ci/CiInsights.ts";
 import * as CiRequestBudget from "./ci/ciRequestBudget.ts";
 import * as CiService from "./ci/CiService.ts";
 import * as CiProviderRegistry from "./ci/CiProviderRegistry.ts";
@@ -826,7 +827,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       SourceControlProviderRegistryLayerLive,
       PullRequestServiceLayerLive,
       IssueServiceLayerLive,
-      CiServiceLayerLive,
+      CiInsights.layer.pipe(Layer.provideMerge(CiServiceLayerLive)),
     ),
   ),
   Layer.provideMerge(GitLayerLive),

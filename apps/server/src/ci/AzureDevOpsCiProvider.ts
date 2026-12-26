@@ -701,6 +701,7 @@ export const make = Effect.fn("makeAzureDevOpsCiProvider")(function* () {
     kind: KIND,
     events: { pullRequests: ["pull_request"], releases: [] },
     logsPerStep: true,
+    history: { byTime: false, attempts: "uncounted", hasJobs: true },
 
     access: Effect.fn("AzureDevOpsCi.access")(function* (repository): Effect.fn.Return<
       CiAccess,

@@ -27,7 +27,6 @@ import {
   type CiRunsFilter,
   type CiRunsInput,
   type CiRunsResult,
-  type CiStatus,
   type CiWorkflow,
   type CiRefsInput,
   type CiRefsResult,
@@ -56,7 +55,14 @@ import {
   rateLimitedText,
 } from "./CiProvider.ts";
 import { CiRequests } from "./ciRequestBudget.ts";
-import { decodeUrlPart } from "./ciShared.ts";
+import { decodeUrlPart, isFailure, isFinished } from "./ciShared.ts";
+
+export interface CiSource {
+  /** `host/owner/name`, lowercased. */
+  readonly key: string;
+  readonly host: string;
+  readonly history: CiProviderShape["history"];
+}
 
 export interface CiServiceShape {
   /** Every repository this server's projects push to that has a CI provider, once each. */
@@ -89,6 +95,13 @@ export interface CiServiceShape {
     ref: CiRepositoryRef,
     run: Pick<CiRun, "id" | "attempt" | "endedAt">,
   ) => Effect.Effect<NonNullable<CiRun["failure"]> | null, CiServiceError>;
+  /** For the Insights (CiInsights): the repository, once the account proved it can read it. */
+  readonly source: (ref: CiRepositoryRef) => Effect.Effect<CiSource, CiServiceError>;
+  /** A finished run's jobs in its latest attempt, or in the one before. */
+  readonly readJobs: (
+    ref: CiRepositoryRef,
+    input: { readonly runId: string; readonly earlierAttempt?: number },
+  ) => Effect.Effect<ReadonlyArray<CiJob>, CiServiceError>;
   /** True while requests to the host are held back: over the hourly budget, or after a rate limit. */
   readonly holdingBack: (host: string) => Effect.Effect<boolean>;
 }
@@ -117,10 +130,6 @@ const MAX_FAILURE_DETAILS = 8;
 const KNOWN_RUNS_MAX = 1_000;
 
 const PROJECTS_UNREADABLE = "This computer couldn't read its projects. Try again.";
-
-const isFinished = (status: CiStatus) =>
-  status !== "queued" && status !== "waiting" && status !== "running";
-const isFailure = (status: CiStatus) => status === "failure" || status === "timed-out";
 
 /** The first failed job and the step it stopped at. */
 function firstFailure(jobs: ReadonlyArray<CiJob>): NonNullable<CiRun["failure"]> | null {
@@ -727,6 +736,25 @@ export const make = Effect.fn("makeCiService")(function* () {
     failureOf: Effect.fn("CiService.failureOf")(function* (ref, failed) {
       const target = yield* resolve("failureOf", ref);
       return firstFailure(yield* jobsOf(target, failed.id, { ...failed, status: "failure" }));
+    }),
+    source: (ref) =>
+      sameAccount(
+        Effect.gen(function* () {
+          const target = yield* resolve("source", ref);
+          yield* accessOf(target);
+          return { key: target.key, host: target.host, history: target.provider.history };
+        }),
+      ),
+    readJobs: Effect.fn("CiService.readJobs")(function* (ref, { runId, earlierAttempt }) {
+      const target = yield* resolve("readJobs", ref);
+      return yield* ask(
+        "readJobs",
+        target,
+        target.provider.listJobs(target, runId, {
+          brief: true,
+          ...(earlierAttempt === undefined ? {} : { attempt: earlierAttempt }),
+        }),
+      );
     }),
     holdingBack: (host) =>
       Clock.currentTimeMillis.pipe(Effect.map((now) => budget.isHoldingBack(host, now))),

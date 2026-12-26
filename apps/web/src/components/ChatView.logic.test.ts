@@ -1304,6 +1304,22 @@ describe("deriveProviderBackgroundRuns", () => {
     };
   }
 
+  it("leaves out Codex's approval reviews, which are steps of the turn", () => {
+    expect(
+      deriveProviderBackgroundRuns({
+        activities: [
+          taskActivity(
+            "task.started",
+            { taskId: "review-1", taskType: "approval-review", detail: "Reviewing npm install" },
+            1,
+          ),
+        ],
+        messages: [],
+        pendingBackgroundTaskCount: 0,
+      }).runs,
+    ).toEqual([]);
+  });
+
   it("reconstructs active provider task rows from persisted task activity", () => {
     const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
       activities: [

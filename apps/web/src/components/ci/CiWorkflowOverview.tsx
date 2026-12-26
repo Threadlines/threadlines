@@ -269,20 +269,37 @@ function CiHistoryBars({
   );
 }
 
-export function CiWorkflowOverviewSkeleton() {
+const SKELETON_WIDTHS = ["w-16", "w-44", "w-28", "w-36"];
+
+/** As many lines as there were the last time, so the rows below stay where they are drawn. */
+export function CiWorkflowOverviewSkeleton({
+  lines,
+  hasMore,
+}: {
+  readonly lines: number;
+  readonly hasMore: boolean;
+}) {
   return (
     <section className="mt-6" role="status" aria-label="Loading workflows">
       <h2 className={HEADING_CLASS}>Workflows</h2>
       <div className={BOX_CLASS}>
-        {["w-16", "w-44"].map((width) => (
-          <div key={width} className={ROW_CLASS}>
+        {Array.from({ length: lines === 0 ? 2 : lines }, (_, index) => (
+          // oxlint-disable-next-line react/no-array-index-key -- a line is only its place
+          <div key={index} className={ROW_CLASS}>
             <Skeleton className="size-4 rounded-full" />
             <span className="flex flex-1 flex-col gap-2">
-              <Skeleton className={cn("h-3 rounded-full", width)} />
+              <Skeleton
+                className={cn("h-3 rounded-full", SKELETON_WIDTHS[index % SKELETON_WIDTHS.length])}
+              />
               <Skeleton className="h-2.5 w-28 rounded-full" />
             </span>
           </div>
         ))}
+        {hasMore ? (
+          <div className="flex h-8 items-center gap-2.5 px-2">
+            <Skeleton className="ms-6.5 h-2.5 w-12 rounded-full" />
+          </div>
+        ) : null}
       </div>
     </section>
   );

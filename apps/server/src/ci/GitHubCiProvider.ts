@@ -313,6 +313,7 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
     kind: "github",
     events: { pullRequests: ["pull_request", "merge_group"], releases: ["release"] },
     logsPerStep: false,
+    history: { byTime: true, attempts: "readable", hasJobs: true },
 
     access: Effect.fn("GitHubCi.access")(function* (repository) {
       const { path } = yield* checked("access", repository, []);
@@ -342,7 +343,13 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
         ...(query.failedOnly === true ? ["status=failure"] : []),
         ...(query.createdSince === undefined
           ? []
-          : [`created=${encodeURIComponent(`>=${query.createdSince}`)}`]),
+          : [
+              `created=${encodeURIComponent(
+                query.createdUntil === undefined
+                  ? `>=${query.createdSince}`
+                  : `${query.createdSince}..${query.createdUntil}`,
+              )}`,
+            ]),
       ].join("&");
       const [raw, names] = yield* Effect.all(
         [
@@ -362,6 +369,7 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
           toRun(run, { defaultBranch: access.defaultBranch, workflowNames: names }),
         ),
         hasMore: query.page * query.perPage < raw.total && raw.runs.length > 0,
+        total: raw.total,
       };
     }),
 
@@ -381,20 +389,26 @@ export const make = Effect.fn("makeGitHubCiProvider")(function* () {
       return toRun(raw, { defaultBranch: access.defaultBranch, workflowNames: names });
     }),
 
-    listJobs: Effect.fn("GitHubCi.listJobs")(function* (repository, runId) {
+    listJobs: Effect.fn("GitHubCi.listJobs")(function* (repository, runId, options = {}) {
       const { path } = yield* checked("listJobs", repository, [runId]);
+      const { attempt, brief = false } = options;
+      const from =
+        attempt === undefined
+          ? `${path}/actions/runs/${runId}/jobs?filter=latest&`
+          : `${path}/actions/runs/${runId}/attempts/${attempt}/jobs?`;
       const jobs: CiJob[] = [];
       for (let page = 1; page <= MAX_JOB_PAGES; page += 1) {
         const raw = yield* read(
           "listJobs",
           repository,
-          `${path}/actions/runs/${runId}/jobs?filter=latest&per_page=${JOBS_PER_PAGE}&page=${page}`,
+          `${from}per_page=${JOBS_PER_PAGE}&page=${page}`,
           JOBS_JQ,
           RawJobsJson,
         );
         jobs.push(...raw.jobs.map(toJob));
         if (raw.jobs.length < JOBS_PER_PAGE || jobs.length >= raw.total) break;
       }
+      if (brief) return jobs;
       return yield* Effect.forEach(jobs, withMessage(repository, path), { concurrency: 4 });
     }),
 

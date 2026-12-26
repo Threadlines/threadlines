@@ -105,6 +105,7 @@ function setup(
     kind: "github",
     events: { pullRequests: ["pull_request", "merge_group"], releases: ["release"] },
     logsPerStep: false,
+    history: { byTime: true, attempts: "readable", hasJobs: true },
     access: () => Effect.succeed(ACCESS),
     listRuns: unexpected("listRuns"),
     getRun: unexpected("getRun"),

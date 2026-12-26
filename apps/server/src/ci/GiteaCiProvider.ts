@@ -509,6 +509,7 @@ export const make = Effect.fn("makeGiteaCiProvider")(function* () {
     kind: KIND,
     events: { pullRequests: ["pull_request"], releases: ["release"] },
     logsPerStep: true,
+    history: { byTime: false, attempts: "uncounted", hasJobs: false },
 
     access: Effect.fn("GiteaCi.access")(function* (repository) {
       const path = yield* checked("access", repository);

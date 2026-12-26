@@ -7,9 +7,12 @@
  *   before `git worktree add` runs, locked with a unique per-server, per-entry
  *   lock reason (`threadlines-standby:<stateDirTag>:<entryId>`), and fingerprinted
  *   by directory identity (`dev:ino:birthtime`).
- * - Immutable commit: a standby stays at its original `baseCommitSha` for its
- *   entire lifetime and is never reset or moved in place. If the base advances,
- *   Send falls back to normal `git worktree add` and the old standby is retired.
+ * - Fixed commit while waiting: a standby stays at its original `baseCommitSha`
+ *   until it is claimed. If the base advanced by then, the claim creates the new
+ *   branch at the new commit, so Git rewrites only the files that changed. That
+ *   needs an untouched checkout, a refreshed index, a new commit that passes the
+ *   eligibility gate, and unchanged `.gitattributes`. Otherwise Send falls back
+ *   to normal `git worktree add` and the old standby is retired.
  * - Zero data loss: before any claim, retirement, or startup recovery, the pool
  *   verifies thread usage (including symlink aliases), `.git` pointer, directory
  *   identity, exact lock reason, detached HEAD === baseCommitSha, clean working
@@ -134,9 +137,11 @@ export interface StandbyWorktreePoolShape {
 
   /**
    * Atomically claims a ready (or matching in-flight creating) standby worktree
-   * at `expectedBaseCommitSha`, unlocks it, switches to `newBranch` (`--no-track`),
-   * and returns the claimed path. Returns `null` on miss, stale base, or failed
-   * ownership check so `ThreadBootstrap` falls back to `git worktree add`.
+   * for `baseBranch`, unlocks it, switches to `newBranch` (`--no-track`) at
+   * `expectedBaseCommitSha`, and returns the claimed path. Without `baseBranch`,
+   * only a standby already at that commit matches. Returns `null` on a miss, a
+   * failed ownership check, or an older standby that can't be moved safely, so
+   * `ThreadBootstrap` falls back to `git worktree add`.
    */
   readonly claim: (input: {
     readonly repoRoot: string;
@@ -378,6 +383,8 @@ interface LiveStandbyEntry {
   readonly record: StandbyWorktreeRecord;
   state: "ready" | "claiming" | "retiring";
   lastUsedAtMs: number;
+  /** Set once Git no longer has to re-read every file to compare the checkout. */
+  indexRefreshed: boolean;
   idleFiber: Fiber.Fiber<void, never> | undefined;
   readonly warmUpFibers: Set<TrackedWarmUpFiber>;
 }
@@ -1200,11 +1207,11 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
                     timeoutMs: GIT_QUICK_TIMEOUT_MS,
                   })
                   .pipe(
-                    Effect.flatMap((result) =>
-                      result.exitCode === 0
-                        ? scratchIndexes.standbyIndexRefreshed(entry.realPath)
-                        : Effect.void,
-                    ),
+                    Effect.flatMap((result) => {
+                      if (result.exitCode !== 0) return Effect.void;
+                      entry.indexRefreshed = true;
+                      return scratchIndexes.standbyIndexRefreshed(entry.realPath);
+                    }),
                     Effect.ignore,
                   ),
               );
@@ -1606,6 +1613,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             record: readyRecord,
             state: "ready",
             lastUsedAtMs: yield* Clock.currentTimeMillis,
+            indexRefreshed: false,
             idleFiber: undefined,
             warmUpFibers: new Set(),
           };
@@ -1693,6 +1701,33 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         entry.warmUpFibers.add(tracked);
       }).pipe(Effect.ignoreCause({ log: false }));
 
+    /**
+     * Whether any `.gitattributes` differs between two commits. Switching
+     * rewrites only changed files, so the others would keep line endings from
+     * the old rules. Reads as true when Git can't say.
+     */
+    const attributesChanged = (cwd: string, from: string, to: string): Effect.Effect<boolean> =>
+      git
+        .execute({
+          operation: "StandbyWorktreePool.claim.attributes",
+          cwd,
+          args: [
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            from,
+            to,
+            "--",
+            ":(top,glob)**/.gitattributes",
+          ],
+          allowNonZeroExit: true,
+          timeoutMs: GIT_QUICK_TIMEOUT_MS,
+        })
+        .pipe(
+          Effect.map((result) => result.exitCode !== 0),
+          Effect.catch(() => Effect.succeed(true)),
+        );
+
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
         if (shuttingDown || (readyBySlot.size === 0 && creatingBySlot.size === 0)) return null;
@@ -1734,16 +1769,11 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           Effect.gen(function* () {
             if (shuttingDown) return null;
             let matched: LiveStandbyEntry | undefined;
-            const staleToRetire: Array<LiveStandbyEntry> = [];
 
             if (input.baseBranch !== undefined) {
               const candidate = readyBySlot.get(slotKeyFor(repoKey, input.baseBranch));
               if (candidate !== undefined && candidate.state === "ready") {
-                if (candidate.record.baseCommitSha === input.expectedBaseCommitSha) {
-                  matched = candidate;
-                } else {
-                  staleToRetire.push(candidate);
-                }
+                matched = candidate;
               }
             } else {
               for (const candidate of readyBySlot.values()) {
@@ -1759,12 +1789,6 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             }
 
             if (matched === undefined) {
-              // Retire stale entries asynchronously so Send falls back to fresh `worktree add` immediately.
-              for (const stale of staleToRetire) {
-                yield* withRepoPermit(stale.repoKey, retireLiveEntry(stale)).pipe(
-                  Effect.forkIn(poolScope),
-                );
-              }
               return null;
             }
 
@@ -1784,6 +1808,35 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           return null;
         }
 
+        // The base branch may have moved since this checkout was prepared.
+        const outdated = picked.record.baseCommitSha !== input.expectedBaseCommitSha;
+        let moveWorkerArgs: ReadonlyArray<string> = [];
+        if (outdated) {
+          const [eligibility, attributesDiffer] = picked.indexRefreshed
+            ? yield* Effect.all(
+                [
+                  checkRepoEligible(input.repoRoot, input.expectedBaseCommitSha),
+                  attributesChanged(
+                    input.repoRoot,
+                    picked.record.baseCommitSha,
+                    input.expectedBaseCommitSha,
+                  ),
+                ],
+                { concurrency: "unbounded" },
+              )
+            : ([false, true] as const);
+          if (eligibility === false || attributesDiffer) {
+            // Retire in the background so Send falls back to `worktree add` immediately.
+            yield* withRepoPermit(picked.repoKey, retireLiveEntry(picked)).pipe(
+              Effect.forkIn(poolScope),
+            );
+            return null;
+          }
+          if (!eligibility.checkoutWorkersConfigured) {
+            moveWorkerArgs = worktreeCheckoutWorkerArgs(options?.checkoutHost);
+          }
+        }
+
         // Stop provider warm-ups belonging to other drafts, discard other drafts'
         // thread-scoped provider standbys, and await any in-flight scratch-index
         // build (avoids a Windows `.git/index` lock conflict during `git switch`).
@@ -1794,6 +1847,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             scratchIndexFibers.push(tracked);
           } else if (
             tracked.kind === "index-refresh" ||
+            outdated ||
             tracked.draftThreadId !== input.claimantThreadId
           ) {
             otherProviderFibers.push(tracked);
@@ -1817,9 +1871,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           ],
           { concurrency: "unbounded" },
         );
-        yield* discardProviderStateForCwd(picked.record.worktreePath, {
-          keepThreadId: input.claimantThreadId,
-        });
+        // An agent warmed in an outdated checkout may have read files that are
+        // about to change, so not even the claimant keeps one.
+        yield* discardProviderStateForCwd(
+          picked.record.worktreePath,
+          outdated ? undefined : { keepThreadId: input.claimantThreadId },
+        );
 
         const abortClaim = (unlockIfOurs: boolean) =>
           Effect.gen(function* () {
@@ -1870,9 +1927,22 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           .execute({
             operation: "StandbyWorktreePool.claim.switch",
             cwd: picked.record.worktreePath,
-            args: ["switch", "--no-track", "-c", input.newBranch],
+            args: outdated
+              ? [
+                  "-c",
+                  "core.longpaths=true",
+                  ...moveWorkerArgs,
+                  "switch",
+                  "--no-track",
+                  // Git would silently replace an ignored file written since the check above.
+                  "--no-overwrite-ignore",
+                  "-c",
+                  input.newBranch,
+                  input.expectedBaseCommitSha,
+                ]
+              : ["switch", "--no-track", "-c", input.newBranch],
             allowNonZeroExit: true,
-            timeoutMs: GIT_QUICK_TIMEOUT_MS,
+            timeoutMs: outdated ? WORKTREE_ADD_TIMEOUT_MS : GIT_QUICK_TIMEOUT_MS,
             env: { LC_ALL: "C" },
           })
           .pipe(Effect.catch(() => Effect.succeed(null)));

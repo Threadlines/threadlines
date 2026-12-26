@@ -19,17 +19,17 @@ function CiRoute() {
 
   return (
     <CiView
-      filter={tab ?? "all"}
+      tab={tab ?? "all"}
       project={project ?? null}
       selection={selection}
       isStarting={isStarting}
-      onFilterChange={(filter) => {
+      onTabChange={(nextTab) => {
         void navigate({
           to: ".",
           search: {
             ...(project ? { project } : {}),
             ...(start ? { start } : {}),
-            ...(filter === "all" ? {} : { tab: filter }),
+            ...(nextTab === "all" ? {} : { tab: nextTab }),
           },
           replace: true,
         });

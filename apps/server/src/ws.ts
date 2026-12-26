@@ -182,6 +182,7 @@ import {
 } from "./computerUse/trustedApprovalClient.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
 import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
+import { CiInsights } from "./ci/CiInsights.ts";
 import { CiService } from "./ci/CiService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
@@ -1843,6 +1844,7 @@ const CiRpcLayer = WsCiRpcGroup.toLayer(
   Effect.gen(function* () {
     const ci = yield* CiService;
     const alerts = yield* CiFailureAlerts;
+    const insights = yield* CiInsights;
     const aggregate = { "rpc.aggregate": "ci" };
     return WsCiRpcGroup.of({
       [WS_METHODS.ciRepositories]: (input) =>
@@ -1860,6 +1862,10 @@ const CiRpcLayer = WsCiRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.ciDispatch, ci.dispatch(input), aggregate),
       [WS_METHODS.ciRunAction]: (input) =>
         observeRpcEffect(WS_METHODS.ciRunAction, ci.runAction(input), aggregate),
+      [WS_METHODS.ciInsights]: (input) =>
+        observeRpcEffect(WS_METHODS.ciInsights, insights.insights(input), aggregate),
+      [WS_METHODS.ciInsightJobs]: (input) =>
+        observeRpcEffect(WS_METHODS.ciInsightJobs, insights.insightJobs(input), aggregate),
       [WS_METHODS.ciSubscribeAlerts]: (input) =>
         observeRpcStream(WS_METHODS.ciSubscribeAlerts, alerts.snapshots(input), aggregate),
       [WS_METHODS.ciUpdateAlerts]: (input) =>

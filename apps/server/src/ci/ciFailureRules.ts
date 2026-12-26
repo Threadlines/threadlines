@@ -15,6 +15,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { cleanName } from "../pushAlerts/pushAlertRules.ts";
+import { steadyTitle } from "./ciShared.ts";
 
 const HOUR_MS = 60 * 60_000;
 /** The furthest back a look reads. An older failure is listed, never announced. */
@@ -64,15 +65,6 @@ export const failureId = (
   const end = run.endedAt === undefined ? "" : `/${Date.parse(run.endedAt)}`;
   return `${repositoryKey(repository)}/${run.id}/${run.attempt}${end}`;
 };
-
-/** The title without what changes from run to run: versions, dates and numbers. */
-const steadyTitle = (title: string) =>
-  title
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((word) => word.length > 0)
-    .map((word) => (/\d/.test(word) ? "#" : word))
-    .join(" ");
 
 export function streamKey(
   repository: string,

@@ -5698,6 +5698,12 @@ const ThreadSessionSetCommand = Schema.Struct({
    * or the session moved on before `sendTurn` acknowledged it).
    */
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
+  /**
+   * When true, the thread keeps the background task counts it has when this
+   * update is decided, whatever `session` says. For a writer that read the
+   * session earlier: a task that ended since must not come back.
+   */
+  keepBackgroundTasks: Schema.optional(Schema.Literal(true)),
   /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
   peerDelivery: Schema.optional(Schema.Literals(["failed", "retried"])),
   /**

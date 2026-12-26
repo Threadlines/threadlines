@@ -66,6 +66,7 @@ import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
 import { truncate } from "@threadlines/shared/String";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -124,6 +125,7 @@ import {
   steerRejectedError,
 } from "../Errors.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { type CommandRelease, releasesCommand } from "../leftRunningCommands.ts";
 import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
   type OpenCodeClient,
@@ -467,6 +469,8 @@ interface SessionContext {
       readonly callId: string;
       readonly sessionId: string;
       readonly description?: string;
+      /** When it went to the background (epoch ms). */
+      readonly sinceMs: number;
     }
   >;
   /** Images and videos OpenCode is making in the background, by job id. */
@@ -1909,6 +1913,25 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         });
       });
 
+    /** The user moved on: shells left running on purpose are not awaited. */
+    const releaseBackgroundShells = (ctx: SessionContext, release: CommandRelease) =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        let released = false;
+        for (const [shellId, shell] of ctx.backgroundShells) {
+          if (
+            !ctx.releasedBackgroundShells.has(shellId) &&
+            releasesCommand(release, shell.sinceMs, nowMs)
+          ) {
+            ctx.releasedBackgroundShells.add(shellId);
+            released = true;
+          }
+        }
+        if (released) {
+          yield* publishBackgroundTasks(ctx);
+        }
+      });
+
     /** Ends a render's task, once. */
     const renderEnded = (
       ctx: SessionContext,
@@ -2926,6 +2949,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 ctx.backgroundShells.set(shellId, {
                   callId: tool.callId,
                   sessionId: tool.sessionId,
+                  sinceMs: yield* Clock.currentTimeMillis,
                   ...(description ? { description } : {}),
                 });
                 yield* emit({
@@ -3254,6 +3278,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   ctx.backgroundShells.set(shellId, {
                     callId: tool.callId,
                     sessionId: tool.sessionId,
+                    sinceMs: yield* Clock.currentTimeMillis,
                     ...(description ? { description } : {}),
                   });
                   yield* emit({
@@ -4987,6 +5012,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               });
             }
             yield* dropSuggestion(ctx);
+            yield* releaseBackgroundShells(ctx, "left-running");
             const targetAgent =
               input.interactionMode === "plan" ? PLAN_AGENT : yield* resolveDefaultAgent(ctx);
             yield* switchAgent(ctx, targetAgent);
@@ -6004,19 +6030,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const releaseBackgroundCommands: NonNullable<
       OpenCodeAdapterShape["releaseBackgroundCommands"]
     > = (threadId) =>
-      Effect.gen(function* () {
-        const ctx = yield* requireSession(threadId);
-        let released = false;
-        for (const shellId of ctx.backgroundShells.keys()) {
-          if (!ctx.releasedBackgroundShells.has(shellId)) {
-            ctx.releasedBackgroundShells.add(shellId);
-            released = true;
-          }
-        }
-        if (released) {
-          yield* publishBackgroundTasks(ctx);
-        }
-      });
+      Effect.flatMap(requireSession(threadId), (ctx) => releaseBackgroundShells(ctx, "all"));
 
     const readCommandOutput: NonNullable<OpenCodeAdapterShape["readCommandOutput"]> = (
       threadId,

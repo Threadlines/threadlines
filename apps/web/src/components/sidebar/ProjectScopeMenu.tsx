@@ -1,11 +1,4 @@
-import {
-  BellOffIcon,
-  CheckIcon,
-  ChevronsUpDownIcon,
-  EllipsisIcon,
-  FolderIcon,
-  FolderPlusIcon,
-} from "lucide-react";
+import { BellOffIcon, CheckIcon, EllipsisIcon, FolderIcon, FolderPlusIcon } from "lucide-react";
 import React, { memo, useCallback, useMemo, useState } from "react";
 import type {
   ContextMenuItem,
@@ -17,7 +10,6 @@ import type {
 import { scopeProjectRef } from "@threadlines/client-runtime";
 
 import { cn, newCommandId } from "../../lib/utils";
-import { SIDEBAR_LIST_FIELD_CLASS } from "./sidebarListField";
 import { readLocalApi } from "../../localApi";
 import { readEnvironmentApi } from "../../environmentApi";
 import { readEnvironmentDescriptor } from "../../environments/runtime";
@@ -77,8 +69,9 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
 import { copyWithNotice } from "../ui/copyWithNotice";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { InboxViewMenu, type EnvironmentScopeOption } from "./InboxViewMenu";
+import type { EnvironmentScopeOption } from "./InboxViewButton";
+import { InboxViewMenu } from "./InboxViewMenu";
+import { findScopedProjects, ProjectScopeButton } from "./ProjectScopeBar";
 
 const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
   repository: "Group by repository",
@@ -158,19 +151,6 @@ async function setProjectPhoneAlertsMuted(
 const SCOPE_ITEM_CLASS_NAME = MENU_PICK_ITEM_CLASS_NAME;
 const SCOPE_ITEM_SELECTED = MENU_PICK_ITEM_SELECTED_CLASS_NAME;
 
-/** How many picked projects the trigger draws an icon for. */
-const TRIGGER_FAVICON_LIMIT = 3;
-
-/**
- * What the trigger calls the picked projects: their names while two fit, a
- * count past that -- at sidebar widths a third name is only ever an ellipsis.
- */
-function describeScopedProjects(projects: readonly SidebarProjectSnapshot[]): string {
-  return projects.length <= 2
-    ? projects.map((project) => project.displayName).join(", ")
-    : `${projects.length} projects`;
-}
-
 export interface ProjectScopeMenuProps {
   options: readonly ProjectScopeOption[];
   projectByKey: ReadonlyMap<string, SidebarProjectSnapshot>;
@@ -196,6 +176,15 @@ export interface ProjectScopeMenuProps {
   onResetCustomOrder: () => void;
   /** `opener` is where focus returns when Add project closes. */
   onAddProject: (opener?: HTMLElement) => void;
+  /**
+   * The row of controls the menu drops from. The menu takes the row's width
+   * rather than its widest name, so a long project name truncates instead of
+   * stretching the menu past the sidebar.
+   */
+  controlsRow: HTMLElement | null;
+  /** The bar's hold on each button, for a press made before this code was in. */
+  projectButton: React.Ref<HTMLButtonElement>;
+  viewButton: React.Ref<HTMLButtonElement>;
 }
 
 /**
@@ -213,6 +202,9 @@ export interface ProjectScopeMenuProps {
  * The menu holds projects only. Which computer, which kind of thread and how
  * rows group are set once and left, so they sit behind the View button beside
  * it rather than lengthening a menu used all day.
+ *
+ * Both menus are a chunk of their own: ProjectScopeBar.tsx draws the plain
+ * buttons at startup, and this takes their place.
  */
 export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectScopeMenuProps) {
   const navigate = useNavigate();
@@ -236,15 +228,14 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
     onSortChange,
     onResetCustomOrder,
     onAddProject,
+    controlsRow,
+    projectButton,
+    viewButton,
   } = props;
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const { updateSettings } = useUpdateSettings();
   // Controlled so "Only" can close it: toggling a project leaves it open.
   const [menuOpen, setMenuOpen] = useState(false);
-  // The row of controls the menu drops from. The menu takes the row's width
-  // rather than its widest name, so a long project name truncates instead of
-  // stretching the menu past the sidebar.
-  const [controlsRow, setControlsRow] = useState<HTMLDivElement | null>(null);
   // Controlled so the rows that are not projects can step aside while a
   // search is typed; the menu clears it as it closes.
   const [projectQuery, setProjectQuery] = useState("");
@@ -689,11 +680,7 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
   );
 
   const scopedProjects = useMemo(
-    () =>
-      scopedProjectKeys.flatMap((key) => {
-        const project = projectByKey.get(key);
-        return project ? [project] : [];
-      }),
+    () => findScopedProjects(projectByKey, scopedProjectKeys),
     [projectByKey, scopedProjectKeys],
   );
   const soleScopedProject = scopedProjects.length === 1 ? scopedProjects[0]! : null;
@@ -701,43 +688,21 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
   const projectMenu = (
     <Menu open={menuOpen} onOpenChange={setMenuOpen}>
       <MenuTrigger
-        data-testid="inbox-scope-trigger"
-        // The same quiet surface as the search bar above it (paired
-        // chevrons say it is a picker), unlike the flat icon buttons beside it.
-        className={cn(SIDEBAR_LIST_FIELD_CLASS, "flex-1 text-xs")}
-        // Right-clicking the trigger addresses the project you are scoped
-        // to, so the menu is not the only way in. With several picked
-        // there is no one project it could mean.
-        onContextMenu={(event: React.MouseEvent) => {
-          if (soleScopedProject) {
-            handleProjectContextMenu(event, soleScopedProject.projectKey);
-          }
-        }}
-      >
-        {scopedProjects.length > 0 ? (
-          // Side by side rather than overlapped: a project icon is a logo,
-          // and a stack would clip all but the first.
-          <span className="flex shrink-0 items-center gap-0.5">
-            {scopedProjects.slice(0, TRIGGER_FAVICON_LIMIT).map((project) => (
-              <ProjectFavicon
-                key={project.projectKey}
-                cwd={project.cwd}
-                environmentId={project.environmentId}
-                name={project.displayName}
-                className="size-3.5 shrink-0"
-              />
-            ))}
-          </span>
-        ) : (
-          <FolderIcon className="size-3.5 shrink-0 text-muted-foreground/60" />
-        )}
-        {/* Projects only: the View button beside it says when a computer
-            or the rooms filter narrows the list too. */}
-        <span data-testid="inbox-scope-label" className="min-w-0 flex-1 truncate text-left">
-          {scopedProjects.length > 0 ? describeScopedProjects(scopedProjects) : "All projects"}
-        </span>
-        <ChevronsUpDownIcon className="size-3 shrink-0 text-muted-foreground/60" />
-      </MenuTrigger>
+        render={
+          <ProjectScopeButton
+            ref={projectButton}
+            scopedProjects={scopedProjects}
+            // Right-clicking the trigger addresses the project you are scoped
+            // to, so the menu is not the only way in. With several picked
+            // there is no one project it could mean.
+            onContextMenu={(event: React.MouseEvent) => {
+              if (soleScopedProject) {
+                handleProjectContextMenu(event, soleScopedProject.projectKey);
+              }
+            }}
+          />
+        }
+      />
       <MenuPopup align="start" side="bottom" anchor={controlsRow} className="w-(--anchor-width)">
         {showProjectSearch ? (
           <MenuFilterInput
@@ -876,49 +841,29 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
 
   return (
     <>
-      <div className="px-3 pt-2 pb-2">
-        <div ref={setControlsRow} className="flex items-center gap-1">
-          {showProjectSearch ? (
-            <MenuFilterProvider autoHighlight value={projectQuery} onValueChange={setProjectQuery}>
-              {projectMenu}
-            </MenuFilterProvider>
-          ) : (
-            projectMenu
-          )}
-          <InboxViewMenu
-            environmentOptions={environmentOptions}
-            disconnectedComputers={disconnectedComputers}
-            onConnectComputer={onConnectComputer}
-            scopedEnvironmentId={scopedEnvironmentId}
-            onEnvironmentScopeChange={onEnvironmentScopeChange}
-            roomsOnly={roomsOnly}
-            onRoomsOnlyChange={onRoomsOnlyChange}
-            grouping={grouping}
-            offersProjectGrouping={offersProjectGrouping}
-            onGroupingChange={onGroupingChange}
-            sort={sort}
-            onSortChange={onSortChange}
-            onResetCustomOrder={onResetCustomOrder}
-          />
-          <Tooltip>
-            <TooltipTrigger
-              delay={0}
-              render={
-                <button
-                  type="button"
-                  aria-label="Add project"
-                  data-testid="sidebar-add-project-trigger"
-                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring phone:size-8"
-                  onClick={(event) => onAddProject(event.currentTarget)}
-                />
-              }
-            >
-              <FolderPlusIcon className="size-3.5 phone:size-4" />
-            </TooltipTrigger>
-            <TooltipPopup side="bottom">Add project</TooltipPopup>
-          </Tooltip>
-        </div>
-      </div>
+      {showProjectSearch ? (
+        <MenuFilterProvider autoHighlight value={projectQuery} onValueChange={setProjectQuery}>
+          {projectMenu}
+        </MenuFilterProvider>
+      ) : (
+        projectMenu
+      )}
+      <InboxViewMenu
+        environmentOptions={environmentOptions}
+        disconnectedComputers={disconnectedComputers}
+        onConnectComputer={onConnectComputer}
+        scopedEnvironmentId={scopedEnvironmentId}
+        onEnvironmentScopeChange={onEnvironmentScopeChange}
+        roomsOnly={roomsOnly}
+        onRoomsOnlyChange={onRoomsOnlyChange}
+        grouping={grouping}
+        offersProjectGrouping={offersProjectGrouping}
+        onGroupingChange={onGroupingChange}
+        sort={sort}
+        onSortChange={onSortChange}
+        onResetCustomOrder={onResetCustomOrder}
+        buttonRef={viewButton}
+      />
 
       <Dialog
         open={projectRenameTarget !== null}

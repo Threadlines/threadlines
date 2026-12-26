@@ -106,6 +106,10 @@ import type {
   CiAlertsUpdateInput,
   CiDispatchInput,
   CiDispatchResult,
+  CiInsightJobsInput,
+  CiInsightJobsResult,
+  CiInsightsInput,
+  CiInsightsResult,
   CiJobLog,
   CiJobLogInput,
   CiRepositoriesResult,
@@ -2959,6 +2963,8 @@ export interface EnvironmentApi {
     refs: (input: CiRefsInput) => Promise<CiRefsResult>;
     dispatch: (input: CiDispatchInput) => Promise<CiDispatchResult>;
     runAction: (input: CiRunActionInput) => Promise<void>;
+    insights: (input: CiInsightsInput) => Promise<CiInsightsResult>;
+    insightJobs: (input: CiInsightJobsInput) => Promise<CiInsightJobsResult>;
     updateAlerts: (input: CiAlertsUpdateInput) => Promise<CiAlertsSnapshot>;
   };
   orchestration: {

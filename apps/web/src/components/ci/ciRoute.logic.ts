@@ -11,9 +11,12 @@ export interface CiRunSelection {
   readonly runId: string;
 }
 
+/** The runs, or what they add up to. */
+export type CiTab = CiRunsFilter | "insights";
+
 export interface CiSearch {
   /** Absent for the All tab. */
-  readonly tab?: Exclude<CiRunsFilter, "all">;
+  readonly tab?: Exclude<CiTab, "all">;
   /** A repository key; absent for every project. */
   readonly project?: string;
   /** Set while Run a workflow is open. */
@@ -22,7 +25,9 @@ export interface CiSearch {
 
 export function parseCiSearch(search: Record<string, unknown>): CiSearch {
   return {
-    ...(search.tab === "pull-requests" || search.tab === "main" ? { tab: search.tab } : {}),
+    ...(search.tab === "pull-requests" || search.tab === "main" || search.tab === "insights"
+      ? { tab: search.tab }
+      : {}),
     ...(typeof search.project === "string" && search.project.length > 0
       ? { project: search.project.toLowerCase() }
       : {}),
