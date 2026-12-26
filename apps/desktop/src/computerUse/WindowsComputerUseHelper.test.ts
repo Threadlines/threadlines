@@ -344,7 +344,11 @@ describe("Windows inspection helper", () => {
     return String(matches[0]!.pid);
   };
   const liveBinary = resolveWindowsHelperBinaryPath({});
-  const live = process.platform === "win32" && process.arch === "x64" && liveBinary !== null;
+  const windowsX64 = process.platform === "win32" && process.arch === "x64";
+  if (windowsX64 && process.env.GITHUB_ACTIONS === "true" && !liveBinary) {
+    throw new Error("Windows CI must build the inspection helper before running its live tests.");
+  }
+  const live = windowsX64 && liveBinary !== null;
   it.skipIf(!live)(
     "keeps launch opt-in and rejects private calls, paths and unknown IDs",
     async () => {
