@@ -123,7 +123,16 @@ export function playRise(
     if (box?.isConnected && overBox) {
       // The groups align to the bottom. Measure them in the final layout
       // before extending the top edge back up to its previous position.
+      // The note may still be opening or closing, so look at where that ends.
+      const settling = box
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation instanceof CSSTransition)
+        .map((animation) => ({ animation, at: animation.currentTime }));
+      for (const { animation } of settling)
+        animation.currentTime = Number(animation.effect!.getComputedTiming().endTime) - 0.01;
       const height = box.getBoundingClientRect().height;
+      const spare = parseFloat(getComputedStyle(box).marginTop) || 0;
+      for (const { animation, at } of settling) animation.currentTime = at;
       const previous = overBox.rect.height;
       for (const { node, rect } of before) {
         if (node === box || !box.contains(node)) continue;
@@ -142,8 +151,8 @@ export function playRise(
         animate(
           box,
           [
-            { height: previous + "px", marginTop: height - previous + "px" },
-            { height: height + "px", marginTop: "0px" },
+            { height: previous + "px", marginTop: height + spare - previous + "px" },
+            { height: height + "px", marginTop: spare + "px" },
           ],
           300,
           0,
@@ -422,15 +431,12 @@ export function playRise(
     animate(float, [{ opacity: 1 }, { opacity: 1 }], RISE_MS, delay);
     motion.effect?.updateTiming({ fill: "both" });
     motion.onfinish = () => float.remove();
-    // Retarget after the list measures the new row.
-    const adjust = () => {
+    // Retarget after the list measures the new row, and until the box has
+    // settled: a taller note under the next review moves the chat up meanwhile.
+    let raf = requestAnimationFrame(function adjust() {
       if (motion.effect instanceof KeyframeEffect)
         motion.effect.setKeyframes([{ transform: "translate(0,0)" }, { transform: destination() }]);
-    };
-    const raf = requestAnimationFrame(() => {
-      adjust();
-      const next = requestAnimationFrame(adjust);
-      cleanup.push(() => cancelAnimationFrame(next));
+      if (Number(document.timeline.currentTime) - start < 300) raf = requestAnimationFrame(adjust);
     });
     cleanup.push(() => cancelAnimationFrame(raf));
   }

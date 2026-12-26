@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { SideTurnId } from "@threadlines/contracts";
 import type { TimestampFormat } from "@threadlines/contracts/settings";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
@@ -37,6 +37,8 @@ interface RowProps {
   toggle: () => void;
   /** Above the composer: a thinner row that keeps to one line on a phone. */
   slim?: boolean;
+  /** The step to show in place of the words while the note under it says them. */
+  step?: string | null;
 }
 
 /** The mark before a row's words: moving dots while the agent works, then a
@@ -81,6 +83,16 @@ function SideWords({
       {text && ` · ${text}`}
     </>
   );
+}
+
+/** The step beside the dots while a note shows under the row. A phone has no
+ *  room for it there and keeps it under the note (see index.css). */
+function SideStep({ step }: { step: string | null | undefined }) {
+  return step ? (
+    <span className="side-step truncate text-muted-foreground">
+      <bdi>{step}</bdi>
+    </span>
+  ) : null;
 }
 
 function sideFailed(view: SideAnswerView) {
@@ -149,6 +161,7 @@ export function SideRow({
   open,
   toggle,
   slim = false,
+  step,
 }: RowProps) {
   const agent = agents?.get(roomAgentKey(view.participantId));
   const name = agent?.name ?? "Former agent";
@@ -205,6 +218,7 @@ export function SideRow({
               <SideWords view={view} names={names} tail={tail} />
             </bdi>
           </span>
+          <SideStep step={step} />
           {note && (
             <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">
               {note}
@@ -375,6 +389,22 @@ function useReviewerNote(views: readonly SideAnswerView[], held: boolean) {
   return view ? { view, text: note.text } : null;
 }
 
+/** The step that goes with a note: what the reviewer is on, or what comes next
+ *  for a finished review. `left` is how many others are still at it. */
+function peekStep(
+  view: SideAnswerView,
+  left: number,
+  agents: Agents,
+  names: RoomAgentNames | null,
+): string | null {
+  if (view.state === "stopping") return "Stopping";
+  if (sideLive(view)) return sideAnswerLiveWork(view, names).step || "Thinking";
+  if (left > 0) return `${left} still working`;
+  return view.state === "answered" && view.askedBy
+    ? `Handing it to ${sideAsker(view, agents)}`
+    : null;
+}
+
 /**
  * What a reviewer last said and the step it is on, or what a finished review
  * came to, under the box's one row. It opens while the chat has nothing else
@@ -383,9 +413,10 @@ function useReviewerNote(views: readonly SideAnswerView[], held: boolean) {
 function SidePeek({
   view,
   text,
+  step,
   open,
+  held,
   several,
-  left,
   agents,
   names,
   onClick,
@@ -393,32 +424,42 @@ function SidePeek({
   view: SideAnswerView;
   /** Its note, while it works. */
   text: string;
+  step: string | null;
   open: boolean;
+  /** The pointer is on the box, so its rows stay where they are. */
+  held: boolean;
   /** It shares the row with others, so the note says whose it is. */
   several: boolean;
-  /** How many others are still at it. */
-  left: number;
   agents: Agents;
   names: RoomAgentNames | null;
   onClick: () => void;
 }) {
   const body = useRef<HTMLSpanElement>(null);
-  // A shorter note keeps the height, or the chat above would move with each.
-  useLayoutEffect(() => {
+  const size = useRef({ open: false, width: 0, height: 0, tallest: 0 });
+  // The box fits its note. What a shorter one gives up goes above the box as
+  // blank space, or the chat would move with each (see index.css).
+  const fit = useCallback(() => {
     const el = body.current;
-    if (el) el.style.minHeight = `${el.offsetHeight}px`;
-  });
+    const box = el?.closest<HTMLElement>("[data-side-box]");
+    if (!el || !box) return;
+    const last = size.current;
+    const width = el.offsetWidth;
+    const fresh = !last.open || width !== last.width;
+    const height = held && !fresh ? Math.max(last.height, el.offsetHeight) : el.offsetHeight;
+    const tallest = fresh ? height : Math.max(last.tallest, height);
+    size.current = { open, width, height, tallest };
+    box.style.setProperty("--side-note", `${height}px`);
+    box.style.setProperty("--side-spare", `${tallest - height}px`);
+  }, [open, held]);
+  // On every render, so the rise measures the box as it will be.
+  useLayoutEffect(fit);
+  useEffect(() => {
+    const observer = new ResizeObserver(fit);
+    observer.observe(body.current!);
+    return () => observer.disconnect();
+  }, [fit]);
   const agent = agents?.get(roomAgentKey(view.participantId));
   const live = sideLive(view);
-  const step = live
-    ? view.state === "stopping"
-      ? "Stopping"
-      : sideAnswerLiveWork(view, names).step || "Thinking"
-    : left > 0
-      ? `${left} still working`
-      : view.state === "answered" && view.askedBy
-        ? `Handing it to ${sideAsker(view, agents)}`
-        : null;
   return (
     <div className="side-peek" data-side-peek="" data-open={open ? "" : undefined} inert={!open}>
       {/* The row above is the control. This only gives it a bigger target. */}
@@ -445,7 +486,9 @@ function SidePeek({
             )}
             {live ? text : <SideWords view={view} names={names} />}
           </span>
-          {step && <span className="block truncate text-xs text-muted-foreground">{step}</span>}
+          {step && (
+            <span className="side-peek-step truncate text-xs text-muted-foreground">{step}</span>
+          )}
         </span>
       </button>
     </div>
@@ -469,6 +512,7 @@ function SideLine({
   unfolded,
   held,
   toggle,
+  peek,
 }: {
   views: readonly SideAnswerView[];
   agents: Agents;
@@ -477,6 +521,8 @@ function SideLine({
   /** The pointer is on it, so what it says stays put to be read. */
   held: boolean;
   toggle: () => void;
+  /** Whose note shows under the line, and the step that goes with it. */
+  peek: { view: SideAnswerView; step: string | null } | null;
 }) {
   const [turn, setTurn] = useState(0);
   const live = views.filter(sideLive);
@@ -487,6 +533,8 @@ function SideLine({
     return () => clearInterval(timer);
   }, [turning]);
   const shown = nextToLeave(views) ?? live[turn % live.length]!;
+  // The mark goes with the step beside it: "1 still working" has moving dots.
+  const marked = peek ? (sideLive(peek.view) ? peek.view : (live[0] ?? peek.view)) : shown;
   // The clock is the longest wait of the ones still running.
   const longest = live.toSorted(
     (a, b) => Date.parse(a.question.createdAt) - Date.parse(b.question.createdAt),
@@ -518,7 +566,7 @@ function SideLine({
       >
         {!unfolded && (
           <>
-            <SideMark view={shown} />
+            <SideMark view={marked} />
             <span className="side-words truncate">
               <bdi>
                 <span className="side-who">
@@ -527,6 +575,7 @@ function SideLine({
                 <SideWords view={shown} names={names} />
               </bdi>
             </span>
+            <SideStep step={peek?.step} />
           </>
         )}
       </span>
@@ -604,6 +653,11 @@ export function SideBox({
     if (unfolded) setOpen(new Set());
     changed();
   };
+  // An open row or list says all this and more.
+  const peekable = peek !== null && (several ? !unfolded : !open.has(shown[0]!.sideTurnId));
+  const step = peekable
+    ? peekStep(peek.view, leaving ? shown.filter(sideLive).length : 0, agents, names)
+    : null;
   const row = (view: SideAnswerView) => (
     <SideRow
       slim
@@ -613,10 +667,9 @@ export function SideBox({
       stop={stop}
       open={open.has(view.sideTurnId)}
       toggle={() => toggleRow(view)}
+      step={several ? null : step}
     />
   );
-  // An open row or list says all this and more.
-  const peekable = peek !== null && (several ? !unfolded : !open.has(shown[0]!.sideTurnId));
   return (
     <div
       data-side-box=""
@@ -654,6 +707,7 @@ export function SideBox({
               unfolded={unfolded}
               held={pointedAt !== null}
               toggle={toggleList}
+              peek={peekable && peeking ? { view: peek.view, step } : null}
             />
             {/* A result leaves the line as its own row. It waits here, out of
                 sight, so the rise has a row to lift off. */}
@@ -691,9 +745,10 @@ export function SideBox({
           <SidePeek
             view={peek.view}
             text={peek.text}
+            step={step}
             open={peeking}
+            held={pointedAt !== null}
             several={several}
-            left={leaving ? shown.filter(sideLive).length : 0}
             agents={agents}
             names={names}
             onClick={several ? toggleList : () => toggleRow(shown[0]!)}

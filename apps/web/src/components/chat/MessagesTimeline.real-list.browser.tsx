@@ -3633,7 +3633,7 @@ describe("side arrivals on the real list", () => {
       const said = ["The timer is set twice.", ""];
       await test.show(0, { said, waiting: true });
       await vi.waitFor(() =>
-        expect(box()!.getBoundingClientRect().height).toBeGreaterThan(folded + 30),
+        expect(box()!.getBoundingClientRect().height).toBeGreaterThan(folded + 20),
       );
       await waitForListToSettle(test.list);
       expect(gap()).toBeLessThanOrEqual(1);
@@ -3644,6 +3644,28 @@ describe("side arrivals on the real list", () => {
       await waitForRiseToFinish();
       expect(box()).toBeNull();
       expect(gap()).toBeLessThanOrEqual(1);
+    } finally {
+      await test.close();
+    }
+  });
+  it("fits the box to a shorter note without moving the chat", async () => {
+    const test = await start();
+    const long = "The first timer is set again before the second one has been cleared ".repeat(5);
+    const height = () => box()!.getBoundingClientRect().height;
+    const lastRow = () =>
+      document.querySelector('[data-timeline-row-id="work-land"]')!.getBoundingClientRect().top;
+    try {
+      const folded = height();
+      await test.show(0, { said: [long + "and fires twice.", ""], waiting: true });
+      // Three lines of it, and the step is up in the row.
+      await vi.waitFor(() => expect(height()).toBeCloseTo(folded + 3 * 19 + 6, 0));
+      expect(getComputedStyle(box()!.querySelector(".side-step")!).display).toBe("block");
+      await waitForListToSettle(test.list);
+      const row = lastRow();
+      await test.show(0, { said: ["The names match.", ""], waiting: true });
+      await vi.waitFor(() => expect(height()).toBeCloseTo(folded + 19 + 6, 0), 5000);
+      await waitForListToSettle(test.list);
+      expect(lastRow()).toBeCloseTo(row, 0);
     } finally {
       await test.close();
     }

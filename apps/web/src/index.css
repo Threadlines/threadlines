@@ -3322,6 +3322,12 @@ label:has(> select#reasoning-effort) select {
 
 [data-side-box] {
   max-height: var(--side-cap, 50dvh);
+  transition: margin-top 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* The height a shorter note gave up. It stays blank above the box, so the
+   composer keeps its height and the chat stays put. */
+[data-side-box][data-peek] {
+  margin-top: var(--side-spare, 0px);
 }
 .side-row {
   height: 36px;
@@ -3411,17 +3417,17 @@ label:has(> select#reasoning-effort) select {
   }
 }
 /* Under the box's row while the chat waits on a review: the reviewer's last
-   note and its step. The step moves down here from the row, where a phone has
-   room for a word of it. */
+   note, at its own height. The row shows its step meanwhile. A phone has room
+   for a word of that there, so its step goes under the note. */
 .side-peek {
   display: grid;
-  grid-template-rows: 0fr;
+  grid-template-rows: 0px;
   transition: grid-template-rows 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .side-peek[data-open] {
-  grid-template-rows: 1fr;
+  grid-template-rows: var(--side-note, 0px);
   @starting-style {
-    grid-template-rows: 0fr;
+    grid-template-rows: 0px;
   }
 }
 .side-note {
@@ -3432,21 +3438,46 @@ label:has(> select#reasoning-effort) select {
     opacity: 0;
   }
 }
-[data-side-box][data-peek] .side-words {
+.side-step,
+.side-peek-step,
+[data-peek] .side-words {
   display: none;
+}
+[data-peek] .side-step {
+  display: block;
+}
+@container side-chat (width < 512px) {
+  [data-peek] .side-step {
+    display: none;
+  }
+  .side-peek-step {
+    display: block;
+  }
+}
+/* The copy of the box that slides away starts as the box was. */
+[data-side-shell] :is(.side-peek, .side-note) {
+  transition: none;
+  animation: none;
 }
 /* The on-screen keyboard needs the room, so the box is one line again. */
 @media (pointer: coarse) {
   [data-chat-composer-form]:has(:is([contenteditable="true"], textarea, input):focus) {
-    .side-peek[data-open] {
-      grid-template-rows: 0fr;
+    [data-side-box][data-peek] {
+      margin-top: 0;
     }
-    [data-side-box][data-peek] .side-words {
+    .side-peek[data-open] {
+      grid-template-rows: 0px;
+    }
+    [data-peek] .side-words {
       display: block;
+    }
+    [data-peek] .side-step {
+      display: none;
     }
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  [data-side-box],
   .side-peek {
     transition: none;
   }
