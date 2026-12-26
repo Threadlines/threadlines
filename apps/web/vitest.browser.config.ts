@@ -36,7 +36,7 @@ export default mergeConfig(
       },
       include: ["src/**/*.browser.tsx"],
       // CI splits the suite across `--shard` jobs by recorded file time.
-      sequence: { sequencer: createWeightedShardSequencer(shardWeights) },
+      sequence: { sequencer: createWeightedShardSequencer(shardWeights, { parallelFiles: true }) },
       ...shardTimingsConfig(),
       // Locally, cap parallel browser tabs at half the cores. Each tab is a
       // full Chromium renderer; saturating every core pages out low-memory

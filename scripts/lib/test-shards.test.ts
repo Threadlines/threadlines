@@ -16,6 +16,14 @@ describe("pickWeightedShard", () => {
     })),
   ];
 
+  it("leaves room for the longest file when other files run beside it", () => {
+    const files = [10, 6, 4, 3, 2].map((seconds) => ({ key: String(seconds), seconds }));
+    const first = pickWeightedShard(files, 1, 2, true);
+    const second = pickWeightedShard(files, 2, 2, true);
+    expect(first.map((file) => file.seconds)).toEqual([10]);
+    expect(second.map((file) => file.seconds)).toEqual([6, 4, 3, 2]);
+  });
+
   it("runs every file in exactly one shard, whatever order the files arrive in", () => {
     const count = 3;
     const shards = Array.from({ length: count }, (_, i) =>
