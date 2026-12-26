@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -261,7 +262,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       process.platform === "win32" && input.shell === undefined && launch === null
         ? planCliSpawn(rawCommand, input.args, { ...process.env, ...env })
         : null;
-    return spawner.spawn(
+    const start = spawner.spawn(
       makeCommandWithShell(
         planned?.command ?? rawCommand,
         planned?.args ?? input.args,
@@ -282,6 +283,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         }),
       ),
     );
+    // Node drains unread pipes when a child exits. Let the spawner attach
+    // stdout and stderr before a cooperative yield can return to the event loop.
+    return start.pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
   };
   // Git and Jujutsu started directly (not through a shell) honor their custom
   // binary path settings and reject invalid relative/wrong-OS paths before spawn.
