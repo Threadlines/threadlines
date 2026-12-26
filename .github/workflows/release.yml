@@ -80,6 +80,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Keep release history and changelogs. Packaging skips the vendored
+          # Effect sources and the marketing and design media.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: &release-files |
+            /*
+            !/.repos/effect/
+            !/docs/marketing/
+            !/docs/design/**/*.png
+            !/apps/marketing/public/
 
       - name: Setup Vite+ and restore pnpm cache
         uses: ./.github/actions/setup-vp
@@ -316,6 +325,8 @@ jobs:
         with:
           name: desktop-js-bundles
           path: ${{ runner.temp }}/desktop-js-bundles.tar.gz
+          # The tarball is already compressed.
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
@@ -423,6 +434,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.ref }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: *release-files
 
       - name: Cache desktop build downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -634,6 +647,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.ref }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: *release-files
 
       - name: Cache desktop build downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -839,6 +854,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.ref }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: *release-files
 
       - name: Cache desktop build downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1028,6 +1045,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.ref }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: *release-files
 
       - name: Setup Vite+ and install dependencies
         if: ${{ needs.macos.result == 'success' && needs.preflight.outputs.needs_mac_manifest_merge == 'true' }}
