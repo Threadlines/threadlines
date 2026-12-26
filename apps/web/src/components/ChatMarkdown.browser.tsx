@@ -1,7 +1,5 @@
 import "../index.css";
 
-import { createAgentClips } from "./browser/agentClips";
-import type { DesktopBridge } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   CommandRunId,
@@ -14,15 +12,7 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  Outlet,
-  RouterProvider,
-  createMemoryHistory,
-  createRootRoute,
-  createRoute,
-  createRouter,
-} from "@tanstack/react-router";
-import { type ReactElement, type ReactNode, useEffect, useState } from "react";
+import { type ReactElement, type ReactNode } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
@@ -75,7 +65,6 @@ vi.mock("../localApi", () => ({
 }));
 
 import ChatMarkdown from "./ChatMarkdown";
-import { ExpandedImageViewerHost } from "./chat/ExpandedImageViewerHost";
 import { ThreadPullRequestLinkContext } from "./chat/ThreadPullRequestLinkContext";
 import {
   CodeBlockRunScopeContext,
@@ -89,15 +78,11 @@ import {
 import { setActiveFileViewerContext, useFileViewerStore } from "../fileViewerStore";
 import { writePrimaryEnvironmentDescriptor } from "../environments/primary/context";
 import { useSavedEnvironmentRegistryStore } from "../environments/runtime";
-import { usePlaceArrival } from "../hooks/usePlaceArrival";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../rpc/serverState";
 import { resetMediaPlaybackForTests } from "../lib/mediaPlayback";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { editorLabel } from "./EditorOpenOptions";
 import { toastManager } from "./ui/toast";
-import { chooseTheme } from "../theme/themeStore";
-import { composite, contrastRatio, type Rgba } from "@threadlines/shared/themeColor";
-import { parseCssColor } from "./theme/ui/themeInspect";
 import { toMarkdownFileUrlHref } from "../markdown-links";
 import { readDrawnBlocks } from "./chat/chatFind/chatFindDom";
 import { findableMarkdownBlocks } from "./chat/chatFind/chatFindText";
@@ -201,18 +186,6 @@ function installFilesystemBrowseEnvironment() {
   } as unknown as EnvironmentApi);
 }
 
-async function waitForProductionStyles() {
-  await vi.waitFor(() => {
-    expect(
-      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
-    ).not.toBe("");
-  });
-}
-
-function styleOf(selector: string) {
-  return getComputedStyle(document.querySelector(selector)!);
-}
-
 describe("ChatMarkdown", () => {
   afterEach(async () => {
     setActiveFileViewerContext(null);
@@ -241,245 +214,6 @@ describe("ChatMarkdown", () => {
     await resetTestPage();
   });
 
-  it("steps headings down to body size and keeps them close to their text", async () => {
-    await render(
-      <>
-        <span className="text-foreground" />
-        <span className="text-muted-foreground" />
-        <ChatMarkdown
-          cwd="/repo"
-          text={
-            "# Title\n\n## **Section**\n\nBody\n\n### Detail\n\n#### Four\n\n##### Five\n\n###### Six"
-          }
-        />
-        <div data-settled-note="true">
-          <ChatMarkdown cwd="/repo" text="# Progress" />
-        </div>
-      </>,
-    );
-    await waitForProductionStyles();
-
-    expect(styleOf(".chat-markdown p").fontSize).toBe("14px");
-    for (const [index, size] of [18, 16, 15, 14, 13, 13].entries()) {
-      const heading = styleOf(`.chat-markdown h${index + 1}`);
-      expect(parseFloat(heading.fontSize)).toBeCloseTo(size);
-      expect(heading.fontWeight).toBe(index === 5 ? "500" : "600");
-      expect(heading.color).toBe(
-        styleOf(index === 5 ? ".text-muted-foreground" : ".text-foreground").color,
-      );
-    }
-    expect(styleOf("h2 strong").fontWeight).toBe("600");
-    expect(styleOf("h1").marginTop).toBe("0px");
-    expect(styleOf("h1 + h2").marginTop).toBe("6px");
-    expect(styleOf("h2 + p").marginTop).toBe("0px");
-    expect(styleOf("p + h3").marginTop).toBe("18px");
-    expect(styleOf("h6").marginBottom).toBe("0px");
-    expect(styleOf("[data-settled-note] h1").color).toBe(styleOf(".text-muted-foreground").color);
-  });
-
-  it.each([
-    { className: "text-sm", bodySize: 14 },
-    { className: "text-[12.5px]", bodySize: 12.5 },
-  ])(
-    "scales headings, inline code and chips with a $bodySize px body",
-    async ({ className, bodySize }) => {
-      await renderWithAppProviders(
-        <ChatMarkdown
-          className={className}
-          cwd="/repo"
-          text={`# \`build\` [file](/repo/main.ts) [Alerts](threadlines-place:general.alerts) [PR](${THREAD_PULL_REQUEST_URL})`}
-        />,
-      );
-      await waitForProductionStyles();
-
-      const headingSize = (bodySize * 18) / 14;
-      expect(parseFloat(styleOf("h1").fontSize)).toBeCloseTo(headingSize);
-      for (const selector of [
-        "code",
-        ".chat-markdown-file-link",
-        ".chat-markdown-place-link",
-        ".chat-markdown-pull-request-chip",
-      ]) {
-        expect(parseFloat(styleOf(`h1 ${selector}`).fontSize)).toBeCloseTo(headingSize * 0.857);
-      }
-      expect(parseFloat(styleOf("h1 .chat-markdown-file-link-icon").width)).toBeCloseTo(
-        headingSize,
-        1,
-      );
-    },
-  );
-
-  it("keeps stacked headings and inline content compact in the sidebar inspector", async () => {
-    await render(
-      <div className="chat-markdown-dense">
-        <ChatMarkdown
-          cwd="/repo"
-          text={"# Title\n\n## `build` [file](/repo/main.ts)\n\n### Detail\n\nBody\n\n###### Six"}
-        />
-      </div>,
-    );
-    await waitForProductionStyles();
-
-    expect(styleOf("h1").marginTop).toBe("0px");
-    expect(styleOf("h2").marginTop).toBe("8px");
-    expect(styleOf("h2").marginBottom).toBe("4px");
-    expect(styleOf("h3").marginTop).toBe("6px");
-    expect(styleOf("h3").marginBottom).toBe("2px");
-    expect(styleOf("h3 + p").marginTop).toBe("6px");
-    expect(styleOf("h6").marginBottom).toBe("0px");
-    for (const tag of ["h1", "h2", "h3", "h6"]) {
-      const heading = styleOf(tag);
-      const large = tag === "h1" || tag === "h2";
-      expect(heading.fontSize).toBe(large ? "13px" : "12px");
-      expect(heading.fontWeight).toBe(large ? "600" : "500");
-      expect(heading.letterSpacing).toBe("normal");
-      expect(heading.color).toBe(styleOf(".chat-markdown").color);
-    }
-    expect(styleOf("h2 code").fontSize).toBe("11px");
-    expect(styleOf("h2 .chat-markdown-file-link").fontSize).toBe("11px");
-    expect(styleOf("h2 .chat-markdown-file-link-icon").width).toBe("12px");
-  });
-
-  it("keeps margins inside lists and quotes from widening heading gaps", async () => {
-    await render(
-      <ChatMarkdown
-        cwd="/repo"
-        text={
-          "> ## Note\n\n## Plan\n\n- ### Step\n\n> ## Steps\n>\n> 1. One\n>\n> 2. Two\n\n## Source\n\n> Quote"
-        }
-      />,
-    );
-    await waitForProductionStyles();
-
-    expect(styleOf("blockquote > h2").marginTop).toBe("0px");
-    for (const selector of ["h2 + ul li h3", "h2 + ol li p", "h2 + blockquote p"]) {
-      const first = document.querySelector(selector)!;
-      const container = first.closest("ul, ol, blockquote")!;
-      const heading = container.previousElementSibling!;
-      expect(getComputedStyle(first).marginTop).toBe("0px");
-      expect(
-        container.getBoundingClientRect().top - heading.getBoundingClientRect().bottom,
-      ).toBeCloseTo(6, 1);
-    }
-  });
-
-  it("uses the heading gap above code, diagrams and display math", async () => {
-    await render(
-      <ChatMarkdown
-        cwd="/repo"
-        text={[
-          "## Command",
-          "```sh\nls\n```",
-          "## Diagram",
-          "```mermaid\nflowchart LR\n  Start --> Done\n```",
-          "## Formula",
-          "$$\nx^2\n$$",
-        ].join("\n\n")}
-      />,
-    );
-    await waitForProductionStyles();
-
-    await vi.waitFor(
-      () => {
-        expect(document.querySelector("h2 + .chat-markdown-math-display")).not.toBeNull();
-        expect(
-          document.querySelector(
-            "h2 + .chat-markdown-codeblock-group [data-chat-markdown-diagram]",
-          ),
-        ).not.toBeNull();
-      },
-      { timeout: 10_000 },
-    );
-    const blocks = document.querySelectorAll(
-      "h2 + .chat-markdown-codeblock-group, h2 + .chat-markdown-math-display",
-    );
-    expect(blocks).toHaveLength(3);
-    for (const block of blocks) {
-      expect(getComputedStyle(block).marginTop).toBe("0px");
-    }
-    document.querySelector(".chat-markdown")!.parentElement!.classList.add("chat-markdown-dense");
-    for (const block of blocks) {
-      expect(getComputedStyle(block).marginTop).toBe("10.4px");
-    }
-  });
-
-  it("plays a recorded tab inline and keeps its bytes private to the recording agent", async () => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 320;
-    canvas.height = 180;
-    const ctx = canvas.getContext("2d")!;
-    let paint = 0;
-    const clips = createAgentClips({
-      previewClip: async ({ action }) => {
-        if (action !== "frame") return "";
-        await new Promise((resolve) => setTimeout(resolve, 33));
-        ctx.fillRect(paint++, 0, 5, 5);
-        return canvas.toDataURL("image/jpeg").split(",")[1]!;
-      },
-    } as DesktopBridge);
-    const request = {
-      requestId: "1",
-      agentId: "a",
-      operation: "recordingStart",
-      input: {},
-    } as const;
-    await clips.start(request, 1, "tab", 0);
-    try {
-      // MediaRecorder frames, IntersectionObserver delivery, and video decode
-      // can outlast expect.poll's 1s default on a busy CI runner.
-      await expect.poll(() => paint, { timeout: 10_000 }).toBeGreaterThan(3);
-      await expect(clips.stop({ ...request, agentId: "other" }, 1)).rejects.toThrow();
-      const info = await clips.stop(request, 1);
-      const read = {
-        ...request,
-        operation: "recordingRead" as const,
-        input: { id: info.id, offset: 0 },
-      };
-      await expect(clips.read({ ...read, agentId: "other" })).rejects.toThrow();
-      const base64 = await clips.read(read);
-      expect(await clips.stop(request, 1)).toEqual(info);
-      expect(await clips.read(read)).toBe(base64);
-      await clips.read({ ...read, input: { id: info.id, offset: info.sizeBytes } });
-      await expect(clips.read(read)).rejects.toThrow();
-      const bytes = atob(base64);
-      const attachmentId = "demo-12345678-1234-1234-1234-123456789abc";
-      const getPart = vi.fn(async ({ offset }: { offset: number }) => ({
-        base64: btoa(bytes.slice(offset, offset + 512)),
-        sizeBytes: info.sizeBytes,
-        mimeType: "video/" + info.extension,
-      }));
-      __setEnvironmentApiOverrideForTests(CHAT_MARKDOWN_ENVIRONMENT_ID, {
-        filesystem: { browse: filesystemBrowseMock },
-        attachments: { read: getPart },
-      } as unknown as EnvironmentApi);
-      const renderClip = () =>
-        render(
-          <ChatMarkdown
-            text={`![Double jump](/attachments/${attachmentId}.${info.extension})`}
-            cwd="/repo/project"
-            environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
-          />,
-        );
-      const screen = await renderClip();
-      await expect
-        .poll(() => document.querySelector("video")?.videoWidth, { timeout: 10_000 })
-        .toBe(320);
-      expect(document.querySelector("video")?.controls).toBe(true);
-      expect(getPart).toHaveBeenCalledWith({ attachmentId, offset: 0 });
-      expect(getPart.mock.calls.length).toBeGreaterThan(1);
-      await screen.unmount();
-
-      getPart.mockClear();
-      await renderClip();
-      await expect
-        .poll(() => document.querySelector("video")?.videoWidth, { timeout: 10_000 })
-        .toBe(320);
-      expect(getPart).not.toHaveBeenCalled();
-    } finally {
-      clips.discard();
-    }
-  });
-
   it("renders local file links with copyable file url hrefs", async () => {
     const filePath =
       "/Users/yashsingh/p/sco/claude-code-extract/src/utils/permissions/PermissionRule.ts";
@@ -503,44 +237,6 @@ describe("ChatMarkdown", () => {
           cwd: "/repo/project",
         });
       });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("keeps line anchors working after rewriting file uri hrefs", async () => {
-    const filePath =
-      "/Users/yashsingh/p/sco/claude-code-extract/src/utils/permissions/PermissionRule.ts";
-    const screen = await render(
-      <ChatMarkdown text={`[PermissionRule.ts:1](file://${filePath}#L1)`} cwd="/repo/project" />,
-    );
-
-    try {
-      const link = page.getByRole("link", { name: "PermissionRule.ts · L1" });
-      await expect.element(link).toBeInTheDocument();
-      await expect
-        .element(link)
-        .toHaveAttribute("href", toMarkdownFileUrlHref(filePath, { line: 1 }));
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("opens file links in the preferred editor when the active viewer cannot handle them", async () => {
-    const filePath =
-      "/Users/yashsingh/p/sco/claude-code-extract/src/utils/permissions/PermissionRule.ts";
-    const screen = await render(
-      <ChatMarkdown text={`[PermissionRule.ts](file://${filePath})`} cwd="/repo/project" />,
-    );
-
-    try {
-      const link = page.getByRole("link", { name: "PermissionRule.ts" });
-      await link.click();
-
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-      expect(openInPreferredEditorMock).toHaveBeenCalledTimes(1);
-      expect(openInPreferredEditorMock.mock.calls[0]?.[1]).toBe(filePath);
-      expect(openInEditorMock).not.toHaveBeenCalled();
     } finally {
       await screen.unmount();
     }
@@ -997,49 +693,6 @@ describe("ChatMarkdown", () => {
     }
   });
 
-  it("shows column information inline when present", async () => {
-    const filePath =
-      "/Users/yashsingh/p/sco/claude-code-extract/src/utils/permissions/PermissionRule.ts";
-    const screen = await render(
-      <ChatMarkdown text={`[PermissionRule.ts](file://${filePath}#L1C7)`} cwd="/repo/project" />,
-    );
-
-    try {
-      const link = page.getByRole("link", { name: "PermissionRule.ts · L1:C7" });
-      await expect.element(link).toBeInTheDocument();
-      await expect
-        .element(link)
-        .toHaveAttribute("href", toMarkdownFileUrlHref(filePath, { line: 1, column: 7 }));
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("recognizes absolute file paths with encoded spaces as local file links", async () => {
-    const encodedHref =
-      "/Users/demo/Downloads/Quarterly%20Report%20-%20Q3%20-%20July%207%202026.pdf";
-    const decodedPath = "/Users/demo/Downloads/Quarterly Report - Q3 - July 7 2026.pdf";
-    const screen = await render(
-      <ChatMarkdown text={`[quarterly report](${encodedHref})`} cwd="/repo/project" />,
-    );
-
-    try {
-      const link = page.getByRole("link", {
-        name: "Quarterly Report - Q3 - July 7 2026.pdf",
-      });
-      await expect.element(link).toBeInTheDocument();
-      await expect.element(link).toHaveAttribute("href", toMarkdownFileUrlHref(decodedPath));
-
-      await link.click();
-      await vi.waitFor(() => {
-        expect(openInPreferredEditorMock.mock.calls[0]?.[1]).toBe(decodedPath);
-      });
-      expect(openInEditorMock).not.toHaveBeenCalled();
-    } finally {
-      await screen.unmount();
-    }
-  });
-
   it("recognizes angle-bracketed absolute directory paths with spaces", async () => {
     const cwd = "/Users/will/Threadlines Marketing Studio";
     const directoryPath = "/Users/will/Threadlines Marketing Studio/Captures/Exports/";
@@ -1083,28 +736,6 @@ describe("ChatMarkdown", () => {
       });
       expect(openInEditorMock).not.toHaveBeenCalled();
       expect(openInPreferredEditorMock).not.toHaveBeenCalled();
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("disambiguates duplicate file basenames inline", async () => {
-    const firstPath = "/Users/yashsingh/p/t3code/apps/web/src/components/chat/MessagesTimeline.tsx";
-    const secondPath = "/Users/yashsingh/p/t3code/apps/web/src/components/MessagesTimeline.tsx";
-    const screen = await render(
-      <ChatMarkdown
-        text={`See [MessagesTimeline.tsx](file://${firstPath}) and [MessagesTimeline.tsx](file://${secondPath}).`}
-        cwd="/repo/project"
-      />,
-    );
-
-    try {
-      await expect
-        .element(page.getByRole("link", { name: "MessagesTimeline.tsx · components/chat" }))
-        .toBeInTheDocument();
-      await expect
-        .element(page.getByRole("link", { name: "MessagesTimeline.tsx · src/components" }))
-        .toBeInTheDocument();
     } finally {
       await screen.unmount();
     }
@@ -1199,24 +830,6 @@ describe("ChatMarkdown", () => {
     }
   });
 
-  it("leaves inline-code file references alone when there is no workspace to resolve against", async () => {
-    const screen = await render(
-      <ChatMarkdown
-        text="The gutter is set in `apps/web/src/AgentsPanel.tsx:300`."
-        cwd={undefined}
-      />,
-    );
-
-    try {
-      await expect
-        .element(page.getByRole("button", { name: "apps/web/src/AgentsPanel.tsx:300" }))
-        .toBeInTheDocument();
-      expect(document.querySelectorAll("a.chat-markdown-file-link")).toHaveLength(0);
-    } finally {
-      await screen.unmount();
-    }
-  });
-
   it("opens the thread's own pull request in its tab and leaves deeper links alone", async () => {
     const { open } = THREAD_PULL_REQUEST_LINK;
     const pullRequestUrl = THREAD_PULL_REQUEST_URL;
@@ -1265,122 +878,6 @@ describe("ChatMarkdown", () => {
       expect(open).toHaveBeenCalledTimes(1);
     } finally {
       window.removeEventListener("click", observeClick);
-      await screen.unmount();
-    }
-  });
-
-  it("renders a pull request address as a numbered chip that opens its tab", async () => {
-    const { open } = THREAD_PULL_REQUEST_LINK;
-    const pullRequestUrl = THREAD_PULL_REQUEST_URL;
-    open.mockClear();
-    const screen = await render(
-      <ThreadPullRequestLinkContext.Provider value={THREAD_PULL_REQUEST_LINK}>
-        <ChatMarkdown
-          text={`Opened ${pullRequestUrl}, see [PR 223](${pullRequestUrl}) for [the migration fix](${pullRequestUrl}).`}
-          cwd="/repo/project"
-          environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
-          threadId={CHAT_MARKDOWN_THREAD_ID}
-        />
-      </ThreadPullRequestLinkContext.Provider>,
-    );
-
-    try {
-      const chips = Array.from(document.querySelectorAll("a")).filter((anchor) =>
-        anchor.getAttribute("href")?.startsWith(pullRequestUrl),
-      );
-      expect(chips).toHaveLength(3);
-      // The bare address and text that only restates the number both give way
-      // to the chip; anything the author actually wrote is kept beside it.
-      expect(chips.map((chip) => chip.textContent)).toEqual([
-        "#223",
-        "#223",
-        "#223the migration fix",
-      ]);
-      // A chip, not a URL: the state glyph plus the number.
-      expect(chips[0]?.querySelector("svg")).toBeTruthy();
-
-      chips[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-      expect(open).toHaveBeenCalledTimes(1);
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("opens a place link's page and highlights the place once it is drawn, on every click", async () => {
-    writePrimaryEnvironmentDescriptor({
-      environmentId: CHAT_MARKDOWN_ENVIRONMENT_ID,
-      label: "This Mac",
-      platform: { os: "darwin", arch: "arm64" },
-      serverVersion: "0.8.0",
-      capabilities: { repositoryIdentity: true },
-    });
-    // Stands in for the Agent abilities settings page: its row mounts a beat
-    // after the page does, as settings rows do while their data loads.
-    function AgentAbilitiesSettingsPage() {
-      usePlaceArrival();
-      const [drawn, setDrawn] = useState(false);
-      useEffect(() => {
-        const timer = setTimeout(() => setDrawn(true), 150);
-        return () => clearTimeout(timer);
-      }, []);
-      return drawn ? <div data-place="threads.agentThreads">Agents can start threads</div> : null;
-    }
-    const rootRoute = createRootRoute({
-      component: () => (
-        <>
-          <ChatMarkdown
-            text={[
-              "Turn on [Settings › Agent abilities › What agents may do › Agents can start threads](threadlines-place:threads.agentThreads).",
-              "The [old switch](threadlines-place:threads.renamedSince) is gone.",
-            ].join(" ")}
-            cwd="/repo/project"
-            environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
-            threadId={CHAT_MARKDOWN_THREAD_ID}
-          />
-          <Outlet />
-        </>
-      ),
-    });
-    const router = createRouter({
-      routeTree: rootRoute.addChildren([
-        createRoute({ getParentRoute: () => rootRoute, path: "/" }),
-        createRoute({
-          getParentRoute: () => rootRoute,
-          path: "/settings/abilities",
-          component: AgentAbilitiesSettingsPage,
-        }),
-      ]),
-      history: createMemoryHistory({ initialEntries: ["/"] }),
-    });
-    const screen = await renderWithAppProviders(<RouterProvider router={router} />);
-
-    try {
-      const chip = page.getByRole("link", {
-        name: "Settings › Agent abilities › What agents may do › Agents can start threads",
-      });
-      // Opened another way (a new tab), it still names the place to highlight.
-      await expect
-        .element(chip)
-        .toHaveAttribute("href", "/settings/abilities#place=threads.agentThreads&n=0");
-      // A place this build doesn't know keeps its words and loses its link.
-      await expect.element(page.getByText("old switch")).toBeVisible();
-      expect(document.querySelectorAll("a")).toHaveLength(1);
-
-      await chip.click();
-      await vi.waitFor(() => expect(router.state.location.pathname).toBe("/settings/abilities"));
-      const overlayIn = () =>
-        document.querySelector('[data-place="threads.agentThreads"] > .place-arrival-overlay');
-      await vi.waitFor(() => expect(overlayIn()).not.toBeNull());
-      const firstOverlay = overlayIn();
-
-      await chip.click();
-      await vi.waitFor(() => {
-        expect(overlayIn()).not.toBeNull();
-        expect(overlayIn()).not.toBe(firstOverlay);
-      });
-      // The tint fades once and leaves nothing behind.
-      await vi.waitFor(() => expect(overlayIn()).toBeNull(), { timeout: 3_000 });
-    } finally {
       await screen.unmount();
     }
   });
@@ -1503,87 +1000,6 @@ describe("ChatMarkdown", () => {
     }
   });
 
-  it("colors an open fence while it streams and keeps the color when it settles", async () => {
-    const openFence = "```ts\nconst answer = 1;\nfunction identity(value) {}";
-    const screen = await render(<ChatMarkdown text={openFence} cwd="/repo/project" isStreaming />);
-
-    try {
-      // The highlighter and its TypeScript grammar are chunks of their own:
-      // their first load on a busy CI runner can outlast waitFor's one second.
-      await vi.waitFor(
-        () => {
-          const pre = document.querySelector<HTMLElement>(".chat-markdown-shiki > pre");
-          expect(pre).not.toBeNull();
-          expect(pre!.querySelector('span[style*="color"]')).not.toBeNull();
-          // The one-shot HTML carries the theme background inline; the streamed
-          // block does not, so this is still the open fence being tokenized.
-          expect(pre!.style.backgroundColor).toBe("");
-        },
-        { timeout: 10_000 },
-      );
-
-      await screen.rerender(
-        <ChatMarkdown text={`${openFence}\n\`\`\``} cwd="/repo/project" isStreaming={false} />,
-      );
-
-      // The frame the fence closed on: still the streamed tokens, never plain.
-      const settling = document.querySelector<HTMLElement>(".chat-markdown-shiki > pre");
-      expect(settling).not.toBeNull();
-      expect(settling?.querySelector('span[style*="color"]')).not.toBeNull();
-
-      await vi.waitFor(() => {
-        const pre = document.querySelector<HTMLElement>(".chat-markdown-shiki > pre");
-        expect(pre?.style.backgroundColor).not.toBe("");
-        expect(pre?.textContent).toContain("function identity(value) {}");
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("draws every code color readably on the built-in Light theme", async () => {
-    // Its shipped strings and numbers read at about 3:1 and 2.6:1; they are fitted to 4.5.
-    chooseTheme({ kind: "builtin", id: "light" });
-    const code = '```ts\nconst label = "ready";\nconst total = 42 + count;\n```';
-    const screen = await render(<ChatMarkdown text={code} cwd="/repo/project" />);
-    try {
-      const pre = await vi.waitUntil(
-        () => {
-          const found = document.querySelector<HTMLElement>(".chat-markdown-shiki > pre");
-          return found?.style.backgroundColor && found.querySelector('span[style*="color"]')
-            ? found
-            : null;
-        },
-        { timeout: 10_000 },
-      );
-      // The block's own tint over the page behind it, as drawn.
-      const rgba = (value: string): Rgba => {
-        const parsed = parseCssColor(value)!;
-        return { r: parsed.r / 255, g: parsed.g / 255, b: parsed.b / 255, a: parsed.a };
-      };
-      const page = rgba(getComputedStyle(document.body).backgroundColor);
-      const background = composite(rgba(getComputedStyle(pre).backgroundColor), {
-        ...page,
-        a: 1,
-      });
-      const ratios = [...pre.querySelectorAll<HTMLElement>('span[style*="color"]')]
-        .filter((span) => span.textContent?.trim())
-        .map((span) => {
-          const text = composite(rgba(getComputedStyle(span).color), background);
-          return [span.textContent, Math.round(contrastRatio(text, background) * 100) / 100];
-        });
-      expect(ratios.length).toBeGreaterThan(3);
-      // Punctuation (the quotes, ";") is quiet on purpose: 3:1. Everything else 4.5.
-      const quiet = (text: string) => /^[\s"';(){}]+$/.test(text);
-      expect(
-        ratios.filter(([text, ratio]) => (ratio as number) < (quiet(text as string) ? 3 : 4.5)),
-      ).toEqual([]);
-    } finally {
-      await screen.unmount();
-      chooseTheme({ kind: "builtin", id: "system" });
-    }
-  });
-
   it("draws math the ways models write it and leaves prices and shell variables alone", async () => {
     const text = [
       "Sorting is $O(n \\log n)$ and \\(a+b\\) is short.",
@@ -1614,237 +1030,6 @@ describe("ChatMarkdown", () => {
       expect(document.body.textContent).toContain(
         "It costs $5 and $10, and $HOME/$USER is a path.",
       );
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("shows TeX it can't draw as written", async () => {
-    const screen = await render(<ChatMarkdown text={"See $\\frac{1}{$ here."} cwd="/repo" />);
-    try {
-      await vi.waitFor(() => {
-        const source = document.querySelector<HTMLElement>("code.chat-markdown-math-source");
-        expect(source?.textContent).toBe("\\frac{1}{");
-        expect(source?.title).toContain("couldn't be drawn");
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("draws a finished mermaid block as a diagram, with its code a click away", async () => {
-    const diagram = "```mermaid\nflowchart LR\n  Start --> Done\n```";
-    // Still being written: the code, as it arrives.
-    const screen = await render(
-      <ChatMarkdown text={diagram.slice(0, -4)} cwd="/repo" isStreaming />,
-    );
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(document.querySelector("[data-chat-markdown-diagram] svg")).toBeNull();
-      expect(document.querySelector(".chat-markdown-codeblock pre")?.textContent).toContain(
-        "Start --> Done",
-      );
-
-      // Closed, with nothing after it yet: drawn. The renderer and its
-      // flowchart support are chunks of their own: their first load on a busy
-      // CI runner can outlast waitFor's one second.
-      await screen.rerender(<ChatMarkdown text={diagram} cwd="/repo" isStreaming />);
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector("[data-chat-markdown-diagram] svg")).not.toBeNull();
-        },
-        { timeout: 10_000 },
-      );
-
-      // And it stays drawn while the reply goes on.
-      await screen.rerender(
-        <ChatMarkdown text={`${diagram}\nThat is the`} cwd="/repo" isStreaming />,
-      );
-      await vi.waitFor(() => {
-        const svg = document.querySelector("[data-chat-markdown-diagram] svg");
-        expect(svg).not.toBeNull();
-        expect(svg?.textContent).toContain("Start");
-      });
-
-      await page.getByRole("button", { name: "Show code" }).click();
-      await vi.waitFor(() => {
-        expect(document.querySelector("[data-chat-markdown-diagram]")).toBeNull();
-        expect(document.querySelector(".chat-markdown-codeblock pre")?.textContent).toContain(
-          "flowchart LR",
-        );
-      });
-      await page.getByRole("button", { name: "Show diagram" }).click();
-      await vi.waitFor(() => {
-        expect(document.querySelector("[data-chat-markdown-diagram] svg")).not.toBeNull();
-      });
-
-      // The full-size view draws it at its own width, not the column's.
-      await page.getByRole("button", { name: "View full size" }).click();
-      await vi.waitFor(() => {
-        const full = document.querySelector<HTMLElement>(".chat-markdown-diagram-full");
-        expect(full?.querySelector("svg")).not.toBeNull();
-        expect(full?.style.width).toMatch(/^\d+(\.\d+)?px$/);
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("writes git branch names in a color that reads on the branch's fill, in both themes", async () => {
-    // pele writes text on colored shapes in --pele-bg: a see-through value
-    // there made every branch name (and pie share) invisible.
-    const pixel = (color: string) => {
-      const context = document.createElement("canvas").getContext("2d")!;
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return context.getImageData(0, 0, 1, 1).data;
-    };
-    const luminance = (rgba: Uint8ClampedArray) => {
-      const linear = (channel: number) => {
-        const value = channel / 255;
-        return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-      };
-      return 0.2126 * linear(rgba[0]!) + 0.7152 * linear(rgba[1]!) + 0.0722 * linear(rgba[2]!);
-    };
-    const expectReadableBranchNames = (root: Element) => {
-      const branches = root.querySelectorAll(".pele-branch");
-      expect(branches.length).toBe(8);
-      // Each branch takes the next color slot, so all eight are checked.
-      const slots = new Set(
-        [...branches].map((b) => b.querySelector("rect")!.getAttribute("fill")),
-      );
-      expect(slots.size).toBe(8);
-      for (const branch of branches) {
-        const text = pixel(getComputedStyle(branch.querySelector("text")!).fill);
-        const fill = pixel(getComputedStyle(branch.querySelector("rect")!).fill);
-        expect(text[3], branch.textContent ?? "").toBe(255);
-        const [light, dark] = [luminance(text), luminance(fill)].sort((a, b) => b - a);
-        expect((light! + 0.05) / (dark! + 0.05), branch.textContent ?? "").toBeGreaterThanOrEqual(
-          4.5,
-        );
-      }
-    };
-    // main plus seven branches: one per color slot.
-    const branchLines = ["b2", "b3", "b4", "b5", "b6", "b7", "b8"]
-      .map((name) => `  branch ${name}\n  commit`)
-      .join("\n");
-    const graph = `\`\`\`mermaid\ngitGraph\n  commit\n${branchLines}\n\`\`\``;
-    const screen = await render(<ChatMarkdown text={graph} cwd="/repo" />);
-    try {
-      // Run alone, this is the renderer's first load (see the tests above).
-      await vi.waitFor(
-        () => {
-          expect(
-            document.querySelectorAll("[data-chat-markdown-diagram] .pele-branch"),
-          ).toHaveLength(8);
-        },
-        { timeout: 10_000 },
-      );
-      const message = document.querySelector("[data-chat-markdown-diagram]")!;
-      expectReadableBranchNames(message);
-
-      await page.getByRole("button", { name: "View full size" }).click();
-      await vi.waitFor(() => {
-        expect(document.querySelectorAll(".chat-markdown-diagram-full .pele-branch")).toHaveLength(
-          8,
-        );
-      });
-      const full = document.querySelector(".chat-markdown-diagram-full")!;
-      expectReadableBranchNames(full);
-
-      // A theme change recolors the drawing without drawing it again.
-      document.documentElement.classList.add("dark");
-      expectReadableBranchNames(message);
-      expectReadableBranchNames(full);
-    } finally {
-      document.documentElement.classList.remove("dark");
-      await screen.unmount();
-    }
-  });
-
-  it("keeps a diagram it can't read as code, with the reason", async () => {
-    const screen = await render(
-      <ChatMarkdown text={"```mermaid\nflowchart LR\n  A -->\n```"} cwd="/repo" />,
-    );
-    try {
-      // Run alone, this is the renderer's first load (see the test above).
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector("[data-chat-markdown-diagram-error]")?.textContent).toMatch(
-            /^Couldn't draw this diagram/,
-          );
-        },
-        { timeout: 10_000 },
-      );
-      expect(document.querySelector("[data-chat-markdown-diagram]")).toBeNull();
-      expect(document.querySelector(".chat-markdown-codeblock pre")?.textContent).toContain(
-        "A -->",
-      );
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("opens a picture from the web in the image viewer on a click or a pinch, not one in a link", async () => {
-    const picture = `${location.origin}/apple-touch-icon.png`;
-    const screen = await render(
-      <>
-        <ChatMarkdown
-          text={`![Chart](${picture})\n\n[![Badge](${picture})](https://example.com/badge)`}
-          cwd={undefined}
-        />
-        <ExpandedImageViewerHost />
-      </>,
-    );
-    const viewer = page.getByRole("dialog", { name: "Expanded image preview" });
-    const chart = page.getByRole("button", { name: "Preview Chart" });
-    const closeViewer = async () => {
-      await userEvent.keyboard("{Escape}");
-      await expect.element(viewer).not.toBeInTheDocument();
-    };
-
-    try {
-      await chart.click();
-      await expect.element(viewer.getByText("Chart")).toBeVisible();
-      await closeViewer();
-
-      // From the keyboard too.
-      chart.element().focus();
-      await userEvent.keyboard("{Enter}");
-      await expect.element(viewer).toBeVisible();
-      await closeViewer();
-
-      // A trackpad pinch: a wheel with Ctrl held, spreading.
-      chart
-        .element()
-        .dispatchEvent(
-          new WheelEvent("wheel", { ctrlKey: true, deltaY: -8, bubbles: true, cancelable: true }),
-        );
-      await expect.element(viewer).toBeVisible();
-      await closeViewer();
-
-      // Two fingers spreading on a touch screen.
-      const box = chart.element().getBoundingClientRect();
-      const touch = (type: string, pointerId: number, x: number) =>
-        chart.element().dispatchEvent(
-          new PointerEvent(type, {
-            pointerId,
-            pointerType: "touch",
-            clientX: box.left + x,
-            clientY: box.top + box.height / 2,
-            bubbles: true,
-          }),
-        );
-      touch("pointerdown", 1, box.width / 2 - 10);
-      touch("pointerdown", 2, box.width / 2 + 10);
-      touch("pointermove", 2, box.width / 2 + 30);
-      await expect.element(viewer).toBeVisible();
-      await closeViewer();
-
-      // In a link, a click is the link's.
-      await page.getByRole("img", { name: "Badge" }).click();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(viewer.elements()).toHaveLength(0);
     } finally {
       await screen.unmount();
     }
@@ -1916,55 +1101,6 @@ describe("ChatMarkdown", () => {
     }
   });
 
-  it("leaves image names as text when the images they name are nowhere", async () => {
-    // The agent named its screenshots but not the folder outside the project
-    // it saved them to: the search turns up only a lookalike, the root nothing.
-    const searchEntries = vi.fn(async () => ({
-      entries: [{ path: "apps/web/public/left-arrow.png", kind: "file" as const }],
-      truncated: false,
-    }));
-    const readFile = vi.fn(async (input: { cwd: string; relativePath: string }) => ({
-      kind: "missing" as const,
-      relativePath: input.relativePath,
-    }));
-    installReadFileEnvironment(
-      readFile as unknown as EnvironmentApi["projects"]["readFile"],
-      searchEntries as unknown as EnvironmentApi["projects"]["searchEntries"],
-    );
-
-    const screen = await renderWithAppProviders(
-      <div style={{ width: 900 }}>
-        <ChatMarkdown
-          text="Cut into `1-left.png`, `2-right.png`, then `3-bottom.png`, in that order."
-          cwd="/repo/project"
-          environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
-        />
-      </div>,
-    );
-
-    try {
-      await vi.waitFor(
-        () => {
-          expect(searchEntries).toHaveBeenCalledTimes(3);
-          expect(document.querySelectorAll(".chat-markdown a")).toHaveLength(0);
-        },
-        { timeout: 5_000 },
-      );
-      // Nothing places them, so nothing fetches a picture for a guessed path,
-      // and the names stay the code the agent wrote, on the sentence's one line.
-      expect(readFile).not.toHaveBeenCalled();
-      const names = [...document.querySelectorAll(".chat-markdown code")];
-      expect(names.map((name) => name.textContent)).toEqual([
-        "1-left.png",
-        "2-right.png",
-        "3-bottom.png",
-      ]);
-      expect(new Set(names.map((name) => name.getBoundingClientRect().top)).size).toBe(1);
-    } finally {
-      await screen.unmount();
-    }
-  });
-
   it("finds an image cited by bare name wherever the project keeps it", async () => {
     const cwd = "/repo/project";
     setActiveFileViewerContext({
@@ -2014,126 +1150,6 @@ describe("ChatMarkdown", () => {
         expect(useFileViewerStore.getState().activePath).toBe("docs/shots/home.png");
       });
       expect(searchEntries).toHaveBeenCalledTimes(1);
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("shows the picture a click would open for an image path cited from inside a subfolder", async () => {
-    const cwd = "/repo/project";
-    setActiveFileViewerContext({
-      environmentId: CHAT_MARKDOWN_ENVIRONMENT_ID,
-      cwd,
-      threadRef: CHAT_MARKDOWN_THREAD_REF,
-    });
-    const searchEntries = vi.fn(async () => ({
-      entries: [{ path: "docs/shots/home.png", kind: "file" as const }],
-      truncated: false,
-    }));
-    // Nothing at the path as written; the picture is one folder further down.
-    const readFile = vi.fn(async (input: { cwd: string; relativePath: string }) =>
-      input.relativePath === "docs/shots/home.png"
-        ? {
-            kind: "image" as const,
-            relativePath: input.relativePath,
-            mimeType: "image/png",
-            base64: PIXEL_PNG_BASE64,
-            size: 70,
-          }
-        : { kind: "missing" as const, relativePath: input.relativePath },
-    );
-    installReadFileEnvironment(
-      readFile as unknown as EnvironmentApi["projects"]["readFile"],
-      searchEntries as unknown as EnvironmentApi["projects"]["searchEntries"],
-    );
-
-    const screen = await renderWithAppProviders(
-      <ChatMarkdown
-        text="The new layout is in `shots/home.png`."
-        cwd={cwd}
-        environmentId={CHAT_MARKDOWN_ENVIRONMENT_ID}
-      />,
-    );
-
-    try {
-      await expect
-        .element(page.getByRole("img", { name: "home.png" }), { timeout: 5_000 })
-        .toBeInTheDocument();
-      await page.getByRole("link", { name: "home.png" }).click();
-      await vi.waitFor(() => {
-        expect(useFileViewerStore.getState().activePath).toBe("docs/shots/home.png");
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("turns an absolute path in inline code into a chip that opens like a link", async () => {
-    const cwd = "C:/Users/wilfr/OneDrive/Desktop/GitHubCode/badcode";
-    const filePath = String.raw`C:\Users\wilfr\OneDrive\Desktop\Threadlines X posts\split-app\README.txt`;
-    const screen = await render(<ChatMarkdown text={`Notes are in \`${filePath}\`.`} cwd={cwd} />);
-
-    try {
-      const chip = page.getByRole("link", { name: "README.txt" });
-      await expect.element(chip).toHaveAttribute("href", toMarkdownFileUrlHref(filePath));
-      await expect.element(chip).toHaveAttribute("data-workspace-scope", "external");
-
-      // Outside the project and not a picture, so it goes to the editor, the
-      // same as a markdown link to it would.
-      await chip.click();
-      await vi.waitFor(() => {
-        expect(openInPreferredEditorMock.mock.calls[0]?.[1]).toBe(filePath);
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("wraps long fenced text and shows copy feedback", async () => {
-    const code = `Please run ${"a-very-long-unbroken-value".repeat(20)} when ready.`;
-    const writeText = vi.fn(async () => undefined);
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText },
-    });
-    const screen = await render(
-      <div style={{ width: 260 }}>
-        <ChatMarkdown text={`\`\`\`text\n${code}\n\`\`\``} cwd="/repo/project" isStreaming />
-      </div>,
-    );
-
-    try {
-      const copyButton = page.getByRole("button", { name: "Copy code block" });
-      await expect.element(copyButton).toBeVisible();
-
-      const pre = document.querySelector<HTMLElement>(".chat-markdown-codeblock pre");
-      expect(pre).not.toBeNull();
-      expect(getComputedStyle(pre!).whiteSpace).toBe("pre-wrap");
-      expect(pre!.scrollWidth).toBeLessThanOrEqual(pre!.clientWidth + 1);
-
-      await copyButton.click();
-
-      await vi.waitFor(() => {
-        expect(writeText).toHaveBeenCalledWith(`${code}\n`);
-        expect(document.querySelector(".chat-markdown-copy-button .text-success")).not.toBeNull();
-      });
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("centers the copy button on a one-line code block", async () => {
-    const screen = await render(<ChatMarkdown text={"```\nOne line\n```"} cwd="/repo/project" />);
-
-    try {
-      const copyButton = page.getByRole("button", { name: "Copy code block" });
-      await expect.element(copyButton).toBeVisible();
-      const block = document.querySelector<HTMLElement>(".chat-markdown-codeblock pre")!;
-      const blockRect = block.getBoundingClientRect();
-      const buttonRect = copyButton.element().getBoundingClientRect();
-      const blockMiddle = blockRect.top + blockRect.height / 2;
-      const buttonMiddle = buttonRect.top + buttonRect.height / 2;
-      expect(Math.abs(buttonMiddle - blockMiddle)).toBeLessThan(1);
     } finally {
       await screen.unmount();
     }

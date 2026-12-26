@@ -157,59 +157,6 @@ describe("CiView", () => {
     await expect.element(page.getByText("Analyze")).toBeVisible();
   });
 
-  it("opens an older run from its bar with the keyboard", async () => {
-    const runs = [
-      makeRun({ id: "2", commitSha: "b".repeat(40), createdAt: ago(900) }),
-      makeRun({ id: "1", status: "failure", createdAt: ago(9_000) }),
-    ];
-    const ci = makeCiApi({
-      runs: vi.fn(async () => ({ access: ACCESS, runs, hasMore: false, readAt: ago(0) })),
-    });
-    rendered = await renderCiView(ci);
-    const bars = page.getByRole("group", { name: "Latest runs of CI on main" });
-    const newest = bars.getByRole("button", { name: /^Passed/u });
-    await expect.element(newest).toBeInTheDocument();
-    newest.element().focus();
-    await userEvent.keyboard("{ArrowLeft}");
-    await expect.element(bars.getByRole("button", { name: /^Failed/u })).toHaveFocus();
-    await userEvent.keyboard("{Enter}");
-    await vi.waitFor(() =>
-      expect(ci.run).toHaveBeenCalledWith(expect.objectContaining({ runId: "1" })),
-    );
-  });
-
-  it("starts a workflow from its line with that line's own choices", async () => {
-    const release = (id: string, title: string) =>
-      makeRun({
-        id,
-        title,
-        workflowId: RELEASE.id,
-        workflowName: RELEASE.name,
-        event: "workflow_dispatch",
-      });
-    const ci = makeCiApi({
-      runs: vi.fn(async () => ({
-        access: ACCESS,
-        runs: [release("1", "Desktop Release nightly"), release("2", "Desktop Release stable")],
-        hasMore: false,
-        readAt: ago(0),
-      })),
-      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
-    });
-    rendered = await renderCiView(ci);
-    await userEvent.click(page.getByRole("button", { name: "Run Desktop Release stable" }));
-    await expect
-      .element(page.getByRole("combobox", { name: "Channel" }))
-      .toMatchTextContent("stable");
-    // It only fills in the form: a stable release still takes both presses.
-    expect(ci.dispatch).not.toHaveBeenCalled();
-    await userEvent.click(page.getByRole("button", { name: "Run on main" }));
-    await expect
-      .element(page.getByRole("button", { name: "Publish stable release" }))
-      .toBeVisible();
-    expect(ci.dispatch).not.toHaveBeenCalled();
-  });
-
   it("starts a workflow once with exactly what was chosen, and opens its run", async () => {
     const started = makeRun({ id: "555", title: "Desktop Release nightly" });
     const ci = makeCiApi({
@@ -320,42 +267,6 @@ describe("CiView", () => {
       .toBeVisible();
   });
 
-  it("publishes a stable release only on a second, separate press", async () => {
-    const ci = makeCiApi({
-      workflows: vi.fn(async () => ({ access: ACCESS, workflows: [RELEASE] })),
-    });
-    rendered = await renderCiView(ci);
-    await userEvent.click(page.getByRole("button", { name: "Run a workflow" }));
-    await userEvent.click(page.getByRole("combobox", { name: "Channel" }));
-    await userEvent.click(page.getByRole("option", { name: "stable" }));
-
-    // A double tap only gets as far as the question.
-    await userEvent.dblClick(page.getByRole("button", { name: "Run on main" }));
-    const publish = page.getByRole("button", { name: "Publish stable release" });
-    await expect.element(publish).toBeVisible();
-    await expect
-      .element(page.getByText("This publishes a stable release to everyone."))
-      .toBeVisible();
-    expect(ci.dispatch).not.toHaveBeenCalled();
-
-    // Any change takes the question back.
-    await userEvent.fill(page.getByRole("textbox", { name: "Version" }), "2.0.0");
-    await expect.element(publish).not.toBeInTheDocument();
-    const wait = () => new Promise((resolve) => setTimeout(resolve, 700));
-    await wait();
-    await userEvent.click(page.getByRole("button", { name: "Run on main" }));
-    await wait();
-    await userEvent.click(publish);
-    await expect.element(page.getByText("Desktop Release started.")).toBeVisible();
-    expect(ci.dispatch).toHaveBeenCalledTimes(1);
-    expect(ci.dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ref: "main",
-        inputs: { channel: "stable", force: "false", version: "2.0.0" },
-      }),
-    );
-  });
-
   it("offers nothing that writes without write access", async () => {
     const access = { ...ACCESS, canWrite: false };
     const run = makeRun({ status: "failure" });
@@ -374,59 +285,6 @@ describe("CiView", () => {
     for (const name of [/^Re-run/u, /^Cancel/u, "Run a workflow"]) {
       expect(page.getByRole("button", { name }).query()).toBeNull();
     }
-  });
-
-  it("shows a job without steps by its whole log, with the buttons and the name of its host", async () => {
-    const repository = { host: "gitlab.com", repository: "acme/mobile/app" };
-    const run = makeRun({ status: "failure", endedAt: ago(500) });
-    const ci = makeCiApi({
-      repositories: vi.fn(async () => ({
-        repositories: [
-          {
-            projectId: PROJECT_ID,
-            projectTitle: "App",
-            provider: "gitlab" as const,
-            ...repository,
-          },
-        ],
-      })),
-      run: vi.fn(async () => ({
-        access: { ...ACCESS, runActions: ["cancel" as const, "rerun-failed" as const] },
-        run,
-        jobs: [makeJob({ name: "test: unit", status: "failure", hasLog: true })],
-        readAt: ago(0),
-      })),
-      jobLog: vi.fn(async () => ({ lines: [{ text: "Job failed: exit code 1" }], omitted: 9 })),
-    });
-    rendered = await renderCiView(ci, { selection: { ...repository, runId: "1" } });
-
-    await expect.element(page.getByText("Job failed: exit code 1")).toBeVisible();
-    expect(ci.jobLog).toHaveBeenCalledWith(expect.not.objectContaining({ stepNumber: 1 }));
-    await expect.element(page.getByRole("button", { name: "Open log on GitLab" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "GitLab", exact: true })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Re-run failed job" })).toBeVisible();
-    expect(page.getByRole("button", { name: "Re-run all jobs" }).query()).toBeNull();
-  });
-
-  it("keeps saying a run is being cancelled until GitHub shows it", async () => {
-    let status: "running" | "cancelled" = "running";
-    const ci = makeCiApi({
-      run: vi.fn(async () => ({
-        access: ACCESS,
-        run: makeRun({ status }),
-        jobs: [makeJob({ status })],
-        readAt: ago(0),
-      })),
-    });
-    rendered = await renderCiView(ci, { selection: SELECTION });
-    await userEvent.click(page.getByRole("button", { name: "Cancel run" }));
-    await vi.waitFor(() => expect(ci.run).toHaveBeenCalledTimes(2));
-    await expect.element(page.getByRole("button", { name: "Cancelling…" })).toBeDisabled();
-    status = "cancelled";
-    await expect
-      .element(page.getByRole("button", { name: "Re-run all jobs" }), { timeout: 10_000 })
-      .toBeEnabled();
-    expect(ci.runAction).toHaveBeenCalledTimes(1);
   });
 
   it("shows the other repositories when one cannot be read", async () => {

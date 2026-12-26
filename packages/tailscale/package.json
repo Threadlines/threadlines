@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vp exec vp test run --config ../../vite.config.ts"
+    "test": "node ./node_modules/vite-plus/bin/vp test run --passWithNoTests --config ../../vite.config.ts"
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",

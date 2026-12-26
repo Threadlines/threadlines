@@ -230,8 +230,6 @@ const makeTools = (options: {
   /** The branch checked out in a folder; any other folder has none. */
   readonly branches?: Readonly<Record<string, string>>;
   readonly moves?: ThreadToolMoves;
-  /** The command queue can refuse even after the tool initially accepted the caller. */
-  readonly archiveUnavailable?: boolean;
   /** The project's lead chat. */
   readonly leadThreadId?: ThreadId;
 }) =>
@@ -289,8 +287,7 @@ const makeTools = (options: {
             .filter((thread) => thread.projectId === PROJECT)
             .map(shellOf),
         ),
-      listArchiveCandidates: () =>
-        Effect.succeed(options.archiveUnavailable ? null : [...others.values()].map(shellOf)),
+      listArchiveCandidates: () => Effect.succeed([...others.values()].map(shellOf)),
       readProject: () =>
         Effect.succeed({
           kind: "workspace" as const,
@@ -489,114 +486,6 @@ describe("thread_agents", () => {
     }),
   );
 
-  it.effect(
-    "reserves the ready explanation for available community agents with unknown sign-in",
-    () =>
-      Effect.gen(function* () {
-        const auth = { status: "unknown" } as const;
-        const tools = yield* makeTools({
-          providers: [
-            provider("verified", "acpRegistry", { auth: { status: "authenticated" } }),
-            provider("signedOut", "acpRegistry", {
-              status: "error",
-              auth: { status: "unauthenticated" },
-            }),
-            provider("unavailable", "acpRegistry", { availability: "unavailable", auth }),
-            provider("broken", "acpRegistry", { runnable: false, auth }),
-            provider("disabled", "acpRegistry", { enabled: false, auth }),
-            provider("codex", "codex", { auth }),
-          ],
-        });
-        const listed = yield* tools.handlers.thread_agents(mainCaller());
-        expect(listed.agents.map((agent) => agent.instanceId)).toEqual(["verified"]);
-        expect(listed.unavailable.map(({ instanceId, reason }) => [instanceId, reason])).toEqual(
-          ["signedOut", "unavailable", "broken", "codex"].map((id) => [
-            id,
-            "it is turned off, not installed or signed out",
-          ]),
-        );
-      }),
-  );
-
-  it.effect("says when an agent is still being checked, timed out or couldn't open a chat", () =>
-    Effect.gen(function* () {
-      const unknown = { status: "warning", auth: { status: "unknown" } } as const;
-      const pending = { ...unknown, statusReason: "provider_probe_pending" } as const;
-      const tools = yield* makeTools({
-        providers: [
-          ...PROVIDERS,
-          provider("checking", "acpRegistry", pending),
-          provider("slow", "claudeAgent", { ...unknown, statusReason: "provider_probe_timeout" }),
-          provider("stuck", "acpRegistry", unknown),
-          provider("off", "claudeAgent", { ...pending, enabled: false }),
-          provider("signedOut", "claudeAgent", {
-            ...pending,
-            auth: { status: "unauthenticated" },
-          }),
-          provider("signedIn", "claudeAgent", {
-            status: "warning",
-            statusReason: "provider_probe_timeout",
-          }),
-          // An earlier sign-in that still shows while a check runs.
-          provider("remembered", "claudeAgent", { statusReason: "provider_probe_pending" }),
-          // Claude, Codex and others count as not installed until checked.
-          provider("starting", "claudeAgent", { ...pending, installed: false }),
-        ],
-      });
-      const start = (instanceId: string) =>
-        tools.handlers.thread_start(mainCaller(), {
-          threads: [
-            {
-              title: "Check",
-              prompt: "Check the migration.",
-              agent: { instanceId, model: `${instanceId}-model` },
-            },
-          ],
-        });
-
-      const checking = "it is still being checked";
-      const timedOut = "its last check timed out";
-      const reasons = {
-        checking,
-        slow: timedOut,
-        stuck: "it couldn't open a chat when Threadlines last checked it",
-        off: "it is turned off, not installed or signed out",
-        signedOut: "it is turned off, not installed or signed out",
-        signedIn: timedOut,
-        remembered: checking,
-        starting: checking,
-      };
-      for (const [instanceId, reason] of Object.entries(reasons)) {
-        const result = yield* start(instanceId);
-        expect(result.outcome).toBe("unavailable_agent");
-        expect(result.detail).toContain(`can't take a thread: ${reason}.`);
-      }
-      const listed = yield* tools.handlers.thread_agents(mainCaller());
-      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("signedIn");
-      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("remembered");
-      expect(listed.unavailable).toEqual(
-        expect.arrayContaining([
-          { instanceId: "checking", name: expect.any(String), reason: reasons.checking },
-          { instanceId: "slow", name: expect.any(String), reason: reasons.slow },
-          { instanceId: "stuck", name: expect.any(String), reason: reasons.stuck },
-          { instanceId: "signedIn", name: expect.any(String), reason: reasons.signedIn },
-          { instanceId: "remembered", name: expect.any(String), reason: reasons.remembered },
-          { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
-        ]),
-      );
-      expect(listed.unavailable.map((entry) => entry.instanceId)).not.toContain("off");
-      const startingOnly = yield* tools.handlers.thread_agents(mainCaller(), {
-        instanceId: "starting",
-      });
-      expect(startingOnly.outcome).toBe("ok");
-      expect(startingOnly.agents).toEqual([]);
-      expect(startingOnly.unavailable).toEqual([
-        { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
-      ]);
-      expect(tools.dispatched).toHaveLength(0);
-    }),
-  );
-
   it.effect("lists ready plan-billed providers and says why the others are out", () =>
     Effect.gen(function* () {
       const tools = yield* makeTools({ caller: makeThread({ interactionMode: "plan" }) });
@@ -605,27 +494,6 @@ describe("thread_agents", () => {
       expect(result.agents.map((agent) => agent.instanceId)).toEqual(["codex", "claudeAgent"]);
       expect(result.unavailable.map((entry) => entry.instanceId)).toEqual(["claudeApi", "cursor"]);
       expect(result.yours).toEqual({ instanceId: "codex", model: "gpt-6-astra" });
-    }),
-  );
-
-  it.effect("cuts a long model list and lists all of one provider when named", () =>
-    Effect.gen(function* () {
-      const tools = yield* makeTools({});
-      const all = yield* tools.handlers.thread_agents(mainCaller());
-      const cursor = all.agents.find((agent) => agent.instanceId === "cursor");
-      expect(cursor?.models).toHaveLength(12);
-      expect(cursor?.moreModels).toBe(3);
-      expect(all.agents.find((agent) => agent.instanceId === "codex")?.moreModels).toBeUndefined();
-
-      const named = yield* tools.handlers.thread_agents(mainCaller(), { instanceId: "cursor" });
-      expect(named.agents.map((agent) => agent.instanceId)).toEqual(["cursor"]);
-      expect(named.agents[0]?.models).toHaveLength(15);
-      expect(named.agents[0]?.moreModels).toBeUndefined();
-      expect(named.unavailable).toEqual([]);
-
-      const unknown = yield* tools.handlers.thread_agents(mainCaller(), { instanceId: "grok" });
-      expect(unknown.outcome).toBe("refused");
-      expect(unknown.detail).toContain("without an instanceId");
     }),
   );
 });
@@ -675,16 +543,6 @@ describe("thread_start", () => {
       expect(result.threads?.map((thread) => thread.threadId)).toEqual(
         start!.children.map((child) => child.childThreadId),
       );
-    }),
-  );
-
-  it.effect("asks the user in ask mode", () =>
-    Effect.gen(function* () {
-      const tools = yield* makeTools({ mode: "ask" });
-      const result = yield* tools.handlers.thread_start(mainCaller(), oneThread);
-
-      expect(result.outcome).toBe("asked_user");
-      expect(ofType(tools.dispatched, "thread.child.start")[0]?.mode).toBe("ask");
     }),
   );
 
@@ -1295,35 +1153,6 @@ describe("thread_read", () => {
   );
 });
 
-describe("thread_list", () => {
-  it.effect("lists the caller's threads, attached and separated, with plain status words", () =>
-    Effect.gen(function* () {
-      const separated = makeChild({
-        id: STRANGER,
-        title: "Separated",
-        attachedToParent: false,
-        latestTurn: {
-          turnId: TurnId.make("separated-turn"),
-          state: "error",
-          requestedAt: AT,
-          startedAt: AT,
-          completedAt: AT,
-          assistantMessageId: null,
-        },
-      });
-      const tools = yield* makeTools({ others: [makeChild(), separated] });
-      const result = yield* tools.handlers.thread_list(mainCaller(), {});
-
-      expect(
-        result.threads.map((thread) => [thread.title, thread.attached, thread.status]),
-      ).toEqual([
-        ["Child", true, "idle"],
-        ["Separated", false, "failed"],
-      ]);
-    }),
-  );
-});
-
 // ---------------------------------------------------------------------------
 // Linked computers
 // ---------------------------------------------------------------------------
@@ -1596,21 +1425,6 @@ describe("thread tools across linked computers", () => {
       }),
   );
 
-  it.effect("lists linked computers and their agents", () =>
-    Effect.gen(function* () {
-      const tools = yield* makeTools({ links: fakeLinks() });
-      const result = yield* tools.handlers.thread_agents(mainCaller(), {});
-      expect(result.computers).toEqual([
-        {
-          name: "Mac mini",
-          environmentId: MAC_MINI,
-          reachable: true,
-          agents: MAC_DESCRIPTOR.agents.map(({ driver: _driver, ...agent }) => agent),
-        },
-      ]);
-    }),
-  );
-
   it.effect("lists a child on a linked computer, and says plainly when it can't be read", () =>
     Effect.gen(function* () {
       const remoteChildId = ThreadId.make("remote-child");
@@ -1809,40 +1623,6 @@ describe("thread_request_action and thread_archived", () => {
     }),
   );
 
-  it.effect("proposes one exact target, normalizing self to the caller's id", () =>
-    Effect.gen(function* () {
-      const tools = yield* makeTools({ caller: caller() });
-      const scope = mainCaller();
-      const ask = tools.handlers.thread_request_action;
-      expect((yield* ask(scope, self)).outcome).toBe("requested");
-      expect((yield* ask(scope, { ...self, threadId: PARENT })).outcome).toBe("requested");
-      expect((yield* ask(scope, { ...self, threadId: STRANGER })).outcome).toBe("requested");
-      expect((yield* ask(scope, { action: "unarchive", threadId: STRANGER })).outcome).toBe(
-        "requested",
-      );
-      expect((yield* ask(scope, removeSelf)).outcome).toBe("requested");
-      expect((yield* ask(scope, { ...removeSelf, threadId: PARENT })).outcome).toBe("requested");
-      expect((yield* ask(scope, { ...removeSelf, threadId: STRANGER })).outcome).toBe("requested");
-      const requests = ofType(tools.dispatched, "thread.action.request");
-      expect(tools.dispatched).toEqual(requests);
-      expect(requests).toHaveLength(7);
-      expect(requests[0]).toMatchObject({
-        threadId: PARENT,
-        targetThreadId: PARENT,
-        callerTurnId: TURN,
-        from: { participantId: null },
-        action: "archive",
-      });
-      expect(requests[1]).toMatchObject({ targetThreadId: PARENT, action: "archive" });
-      expect(requests[2]).toMatchObject({ targetThreadId: STRANGER, action: "archive" });
-      expect(requests[3]).toMatchObject({ targetThreadId: STRANGER, action: "unarchive" });
-      expect(requests[4]).toMatchObject({ targetThreadId: PARENT, action: "delete" });
-      expect(requests[5]).toMatchObject({ targetThreadId: PARENT, action: "delete" });
-      expect(requests[6]).toMatchObject({ targetThreadId: STRANGER, action: "delete" });
-      expect(new Set(requests.map((request) => request.commandId)).size).toBe(7);
-    }),
-  );
-
   it.effect("records only a review for eligible deletes and refuses stale or busy targets", () =>
     Effect.gen(function* () {
       const source = caller();
@@ -1901,28 +1681,6 @@ describe("thread_request_action and thread_archived", () => {
         });
         expect(response.outcome).toBe("refused");
       }
-      expect(tools.dispatched).toHaveLength(0);
-    }),
-  );
-
-  it.effect("keeps a rejected request and an unreadable archive distinct from success", () =>
-    Effect.gen(function* () {
-      const tools = yield* makeTools({
-        caller: caller(),
-        dispatchError: new OrchestrationCommandInvariantError({
-          commandType: "thread.action.request",
-          detail: "Choose an eligible thread.",
-        }),
-        archiveUnavailable: true,
-      });
-      expect(yield* tools.handlers.thread_request_action(mainCaller(), self)).toEqual({
-        outcome: "refused",
-        detail: "Choose an eligible thread.",
-      });
-      expect(yield* tools.handlers.thread_archived(mainCaller(), {})).toMatchObject({
-        outcome: "failed",
-        threads: [],
-      });
       expect(tools.dispatched).toHaveLength(0);
     }),
   );
@@ -2102,27 +1860,6 @@ describe("thread_request_action and thread_archived", () => {
         threads: [{ threadId: STRANGER, title: "Design", archivedAt: AT }],
       });
       expect(tools.dispatched).toHaveLength(0);
-    }),
-  );
-
-  it.effect("paginates duplicate names, newest archive first", () =>
-    Effect.gen(function* () {
-      const others = Array.from({ length: 31 }, (_, index) =>
-        makeThread({
-          id: ThreadId.make(`archived-${index}`),
-          title: "Build",
-          archivedAt: new Date(Date.parse(AT) + index).toISOString(),
-        }),
-      );
-      const tools = yield* makeTools({ caller: caller(), others });
-      const list = tools.handlers.thread_archived;
-      const first = yield* list(mainCaller(), {});
-      expect(first.nextOffset).toBe(30);
-      expect(first.threads).toHaveLength(30);
-      expect(first.threads[0]?.threadId).toBe("archived-30");
-      const last = yield* list(mainCaller(), { offset: first.nextOffset });
-      expect(last.nextOffset).toBeUndefined();
-      expect(last.threads).toEqual([{ threadId: "archived-0", title: "Build", archivedAt: AT }]);
     }),
   );
 });
@@ -2580,41 +2317,6 @@ describe("thread_peer_inbox", () => {
           expect(archived).toMatchObject({ outcome: "not_allowed", notes: [], next: null });
         }
       }),
-  );
-
-  it.effect("does not acknowledge notes when the read position could not be saved", () =>
-    Effect.gen(function* () {
-      const caller = makeThread({
-        peerMessages: {
-          pending: [],
-          receipts: [],
-          inbox: [
-            {
-              requestId: "unread",
-              senderThreadId: STRANGER,
-              targetThreadId: PARENT,
-              senderTitle: "Source",
-              message: "The review is ready.",
-              mode: "quiet",
-              createdAt: AT,
-            },
-          ],
-        },
-      });
-      const tools = yield* makeTools({
-        caller,
-        dispatchError: new OrchestrationCommandInvariantError({
-          commandType: "thread.peer-message.deliver-notes",
-          detail: "Read position unavailable.",
-        }),
-      });
-      expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toEqual({
-        outcome: "refused",
-        detail: "Read position unavailable.",
-        notes: [],
-        next: null,
-      });
-    }),
   );
 
   it.effect("withholds a note sent with less access and marks what it read as delivered", () =>

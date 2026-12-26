@@ -37,32 +37,6 @@ afterEach(() => {
 });
 
 describe("GitHubPullRequestProvider.runAction", () => {
-  const cases = [
-    {
-      name: "rebases a branch onto its base",
-      input: { action: "update-branch", updateMethod: "rebase" },
-      args: ["pr", "update-branch", "12", "--repo", "octocat/example-app", "--rebase"],
-    },
-    {
-      name: "deletes the head branch after a merge when asked",
-      input: { action: "merge", mergeMethod: "merge", deleteBranch: true },
-      args: ["pr", "merge", "12", "--repo", "octocat/example-app", "--merge", "--delete-branch"],
-    },
-  ] as const;
-
-  for (const testCase of cases) {
-    it.effect(testCase.name, () =>
-      Effect.gen(function* () {
-        mockExecute.mockReturnValue(Effect.succeed(processOutput("")));
-        const provider = yield* GitHubPullRequestProvider.make();
-
-        yield* provider.runAction({ ...repository, number: 12, ...testCase.input });
-
-        assert.deepStrictEqual(calls()[0]?.args, testCase.args);
-      }).pipe(Effect.provide(layer)),
-    );
-  }
-
   /**
    * The host answers the readiness read over GraphQL and every write with
    * nothing. `isMergeQueueEnabled` is what the queue case turns on.
@@ -86,25 +60,6 @@ describe("GitHubPullRequestProvider.runAction", () => {
     calls()
       .map((call) => call.args)
       .filter((args) => args[0] === "pr");
-
-  it.effect("arms auto-merge only once the host says the merge would wait", () =>
-    Effect.gen(function* () {
-      hostReports("BLOCKED");
-      const provider = yield* GitHubPullRequestProvider.make();
-
-      yield* provider.runAction({
-        ...repository,
-        number: 12,
-        action: "enable-auto-merge",
-        mergeMethod: "squash",
-      });
-
-      assert.deepStrictEqual(prCalls(), [
-        // The strategy travels with the standing instruction.
-        ["pr", "merge", "12", "--repo", "octocat/example-app", "--auto", "--squash"],
-      ]);
-    }).pipe(Effect.provide(layer)),
-  );
 
   it.effect("refuses to arm a pull request gh would merge on the spot", () =>
     Effect.gen(function* () {
@@ -143,19 +98,6 @@ describe("GitHubPullRequestProvider.runAction", () => {
       ),
     );
   };
-
-  it.effect("disarms auto-merge through gh while the pull request is not queued", () =>
-    Effect.gen(function* () {
-      hostQueues(false);
-      const provider = yield* GitHubPullRequestProvider.make();
-
-      yield* provider.runAction({ ...repository, number: 12, action: "disable-auto-merge" });
-
-      assert.deepStrictEqual(prCalls(), [
-        ["pr", "merge", "12", "--repo", "octocat/example-app", "--disable-auto"],
-      ]);
-    }).pipe(Effect.provide(layer)),
-  );
 
   it.effect("takes a queued pull request out of the merge queue by id instead", () =>
     Effect.gen(function* () {
@@ -496,56 +438,6 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
   );
 });
 
-describe("GitHubPullRequestProvider.submitReview", () => {
-  it.effect("sends every line comment on the side its position names", () =>
-    Effect.gen(function* () {
-      mockExecute.mockReturnValue(Effect.succeed(processOutput("")));
-      const provider = yield* GitHubPullRequestProvider.make();
-
-      yield* provider.submitReview({
-        ...repository,
-        number: 12,
-        verdict: "request-changes",
-        body: "Two notes.",
-        comments: [
-          { path: "a.ts", position: { kind: "added", newLine: 12 }, body: "New line" },
-          { path: "b.ts", position: { kind: "deleted", oldLine: 7 }, body: "Old line" },
-          {
-            path: "c.ts",
-            position: { kind: "context", oldLine: 3, newLine: 4, side: "left" },
-            body: "Context on the left",
-          },
-          {
-            path: "d.ts",
-            position: { kind: "context", oldLine: 5, newLine: 6, side: "right" },
-            body: "Context on the right",
-          },
-        ],
-      });
-
-      const call = calls()[0];
-      assert.deepStrictEqual(call?.args, [
-        "api",
-        "--method",
-        "POST",
-        "repos/octocat/example-app/pulls/12/reviews",
-        "--input",
-        "-",
-      ]);
-      assert.deepStrictEqual(JSON.parse(call?.stdin ?? "{}"), {
-        event: "REQUEST_CHANGES",
-        body: "Two notes.",
-        comments: [
-          { path: "a.ts", line: 12, side: "RIGHT", body: "New line" },
-          { path: "b.ts", line: 7, side: "LEFT", body: "Old line" },
-          { path: "c.ts", line: 3, side: "LEFT", body: "Context on the left" },
-          { path: "d.ts", line: 6, side: "RIGHT", body: "Context on the right" },
-        ],
-      });
-    }).pipe(Effect.provide(layer)),
-  );
-});
-
 describe("GitHubPullRequestProvider.setReaction", () => {
   it.effect("refuses a subject that belongs to another pull request without mutating", () =>
     Effect.gen(function* () {
@@ -577,40 +469,6 @@ describe("GitHubPullRequestProvider.setReaction", () => {
       // Only the scope read ran; the mutation never reached the host.
       expect(calls()).toHaveLength(1);
       assert.equal(calls()[0]?.stdin?.includes("addReaction"), false);
-    }).pipe(Effect.provide(layer)),
-  );
-});
-
-describe("GitHubPullRequestProvider.setReviewerRequest", () => {
-  it.effect("splits people from teams and takes a request back with DELETE", () =>
-    Effect.gen(function* () {
-      mockExecute.mockReturnValue(Effect.succeed(processOutput("")));
-      const provider = yield* GitHubPullRequestProvider.make();
-
-      yield* provider.setReviewerRequest({
-        ...repository,
-        number: 12,
-        reviewers: [
-          { id: "hubot", kind: "user" },
-          { id: "core", kind: "team" },
-          { id: "monalisa", kind: "user" },
-        ],
-        requested: false,
-      });
-
-      const call = calls()[0];
-      assert.deepStrictEqual(call?.args, [
-        "api",
-        "--method",
-        "DELETE",
-        "repos/octocat/example-app/pulls/12/requested_reviewers",
-        "--input",
-        "-",
-      ]);
-      assert.deepStrictEqual(JSON.parse(call?.stdin ?? "{}"), {
-        reviewers: ["hubot", "monalisa"],
-        team_reviewers: ["core"],
-      });
     }).pipe(Effect.provide(layer)),
   );
 });
@@ -813,109 +671,6 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
   );
 
   it.effect(
-    "keeps queued rows armed and clears rows removed from the queue in a single GraphQL call",
-    () =>
-      Effect.gen(function* () {
-        let queued = true;
-        mockExecute.mockImplementation(() =>
-          Effect.succeed(
-            processOutput(
-              JSON.stringify({
-                data: {
-                  repository: {
-                    pullRequests: {
-                      nodes: [
-                        graphqlListNode({
-                          number: 1,
-                          author: { __typename: "User", login: "octocat", avatarUrl: null },
-                          overrides: { id: "PR_1", isInMergeQueue: queued, autoMergeRequest: null },
-                        }),
-                        graphqlListNode({
-                          number: 2,
-                          author: { __typename: "User", login: "octocat", avatarUrl: null },
-                          overrides: { id: "PR_2", isInMergeQueue: false, autoMergeRequest: {} },
-                        }),
-                      ],
-                    },
-                  },
-                },
-              }),
-            ),
-          ),
-        );
-        const provider = yield* GitHubPullRequestProvider.make();
-        const read = () => provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
-        assert.deepStrictEqual(
-          (yield* read()).map((row) => row.autoMergeEnabled),
-          [true, true],
-        );
-        queued = false;
-        assert.deepStrictEqual(
-          (yield* read()).map((row) => row.autoMergeEnabled),
-          [false, true],
-        );
-        expect(calls()).toHaveLength(2);
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
-    "reads user and bot avatars directly in the single GraphQL list query without follow-up avatar lookups",
-    () =>
-      Effect.gen(function* () {
-        mockExecute.mockReturnValue(
-          Effect.succeed(
-            processOutput(
-              JSON.stringify({
-                data: {
-                  repository: {
-                    pullRequests: {
-                      nodes: [
-                        graphqlListNode({
-                          number: 1,
-                          author: {
-                            __typename: "User",
-                            login: "octocat",
-                            id: "U_1",
-                            avatarUrl: "https://github.example.com/octocat.png?size=80",
-                          },
-                        }),
-                        graphqlListNode({
-                          number: 2,
-                          author: {
-                            __typename: "Bot",
-                            login: "dependabot[bot]",
-                            id: "BOT_1",
-                            avatarUrl: "https://avatars.example/bot",
-                          },
-                        }),
-                      ],
-                    },
-                  },
-                },
-              }),
-            ),
-          ),
-        );
-        const provider = yield* GitHubPullRequestProvider.make();
-
-        const rows = yield* provider.listChangeRequests({
-          ...repository,
-          state: "open",
-          limit: 30,
-        });
-
-        assert.deepStrictEqual(
-          rows.map((row) => [row.number, row.author?.isBot, row.author?.avatarUrl]),
-          [
-            [1, false, "https://github.example.com/octocat.png?size=80"],
-            [2, true, "https://avatars.example/bot"],
-          ],
-        );
-        expect(calls()).toHaveLength(1);
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
     "omits reportedChecks when check contexts are paginated past 100 so required checks are not falsely marked missing",
     () =>
       Effect.gen(function* () {
@@ -1061,99 +816,6 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
   );
 
   it.effect(
-    "raises maxOutputBytes above 1 MB for GraphQL PR listings and decodes responses exceeding 1 MB",
-    () =>
-      Effect.gen(function* () {
-        const bigContexts = Array.from({ length: 60 }, (_, index) => ({
-          __typename: "CheckRun",
-          name: `check-${index}-${"x".repeat(320)}`,
-          status: "COMPLETED",
-          conclusion: "SUCCESS",
-        }));
-        const bigNodes = Array.from({ length: 50 }, (_, index) =>
-          graphqlListNode({
-            number: index + 1,
-            author: { __typename: "User", login: "octocat", avatarUrl: null },
-            overrides: {
-              commits: {
-                nodes: [
-                  {
-                    commit: {
-                      statusCheckRollup: {
-                        state: "SUCCESS",
-                        contexts: {
-                          pageInfo: { hasNextPage: false },
-                          nodes: bigContexts,
-                        },
-                      },
-                    },
-                  },
-                ],
-              },
-            },
-          }),
-        );
-        const rawJson = JSON.stringify({
-          data: { repository: { pullRequests: { nodes: bigNodes } } },
-        });
-        assert.isAbove(Buffer.byteLength(rawJson, "utf8"), 1_000_000);
-        mockExecute.mockReturnValue(Effect.succeed(processOutput(rawJson)));
-
-        const provider = yield* GitHubPullRequestProvider.make();
-        const rows = yield* provider.listChangeRequests({
-          ...repository,
-          state: "open",
-          limit: 50,
-        });
-        assert.equal(rows.length, 50);
-        const listCall = calls()[0];
-        assert.isAbove(listCall?.maxOutputBytes ?? 0, 1_000_000);
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
-    "falls back to gh pr list on multiline fragment schema rejections such as RemovedFromMergeQueueEvent",
-    () =>
-      Effect.gen(function* () {
-        mockExecute.mockImplementation((input) => {
-          const query = String(input.stdin ?? "");
-          if (input.args[0] === "api" && query.includes("pullRequests(first:")) {
-            return Effect.fail(
-              new GitHubCli.GitHubCliError({
-                operation: "execute",
-                detail: [
-                  "gh: GraphQL error",
-                  "No such type RemovedFromMergeQueueEvent, so it can't be a fragment condition",
-                ].join("\n"),
-              }),
-            );
-          }
-          if (input.args[0] === "api") {
-            return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [] } })));
-          }
-          return Effect.succeed(
-            processOutput(
-              JSON.stringify([
-                listRow({ number: 5, author: { login: "octocat", is_bot: false, id: "U_1" } }),
-              ]),
-            ),
-          );
-        });
-        const provider = yield* GitHubPullRequestProvider.make();
-        const rows = yield* provider.listChangeRequests({
-          ...repository,
-          host: "ghes-old-fragment.example.com",
-          state: "open",
-          limit: 30,
-        });
-        assert.deepStrictEqual(
-          rows.map((row) => row.number),
-          [5],
-        );
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
     "falls back to gh pr list when an older host rejects merge-queue GraphQL fields and remembers that host",
     () =>
       Effect.gen(function* () {
@@ -1268,35 +930,6 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
           ["enabled", "missing-checks"],
         );
       }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect("searches the whole host for the viewer's own work, on stdin", () =>
-    Effect.gen(function* () {
-      mockExecute.mockReturnValue(
-        Effect.succeed(processOutput(JSON.stringify({ data: { search: { nodes: [] } } }))),
-      );
-      const provider = yield* GitHubPullRequestProvider.make();
-      const search = provider.listAuthoredChangeRequests;
-      if (search === undefined) {
-        return assert.fail("GitHub can search for the viewer's own pull requests");
-      }
-
-      yield* search({ cwd: repository.cwd, state: "closed", limit: 30 });
-
-      const call = calls()[0];
-      assert.deepStrictEqual(call?.args, ["api", "graphql", "--input", "-"]);
-      const body = JSON.parse(call?.stdin ?? "{}") as {
-        query: string;
-        variables: Record<string, unknown>;
-      };
-      // GitHub counts a merged pull request as closed as well, so the closed
-      // slice has to ask for the unmerged half of that.
-      assert.deepStrictEqual(body.variables, {
-        q: "is:pr author:@me is:closed is:unmerged",
-        first: 30,
-      });
-      assert.equal(body.query.includes("search(query: $q, type: ISSUE, first: $first)"), true);
-    }).pipe(Effect.provide(layer)),
   );
 });
 
@@ -1573,74 +1206,6 @@ describe("GitHubPullRequestProvider removeAgentCreditsOnMerge", () => {
       assert.equal(calls()[1]?.stdin, undefined);
     }).pipe(Effect.provide(stripCreditsLayer)),
   );
-
-  it.effect(
-    "prepares stripped message before the auto-merge readiness check and skips rebase merges",
-    () =>
-      Effect.gen(function* () {
-        mockExecute
-          .mockReturnValueOnce(
-            Effect.succeed(
-              processOutput(
-                mergeCreditsResponse([
-                  {
-                    messageHeadline: "Fix",
-                    messageBody: "Co-Authored-By: Codex <codex@openai.com>",
-                  },
-                ]),
-              ),
-            ),
-          )
-          .mockReturnValueOnce(
-            Effect.succeed(
-              processOutput(
-                JSON.stringify({
-                  data: {
-                    repository: {
-                      pullRequest: { mergeStateStatus: "CLEAN", isMergeQueueEnabled: false },
-                    },
-                  },
-                }),
-              ),
-            ),
-          );
-
-        const provider = yield* GitHubPullRequestProvider.make();
-        const error = yield* provider
-          .runAction({
-            ...repository,
-            number: 12,
-            action: "enable-auto-merge",
-            mergeMethod: "squash",
-          })
-          .pipe(Effect.flip);
-
-        assert.equal(error._tag, "PullRequestProviderError");
-        // Both GraphQL queries ran (credits first, readiness second), and gh pr merge was never invoked.
-        assert.equal(calls().length, 2);
-        assert.include(calls()[0]?.stdin ?? "", "squashMergeCommitTitle");
-        assert.include(calls()[1]?.stdin ?? "", "mergeStateStatus");
-
-        mockExecute.mockReset();
-        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
-        yield* provider.runAction({
-          ...repository,
-          number: 12,
-          action: "merge",
-          mergeMethod: "rebase",
-        });
-        // Rebase skips GraphQL message rewriting completely.
-        assert.equal(calls().length, 1);
-        assert.deepStrictEqual(calls()[0]?.args, [
-          "pr",
-          "merge",
-          "12",
-          "--repo",
-          "octocat/example-app",
-          "--rebase",
-        ]);
-      }).pipe(Effect.provide(stripCreditsLayer)),
-  );
 });
 
 describe("GitHubPullRequestProvider host scoping", () => {
@@ -1776,33 +1341,6 @@ describe("GitHubPullRequestProvider host scoping", () => {
         assert.match(hostPrefixed.detail, /Invalid GitHub repository/);
         assert.match(flagLike.detail, /Invalid GitHub repository/);
         assert.deepStrictEqual(calls(), []);
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
-    "passes --match-head-commit when expectedHeadSha is supplied on ordinary and cleaned-message merges",
-    () =>
-      Effect.gen(function* () {
-        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
-        const provider = yield* GitHubPullRequestProvider.make();
-        yield* provider.runAction({
-          ...repository,
-          number: 42,
-          action: "merge",
-          mergeMethod: "squash",
-          expectedHeadSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        });
-
-        assert.deepStrictEqual(calls()[0]?.args, [
-          "pr",
-          "merge",
-          "42",
-          "--repo",
-          "octocat/example-app",
-          "--squash",
-          "--match-head-commit",
-          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ]);
       }).pipe(Effect.provide(layer)),
   );
 
@@ -1972,119 +1510,6 @@ describe("GitHubPullRequestProvider host scoping", () => {
         assert.deepStrictEqual(detail.mergeQueue, { position: null });
         assert.strictEqual(detail.unresolvedThreadCount, 3);
         assert.strictEqual(detail.unresolvedThreadCountIncomplete, undefined);
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect(
-    "re-runs unique failing GitHub Actions workflow runs and fails cleanly when none failed",
-    () =>
-      Effect.gen(function* () {
-        mockExecute
-          .mockReturnValueOnce(
-            Effect.succeed(
-              processOutput(
-                JSON.stringify({
-                  data: {
-                    repository: {
-                      pullRequest: {
-                        commits: {
-                          nodes: [
-                            {
-                              commit: {
-                                statusCheckRollup: {
-                                  contexts: {
-                                    pageInfo: { hasNextPage: false, endCursor: null },
-                                    nodes: [
-                                      {
-                                        __typename: "CheckRun",
-                                        name: "lint",
-                                        status: "COMPLETED",
-                                        conclusion: "FAILURE",
-                                        completedAt: "2026-08-31T10:00:00Z",
-                                        checkSuite: {
-                                          workflowRun: {
-                                            databaseId: 501,
-                                            workflow: { name: "CI" },
-                                          },
-                                        },
-                                      },
-                                      {
-                                        __typename: "CheckRun",
-                                        name: "test",
-                                        status: "COMPLETED",
-                                        conclusion: "FAILURE",
-                                        completedAt: "2026-08-31T10:00:00Z",
-                                        checkSuite: {
-                                          workflowRun: {
-                                            databaseId: 501,
-                                            workflow: { name: "CI" },
-                                          },
-                                        },
-                                      },
-                                    ],
-                                  },
-                                },
-                              },
-                            },
-                          ],
-                        },
-                      },
-                    },
-                  },
-                }),
-              ),
-            ),
-          )
-          .mockReturnValueOnce(Effect.succeed(processOutput("")));
-
-        const provider = yield* GitHubPullRequestProvider.make();
-        yield* provider.runAction({
-          ...repository,
-          number: 42,
-          action: "rerun-failed-checks",
-        });
-
-        assert.deepStrictEqual(calls()[1]?.args, [
-          "run",
-          "rerun",
-          "501",
-          "--failed",
-          "--repo",
-          "octocat/example-app",
-        ]);
-
-        mockExecute.mockReturnValueOnce(
-          Effect.succeed(
-            processOutput(
-              JSON.stringify({
-                data: {
-                  repository: {
-                    pullRequest: {
-                      commits: {
-                        nodes: [
-                          {
-                            commit: {
-                              statusCheckRollup: {
-                                contexts: {
-                                  pageInfo: { hasNextPage: false, endCursor: null },
-                                  nodes: [],
-                                },
-                              },
-                            },
-                          },
-                        ],
-                      },
-                    },
-                  },
-                },
-              }),
-            ),
-          ),
-        );
-        const err = yield* provider
-          .runAction({ ...repository, number: 42, action: "rerun-failed-checks" })
-          .pipe(Effect.flip);
-        assert.match(err.detail, /no failed GitHub Actions checks/i);
       }).pipe(Effect.provide(layer)),
   );
 

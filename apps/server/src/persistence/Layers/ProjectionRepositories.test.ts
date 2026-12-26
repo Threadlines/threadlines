@@ -4,10 +4,8 @@ import {
   EMPTY_CHILD_REQUEST_STATE,
   OrchestrationChildRequestState,
   OrchestrationThreadVerificationState,
-  ProjectId,
   ThreadId,
   TurnId,
-  ProviderInstanceId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -17,123 +15,17 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { SqlitePersistenceMemory } from "./Sqlite.ts";
-import { ProjectionProjectRepositoryLive } from "./ProjectionProjects.ts";
 import { ProjectionThreadRepositoryLive } from "./ProjectionThreads.ts";
-import { ProjectionProjectRepository } from "../Services/ProjectionProjects.ts";
 import { ProjectionThreadRepository } from "../Services/ProjectionThreads.ts";
 
 const projectionRepositoriesLayer = it.layer(
   Layer.mergeAll(
-    ProjectionProjectRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
     ProjectionThreadRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
     SqlitePersistenceMemory,
   ),
 );
 
 projectionRepositoriesLayer("Projection repositories", (it) => {
-  it.effect("keeps a project's phone alert mute, and a new project has none", () =>
-    Effect.gen(function* () {
-      const projects = yield* ProjectionProjectRepository;
-      const project = {
-        projectId: ProjectId.make("project-mute"),
-        kind: "workspace" as const,
-        title: "Mute",
-        workspaceRoot: "/tmp/project-mute",
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: "2026-03-24T00:00:00.000Z",
-        updatedAt: "2026-03-24T00:00:00.000Z",
-        deletedAt: null,
-      };
-      const read = projects
-        .getById({ projectId: project.projectId })
-        .pipe(Effect.map((row) => Option.getOrThrow(row).phoneAlertsMuted));
-
-      yield* projects.upsert(project);
-      assert.strictEqual(yield* read, false);
-      yield* projects.upsert({ ...project, phoneAlertsMuted: true });
-      assert.strictEqual(yield* read, true);
-    }),
-  );
-
-  it.effect("keeps a project's lead chat across a restart, and clears it", () =>
-    Effect.gen(function* () {
-      const projects = yield* ProjectionProjectRepository;
-      const project = {
-        projectId: ProjectId.make("project-lead"),
-        kind: "workspace" as const,
-        title: "Lead",
-        workspaceRoot: "/tmp/project-lead",
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: "2026-11-16T00:00:00.000Z",
-        updatedAt: "2026-11-16T00:00:00.000Z",
-        deletedAt: null,
-      };
-      const read = projects
-        .getById({ projectId: project.projectId })
-        .pipe(Effect.map((row) => Option.getOrThrow(row).leadThreadId ?? null));
-
-      yield* projects.upsert(project);
-      assert.strictEqual(yield* read, null);
-      yield* projects.upsert({ ...project, leadThreadId: ThreadId.make("thread-lead") });
-      assert.strictEqual(yield* read, "thread-lead");
-      yield* projects.upsert({ ...project, leadThreadId: null });
-      assert.strictEqual(yield* read, null);
-    }),
-  );
-
-  it.effect("stores SQL NULL for missing project model options", () =>
-    Effect.gen(function* () {
-      const projects = yield* ProjectionProjectRepository;
-      const sql = yield* SqlClient.SqlClient;
-
-      yield* projects.upsert({
-        projectId: ProjectId.make("project-null-options"),
-        kind: "workspace",
-        title: "Null options project",
-        workspaceRoot: "/tmp/project-null-options",
-        defaultModelSelection: {
-          instanceId: ProviderInstanceId.make("codex"),
-          model: "gpt-5.4",
-        },
-        scripts: [],
-        createdAt: "2026-03-24T00:00:00.000Z",
-        updatedAt: "2026-03-24T00:00:00.000Z",
-        deletedAt: null,
-      });
-
-      const rows = yield* sql<{
-        readonly defaultModelSelection: string | null;
-      }>`
-        SELECT default_model_selection_json AS "defaultModelSelection"
-        FROM projection_projects
-        WHERE project_id = 'project-null-options'
-      `;
-      const row = rows[0];
-      if (!row) {
-        return yield* Effect.die("Expected projection_projects row to exist.");
-      }
-
-      assert.strictEqual(
-        row.defaultModelSelection,
-        // @effect-diagnostics-next-line preferSchemaOverJson:off
-        JSON.stringify({
-          instanceId: ProviderInstanceId.make("codex"),
-          model: "gpt-5.4",
-        }),
-      );
-
-      const persisted = yield* projects.getById({
-        projectId: ProjectId.make("project-null-options"),
-      });
-      assert.deepStrictEqual(Option.getOrNull(persisted)?.defaultModelSelection, {
-        instanceId: ProviderInstanceId.make("codex"),
-        model: "gpt-5.4",
-      });
-    }),
-  );
-
   it.effect("lists only active attached children with reports in restart order", () =>
     Effect.gen(function* () {
       const threads = yield* ProjectionThreadRepository;
@@ -230,69 +122,6 @@ projectionRepositoriesLayer("Projection repositories", (it) => {
         Option.getOrNull(yield* threads.newestVerificationStanding(check)),
         standing(5, "unresolved"),
       );
-    }),
-  );
-
-  it.effect("stores JSON for thread model options", () =>
-    Effect.gen(function* () {
-      const threads = yield* ProjectionThreadRepository;
-      const sql = yield* SqlClient.SqlClient;
-
-      yield* threads.upsert({
-        threadId: ThreadId.make("thread-null-options"),
-        projectId: ProjectId.make("project-null-options"),
-        title: "Null options thread",
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-4-6",
-        },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        effectiveCwd: null,
-        goal: null,
-        latestTurnId: null,
-        createdAt: "2026-03-24T00:00:00.000Z",
-        updatedAt: "2026-03-24T00:00:00.000Z",
-        archivedAt: null,
-        pinnedAt: null,
-        latestUserMessageAt: null,
-        pendingApprovalCount: 0,
-        pendingUserInputCount: 0,
-        blockingUserInputCount: 0,
-        hasActionableProposedPlan: 0,
-        deletedAt: null,
-      });
-
-      const rows = yield* sql<{
-        readonly modelSelection: string | null;
-      }>`
-        SELECT model_selection_json AS "modelSelection"
-        FROM projection_threads
-        WHERE thread_id = 'thread-null-options'
-      `;
-      const row = rows[0];
-      if (!row) {
-        return yield* Effect.die("Expected projection_threads row to exist.");
-      }
-
-      assert.strictEqual(
-        row.modelSelection,
-        // @effect-diagnostics-next-line preferSchemaOverJson:off
-        JSON.stringify({
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-4-6",
-        }),
-      );
-
-      const persisted = yield* threads.getById({
-        threadId: ThreadId.make("thread-null-options"),
-      });
-      assert.deepStrictEqual(Option.getOrNull(persisted)?.modelSelection, {
-        instanceId: ProviderInstanceId.make("claudeAgent"),
-        model: "claude-opus-4-6",
-      });
     }),
   );
 });

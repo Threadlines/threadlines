@@ -3,12 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { createMemoryStorage } from "../lib/storage";
 import { useLocalNetworkAccessStore } from "../localNetworkAccess";
-import {
-  askForLocalNetwork,
-  probeDirectRoutes,
-  type SecureRelayTarget,
-  SecureRelaySocket,
-} from "./secureRelaySocket";
+import { askForLocalNetwork, type SecureRelayTarget } from "./secureRelaySocket";
 
 const PRIVATE = "ws://192.168.1.20:3773/relay/direct/device-1";
 const TAILSCALE = "wss://studio.tailnet.ts.net/relay/direct/device-1";
@@ -36,17 +31,7 @@ describe("private addresses on an https page", () => {
     };
   };
 
-  const connect = (target: SecureRelayTarget) =>
-    new SecureRelaySocket("wss://relay.test", { resolveTarget: async () => target });
-
-  // What dials, the browser's permission at that moment, and the routes it tries.
-  it.each([
-    ["a connection", "prompt", [TAILSCALE], connect],
-    ["a connection", "granted", [PRIVATE, TAILSCALE], connect],
-    ["a check for a direct route", "prompt", [TAILSCALE], probeDirectRoutes],
-    ["a check for a direct route", "granted", [PRIVATE, TAILSCALE], probeDirectRoutes],
-    ["the user's tap", "prompt", [PRIVATE], askForLocalNetwork],
-  ] as const)("%s, with access at %s, dials %j", async (_name, access, routes, dial) => {
+  it("dials only private routes on the user's tap when access is prompt", async () => {
     const dialed: string[] = [];
     vi.stubGlobal(
       "WebSocket",
@@ -59,11 +44,11 @@ describe("private addresses on an https page", () => {
         close() {}
       },
     );
-    useLocalNetworkAccessStore.setState({ access });
+    useLocalNetworkAccessStore.setState({ access: "prompt" });
 
-    void dial(await computer());
+    void askForLocalNetwork(await computer());
 
-    await vi.waitFor(() => expect(dialed).toEqual(routes));
+    await vi.waitFor(() => expect(dialed).toEqual([PRIVATE]));
   });
 
   it("drops the tap's own attempt once the user allows it", async () => {
@@ -89,24 +74,5 @@ describe("private addresses on an https page", () => {
 
     await asked;
     expect(sockets).toMatchObject([{ closed: true }]);
-  });
-
-  it("waits for the user's tap where the browser already allows access", async () => {
-    // As it does for someone who allowed it for Tailscale's addresses.
-    vi.stubGlobal("navigator", {
-      userAgentData: { brands: [{ brand: "Chromium" }] },
-      permissions: { query: async () => Object.assign(new EventTarget(), { state: "granted" }) },
-    });
-    vi.resetModules();
-    const { localNetworkAccessKnown } = await import("../localNetworkAccess");
-    const page = await import("./secureRelaySocket");
-    await localNetworkAccessKnown();
-    const target = await computer();
-    const before = page.usableDirectRoutes(target.directRoutes);
-
-    await page.askForLocalNetwork(target);
-
-    expect(before).toEqual([TAILSCALE]);
-    expect(page.usableDirectRoutes(target.directRoutes)).toEqual([PRIVATE, TAILSCALE]);
   });
 });

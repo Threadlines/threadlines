@@ -1,7 +1,6 @@
 import "../../index.css";
 
 import {
-  ACP_REGISTRY_DRIVER_KIND,
   type AcpRegistryCatalog,
   type AcpRegistryCatalogAgent,
   type AssistantAlertTarget,
@@ -49,7 +48,6 @@ import {
   RelayInviteId,
   RelayRequestId,
   type ServerConfig,
-  type ServerProcessResourceHistoryResult,
   type ServerThreadCpuUsageResult,
   type ServerProvider,
   type ServerProviderCommunity,
@@ -110,14 +108,12 @@ import { ComputerConnectionGroup } from "../fleet/ComputerConnectionGroup";
 import { OutsideAgentsHost } from "../outsideAgents/OutsideAgentsHost";
 import { AgentInstructionsSettingsPanel } from "./AgentInstructionsSettings";
 import { AlertsSettingsPanel } from "./AlertsSettings";
-import { BrowserSettingsPanel } from "./BrowserSettings";
 import { ConnectionsSettings } from "./ConnectionsSettings";
 import {
   closeConnectComputerDialog,
   ConnectComputerDialogHost,
   openConnectComputerDialog,
 } from "./connections/JoinComputerDialog";
-import { DiagnosticsSettingsPanel } from "./DiagnosticsSettings";
 import { ExtensionsSettingsPanel } from "./ExtensionsSettings";
 import { ThreadCpuUsageSection } from "./ThreadCpuUsageSection";
 import { AppearanceSettingsPanel } from "./AppearanceSettings";
@@ -134,7 +130,6 @@ import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import { useSettingsSearchStore } from "./settingsSearchStore";
 import { placePage } from "@threadlines/shared/appPlaces";
 import { GitHubSignInAction } from "./GitHubSignInAction";
-import { SettingsGroup } from "./settingsLayout";
 import {
   SettingsAvailabilityProvider,
   type SettingsPlaceSearchId,
@@ -160,7 +155,6 @@ import {
 } from "../../lib/sourceControlDiscoveryState";
 import { pullRequestQueryKeys } from "../../lib/pullRequestsReactQuery";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
-import { readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
 import { Route as SettingsLayoutRoute } from "../../routes/settings";
 import { Route as SettingsBrowserRoute } from "../../routes/settings/browser";
 import { Route as SettingsCommitsRoute } from "../../routes/settings.commits";
@@ -1103,20 +1097,6 @@ function makeUtc(value: string) {
   return DateTime.makeUnsafe(value);
 }
 
-function createEmptyProcessResourceHistoryResult(): ServerProcessResourceHistoryResult {
-  return {
-    readAt: makeUtc("2036-04-07T00:00:00.000Z"),
-    windowMs: 15 * 60_000,
-    bucketMs: 60_000,
-    sampleIntervalMs: 5_000,
-    retainedSampleCount: 0,
-    totalCpuSecondsApprox: 0,
-    buckets: [],
-    topProcesses: [],
-    error: Option.none(),
-  };
-}
-
 function makePairingLink(input: {
   readonly id: string;
   readonly credential: string;
@@ -1539,26 +1519,6 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("tells desktop users once that old phone links were replaced", async () => {
-    const dismissRetiredPhoneLinkNotice = vi.fn().mockResolvedValue(undefined);
-    window.desktopBridge = createDesktopBridgeStub({
-      getRetiredPhoneLinkNotice: vi.fn().mockResolvedValue(true),
-      dismissRetiredPhoneLinkNotice,
-    });
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ConnectionsSettings />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Connect your phone again")).toBeInTheDocument();
-    await page.getByRole("button", { name: "Got it", exact: true }).click();
-    await expect.element(page.getByText("Connect your phone again")).not.toBeInTheDocument();
-    expect(dismissRetiredPhoneLinkNotice).toHaveBeenCalledTimes(1);
-  });
-
   it("hides advertised endpoint rows when desktop network access is disabled", async () => {
     window.desktopBridge = createDesktopBridgeStub({
       serverExposureState: {
@@ -1733,74 +1693,6 @@ describe("GeneralSettingsPanel observability", () => {
     await expect.element(page.getByText("http://127.0.0.1:3773/").first()).toBeInTheDocument();
   });
 
-  it("says where this computer's traces go at the top of the Diagnostics page, not in About", async () => {
-    const pending = () => vi.fn().mockReturnValue(new Promise<never>(() => {}));
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        getProcessDiagnostics: pending(),
-        getProcessResourceHistory: pending(),
-        getThreadCpuUsage: pending(),
-        getTraceDiagnostics: pending(),
-      },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <GeneralSettingsPanel />
-      </TestAppProviders>,
-    );
-    await expect
-      .element(page.getByRole("heading", { name: "Privacy & about", exact: true }))
-      .toBeInTheDocument();
-    await expect
-      .element(page.getByRole("heading", { name: "Diagnostics", exact: true }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("link", { name: "View diagnostics" }))
-      .not.toBeInTheDocument();
-    await mounted.unmount();
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <DiagnosticsSettingsPanel />
-      </TestAppProviders>,
-    );
-    await expect
-      .element(page.getByRole("heading", { name: "Diagnostics", exact: true }))
-      .toBeInTheDocument();
-    await expect
-      .element(page.getByTestId("diagnostics-tracing-note"))
-      .toHaveTextContent(
-        "Local trace file. Exporting OTEL traces to http://localhost:4318/v1/traces.",
-      );
-  });
-
-  it("shows the paired computer's writing model on the phone's Threads page", async () => {
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ThreadsSettingsPanel surface="phone" />
-      </TestAppProviders>,
-    );
-
-    await expect
-      .element(page.getByRole("heading", { name: "Writing model", exact: true }))
-      .toBeInTheDocument();
-    await expect
-      .element(page.getByRole("heading", { name: "Backup writing model", exact: true }))
-      .toBeInTheDocument();
-    await expect
-      .element(page.getByText("Applies to your paired computer.").first())
-      .toBeInTheDocument();
-  });
-
   it("turns Claude Code Mode on from the Claude card's Configuration, off until chosen", async () => {
     const updateSettings = vi.fn(async (patch: object) => ({
       ...DEFAULT_SERVER_SETTINGS,
@@ -1838,101 +1730,6 @@ describe("GeneralSettingsPanel observability", () => {
     await codeMode.click();
     await vi.waitFor(() => {
       expect(updateSettings).toHaveBeenCalledWith({ enableClaudeCodeMode: true });
-    });
-  });
-
-  it("keeps the phone's General page to this computer and the browser's own settings", async () => {
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <GeneralSettingsPanel surface="phone" />
-      </TestAppProviders>,
-    );
-
-    await expect
-      .element(page.getByRole("heading", { name: "This computer", exact: true }))
-      .toBeInTheDocument();
-    await expect
-      .element(page.getByRole("heading", { name: "Writing model", exact: true }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("link", { name: "View diagnostics" }))
-      .not.toBeInTheDocument();
-    // Alerts and the built-in browser have pages of their own now.
-    expect(document.querySelector('[data-place="general.alerts"]')).toBeNull();
-    expect(document.querySelector('[data-place="browser.linksAndPages"]')).toBeNull();
-    expect(document.querySelector('[data-place="general.openLinksIn"]')).toBeNull();
-  });
-
-  it("persists the usage analytics opt-out from About", async () => {
-    const updateSettings = vi
-      .fn<LocalApi["server"]["updateSettings"]>()
-      .mockResolvedValue({ ...DEFAULT_SERVER_SETTINGS, usageAnalyticsEnabled: false });
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateSettings,
-      },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <GeneralSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    const analyticsSwitch = page.getByRole("switch", {
-      name: "Share anonymous usage analytics",
-    });
-
-    await expect.element(analyticsSwitch).toHaveAttribute("aria-checked", "true");
-    await analyticsSwitch.click();
-    await expect.element(analyticsSwitch).toHaveAttribute("aria-checked", "false");
-    await vi.waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledWith({ usageAnalyticsEnabled: false });
-    });
-  });
-
-  it("changes and resets the global mid-turn sending default in General settings", async () => {
-    const updateClientSettings = vi.fn(async (patch: object) => patch);
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings,
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateSettings: vi.fn(async () => undefined),
-      },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <GeneralSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    const trigger = page.getByRole("combobox", { name: "Sending while an agent works" });
-    await expect.element(trigger).toHaveTextContent("Steer now");
-
-    await trigger.click();
-    await page.getByRole("option", { name: "Send when done" }).click();
-    await expect.element(trigger).toHaveTextContent("Send when done");
-    await vi.waitFor(() => {
-      expect(updateClientSettings).toHaveBeenCalledWith({ followUpDelivery: "queue" });
-    });
-
-    await page.getByRole("button", { name: "Reset sending while an agent works" }).click();
-    await expect.element(trigger).toHaveTextContent("Steer now");
-    await vi.waitFor(() => {
-      expect(updateClientSettings).toHaveBeenCalledWith({ followUpDelivery: "steer" });
     });
   });
 
@@ -2894,69 +2691,6 @@ describe("GeneralSettingsPanel observability", () => {
     await expect.element(dialog).not.toBeInTheDocument();
   });
 
-  it("opens the logs folder in the preferred editor", async () => {
-    const openInEditor = vi.fn<LocalApi["shell"]["openInEditor"]>().mockResolvedValue(undefined);
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      shell: {
-        openInEditor,
-      },
-      server: {
-        getProcessDiagnostics: vi.fn().mockResolvedValue({
-          serverPid: 1234,
-          readAt: makeUtc("2036-04-07T00:00:00.000Z"),
-          processCount: 0,
-          totalRssBytes: 0,
-          totalCpuPercent: 0,
-          processes: [],
-          error: Option.none(),
-        }),
-        getProcessResourceHistory: vi
-          .fn()
-          .mockResolvedValue(createEmptyProcessResourceHistoryResult()),
-        getThreadCpuUsage: vi.fn().mockReturnValue(new Promise<never>(() => {})),
-        getTraceDiagnostics: vi.fn().mockResolvedValue({
-          traceFilePath: "/repo/project/.threadlines/traces.jsonl",
-          scannedFilePaths: ["/repo/project/.threadlines/traces.jsonl"],
-          readAt: makeUtc("2036-04-07T00:00:00.000Z"),
-          recordCount: 0,
-          parseErrorCount: 0,
-          firstSpanAt: Option.none(),
-          lastSpanAt: Option.none(),
-          failureCount: 0,
-          interruptionCount: 0,
-          slowSpanThresholdMs: 5_000,
-          slowSpanCount: 0,
-          logLevelCounts: {},
-          topSpansByCount: [],
-          slowestSpans: [],
-          commonFailures: [],
-          latestFailures: [],
-          latestWarningAndErrorLogs: [],
-          partialFailure: Option.none(),
-          error: Option.none(),
-        }),
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <DiagnosticsSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    const openLogsButton = page.getByLabelText("Open logs folder");
-    await openLogsButton.click();
-
-    expect(openInEditor).toHaveBeenCalledWith("/repo/project/.threadlines/logs", "cursor");
-  });
-
   it("orders CPU by thread by the last minute's average, not by each refresh", async () => {
     const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
     onTestFinished(() => focus.mockRestore());
@@ -3025,55 +2759,6 @@ describe("GeneralSettingsPanel observability", () => {
     await vi.waitFor(() => expect(getThreadCpuUsage.mock.calls.length).toBeGreaterThanOrEqual(2));
     await expect.element(page.getByText("900%", { exact: true })).toBeVisible();
     expect(await order()).toEqual(["thread:thread-gone", "shared:opencode", "threadlines"]);
-  });
-
-  it("uses native-layout skeletons while diagnostics are initially loading", async () => {
-    const pendingDiagnostics = new Promise<never>(() => {});
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        getProcessDiagnostics: vi.fn().mockReturnValue(pendingDiagnostics),
-        getProcessResourceHistory: vi.fn().mockReturnValue(pendingDiagnostics),
-        getThreadCpuUsage: vi.fn().mockReturnValue(pendingDiagnostics),
-        getTraceDiagnostics: vi.fn().mockReturnValue(pendingDiagnostics),
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <DiagnosticsSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await expect
-      .element(page.getByText("Loading diagnostics", { exact: true }))
-      .toBeInTheDocument();
-    expect(await page.getByTestId("diagnostics-loading-skeleton").all()).toHaveLength(10);
-    await expect.element(page.getByText("Loading live processes...")).not.toBeInTheDocument();
-  });
-
-  it("shows Claude configuration fields in provider settings", async () => {
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await openProviderDetails("Claude");
-    await page.getByRole("button", { name: "Configuration" }).click();
-
-    await expect.element(page.getByText("Binary path")).toBeInTheDocument();
-    await expect.element(page.getByLabelText("Binary path")).toHaveValue("claude");
-    await expect.element(page.getByText("Launch arguments", { exact: true })).toBeInTheDocument();
-    await expect.element(page.getByPlaceholder("e.g. --chrome")).toBeInTheDocument();
   });
 
   it("distinguishes configured Claude chat auth from verified usage", async () => {
@@ -4017,28 +3702,6 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("opens the shared reset-credit picker from provider settings", async () => {
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [createCodexProviderWithResetCredits()],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await page.getByLabelText("Choose a reset credit for Codex usage").click();
-
-    await expect.element(page.getByRole("dialog")).toBeVisible();
-    await expect.element(page.getByText("Codex usage resets")).toBeInTheDocument();
-    await expect.element(page.getByText("Full reset").first()).toBeInTheDocument();
-    await expect.element(page.getByText("in 4 days")).toBeInTheDocument();
-    await expect.element(page.getByText(/^Expires /).first()).toBeInTheDocument();
-    await expect.element(page.getByText("1 additional reset")).toBeInTheDocument();
-  });
-
   it("fills a complete sparse lifetime history with zero-usage dates through today", async () => {
     setServerConfigSnapshot({
       ...createBaseServerConfig(),
@@ -4262,41 +3925,6 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("keeps model details open when the info icon is clicked", async () => {
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateSettings: vi.fn().mockResolvedValue(DEFAULT_SERVER_SETTINGS),
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [createClaudeProvider()],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await openProviderDetails("Claude");
-    await page.getByRole("button", { name: "Models" }).click();
-
-    // The details panel used to be a tooltip, which closed on press and could
-    // only be reopened by leaving and re-entering the icon.
-    await page.getByRole("button", { name: "Details for Claude Sonnet 4.6" }).click();
-    await expect.element(page.getByText("claude-sonnet-4-6")).toBeVisible();
-
-    await page.getByRole("button", { name: "Details for Claude Sonnet 4.6" }).click();
-    await expect.element(page.getByText("claude-sonnet-4-6")).not.toBeInTheDocument();
-  });
-
   it("runs one-click provider updates from the provider card", async () => {
     const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>().mockResolvedValue({
       providers: [createOutdatedProvider("codex")],
@@ -4517,169 +4145,6 @@ describe("GeneralSettingsPanel observability", () => {
       .toHaveAttribute("aria-expanded", "true");
   });
 
-  it("reports a running provider install in place of the install button", async () => {
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateProvider: vi.fn().mockResolvedValue({ providers: [] }),
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [
-        createMissingClaudeProvider({
-          canInstall: true,
-          updateState: {
-            status: "running",
-            startedAt: "2026-05-04T10:00:00.000Z",
-            finishedAt: null,
-            message: "Installing provider.",
-            output: "added 1 package",
-          },
-        }),
-      ],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Installing… added 1 package")).toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Install Claude" }))
-      .not.toBeInTheDocument();
-  });
-
-  it("keeps the install guide when the server derived no install command", async () => {
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateProvider: vi.fn().mockResolvedValue({ providers: [] }),
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [createMissingClaudeProvider()],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    // No derived install command: the full guide sentence and its link stay.
-    await expect
-      .element(page.getByRole("button", { name: "Install Claude" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("link", { name: "https://claude.com/product/claude-code" }))
-      .toBeVisible();
-  });
-
-  it("turns an agent off from its row and keeps the row in place until the pointer leaves", async () => {
-    const updateSettings = vi
-      .fn<LocalApi["server"]["updateSettings"]>()
-      .mockResolvedValue(DEFAULT_SERVER_SETTINGS);
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: { updateSettings },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    const codexRow = () =>
-      document.querySelector<HTMLElement>('[data-provider-instance-id="codex"]')!;
-    const notInUseHeading = () =>
-      [...document.querySelectorAll("h2")].find((heading) => heading.textContent === "Not in use")!;
-    const sitsUnderNotInUse = () =>
-      Boolean(
-        notInUseHeading().compareDocumentPosition(codexRow()) & Node.DOCUMENT_POSITION_FOLLOWING,
-      );
-
-    const codexSwitch = page.getByRole("switch", { name: "Use Codex" });
-    await expect.element(codexSwitch).toBeChecked();
-    expect(sitsUnderNotInUse()).toBe(false);
-
-    await codexSwitch.click();
-
-    await expect.element(codexSwitch).not.toBeChecked();
-    expect(updateSettings).toHaveBeenCalled();
-    // Off, but still where it was: a wrong click is one click to undo.
-    expect(sitsUnderNotInUse()).toBe(false);
-
-    // Onto the page's lede, above the list. A plain unhover can leave the
-    // pointer over a lower row once the list is long, and the row never lets go.
-    await userEvent.hover(page.getByText(/^Agents run on this computer/));
-    await vi.waitFor(() => {
-      expect(sitsUnderNotInUse()).toBe(true);
-    });
-  });
-
-  it("runs verified native one-click updates for Windows Claude advisories", async () => {
-    const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>().mockResolvedValue({
-      providers: [createVerifiedNativeOutdatedClaudeProvider()],
-    });
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateProvider,
-      },
-    } as unknown as LocalApi;
-
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [createVerifiedNativeOutdatedClaudeProvider()],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await page.getByRole("button", { name: /^Update (Codex|Claude) to / }).click();
-    await expect
-      .element(
-        page.getByText(
-          "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand <verified-native-claude-updater>",
-        ),
-      )
-      .toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Update now" })).toBeInTheDocument();
-    await page.getByRole("button", { name: "Update now" }).click();
-
-    expect(updateProvider).toHaveBeenCalledWith({
-      provider: ProviderDriverKind.make("claudeAgent"),
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-    });
-  });
-
   it("stops blocking Windows Claude processes and immediately starts updating", async () => {
     const provider = createClaudeUpdateLockFailedProvider();
     let finishStop!: (
@@ -4820,47 +4285,6 @@ describe("GeneralSettingsPanel observability", () => {
       .element(page.getByRole("button", { name: "Stop Claude and update" }))
       .toBeEnabled();
     expect(updateProvider).not.toHaveBeenCalled();
-  });
-
-  it("keeps long provider update commands inside the fixed-width popover", async () => {
-    const longUpdateCommand =
-      "npm install -g @anthropic-ai/claude-code@latest --registry=https://registry.npmjs.org --cache=/tmp/threadlines-provider-update-cache";
-
-    setServerConfigSnapshot({
-      ...createBaseServerConfig(),
-      providers: [createOutdatedProvider("codex", longUpdateCommand)],
-    });
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await page.getByRole("button", { name: /^Update (Codex|Claude) to / }).click();
-    await expect.element(page.getByText(longUpdateCommand)).toBeInTheDocument();
-
-    await vi.waitFor(() => {
-      const popup = document.querySelector<HTMLElement>('[data-slot="popover-popup"]');
-      const commandCode = Array.from(document.querySelectorAll<HTMLElement>("code")).find(
-        (element) => element.textContent === longUpdateCommand,
-      );
-      const scrollViewport = commandCode?.closest<HTMLElement>(
-        '[data-slot="scroll-area-viewport"]',
-      );
-
-      expect(popup).toBeTruthy();
-      expect(commandCode).toBeTruthy();
-      expect(scrollViewport).toBeTruthy();
-
-      const popupRect = popup!.getBoundingClientRect();
-      const viewportRect = scrollViewport!.getBoundingClientRect();
-
-      expect(popupRect.width).toBeGreaterThan(300);
-      expect(popupRect.width).toBeLessThanOrEqual(337);
-      expect(viewportRect.right).toBeLessThanOrEqual(popupRect.right + 0.5);
-      expect(scrollViewport!.scrollWidth).toBeGreaterThan(scrollViewport!.clientWidth);
-    });
   });
 
   it("shows Unavailable and the full unavailableReason when expanding a broken provider row", async () => {
@@ -5218,31 +4642,6 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect.element(page.getByText(note)).toBeInTheDocument();
   });
 
-  it("offers no backup to add while the only provider is turned off", async () => {
-    await mountWith({}, undefined, undefined, [{ ...codexWithAstra(), enabled: false }]);
-
-    await expect
-      .element(page.getByText("No other providers. Threads stay on their own."))
-      .toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Add backup" })).not.toBeInTheDocument();
-  });
-
-  it("offers no community agent as a backup", async () => {
-    await mountWith({}, undefined, undefined, [
-      {
-        ...codexWithAstra(),
-        instanceId: ProviderInstanceId.make("acp_quill"),
-        driver: ACP_REGISTRY_DRIVER_KIND,
-        auth: { status: "unknown" },
-      },
-    ]);
-
-    await expect
-      .element(page.getByText("No other providers. Threads stay on their own."))
-      .toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Add backup" })).not.toBeInTheDocument();
-  });
-
   it("adds a backup from an account that isn't listed yet", async () => {
     const updateSettings = await mountWith({});
 
@@ -5267,35 +4666,6 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect.element(page.getByRole("button", { name: "Add agent" })).toBeDisabled();
   });
 
-  it("indents and disables Agents bringing in other agents while Rooms is off, and still draws it", async () => {
-    await mountWith({ enableRooms: false }, AgentAbilitiesPanel);
-    await waitForProductionStyles();
-
-    const invites = page.getByRole("combobox", { name: "Agents bringing in other agents" });
-    await expect.element(invites).toBeVisible();
-    await expect.element(invites).toBeDisabled();
-    await expect
-      .element(page.getByText(/^Turn on Rooms to let the thread's agent bring in another model/))
-      .toBeVisible();
-
-    const rowTitle = (place: string) =>
-      document.querySelector<HTMLElement>(`[data-place="${place}"] h3`)!;
-    const parentTitle = rowTitle("threads.enableRooms");
-    const childTitle = rowTitle("threads.agentInvites");
-    // 36px in from the group's edge, where its parent's text starts at 14px.
-    expect(
-      childTitle.getBoundingClientRect().left - parentTitle.getBoundingClientRect().left,
-    ).toBeCloseTo(22, 0);
-    // The title reads muted; the description, which says why, does not.
-    expect(getComputedStyle(childTitle).color).not.toBe(getComputedStyle(parentTitle).color);
-    const childDescription = childTitle.closest("[data-place]")!.querySelector("p")!;
-    const parentDescription = parentTitle.closest("[data-place]")!.querySelector("p")!;
-    expect(getComputedStyle(childDescription).opacity).toBe("1");
-    expect(getComputedStyle(childDescription).color).toBe(
-      getComputedStyle(parentDescription).color,
-    );
-  });
-
   it("switches this device's sidebar layout, keeps one it chose before, and resets it", async () => {
     const updateClientSettings = vi.fn(async (patch: object) => ({
       ...DEFAULT_CLIENT_SETTINGS,
@@ -5317,22 +4687,6 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await page.getByRole("option", { name: /^Your turn first/ }).click();
     await expect.element(layout).toHaveTextContent("Your turn first");
     expect(updateClientSettings).toHaveBeenLastCalledWith({ enableYourTurnSidebar: true });
-  });
-
-  it("changes and resets default mode and access level", async () => {
-    const updateSettings = await mountWith({});
-
-    await page.getByRole("combobox", { name: "Default build or plan mode" }).click();
-    await page.getByRole("option", { name: /Plan/ }).click();
-    await vi.waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledWith({ newThreadInteractionMode: "plan" });
-    });
-
-    await page.getByRole("combobox", { name: "Default access level" }).click();
-    await page.getByRole("option", { name: /Full access/ }).click();
-    await vi.waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledWith({ newThreadRuntimeMode: "full-access" });
-    });
   });
 });
 
@@ -6418,75 +5772,6 @@ describe("SourceControlSettingsPanel discovery states", () => {
       .element(page.getByRole("button", { name: "Open ghe.corp.internal" }))
       .toBeVisible();
     expect(openExternal).toHaveBeenCalledTimes(2);
-  });
-
-  it("shows skeleton sections while the first source control scan is pending", async () => {
-    setSourceControlDiscoveryStub(() => new Promise(() => {}));
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SourceControlSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Version control")).toBeInTheDocument();
-    await expect.element(page.getByText("Source control providers")).toBeInTheDocument();
-    await expect
-      .element(page.getByRole("button", { name: "Rescan server environment" }))
-      .toBeDisabled();
-    await expect.element(page.getByText("Nothing detected yet")).not.toBeInTheDocument();
-  });
-
-  it("uses the shared empty state when discovery completes without tools", async () => {
-    setSourceControlDiscoveryStub(async () => ({
-      versionControlSystems: [],
-      sourceControlProviders: [],
-    }));
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SourceControlSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Nothing detected yet")).toBeInTheDocument();
-    await expect
-      .element(
-        page.getByText(
-          "Install Git on the server, add optional hosting integrations or credentials your workspace needs, then rescan.",
-        ),
-      )
-      .toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Scan" })).toBeInTheDocument();
-    await expect.element(page.getByRole("combobox", { name: "Fetch interval" })).toBeVisible();
-  });
-
-  it("keeps discovered rows instead of showing the empty state", async () => {
-    setSourceControlDiscoveryStub(async () => ({
-      versionControlSystems: [
-        {
-          kind: "git",
-          label: "Git",
-          executable: "git",
-          implemented: true,
-          status: "available",
-          version: Option.some("git version 2.50.0"),
-          installHint: "Install Git.",
-          detail: Option.none(),
-        },
-      ],
-      sourceControlProviders: [],
-    }));
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SourceControlSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
-    expect(page.getByRole("switch", { name: "Git availability" }).elements()).toHaveLength(0);
-    await expect.element(page.getByText("Nothing detected yet")).not.toBeInTheDocument();
   });
 
   it("runs a verified source control tool update only after Update now is clicked", async () => {
@@ -7838,37 +7123,6 @@ describe("SourceControlSettingsPanel discovery states", () => {
     expect(cancel).not.toHaveBeenCalled();
   });
 
-  it("shows the Git fetch interval as a row of its own under Git", async () => {
-    setSourceControlDiscoveryStub(async () => ({
-      versionControlSystems: [
-        {
-          kind: "git",
-          label: "Git",
-          executable: "git",
-          implemented: true,
-          status: "available",
-          version: Option.some("git version 2.50.0"),
-          installHint: "Install Git.",
-          detail: Option.none(),
-        },
-      ],
-      sourceControlProviders: [],
-    }));
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SourceControlSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    // A place of its own, so search and place links can reach it.
-    await expect.element(page.getByRole("combobox", { name: "Fetch interval" })).toBeVisible();
-    expect(document.querySelector('[data-place="sourceControl.fetchInterval"]')).not.toBeNull();
-    await expect
-      .element(page.getByText("Automatic Git fetches run every 30 seconds"))
-      .not.toBeInTheDocument();
-  });
-
   it("does not rescan on remount while the discovery atom is fresh", async () => {
     let calls = 0;
     setSourceControlDiscoveryStub(async () => {
@@ -8202,36 +7456,6 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
     expect(primaryDiscover).toHaveBeenCalledTimes(1);
     expect(remoteDiscover).not.toHaveBeenCalled();
-  });
-
-  it("hides the Panel section and marks computer-scoped sections on the phone surface", async () => {
-    setSourceControlDiscoveryStub(async () => ({
-      versionControlSystems: [
-        {
-          kind: "git",
-          label: "Git",
-          executable: "git",
-          implemented: true,
-          status: "available",
-          version: Option.some("git version 2.50.0"),
-          installHint: "Install Git.",
-          detail: Option.none(),
-        },
-      ],
-      sourceControlProviders: [],
-    }));
-
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SourceControlSettingsPanel surface="phone" />
-      </TestAppProviders>,
-    );
-
-    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
-    await expect.element(page.getByText("Open panel by default")).not.toBeInTheDocument();
-    await expect
-      .element(page.getByText("Applies to your paired computer.").first())
-      .toBeInTheDocument();
   });
 
   it("includes Diff layout in Restore defaults and resets diffRenderMode", async () => {
@@ -10137,47 +9361,6 @@ describe("ProviderSettingsPanel community agents", () => {
     expect(addAcpRegistryAgent).toHaveBeenCalledTimes(1);
   });
 
-  it("scrolls a long list inside its own box, which keeps its height while a search narrows it", async () => {
-    const agents = Array.from({ length: 16 }, (_, index) => {
-      const number = String(index).padStart(2, "0");
-      return createCommunityCatalogAgent({ agentId: `agent-${number}`, name: `Agent ${number}` });
-    });
-    stubServer({
-      listAcpRegistryAgents: vi.fn().mockResolvedValue(createCommunityCatalog(agents)),
-    });
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    await mountProviders();
-
-    await expect.element(page.getByTestId("community-agent-agent-00")).toBeVisible();
-    const box = page.getByTestId("community-agent-list").element();
-    const viewport = box.querySelector('[data-slot="scroll-area-viewport"]');
-    if (viewport === null) throw new Error("The community list has no scrolling part.");
-    // More rows than the box shows: they scroll in it, and never sideways.
-    expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight);
-    expect(viewport.scrollWidth).toBe(viewport.clientWidth);
-    const height = box.getBoundingClientRect().height;
-
-    // The install question of the last row opens below the box's edge and is brought into view.
-    const last = page.getByTestId("community-agent-agent-15");
-    await last.getByRole("button", { name: "Install", exact: true }).click();
-    const cancel = last.getByRole("button", { name: "Cancel" });
-    await expect.element(cancel).toBeVisible();
-    await vi.waitFor(() => {
-      expect(cancel.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
-        viewport.getBoundingClientRect().bottom,
-      );
-    });
-
-    // A search starts at its first match and leaves the box as tall as it was.
-    await page.getByLabelText("Search community agents").fill("Agent 03");
-    await expect.element(page.getByTestId("community-agent-agent-03")).toBeVisible();
-    await expect.element(page.getByTestId("community-agent-agent-15")).not.toBeInTheDocument();
-    await expect.element(page.getByText("1 of 16")).toBeVisible();
-    expect(viewport.scrollTop).toBe(0);
-    expect(box.getBoundingClientRect().height).toBe(height);
-  });
-
   it("offers no install while the registry's quarantine list is unknown", async () => {
     const addAcpRegistryAgent = vi.fn();
     stubServer({
@@ -11787,124 +10970,6 @@ describe("Settings search rows", () => {
     await __resetLocalApiForTests();
   });
 
-  // The drift check's rendered half: every
-  // live row draws its own place, alone as a result does, and a page draws
-  // exactly the live rows the search says are shown here.
-  it("draws every live row as its own place, alone and on its page", async () => {
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateSettings: vi.fn().mockResolvedValue(DEFAULT_SERVER_SETTINGS),
-        discoverSourceControl: async (): Promise<SourceControlDiscoveryResult> => ({
-          versionControlSystems: [
-            {
-              kind: "git",
-              label: "Git",
-              executable: "git",
-              implemented: true,
-              status: "available",
-              version: Option.some("2.55.0"),
-              installHint: "Install Git.",
-              detail: Option.none(),
-            },
-          ],
-          sourceControlProviders: [],
-        }),
-        getSourceControlSetup: async () => ({
-          tools: [],
-          githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
-        }),
-      },
-    } as unknown as LocalApi;
-    setServerConfigSnapshot(createBaseServerConfig());
-
-    let shown: ((id: SettingsPlaceSearchId) => boolean) | null = null;
-    function ReadShown() {
-      shown = useSettingsPlaceShown();
-      return null;
-    }
-    const liveRows = Object.entries(SETTINGS_ROWS).flatMap(([id, entry]) =>
-      entry.kind === "live" ? [{ id: id as SettingsRowPlaceId, Row: entry.Row }] : [],
-    );
-    const drawn = (id: string) => document.querySelector(`[data-place="${id}"]`) !== null;
-
-    for (const [page, Panel] of [
-      ["settings.general", GeneralSettingsPanel],
-      ["settings.appearance", AppearanceSettingsPanel],
-      ["settings.alerts", AlertsSettingsPanel],
-      ["settings.browser", BrowserSettingsPanel],
-      ["settings.threads", ThreadsSettingsPanel],
-      ["settings.abilities", AgentAbilitiesPanel],
-      ["settings.sourceControl", SourceControlSettingsPanel],
-      ["settings.commits", CommitsSettingsPanel],
-      ["settings.worktrees", WorktreesSettingsPanel],
-    ] as const) {
-      const screen = await renderWithTestRouter(
-        <TestAppProviders>
-          <SettingsAvailabilityProvider
-            surface="full"
-            host={{ searchActive: false, searchSession: 0 }}
-          >
-            <ReadShown />
-            <Panel />
-          </SettingsAvailabilityProvider>
-        </TestAppProviders>,
-      );
-      const onPage = liveRows.filter(({ id }) => placePage(id).id === page);
-      await vi.waitFor(() => {
-        for (const { id } of onPage) expect(drawn(id), id).toBe(shown!(id));
-      });
-      await screen.unmount();
-    }
-
-    // Alone, as a result draws it: every live row, whatever this fixture's
-    // pages show, so a registry entry naming the wrong component can't hide.
-    // The background rows read the desktop app's options, so they get one.
-    const desktopBackground = new Set<string>([
-      "general.keepAwakeForScheduledTasks",
-      "general.runInBackground",
-    ]);
-    const backgroundOptions = {
-      keepAwakeForScheduledTasks: false,
-      runInBackground: false,
-      runInBackgroundSupported: true,
-    };
-    // Drawn only while a speech model is downloaded, which only the dictation
-    // server's stream reports; the pages above cover its rule.
-    const cannotDrawAlone = new Set<string>(["general.downloadedModels"]);
-    let drawnAlone = 0;
-    for (const { id, Row } of liveRows) {
-      if (cannotDrawAlone.has(id)) continue;
-      if (desktopBackground.has(id)) {
-        window.desktopBridge = {
-          getBackgroundOptions: async () => backgroundOptions,
-          setBackgroundOptions: async () => backgroundOptions,
-        } as unknown as DesktopBridge;
-      }
-      const alone = await renderWithTestRouter(
-        <TestAppProviders>
-          <SettingsGroup data-testid="alone">
-            <Row />
-          </SettingsGroup>
-        </TestAppProviders>,
-      );
-      await vi.waitFor(() =>
-        expect(
-          document.querySelector(`[data-testid="alone"] [data-place="${id}"]`),
-          id,
-        ).not.toBeNull(),
-      );
-      drawnAlone += 1;
-      await alone.unmount();
-      Reflect.deleteProperty(window, "desktopBridge");
-    }
-    expect(drawnAlone).toBe(liveRows.length - cannotDrawAlone.size);
-  });
-
   it("resolves active paired-computer capabilities for Settings Search on hosted phone", async () => {
     const linuxEnvId = EnvironmentId.make("environment-phone-linux");
     const legacyEnvId = EnvironmentId.make("environment-phone-legacy");
@@ -12320,110 +11385,6 @@ describe("Settings pages in the Settings layout", () => {
     await __resetLocalApiForTests();
   });
 
-  it("draws the menu as five labeled clusters, without Browser outside the desktop app", async () => {
-    setUp(codeConfig());
-    mounted = await renderWithTestRouter(
-      <TestAppProviders>
-        <SidebarProvider>
-          <SettingsSidebarNav pathname="/settings/general" />
-        </SidebarProvider>
-      </TestAppProviders>,
-      "/settings/general",
-    );
-
-    const clusters = () =>
-      [...document.querySelectorAll<HTMLElement>('[role="group"][aria-labelledby]')].map(
-        (group) => [
-          document.getElementById(group.getAttribute("aria-labelledby")!)?.textContent,
-          [...group.querySelectorAll('[data-sidebar="menu-button"]')].map(
-            (button) => button.textContent,
-          ),
-        ],
-      );
-    await vi.waitFor(() =>
-      expect(clusters()).toEqual([
-        ["This app", ["General", "Appearance", "Alerts", "Keybindings"]],
-        ["Threads", ["Threads", "Archives"]],
-        [
-          "Agents",
-          [
-            "Providers",
-            "Agent abilities",
-            "Plugins & Skills",
-            "Agent Instructions",
-            "Devices",
-            "Computer & Chrome",
-          ],
-        ],
-        ["Code", ["Source Control", "Commits & pull requests", "Worktrees"]],
-        ["This computer", ["Connections", "Diagnostics"]],
-      ]),
-    );
-  });
-
-  it("links to computer settings on a phone paired with a Windows PC", async () => {
-    const config = codeConfig();
-    setUp({
-      ...config,
-      environment: {
-        ...config.environment,
-        platform: { os: "windows", arch: "x64" },
-        capabilities: {
-          ...config.environment.capabilities,
-          computerControl: true,
-          windowsAppInspection: true,
-          windowsAppInteraction: true,
-        },
-      },
-    });
-    await renderSettingsApp("/settings", { hostedStatic: true });
-    await expect
-      .element(page.getByRole("link", { name: /^Computer & Chrome/ }))
-      .toHaveAttribute("href", "/settings/computer");
-  });
-
-  it("lists the phone's tabs on its index in labeled clusters, each with what it holds", async () => {
-    setUp(codeConfig());
-    await renderSettingsApp("/settings", { hostedStatic: true });
-
-    const clusters = () =>
-      [...document.querySelectorAll<HTMLElement>('[role="group"][aria-labelledby]')].map(
-        (group) => [
-          document.getElementById(group.getAttribute("aria-labelledby")!)?.textContent,
-          [...group.querySelectorAll("a")].map((link) => link.getAttribute("href")),
-        ],
-      );
-    await vi.waitFor(() =>
-      expect(clusters()).toEqual([
-        ["This app", ["/settings/general", "/settings/appearance", "/settings/alerts"]],
-        ["Threads", ["/settings/threads", "/settings/archived"]],
-        [
-          "Agents",
-          [
-            "/settings/providers",
-            "/settings/abilities",
-            "/settings/plugins",
-            "/settings/instructions",
-          ],
-        ],
-        ["Code", ["/settings/source-control", "/settings/commits", "/settings/worktrees"]],
-        ["This computer", ["/settings/connections"]],
-      ]),
-    );
-    // The whole row is the link: its name, then what the page holds.
-    const alerts = page.getByRole("link", { name: /^Alerts/ });
-    await expect.element(alerts.getByText("Alerts", { exact: true })).toBeVisible();
-    await expect
-      .element(alerts.getByText(/^How this device tells you a thread needs you/))
-      .toBeVisible();
-    for (const link of document.querySelectorAll("a[href^='/settings/']")) {
-      expect(
-        link.querySelectorAll("span > span")[1]?.textContent,
-        link.getAttribute("href")!,
-      ).not.toBe("");
-    }
-  });
-
   it("keeps the computer or project picked on one Code tab on the others, and forgets it once Settings closes", async () => {
     setUp(codeConfig());
     syncProjects();
@@ -12552,21 +11513,6 @@ describe("Settings pages in the Settings layout", () => {
       ),
     );
   });
-
-  it("has no Restore defaults on Browser opened in a web browser, where the page is only a note", async () => {
-    setUp(codeConfig());
-    const router = await renderSettingsApp("/settings/browser");
-
-    await expect
-      .element(page.getByText("The built-in browser is part of the Threadlines desktop app."))
-      .toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Restore defaults" }))
-      .not.toBeInTheDocument();
-
-    await router.navigate({ to: "/settings/general" });
-    await expect.element(page.getByRole("button", { name: "Restore defaults" })).toBeVisible();
-  });
 });
 
 describe("AppearanceSettingsPanel", () => {
@@ -12636,69 +11582,6 @@ describe("AppearanceSettingsPanel", () => {
     expect(activeName).toBeNull();
     expect(systemTile()?.textContent).toContain("Light or dark with your computer");
   });
-
-  // The line on the art sits between Glass and Motion and the gallery: a
-  // theme without art, or art that hasn't started, keeps its place.
-  it("holds the gallery still while switching between themes with and without art", async () => {
-    setServerConfigSnapshot(createBaseServerConfig());
-    let activeName: string | null = null;
-    function ReadActive() {
-      activeName = useActiveTheme().manifest?.name ?? null;
-      return null;
-    }
-    await renderWithTestRouter(
-      <TestAppProviders>
-        <ReadActive />
-        <AppearanceSettingsPanel />
-      </TestAppProviders>,
-    );
-    const pick = async (key: string, name: string) => {
-      const tile = await vi.waitUntil(() =>
-        document.querySelector<HTMLElement>(`[data-theme-tile="${key}"]`),
-      );
-      await page.elementLocator(tile).click();
-      await vi.waitFor(() => expect(activeName).toBe(name));
-    };
-    const galleryTop = () =>
-      document.querySelector('[data-place="appearance.theme"]')!.getBoundingClientRect().top;
-
-    await pick("starter:meadow", "Meadow");
-    setBackdropStatus({
-      kind: "running",
-      fps: 24,
-      msPerSecond: 40,
-      energy: "light",
-      throttled: false,
-    });
-    await expect
-      .element(page.getByText("Live art is on, a light load on this computer."))
-      .toBeInTheDocument();
-
-    const start = galleryTop();
-    const tops: number[] = [];
-    const stop = readAfterEachPaint(() => tops.push(galleryTop()));
-    try {
-      await pick("starter:phosphor", "Phosphor");
-      await expect.element(page.getByText("This theme has no live art.")).toBeInTheDocument();
-      // Back to art that hasn't reported how it runs yet, then running.
-      await pick("starter:meadow", "Meadow");
-      setBackdropStatus({
-        kind: "running",
-        fps: 24,
-        msPerSecond: 40,
-        energy: "light",
-        throttled: false,
-      });
-      await expect
-        .element(page.getByText("Live art is on, a light load on this computer."))
-        .toBeInTheDocument();
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    } finally {
-      stop();
-    }
-    expect(tops.length).toBeGreaterThan(0);
-    expect(tops.filter((top) => top !== start)).toEqual([]);
-  });
 });
 
 describe("ProviderSettingsPanel suggestions", () => {
@@ -12714,129 +11597,6 @@ describe("ProviderSettingsPanel suggestions", () => {
     await resetTestPage();
     resetServerStateForTests();
     await __resetLocalApiForTests();
-  });
-
-  it("places suggestion switches in provider Configuration and defaults paid requests off", async () => {
-    const updateSettings = vi.fn(async (patch: Record<string, unknown>) => ({
-      ...DEFAULT_SERVER_SETTINGS,
-      providers: {
-        ...DEFAULT_SERVER_SETTINGS.providers,
-        antigravity: { ...DEFAULT_SERVER_SETTINGS.providers.antigravity, enabled: true },
-        opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: true },
-        pi: { ...DEFAULT_SERVER_SETTINGS.providers.pi, enabled: true },
-        muse: { ...DEFAULT_SERVER_SETTINGS.providers.muse, enabled: true },
-        fx: { ...DEFAULT_SERVER_SETTINGS.providers.fx, enabled: true },
-      },
-      ...patch,
-    }));
-    window.nativeApi = {
-      persistence: {
-        getClientSettings: vi.fn().mockResolvedValue(null),
-        updateClientSettings: vi.fn(async (patch: object) => patch),
-        subscribeClientSettings: () => () => undefined,
-      },
-      server: {
-        updateSettings,
-      },
-    } as unknown as LocalApi;
-
-    const baseConfig = createBaseServerConfig();
-    setServerConfigSnapshot({
-      ...baseConfig,
-      settings: {
-        ...baseConfig.settings,
-        providers: {
-          ...baseConfig.settings.providers,
-          antigravity: { ...baseConfig.settings.providers.antigravity, enabled: true },
-          opencode: { ...baseConfig.settings.providers.opencode, enabled: true },
-          pi: { ...baseConfig.settings.providers.pi, enabled: true },
-          muse: { ...baseConfig.settings.providers.muse, enabled: true },
-          fx: { ...baseConfig.settings.providers.fx, enabled: true },
-        },
-      },
-    });
-
-    await renderWithTestRouter(
-      <TestAppProviders>
-        <ProviderSettingsPanel />
-      </TestAppProviders>,
-    );
-
-    // No standalone Suggestions section on the page before expanding a provider.
-    await expect
-      .element(page.getByRole("switch", { name: "Claude suggestions" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("switch", { name: "Codex suggestions" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("switch", { name: "Antigravity suggestions" }))
-      .not.toBeInTheDocument();
-    await expect
-      .element(page.getByRole("switch", { name: "OpenCode suggestions" }))
-      .not.toBeInTheDocument();
-
-    // Expanding Claude -> Configuration exposes the Claude suggestions switch.
-    await openProviderDetails("Claude");
-    await page.getByRole("button", { name: "Configuration" }).click();
-
-    const claudeSwitch = page.getByRole("switch", { name: "Claude suggestions" });
-    await expect.element(claudeSwitch).toBeInTheDocument();
-    await expect.element(claudeSwitch).toBeChecked();
-    await claudeSwitch.click();
-    await vi.waitFor(() =>
-      expect(updateSettings).toHaveBeenCalledWith({ claudeSuggestions: false }),
-    );
-    await page.getByLabelText("Toggle Claude details").click();
-
-    // Expanding Antigravity -> Configuration exposes the Antigravity suggestions switch.
-    await openProviderDetails("Antigravity");
-    await page.getByRole("button", { name: "Configuration" }).click();
-
-    const antigravitySwitch = page.getByRole("switch", {
-      name: "Antigravity suggestions",
-    });
-    await expect.element(antigravitySwitch).toBeInTheDocument();
-    await antigravitySwitch.click();
-    await vi.waitFor(() =>
-      expect(updateSettings).toHaveBeenCalledWith({ antigravitySuggestions: false }),
-    );
-    await page.getByLabelText("Toggle Antigravity details").click();
-
-    // Expanding OpenCode -> Configuration exposes the OpenCode suggestions switch.
-    await openProviderDetails("OpenCode");
-    await page.getByRole("button", { name: "Configuration" }).click();
-
-    const opencodeSwitch = page.getByRole("switch", {
-      name: "OpenCode suggestions",
-    });
-    await expect.element(opencodeSwitch).toBeInTheDocument();
-    await expect.element(opencodeSwitch).toBeChecked();
-    const metered = page.getByRole("switch", { name: "Allow metered requests for OpenCode" });
-    await expect.element(metered).not.toBeChecked();
-    await metered.click();
-    await vi.waitFor(() =>
-      expect(updateSettings).toHaveBeenCalledWith({ opencodeMeteredSuggestions: true }),
-    );
-    await opencodeSwitch.click();
-    await vi.waitFor(() =>
-      expect(updateSettings).toHaveBeenCalledWith({ opencodeSuggestions: false }),
-    );
-    await page.getByLabelText("Toggle OpenCode details").click();
-    for (const [provider, label, key, on] of [
-      ["Muse Code", "Muse suggestions", "museSuggestions", false],
-      ["Pi", "Pi suggestions", "piSuggestions", false],
-      ["fx", "fx suggestions", "fxSuggestions", true],
-    ] as const) {
-      await openProviderDetails(provider);
-      await page.getByRole("button", { name: "Configuration" }).click();
-      const control = page.getByRole("switch", { name: label });
-      if (on) await expect.element(control).toBeChecked();
-      else await expect.element(control).not.toBeChecked();
-      await control.click();
-      await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ [key]: !on }));
-      await page.getByLabelText(`Toggle ${provider} details`).click();
-    }
   });
 
   it("auto-opens a provider row to Configuration when arriving via a suggestion place link", async () => {

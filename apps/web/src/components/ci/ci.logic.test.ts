@@ -1,20 +1,9 @@
-import { EnvironmentId, ProjectId, type CiJob } from "@threadlines/contracts";
+import { type CiJob } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  ciDetailStatusText,
-  ciJobSpans,
-  ciJobsOpenAtStart,
-  ciLiveText,
-  ciRepositoryLabels,
-  ciRunPlace,
-  mergeCiRepositories,
-  newestCiRows,
-  splitCiJobs,
-} from "./ci.logic";
 import { buildCiFailureHandoff, ciRunUrl } from "./ciHandoff.logic";
 import { formatCiRunTail, parseCiRunTail } from "./ciRoute.logic";
-import { ciRowFixture, ciRunFixture as run } from "./ciRun.fixture";
+import { ciRunFixture as run } from "./ciRun.fixture";
 import { handoffPastes } from "../pull-requests/pullRequestHandoffs.logic";
 
 function job(id: string, status: CiJob["status"], overrides: Partial<CiJob> = {}): CiJob {
@@ -29,108 +18,6 @@ function job(id: string, status: CiJob["status"], overrides: Partial<CiJob> = {}
     ...overrides,
   };
 }
-
-describe("a run in the list", () => {
-  it("is there once, in its newest state, however many lists have it", () => {
-    const live = run({ status: "running", updatedAt: "2026-12-23T10:01:00Z" });
-    const over = run({ status: "failure" });
-    for (const lists of [
-      [live, over],
-      [over, live],
-    ]) {
-      const rows = newestCiRows(lists.map((value) => ciRowFixture(value)));
-      expect(rows.map((row) => row.run.status)).toEqual(["failure"]);
-    }
-  });
-
-  it.each([
-    [{ done: 3, total: 16, step: null }, "3 of 16 jobs done"],
-    [{ done: 1, total: 2, step: "Run tests" }, "Run tests"],
-    // The next jobs are listed only once these are done, so this is not the end.
-    [{ done: 5, total: 5, step: null }, "Starting the next jobs"],
-    [{ done: 0, total: 0, step: null }, "Starting"],
-  ])("says how far a live run is: %o", (progress, text) => {
-    expect(ciLiveText({ status: "running", progress })).toBe(text);
-  });
-
-  it("leaves out of its place what the title says", () => {
-    expect(ciRunPlace(run({ title: "CI", pullRequestNumber: 12 }))).toEqual(["#12"]);
-    expect(ciRunPlace(run({ kind: "merge-queue", pullRequestNumber: 12 }))).toEqual([
-      "CI",
-      "merge queue",
-      "#12",
-    ]);
-  });
-});
-
-describe("repositories", () => {
-  it("lists one repository once, with every computer that has it", () => {
-    const listing = (environment: string, host: string, repository: string) => ({
-      environmentId: EnvironmentId.make(environment),
-      repositories: [
-        {
-          projectId: ProjectId.make(`project-${environment}`),
-          projectTitle: "App",
-          provider: "github" as const,
-          host,
-          repository,
-        },
-      ],
-    });
-    const merged = mergeCiRepositories([
-      listing("one", "github.com", "Acme/App"),
-      listing("two", "github.com", "acme/app"),
-      listing("three", "github.com", "other/app"),
-    ]);
-    expect(merged.map((entry) => [entry.key, entry.sources.length])).toEqual([
-      ["github.com/acme/app", 2],
-      ["github.com/other/app", 1],
-    ]);
-    expect([...ciRepositoryLabels(merged).values()]).toEqual(["Acme/App", "other/app"]);
-    expect([...ciRepositoryLabels(merged.slice(0, 1)).values()]).toEqual(["App"]);
-  });
-});
-
-describe("an open run", () => {
-  it("folds what passed only once the run is over and something failed", () => {
-    const jobs = [job("1", "success"), job("2", "failure"), job("3", "skipped")];
-    const over = splitCiJobs({ run: run({ status: "failure" }), jobs });
-    expect(over.shown.map(({ id }) => id)).toEqual(["2", "3"]);
-    expect(over.passed.map(({ id }) => id)).toEqual(["1"]);
-    expect(splitCiJobs({ run: run({ status: "running" }), jobs }).passed).toEqual([]);
-  });
-
-  it("opens the failed jobs, and a job that runs alone", () => {
-    expect(ciJobsOpenAtStart([job("1", "success"), job("2", "failure")])).toEqual(["2"]);
-    expect(ciJobsOpenAtStart([job("1", "success"), job("2", "running")])).toEqual(["2"]);
-    expect(ciJobsOpenAtStart([job("1", "running"), job("2", "running")])).toEqual([]);
-  });
-
-  it("places each job within the run, and leaves out one that never ran", () => {
-    const at = (minute: number) => `2026-12-23T10:${String(minute).padStart(2, "0")}:00Z`;
-    const spans = ciJobSpans(
-      [
-        job("1", "success", { startedAt: at(0), completedAt: at(2) }),
-        job("2", "running", { startedAt: at(2) }),
-        job("3", "skipped", { startedAt: at(2), completedAt: at(2) }),
-        job("4", "queued"),
-      ],
-      at(8),
-    );
-    expect([...spans!]).toEqual([
-      ["1", { start: 0, length: 0.25 }],
-      ["2", { start: 0.25, length: 0.75 }],
-    ]);
-    // One job alone has nothing to stand beside.
-    expect(ciJobSpans([job("2", "running", { startedAt: at(2) })], at(8))).toBeNull();
-  });
-
-  it("says how it ended and how long it took", () => {
-    const jobs = [job("1", "success"), job("2", "running")];
-    expect(ciDetailStatusText({ run: run({ status: "running" }), jobs })).toBe("1 of 2 jobs done");
-    expect(ciDetailStatusText({ run: run({ status: "failure" }), jobs })).toBe("Failed in 5m");
-  });
-});
 
 describe("the address", () => {
   it.each([

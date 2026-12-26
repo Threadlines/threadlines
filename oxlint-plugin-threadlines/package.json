@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vp exec vp test run --config ../vite.config.ts --testTimeout=30000"
+    "test": "node ./node_modules/vite-plus/bin/vp test run --config ../vite.config.ts --testTimeout=30000"
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",

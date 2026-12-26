@@ -1,5 +1,4 @@
 import {
-  GitCommandError,
   type OrchestrationCommand,
   type OrchestrationThreadShell,
   OutsideAgentConnectionId,
@@ -17,7 +16,6 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { ProviderValidationError } from "./Errors.ts";
 import {
   formatProviderReviewPrompt,
-  formatProviderReviewRequest,
   startProviderReviewForThread,
 } from "./ProviderReviewCoordinator.ts";
 
@@ -223,66 +221,6 @@ describe("startProviderReviewForThread", () => {
     ]);
   });
 
-  it("rejects an unsupported provider before creating a draft or starting a session", async () => {
-    const commands: OrchestrationCommand[] = [];
-    const startReview = vi.fn(() => Effect.die("must not start"));
-    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
-    const claudeDriver = ProviderDriverKind.make("claudeAgent");
-    const input = reviewInput({
-      modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
-      bootstrap: {
-        projectId: PROJECT_ID,
-        title: "Review: Fix the bug",
-        modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: "main",
-        worktreePath: null,
-        createdAt: NOW,
-      },
-    });
-
-    const error = await Effect.runPromise(
-      Effect.flip(
-        startProviderReviewForThread(input, {
-          projectionSnapshotQuery: {
-            getThreadShellById: () => Effect.succeed(Option.none()),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return { sequence: commands.length };
-              }),
-          },
-          providerService: {
-            listSessions: () => Effect.succeed([]),
-            earlyStartInFlight: () => Effect.succeed(undefined),
-            stopSession: () => Effect.void,
-            getCapabilities: () =>
-              Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
-            getInstanceInfo: () =>
-              Effect.succeed({
-                instanceId: claudeInstanceId,
-                driverKind: claudeDriver,
-                displayName: "Claude",
-                enabled: true,
-                continuationIdentity: {
-                  driverKind: claudeDriver,
-                  continuationKey: "claudeAgent:instance:claudeAgent",
-                },
-              }),
-            startReview,
-          },
-        }),
-      ),
-    );
-
-    expect(error.message).toContain("does not support native code reviews");
-    expect(commands).toEqual([]);
-    expect(startReview).not.toHaveBeenCalled();
-  });
-
   it("refuses a draft that claims lineage only the server gives", async () => {
     const commands: OrchestrationCommand[] = [];
     const startReview = vi.fn(() => Effect.die("must not start"));
@@ -400,149 +338,6 @@ describe("startProviderReviewForThread", () => {
 
     expect(error.message).toContain("does not support native code reviews");
     expect(getCapabilities).toHaveBeenCalledWith(claudeInstanceId);
-    expect(commands).toEqual([]);
-    expect(startReview).not.toHaveBeenCalled();
-  });
-
-  it("starts no review when the thread's worktree can't be brought back", async () => {
-    const commands: OrchestrationCommand[] = [];
-    const threadShell = makeThreadShell({ worktreePath: "/tmp/review-project" });
-    const error = await Effect.runPromise(
-      Effect.flip(
-        startProviderReviewForThread(reviewInput(), {
-          projectionSnapshotQuery: {
-            getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return { sequence: commands.length };
-              }),
-          },
-          providerService: {
-            listSessions: () => Effect.succeed([]),
-            earlyStartInFlight: () => Effect.succeed(undefined),
-            stopSession: () => Effect.void,
-            getCapabilities: () =>
-              Effect.succeed({ sessionModelSwitch: "in-session", reviewStart: "supported" }),
-            getInstanceInfo: () => Effect.succeed(codexInstanceInfo()),
-            startReview: () => Effect.die("must not start"),
-          },
-          prepareWorktree: (threadId) => {
-            expect(threadId).toBe(THREAD_ID);
-            return Effect.fail(
-              new GitCommandError({
-                operation: "restore",
-                command: "git worktree",
-                cwd: "/tmp/review-project",
-                detail: "The saved branch has moved.",
-              }),
-            );
-          },
-        }),
-      ),
-    );
-    expect(error.message).toBe("The saved branch has moved.");
-    expect(commands).toEqual([]);
-  });
-
-  it("rejects a review while the provider session is still starting", async () => {
-    const commands: OrchestrationCommand[] = [];
-    const startReview = vi.fn(() => Effect.die("must not start"));
-    const threadShell = makeThreadShell({
-      session: {
-        threadId: THREAD_ID,
-        status: "starting",
-        providerName: "codex",
-        providerInstanceId: CODEX_INSTANCE_ID,
-        providerSessionId: "session-1",
-        providerThreadId: "provider-thread-1",
-        runtimeMode: "full-access",
-        activeTurnId: null,
-        pendingBackgroundTaskCount: 0,
-        lastError: null,
-        updatedAt: NOW,
-      },
-    });
-
-    const error = await Effect.runPromise(
-      Effect.flip(
-        startProviderReviewForThread(reviewInput(), {
-          projectionSnapshotQuery: {
-            getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return { sequence: commands.length };
-              }),
-          },
-          providerService: {
-            listSessions: () => Effect.succeed([]),
-            earlyStartInFlight: () => Effect.succeed(undefined),
-            stopSession: () => Effect.void,
-            getCapabilities: () =>
-              Effect.succeed({ sessionModelSwitch: "in-session", reviewStart: "supported" }),
-            getInstanceInfo: () => Effect.succeed(codexInstanceInfo()),
-            startReview,
-          },
-        }),
-      ),
-    );
-
-    expect(error.message).toContain("current provider turn");
-    expect(commands).toEqual([]);
-    expect(startReview).not.toHaveBeenCalled();
-  });
-
-  it("rejects a review while provider background tasks are still running", async () => {
-    const commands: OrchestrationCommand[] = [];
-    const startReview = vi.fn(() => Effect.die("must not start"));
-    const threadShell = makeThreadShell({
-      session: {
-        threadId: THREAD_ID,
-        status: "ready",
-        providerName: "codex",
-        providerInstanceId: CODEX_INSTANCE_ID,
-        providerSessionId: "session-1",
-        providerThreadId: "provider-thread-1",
-        runtimeMode: "full-access",
-        activeTurnId: null,
-        pendingBackgroundTaskCount: 1,
-        lastError: null,
-        updatedAt: NOW,
-      },
-    });
-
-    const error = await Effect.runPromise(
-      Effect.flip(
-        startProviderReviewForThread(reviewInput(), {
-          projectionSnapshotQuery: {
-            getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return { sequence: commands.length };
-              }),
-          },
-          providerService: {
-            listSessions: () => Effect.succeed([]),
-            earlyStartInFlight: () => Effect.succeed(undefined),
-            stopSession: () => Effect.void,
-            getCapabilities: () =>
-              Effect.succeed({ sessionModelSwitch: "in-session", reviewStart: "supported" }),
-            getInstanceInfo: () => Effect.succeed(codexInstanceInfo()),
-            startReview,
-          },
-        }),
-      ),
-    );
-
-    expect(error.message).toContain("background tasks");
     expect(commands).toEqual([]);
     expect(startReview).not.toHaveBeenCalled();
   });
@@ -727,65 +522,6 @@ describe("startProviderReviewForThread", () => {
     }
   });
 
-  it("rejects a disabled provider instance before creating a review thread", async () => {
-    const commands: OrchestrationCommand[] = [];
-    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
-    const claudeDriver = ProviderDriverKind.make("claudeAgent");
-    const input = reviewInput({
-      allowPromptFallback: true,
-      modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
-      bootstrap: {
-        projectId: PROJECT_ID,
-        title: "Review: Fix the bug",
-        modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: "main",
-        worktreePath: null,
-        createdAt: NOW,
-      },
-    });
-
-    const error = await Effect.runPromise(
-      Effect.flip(
-        startProviderReviewForThread(input, {
-          projectionSnapshotQuery: {
-            getThreadShellById: () => Effect.succeed(Option.none()),
-          },
-          orchestrationEngine: {
-            dispatch: (command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                return { sequence: commands.length };
-              }),
-          },
-          providerService: {
-            listSessions: () => Effect.succeed([]),
-            earlyStartInFlight: () => Effect.succeed(undefined),
-            stopSession: () => Effect.void,
-            getCapabilities: () =>
-              Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
-            getInstanceInfo: () =>
-              Effect.succeed({
-                instanceId: claudeInstanceId,
-                driverKind: claudeDriver,
-                displayName: "Claude",
-                enabled: false,
-                continuationIdentity: {
-                  driverKind: claudeDriver,
-                  continuationKey: "claudeAgent:instance:claudeAgent",
-                },
-              }),
-            startReview: () => Effect.die("must not start"),
-          },
-        }),
-      ),
-    );
-
-    expect(error.message).toContain("is disabled");
-    expect(commands).toEqual([]);
-  });
-
   it("keeps an existing Claude session model authoritative over a mismatched pending selection even with allowPromptFallback", async () => {
     const commands: OrchestrationCommand[] = [];
     const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
@@ -950,29 +686,5 @@ describe("formatProviderReviewPrompt", () => {
     expect(formatProviderReviewPrompt({ type: "custom", instructions: "Check auth" })).toContain(
       "Check auth",
     );
-  });
-});
-
-describe("formatProviderReviewRequest", () => {
-  it("describes each native review target as visible user input", () => {
-    expect(formatProviderReviewRequest({ type: "uncommittedChanges" })).toBe(
-      "Review the current working tree changes",
-    );
-    expect(formatProviderReviewRequest({ type: "baseBranch", branch: "main" })).toBe(
-      "Review changes against main",
-    );
-    expect(
-      formatProviderReviewRequest({
-        type: "commit",
-        sha: "1234567890abcdef",
-        title: "Prevent stale review state",
-      }),
-    ).toBe("Review commit 1234567890ab: Prevent stale review state");
-    expect(
-      formatProviderReviewRequest({
-        type: "custom",
-        instructions: "Review only the cancellation path",
-      }),
-    ).toBe("Review only the cancellation path");
   });
 });

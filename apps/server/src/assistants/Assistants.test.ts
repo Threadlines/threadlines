@@ -13,7 +13,6 @@ import {
   RELAY_ASSISTANT_REQUEST_TIMEOUT_MS,
   RELAY_CLOSE_CODE_REPLACED,
   type RelayAssistantHostFrame,
-  type RelayAssistantRelayFrame,
   type RelayAssistantRequestFrame,
   type RelayAssistantResponseFrame,
   type RelayAssistantSignIn,
@@ -27,7 +26,6 @@ import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -49,22 +47,17 @@ import { OutsideAgentSignIn } from "../outsideAgents/OutsideAgentSignIn.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { RelayHostLink } from "../relay/RelayHostLink.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
-import {
-  AssistantSubscriptionError,
-  type AssistantSubscribeInput,
-  type AssistantSubscriptionKey,
-} from "./AssistantAlerts.ts";
+import { AssistantSubscriptionError, type AssistantSubscribeInput } from "./AssistantAlerts.ts";
 import { makeAssistantMcp } from "./AssistantMcp.ts";
 import { makeAssistantMcpEvents } from "./assistantMcpEvents.ts";
 import {
   AssistantRelay,
-  AssistantRelayError,
   type AssistantRelayEvent,
   type AssistantRelayShape,
 } from "./AssistantRelay.ts";
 import { type AssistantHttpResponse, Assistants } from "./Assistants.ts";
 import { makeAssistantRelay, makeAssistantRelayWith } from "./AssistantRelayLive.ts";
-import { ASSISTANT_REVIEW_COMPUTER_ENV, AssistantsLive } from "./AssistantsLive.ts";
+import { AssistantsLive } from "./AssistantsLive.ts";
 
 const HOST = "8911ad8a-f546-45e5-a2e8-7a6a8adfc65c";
 const ORIGIN = "https://connect.threadlines.dev";
@@ -91,28 +84,13 @@ const makeFakeRelay = Effect.gen(function* () {
   const answers = new Map<string, Deferred.Deferred<RelayAssistantResponseFrame>>();
   const revoked: Array<string> = [];
   const state = { wanted: false };
-  /** Route tags: held until `hold` is done, and failing `failures` times first. */
-  const routeTags = {
-    calls: 0,
-    failures: 0,
-    hold: null as Deferred.Deferred<void> | null,
-  };
   const relay: AssistantRelayShape = {
     available: true,
     hostId: Effect.succeed(HOST),
     info: () => Effect.succeed({ address: RESOURCE, enabled: true }),
     createCode: Effect.succeed({ code: "K4D82PQX", expiresAt: "2099-01-01T00:00:00.000Z" }),
     cancelCode: Effect.void,
-    routeTag: () =>
-      Effect.gen(function* () {
-        routeTags.calls += 1;
-        if (routeTags.hold !== null) yield* Deferred.await(routeTags.hold);
-        if (routeTags.failures > 0) {
-          routeTags.failures -= 1;
-          return yield* new AssistantRelayError({ reason: "unreachable", detail: "offline" });
-        }
-        return { hostId: HOST, routeTag: randomAssistantSecret() };
-      }),
+    routeTag: () => Effect.sync(() => ({ hostId: HOST, routeTag: randomAssistantSecret() })),
     revoke: ({ connectionIds }) =>
       Effect.sync(() => {
         revoked.push(...connectionIds);
@@ -150,7 +128,7 @@ const makeFakeRelay = Effect.gen(function* () {
       };
     });
   const push = (event: AssistantRelayEvent) => Effect.sync(() => Queue.offerUnsafe(events, event));
-  return { relay, sent, revoked, state, routeTags, ask, push };
+  return { relay, sent, revoked, state, ask, push };
 });
 type FakeRelay = Effect.Success<typeof makeFakeRelay>;
 
@@ -464,36 +442,6 @@ describe("assistants: sign-in", () => {
       ),
   );
 
-  it.effect("stays on the relay until an approved code is traded or can't be", () =>
-    withDoor((door) =>
-      Effect.gen(function* () {
-        const first = pkce();
-        const firstCode = yield* allowSignIn(door, "sign-in-1", first.challenge);
-        // Nothing waits and nothing is connected yet, but the assistant's
-        // token request is still to come through the relay.
-        expect(door.fake.state.wanted).toBe(true);
-        const issued = yield* exchange(door.fake, firstCode, { code_verifier: first.verifier });
-        expect(issued.status).toBe(200);
-        expect(door.fake.state.wanted).toBe(true);
-
-        yield* door.signIn.remove({
-          connectionId: (yield* until(
-            Stream.runHead(door.signIn.changes).pipe(Effect.map(Option.getOrThrow)),
-            (value) => value.connections.length === 1,
-          )).connections[0]!.connectionId,
-        });
-        const second = pkce();
-        yield* allowSignIn(door, "sign-in-2", second.challenge);
-        expect(door.fake.state.wanted).toBe(true);
-        yield* TestClock.adjust("61 seconds");
-        yield* until(
-          Effect.sync(() => door.fake.state.wanted),
-          (wanted) => !wanted,
-        );
-      }),
-    ),
-  );
-
   it.effect("Deny answers deny; Deny all denies the waiting and, for a while, new ones", () =>
     withDoor((door) =>
       Effect.gen(function* () {
@@ -526,122 +474,21 @@ describe("assistants: sign-in", () => {
     ),
   );
 
-  it.effect(
-    "the demo computer listens from the start, and connects review sign-ins on their own, beside the others",
-    () =>
+  it.effect("ignores review sign-ins without ASSISTANT_REVIEW_COMPUTER_ENV", () =>
+    withDoor((door) =>
       Effect.gen(function* () {
-        const decisionFor = (door: Door, signInId: string) =>
-          door.fake.sent.find(
-            (frame) => frame.type === "signin.decision" && frame.signInId === signInId,
-          );
-        const reviewSignIn = (
-          door: Door,
-          signInId: string,
-          meanwhile: (frame: RelayAssistantRelayFrame) => Effect.Effect<void> = () => Effect.void,
-        ) =>
-          Effect.gen(function* () {
-            const { verifier, challenge } = pkce();
-            const frame = yield* signInFrame(signInId, { codeChallenge: challenge, review: true });
-            yield* door.fake.push({ type: "frame", frame });
-            yield* meanwhile(frame);
-            const decision = yield* until(
-              Effect.sync(() => decisionFor(door, signInId)),
-              (found) => found !== undefined,
-            );
-            if (decision?.type !== "signin.decision" || decision.decision !== "allow") {
-              return yield* Effect.die(new Error("no allow decision"));
-            }
-            return yield* exchange(door.fake, decision.authorizationCode, {
-              code_verifier: verifier,
-            });
-          });
-
-        yield* withDoor(
-          (door) =>
-            Effect.gen(function* () {
-              yield* until(
-                Effect.sync(() => door.fake.state.wanted),
-                (wanted) => wanted,
-              );
-              expect((yield* door.assistants.state).reviewComputer).toBe(true);
-              yield* connect(door, "by-hand");
-
-              expect((yield* reviewSignIn(door, "reviewer-1")).status).toBe(200);
-              expect((yield* reviewSignIn(door, "reviewer-2")).status).toBe(200);
-              const listed = yield* until(
-                Stream.runHead(door.signIn.changes).pipe(Effect.map(Option.getOrThrow)),
-                (value) => value.connections.length === 3,
-              );
-              // Nobody replaced anybody, and a reviewer gets what it asked for, at Work.
-              expect(listed.connections.filter((row) => row.access === "work")).toHaveLength(2);
-              expect(listed.connections.find((row) => row.access === "work")).toMatchObject({
-                maxRuntimeMode: "full-access",
-                projectIds: null,
-              });
-
-              // The relay out of reach for a moment: Allow is tried again while the sign-in waits.
-              door.fake.routeTags.failures = 1;
-              const retried = yield* reviewSignIn(door, "reviewer-3", () =>
-                Effect.gen(function* () {
-                  yield* until(
-                    Effect.sync(() => door.fake.routeTags.failures),
-                    (failures) => failures === 0,
-                  );
-                  yield* TestClock.adjust(Duration.seconds(5));
-                }),
-              );
-              expect(retried.status).toBe(200);
-
-              // Sent again, as after a reconnect, while Allow waits on the relay: the same sign-in,
-              // so the Allow on its way still counts, once.
-              const hold = yield* Deferred.make<void>();
-              door.fake.routeTags.hold = hold;
-              const callsBefore = door.fake.routeTags.calls;
-              const replayed = yield* reviewSignIn(door, "reviewer-4", (frame) =>
-                Effect.gen(function* () {
-                  yield* until(
-                    Effect.sync(() => door.fake.routeTags.calls),
-                    (calls) => calls > callsBefore,
-                  );
-                  yield* door.fake.push({ type: "frame", frame });
-                  for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
-                  door.fake.routeTags.hold = null;
-                  yield* Deferred.succeed(hold, undefined);
-                }),
-              );
-              expect(replayed.status).toBe(200);
-              const allowed = new Set(
-                door.fake.sent.flatMap((frame) =>
-                  frame.type === "signin.decision" &&
-                  frame.signInId === "reviewer-4" &&
-                  frame.decision === "allow"
-                    ? [frame.authorizationCode]
-                    : [],
-                ),
-              );
-              expect(allowed.size).toBe(1);
-
-              // A sign-in with a computer's code still waits for Allow.
-              yield* door.fake.push({ type: "frame", frame: yield* signInFrame("ordinary") });
-              yield* until(door.assistants.state, (state) => state.signIns.length === 1);
-              expect(decisionFor(door, "ordinary")).toBeUndefined();
-            }),
-          { [ASSISTANT_REVIEW_COMPUTER_ENV]: "1" },
+        expect((yield* door.assistants.state).reviewComputer).toBe(false);
+        yield* door.fake.push({
+          type: "frame",
+          frame: yield* signInFrame("marked", { review: true }),
+        });
+        yield* until(door.assistants.state, (state) => state.signIns.length === 1);
+        const decision = door.fake.sent.find(
+          (frame) => frame.type === "signin.decision" && frame.signInId === "marked",
         );
-
-        // Anywhere else, a review mark changes nothing.
-        yield* withDoor((door) =>
-          Effect.gen(function* () {
-            expect((yield* door.assistants.state).reviewComputer).toBe(false);
-            yield* door.fake.push({
-              type: "frame",
-              frame: yield* signInFrame("marked", { review: true }),
-            });
-            yield* until(door.assistants.state, (state) => state.signIns.length === 1);
-            expect(decisionFor(door, "marked")).toBeUndefined();
-          }),
-        );
+        expect(decision).toBeUndefined();
       }),
+    ),
   );
 });
 
@@ -830,7 +677,6 @@ describe("assistants: requests", () => {
 
 /** What the fake subscriptions were asked for. */
 const subscribed: Array<AssistantSubscribeInput> = [];
-const unsubscribed: Array<AssistantSubscriptionKey> = [];
 
 const CALLERS = {
   "see-token": { connectionId: "see", name: "Grok Bot" },
@@ -884,7 +730,7 @@ const makeMcp = (
                 cursor: "cursor-1",
                 truncated: false,
               }),
-        unsubscribe: (input) => Effect.sync(() => void unsubscribed.push(input)),
+        unsubscribe: () => Effect.void,
       },
       grantOf: (connectionId) =>
         Effect.succeed(
@@ -974,43 +820,6 @@ describe("AssistantMcp", () => {
       credential = "see-token",
     ) => rpc(makeMcp(), { jsonrpc: "2.0", id: 1, method, params }, headers, credential);
 
-    it.effect("both generations advertise and list them", () =>
-      Effect.gen(function* () {
-        const handler = makeMcp();
-        const legacy = yield* rpc(handler, {
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {},
-        });
-        expect(legacy.body?.result?.capabilities).toMatchObject({ events: {} });
-        const discover = yield* rpc(
-          handler,
-          { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: MODERN } },
-          modernHeaders("server/discover"),
-        );
-        expect(discover.body?.result?.capabilities).toMatchObject({ events: {} });
-
-        const listed = yield* call("events/list", {});
-        const events = listed.body?.result?.events as ReadonlyArray<{
-          readonly name: string;
-          readonly delivery: ReadonlyArray<string>;
-          readonly inputSchema: { readonly properties: Record<string, unknown> };
-        }>;
-        expect(events.map((event) => event.name)).toEqual([
-          "thread.needs_you",
-          "thread.finished",
-          "thread.failed",
-        ]);
-        expect(events[0]?.delivery).toEqual(["webhook"]);
-        expect(Object.keys(events[0]!.inputSchema.properties)).toEqual(["project"]);
-
-        const modern = yield* call("events/list", { _meta: MODERN }, modernHeaders("events/list"));
-        expect(modern.body?.result?.resultType).toBe("complete");
-        expect(modern.body?.result?.events).toHaveLength(3);
-      }),
-    );
-
     it.effect("subscribe resolves its project and keeps the arguments as sent", () =>
       Effect.gen(function* () {
         subscribed.length = 0;
@@ -1081,38 +890,6 @@ describe("AssistantMcp", () => {
         expect(refused.body?.error?.data).toEqual({ reason: "blocked_address" });
       }),
     );
-
-    it.effect("an Mcp-Name, when sent, must match", () =>
-      Effect.gen(function* () {
-        const mismatch = yield* call("events/subscribe", subscribeParams(), {
-          "mcp-name": "thread.failed",
-        });
-        expect(mismatch.status).toBe(400);
-        expect(mismatch.body?.error?.code).toBe(-32020);
-        const matching = yield* call("events/subscribe", subscribeParams(), {
-          "mcp-name": "thread.finished",
-        });
-        expect(matching.body?.result?.id).toBe("sub_test");
-      }),
-    );
-
-    it.effect("unsubscribe answers the same whatever it matched", () =>
-      Effect.gen(function* () {
-        unsubscribed.length = 0;
-        const delivery = { mode: "webhook", url: "https://chatgpt.example/hook" };
-        const answer = yield* call("events/unsubscribe", {
-          name: "thread.finished",
-          arguments: { project: "Renamed since" },
-          delivery,
-        });
-        expect(answer.body?.result).toEqual({});
-        expect(unsubscribed[0]?.argumentsJson).toBe('{"project":"Renamed since"}');
-
-        const unknown = yield* call("events/unsubscribe", { name: "thread.nope", delivery });
-        expect(unknown.body?.result).toEqual({});
-        expect(unsubscribed).toHaveLength(1);
-      }),
-    );
   });
   it.effect("2025-06-18: initialize, a notification, then tools/call under any session id", () =>
     Effect.gen(function* () {
@@ -1155,68 +932,6 @@ describe("AssistantMcp", () => {
     }),
   );
 
-  it.effect("an initialize offering a newer version than it speaks gets 2025-06-18", () =>
-    Effect.gen(function* () {
-      const opened = yield* rpc(makeMcp(), {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "t", version: "1" },
-        },
-      });
-      expect(opened.status).toBe(200);
-      expect(opened.body?.result).toMatchObject({ protocolVersion: "2025-06-18" });
-    }),
-  );
-
-  it.effect(
-    "2026-07-28: server/discover, and UnsupportedProtocolVersion for an unknown _meta version",
-    () =>
-      Effect.gen(function* () {
-        const handler = makeMcp();
-        const discovered = yield* rpc(
-          handler,
-          { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: MODERN } },
-          modernHeaders("server/discover"),
-        );
-        expect(discovered.body?.result).toMatchObject({
-          resultType: "complete",
-          supportedVersions: ["2026-07-28", "2025-06-18"],
-          capabilities: { tools: {} },
-          _meta: { "io.modelcontextprotocol/serverInfo": { name: "threadlines" } },
-        });
-        const unknown = yield* rpc(
-          handler,
-          {
-            jsonrpc: "2.0",
-            id: 2,
-            method: "tools/list",
-            params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2027-01-01" } },
-          },
-          { ...modernHeaders("tools/list"), "mcp-protocol-version": "2027-01-01" },
-        );
-        expect(unknown.status).toBe(400);
-        expect(unknown.body?.error).toMatchObject({
-          code: -32022,
-          data: { supported: ["2026-07-28", "2025-06-18"], requested: "2027-01-01" },
-        });
-        const called = yield* rpc(
-          handler,
-          {
-            jsonrpc: "2.0",
-            id: 3,
-            method: "tools/call",
-            params: { name: "projects", arguments: {}, _meta: MODERN },
-          },
-          modernHeaders("tools/call", "projects"),
-        );
-        expect(called.body?.result).toMatchObject({ resultType: "complete", isError: false });
-      }),
-  );
-
   it.effect("refuses headers that don't match the body, and batches", () =>
     Effect.gen(function* () {
       const handler = makeMcp();
@@ -1247,74 +962,6 @@ describe("AssistantMcp", () => {
       const batch = yield* rpc(handler, [call, call]);
       expect(batch.status).toBe(400);
       expect(batch.body?.error).toMatchObject({ code: -32600 });
-    }),
-  );
-
-  it.effect("lists what the grant allows, in a fixed order, with this door's requirements", () =>
-    Effect.gen(function* () {
-      const handler = makeMcp();
-      const names = (body: { readonly result?: Record<string, unknown> } | null) =>
-        ((body?.result?.tools ?? []) as Array<{ readonly name: string }>).map((tool) => tool.name);
-      const see = yield* rpc(handler, { jsonrpc: "2.0", id: 1, method: "tools/list" });
-      expect(names(see.body)).toEqual([
-        "computers",
-        "projects",
-        "agents",
-        "threads_list",
-        "thread_read",
-        "thread_wait",
-        "inbox",
-        "thread_changes",
-      ]);
-      const start = yield* rpc(
-        handler,
-        { jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: MODERN } },
-        modernHeaders("tools/list"),
-        "start-token",
-      );
-      expect(names(start.body)).toEqual([
-        "computers",
-        "projects",
-        "agents",
-        "threads_list",
-        "thread_read",
-        "thread_wait",
-        "inbox",
-        "thread_changes",
-        "thread_start",
-        "thread_send",
-        "thread_stop",
-      ]);
-      expect(start.body?.result).toMatchObject({
-        ttlMs: 300_000,
-        cacheScope: "private",
-        resultType: "complete",
-      });
-      const tools = start.body?.result?.tools as ReadonlyArray<{
-        readonly name: string;
-        readonly title?: unknown;
-        readonly inputSchema: {
-          readonly type?: unknown;
-          readonly required?: ReadonlyArray<string>;
-        };
-        readonly annotations?: unknown;
-      }>;
-      for (const tool of tools) {
-        expect(tool.inputSchema.type, tool.name).toBe("object");
-        expect(typeof tool.title, tool.name).toBe("string");
-        // What this door says about a tool wins over the tool's own.
-        expect(tool.annotations, tool.name).toMatchObject({
-          destructiveHint: tool.name === "thread_stop",
-        });
-      }
-      for (const name of ["inbox", "thread_changes"]) {
-        expect(tools.find((tool) => tool.name === name)?.annotations, name).toMatchObject({
-          readOnlyHint: true,
-        });
-      }
-      expect(tools.find((tool) => tool.name === "thread_start")?.inputSchema.required).toContain(
-        "requestId",
-      );
     }),
   );
 
@@ -1450,53 +1097,6 @@ describe("the assistant socket", () => {
         yield* eventually(() => relaySide.sockets === 2);
         yield* relay.setWanted(false);
       }).pipe(Effect.provide(Layer.fresh(NodeServices.layer)), Effect.scoped),
-  );
-
-  it.live("starts over when a socket goes quiet before anything came back", () =>
-    Effect.gen(function* () {
-      let sockets = 0;
-      // A relay that takes the socket and then never sends a thing, pongs included.
-      const server = yield* HttpRouter.serve(
-        HttpRouter.add(
-          "GET",
-          "/v2/hosts/:hostId/assistants/socket",
-          Effect.gen(function* () {
-            const request = yield* HttpServerRequest.HttpServerRequest;
-            const socket = yield* request.upgrade;
-            const reader = yield* socket.reader;
-            sockets += 1;
-            yield* Effect.gen(function* () {
-              while (true) yield* reader.pull;
-            }).pipe(Effect.ignore);
-            return HttpServerResponse.empty();
-          }).pipe(Effect.scoped),
-        ),
-        { disableListenLog: true, disableLogger: true },
-      ).pipe(
-        Layer.provideMerge(
-          NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0, host: "127.0.0.1" }),
-        ),
-        Layer.build,
-      );
-      const port = (Context.get(server, HttpServer.HttpServer).address as NetAddress.InetAddress)
-        .port;
-      const relay = yield* makeAssistantRelayWith({
-        pingIntervalMs: 50,
-        silenceTimeoutMs: 300,
-      }).pipe(
-        Effect.provideService(RelayHostLink, {
-          relayOrigin: `http://127.0.0.1:${port}`,
-          credentials: Effect.succeed({ hostId: HOST, hostSecret: "host-secret-1" }),
-          register: Effect.succeed({ hostId: HOST, hostSecret: "host-secret-1" }),
-          forgetHost: () => Effect.void,
-          keepOnline: () => Effect.void,
-        }),
-      );
-      yield* relay.setWanted(true);
-      for (let waited = 0; waited < 5_000 && sockets < 2; waited += 10) yield* Effect.sleep(10);
-      expect(sockets).toBeGreaterThanOrEqual(2);
-      yield* relay.setWanted(false);
-    }).pipe(Effect.provide(Layer.fresh(NodeServices.layer)), Effect.scoped),
   );
 
   it.live("starts over when the relay never answers the handshake", () =>

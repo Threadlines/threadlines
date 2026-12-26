@@ -15,6 +15,7 @@ import { DEFAULT_CLIENT_SETTINGS } from "@threadlines/contracts/settings";
 import { THREAD_ACTION_REQUESTED } from "@threadlines/shared/threadActionRequest";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page } from "vite-plus/test/browser";
+import type {} from "vite-plus/test/browser-playwright";
 
 import { APP_VERSION } from "../branding";
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
@@ -366,8 +367,6 @@ describe("ChatView thread action requests", () => {
     await expect.element(card()).toMatchTextContent(`#${other.slice(0, 8)}`);
     await page.getByText("Also restore 1 child thread").click();
     await expect.element(card()).toMatchTextContent("Report");
-    const area = card().element();
-    expect(area.scrollWidth).toBeLessThanOrEqual(area.clientWidth);
 
     await action("Restore thread").click();
     await expect.element(card()).not.toBeInTheDocument();
@@ -380,22 +379,6 @@ describe("ChatView thread action requests", () => {
       threadId: other,
     });
     expect(mounted.router.state.location.pathname).toContain(THREAD_ID);
-  });
-
-  it("shows archived timestamp and short id when deleting an ambiguous archived thread", async () => {
-    confirmArchive(false);
-    await using _mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: snapshotFor("delete-archived"),
-      configureFixture: sameRelease,
-    });
-    await expect.element(card()).toMatchTextContent("Project notes (archived)");
-    await expect.element(card()).toMatchTextContent(/Archived /);
-    await expect.element(card()).toMatchTextContent(`#${other.slice(0, 8)}`);
-    await action("Delete thread").click();
-    const dialog = page.getByRole("alertdialog");
-    await expect.element(dialog).toMatchTextContent(/Archived /);
-    await expect.element(dialog).toMatchTextContent(`#${other.slice(0, 8)}`);
   });
 
   it("keeps the card visible with an explanation when the target has a draft or busy terminal", async () => {

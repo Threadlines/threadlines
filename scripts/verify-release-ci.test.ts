@@ -208,6 +208,10 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
         strategy: { matrix: { suite: string[] } };
         steps: Step[];
       };
+      quality: { name: string };
+      source_checks: { name: string; strategy: { matrix: { include: { name: string }[] } } };
+      unit_test: { name: string };
+      release_smoke: { name: string };
       server_test: ShardJob;
       browser: ShardJob;
       quality_gate: { needs: string[] };
@@ -215,8 +219,13 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     };
   };
   assert.equal(jobs.windows_test["runs-on"], "windows-latest");
-  assert.include(jobs.quality_gate.needs, "windows_test");
-  assert.include(jobs.quality_gate.needs, "server_test");
+  assert.includeMembers(jobs.quality_gate.needs, [
+    "quality",
+    "source_checks",
+    "unit_test",
+    "windows_test",
+    "server_test",
+  ]);
   assert.include(jobs.browser_gate.needs, "browser");
 
   // Releases and reused PR results look jobs up by name, so the required names
@@ -229,14 +238,17 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
         .replace("${{ matrix.shard }}", String(shard))
         .replace("${{ strategy.job-total }}", String(matrix.shard.length)),
     );
-  assert.sameMembers(
-    DEFAULT_REQUIRED_CHECKS.filter((name) => /^(?:Windows|Server|Browser) Test/.test(name)),
-    [
-      ...suite.map((name) => jobs.windows_test.name.replace("${{ matrix.suite }}", name)),
-      ...shardNames(jobs.server_test),
-      ...shardNames(jobs.browser),
-    ],
-  );
+  assert.sameMembers(DEFAULT_REQUIRED_CHECKS, [
+    jobs.quality.name,
+    ...jobs.source_checks.strategy.matrix.include.map(({ name }) =>
+      jobs.source_checks.name.replace("${{ matrix.name }}", name),
+    ),
+    jobs.unit_test.name,
+    jobs.release_smoke.name,
+    ...suite.map((name) => jobs.windows_test.name.replace("${{ matrix.suite }}", name)),
+    ...shardNames(jobs.server_test),
+    ...shardNames(jobs.browser),
+  ]);
 
   const { steps } = jobs.windows_test;
   const setup = steps.findIndex((step) => step.uses === "./.github/actions/setup-vp");

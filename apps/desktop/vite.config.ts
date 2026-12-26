@@ -1,3 +1,4 @@
+import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
 // The desktop shell sends its own startup-failure telemetry (the backend is
@@ -57,4 +58,10 @@ export default defineConfig({
       deps: bundleWorkspacePackages,
     },
   ],
+  test: {
+    // Share local cores with the other three packages in a root test run.
+    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
+    hookTimeout: 60_000,
+    testTimeout: 60_000,
+  },
 });

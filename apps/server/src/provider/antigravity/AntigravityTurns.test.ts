@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-
 import { it } from "@effect/vitest";
 import {
   ApprovalRequestId,
@@ -12,13 +10,14 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { describe, expect } from "vite-plus/test";
+
 import {
-  startAgy,
   completedTurns,
   replyTo,
+  startAgy,
   subagentStatuses,
   testServices,
-} from "./AntigravityTurnFixtures.ts";
+} from "./AntigravityTurns.test-harness.ts";
 
 describe("Antigravity turns", () => {
   it.live(

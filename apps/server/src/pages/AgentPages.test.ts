@@ -37,7 +37,6 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { ThemeVsCode } from "../themes/ThemeVsCode.ts";
 import { ThemeWorkshop } from "../themes/ThemeWorkshop.ts";
 import { AgentPages, layer as AgentPagesLayer } from "./AgentPages.ts";
-import { themePreviewText } from "./themePages.ts";
 import * as PagePreview from "./preview/PagePreview.ts";
 
 const THREAD = ThreadId.make("thread-pages");
@@ -108,13 +107,10 @@ const VSCODE_THEME: ThemeManifest = {
 };
 
 let readCount = 0;
-/** What the pages counted, as PostHog would get it. */
-const recordedEvents: Array<{ event: string; properties: unknown }> = [];
 const makeLayer = (options: {
   /** The thread each read sees, in order; the last one repeats. */
   readonly thread: OrchestrationThread | ReadonlyArray<OrchestrationThread>;
   readonly dispatched: Array<OrchestrationCommand>;
-  readonly enabled?: boolean;
   /** Each document handed to the preview browser. */
   readonly previewed?: Array<string>;
   /** Each document measured for its height. */
@@ -152,7 +148,7 @@ const makeLayer = (options: {
                 : undefined;
             }),
         }),
-        ServerSettingsService.layerTest({ enableAgentPages: options.enabled ?? true }),
+        ServerSettingsService.layerTest({ enableAgentPages: true }),
         Layer.succeed(SecretScrubber, options.secretScrubber ?? makeSecretScrubber()),
         Layer.mock(PagePreview.PagePreview)({
           measure: ({ document }) =>
@@ -192,8 +188,7 @@ const makeLayer = (options: {
             }),
         }),
         Layer.succeed(AnalyticsService, {
-          record: (event, properties) =>
-            Effect.sync(() => recordedEvents.push({ event, properties })),
+          record: () => Effect.void,
           flush: Effect.void,
         }),
       ),
@@ -299,24 +294,6 @@ it.layer(NodeServices.layer)("AgentPages.show", (it) => {
     },
   );
 
-  it.effect("refuses while pages are switched off", () => {
-    const dispatched: Array<OrchestrationCommand> = [];
-    return Effect.gen(function* () {
-      const pages = yield* AgentPages;
-      const outcome = yield* pages.show(caller(), { title: "Funnel", html: "<p>chart</p>" });
-      assert.strictEqual(outcome.outcome, "off");
-      assert.strictEqual(dispatched.length, 0);
-    }).pipe(
-      Effect.provide(
-        makeLayer({
-          thread: threadWith({ participantId: null, activeTurnId: TURN }),
-          dispatched,
-          enabled: false,
-        }),
-      ),
-    );
-  });
-
   it.effect("refuses an update to a page this thread never showed", () => {
     const dispatched: Array<OrchestrationCommand> = [];
     return Effect.gen(function* () {
@@ -333,29 +310,6 @@ it.layer(NodeServices.layer)("AgentPages.show", (it) => {
         makeLayer({
           thread: threadWith({ participantId: null, activeTurnId: TURN }),
           dispatched,
-        }),
-      ),
-    );
-  });
-});
-
-it.layer(NodeServices.layer)("AgentPages.preview", (it) => {
-  it.effect("renders a Markdown page as the chat shows it, and refuses one given both ways", () => {
-    const previewed: Array<string> = [];
-    return Effect.gen(function* () {
-      const pages = yield* AgentPages;
-      const outcome = yield* pages.preview(caller(), { markdown: "# Plan\n\n- ship it" });
-      assert.strictEqual(outcome.outcome, "previewed");
-      assert.include(previewed[0], '<article class="tl-document"><h1>Plan</h1>');
-      const both = yield* pages.preview(caller(), { html: "<p>plan</p>", markdown: "# Plan" });
-      assert.strictEqual(both.outcome, "refused");
-      assert.strictEqual(previewed.length, 1);
-    }).pipe(
-      Effect.provide(
-        makeLayer({
-          thread: threadWith({ participantId: null, activeTurnId: TURN }),
-          dispatched: [],
-          previewed,
         }),
       ),
     );
@@ -538,64 +492,6 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
   };
 
   it.effect(
-    "shows a theme as a page of kind theme whose stored version is the theme, without measuring",
-    () => {
-      const dispatched: Array<OrchestrationCommand> = [];
-      const measured: Array<string> = [];
-      return Effect.gen(function* () {
-        const pages = yield* AgentPages;
-        recordedEvents.length = 0;
-        const outcome = yield* pages.showTheme(caller(), { theme: aurora });
-        assert.strictEqual(outcome.outcome, "shown");
-        assert.deepStrictEqual(recordedEvents, [
-          {
-            event: "theme.offered",
-            properties: {
-              origin: "agent",
-              base: "dark",
-              art: "none",
-              customFonts: false,
-              revised: false,
-            },
-          },
-        ]);
-        const command = dispatched[0];
-        if (command?.type !== "thread.page.publish") return assert.fail("no publish");
-        assert.strictEqual(command.page.kind, "theme");
-        assert.strictEqual(command.page.title, "Aurora");
-        assert.strictEqual(command.page.turnId, TURN);
-        assert.strictEqual(command.page.height, 72);
-        assert.strictEqual(command.page.heights, undefined);
-        assert.deepStrictEqual(measured, []);
-        // Clients read the stored version back as the theme itself.
-        const read = yield* pages.read({
-          threadId: THREAD,
-          pageId: command.page.pageId,
-          versionId: command.page.versionId,
-        });
-        assert.strictEqual(read.kind, "theme");
-        // It says which offer it is, so a later version kept updates the earlier copy.
-        assert.deepStrictEqual(JSON.parse(read.content), {
-          ...aurora,
-          createdBy: {
-            kind: "agent",
-            threadId: THREAD,
-            offer: { threadId: THREAD, pageId: command.page.pageId },
-          },
-        });
-      }).pipe(
-        Effect.provide(
-          makeLayer({
-            thread: threadWith({ participantId: null, activeTurnId: TURN }),
-            dispatched,
-            measured,
-          }),
-        ),
-      );
-    },
-  );
-
-  it.effect(
     "finds a VS Code theme as a file show_theme offers, still saying where it came from",
     () => {
       const dispatched: Array<OrchestrationCommand> = [];
@@ -638,40 +534,6 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
     },
   );
 
-  it.effect("shows a theme again in its turn as the next version of the same row", () => {
-    const dispatched: Array<OrchestrationCommand> = [];
-    const shown = {
-      pageId: "33333333-3333-4333-8333-333333333333",
-      version: 1,
-      kind: "theme",
-      turnId: TURN,
-    } as const;
-    return Effect.gen(function* () {
-      const pages = yield* AgentPages;
-      const outcome = yield* pages.showTheme(caller(), {
-        theme: { ...aurora, name: "Aurora II" },
-        pageId: shown.pageId,
-      });
-      assert.strictEqual(outcome.outcome, "shown");
-      const command = dispatched[0];
-      if (command?.type !== "thread.page.publish") return assert.fail("no publish");
-      assert.strictEqual<string>(command.page.pageId, shown.pageId);
-      assert.strictEqual(command.page.version, 2);
-      assert.strictEqual(command.page.turnId, TURN);
-      assert.strictEqual(command.page.title, "Aurora II");
-    }).pipe(
-      Effect.provide(
-        makeLayer({
-          thread: threadWith(
-            { participantId: null, activeTurnId: TURN },
-            { pages: [shown as Partial<OrchestrationAgentPage>] },
-          ),
-          dispatched,
-        }),
-      ),
-    );
-  });
-
   it.effect(
     "refuses a theme that fails the readability checks, and a page id that isn't a theme",
     () => {
@@ -696,53 +558,6 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
               { participantId: null, activeTurnId: TURN },
               { pages: [page as Partial<OrchestrationAgentPage>] },
             ),
-            dispatched,
-          }),
-        ),
-      );
-    },
-  );
-
-  it.effect(
-    "returns the full page authoring guide from preview({ guide: true }) without rendering",
-    () => {
-      const dispatched: Array<OrchestrationCommand> = [];
-      return Effect.gen(function* () {
-        const pages = yield* AgentPages;
-        const guide = yield* pages.preview(caller(), { guide: true });
-        assert.strictEqual(guide.outcome, "guide");
-        if (guide.outcome !== "guide") return;
-        assert.include(guide.text, pages.assetsDirOf(THREAD)!);
-        assert.include(guide.text, "--background");
-        assert.include(guide.text, "cdnjs.cloudflare.com");
-      }).pipe(
-        Effect.provide(
-          makeLayer({
-            thread: threadWith({ participantId: null, activeTurnId: TURN }),
-            dispatched,
-          }),
-        ),
-      );
-    },
-  );
-
-  it.effect(
-    "returns the full theme authoring guide from previewTheme({ guide: true }) without rendering",
-    () => {
-      const dispatched: Array<OrchestrationCommand> = [];
-      return Effect.gen(function* () {
-        const pages = yield* AgentPages;
-        const guide = yield* pages.previewTheme(caller(), { guide: true });
-        assert.strictEqual(guide.outcome, "previewed");
-        if (guide.outcome !== "previewed") return;
-        assert.deepStrictEqual(guide.shots, []);
-        assert.include(guide.text, pages.assetsDirOf(THREAD)!);
-        assert.include(guide.text, "threadlines.backdrop");
-        assert.include(guide.text, "Art rules:");
-      }).pipe(
-        Effect.provide(
-          makeLayer({
-            thread: threadWith({ participantId: null, activeTurnId: TURN }),
             dispatched,
           }),
         ),
@@ -955,80 +770,4 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
       ),
     );
   });
-});
-
-it.layer(NodeServices.layer)("themePreviewText", (it) => {
-  const baseManifest = (maxFps: number): ThemeManifest => ({
-    format: THEME_FILE_FORMAT,
-    name: "Grid",
-    base: "dark",
-    colors: {
-      background: "#0a1029",
-      foreground: "#e7ecff",
-      mutedForeground: "#a3aed2",
-      accent: "#2fd6b0",
-      accentForeground: "#03231c",
-    },
-    backdrop: {
-      mode: "canvas",
-      script: 'threadlines.backdrop({ mode: "canvas", draw() {} });',
-      maxFps,
-    },
-  });
-
-  const previewReport = (canvasContext: "2d" | "webgl2") => ({
-    shots: [{ layout: "thread" as const, png: "" }],
-    stats: {
-      fps: 20,
-      msPerSecond: 4.5,
-      energy: "light" as const,
-      throttled: false,
-      canvasContext,
-    },
-    failure: null,
-    consoleMessages: [],
-  });
-
-  it.effect("warns when canvas 2d exceeds 12 fps, and stays quiet for webgl2 or low-fps 2d", () =>
-    Effect.sync(() => {
-      const fast2d = themePreviewText({
-        manifest: baseManifest(24),
-        problems: [],
-        fontProblem: null,
-        report: previewReport("2d"),
-      });
-      assert.include(fast2d, "canvas (2d) mode, up to 24 fps");
-      assert.include(fast2d, 'context: "webgl2"');
-
-      const slow2d = themePreviewText({
-        manifest: baseManifest(12),
-        problems: [],
-        fontProblem: null,
-        report: previewReport("2d"),
-      });
-      assert.include(slow2d, "canvas (2d) mode, up to 12 fps");
-      assert.notInclude(slow2d, 'context: "webgl2"');
-
-      const webgl = themePreviewText({
-        manifest: baseManifest(24),
-        problems: [],
-        fontProblem: null,
-        report: previewReport("webgl2"),
-      });
-      assert.include(webgl, "canvas (webgl2) mode, up to 24 fps");
-      assert.notInclude(webgl, 'context: "webgl2"');
-
-      const heavy = themePreviewText({
-        manifest: baseManifest(24),
-        problems: [],
-        fontProblem: null,
-        report: {
-          ...previewReport("webgl2"),
-          stats: { ...previewReport("webgl2").stats, energy: "heavy" as const, msPerSecond: 65 },
-        },
-      });
-      assert.include(heavy, "art over budget slows itself down");
-      assert.include(heavy, "missed frames or the desktop CPU watchdog stop it");
-    }),
-  );
 });

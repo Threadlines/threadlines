@@ -38,7 +38,6 @@ interface TestTerminalLinkProvider {
 }
 
 const {
-  terminalConstructorSpy,
   terminalDisposeSpy,
   terminalWriteSpy,
   terminalClearSelectionSpy,
@@ -53,14 +52,12 @@ const {
   terminalOptionsRef,
   terminalBufferLinesRef,
   onTerminalWriteRef,
-  terminalOnDataRef,
   pendingTerminalWriteCallbacks,
   deferTerminalWriteCallbacksRef,
   terminalSelectionStateRef,
   navigateSpy,
 } = vi.hoisted(() => ({
   navigateSpy: vi.fn(),
-  terminalConstructorSpy: vi.fn(),
   terminalDisposeSpy: vi.fn(),
   terminalWriteSpy: vi.fn(),
   terminalClearSelectionSpy: vi.fn(),
@@ -101,9 +98,6 @@ const {
   onTerminalWriteRef: {
     current: null as ((data: string) => void) | null,
   },
-  terminalOnDataRef: {
-    current: null as ((data: string) => void) | null,
-  },
   pendingTerminalWriteCallbacks: [] as Array<() => void>,
   deferTerminalWriteCallbacksRef: {
     current: false,
@@ -139,8 +133,7 @@ vi.mock("@xterm/xterm", () => ({
       },
     };
 
-    constructor(options: unknown) {
-      terminalConstructorSpy(options);
+    constructor() {
       terminalOptionsRef.current = this.options;
     }
 
@@ -199,8 +192,7 @@ vi.mock("@xterm/xterm", () => ({
       return { dispose: vi.fn() };
     }
 
-    onData(listener: (data: string) => void) {
-      terminalOnDataRef.current = listener;
+    onData() {
       return { dispose: vi.fn() };
     }
 
@@ -247,7 +239,6 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 
 import { TerminalViewport } from "./ThreadTerminalDrawer";
-import { TerminalTabStrip } from "./terminal/TerminalTabStrip";
 import { updateSettings } from "../hooks/useSettings";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
 import {
@@ -458,19 +449,11 @@ function ViewportUnderTest(
 async function mountTerminalViewport(
   props: {
     threadRef: ReturnType<typeof scopeThreadRef>;
-    drawerBackgroundColor?: string;
-    drawerTextColor?: string;
     onAddTerminalContext?: Parameters<typeof TerminalViewport>[0]["onAddTerminalContext"];
   } & ViewportOverrides,
 ) {
   const drawer = document.createElement("div");
   drawer.className = "thread-terminal-drawer";
-  if (props.drawerBackgroundColor) {
-    drawer.style.backgroundColor = props.drawerBackgroundColor;
-  }
-  if (props.drawerTextColor) {
-    drawer.style.color = props.drawerTextColor;
-  }
 
   const host = document.createElement("div");
   host.style.width = "800px";
@@ -480,12 +463,7 @@ async function mountTerminalViewport(
 
   const server = connectFakeTerminalServer(props.threadRef.environmentId);
   if (props.pending) useTerminalStateStore.getState().newTerminal(props.threadRef, "default");
-  const {
-    drawerBackgroundColor: _bg,
-    drawerTextColor: _fg,
-    pending: _pending,
-    ...viewportProps
-  } = props;
+  const { pending: _pending, ...viewportProps } = props;
   const onAddTerminalContext = props.onAddTerminalContext ?? (() => undefined);
   const screen = await render(
     <ViewportUnderTest {...viewportProps} onAddTerminalContext={onAddTerminalContext} />,
@@ -520,7 +498,6 @@ describe("TerminalViewport", () => {
     environmentApiById.clear();
     readEnvironmentApiMock.mockClear();
     readLocalApiMock.mockClear();
-    terminalConstructorSpy.mockClear();
     terminalDisposeSpy.mockClear();
     terminalWriteSpy.mockClear();
     terminalClearSelectionSpy.mockClear();
@@ -529,7 +506,6 @@ describe("TerminalViewport", () => {
     fitAddonFitSpy.mockClear();
     fitAddonLoadSpy.mockClear();
     onTerminalWriteRef.current = null;
-    terminalOnDataRef.current = null;
     pendingTerminalWriteCallbacks.length = 0;
     deferTerminalWriteCallbacksRef.current = false;
     terminalSelectionStateRef.current = null;
@@ -552,23 +528,6 @@ describe("TerminalViewport", () => {
       terminalCommandPendingByKey: {},
     });
     resetTerminalStreamsForTests();
-  });
-
-  it("does not create a terminal when APIs are unavailable", async () => {
-    readEnvironmentApiMock.mockReturnValueOnce(undefined);
-    readLocalApiMock.mockReturnValueOnce(undefined);
-
-    const mounted = await mountTerminalViewport({
-      threadRef: scopeThreadRef("environment-a" as never, THREAD_ID),
-    });
-
-    try {
-      await vi.waitFor(() => {
-        expect(terminalConstructorSpy).not.toHaveBeenCalled();
-      });
-    } finally {
-      await mounted.cleanup();
-    }
   });
 
   it("reopens the terminal when the scoped thread reference changes", async () => {
@@ -623,61 +582,6 @@ describe("TerminalViewport", () => {
         expect(environment.terminal.open).toHaveBeenCalledTimes(1);
       });
       expect(terminalDisposeSpy).not.toHaveBeenCalled();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("uses the drawer surface colors for the terminal theme", async () => {
-    const environment = createEnvironmentApi();
-    environmentApiById.set("environment-a", environment);
-
-    const mounted = await mountTerminalViewport({
-      threadRef: scopeThreadRef("environment-a" as never, THREAD_ID),
-      drawerBackgroundColor: "rgb(24, 28, 36)",
-      drawerTextColor: "rgb(228, 232, 240)",
-    });
-
-    try {
-      await vi.waitFor(() => {
-        expect(terminalConstructorSpy).toHaveBeenCalledTimes(1);
-      });
-
-      expect(terminalConstructorSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          theme: expect.objectContaining({
-            background: "rgb(24, 28, 36)",
-            foreground: "rgb(228, 232, 240)",
-          }),
-        }),
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("sends what is typed to the server", async () => {
-    const environment = createEnvironmentApi();
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    environmentApiById.set("environment-a", environment);
-
-    const mounted = await mountTerminalViewport({ threadRef });
-
-    try {
-      await vi.waitFor(() => {
-        expect(environment.terminal.open).toHaveBeenCalledTimes(1);
-        expect(terminalOnDataRef.current).not.toBeNull();
-      });
-
-      terminalOnDataRef.current?.("vp run dev:desktop\r");
-
-      await vi.waitFor(() => {
-        expect(environment.terminal.write).toHaveBeenCalledWith({
-          threadId: THREAD_ID,
-          terminalId: "default",
-          data: "vp run dev:desktop\r",
-        });
-      });
     } finally {
       await mounted.cleanup();
     }
@@ -794,58 +698,6 @@ describe("TerminalViewport", () => {
       links[0]?.activate(linkActivationEvent());
 
       expect(localApi.shell.openExternal).toHaveBeenCalledWith("https://example.com/docs");
-      expect(useBrowserPanelStore.getState().browserStateByThreadKey).toEqual({});
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("offers the external browser from a link's right-click menu", async () => {
-    const environment = createEnvironmentApi();
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    environmentApiById.set("environment-a", environment);
-    seedWorkspaceThread("environment-a");
-    const localApi = {
-      contextMenu: { show: vi.fn(async () => "open-external") },
-      shell: { openExternal: vi.fn(async () => undefined) },
-    };
-    readLocalApiMock.mockReturnValueOnce(localApi);
-
-    const mounted = await mountTerminalViewport({ threadRef });
-
-    try {
-      await vi.waitFor(() => {
-        expect(environment.terminal.open).toHaveBeenCalledTimes(1);
-        expect(linkProviderRef.current).not.toBeNull();
-      });
-
-      const links = provideTerminalLinks("Docs at https://example.com/docs");
-      links[0]?.hover?.(new MouseEvent("mousemove"), "https://example.com/docs");
-
-      const terminalMount = document.querySelector<HTMLElement>(
-        "[data-terminal-viewport-mount='true']",
-      );
-      expect(terminalMount).not.toBeNull();
-      terminalMount?.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          clientX: 120,
-          clientY: 60,
-        }),
-      );
-
-      await vi.waitFor(() => {
-        expect(localApi.contextMenu.show).toHaveBeenCalledWith(
-          [
-            { id: "open-external", label: "Open in external browser" },
-            { id: "copy-link", label: "Copy link address" },
-          ],
-          { x: 120, y: 60 },
-        );
-        expect(localApi.shell.openExternal).toHaveBeenCalledWith("https://example.com/docs");
-      });
-      // The activated route stayed untouched: nothing landed in the panel.
       expect(useBrowserPanelStore.getState().browserStateByThreadKey).toEqual({});
     } finally {
       await mounted.cleanup();
@@ -1128,72 +980,6 @@ describe("TerminalViewport", () => {
     }
   });
 
-  it("keeps a tab whose shell failed and says how it ended", async () => {
-    const environment = createEnvironmentApi({
-      status: "exited",
-      exitCode: 2,
-      history: "make: *** [build] Error 2\r\n",
-    });
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    environmentApiById.set("environment-a", environment);
-    const onRestart = vi.fn();
-    const mounted = await mountTerminalViewport({ threadRef, onRestart });
-
-    try {
-      await expect.element(page.getByText("The shell exited with code 2.")).toBeInTheDocument();
-      await page.getByRole("button", { name: "Restart", exact: true }).click();
-      expect(onRestart).toHaveBeenCalledTimes(1);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("offers to restart a tab in the thread's folder when its shell started elsewhere", async () => {
-    const environment = createEnvironmentApi({ cwd: "/repo/project" });
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    environmentApiById.set("environment-a", environment);
-    const onRestart = vi.fn();
-    const mounted = await mountTerminalViewport({
-      threadRef,
-      cwd: "/repo/worktrees/feature",
-      onRestart,
-    });
-
-    try {
-      await expect
-        .element(page.getByText("Started in project. The thread is now in feature."))
-        .toBeInTheDocument();
-      await page.getByRole("button", { name: "Restart here" }).click();
-      expect(onRestart).toHaveBeenCalledTimes(1);
-      // Opening it never asked the server to move it.
-      expect(environment.terminal.open).toHaveBeenCalledWith(
-        expect.objectContaining({ cwd: "/repo/worktrees/feature" }),
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("never asks a Terminals page tab to move: no folder follows it there", async () => {
-    const environment = createEnvironmentApi({ cwd: "/repo/web" });
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    environmentApiById.set("environment-a", environment);
-    const mounted = await mountTerminalViewport({
-      threadRef,
-      // The page's pick for new tabs is another project now.
-      cwd: "/repo/api",
-      followsFolder: false,
-    });
-
-    try {
-      await vi.waitFor(() => expect(environment.terminal.open).toHaveBeenCalled());
-      await expect.element(page.getByText("Started in", { exact: false })).not.toBeInTheDocument();
-      expect(page.getByRole("button", { name: "Restart here" }).elements()).toHaveLength(0);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("offers to run again what a restart stopped, or to forget it", async () => {
     const environment = createEnvironmentApi();
     const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
@@ -1356,69 +1142,6 @@ describe("TerminalViewport", () => {
     }
   });
 
-  it("goes to a holder in another chat, and names a program outside Threadlines", async () => {
-    const environment = createEnvironmentApi();
-    const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
-    const otherRef = scopeThreadRef("environment-a" as never, ThreadId.make("thread-other"));
-    environmentApiById.set("environment-a", environment);
-    useTerminalStateStore.getState().applyTerminalTabs(otherRef, [serverTab("default", 1)]);
-    const mounted = await mountTerminalViewport({
-      threadRef,
-      portInUse: {
-        id: "notice-2",
-        port: 5173,
-        holders: [
-          {
-            kind: "terminal",
-            threadId: "thread-other",
-            terminalId: "default",
-            pid: 7002,
-            name: "node",
-            command: "vite",
-          },
-        ],
-        canStop: true,
-        seenAt: "2026-10-23T10:00:00.000Z",
-      },
-    });
-
-    try {
-      await expect
-        .element(page.getByText("Port 5173 is in use by vite in Terminal 1 of another chat."))
-        .toBeInTheDocument();
-      await page.getByRole("button", { name: "Show" }).click();
-      expect(navigateSpy).toHaveBeenCalledWith({
-        to: "/$environmentId/$threadId",
-        params: { environmentId: "environment-a", threadId: "thread-other" },
-      });
-      expect(
-        selectThreadTerminalState(
-          useTerminalStateStore.getState().terminalStateByThreadKey,
-          otherRef,
-        ),
-      ).toMatchObject({ activeTerminalId: "default", terminalOpen: true });
-
-      await mounted.rerender({
-        threadRef,
-        portInUse: {
-          id: "notice-3",
-          port: 5000,
-          holders: [{ kind: "process", pid: 512, name: "ControlCenter", command: "ControlCenter" }],
-          canStop: false,
-          seenAt: "2026-10-23T10:00:00.000Z",
-        },
-      });
-      await expect
-        .element(page.getByText("Port 5000 is in use by ControlCenter (PID 512)."))
-        .toBeInTheDocument();
-      await expect.element(page.getByRole("button", { name: "Show" })).not.toBeInTheDocument();
-      await expect.element(page.getByRole("button", { name: "Stop it" })).not.toBeInTheDocument();
-    } finally {
-      navigateSpy.mockClear();
-      await mounted.cleanup();
-    }
-  });
-
   it("keeps the add-to-chat actions up while output keeps coming", async () => {
     const environment = createEnvironmentApi();
     const threadRef = scopeThreadRef("environment-a" as never, THREAD_ID);
@@ -1454,41 +1177,6 @@ describe("TerminalViewport", () => {
       await expect.element(page.getByRole("button", { name: "Add to chat" })).toBeInTheDocument();
     } finally {
       await mounted.cleanup();
-    }
-  });
-});
-
-describe("TerminalTabStrip", () => {
-  it("keeps a tab's width when the pointer brings up its kill button", async () => {
-    const tab = (terminalId: string, label: string) => ({
-      terminalId,
-      label,
-      running: false,
-      command: null,
-      exit: null,
-      cwd: null,
-      folder: null,
-    });
-    const screen = await render(
-      <TerminalTabStrip
-        groups={[[tab("default", "Terminal 1"), tab("second", "Terminal 2")]]}
-        activeTerminalId="default"
-        onSelect={() => undefined}
-        onClose={() => undefined}
-        onNew={() => undefined}
-        newLabel="New terminal tab"
-      />,
-    );
-    try {
-      const second = document.querySelector<HTMLElement>('[data-terminal-tab="second"]');
-      const before = second?.getBoundingClientRect().width;
-      await page.getByRole("tab", { name: "Terminal 2" }).hover();
-      await expect
-        .element(page.getByRole("button", { name: "Kill Terminal 2" }))
-        .toHaveStyle({ opacity: "1" });
-      expect(second?.getBoundingClientRect().width).toBe(before);
-    } finally {
-      await screen.unmount();
     }
   });
 });

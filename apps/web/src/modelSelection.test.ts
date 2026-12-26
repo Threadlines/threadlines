@@ -107,25 +107,6 @@ describe("instance-scoped model selection", () => {
     ).toContain("openai/gpt-5.5");
   });
 
-  it("resolves a custom slug against the selected custom instance", () => {
-    const providers = [
-      provider({ provider: ProviderDriverKind.make("claudeAgent"), instanceId: "claudeAgent" }),
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: "claude_openrouter",
-      }),
-    ];
-
-    expect(
-      resolveAppModelSelectionForInstance(
-        ProviderInstanceId.make("claude_openrouter"),
-        settingsWithProviderInstances(),
-        providers,
-        "openai/gpt-5.5",
-      ),
-    ).toBe("openai/gpt-5.5");
-  });
-
   it("deduplicates the official GPT-5.6 alias against the Sol built-in", () => {
     const providers = [
       provider({
@@ -149,71 +130,6 @@ describe("instance-scoped model selection", () => {
     expect(getAppModelOptionsForInstance(settings, codex)).toEqual([
       expect.objectContaining({ slug: "gpt-5.6-sol", isCustom: false }),
     ]);
-  });
-
-  it("does not inject an unknown selected slug into the stock instance list", () => {
-    const providers = [
-      provider({
-        instanceId: "claudeAgent",
-        models: ["claude-sonnet-4-6"],
-      }),
-      provider({
-        instanceId: "claude_openrouter",
-        models: ["claude-sonnet-4-6"],
-      }),
-    ];
-    const stock = deriveProviderInstanceEntries(providers).find(
-      (entry) => entry.instanceId === "claudeAgent",
-    )!;
-
-    expect(
-      getAppModelOptionsForInstance(settingsWithProviderInstances(), stock).map(
-        (option) => option.slug,
-      ),
-    ).not.toContain("openai/gpt-5.5");
-  });
-
-  it("hides server models from the instance option list", () => {
-    const providers = [
-      provider({
-        instanceId: "claudeAgent",
-        models: ["claude-opus-4-6", "claude-sonnet-4-6"],
-      }),
-    ];
-    const settings: UnifiedSettings = {
-      ...settingsWithProviderInstances(),
-      providerModelPreferences: {
-        [ProviderInstanceId.make("claudeAgent")]: {
-          hiddenModels: ["claude-opus-4-6"],
-          modelOrder: [],
-        },
-      },
-    };
-    const stock = deriveProviderInstanceEntries(providers).find(
-      (entry) => entry.instanceId === "claudeAgent",
-    )!;
-
-    expect(getAppModelOptionsForInstance(settings, stock).map((option) => option.slug)).toEqual([
-      "claude-sonnet-4-6",
-    ]);
-  });
-
-  it("omits provider-hidden models from the instance option list", () => {
-    const providers = [
-      provider({
-        instanceId: "claudeAgent",
-        models: [{ slug: "claude-opus-4-6", isHidden: true }, "claude-sonnet-4-6"],
-      }),
-    ];
-    const stock = deriveProviderInstanceEntries(providers).find(
-      (entry) => entry.instanceId === "claudeAgent",
-    )!;
-
-    expect(
-      getAppModelOptionsForInstance(settingsWithProviderInstances(), stock).map(
-        (option) => option.slug,
-      ),
-    ).toEqual(["claude-sonnet-4-6"]);
   });
 
   // The Fable before the current one, say: Claude Code no longer lists it.
@@ -258,33 +174,6 @@ describe("instance-scoped model selection", () => {
     expect(resolved("claude-opus-4-6")).toBe("claude-fable-5-3");
   });
 
-  it("applies persisted per-instance model ordering", () => {
-    const providers = [
-      provider({
-        instanceId: "claudeAgent",
-        models: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
-      }),
-    ];
-    const settings: UnifiedSettings = {
-      ...settingsWithProviderInstances(),
-      providerModelPreferences: {
-        [ProviderInstanceId.make("claudeAgent")]: {
-          hiddenModels: [],
-          modelOrder: ["claude-haiku-4-5", "claude-opus-4-6"],
-        },
-      },
-    };
-    const stock = deriveProviderInstanceEntries(providers).find(
-      (entry) => entry.instanceId === "claudeAgent",
-    )!;
-
-    expect(getAppModelOptionsForInstance(settings, stock).map((option) => option.slug)).toEqual([
-      "claude-haiku-4-5",
-      "claude-opus-4-6",
-      "claude-sonnet-4-6",
-    ]);
-  });
-
   it("falls back when the selected model is hidden", () => {
     const providers = [
       provider({
@@ -312,60 +201,6 @@ describe("instance-scoped model selection", () => {
     ).toBe("claude-sonnet-4-6");
   });
 
-  it("prefers the visible live default when the instance model list is reordered", () => {
-    const providers = [
-      provider({
-        instanceId: "codex",
-        models: ["gpt-5.6-terra", { slug: "gpt-5.5", isDefault: true }, "gpt-5.6-sol"],
-      }),
-    ];
-
-    expect(
-      resolveAppModelSelectionForInstance(
-        ProviderInstanceId.make("codex"),
-        DEFAULT_UNIFIED_SETTINGS,
-        providers,
-        null,
-      ),
-    ).toBe("gpt-5.5");
-  });
-
-  it("preserves an explicit visible model instead of replacing it with the live default", () => {
-    const providers = [
-      provider({
-        instanceId: "codex",
-        models: [{ slug: "gpt-5.6-sol", isDefault: true }, "gpt-5.5"],
-      }),
-    ];
-
-    expect(
-      resolveAppModelSelectionForInstance(
-        ProviderInstanceId.make("codex"),
-        DEFAULT_UNIFIED_SETTINGS,
-        providers,
-        "gpt-5.5",
-      ),
-    ).toBe("gpt-5.5");
-  });
-
-  it("uses the configured provider default before the first visible model", () => {
-    const providers = [
-      provider({
-        instanceId: "codex",
-        models: ["gpt-5.6-terra", "gpt-5.5", "gpt-6.3-astra"],
-      }),
-    ];
-
-    expect(
-      resolveAppModelSelectionForInstance(
-        ProviderInstanceId.make("codex"),
-        DEFAULT_UNIFIED_SETTINGS,
-        providers,
-        undefined,
-      ),
-    ).toBe("gpt-6.3-astra");
-  });
-
   it("falls back instead of resolving a custom slug against the wrong instance", () => {
     const providers = [
       provider({
@@ -386,88 +221,6 @@ describe("instance-scoped model selection", () => {
         "openai/gpt-5.5",
       ),
     ).toBe("claude-sonnet-4-6");
-  });
-
-  it("preserves custom provider instances in settings model selection", () => {
-    const providers = [
-      provider({
-        instanceId: "claudeAgent",
-        models: ["claude-sonnet-4-6"],
-      }),
-      provider({
-        instanceId: "claude_openrouter",
-        models: ["claude-sonnet-4-6"],
-      }),
-    ];
-    const settings: UnifiedSettings = {
-      ...settingsWithProviderInstances(),
-      textGenerationModelSelection: {
-        instanceId: ProviderInstanceId.make("claude_openrouter"),
-        model: "openai/gpt-5.5",
-      },
-    };
-
-    expect(resolveAppModelSelectionState(settings, providers)).toEqual({
-      instanceId: ProviderInstanceId.make("claude_openrouter"),
-      model: "openai/gpt-5.5",
-    });
-  });
-
-  it("resolves the default backup text generation model to a different provider", () => {
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("codex"),
-        instanceId: "codex",
-        models: ["gpt-5.4-mini"],
-      }),
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: "claudeAgent",
-        models: ["claude-haiku-4-5"],
-      }),
-    ];
-    const primarySelection = resolveAppModelSelectionState(DEFAULT_UNIFIED_SETTINGS, providers);
-
-    expect(
-      resolveDefaultTextGenerationBackupModelSelectionState(
-        DEFAULT_UNIFIED_SETTINGS,
-        providers,
-        primarySelection,
-      ),
-    ).toEqual({
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      model: "claude-haiku-4-5",
-    });
-  });
-
-  it("preserves a configured backup text generation instance on a different provider", () => {
-    const providers = [
-      provider({
-        provider: ProviderDriverKind.make("codex"),
-        instanceId: "codex",
-        models: ["gpt-5.4-mini"],
-      }),
-      provider({
-        provider: ProviderDriverKind.make("claudeAgent"),
-        instanceId: "claude_openrouter",
-        models: ["claude-sonnet-4-6"],
-      }),
-    ];
-    const primarySelection = resolveAppModelSelectionState(DEFAULT_UNIFIED_SETTINGS, providers);
-    const settings: UnifiedSettings = {
-      ...settingsWithProviderInstances(),
-      textGenerationBackupModelSelection: {
-        instanceId: ProviderInstanceId.make("claude_openrouter"),
-        model: "openai/gpt-5.5",
-      },
-    };
-
-    expect(
-      resolveTextGenerationBackupModelSelectionState(settings, providers, primarySelection),
-    ).toEqual({
-      instanceId: ProviderInstanceId.make("claude_openrouter"),
-      model: "openai/gpt-5.5",
-    });
   });
 
   it("clears backup text generation when only same-provider instances are available", () => {

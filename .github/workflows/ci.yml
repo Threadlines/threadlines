@@ -47,6 +47,7 @@ jobs:
       skip_push_ci: ${{ steps.check.outputs.skip_push_ci }}
       reuse_pr_verdict: ${{ steps.check.outputs.reuse_pr_verdict }}
       warm_cache: ${{ steps.check.outputs.warm_cache }}
+      warm_windows_native_cache: ${{ steps.check.outputs.warm_windows_native_cache }}
       reused_run_url: ${{ steps.check.outputs.reused_run_url }}
     steps:
       # On merge_group, always check out the verifier from the immutable queue
@@ -60,6 +61,8 @@ jobs:
           sparse-checkout: |
             scripts/ci-precheck.mjs
             pnpm-lock.yaml
+            apps/desktop/scripts/build-windows-computer-use.mjs
+            apps/desktop/native/windows/computer-use/**
           sparse-checkout-cone-mode: false
 
       - id: check
@@ -79,9 +82,16 @@ jobs:
               echo "skip_push_ci=false"
               echo "reuse_pr_verdict=false"
               echo "warm_cache=false"
+              echo "warm_windows_native_cache=false"
               echo "reused_run_url="
             } >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if [ -f apps/desktop/scripts/build-windows-computer-use.mjs ]; then
+            src_hash="$(node apps/desktop/scripts/build-windows-computer-use.mjs --source-hash | tr -d '\r\n')"
+            if [ -n "$src_hash" ]; then
+              export WINDOWS_NATIVE_CACHE_KEY_PREFIX="windows-computer-use-v1-${src_hash}-"
+            fi
           fi
           node scripts/ci-precheck.mjs
 
@@ -104,6 +114,44 @@ jobs:
         with:
           cache-mode: write
           skip-electron-download: "true"
+
+  warm_windows_native_cache:
+    name: Warm Windows helper cache
+    needs: [precheck]
+    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_windows_native_cache == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: native_key
+        name: Compute Windows helper cache key
+        shell: bash
+        run: |
+          key="$(node apps/desktop/scripts/build-windows-computer-use.mjs --cache-key | tr -d '\r\n')"
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+
+      - id: restore_native
+        name: Check Windows helper cache
+        if: ${{ steps.native_key.outputs.key != '' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/dist-native
+          key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
+
+      - name: Build Windows helper for cache
+        if: ${{ steps.native_key.outputs.key != '' && steps.restore_native.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: node apps/desktop/scripts/build-windows-computer-use.mjs --test
+
+      - name: Save Windows helper cache
+        if: ${{ steps.native_key.outputs.key != '' && steps.restore_native.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/dist-native
+          key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
 
   # scripts/verify-release-ci.ts requires this job by name.
   quality:
@@ -132,10 +180,6 @@ jobs:
           cache-mode: read
           skip-electron-download: "true"
 
-      - name: Ensure Electron binary is installed
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        run: node scripts/ensure-electron-binary.ts
-
       - name: Format
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp fmt --check
@@ -151,13 +195,6 @@ jobs:
       - name: Vendored Effect source matches the installed version
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/sync-effect-source.ts --check
-
-      - name: Typecheck
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        # Typecheck runs before build against .ts sources directly, so packages
-        # don't need topological ordering (`apps/server` lists `@threadlines/web`
-        # only to bundle its dist output).
-        run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' typecheck
 
       - name: Build desktop pipeline
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -179,9 +216,47 @@ jobs:
           test -f apps/desktop/dist-electron/preload.cjs
           grep -nE "desktopBridge|getLocalEnvironmentBootstrap|PICK_FOLDER_CHANNEL|wsUrl" apps/desktop/dist-electron/preload.cjs
 
-  # Every package's unit tests except the server's, which run in the
-  # `server_test` shards. Its own job so a failing test never hides a broken
-  # build behind it, and both finish sooner side by side.
+  # These jobs use TypeScript sources and can start before the desktop build.
+  # The web app takes the longest to typecheck and test, so give it dedicated runners.
+  source_checks:
+    name: ${{ matrix.name }}
+    needs: [precheck]
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Typecheck Web
+            command: vp exec vp run --filter @threadlines/web typecheck
+          - name: Typecheck Packages
+            command: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' typecheck
+          - name: Web Unit Test
+            command: vp exec vp run --filter @threadlines/web test
+    steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
+      - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Vite+ and install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: ./.github/actions/setup-vp
+        with:
+          cache-mode: read
+          skip-electron-download: "true"
+
+      - name: ${{ matrix.name }}
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        run: ${{ matrix.command }}
+
+  # The server and web tests run separately.
   # scripts/verify-release-ci.ts requires this job by name.
   unit_test:
     name: Unit Test
@@ -215,7 +290,7 @@ jobs:
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         # --parallel drops package ordering, so no suite waits for a package it
         # depends on.
-        run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/server' --filter '!@threadlines/monorepo' test
+        run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/server' --filter '!@threadlines/web' --filter '!@threadlines/monorepo' test
 
   # apps/server runs its test files one at a time (`fileParallelism: false`):
   # side by side they hit load-sensitive flakes. Sharding spreads the files over
@@ -286,7 +361,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, packages, git]
+        suite: [desktop, native, packages, server, providers, git, builds, index, cleanup]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -318,10 +393,38 @@ jobs:
         shell: bash
         run: vp run '@threadlines/desktop#smoke-test:browser'
 
+      - id: native_key
+        name: Compute Windows helper cache key
+        if: ${{ matrix.suite == 'native' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        shell: bash
+        run: |
+          key="$(node apps/desktop/scripts/build-windows-computer-use.mjs --cache-key | tr -d '\r\n')"
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+
+      - id: restore_native
+        name: Restore Windows helper cache
+        if: ${{ matrix.suite == 'native' && steps.native_key.outputs.key != '' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/dist-native
+          key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
+
       - name: Run Windows guardrail suite
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         shell: bash
         run: node scripts/windows-ci-tests.ts ${{ matrix.suite }}
+
+      # Populate main on full pushes (warm_windows_native_cache handles skipped
+      # main pushes); PRs only write this ~1.5 MB binary cache on a cache miss
+      # (when main is cold or the PR changes native C++ sources), never on
+      # ephemeral merge_group refs.
+      - name: Save Windows helper cache
+        if: ${{ matrix.suite == 'native' && github.event_name != 'merge_group' && steps.native_key.outputs.key != '' && steps.restore_native.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/dist-native
+          key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
 
   # Branch protection requires this check by name, so it keeps the name of the
   # single job that used to do all of this work. It passes only when every job
@@ -333,7 +436,7 @@ jobs:
   quality_gate:
     name: Format, Lint, Typecheck, Test, Build
     if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
-    needs: [precheck, quality, unit_test, server_test, windows_test]
+    needs: [precheck, quality, source_checks, unit_test, server_test, windows_test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -391,7 +494,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./apps/web/node_modules/.bin/playwright install chromium
+          # The tests and launch probe both use the headless shell.
+          ./apps/web/node_modules/.bin/playwright install --only-shell chromium
           probe_chromium() {
             node --input-type=module -e '
               import { chromium } from "./apps/web/node_modules/playwright/index.mjs";

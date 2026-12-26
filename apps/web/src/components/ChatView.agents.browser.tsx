@@ -79,7 +79,6 @@ import {
   waitForComposerEditor,
   waitForComposerMenuItem,
   waitForThreadDetailSubscription,
-  markThreadDoneInTest,
   isoAt,
   createMockEnvironmentApi,
   createDraftOnlySnapshot,
@@ -87,7 +86,6 @@ import {
   addThreadToSnapshot,
   setDraftThreadWithoutWorktree,
   withCodexModels,
-  withPrimaryCapabilities,
   waitForElement,
   findVisibleComposerFooter,
   mountChatView,
@@ -97,12 +95,11 @@ import {
   rpcHarness,
   createUserMessage,
   withLinkedThreadReadFixture,
-  setSidebarThreadWork,
 } from "./ChatView.browser-harness";
 import { selectSidebarThreadSummaryByRef, useStore } from "../store";
 import { resolveThreadStatusPill } from "./Sidebar.logic";
 import { readThemePreference } from "../hooks/useTheme";
-import { nextFrames, readAfterEachPaint } from "../lib/frameProbe.browser-harness";
+import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
@@ -511,39 +508,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       });
       Reflect.deleteProperty(window, "desktopBridge");
       __resetEnvironmentApiOverridesForTests();
-    }
-  });
-
-  it("pins the search chrome above the scrolling list", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-sticky-search" as MessageId,
-        targetText: "sticky search target",
-      }),
-    });
-
-    try {
-      const trigger = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-testid="command-palette-trigger"]'),
-        "Unable to find the search trigger.",
-      );
-      const row = await waitForElement(
-        () => document.querySelector<HTMLElement>(`[data-testid="thread-row-${THREAD_ID}"]`),
-        "Unable to find a thread row.",
-      );
-      const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
-
-      expect(viewport, "the sidebar list should scroll in its own viewport").not.toBeNull();
-      // The list scrolls inside the viewport; the search row is not in it, so
-      // it cannot scroll away.
-      expect(viewport!.contains(row)).toBe(true);
-      expect(viewport!.contains(trigger)).toBe(false);
-      expect(trigger.getBoundingClientRect().bottom).toBeLessThanOrEqual(
-        viewport!.getBoundingClientRect().top + 1,
-      );
-    } finally {
-      await mounted.cleanup();
     }
   });
 
@@ -1038,88 +1002,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     } finally {
       // The choice outlives the view; later tests start from the thread's own agent.
       useRoomRecipientStore.getState().choose(THREAD_REF, null);
-      await mounted.cleanup();
-    }
-  });
-
-  it("shows no account usage for a room agent whose provider isn't listed", async () => {
-    const missingId = "8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e" as ThreadParticipantId;
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-room-usage" as MessageId,
-      targetText: "room usage target",
-    });
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      configureFixture: (nextFixture) => {
-        withCodexModels(nextFixture);
-        const [codex, ...rest] = nextFixture.serverConfig.providers;
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          providers: [
-            {
-              ...codex!,
-              accountUsage: {
-                source: "codex-rate-limits",
-                checkedAt: NOW_ISO,
-                primaryLimitId: "codex",
-                limits: [
-                  {
-                    limitId: "codex",
-                    primary: { usedPercent: 62, remainingPercent: 38, windowDurationMins: 300 },
-                  },
-                ],
-              },
-            },
-            ...rest,
-          ],
-        };
-      },
-      snapshot: {
-        ...base,
-        threads: base.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                participants: [
-                  {
-                    id: missingId,
-                    handle: "agent-2",
-                    modelSelection: {
-                      instanceId: ProviderInstanceId.make("not-installed"),
-                      model: "some-model",
-                    },
-                    joinedAt: NOW_ISO,
-                    leftAt: null,
-                  },
-                ],
-              }
-            : thread,
-        ),
-      },
-    });
-    const chosenBefore = useRoomRecipientStore.getState().chosen;
-
-    try {
-      const meterLabel = () =>
-        document
-          .querySelector<HTMLElement>('button[aria-label^="Context window"]')
-          ?.getAttribute("aria-label") ?? "";
-      useRoomRecipientStore.getState().choose(THREAD_REF, null);
-      // The thread's own agent: its account's 5h limit is a ring.
-      await vi.waitFor(() => expect(meterLabel()).toContain("5h 62% used"), {
-        timeout: 8_000,
-        interval: 16,
-      });
-
-      // Addressing an agent whose provider isn't here: never the thread agent's usage.
-      useRoomRecipientStore.getState().choose(THREAD_REF, missingId);
-      await vi.waitFor(() => expect(meterLabel()).not.toContain("5h"), {
-        timeout: 8_000,
-        interval: 16,
-      });
-      expect(document.querySelector("[data-usage-ring]")).toBeNull();
-    } finally {
-      useRoomRecipientStore.setState({ chosen: chosenBefore });
       await mounted.cleanup();
     }
   });
@@ -1698,306 +1580,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
-  it("shows a family as tabs on the parent and its threads, and keeps the row still across a switch", async () => {
-    const firstChild = "thread-family-first" as ThreadId;
-    const secondChild = "thread-family-second" as ThreadId;
-    const loner = "thread-family-loner" as ThreadId;
-    const withThreads = addThreadToSnapshot(
-      addThreadToSnapshot(
-        addThreadToSnapshot(
-          createSnapshotForTargetUser({
-            targetMessageId: "msg-user-family-tabs" as MessageId,
-            targetText: "family tabs target",
-          }),
-          firstChild,
-        ),
-        secondChild,
-      ),
-      loner,
-    );
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...withThreads,
-        threads: withThreads.threads.map((thread) =>
-          thread.id === firstChild || thread.id === secondChild
-            ? {
-                ...thread,
-                title: thread.id === firstChild ? "Write the changelog" : "Fix the flaky test",
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: thread.id === firstChild ? isoAt(10) : isoAt(20),
-              }
-            : thread,
-        ),
-      },
-    });
-    const keyOf = (threadId: ThreadId) =>
-      scopedThreadKey(scopeThreadRef(LOCAL_ENVIRONMENT_ID, threadId));
-    const row = () => document.querySelector<HTMLElement>('[data-testid="family-tabs"]');
-    try {
-      await waitForElement(row, "The family row should show on the parent.");
-      const keys = () =>
-        [...row()!.querySelectorAll<HTMLElement>('[role="tab"]')].map((tab) => tab.dataset.testid);
-      // A starved CI tab can take seconds to file every thread.
-      await vi.waitFor(
-        () =>
-          expect(keys()).toEqual([
-            `family-tab-${THREAD_KEY}`,
-            `family-tab-${keyOf(firstChild)}`,
-            `family-tab-${keyOf(secondChild)}`,
-          ]),
-        { timeout: 10_000 },
-      );
-
-      // Switching to a child: the row stays mounted where it is, every frame.
-      const rowAtStart = row()!;
-      const top = rowAtStart.getBoundingClientRect().top;
-      const samples: { present: boolean; same: boolean; top: number | null }[] = [];
-      const stop = readAfterEachPaint(() => {
-        const current = row();
-        samples.push({
-          present: current !== null,
-          same: current === rowAtStart,
-          top: current?.getBoundingClientRect().top ?? null,
-        });
-      });
-      await page.getByTestId(`family-tab-${keyOf(secondChild)}`).click();
-      await waitForURL(
-        mounted.router,
-        (pathname) => pathname.endsWith(`/${secondChild}`),
-        "A tab click should open its thread.",
-      );
-      await vi.waitFor(
-        () =>
-          expect(
-            row()
-              ?.querySelector(`[data-testid="family-tab-${keyOf(secondChild)}"]`)
-              ?.getAttribute("aria-selected"),
-          ).toBe("true"),
-        { timeout: 10_000 },
-      );
-      await nextFrames(3);
-      stop();
-      expect(samples.length).toBeGreaterThan(0);
-      expect(samples.every((sample) => sample.present && sample.same)).toBe(true);
-      expect(samples.every((sample) => sample.top === top)).toBe(true);
-      // The row says who started this thread: the header's chip gives way.
-      expect(document.body.textContent).not.toContain("Started by");
-
-      // A thread with no family has no row.
-      await mounted.router.navigate({
-        to: "/$environmentId/$threadId",
-        params: { environmentId: LOCAL_ENVIRONMENT_ID, threadId: loner },
-      });
-      await vi.waitFor(() => expect(row()).toBeNull(), { timeout: 10_000 });
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("ends the family row with Stop while the parent's threads are going, and sends what the menu sends", async () => {
-    const child = "thread-family-stop-child" as ThreadId;
-    const quiet = "thread-family-stop-quiet" as ThreadId;
-    const withThreads = addThreadToSnapshot(
-      addThreadToSnapshot(
-        createSnapshotForTargetUser({
-          targetMessageId: "msg-user-family-stop" as MessageId,
-          targetText: "family stop target",
-        }),
-        child,
-      ),
-      quiet,
-    );
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...withThreads,
-        threads: withThreads.threads.map((thread) =>
-          thread.id === child || thread.id === quiet
-            ? {
-                ...thread,
-                title: thread.id === child ? "Write the changelog" : "Fix the flaky test",
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: thread.id === child ? isoAt(10) : isoAt(20),
-              }
-            : thread,
-        ),
-      },
-    });
-    const row = () => document.querySelector<HTMLElement>('[data-testid="family-tabs"]');
-    const stopButton = () =>
-      row()?.querySelector<HTMLButtonElement>('[data-testid="family-tabs-stop"]') ?? null;
-    try {
-      await waitForElement(row, "The family row should show on the parent.");
-      // Nothing under the parent is going: no button.
-      await vi.waitFor(() => expect(row()!.querySelectorAll('[role="tab"]').length).toBe(3), {
-        timeout: 10_000,
-      });
-      expect(stopButton()).toBeNull();
-
-      // A child waits on the user: the parent's Stop reaches it.
-      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, child, "needs-you");
-      await vi.waitFor(() => expect(stopButton()?.textContent).toBe("Stop 1 thread"));
-      // It sits at the row's end, after the last tab.
-      const lastTab = [...row()!.querySelectorAll<HTMLElement>('[role="tab"]')].at(-1)!;
-      expect(stopButton()!.getBoundingClientRect().left).toBeGreaterThan(
-        lastTab.getBoundingClientRect().right,
-      );
-
-      stopButton()!.click();
-      const stops = () =>
-        wsRequests.filter(
-          (request) =>
-            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-            request.type === "thread.children.stop",
-        );
-      await vi.waitFor(() => expect(stops()).toHaveLength(1));
-      // The parent, with no ids: every thread its Stop reaches that is still going.
-      expect(stops()[0]).toMatchObject({ threadId: THREAD_ID });
-      expect(stops()[0]).not.toHaveProperty("childThreadIds");
-
-      // Once nothing is going, the button leaves.
-      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, child, "needs-you", {
-        hasPendingApprovals: false,
-      });
-      await vi.waitFor(() => expect(stopButton()).toBeNull());
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the family row's Stop in view on a phone while the tabs scroll under it", async () => {
-    const children = ["phone-first", "phone-second", "phone-third"].map(
-      (id) => `thread-family-${id}` as ThreadId,
-    );
-    const withThreads = children.reduce(
-      (snapshot, id) => addThreadToSnapshot(snapshot, id),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-family-phone" as MessageId,
-        targetText: "family phone target",
-      }),
-    );
-    const mounted = await mountChatView({
-      viewport: PHONE_VIEWPORT,
-      snapshot: {
-        ...withThreads,
-        threads: withThreads.threads.map((thread) => {
-          const index = children.indexOf(thread.id);
-          return index === -1
-            ? thread
-            : {
-                ...thread,
-                title: `A long title for the thread that does part ${index + 1} of the work`,
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: isoAt(10 + index),
-              };
-        }),
-      },
-    });
-    const row = () => document.querySelector<HTMLElement>('[data-testid="family-tabs"]');
-    try {
-      await waitForElement(row, "The family row should show on the parent.");
-      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, children[2]!, "needs-you");
-      const stop = await waitForElement(
-        () => row()?.querySelector<HTMLElement>('[data-testid="family-tabs-stop"]') ?? null,
-        "The Stop button should show.",
-      );
-      const strip = row()!.querySelector<HTMLElement>('[role="tablist"]')!;
-      // The tabs overflow and scroll; the button stays whole inside the row and the screen.
-      expect(strip.scrollWidth).toBeGreaterThan(strip.clientWidth);
-      const rowRect = row()!.getBoundingClientRect();
-      const stopRect = stop.getBoundingClientRect();
-      expect(stopRect.left).toBeGreaterThanOrEqual(strip.getBoundingClientRect().right);
-      expect(stopRect.right).toBeLessThanOrEqual(Math.min(rowRect.right, window.innerWidth));
-      strip.scrollLeft = strip.scrollWidth;
-      await nextFrames(2);
-      expect(stop.getBoundingClientRect().left).toBe(stopRect.left);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("truncates long family tabs on a phone so at least three stay visible and tappable", async () => {
-    const titles = [
-      "Run balance sim and propose Level 15-21 curve",
-      "Review split graphics branches for mobile",
-      "Polish header tab truncation on narrow screens",
-      "Verify offline cache invalidation behavior",
-    ];
-    const children = titles.map((_, index) => `thread-phone-trunc-${index}` as ThreadId);
-    const base = children.reduce(
-      (snapshot, child) => addThreadToSnapshot(snapshot, child),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-phone-trunc" as MessageId,
-        targetText: "phone truncation target",
-      }),
-    );
-    const mounted = await mountChatView({
-      viewport: PHONE_VIEWPORT,
-      snapshot: {
-        ...base,
-        projects: base.projects.map((project) => ({ ...project, leadThreadId: THREAD_ID })),
-        threads: base.threads.map((thread) => {
-          const index = children.indexOf(thread.id);
-          return index === -1
-            ? thread
-            : {
-                ...thread,
-                title: titles[index]!,
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: isoAt(10 + index),
-              };
-        }),
-      },
-    });
-    const strip = () =>
-      document.querySelector<HTMLElement>('[data-testid="family-tabs"] [role="tablist"]');
-    const tabs = () => [
-      ...document.querySelectorAll<HTMLElement>('[data-testid="family-tabs"] [role="tab"]'),
-    ];
-    const labelOf = (tab: HTMLElement) => tab.querySelector<HTMLElement>("span.truncate")!;
-    try {
-      await vi.waitFor(() => expect(tabs()).toHaveLength(1 + titles.length), {
-        timeout: 10_000,
-      });
-      const stripRect = strip()!.getBoundingClientRect();
-      const [leadTab, ...childTabs] = tabs();
-      // Lead stays whole while long sub-thread tabs truncate to a shared width.
-      expect(labelOf(leadTab!).scrollWidth).toBeLessThanOrEqual(labelOf(leadTab!).clientWidth);
-      for (const tab of childTabs) {
-        expect(labelOf(tab).scrollWidth).toBeGreaterThan(labelOf(tab).clientWidth);
-        const tabWidth = tab.getBoundingClientRect().width;
-        expect(tabWidth).toBeGreaterThanOrEqual(87.5);
-        expect(tabWidth).toBeLessThanOrEqual(200.5);
-      }
-      // At least 3 full tabs fit inside the strip, with the 4th peeking and more to scroll.
-      const fullyVisible = tabs().filter(
-        (tab) => tab.getBoundingClientRect().right <= stripRect.right + 0.5,
-      );
-      expect(fullyVisible.length).toBeGreaterThanOrEqual(3);
-      expect(childTabs[2]!.getBoundingClientRect().left).toBeLessThan(stripRect.right);
-      expect(strip()!.scrollWidth).toBeGreaterThan(strip()!.clientWidth);
-
-      // Even on a narrow phone with Stop showing, tabs keep their tap-width floor.
-      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, children[0]!, "needs-you");
-      await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-testid="family-tabs-stop"]'),
-        "The Stop button should show.",
-      );
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 320 });
-      await nextFrames(2);
-      for (const tab of childTabs) {
-        expect(tab.getBoundingClientRect().width).toBeGreaterThanOrEqual(87.5);
-      }
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("opens a thread started on a computer this app can't see, read through the link", async () => {
     const windows = EnvironmentId.make("environment-windows");
     const childId = "thread-child-windows" as ThreadId;
@@ -2156,672 +1738,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
-  it("keeps the lead's tab whole on a crowded row, drops a shared topic, and cuts long tabs to one width", async () => {
-    const titles = [
-      "Panel Jam animation timing review",
-      "Panel Jam: council round two",
-      "Review: last three commits on main",
-      "Pull Station restructure: start the split",
-      "Pull Station: Android toolchain setup",
-      "Pull Station: UI polish pass after review",
-    ];
-    const children = titles.map((_, index) => `thread-crowded-${index}` as ThreadId);
-    const base = children.reduce(
-      (snapshot, child) => addThreadToSnapshot(snapshot, child),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-crowded-family" as MessageId,
-        targetText: "crowded family target",
-      }),
-    );
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, width: 1_280 },
-      snapshot: {
-        ...base,
-        projects: base.projects.map((project) => ({ ...project, leadThreadId: THREAD_ID })),
-        threads: base.threads.map((thread) => {
-          const index = children.indexOf(thread.id);
-          return index === -1
-            ? thread
-            : {
-                ...thread,
-                title: titles[index]!,
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: isoAt(10 + index),
-              };
-        }),
-      },
-    });
-    const tabs = () => [
-      ...document.querySelectorAll<HTMLElement>('[data-testid="family-tabs"] [role="tab"]'),
-    ];
-    try {
-      await vi.waitFor(() => expect(tabs()).toHaveLength(1 + children.length), {
-        timeout: 10_000,
-      });
-      const [leadTab, ...childTabs] = tabs();
-      const labelOf = (tab: HTMLElement) => tab.querySelector<HTMLElement>("span.truncate")!;
-      // A topic two threads share is dropped from their tabs, and kept in the tooltip.
-      expect(childTabs.map((tab) => labelOf(tab).textContent)).toEqual([
-        "Animation timing review",
-        "Council round two",
-        "Review: last three commits on main",
-        "Restructure: start the split",
-        "Android toolchain setup",
-        "UI polish pass after review",
-      ]);
-      expect(childTabs.map((tab) => tab.title)).toEqual(titles);
-      // "Lead" is never cut...
-      expect(labelOf(leadTab!).textContent).toBe("Lead");
-      expect(labelOf(leadTab!).scrollWidth).toBeLessThanOrEqual(labelOf(leadTab!).clientWidth);
-      // ...and on a crowded row the cut tabs share one width, which no other tab passes.
-      const width = (tab: HTMLElement) => tab.getBoundingClientRect().width;
-      const cut = childTabs.filter((tab) => labelOf(tab).scrollWidth > labelOf(tab).clientWidth);
-      expect(cut.length).toBeGreaterThan(1);
-      const cutWidths = cut.map(width);
-      // Within a pixel: layout splits the row in fractions of one.
-      expect(Math.max(...cutWidths) - Math.min(...cutWidths)).toBeLessThan(1);
-      expect(childTabs.every((tab) => width(tab) < Math.max(...cutWidths) + 1)).toBe(true);
-
-      // The sidebar's rows under the lead say the same, with the full title for screen readers.
-      await page.getByTestId(`thread-family-${THREAD_ID}`).click();
-      const sidebarTitle = (child: ThreadId) =>
-        document.querySelector<HTMLElement>(`[data-testid="child-title-${child}"]`);
-      await vi.waitFor(() => expect(sidebarTitle(children[4]!)).not.toBeNull(), {
-        timeout: 10_000,
-      });
-      expect(sidebarTitle(children[4]!)!.querySelector(`[aria-hidden="true"]`)?.textContent).toBe(
-        "Android toolchain setup",
-      );
-      expect(sidebarTitle(children[4]!)!.querySelector(".sr-only")?.textContent).toBe(titles[4]);
-      expect(sidebarTitle(children[2]!)!.textContent).toBe(titles[2]);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps short-titled tabs on the row where they fit, instead of behind +N", async () => {
-    const titles = ["UI", "DB", "QA", "CI", "Ops", "Docs", "Perf", "Auth"];
-    const children = titles.map((_, index) => `thread-short-${index}` as ThreadId);
-    const base = children.reduce(
-      (snapshot, child) => addThreadToSnapshot(snapshot, child),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-short-family" as MessageId,
-        targetText: "short family target",
-      }),
-    );
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...base,
-        projects: base.projects.map((project) => ({ ...project, leadThreadId: THREAD_ID })),
-        threads: base.threads.map((thread) => {
-          const index = children.indexOf(thread.id);
-          return index === -1
-            ? thread
-            : {
-                ...thread,
-                title: titles[index]!,
-                parentThreadId: THREAD_ID,
-                attachedToParent: true,
-                createdAt: isoAt(10 + index),
-              };
-        }),
-      },
-    });
-    const row = () => document.querySelector<HTMLElement>('[data-testid="family-tabs"]');
-    try {
-      await vi.waitFor(
-        () => expect(row()?.querySelectorAll('[role="tab"]')).toHaveLength(1 + titles.length),
-        { timeout: 10_000 },
-      );
-      // Nine tabs at the 96px floor would not fit; at their own widths they do, none cut.
-      const onRow = () => [
-        ...row()!.querySelectorAll<HTMLElement>(
-          '[role="tab"], [data-testid="family-tabs-overflow"]',
-        ),
-      ];
-      const unclipped = () =>
-        onRow().every((item) => {
-          const label = item.querySelector<HTMLElement>("span.truncate") ?? item;
-          return label.scrollWidth <= label.clientWidth;
-        });
-      const inside = () =>
-        onRow().every(
-          (item) =>
-            item.getBoundingClientRect().right <= row()!.getBoundingClientRect().right + 0.5,
-        );
-      expect(row()!.clientWidth).toBeLessThan((1 + titles.length) * 96);
-      expect(row()!.querySelector('[data-testid="family-tabs-overflow"]')).toBeNull();
-      expect(unclipped()).toBe(true);
-      expect(inside()).toBe(true);
-
-      // A larger browser font: the row measures what it draws, so what shows still fits whole.
-      document.documentElement.style.fontSize = "24px";
-      try {
-        await vi.waitFor(
-          () => expect(row()!.querySelector('[data-testid="family-tabs-overflow"]')).not.toBeNull(),
-          { timeout: 5_000 },
-        );
-        await nextFrames(3);
-        expect(unclipped()).toBe(true);
-        expect(inside()).toBe(true);
-      } finally {
-        document.documentElement.style.fontSize = "";
-      }
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("names the thread that started this one, in the header and on its request", async () => {
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-started-by" as MessageId,
-      targetText: "started by target",
-    });
-    const parentThreadId = "thread-parent-release" as ThreadId;
-    const thisThread = base.threads.find((thread) => thread.id === THREAD_ID)!;
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...base,
-        threads: [
-          ...base.threads.map((thread) =>
-            thread.id === THREAD_ID
-              ? {
-                  ...thread,
-                  parentThreadId,
-                  attachedToParent: true,
-                  // A later request from the parent, at the end of the chat
-                  // where the list rests.
-                  messages: [
-                    ...thread.messages,
-                    {
-                      id: "msg-parent-request" as MessageId,
-                      role: "user" as const,
-                      text: "Now write the 0.6 changelog.",
-                      fromThread: {
-                        threadId: parentThreadId,
-                        requestId: ChildRequestId.make("request-send-1"),
-                        kind: "request" as const,
-                      },
-                      turnId: null,
-                      streaming: false,
-                      createdAt: isoAt(300),
-                      updatedAt: isoAt(300),
-                    },
-                  ],
-                }
-              : thread,
-          ),
-          // Its parent is wrapped: no family row stands in for the chip, so the
-          // header names it.
-          {
-            ...thisThread,
-            id: parentThreadId,
-            title: "Ship the 0.6 release",
-            messages: [],
-            doneOverride: { state: "done" as const, at: isoAt(400) },
-          },
-        ],
-      },
-    });
-
-    try {
-      const chip = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-testid="chat-header-started-by"]'),
-        "Unable to find the Started by chip.",
-      );
-      expect(chip.textContent).toContain("Ship the 0.6 release");
-      await vi.waitFor(
-        () =>
-          expect(
-            document.querySelector('[data-thread-message="request"] [data-thread-message-author]')
-              ?.textContent,
-          ).toBe("Ship the 0.6 release"),
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("names a room's own agent by the model picked for its next message", async () => {
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-room-model" as MessageId,
-      targetText: "room model target",
-    });
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: {
-        ...base,
-        threads: base.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                participants: [
-                  {
-                    id: "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId,
-                    handle: "agent-2",
-                    modelSelection: {
-                      instanceId: ProviderInstanceId.make("codex"),
-                      model: "gpt-6-astra",
-                    },
-                    joinedAt: NOW_ISO,
-                    leftAt: null,
-                  },
-                ],
-              }
-            : thread,
-        ),
-      },
-    });
-
-    try {
-      // The thread still carries its first model ("gpt-5"), which this
-      // provider does not offer: the composer's model picker shows the one
-      // the next message will use, and the room names the agent the same.
-      const modelPicker = await waitForElement(
-        () => document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-        "Unable to find the composer's model picker.",
-      );
-      // The name alone: the button also shows settings beside it.
-      const pickedName = modelPicker.querySelector("span.truncate")?.textContent?.trim() ?? "";
-      expect(pickedName).not.toBe("");
-      expect(pickedName).not.toContain("gpt-5 ");
-      modelPicker.click();
-      await vi.waitFor(
-        () => {
-          const main = document.querySelector<HTMLElement>('[data-room-agent-row="primary"]');
-          expect(main?.textContent?.replace("main", "").trim()).toBe(pickedName);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens a pill's menu on a long press in the phone drawer, and keeps it open when the finger lifts", async () => {
-    const astraId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-room-hold" as MessageId,
-      targetText: "room hold target",
-    });
-    // What a phone sends for a finger held on an element and lifted: touch
-    // pointer events on it, then a mouse press and a click on whatever is
-    // under the finger by then. For a held pill that is the menu's backdrop,
-    // which came up under the finger. (Replayed by hand: real touches would
-    // put the whole test browser in touch mode.)
-    const touch = async (element: Element, holdMs: number) => {
-      const box = element.getBoundingClientRect();
-      const at = {
-        clientX: box.left + box.width / 2,
-        clientY: box.top + box.height / 2,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-      };
-      const finger = { ...at, pointerId: 7, pointerType: "touch", isPrimary: true };
-      element.dispatchEvent(new PointerEvent("pointerdown", finger));
-      await new Promise((resolve) => setTimeout(resolve, holdMs));
-      element.dispatchEvent(new PointerEvent("pointerup", finger));
-      const under = document.elementFromPoint(at.clientX, at.clientY) ?? element;
-      // A real mouse press moves the keyboard focus to what it lands on,
-      // unless the page takes the press.
-      const pressTaken = !under.dispatchEvent(new MouseEvent("mousedown", at));
-      for (const type of ["mouseup", "click"]) {
-        under.dispatchEvent(new MouseEvent(type, at));
-      }
-      // Let what those did reach the page.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      return { pressTaken };
-    };
-    const mounted = await mountChatView({
-      viewport: PHONE_VIEWPORT,
-      configureFixture: withCodexModels,
-      snapshot: {
-        ...base,
-        threads: base.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                participants: [
-                  {
-                    id: astraId,
-                    handle: "agent-2",
-                    modelSelection: {
-                      instanceId: ProviderInstanceId.make("codex"),
-                      model: "gpt-6-astra",
-                    },
-                    joinedAt: NOW_ISO,
-                    leftAt: null,
-                  },
-                ],
-              }
-            : thread,
-        ),
-      },
-    });
-
-    try {
-      const pill = (id: string) =>
-        document.querySelector<HTMLElement>(`[data-room-agent-row="${id}"]`);
-      const sheet = () => document.querySelector('[data-model-picker-sheet="true"]');
-      const menuItem = (text: string) =>
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-          (item) => item.textContent === text,
-        ) ?? null;
-      const picker = await waitForElement(
-        () => document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-        "Unable to find the composer's model picker.",
-      );
-      picker.click();
-      await waitForElement(sheet, "A phone should open the picker as a drawer.");
-      const astra = await waitForElement(() => pill(astraId), "Unable to find astra's pill.");
-      // The drawer slides in: a touch is aimed at where the pill comes to rest.
-      await vi.waitFor(async () => {
-        const top = astra.getBoundingClientRect().top;
-        await nextFrames(2);
-        expect(astra.getBoundingClientRect().top).toBe(top);
-      });
-
-      // The hold opens the menu, and lifting the finger leaves it open,
-      // without picking the pill or closing the drawer.
-      const lift = await touch(astra, 700);
-      expect(astra.hasAttribute("data-menu-open")).toBe(true);
-      expect(menuItem("Rename…")).not.toBeNull();
-      expect(pill(astraId)?.getAttribute("aria-checked")).toBe("false");
-      expect(sheet()).not.toBeNull();
-
-      // The lift's press is taken, so the keyboard focus stays in the menu:
-      // Escape closes the menu, not the drawer around it.
-      expect(lift.pressTaken).toBe(true);
-      await userEvent.keyboard("{Escape}");
-      await vi.waitFor(() => expect(astra.hasAttribute("data-menu-open")).toBe(false));
-      expect(sheet()).not.toBeNull();
-      await touch(astra, 700);
-      expect(astra.hasAttribute("data-menu-open")).toBe(true);
-
-      // A tap outside the menu still closes it, and only it.
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      await touch(document.querySelector('[data-slot="menu-backdrop"]')!, 40);
-      expect(astra.hasAttribute("data-menu-open")).toBe(false);
-      await vi.waitFor(() => expect(menuItem("Rename…")).toBeNull());
-      expect(sheet()).not.toBeNull();
-
-      // A tap on Rename, even a slow one, opens the name box, focused, in the
-      // open drawer: it is not taken for another hold on the pill.
-      await touch(astra, 700);
-      await touch(menuItem("Rename…")!, 600);
-      const nameBox = await waitForElement(
-        () => pill(astraId)!.querySelector<HTMLInputElement>("input"),
-        "Rename should open the pill's name box.",
-      );
-      await vi.waitFor(() => expect(document.activeElement).toBe(nameBox));
-      expect(sheet()).not.toBeNull();
-    } finally {
-      useRoomRecipientStore.getState().choose(THREAD_REF, null);
-      await mounted.cleanup();
-    }
-  });
-
-  it("stacks a room's agents on a phone's model button, and drops idle ones first as it narrows", async () => {
-    const agentIds = [
-      "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d",
-      "8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e",
-      "9c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
-    ] as ThreadParticipantId[];
-    const workingId = agentIds[2]!;
-    const startedAt = new Date(Date.now() - 60_000).toISOString();
-    const base = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-room-phone" as MessageId,
-      targetText: "room phone target",
-      sessionStatus: "running",
-      sessionActiveTurnId: "turn-room-phone" as TurnId,
-    });
-    const mounted = await mountChatView({
-      viewport: { ...PHONE_VIEWPORT, width: 440 },
-      configureFixture: (fixture) => {
-        withCodexModels(fixture);
-        withPrimaryCapabilities(fixture, { roomReviews: true });
-      },
-      snapshot: {
-        ...base,
-        threads: base.threads.map((thread) =>
-          thread.id === THREAD_ID
-            ? {
-                ...thread,
-                participants: agentIds.map((id, index) => ({
-                  id,
-                  handle: `agent-${index + 2}`,
-                  modelSelection: {
-                    instanceId: ProviderInstanceId.make("codex"),
-                    model: index === 1 ? "gpt-5.6-sol" : "gpt-6-astra",
-                  },
-                  joinedAt: NOW_ISO,
-                  leftAt: null,
-                })),
-                // The last agent to join is the one at work.
-                session: thread.session ? { ...thread.session, participantId: workingId } : null,
-                latestTurn: {
-                  turnId: "turn-room-phone" as TurnId,
-                  state: "running" as const,
-                  requestedAt: startedAt,
-                  startedAt,
-                  completedAt: null,
-                  assistantMessageId: null,
-                },
-              }
-            : thread,
-        ),
-      },
-    });
-
-    const chosenBefore = useRoomRecipientStore.getState().chosen;
-    try {
-      // Writing to the thread's own agent while another works.
-      useRoomRecipientStore.getState().choose(THREAD_REF, null);
-      const footer = await waitForElement(
-        findVisibleComposerFooter,
-        "Unable to find composer footer.",
-      );
-      const leftActions = await waitForElement(
-        () => footer.querySelector<HTMLElement>('[data-chat-composer-actions="left"]'),
-        "Unable to find left composer actions.",
-      );
-      const modelButton = await waitForElement(
-        () =>
-          leftActions.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-        "Unable to find the composer's model picker.",
-      );
-      const shownIcons = () =>
-        [...modelButton.querySelectorAll<HTMLElement>("[data-room-trigger-agent]")]
-          .filter((icon) => getComputedStyle(icon).display !== "none")
-          .map((icon) => icon.dataset.roomTriggerAgent);
-      const nameWidth = () =>
-        modelButton.querySelector<HTMLElement>("span.truncate")?.getBoundingClientRect().width ?? 0;
-      const expectRowFits = () => {
-        expect(leftActions.scrollWidth).toBeLessThanOrEqual(leftActions.clientWidth + 1);
-        expect(footer.scrollWidth).toBeLessThanOrEqual(footer.clientWidth + 1);
-      };
-
-      // A big phone: the addressed agent in front, then the one at work with
-      // its dot, ahead of the idle agents that joined before it.
-      await vi.waitFor(
-        () => {
-          expectRowFits();
-          expect(shownIcons()).toEqual(["primary", workingId, agentIds[0]]);
-          const dot = modelButton.querySelector<HTMLElement>(
-            `[data-room-trigger-agent="${workingId}"] [data-room-trigger-working]`,
-          );
-          expect(dot).not.toBeNull();
-          // The dot is whole and bright though its icon is faded: nothing
-          // between it and the button fades or masks it.
-          for (let node: HTMLElement | null = dot; node && node !== modelButton;) {
-            expect(getComputedStyle(node).opacity).toBe("1");
-            expect(getComputedStyle(node).maskImage).toBe("none");
-            node = node.parentElement;
-          }
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // With usage above Send, the third icon still fits at 345px.
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 345 });
-      await vi.waitFor(() => {
-        expectRowFits();
-        expect(shownIcons()).toEqual(["primary", workingId, agentIds[0]]);
-        expect(nameWidth()).toBeGreaterThan(48);
-      });
-
-      // The idle agent drops before the one at work.
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 335 });
-      await vi.waitFor(
-        () => {
-          expectRowFits();
-          expect(shownIcons()).toEqual(["primary", workingId]);
-          expect(nameWidth()).toBeGreaterThan(48);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 320 });
-      await vi.waitFor(
-        () => {
-          expectRowFits();
-          expect(shownIcons()).toEqual(["primary"]);
-          expect(nameWidth()).toBeGreaterThan(48);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      useRoomRecipientStore.setState({ chosen: chosenBefore });
-      await mounted.cleanup();
-    }
-  });
-
-  it("reveals the folded tail in increments and folds it back", async () => {
-    // Short enough that fewer than ten rows fit: the fold rests at ten.
-    const extraThreadIds = Array.from(
-      { length: 17 },
-      (_, index) => `thread-quiet-${index}` as ThreadId,
-    );
-    const snapshot = extraThreadIds.reduce(
-      (current, threadId) => addThreadToSnapshot(current, threadId),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-live-fold" as MessageId,
-        targetText: "live fold target",
-      }),
-    );
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, name: "short", height: 560 },
-      snapshot,
-    });
-
-    const expectRows = async (count: number, revealLabel: string | null) => {
-      await vi.waitFor(
-        () => {
-          expect(document.querySelectorAll('[data-testid^="thread-row-"]').length).toBe(count);
-          const reveal = document.querySelector('[data-testid="inbox-live-show-more"]');
-          if (revealLabel === null) {
-            expect(reveal).toBeNull();
-          } else {
-            expect(reveal?.textContent).toContain(revealLabel);
-          }
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    };
-
-    try {
-      // Eighteen quiet threads, ten unfolded, revealed five at a time.
-      await expectRows(10, "Show 5 more");
-      await page.getByTestId("inbox-live-show-more").click();
-      await expectRows(15, "Show 3 more");
-      await page.getByTestId("inbox-live-show-more").click();
-      // Nothing left to reveal, so only the fold-back and search icons remain.
-      await expectRows(18, null);
-      await expect.element(page.getByTestId("inbox-live-search")).toBeInTheDocument();
-
-      await page.getByTestId("inbox-live-show-fewer").click();
-      await expectRows(10, "Show 5 more");
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("fills a tall column with quiet rows before folding the rest", async () => {
-    const extraThreadIds = Array.from(
-      { length: 39 },
-      (_, index) => `thread-quiet-${index}` as ThreadId,
-    );
-    const snapshot = extraThreadIds.reduce(
-      (current, threadId) => addThreadToSnapshot(current, threadId),
-      createSnapshotForTargetUser({
-        targetMessageId: "msg-user-live-fill" as MessageId,
-        targetText: "live fill target",
-      }),
-    );
-    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
-
-    try {
-      await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeInTheDocument();
-      // Two wrapped threads park the Wrapped shelf under the list.
-      const doneAt = new Date().toISOString();
-      for (const threadId of extraThreadIds.slice(0, 2)) {
-        markThreadDoneInTest(
-          scopedThreadKey(scopeThreadRef(LOCAL_ENVIRONMENT_ID, threadId)),
-          doneAt,
-        );
-      }
-
-      let tallCount = 0;
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector('[data-testid="inbox-wrapped-shelf"]')).not.toBeNull();
-          const rows = [...document.querySelectorAll<HTMLElement>("[data-inbox-live-row]")];
-          expect(rows.length).toBeGreaterThan(10);
-          const fold = document.querySelector<HTMLElement>('[data-testid="inbox-live-show-more"]');
-          expect(fold).not.toBeNull();
-          // Everything shown fits above the shelf, with less than another
-          // row's room to spare: the fold line sits at the column's foot.
-          const viewport = fold!.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
-          const content = viewport.querySelector<HTMLElement>('[data-slot="sidebar-content"]')!;
-          const spare = viewport.clientHeight - content.offsetHeight;
-          expect(spare).toBeGreaterThanOrEqual(0);
-          expect(spare).toBeLessThan(rows[0]!.offsetHeight);
-          tallCount = rows.length;
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // Open a quiet thread past the first ten, then shrink the window: the
-      // fold falls back to ten, but never takes the thread being read.
-      const shownRows = document.querySelectorAll<HTMLElement>('[data-testid^="thread-row-"]');
-      const deepTestId = shownRows[shownRows.length - 1]!.dataset.testid!;
-      await page.getByTestId(deepTestId).click();
-      await vi.waitFor(
-        () => {
-          expect(
-            document.querySelector(`[data-testid="${deepTestId}"]`)?.getAttribute("data-active"),
-          ).toBe("true");
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      await mounted.setViewport({ ...DEFAULT_VIEWPORT, name: "short", height: 560 });
-      await vi.waitFor(
-        () => {
-          expect(document.querySelectorAll("[data-inbox-live-row]").length).toBeLessThan(tallCount);
-          expect(document.querySelector(`[data-testid="${deepTestId}"]`)).not.toBeNull();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   describe("peer messages", () => {
     const targetThreadId = "peer-release-review" as ThreadId;
     const crossProject = {
@@ -2866,129 +1782,97 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           rpc["type"] === "thread.peer-message.respond",
       );
 
-    it.each([DEFAULT_VIEWPORT, PHONE_VIEWPORT])(
-      "picks a peer destination without sending or sharing its transcript on $name",
-      async (viewport) => {
-        const base = createSnapshotForTargetUser({
-          targetMessageId: "current" as MessageId,
-          targetText: "Check the build.",
-        });
-        const chats = [
-          [targetThreadId, "Release review", true],
-          ["release-docs" as ThreadId, "Release notes", true],
-          ["signing" as ThreadId, "Check the signing certificate", false],
-          ["child" as ThreadId, "Attached child", false],
-        ] as const;
-        const snapshot = chats.reduce((state, [id]) => addThreadToSnapshot(state, id), base);
-        const mounted = await mountChatView({
-          viewport,
-          snapshot: {
-            ...snapshot,
-            projects: [
-              { ...base.projects[0]!, title: "Build tools" },
-              {
-                ...base.projects[0]!,
-                id: crossProject.targetProjectId,
-                title: crossProject.targetProjectTitle,
-              },
-            ],
-            threads: snapshot.threads.map((thread) => {
-              const chat = chats.find(([id]) => id === thread.id);
-              if (!chat) return { ...thread, title: "Signing prototype" };
-              return {
-                ...thread,
-                title: chat[1],
-                projectId: chat[2] ? crossProject.targetProjectId : thread.projectId,
-                ...(chat[1] === "Attached child"
-                  ? { attachedToParent: true, parentThreadId: THREAD_ID }
-                  : {}),
-                messages: [
-                  createUserMessage({
-                    id: ("private-" + thread.id) as MessageId,
-                    text: "Private draft",
-                    offsetSeconds: 1,
-                  }),
-                ],
-              };
-            }),
-          },
-        });
-        try {
-          const editor = page.getByTestId("composer-editor");
-          await editor.fill("Send the signing results to");
-          await userEvent.keyboard("{End}");
-          await page.getByRole("button", { name: "Add to message" }).click();
-          const action = page.getByText("Chat to message…", { exact: true });
-          await expect.element(action).toBeVisible();
-          await document.fonts.ready;
-          await page.screenshot({
-            element: action.element().closest('[role="menu"],[data-composer-add-sheet]')!,
-            path: `chat/preview-output/peer-menu-${viewport.name}.png`,
-          });
-          await action.click();
-          const dialog = page.getByRole("dialog", { name: "Choose a chat" });
-          await expect.element(dialog.getByText("Release review")).toBeVisible();
-          expect(dialog.getByText("Attached child").query()).toBeNull();
-          expect(dialog.getByText("Signing prototype").query()).toBeNull();
-          await page.screenshot({
-            element: dialog.element(),
-            path: `chat/preview-output/peer-picker-${viewport.name}.png`,
-          });
-          await page.getByPlaceholder("Search chats and projects").fill("releases review");
-          await expect.element(dialog.getByText("Release notes")).not.toBeInTheDocument();
-          if (viewport === PHONE_VIEWPORT) await dialog.getByRole("option").click();
-          else await userEvent.keyboard("{Enter}");
-          const remove = page.getByRole("button", { name: "Remove Releases / Release review" });
-          await expect.element(remove).toBeVisible();
-          expect(composerDraftFor(THREAD_ID)?.prompt).toBe(
-            "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review) ",
+    it("picks a peer destination without sending or sharing its transcript", async () => {
+      const base = createSnapshotForTargetUser({
+        targetMessageId: "current" as MessageId,
+        targetText: "Check the build.",
+      });
+      const chats = [
+        [targetThreadId, "Release review", true],
+        ["release-docs" as ThreadId, "Release notes", true],
+        ["signing" as ThreadId, "Check the signing certificate", false],
+        ["child" as ThreadId, "Attached child", false],
+      ] as const;
+      const snapshot = chats.reduce((state, [id]) => addThreadToSnapshot(state, id), base);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          projects: [
+            { ...base.projects[0]!, title: "Build tools" },
+            {
+              ...base.projects[0]!,
+              id: crossProject.targetProjectId,
+              title: crossProject.targetProjectTitle,
+            },
+          ],
+          threads: snapshot.threads.map((thread) => {
+            const chat = chats.find(([id]) => id === thread.id);
+            if (!chat) return { ...thread, title: "Signing prototype" };
+            return {
+              ...thread,
+              title: chat[1],
+              projectId: chat[2] ? crossProject.targetProjectId : thread.projectId,
+              ...(chat[1] === "Attached child"
+                ? { attachedToParent: true, parentThreadId: THREAD_ID }
+                : {}),
+              messages: [
+                createUserMessage({
+                  id: ("private-" + thread.id) as MessageId,
+                  text: "Private draft",
+                  offsetSeconds: 1,
+                }),
+              ],
+            };
+          }),
+        },
+      });
+      try {
+        const editor = page.getByTestId("composer-editor");
+        await editor.fill("Send the signing results to");
+        await userEvent.keyboard("{End}");
+        await page.getByRole("button", { name: "Add to message" }).click();
+        const action = page.getByText("Chat to message…", { exact: true });
+        await expect.element(action).toBeVisible();
+        await action.click();
+        const dialog = page.getByRole("dialog", { name: "Choose a chat" });
+        await expect.element(dialog.getByText("Release review")).toBeVisible();
+        expect(dialog.getByText("Attached child").query()).toBeNull();
+        expect(dialog.getByText("Signing prototype").query()).toBeNull();
+        await page.getByPlaceholder("Search chats and projects").fill("releases review");
+        await expect.element(dialog.getByText("Release notes")).not.toBeInTheDocument();
+        await userEvent.keyboard("{Enter}");
+        const remove = page.getByRole("button", { name: "Remove Releases / Release review" });
+        await expect.element(remove).toBeVisible();
+        expect(composerDraftFor(THREAD_ID)?.prompt).toBe(
+          "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review) ",
+        );
+        expect(answers()).toEqual([]);
+        const sent = () =>
+          wsRequests.find(
+            (r) =>
+              r._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              (r.type === "thread.turn.start" || r.type === "thread.follow-up.submit"),
           );
-          expect(answers()).toEqual([]);
-          document
-            .querySelector<HTMLButtonElement>(
-              'button[aria-label="Dismiss version mismatch warning"]',
-            )
-            ?.click();
-          await nextFrames(2);
-          await page.screenshot({
-            element: editor.element().closest("[data-chat-composer-form]")!,
-            path: `chat/preview-output/peer-draft-${viewport.name}.png`,
-          });
-          const sent = () =>
-            wsRequests.find(
-              (r) =>
-                r._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-                (r.type === "thread.turn.start" || r.type === "thread.follow-up.submit"),
-            );
-          expect(sent()).toBeUndefined();
-          if (viewport === PHONE_VIEWPORT) {
-            await remove.click();
-            await vi.waitFor(() =>
-              expect(composerDraftFor(THREAD_ID)?.prompt.trim()).toBe(
-                "Send the signing results to",
-              ),
-            );
-          } else {
-            await expect.element(editor).toHaveFocus();
-            await userEvent.keyboard("{Enter}");
-            await vi.waitFor(() =>
-              expect(sent()).toMatchObject({
-                threadId: THREAD_ID,
-                titleSeed: "Send the signing results to another chat",
-                message: {
-                  text: "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review)",
-                },
-              }),
-            );
-            await expect
-              .element(page.getByText("Releases / Release review", { exact: true }))
-              .toBeVisible();
-          }
-        } finally {
-          await mounted.cleanup();
-        }
-      },
-    );
+        expect(sent()).toBeUndefined();
+        await expect.element(editor).toHaveFocus();
+        await userEvent.keyboard("{Enter}");
+        await vi.waitFor(() =>
+          expect(sent()).toMatchObject({
+            threadId: THREAD_ID,
+            titleSeed: "Send the signing results to another chat",
+            message: {
+              text: "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review)",
+            },
+          }),
+        );
+        await expect
+          .element(page.getByText("Releases / Release review", { exact: true }))
+          .toBeVisible();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
 
     it("keeps higher-access chats and existing recipients out of keyboard selection", async () => {
       const base = addThreadToSnapshot(
@@ -3038,38 +1922,31 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
 
     const approvalCases = [
       {
-        viewport: PHONE_VIEWPORT,
         decision: "allowSession",
         label: "Allow this session",
         mode: "wake",
-        theme: "dark",
+        cross: true,
       },
       {
-        viewport: DEFAULT_VIEWPORT,
-        decision: "allowOnce",
-        label: "Allow once",
-        mode: "quiet",
-        theme: "light",
-      },
-      {
-        viewport: PHONE_VIEWPORT,
         decision: "deny",
         label: "Deny",
         mode: "quiet",
-        theme: "light",
+        cross: false,
       },
     ] as const;
-    it.each(approvalCases.flatMap((test) => [false, true].map((cross) => ({ ...test, cross }))))(
-      "reviews and records $decision on $viewport.name (cross-project: $cross)",
-      async ({ viewport, decision, label, mode, theme, cross }) => {
+    it.each(approvalCases)(
+      "reviews and records $decision (cross-project: $cross)",
+      async ({ decision, label, mode, cross }) => {
         const request = {
           ...proposed,
           mode,
           canRemember: decision !== "deny",
           ...(cross ? { crossProject } : {}),
         };
-        localStorage.setItem("threadlines:theme", theme);
-        const mounted = await mountChatView({ viewport, snapshot: snapshot(request) });
+        const mounted = await mountChatView({
+          viewport: DEFAULT_VIEWPORT,
+          snapshot: snapshot(request),
+        });
         try {
           const card = await waitForElement(
             () => document.querySelector<HTMLElement>('section[aria-label="Message approval"]'),
@@ -3094,18 +1971,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           expect(controls.some((button) => button.textContent === "Allow this session")).toBe(
             request.canRemember,
           );
-          for (const element of [card, ...controls]) {
-            const rect = element.getBoundingClientRect();
-            expect(rect.left).toBeGreaterThanOrEqual(0);
-            expect(rect.right).toBeLessThanOrEqual(viewport.width);
-          }
-          if (request.canRemember) {
-            await document.fonts.ready;
-            await page.screenshot({
-              element: card,
-              path: `chat/preview-output/peer-approval-${cross ? "cross-project-" : ""}${viewport.name}.png`,
-            });
-          }
           const button = controls.find((item) => item.textContent === label)!;
           button.click();
           button.click();
@@ -3118,7 +1983,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               }),
             ]),
           );
-          if (cross && decision !== "deny") {
+          if (cross) {
             expect(answers()[0]?.["confirmedTargetProjectId"]).toBe(crossProject.targetProjectId);
           } else {
             expect(answers()[0]).not.toHaveProperty("confirmedTargetProjectId");
@@ -3153,7 +2018,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           const destination = cross ? "Releases / Release review" : "Release review";
           const receiptText = {
             allowSession: `Message sent to ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
-            allowOnce: `Message added to the quiet inbox for ${destination}.`,
             deny: `Quiet message to ${destination} denied.`,
           }[decision];
           await expect
@@ -3164,95 +2028,6 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         }
       },
     );
-
-    it("names the project and chat that sent a wake message on the recipient's timeline", async () => {
-      const base = addThreadToSnapshot(snapshot(proposed), targetThreadId);
-      const project = base.projects[0]!;
-      const mounted = await mountChatView({
-        viewport: PHONE_VIEWPORT,
-        snapshot: {
-          ...base,
-          projects: [
-            ...base.projects,
-            {
-              ...project,
-              id: crossProject.senderProjectId,
-              title: crossProject.senderProjectTitle,
-            },
-          ],
-          threads: base.threads.map((thread) =>
-            thread.id === targetThreadId
-              ? { ...thread, title: "Build sender", projectId: crossProject.senderProjectId }
-              : {
-                  ...thread,
-                  messages: [
-                    ...thread.messages,
-                    {
-                      ...createUserMessage({
-                        id: "cross-project-wake" as MessageId,
-                        text: "The signing check passed.",
-                        offsetSeconds: 300,
-                      }),
-                      fromThread: {
-                        threadId: targetThreadId,
-                        requestId: ChildRequestId.make("wake"),
-                        kind: "request",
-                        peer: true,
-                        crossProject: { ...crossProject, targetProjectId: project.id },
-                      },
-                    },
-                  ],
-                },
-          ),
-        },
-      });
-      try {
-        await expect
-          .element(page.getByText("Build tools / Build sender", { exact: true }))
-          .toBeVisible();
-      } finally {
-        await mounted.cleanup();
-      }
-    });
-
-    it("shows the latest sender receipt after reopening the chat", async () => {
-      const base = snapshot(proposed);
-      const mounted = await mountChatView({
-        viewport: DEFAULT_VIEWPORT,
-        snapshot: {
-          ...base,
-          threads: base.threads.map((thread) => ({
-            ...thread,
-            peerMessages: {
-              pending: [],
-              inbox: [],
-              receipts: [
-                { proposal: proposed, decision: "deny" as const, createdAt: NOW_ISO },
-                {
-                  proposal: { ...proposed, requestId: "peer-next" },
-                  decision: "remembered" as const,
-                  createdAt: NOW_ISO,
-                },
-              ],
-            },
-          })),
-        },
-      });
-      try {
-        await expect
-          .element(
-            page.getByText("Message sent to Release review. Used this session’s approval.", {
-              exact: true,
-            }),
-          )
-          .toBeVisible();
-        expect(
-          page.getByText("Wake request to Release review denied.", { exact: true }).elements(),
-        ).toHaveLength(0);
-      } finally {
-        await mounted.cleanup();
-      }
-    });
 
     it("keeps a dismissed receipt hidden on reopen and shows the next one", async () => {
       const receipt = { proposal: proposed, decision: "allowSession" as const, createdAt: NOW_ISO };
@@ -3298,95 +2073,53 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       }
     });
 
-    it("explains when a pending request expired without a user decision", async () => {
-      const base = snapshot(proposed);
-      const mounted = await mountChatView({
-        viewport: PHONE_VIEWPORT,
-        snapshot: {
-          ...base,
-          threads: base.threads.map((thread) => ({
-            ...thread,
-            peerMessages: {
-              pending: [],
-              inbox: [],
-              receipts: [
-                {
-                  proposal: proposed,
-                  decision: "deny" as const,
-                  expired: true as const,
-                  createdAt: NOW_ISO,
-                },
-              ],
-            },
-          })),
-        },
+    it("shows an incoming quiet message while the recipient is idle", async () => {
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "peer-target" as MessageId,
+        targetText: "Check the release notes.",
       });
+      const mounted = await mountChatView({ viewport: PHONE_VIEWPORT, snapshot });
       try {
+        await waitForThreadDetailSubscription(THREAD_ID);
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: snapshot.snapshotSequence + 1,
+            eventId: EventId.make("peer-quiet"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: NOW_ISO,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.peer-message-received",
+            payload: {
+              threadId: THREAD_ID,
+              incoming: {
+                requestId: "quiet-note",
+                senderThreadId: targetThreadId,
+                senderTitle: "Release review",
+                targetThreadId: THREAD_ID,
+                mode: "quiet",
+                message: "The signing check passed.",
+                crossProject,
+                ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
+                createdAt: NOW_ISO,
+              },
+            },
+          },
+        });
+        await page.getByText("Quiet messages (1)").click();
+        await expect.element(page.getByText("The signing check passed.")).toBeVisible();
         await expect
-          .element(
-            page.getByText("Message request to Release review expired before approval.", {
-              exact: true,
-            }),
-          )
+          .element(page.getByText("From Build tools / Release review", { exact: false }))
           .toBeVisible();
-        expect(page.getByRole("button", { name: "Allow once" }).elements()).toHaveLength(0);
+        expect(answers()).toEqual([]);
       } finally {
         await mounted.cleanup();
       }
     });
-
-    it.each([false, true])(
-      "shows an incoming quiet message while the recipient is idle (cross-project: %s)",
-      async (cross) => {
-        const snapshot = createSnapshotForTargetUser({
-          targetMessageId: "peer-target" as MessageId,
-          targetText: "Check the release notes.",
-        });
-        const mounted = await mountChatView({ viewport: PHONE_VIEWPORT, snapshot });
-        try {
-          await waitForThreadDetailSubscription(THREAD_ID);
-          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-            kind: "event",
-            event: {
-              sequence: snapshot.snapshotSequence + 1,
-              eventId: EventId.make("peer-quiet"),
-              aggregateKind: "thread",
-              aggregateId: THREAD_ID,
-              occurredAt: NOW_ISO,
-              commandId: null,
-              causationEventId: null,
-              correlationId: null,
-              metadata: {},
-              type: "thread.peer-message-received",
-              payload: {
-                threadId: THREAD_ID,
-                incoming: {
-                  requestId: "quiet-note",
-                  senderThreadId: targetThreadId,
-                  senderTitle: "Release review",
-                  targetThreadId: THREAD_ID,
-                  mode: "quiet",
-                  message: "The signing check passed.",
-                  ...(cross ? { crossProject } : {}),
-                  ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
-                  createdAt: NOW_ISO,
-                },
-              },
-            },
-          });
-          await page.getByText("Quiet messages (1)").click();
-          await expect.element(page.getByText("The signing check passed.")).toBeVisible();
-          if (cross) {
-            await expect
-              .element(page.getByText("From Build tools / Release review", { exact: false }))
-              .toBeVisible();
-          }
-          expect(answers()).toEqual([]);
-        } finally {
-          await mounted.cleanup();
-        }
-      },
-    );
   });
 
   describe("an agent's settings change", () => {

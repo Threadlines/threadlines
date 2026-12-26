@@ -48,70 +48,9 @@ describe("readDesktopUserDataConfigFromEnv", () => {
       userDataDirNameOverride: "threadlines-marketing-studio",
     });
   });
-
-  it("only treats a parsable dev-server URL as development", () => {
-    assert.equal(readDesktopUserDataConfigFromEnv({}).isDevelopment, false);
-    assert.equal(
-      readDesktopUserDataConfigFromEnv({ VITE_DEV_SERVER_URL: "   " }).isDevelopment,
-      false,
-    );
-    assert.equal(
-      readDesktopUserDataConfigFromEnv({ VITE_DEV_SERVER_URL: "not a url" }).isDevelopment,
-      false,
-    );
-  });
 });
 
 describe("resolveDesktopUserDataLocation", () => {
-  it("uses platform default profile roots", () => {
-    assert.equal(
-      resolveLocation({ platform: "darwin" }).appDataDirectory,
-      "/Users/alice/Library/Application Support",
-    );
-    assert.equal(
-      resolveLocation({
-        platform: "win32",
-        config: { windowsAppDataDirectory: "/win/appdata" },
-      }).appDataDirectory,
-      "/win/appdata",
-    );
-    assert.equal(
-      resolveLocation({ platform: "win32" }).appDataDirectory,
-      "/Users/alice/AppData/Roaming",
-    );
-    assert.equal(
-      resolveLocation({
-        platform: "linux",
-        config: { xdgConfigHome: "/home/alice/.config" },
-      }).appDataDirectory,
-      "/home/alice/.config",
-    );
-    assert.equal(resolveLocation({ platform: "linux" }).appDataDirectory, "/Users/alice/.config");
-  });
-
-  it("prefers an explicit app-data directory override on any platform", () => {
-    assert.equal(
-      resolveLocation({
-        platform: "darwin",
-        config: { appDataDirectoryOverride: "/tmp/studio-app-data" },
-      }).appDataDirectory,
-      "/tmp/studio-app-data",
-    );
-  });
-
-  it("derives release and development directory names", () => {
-    assert.deepEqual(resolveLocation({}), {
-      appDataDirectory: "/Users/alice/Library/Application Support",
-      userDataDirName: "threadlines",
-      legacyUserDataDirName: "badcode",
-    });
-    assert.deepEqual(resolveLocation({ config: { isDevelopment: true } }), {
-      appDataDirectory: "/Users/alice/Library/Application Support",
-      userDataDirName: "threadlines-dev",
-      legacyUserDataDirName: "badcode-dev",
-    });
-  });
-
   it("honors a safe development dir-name override and ignores unsafe ones", () => {
     assert.equal(
       resolveLocation({

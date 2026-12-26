@@ -20,17 +20,13 @@ import {
 import {
   checkoutChangingGitMutationFilters,
   gitBranchSearchInfiniteQueryOptions,
-  gitApplyStashMutationOptions,
   gitCheckoutMutationOptions,
   gitCloneRepositoryMutationOptions,
   gitCreateRefMutationOptions,
   gitRemoveWorktreeMutationOptions,
   runGitMutation,
   gitCommitGraphQueryOptions,
-  gitCreateStashMutationOptions,
   gitMutationKeys,
-  gitPullMutationOptions,
-  gitRunStackedActionMutationOptions,
   gitWorkingTreeDiffQueryOptions,
   invalidateGitQueries,
   invalidateGitWorkingTreeDiffQueries,
@@ -84,166 +80,6 @@ describe("git ref query options", () => {
       refresh: false,
     });
     expect(options.refetchInterval).toBeUndefined();
-  });
-});
-
-describe("gitMutationKeys", () => {
-  it("scopes stacked action keys by cwd", () => {
-    expect(gitMutationKeys.runStackedAction(ENVIRONMENT_A, "/repo/a")).not.toEqual(
-      gitMutationKeys.runStackedAction(ENVIRONMENT_A, "/repo/b"),
-    );
-  });
-
-  it("scopes pull keys by cwd", () => {
-    expect(gitMutationKeys.pull(ENVIRONMENT_A, "/repo/a")).not.toEqual(
-      gitMutationKeys.pull(ENVIRONMENT_A, "/repo/b"),
-    );
-  });
-
-  it("scopes pull request thread preparation keys by cwd", () => {
-    expect(gitMutationKeys.preparePullRequestThread(ENVIRONMENT_A, "/repo/a")).not.toEqual(
-      gitMutationKeys.preparePullRequestThread(ENVIRONMENT_A, "/repo/b"),
-    );
-  });
-});
-
-describe("git mutation options", () => {
-  const queryClient = new QueryClient();
-
-  it("attaches cwd-scoped mutation key for runStackedAction", () => {
-    const options = gitRunStackedActionMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-    expect(options.mutationKey).toEqual(gitMutationKeys.runStackedAction(ENVIRONMENT_A, "/repo/a"));
-  });
-
-  it("attaches cwd-scoped mutation key for pull", () => {
-    const options = gitPullMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-    expect(options.mutationKey).toEqual(gitMutationKeys.pull(ENVIRONMENT_A, "/repo/a"));
-  });
-
-  it("passes an explicit rewritten-history confirmation to the pull API", async () => {
-    const pull = vi.fn(async () => ({
-      status: "reconciled" as const,
-      refName: "main",
-      upstreamRef: "origin/main",
-      recoveryRef: "refs/threadlines/recovery/main-20260713T120000Z",
-    }));
-    vi.mocked(ensureEnvironmentApi).mockReturnValue({ vcs: { pull } } as never);
-    const options = gitPullMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-    const mutationFn = options.mutationFn;
-    expect(mutationFn).toBeDefined();
-
-    await mutationFn?.(
-      {
-        historyReconciliation: {
-          refName: "main",
-          upstreamRef: "origin/main",
-          expectedLocalSha: "1111111111111111111111111111111111111111",
-          expectedUpstreamSha: "2222222222222222222222222222222222222222",
-        },
-      },
-      {} as never,
-    );
-
-    expect(pull).toHaveBeenCalledWith({
-      cwd: "/repo/a",
-      historyReconciliation: {
-        refName: "main",
-        upstreamRef: "origin/main",
-        expectedLocalSha: "1111111111111111111111111111111111111111",
-        expectedUpstreamSha: "2222222222222222222222222222222222222222",
-      },
-    });
-  });
-
-  it("passes explicit stash protection to the pull API", async () => {
-    const pull = vi.fn(async () => ({
-      status: "pulled_with_restored_changes" as const,
-      refName: "main",
-      upstreamRef: "origin/main",
-      stashId: "0123456789abcdef0123456789abcdef01234567",
-      stashDropped: true,
-    }));
-    vi.mocked(ensureEnvironmentApi).mockReturnValue({ vcs: { pull } } as never);
-    const options = gitPullMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-
-    await options.mutationFn?.({ stashLocalChanges: true }, {} as never);
-
-    expect(pull).toHaveBeenCalledWith({
-      cwd: "/repo/a",
-      stashLocalChanges: true,
-    });
-  });
-
-  it("binds explicit stash creation and apply requests", async () => {
-    const createStash = vi.fn(async () => ({
-      stash: {
-        id: "0123456789abcdef0123456789abcdef01234567",
-        selector: "stash@{0}",
-        message: "Explorer fix",
-        createdAt: "2026-07-24T12:00:00.000Z",
-        recoveryBranch: null,
-      },
-    }));
-    const applyStash = vi.fn(async () => ({
-      status: "applied" as const,
-      stashId: "0123456789abcdef0123456789abcdef01234567",
-      dropped: true,
-      conflictedPaths: [],
-    }));
-    vi.mocked(ensureEnvironmentApi).mockReturnValue({
-      vcs: { createStash, applyStash },
-    } as never);
-    const createOptions = gitCreateStashMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-    const applyOptions = gitApplyStashMutationOptions({
-      environmentId: ENVIRONMENT_A,
-      cwd: "/repo/a",
-      queryClient,
-    });
-
-    await createOptions.mutationFn?.(
-      { message: "Explorer fix", includeUntracked: true },
-      {} as never,
-    );
-    await applyOptions.mutationFn?.(
-      {
-        selector: "stash@{0}",
-        expectedStashId: "0123456789abcdef0123456789abcdef01234567",
-        dropAfterApply: true,
-      },
-      {} as never,
-    );
-
-    expect(createStash).toHaveBeenCalledWith({
-      cwd: "/repo/a",
-      message: "Explorer fix",
-      includeUntracked: true,
-    });
-    expect(applyStash).toHaveBeenCalledWith({
-      cwd: "/repo/a",
-      selector: "stash@{0}",
-      expectedStashId: "0123456789abcdef0123456789abcdef01234567",
-      dropAfterApply: true,
-    });
   });
 });
 

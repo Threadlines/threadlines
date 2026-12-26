@@ -6,12 +6,40 @@ import { fileURLToPath } from "node:url";
 // (enforced by scripts/ci-precheck.test.ts).
 export const REQUIRED_CI_CHECKS = [
   "Checks and Build",
+  "Typecheck Web",
+  "Typecheck Packages",
+  "Web Unit Test",
   "Unit Test",
-  ...Array.from({ length: 11 }, (_, i) => `Server Test (${i + 1}/11)`),
+  "Server Test (1/11)",
+  "Server Test (2/11)",
+  "Server Test (3/11)",
+  "Server Test (4/11)",
+  "Server Test (5/11)",
+  "Server Test (6/11)",
+  "Server Test (7/11)",
+  "Server Test (8/11)",
+  "Server Test (9/11)",
+  "Server Test (10/11)",
+  "Server Test (11/11)",
   "Windows Test (desktop)",
+  "Windows Test (native)",
   "Windows Test (packages)",
+  "Windows Test (server)",
+  "Windows Test (providers)",
+  "Windows Test (builds)",
+  "Windows Test (index)",
+  "Windows Test (cleanup)",
   "Windows Test (git)",
-  ...Array.from({ length: 10 }, (_, i) => `Browser Test (${i + 1}/10)`),
+  "Browser Test (1/10)",
+  "Browser Test (2/10)",
+  "Browser Test (3/10)",
+  "Browser Test (4/10)",
+  "Browser Test (5/10)",
+  "Browser Test (6/10)",
+  "Browser Test (7/10)",
+  "Browser Test (8/10)",
+  "Browser Test (9/10)",
+  "Browser Test (10/10)",
   "Release Smoke",
 ];
 
@@ -183,12 +211,14 @@ async function evaluatePush({
   pushBefore,
   pnpmCacheKeyPrefix = "",
   pnpmLockHash = "",
+  windowsNativeCacheKeyPrefix = "",
 }) {
   if (githubRef !== "refs/heads/main") {
     return {
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: `Push ref ${githubRef} is not refs/heads/main; running full CI.`,
     };
@@ -207,6 +237,7 @@ async function evaluatePush({
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: `Commit ${githubSha} has no passing main merge_group CI run; running full CI.`,
     };
@@ -221,6 +252,7 @@ async function evaluatePush({
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: `merge_group run ${newestRun.id} did not pass every required check on ${githubSha}; running full CI.`,
     };
@@ -265,10 +297,34 @@ async function evaluatePush({
     }
   }
 
+  // Independently keep the main-scoped Windows computer-use native helper
+  // cache warm whenever no cache matching the current source-hash prefix exists
+  // on main (first rollout, C++ source changes, or cache eviction).
+  let warmWindowsNativeCache = false;
+  if (windowsNativeCacheKeyPrefix) {
+    try {
+      const nativeCachesPayload = await api.get(
+        `repos/${repository}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(windowsNativeCacheKeyPrefix)}&per_page=100`,
+      );
+      if (Array.isArray(nativeCachesPayload?.actions_caches)) {
+        const hasMainNativeCache = nativeCachesPayload.actions_caches.some(
+          (entry) =>
+            typeof entry?.key === "string" && entry.key.startsWith(windowsNativeCacheKeyPrefix),
+        );
+        warmWindowsNativeCache = !hasMainNativeCache;
+      } else {
+        warmWindowsNativeCache = true;
+      }
+    } catch {
+      warmWindowsNativeCache = true;
+    }
+  }
+
   return {
     skipPushCi: true,
     reusePrVerdict: false,
     warmCache,
+    warmWindowsNativeCache,
     reusedRunUrl: sanitizeRunUrl(newestRun.html_url, repository),
     reason: `merge_group run ${newestRun.id} already passed every required check on ${githubSha}; skipping duplicate push CI.`,
   };
@@ -473,6 +529,7 @@ export async function evaluatePrecheck(input) {
     pushBefore = "",
     pnpmCacheKeyPrefix = "",
     pnpmLockHash = "",
+    windowsNativeCacheKeyPrefix = "",
     mergeGroupHeadRef = "",
     mergeGroupBaseRef = "",
     mergeGroupBaseSha = "",
@@ -489,23 +546,28 @@ export async function evaluatePrecheck(input) {
         pushBefore,
         pnpmCacheKeyPrefix,
         pnpmLockHash,
+        windowsNativeCacheKeyPrefix,
       });
     }
     if (eventName === "merge_group") {
-      return await evaluateMergeGroup({
-        api,
-        repository,
-        githubSha,
-        mergeGroupHeadRef,
-        mergeGroupBaseRef,
-        mergeGroupBaseSha,
-        nowMs,
-      });
+      return {
+        warmWindowsNativeCache: false,
+        ...(await evaluateMergeGroup({
+          api,
+          repository,
+          githubSha,
+          mergeGroupHeadRef,
+          mergeGroupBaseRef,
+          mergeGroupBaseSha,
+          nowMs,
+        })),
+      };
     }
     return {
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: `Event ${eventName} runs full CI.`,
     };
@@ -515,6 +577,7 @@ export async function evaluatePrecheck(input) {
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: `Precheck failed open due to error (${message}); running full CI.`,
     };
@@ -528,6 +591,7 @@ function writeOutputs(result) {
     `skip_push_ci=${result.skipPushCi ? "true" : "false"}`,
     `reuse_pr_verdict=${result.reusePrVerdict ? "true" : "false"}`,
     `warm_cache=${result.warmCache ? "true" : "false"}`,
+    `warm_windows_native_cache=${result.warmWindowsNativeCache ? "true" : "false"}`,
     `reused_run_url=${safeUrl}`,
   ];
   if (outputPath) {
@@ -544,6 +608,7 @@ async function main() {
   const pushBefore = process.env.BEFORE ?? "";
   const pnpmCacheKeyPrefix = process.env.PNPM_CACHE_KEY_PREFIX ?? "";
   const pnpmLockHash = process.env.PNPM_LOCK_HASH ?? "";
+  const windowsNativeCacheKeyPrefix = process.env.WINDOWS_NATIVE_CACHE_KEY_PREFIX ?? "";
   const mergeGroupHeadRef = process.env.MERGE_GROUP_HEAD_REF ?? "";
   const mergeGroupBaseRef = process.env.MERGE_GROUP_BASE_REF ?? "";
   const mergeGroupBaseSha = process.env.MERGE_GROUP_BASE_SHA ?? "";
@@ -553,6 +618,7 @@ async function main() {
       skipPushCi: false,
       reusePrVerdict: false,
       warmCache: false,
+      warmWindowsNativeCache: false,
       reusedRunUrl: "",
       reason: "Missing GitHub environment context; failing open and running full CI.",
     };
@@ -571,6 +637,7 @@ async function main() {
     pushBefore,
     pnpmCacheKeyPrefix,
     pnpmLockHash,
+    windowsNativeCacheKeyPrefix,
     mergeGroupHeadRef,
     mergeGroupBaseRef,
     mergeGroupBaseSha,

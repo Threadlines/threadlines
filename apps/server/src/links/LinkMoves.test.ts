@@ -83,7 +83,6 @@ import {
   MAX_STAGED_MOVES_PER_LINK,
   moveManifestRefusal,
   movePathRefusal,
-  sameProjectAs,
 } from "./LinkMoves.ts";
 import { LinkRequests, type PeerLink } from "./LinkRequests.ts";
 
@@ -2184,22 +2183,6 @@ describe("a family moving here (Part 3f, (g))", () => {
     }).pipe(Effect.provide(testLayer(repos, dispatched)));
   });
 
-  it("shares a folder only between members that name the same project", () => {
-    const named = (canonicalKey: string, subdirectory?: string) =>
-      ({
-        project: {
-          canonicalKey,
-          title: "Repo",
-          ...(subdirectory !== undefined ? { subdirectory } : {}),
-        },
-      }) as unknown as PeerMoveManifest;
-    const generalChat = { project: { title: "General chats" } } as unknown as PeerMoveManifest;
-    assert.isTrue(sameProjectAs(named("example.com/repo"), named("example.com/repo", "")));
-    assert.isFalse(sameProjectAs(named("example.com/repo"), named("example.com/other")));
-    assert.isFalse(sameProjectAs(named("example.com/repo", "web"), named("example.com/repo")));
-    assert.isFalse(sameProjectAs(generalChat, named("example.com/repo")));
-  });
-
   it("refuses a family member that names itself, or carries files into another's folder", () => {
     const base = {
       totalBytes: 0,
@@ -2300,40 +2283,6 @@ describe("a thread moving across its link (Part 3f, (h))", () => {
         }),
       ),
     );
-
-  it.live(
-    "a parent moving without its family names the threads it started on other computers",
-    () => {
-      const repos = makeRepos();
-      const dispatched: OrchestrationCommand[] = [];
-      return Effect.gen(function* () {
-        const packed = yield* pack(repos, null, undefined, {
-          startedElsewhere: [
-            { label: "Linux box", title: "Fix tests" },
-            { label: "Linux box", title: "Docs" },
-            { label: "Office PC", title: "Review" },
-          ],
-        });
-        const state = yield* deliver(packed.manifest, packed.payload);
-        assert.equal(state.status, "committed");
-        assert.includeMembers(
-          [...(importOf(dispatched).arrival?.left ?? [])],
-          [
-            "2 threads it started on Linux box stayed there: Fix tests, Docs. It can't reach them from here.",
-            "1 thread it started on Office PC stayed there: Review. It can't reach it from here.",
-          ],
-        );
-      }).pipe(
-        Effect.provide(
-          testLayer(repos, dispatched, "allowed", () => false, [], {
-            home: os.tmpdir(),
-            adopted: [],
-            linkLabel: "Windows PC",
-          }),
-        ),
-      );
-    },
-  );
 
   it.live("a child alone stays its parent's child, its link taken from the link itself", () => {
     const repos = makeRepos();

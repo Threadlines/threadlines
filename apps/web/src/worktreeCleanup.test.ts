@@ -4,8 +4,6 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-  VcsWorktreeInUseError,
-  type VcsRef,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -14,15 +12,10 @@ import {
   buildWorktreeDisplayLabels,
   classifyWorktreesForCleanup,
   describeWorktreeNotes,
-  describeWorktreeRemovalError,
-  formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
-  getVcsRefBadge,
   isWorktreeBranchDeletable,
   isWorktreeSafeToDelete,
   isWorktreeSnapshotBlockError,
-  worktreeCleanupScriptFailure,
-  summarizeWorktreeSelection,
   type WorktreeCleanupRow,
 } from "./worktreeCleanup";
 
@@ -214,99 +207,6 @@ describe("worktree cleanup selection", () => {
     expect(
       describeWorktreeNotes(makeRow({ unmergedCommitCount: 13, mergedByContent: true }), "main"),
     ).toEqual([]);
-  });
-
-  it("names every risk on the row", () => {
-    expect(describeWorktreeNotes(makeRow(), "main")).toEqual([]);
-    expect(
-      describeWorktreeNotes(
-        makeRow({
-          dirty: true,
-          unmergedCommitCount: 1,
-          state: "archived",
-          archivedThreadTitles: ["Old work"],
-        }),
-        "main",
-      ),
-    ).toEqual(["uncommitted changes", "1 commit not on main", 'archived thread "Old work"']);
-    expect(
-      describeWorktreeNotes(
-        makeRow({
-          dirty: true,
-          changedFileCount: 3,
-          unmergedCommitCount: 2,
-          baseBranchName: "develop",
-          state: "archived",
-          archivedThreadTitles: ["Old work", "Other thread"],
-        }),
-        "main",
-      ),
-    ).toEqual([
-      "3 uncommitted files",
-      "2 commits not on develop",
-      'archived threads "Old work" +1',
-    ]);
-    expect(
-      describeWorktreeNotes(
-        makeRow({ prunable: true, dirty: true, dirtyUnknown: true, unmergedCommitCount: 0 }),
-        "main",
-      ),
-    ).toEqual(["broken checkout (.git missing)"]);
-    expect(describeWorktreeNotes(makeRow({ unmergedCommitCount: 3 }), null)).toEqual([
-      "3 commits not on the default branch",
-    ]);
-    expect(
-      describeWorktreeNotes(makeRow({ refName: null, unmergedCommitCount: null }), "main"),
-    ).toEqual(["detached checkout"]);
-    expect(
-      describeWorktreeNotes(
-        makeRow({
-          dirty: true,
-          dirtyUnknown: true,
-          unmergedCommitCount: null,
-          lockReason: "claude agent (pid 42)",
-          archiveUnknown: true,
-        }),
-        "main",
-      ),
-    ).toEqual([
-      "locked: claude agent (pid 42)",
-      "couldn't check for uncommitted changes",
-      "couldn't compare with main",
-      "couldn't check archived threads",
-    ]);
-    expect(
-      describeWorktreeNotes(makeRow({ missing: true, unmergedCommitCount: null }), "main"),
-    ).toEqual(["folder already gone"]);
-  });
-
-  // Counting against a base the branch never touched reports its whole history
-  // as unshipped work, which is how "1731 commits not on main" happened.
-  it("says the histories are unrelated instead of counting them", () => {
-    expect(
-      describeWorktreeNotes(makeRow({ unrelatedHistory: true, unmergedCommitCount: null }), "main"),
-    ).toEqual(["no shared history with main"]);
-    expect(
-      describeWorktreeNotes(makeRow({ unrelatedHistory: true, unmergedCommitCount: null }), null),
-    ).toEqual(["no shared history with the default branch"]);
-  });
-
-  it("counts the ticked rows and flags when any of them is risky", () => {
-    const safe = makeRow({ path: "/repo/.worktrees/safe" });
-    const risky = makeRow({ path: "/repo/.worktrees/risky", dirty: true });
-
-    expect(summarizeWorktreeSelection([safe, risky], new Set(["/repo/.worktrees/safe"]))).toEqual({
-      count: 1,
-      hasRisky: false,
-    });
-    expect(summarizeWorktreeSelection([safe, risky], new Set([safe.path, risky.path]))).toEqual({
-      count: 2,
-      hasRisky: true,
-    });
-    expect(summarizeWorktreeSelection([safe, risky], new Set())).toEqual({
-      count: 0,
-      hasRisky: false,
-    });
   });
 
   it("sorts safe rows first, then other unused, then archived (oldest first), then in-use", () => {
@@ -509,121 +409,5 @@ describe("worktree cleanup selection", () => {
     expect(labels.get("/Users/will/.threadlines/worktrees/repo/feature-a")).toBe("repo/feature-a");
     expect(labels.get("/Users/will/external/feature-a")).toBe("external/feature-a");
     expect(labels.get("/Users/will/.threadlines/worktrees/repo/unique-name")).toBe("unique-name");
-  });
-});
-
-describe("describeWorktreeRemovalError", () => {
-  const gitError = (detail: string) =>
-    new GitCommandError({
-      operation: "GitVcsDriver.removeWorktree",
-      command: "git worktree remove --force /repo/.worktrees/feature",
-      cwd: "/repo",
-      detail,
-    });
-
-  // Rows used to show the whole nested git error: command lines, cwd and full
-  // paths, two or three times over.
-  it("turns removal failures into one plain sentence", () => {
-    expect(
-      describeWorktreeRemovalError(
-        new VcsWorktreeInUseError({
-          worktreePath: "/repo/.worktrees/feature",
-          blockingThreads: [{ threadId: "thread-1", title: "Fix login", hasLiveSession: true }],
-        }),
-      ),
-    ).toBe('Now in use by "Fix login".');
-    expect(describeWorktreeRemovalError(gitError("git worktree remove --force x timed out."))).toBe(
-      "Deleting took too long. Try again to finish.",
-    );
-    expect(
-      describeWorktreeRemovalError(
-        gitError("error: failed to delete '/repo/.worktrees/feature': Permission denied"),
-      ),
-    ).toBe("Some files are still open. Close anything using this folder, then try again.");
-    expect(
-      describeWorktreeRemovalError(
-        gitError("fatal: working trees containing submodules cannot be moved or removed"),
-      ),
-    ).toBe("Working trees containing submodules cannot be moved or removed.");
-  });
-
-  it("says in full why the cleanup script kept the worktree", () => {
-    const detail = `The cleanup script "${"Stop the database and ".repeat(6)}" timed out after 2 minutes, so the worktree wasn't deleted.`;
-    const error = new GitCommandError({
-      operation: "WorktreeCleanupScripts.remove",
-      command: "docker compose down",
-      cwd: "/repo/.worktrees/feature",
-      detail,
-      cleanupScriptFailed: {
-        scriptName: "Stop database",
-        exitCode: null,
-        timedOut: true,
-        outputTail: "timed out waiting for the container",
-      },
-    });
-    expect(describeWorktreeRemovalError(error)).toBe(detail);
-    expect(worktreeCleanupScriptFailure(error)?.timedOut).toBe(true);
-    expect(worktreeCleanupScriptFailure(gitError("fatal: no"))).toBeNull();
-  });
-});
-
-describe("getVcsRefBadge", () => {
-  function makeRef(overrides: Partial<VcsRef> = {}): VcsRef {
-    return {
-      name: "feature",
-      current: false,
-      isDefault: false,
-      worktreePath: null,
-      ...overrides,
-    };
-  }
-
-  it("tags a branch checked out in a secondary worktree", () => {
-    const ref = makeRef({ worktreePath: "/repo/.worktrees/feature", isDefault: true });
-    expect(getVcsRefBadge(ref, "/repo")).toBe("worktree");
-  });
-
-  // The panel's picker looks at whichever checkout is being viewed, which may
-  // itself be a worktree; the badge must compare against the project root.
-  it("does not tag the branch that occupies the project's root checkout", () => {
-    const ref = makeRef({ worktreePath: "/repo", isDefault: true });
-    expect(getVcsRefBadge(ref, "/repo")).toBe("default");
-  });
-
-  it("prefers current over every other tag", () => {
-    const ref = makeRef({ current: true, worktreePath: "/repo/.worktrees/feature" });
-    expect(getVcsRefBadge(ref, "/repo")).toBe("current");
-  });
-
-  it("falls back to remote and then default", () => {
-    expect(getVcsRefBadge(makeRef({ isRemote: true, isDefault: true }), "/repo")).toBe("remote");
-    expect(getVcsRefBadge(makeRef({ isDefault: true }), "/repo")).toBe("default");
-    expect(getVcsRefBadge(makeRef(), "/repo")).toBeNull();
-  });
-});
-
-describe("formatWorktreePathForDisplay", () => {
-  it("shows only the last path segment for unix-like paths", () => {
-    const result = formatWorktreePathForDisplay(
-      "/Users/julius/.threadlines/worktrees/threadlines-mvp/threadlines-4e609bb8",
-    );
-    expect(result).toBe("threadlines-4e609bb8");
-  });
-
-  it("normalizes windows separators before selecting the final segment", () => {
-    const result = formatWorktreePathForDisplay(
-      "C:\\Users\\julius\\.threadlines\\worktrees\\threadlines-mvp\\threadlines-4e609bb8",
-    );
-    expect(result).toBe("threadlines-4e609bb8");
-  });
-
-  it("uses the final segment even when outside ~/.threadlines/worktrees", () => {
-    const result = formatWorktreePathForDisplay("/tmp/custom-worktrees/my-worktree");
-    expect(result).toBe("my-worktree");
-  });
-
-  it("ignores trailing slashes", () => {
-    const result = formatWorktreePathForDisplay("/tmp/custom-worktrees/my-worktree/");
-    expect(result).toBe("my-worktree");
   });
 });

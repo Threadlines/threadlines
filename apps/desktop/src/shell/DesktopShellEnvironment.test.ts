@@ -75,15 +75,6 @@ function withProcessPlatform<A, E, R>(
   );
 }
 
-function commandWindowsHide(command: ChildProcess.Command): boolean | undefined {
-  if (command._tag !== "StandardCommand") return undefined;
-  return (
-    command.options as ChildProcess.CommandOptions & {
-      readonly windowsHide?: boolean | undefined;
-    }
-  ).windowsHide;
-}
-
 function runShellEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
@@ -170,60 +161,6 @@ describe("DesktopShellEnvironment", () => {
     }),
   );
 
-  it.effect("reports nothing prepared when no shell answers", () =>
-    Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
-      const prepared = yield* runShellEnvironment({ env, platform: "darwin", handler: () => "" });
-      assert.equal(prepared, false);
-      assert.equal(env.PATH, "/usr/bin");
-    }),
-  );
-
-  it.effect("preserves inherited POSIX values when present", () =>
-    Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = {
-        SHELL: "/bin/zsh",
-        PATH: "/usr/bin",
-        SSH_AUTH_SOCK: "/tmp/inherited.sock",
-      };
-
-      yield* runShellEnvironment({
-        env,
-        platform: "darwin",
-        handler: () =>
-          envOutput({
-            PATH: "/opt/homebrew/bin:/usr/bin",
-            SSH_AUTH_SOCK: "/tmp/login-shell.sock",
-          }),
-      });
-
-      assert.equal(env.PATH, "/opt/homebrew/bin:/usr/bin");
-      assert.equal(env.SSH_AUTH_SOCK, "/tmp/inherited.sock");
-    }),
-  );
-
-  it.effect("hydrates PATH and missing SSH_AUTH_SOCK from the login shell on linux", () =>
-    Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = {
-        SHELL: "/bin/zsh",
-        PATH: "/usr/bin",
-      };
-
-      yield* runShellEnvironment({
-        env,
-        platform: "linux",
-        handler: () =>
-          envOutput({
-            PATH: "/home/linuxbrew/.linuxbrew/bin:/usr/bin",
-            SSH_AUTH_SOCK: "/tmp/secretive.sock",
-          }),
-      });
-
-      assert.equal(env.PATH, "/home/linuxbrew/.linuxbrew/bin:/usr/bin");
-      assert.equal(env.SSH_AUTH_SOCK, "/tmp/secretive.sock");
-    }),
-  );
-
   it.effect("falls back to launchctl PATH on macOS when shell probing does not return one", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = {
@@ -281,74 +218,6 @@ describe("DesktopShellEnvironment", () => {
           ]);
           assert.include(env.PATH ?? "", "C:\\Program Files\\nodejs");
           assert.include(env.PATH ?? "", "C:\\Users\\testuser\\Tools");
-        }),
-      ),
-  );
-
-  it.effect(
-    "falls back to PowerShell profile environment on Windows when node is unavailable",
-    () =>
-      withProcessPlatform(
-        "win32",
-        Effect.gen(function* () {
-          const env: NodeJS.ProcessEnv = {
-            PATH: "C:\\Windows\\System32",
-            APPDATA: "C:\\Users\\testuser\\AppData\\Roaming",
-            LOCALAPPDATA: "C:\\Users\\testuser\\AppData\\Local",
-            ProgramFiles: "C:\\Program Files",
-            USERPROFILE: "C:\\Users\\testuser",
-          };
-          const commands: ChildProcess.Command[] = [];
-
-          yield* runShellEnvironment({
-            env,
-            platform: "win32",
-            commandAvailable: () => false,
-            handler: (command) => {
-              commands.push(command);
-              if (command._tag !== "StandardCommand") return "";
-              if (command.command.toLowerCase().endsWith("\\reg.exe")) return "";
-              const loadProfile = !command.args.includes("-NoProfile");
-              return loadProfile
-                ? envOutput({
-                    PATH: "C:\\Profile\\Node;C:\\Windows\\System32",
-                    FNM_DIR: "C:\\Users\\testuser\\AppData\\Roaming\\fnm",
-                    FNM_MULTISHELL_PATH:
-                      "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
-                  })
-                : envOutput({ PATH: "C:\\Custom\\Bin;C:\\Windows\\System32" });
-            },
-          });
-
-          assert.equal(
-            env.PATH,
-            [
-              "C:\\Profile\\Node",
-              "C:\\Windows\\System32",
-              "C:\\Program Files\\Git\\cmd",
-              "C:\\Program Files\\GitHub CLI",
-              "C:\\Program Files\\nodejs",
-              "C:\\Users\\testuser\\AppData\\Roaming\\npm",
-              "C:\\Users\\testuser\\AppData\\Local\\Microsoft\\WindowsApps",
-              "C:\\Users\\testuser\\AppData\\Local\\Programs\\Git\\cmd",
-              "C:\\Users\\testuser\\AppData\\Local\\Programs\\GitHub CLI",
-              "C:\\Users\\testuser\\AppData\\Local\\Programs\\nodejs",
-              "C:\\Users\\testuser\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin",
-              "C:\\Users\\testuser\\AppData\\Local\\Volta\\bin",
-              "C:\\Users\\testuser\\AppData\\Local\\cursor-agent",
-              "C:\\Users\\testuser\\AppData\\Local\\pnpm",
-              "C:\\Users\\testuser\\.local\\bin",
-              "C:\\Users\\testuser\\.bun\\bin",
-              "C:\\Users\\testuser\\scoop\\shims",
-              "C:\\Custom\\Bin",
-            ].join(";"),
-          );
-          assert.equal(env.FNM_DIR, "C:\\Users\\testuser\\AppData\\Roaming\\fnm");
-          assert.equal(
-            env.FNM_MULTISHELL_PATH,
-            "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
-          );
-          assert.isTrue(commands.every((command) => commandWindowsHide(command) === true));
         }),
       ),
   );

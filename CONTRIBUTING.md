@@ -98,6 +98,11 @@ also need `vp run --cache '@threadlines/web#test:browser'`, which CI runs
 separately. Save `vp run test`, the full suite, for broad changes. Never run
 `bun test`.
 
+Use `--no-cache` in place of `--cache` when you switch Node versions, install
+a browser or set an environment variable to enable an optional test. A cached
+run can replay a skip or omit the variable. Use `--no-cache` to check a flaky
+test too.
+
 ### On Windows
 
 - Clone outside folders that OneDrive syncs, which by default includes Desktop

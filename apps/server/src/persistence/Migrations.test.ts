@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  SqlitePersistenceMemory,
   DEFAULT_SQLITE_ANALYSIS_LIMIT,
   DEFAULT_SQLITE_MMAP_BYTES,
   resolveDefaultSqliteMmapBytes,
@@ -23,6 +24,23 @@ import {
   runMigrations,
 } from "./Migrations.ts";
 import * as NodeSqliteClient from "./NodeSqliteClient.ts";
+
+it.effect("gives each in-memory test its own writable, migrated database", () =>
+  Effect.gen(function* () {
+    const check = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [history] = yield* sql<{
+        count: number;
+      }>`SELECT count(*) AS count FROM effect_sql_migrations`;
+      assert.equal(history?.count, migrationEntries.length);
+      yield* sql`CREATE TABLE isolated (id INTEGER PRIMARY KEY)`;
+      yield* sql`DELETE FROM effect_sql_migrations`;
+    }).pipe(Effect.provide(SqlitePersistenceMemory));
+    yield* check;
+    yield* check;
+    yield* check;
+  }),
+);
 
 it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
   it.effect(

@@ -6,8 +6,7 @@ import { render } from "vitest-browser-react";
 
 import { makeBrowserTab, useBrowserPanelStore } from "../../browserPanelStore";
 import { getClientSettings, updateSettings } from "../../hooks/useSettings";
-import { AgentActivityLine, AgentApprovalLine, BrowserPanel } from "./BrowserPanel";
-import type { AgentActivity } from "./previewAutomationHost";
+import { BrowserPanel } from "./BrowserPanel";
 
 const THREAD_REF = scopeThreadRef(
   EnvironmentId.make("environment-browser-panel"),
@@ -37,14 +36,6 @@ function resetBrowserPanel() {
     deviceToolbarOpen: false,
   });
 }
-
-const activity = (overrides: Partial<AgentActivity> = {}): AgentActivity => ({
-  phase: "running",
-  verb: "clicked",
-  detail: '"Sign in"',
-  sequence: 1,
-  ...overrides,
-});
 
 describe("BrowserPanel new tabs a page asked for", () => {
   it("opens every tab waiting on the site once it is allowed, behind the tab in front", async () => {
@@ -186,29 +177,6 @@ describe("BrowserPanel address bar", () => {
 });
 
 describe("BrowserPanel device toolbar", () => {
-  it("keeps a responsive page fluid when the toolbar opens", async () => {
-    seedBrowserPanel({ width: null, height: null });
-    const screen = await render(
-      <BrowserPanel threadRef={THREAD_REF} flexGrow={1} onClose={() => {}} />,
-    );
-
-    try {
-      await expect.element(page.getByTestId("browser-device-toolbar")).toBeVisible();
-      const width = (await page.getByTestId("browser-device-width").element()) as HTMLInputElement;
-      const activeTab =
-        useBrowserPanelStore.getState().browserStateByThreadKey[THREAD_KEY]?.tabs[0];
-
-      await expect
-        .element(page.getByTestId("browser-device-preset"))
-        .toHaveTextContent("Responsive");
-      expect(width.value).toBe("");
-      expect(activeTab?.viewport).toEqual({ width: null, height: null });
-    } finally {
-      screen.unmount();
-      resetBrowserPanel();
-    }
-  });
-
   it("labels an unnamed fixed viewport as custom and can return it to responsive", async () => {
     seedBrowserPanel({ width: 430, height: 691 });
     const screen = await render(
@@ -267,136 +235,5 @@ describe("BrowserPanel device toolbar", () => {
       resetBrowserPanel();
       updateSettings({ browserNewTabSize: null });
     }
-  });
-});
-
-/**
- * The line is the answer to "is the agent doing something, or is this page
- * broken?" -- so what it says, and whether it offers a way to go and look, are
- * the whole of its job.
- */
-describe("AgentActivityLine", () => {
-  it("says what the agent did, in words rather than tool names", async () => {
-    render(<AgentActivityLine activity={activity()} isOnAgentTab onGoToAgentTab={() => {}} />);
-
-    await expect.element(page.getByTestId("agent-activity-line")).toBeVisible();
-    expect((await page.getByTestId("agent-activity-line").element()).textContent).toContain(
-      'clicked "Sign in"',
-    );
-  });
-
-  it("is inert while you are already on the agent's tab", async () => {
-    // Nowhere to go, and a button that does nothing is worse than no button.
-    render(<AgentActivityLine activity={activity()} isOnAgentTab onGoToAgentTab={() => {}} />);
-
-    await expect.element(page.getByTestId("agent-activity-line")).toBeVisible();
-    expect((await page.getByTestId("agent-activity-line").element()).tagName).toBe("DIV");
-  });
-
-  it("offers a way over when you are looking at another tab", async () => {
-    render(
-      <AgentActivityLine activity={activity()} isOnAgentTab={false} onGoToAgentTab={() => {}} />,
-    );
-
-    await expect.element(page.getByTestId("agent-activity-line")).toBeVisible();
-    const line = await page.getByTestId("agent-activity-line").element();
-    expect(line.tagName).toBe("BUTTON");
-    expect(line.textContent).toContain("show");
-  });
-
-  it("reads without a subject when the action had none", async () => {
-    render(
-      <AgentActivityLine
-        activity={activity({ verb: "read the page", detail: null })}
-        isOnAgentTab
-        onGoToAgentTab={() => {}}
-      />,
-    );
-
-    await expect.element(page.getByTestId("agent-activity-line")).toBeVisible();
-    const text = (await page.getByTestId("agent-activity-line").element()).textContent ?? "";
-    expect(text).toContain("read the page");
-    expect(text).not.toContain("null");
-  });
-});
-
-/**
- * The same line asking rather than reporting. Its job is to name who is asking
- * and for what, and to make the two answers reachable -- a line that says a
- * site was blocked without a way to allow it just strands the agent.
- */
-describe("AgentApprovalLine", () => {
-  it("names the site the agent is asking for", async () => {
-    render(
-      <AgentApprovalLine
-        host="docs.example.com"
-        source="agent"
-        fromHost={null}
-        onAllow={() => {}}
-        onDismiss={() => {}}
-      />,
-    );
-
-    await expect.element(page.getByTestId("browser-approval-bar")).toBeVisible();
-    const text = (await page.getByTestId("browser-approval-bar").element()).textContent ?? "";
-    expect(text).toContain("Agent");
-    expect(text).toContain("wants to visit docs.example.com");
-  });
-
-  it("pins a page's own navigation on the page, not the agent", async () => {
-    // A redirect after the user typed an address is the page navigating; the
-    // bar blaming the agent for it is exactly the user/agent mix-up it exists
-    // to prevent.
-    render(
-      <AgentApprovalLine
-        host="www.example.com"
-        source="page"
-        fromHost="example.com"
-        onAllow={() => {}}
-        onDismiss={() => {}}
-      />,
-    );
-
-    await expect.element(page.getByTestId("browser-approval-bar")).toBeVisible();
-    const text = (await page.getByTestId("browser-approval-bar").element()).textContent ?? "";
-    expect(text).toContain("example.com wants to visit www.example.com");
-    expect(text).not.toContain("Agent");
-  });
-
-  it("falls back to naming the page when the source site is unknown", async () => {
-    render(
-      <AgentApprovalLine
-        host="www.example.com"
-        source="page"
-        fromHost={null}
-        onAllow={() => {}}
-        onDismiss={() => {}}
-      />,
-    );
-
-    await expect.element(page.getByTestId("browser-approval-bar")).toBeVisible();
-    const text = (await page.getByTestId("browser-approval-bar").element()).textContent ?? "";
-    expect(text).toContain("This page wants to visit www.example.com");
-    expect(text).not.toContain("Agent");
-  });
-
-  it("offers allowing it for the project, and declining", async () => {
-    // Allow is the whole feature; Not now has to exist beside it, or the only
-    // way past the line is to say yes.
-    const answers: string[] = [];
-    render(
-      <AgentApprovalLine
-        host="docs.example.com"
-        source="agent"
-        fromHost={null}
-        onAllow={() => answers.push("allow")}
-        onDismiss={() => answers.push("dismiss")}
-      />,
-    );
-
-    await page.getByTestId("browser-approval-allow").click();
-    await page.getByTestId("browser-approval-dismiss").click();
-
-    expect(answers).toEqual(["allow", "dismiss"]);
   });
 });

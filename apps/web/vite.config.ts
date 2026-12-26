@@ -118,8 +118,24 @@ function preloadFirstPaintFonts(): PluginOption {
     },
   };
 }
+const webDefine = {
+  // In dev mode, tell the web app where the WebSocket server lives
+  "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
+  "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
+  "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
+  "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
+};
+
+// Unit tests run in Node and do not need TailwindCSS, TanStack Router codegen,
+// React Compiler Babel, or font preloading. Keeping only tsconfigPaths and
+// webDefine cuts import/transform overhead dramatically while preserving `~/*`
+// aliases and APP_VERSION / VITE_* constants.
 const unitTestProject = {
-  extends: true,
+  extends: false,
+  define: webDefine,
+  resolve: {
+    tsconfigPaths: true,
+  },
   test: {
     name: "unit",
     include: ["src/**/*.test.{ts,tsx}"],
@@ -185,18 +201,22 @@ export default defineConfig({
       // reads-and-writes an input is never cacheable, so exclude those
       // artifacts from the input fingerprint.
       "test:browser": {
-        command: "vp exec vp test run --config vitest.browser.config.ts",
-        cache: {
-          input: [
-            { auto: true },
-            "!src/**/preview-output/**",
-            "!src/**/__screenshots__/**",
-            "!.vitest/**",
-          ],
-          // Tasks run in a clean environment: CI's shard jobs name the file
-          // their per-file timings go to (scripts/lib/test-shards.ts).
-          untrackedEnv: ["THREADLINES_SHARD_TIMINGS_FILE"],
-        },
+        command: "node ./node_modules/vite-plus/bin/vp test run --config vitest.browser.config.ts",
+        // CI needs fresh timings. A replay would skip the reporter.
+        cache:
+          process.env.CI || process.env.THREADLINES_SHARD_TIMINGS_FILE
+            ? false
+            : {
+                input: [
+                  { auto: true },
+                  "!src/**/preview-output/**",
+                  "!src/**/__screenshots__/**",
+                  "!.vitest/**",
+                ],
+                // Reuse the verdict without restoring old preview screenshots.
+                output: [],
+                env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
+              },
       },
     },
   },
@@ -216,13 +236,7 @@ export default defineConfig({
       "effect/Order",
     ],
   },
-  define: {
-    // In dev mode, tell the web app where the WebSocket server lives
-    "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
-    "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
-    "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
-    "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
-  },
+  define: webDefine,
   resolve: {
     tsconfigPaths: true,
   },
@@ -323,6 +337,8 @@ export default defineConfig({
     },
   },
   test: {
+    // Share local cores with the other three packages in a root test run.
+    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
     projects: [defineProject(unitTestProject)],
   },
 });

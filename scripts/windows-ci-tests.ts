@@ -1,14 +1,10 @@
 // @effect-diagnostics globalConsole:off nodeBuiltinImport:off
 /**
  * Runs the Windows CI guardrail tests. CI gives each suite its own runner:
- *   - `desktop`: the native inspection helper, live Chrome and Edge control, and
- *     the desktop app's unit tests.
- *   - `packages`: every other workspace package's unit tests (contracts, shared,
- *     scripts, client-runtime, effect-acp, effect-codex-app-server, ssh,
- *     tailscale, oxlint-plugin-threadlines, relay-worker), then the curated
- *     server files outside `src/vcs`.
- *   - `git`: the curated server files in `src/vcs`. They start real Git
- *     processes, which is slow on Windows.
+ * The native suite builds the inspection helper and runs its live tests.
+ * Desktop covers Chrome, Edge and the remaining desktop tests. Packages
+ * runs the other workspace unit tests. The server files run in groups
+ * sized by their Windows timings, where Git process startup dominates.
  * The curated `@threadlines/server` files cover every OS-sensitive subsystem
  * (CLI spawning, Git/JJ launch & batch reads, NTFS watching & workspace
  * scanning, process trees & diagnostics, SQLite, logging, secrets, device host,
@@ -28,7 +24,17 @@ const serverRoot = resolve(repoRoot, "apps/server");
 const desktopRoot = resolve(repoRoot, "apps/desktop");
 
 // Keep in step with the `windows_test` matrix in .github/workflows/ci.yml.
-export const WINDOWS_CI_SUITES = ["desktop", "packages", "git"] as const;
+export const WINDOWS_CI_SUITES = [
+  "desktop",
+  "native",
+  "packages",
+  "server",
+  "providers",
+  "git",
+  "builds",
+  "index",
+  "cleanup",
+] as const;
 type WindowsCiSuite = (typeof WINDOWS_CI_SUITES)[number];
 
 export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
@@ -38,68 +44,77 @@ export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
   "@threadlines/monorepo",
 ] as const;
 
-export const WINDOWS_SERVER_TEST_FILES = [
-  "src/auth/Layers/ServerSecretStore.test.ts",
-  "src/cliSpawn.test.ts",
-  "src/confinedFiles.test.ts",
-  "src/device/LocalDeviceHost.test.ts",
-  "src/diagnostics/ProcessDiagnostics.test.ts",
-  "src/mcp/browserToolHandlers.test.ts",
-  "src/mcp/McpComputerServer.test.ts",
-  "src/media/ProjectMedia.test.ts",
-  "src/observability/StallMonitor.test.ts",
-  "src/orchestration/Layers/ThreadStorageEstimator.test.ts",
-  "src/persistence/Layers/StorageMaintenance.test.ts",
-  "src/persistence/NodeSqliteClient.test.ts",
-  "src/preview/parseListeningPorts.test.ts",
-  "src/process/externalLauncher.test.ts",
-  "src/provider/Drivers/ClaudeDriver.test.ts",
-  "src/provider/Layers/EventNdjsonLogger.test.ts",
-  "src/provider/Layers/MuseAdapter.test.ts",
-  "src/provider/acp/AcpPromptAttachments.test.ts",
-  "src/provider/acp/AcpSessionApprovals.test.ts",
-  "src/provider/antigravity/AntigravityChildRecords.test.ts",
-  "src/provider/antigravity/AntigravityExtensions.test.ts",
-  "src/provider/antigravity/AntigravitySkills.test.ts",
-  "src/provider/antigravity/AntigravitySwarmBoard.test.ts",
-  "src/provider/antigravity/AntigravityUsage.test.ts",
-  "src/provider/antigravity/AntigravityUserConfig.test.ts",
-  "src/provider/opencode/OpenCodeBinary.test.ts",
-  "src/secrets/AgentSecretRequests.test.ts",
-  "src/secrets/ownerOnlyFolder.test.ts",
-  "src/secrets/secretDestinations.test.ts",
-  "src/sourceControl/SourceControlDiscovery.test.ts",
-  "src/stopOnStdinEnd.test.ts",
-  "src/storage/folderClearing.test.ts",
-  "src/storage/storageJobs.test.ts",
-  "src/storage/StorageMeasureLive.test.ts",
-  "src/storage/measure/drives.test.ts",
-  "src/storage/measure/walk.test.ts",
-  "src/terminal/Layers/NodePTY.test.ts",
-  "src/terminal/portInUse.test.ts",
-  "src/verification/VerificationRunner.test.ts",
-  "src/vcs/JjVcsDriver.test.ts",
-  "src/vcs/VcsProcess.test.ts",
-  "src/vcs/VcsProjectConfig.test.ts",
-  "src/vcs/VcsStatusBroadcaster.test.ts",
-  "src/vcs/WorktreeAutoCleanupSweeper.test.ts",
-  "src/vcs/WorktreeBuildFiles.test.ts",
-  "src/vcs/clearableFolders.test.ts",
-  "src/vcs/clearedWorktrees.test.ts",
-  "src/vcs/WorktreeCleanupScripts.test.ts",
-  "src/vcs/gitBatchReader.test.ts",
-  "src/vcs/gitFastRefs.test.ts",
-  "src/vcs/gitLaunch.test.ts",
-  "src/vcs/plainFs.test.ts",
-  "src/vcs/removeFolderTree.test.ts",
-  "src/vcs/scratchIndex.test.ts",
-  "src/vcs/worktreeGate.test.ts",
-  "src/vcs/worktreeRemovalLinks.test.ts",
-  "src/watchConfigFile.test.ts",
-  "src/workspace/Layers/WorkspaceEntries.test.ts",
-  "src/workspace/Layers/WorkspaceFileSystem.test.ts",
-  "src/workspace/Layers/WorkspacePaths.test.ts",
-] as const;
+// Keep the two slowest files on their own runners. Each takes up to
+// 80 seconds, about as long as all the smaller Git tests together.
+const serverSuites = {
+  server: [
+    "src/auth/Layers/ServerSecretStore.test.ts",
+    "src/cliSpawn.test.ts",
+    "src/confinedFiles.test.ts",
+    "src/device/LocalDeviceHost.test.ts",
+    "src/diagnostics/ProcessDiagnostics.test.ts",
+    "src/media/ProjectMedia.test.ts",
+    "src/observability/StallMonitor.test.ts",
+    "src/orchestration/Layers/ThreadStorageEstimator.test.ts",
+    "src/persistence/Layers/StorageMaintenance.test.ts",
+    "src/persistence/NodeSqliteClient.test.ts",
+    "src/preview/parseListeningPorts.test.ts",
+    "src/process/externalLauncher.test.ts",
+    "src/secrets/AgentSecretRequests.test.ts",
+    "src/secrets/ownerOnlyFolder.test.ts",
+    "src/secrets/secretDestinations.test.ts",
+    "src/sourceControl/SourceControlDiscovery.test.ts",
+    "src/stopOnStdinEnd.test.ts",
+    "src/storage/folderClearing.test.ts",
+    "src/storage/storageJobs.test.ts",
+    "src/storage/StorageMeasureLive.test.ts",
+    "src/storage/measure/drives.test.ts",
+    "src/storage/measure/walk.test.ts",
+    "src/terminal/Layers/NodePTY.test.ts",
+    "src/terminal/portInUse.test.ts",
+    "src/verification/VerificationRunner.test.ts",
+    "src/watchConfigFile.test.ts",
+    "src/workspace/Layers/WorkspaceEntries.test.ts",
+    "src/workspace/Layers/WorkspaceFileSystem.test.ts",
+    "src/workspace/Layers/WorkspacePaths.test.ts",
+  ],
+  providers: [
+    "src/mcp/browserToolHandlers.test.ts",
+    "src/mcp/McpComputerServer.test.ts",
+    "src/provider/Drivers/ClaudeDriver.test.ts",
+    "src/provider/Layers/EventNdjsonLogger.test.ts",
+    "src/provider/Layers/MuseAdapter.test.ts",
+    "src/provider/acp/AcpPromptAttachments.test.ts",
+    "src/provider/acp/AcpSessionApprovals.test.ts",
+    "src/provider/antigravity/AntigravityChildRecords.test.ts",
+    "src/provider/antigravity/AntigravityExtensions.test.ts",
+    "src/provider/antigravity/AntigravitySkills.test.ts",
+    "src/provider/antigravity/AntigravitySwarmBoard.test.ts",
+    "src/provider/antigravity/AntigravityUsage.test.ts",
+    "src/provider/antigravity/AntigravityUserConfig.test.ts",
+    "src/provider/opencode/OpenCodeBinary.test.ts",
+  ],
+  git: [
+    "src/vcs/JjVcsDriver.test.ts",
+    "src/vcs/VcsProcess.test.ts",
+    "src/vcs/VcsProjectConfig.test.ts",
+    "src/vcs/VcsStatusBroadcaster.test.ts",
+    "src/vcs/clearableFolders.test.ts",
+    "src/vcs/clearedWorktrees.test.ts",
+    "src/vcs/gitBatchReader.test.ts",
+    "src/vcs/gitFastRefs.test.ts",
+    "src/vcs/gitLaunch.test.ts",
+    "src/vcs/plainFs.test.ts",
+    "src/vcs/removeFolderTree.test.ts",
+    "src/vcs/worktreeGate.test.ts",
+    "src/vcs/worktreeRemovalLinks.test.ts",
+  ],
+  builds: ["src/vcs/WorktreeBuildFiles.test.ts"],
+  index: ["src/vcs/scratchIndex.test.ts"],
+  cleanup: ["src/vcs/WorktreeAutoCleanupSweeper.test.ts", "src/vcs/WorktreeCleanupScripts.test.ts"],
+} as const;
+
+export const WINDOWS_SERVER_TEST_FILES = Object.values(serverSuites).flat();
 
 function resolveVpInvocation(): {
   readonly command: string;
@@ -136,13 +151,20 @@ function runStep(label: string, args: ReadonlyArray<string>, cwd: string, env = 
 }
 
 function runServerTests(label: string, files: ReadonlyArray<string>): void {
-  runStep(`${label} (${files.length} files)`, ["exec", "vp", "test", "run", ...files], serverRoot);
+  // Each curated Windows server test creates its own isolated temp directory;
+  // overriding `apps/server`'s global `fileParallelism: false` with 3 forked
+  // workers keeps CPU utilization healthy on 4-core Windows runners without
+  // starving real git.exe subprocesses.
+  runStep(
+    `${label} (${files.length} files)`,
+    ["exec", "vp", "test", "run", "--fileParallelism=true", "--maxWorkers=3", ...files],
+    serverRoot,
+  );
 }
 
-const isGitTest = (file: string): boolean => file.startsWith("src/vcs/");
+const helperTest = "src/computerUse/WindowsComputerUseHelper.test.ts";
 
-function runDesktopSuite(): void {
-  const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
+function runNativeSuite(): void {
   if (process.platform === "win32" && process.arch === "x64") {
     runStep(
       "Windows app inspection helper",
@@ -150,6 +172,12 @@ function runDesktopSuite(): void {
       desktopRoot,
     );
   }
+  // Without the binary, the tests of the real helper skip themselves.
+  runStep("Windows helper tests", ["exec", "vp", "test", "run", helperTest], desktopRoot);
+}
+
+function runDesktopSuite(): void {
+  const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
   const liveTest = "src/liveChrome/DesktopLiveChrome.e2e.test.ts";
   // Run the real browser on its own so the other suites do not compete with it for CPU.
   if (runLiveBrowser) {
@@ -178,7 +206,15 @@ function runDesktopSuite(): void {
 
   runStep(
     "Desktop unit tests",
-    ["exec", "vp", "test", "run", ...(runLiveBrowser ? ["--exclude", liveTest] : [])],
+    [
+      "exec",
+      "vp",
+      "test",
+      "run",
+      "--exclude",
+      helperTest,
+      ...(runLiveBrowser ? ["--exclude", liveTest] : []),
+    ],
     desktopRoot,
   );
 }
@@ -190,20 +226,18 @@ function runPackagesSuite(): void {
     ["exec", "vp", "run", "--parallel", "--concurrency-limit", "4", ...filterArgs, "test"],
     repoRoot,
   );
-  runServerTests(
-    "Windows server regression suite",
-    WINDOWS_SERVER_TEST_FILES.filter((file) => !isGitTest(file)),
-  );
-}
-
-function runGitSuite(): void {
-  runServerTests("Windows server Git suite", WINDOWS_SERVER_TEST_FILES.filter(isGitTest));
 }
 
 const RUN_SUITE: Record<WindowsCiSuite, () => void> = {
   desktop: runDesktopSuite,
+  native: runNativeSuite,
   packages: runPackagesSuite,
-  git: runGitSuite,
+  server: () => runServerTests("Windows server regressions", serverSuites.server),
+  providers: () => runServerTests("Windows provider and MCP tests", serverSuites.providers),
+  git: () => runServerTests("Windows server tests (git)", serverSuites.git),
+  builds: () => runServerTests("Windows server tests (builds)", serverSuites.builds),
+  index: () => runServerTests("Windows server tests (index)", serverSuites.index),
+  cleanup: () => runServerTests("Windows server tests (cleanup)", serverSuites.cleanup),
 };
 
 function main(): void {
