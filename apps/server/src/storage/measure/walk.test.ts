@@ -303,8 +303,9 @@ describe.runIf(isMac)("the Mac helper", () => {
 
   sharedRules(() => measure);
 
+  // Cached test runs can substitute a cp that lacks the macOS clone flag.
   const clone = (from: string, to: string) =>
-    NodeChildProcess.execFileSync("/bin/cp", ["-c", at(from), at(to)]);
+    NodeChildProcess.execFileSync("/usr/bin/ditto", ["--clone", at(from), at(to)]);
   /** APFS settles what a file shares when it writes the change out. */
   const settle = () => NodeChildProcess.execFileSync("/bin/sync");
 

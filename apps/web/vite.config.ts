@@ -199,7 +199,7 @@ export default defineConfig({
                 ],
                 // Reuse the verdict without restoring old preview screenshots.
                 output: [],
-                untrackedEnv: ["THREADLINES_TEST_WORKERS"],
+                env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
               },
       },
     },
