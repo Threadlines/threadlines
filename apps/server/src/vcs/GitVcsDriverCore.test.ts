@@ -4,8 +4,10 @@ import { setTimeout as sleepRealTime } from "node:timers/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, describe } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
@@ -161,10 +163,14 @@ const initRepoWithCommit = (
   Effect.gen(function* () {
     const driver = yield* GitVcsDriver.GitVcsDriver;
     yield* driver.initRepo({ cwd });
-    yield* git(cwd, ["config", "user.email", "test@test.com"]);
-    yield* git(cwd, ["config", "user.name", "Test"]);
-    // Keep LF verbatim in test fixtures regardless of host core.autocrlf defaults (e.g. Git for Windows).
-    yield* git(cwd, ["config", "core.autocrlf", "false"]);
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    // Set the author and preserve LF in one write before any other Git commands run.
+    yield* fileSystem.writeFileString(
+      path.join(cwd, ".git", "config"),
+      "\n[user]\n\temail = test@test.com\n\tname = Test\n[core]\n\tautocrlf = false\n",
+      { flag: "a" },
+    );
     yield* writeTextFile(cwd, "README.md", "# test\n");
     yield* git(cwd, ["add", "."]);
     yield* git(cwd, ["commit", "-m", "initial commit"]);
@@ -3755,10 +3761,26 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
         fileSystem.chmod(pinnedDirectory, 0o755).pipe(Effect.ignore),
       );
 
-      const refused = yield* driver
-        .removeWorktree({ cwd, path: worktreePath, force: true })
-        .pipe(Effect.flip);
-      assert.match(refused.detail, /failed to delete/u);
+      // Only this test can unlock the directory. Run the real removal attempts
+      // without the 250 ms gaps and leave Git's deadlines on the live clock.
+      const live = yield* Clock.Clock;
+      const removePinned = (path: string) =>
+        Effect.gen(function* () {
+          let retries = 0;
+          const clock: Clock.Clock = Object.create(live);
+          clock.sleep = (duration) => {
+            if (Duration.toMillis(duration) !== 250) return live.sleep(duration);
+            retries += 1;
+            return Effect.yieldNow;
+          };
+          const refused = yield* driver
+            .removeWorktree({ cwd, path, force: true })
+            .pipe(Effect.provideService(Clock.Clock, clock), Effect.flip);
+          assert.match(refused.detail, /failed to delete/u);
+          assert.isAbove(retries, 0);
+        });
+
+      yield* removePinned(worktreePath);
       assert.equal(yield* fileSystem.exists(worktreePath), true);
 
       yield* fileSystem.chmod(pinnedDirectory, 0o755);
@@ -3777,7 +3799,7 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       const replacedPinned = pathService.join(replacedPath, "pinned");
       yield* writeTextFile(replacedPath, "pinned/held.txt", "held\n");
       yield* fileSystem.chmod(replacedPinned, 0o555);
-      yield* driver.removeWorktree({ cwd, path: replacedPath, force: true }).pipe(Effect.flip);
+      yield* removePinned(replacedPath);
       yield* fileSystem.chmod(replacedPinned, 0o755);
       yield* fileSystem.rename(replacedPath, `${replacedPath}-moved-away`);
       yield* writeTextFile(replacedPath, "unrelated.txt", "keep me\n");
