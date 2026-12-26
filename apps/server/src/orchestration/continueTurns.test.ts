@@ -159,6 +159,14 @@ describe("restartContinueVerdict", () => {
     ).toBe("continue");
   });
 
+  it("continues a turn started by answering the agent's question", () => {
+    // An answer card or Implement stamps the device, not the composer.
+    const answer = userMessage("question-answer:layout", minutesAgo(70), {
+      sentFrom: { kind: "computer", os: "macOS", place: "here" },
+    });
+    expect(verdict(cutThread([answer]), { turnMessageId: answer.id }).kind).toBe("continue");
+  });
+
   it("leaves a note when the turn waited on the user or wasn't the user's", () => {
     const typed = userMessage("typed", minutesAgo(1), { composer: "typed" });
     expect(verdict(cutThread([typed]), { waitingOnUser: true }).kind).toBe("note");

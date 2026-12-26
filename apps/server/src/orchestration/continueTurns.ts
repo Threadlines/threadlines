@@ -200,6 +200,8 @@ export function userAskedForTurn(message: OrchestrationMessage): boolean {
   const trigger = triggerHere(message);
   return (
     message.composer !== undefined ||
+    // An answered question card and Implement carry only the device they came from.
+    message.sentFrom !== undefined ||
     trigger === "usageLimitReset" ||
     trigger === "accountSwitch" ||
     trigger === "serverRestart"
@@ -286,7 +288,7 @@ function roomReplyContinuesUserTurn(
       entry.fromOutside === undefined &&
       entry.fromThread === undefined &&
       entry.fromAgent === undefined &&
-      (userAskedForTurn(entry) || entry.sentFrom !== undefined)
+      userAskedForTurn(entry)
     );
   }
   return false;
