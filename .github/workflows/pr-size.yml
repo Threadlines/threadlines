@@ -8,112 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  prepare-config:
-    name: Prepare PR size config
-    runs-on: ubuntu-24.04
-    outputs:
-      labels_json: ${{ steps.config.outputs.labels_json }}
-    steps:
-      - id: config
-        name: Build PR size label config
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          result-encoding: string
-          script: |
-            const managedLabels = [
-              {
-                name: "size:XS",
-                color: "0e8a16",
-                description: "0-9 effective changed lines (test files excluded in mixed PRs).",
-              },
-              {
-                name: "size:S",
-                color: "5ebd3e",
-                description: "10-29 effective changed lines (test files excluded in mixed PRs).",
-              },
-              {
-                name: "size:M",
-                color: "fbca04",
-                description: "30-99 effective changed lines (test files excluded in mixed PRs).",
-              },
-              {
-                name: "size:L",
-                color: "fe7d37",
-                description: "100-499 effective changed lines (test files excluded in mixed PRs).",
-              },
-              {
-                name: "size:XL",
-                color: "d93f0b",
-                description: "500-999 effective changed lines (test files excluded in mixed PRs).",
-              },
-              {
-                name: "size:XXL",
-                color: "b60205",
-                description: "1,000+ effective changed lines (test files excluded in mixed PRs).",
-              },
-            ];
-
-            core.setOutput("labels_json", JSON.stringify(managedLabels));
-  sync-label-definitions:
-    name: Sync PR size label definitions
-    needs: prepare-config
-    if: github.event_name != 'pull_request_target'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - name: Ensure PR size labels exist
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PR_SIZE_LABELS_JSON: ${{ needs.prepare-config.outputs.labels_json }}
-        with:
-          script: |
-            const managedLabels = JSON.parse(process.env.PR_SIZE_LABELS_JSON ?? "[]");
-
-            for (const label of managedLabels) {
-              try {
-                const { data: existing } = await github.rest.issues.getLabel({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  name: label.name,
-                });
-
-                if (
-                  existing.color !== label.color ||
-                  (existing.description ?? "") !== label.description
-                ) {
-                  await github.rest.issues.updateLabel({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    name: label.name,
-                    color: label.color,
-                    description: label.description,
-                  });
-                }
-              } catch (error) {
-                if (error.status !== 404) {
-                  throw error;
-                }
-
-                try {
-                  await github.rest.issues.createLabel({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    name: label.name,
-                    color: label.color,
-                    description: label.description,
-                  });
-                } catch (createError) {
-                  if (createError.status !== 422) {
-                    throw createError;
-                  }
-                }
-              }
-            }
   label:
     name: Label PR size
-    needs: prepare-config
     if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-24.04
     permissions:
@@ -130,11 +26,13 @@ jobs:
       - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Keep the merge base and the diff attributes. Git fetches file
+          # contents for the diff on demand without checking out the PR.
           fetch-depth: 0
+          sparse-checkout: /.gitattributes
+          sparse-checkout-cone-mode: false
       - name: Sync PR size label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PR_SIZE_LABELS_JSON: ${{ needs.prepare-config.outputs.labels_json }}
         with:
           script: |
             const { execFileSync } = require("node:child_process");
@@ -143,8 +41,16 @@ jobs:
             const baseSha = context.payload.pull_request.base.sha;
             const headSha = context.payload.pull_request.head.sha;
             const headTrackingRef = `refs/remotes/pr-size/${issueNumber}`;
-            const managedLabels = JSON.parse(process.env.PR_SIZE_LABELS_JSON ?? "[]");
-            const managedLabelNames = new Set(managedLabels.map((label) => label.name));
+            const sizes = [
+              [10, "size:XS"],
+              [30, "size:S"],
+              [100, "size:M"],
+              [500, "size:L"],
+              [1000, "size:XL"],
+              [Infinity, "size:XXL"],
+            ];
+            const managedLabelNames = new Set(sizes.map(([, name]) => name));
+
             // Keep this aligned with the repo's test entrypoints and test-only support files.
             const testExcludePathspecs = [
               ":(glob,exclude)**/__tests__/**",
@@ -171,40 +77,13 @@ jobs:
                   return total + additions + deletions;
                 }, 0);
 
-            const resolveSizeLabel = (totalChangedLines) => {
-              if (totalChangedLines < 10) {
-                return "size:XS";
-              }
-
-              if (totalChangedLines < 30) {
-                return "size:S";
-              }
-
-              if (totalChangedLines < 100) {
-                return "size:M";
-              }
-
-              if (totalChangedLines < 500) {
-                return "size:L";
-              }
-
-              if (totalChangedLines < 1000) {
-                return "size:XL";
-              }
-
-              return "size:XXL";
-            };
-
-            execFileSync("git", ["fetch", "--no-tags", "origin", baseSha], {
-              stdio: "inherit",
-            });
-
             execFileSync(
               "git",
-              ["fetch", "--no-tags", "origin", `+refs/pull/${issueNumber}/head:${headTrackingRef}`],
-              {
-                stdio: "inherit",
-              },
+              [
+                "fetch", "--no-tags", "--filter=blob:none", "origin",
+                baseSha, `+refs/pull/${issueNumber}/head:${headTrackingRef}`,
+              ],
+              { stdio: "inherit" },
             );
 
             const resolvedHeadSha = execFileSync("git", ["rev-parse", headTrackingRef], {
@@ -244,7 +123,7 @@ jobs:
             const testChangedLines = Math.max(0, totalChangedLines - nonTestChangedLines);
 
             const changedLines = nonTestChangedLines === 0 ? testChangedLines : nonTestChangedLines;
-            const nextLabelName = resolveSizeLabel(changedLines);
+            const [, nextLabelName] = sizes.find(([limit]) => changedLines < limit);
 
             const { data: currentLabels } = await github.rest.issues.listLabelsOnIssue({
               owner: context.repo.owner,
