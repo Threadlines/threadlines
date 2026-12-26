@@ -633,6 +633,17 @@ export interface ProjectionSnapshotQueryShape {
     readonly messageId: MessageId;
   }) => Effect.Effect<Option.Option<OrchestrationMessage>, ProjectionRepositoryError>;
 
+  /**
+   * The checkout as an agent's last turn left it, one that was stopped before
+   * it replied included. None before its first turn, or when that turn has no
+   * snapshot.
+   */
+  readonly getLastTurnCheckpoint?: (input: {
+    readonly threadId: ThreadId;
+    /** Null: the thread's own agent. */
+    readonly participantId: ThreadParticipantId | null;
+  }) => Effect.Effect<Option.Option<CheckpointRef>, ProjectionRepositoryError>;
+
   /** Whether a turn has any message from the thread's agent yet. */
   readonly hasAssistantMessageForTurn: (input: {
     readonly threadId: ThreadId;

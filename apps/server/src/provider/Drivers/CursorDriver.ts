@@ -60,7 +60,7 @@ import {
 import {
   mergeProviderInstanceEnvironment,
   readEnvVar,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -200,7 +200,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
       const isDefaultInstance = instanceId === defaultInstanceIdForDriver(CURSOR_DRIVER_KIND);
       const mergedEnvironment = mergeProviderInstanceEnvironment(
         environment,
-        withNonInteractiveAgentGitEnv(),
+        withAgentShellDefaults(),
       );
       const explicitInstanceEnv = mergeProviderInstanceEnvironment(environment, {});
       const instanceEnvApiKey =

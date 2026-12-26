@@ -8,9 +8,10 @@
  *
  * A model asking for an agent gets to use whichever of those it has seen: the
  * participant id, the key, the full name, the handle, the user's name for it,
- * or its model. Matching ignores case and anything but letters and digits, so
- * "gpt-6 astra 2" finds "GPT-6 Astra 2". A name that fits two agents is
- * refused with both listed, never guessed.
+ * its model, or its model's key (`codex/gpt-6-astra`). Matching ignores case
+ * and anything but letters and digits, so "gpt-6 astra 2" finds
+ * "GPT-6 Astra 2". A name that fits two agents is refused with both listed,
+ * never guessed.
  */
 import type {
   ModelSelection,
@@ -94,6 +95,31 @@ export function roomAgentName(
   return roomAgentEntryFor(entries, participantId)?.name ?? "an agent that has left";
 }
 
+/** The agents a `room_review` call names: one, or several asked at once. */
+export type RoomReviewAgents =
+  | { readonly kind: "one"; readonly agent: string }
+  | { readonly kind: "several"; readonly agents: ReadonlyArray<string> }
+  | { readonly kind: "refused"; readonly detail: string };
+
+export function roomReviewAgents(input: {
+  readonly agent?: string | undefined;
+  readonly agents?: ReadonlyArray<string> | undefined;
+}): RoomReviewAgents {
+  const refused = (detail: string) => ({ kind: "refused", detail }) as const;
+  if (input.agents === undefined) {
+    return input.agent === undefined
+      ? refused("Name the agent to review in `agent`.")
+      : { kind: "one", agent: input.agent };
+  }
+  if (input.agent !== undefined) {
+    return refused("Name one agent in `agent`, or several in `agents`, not both.");
+  }
+  const agents = input.agents.map((name) => name.trim()).filter((name) => name.length > 0);
+  if (agents.length === 0) return refused("Name the agents to review in `agents`.");
+  // A list of one means that one; making the agent ask again helps nobody.
+  return agents.length === 1 ? { kind: "one", agent: agents[0]! } : { kind: "several", agents };
+}
+
 /** Case and anything but letters and digits ignored. */
 export const normalizeAgentName = (value: string): string =>
   value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -122,9 +148,14 @@ export function resolveRoomAgent(
     return { kind: "unknown", detail: `Name an agent. Agents in this room: ${listed}.` };
   }
   const matches = present.filter((entry) =>
-    [entry.name, entry.modelName, entry.role, entry.modelSelection.model].some(
-      (candidate) => candidate !== null && normalizeAgentName(candidate) === wanted,
-    ),
+    [
+      entry.name,
+      entry.modelName,
+      entry.role,
+      entry.modelSelection.model,
+      // The key room_available_agents lists the model under.
+      `${entry.modelSelection.instanceId}/${entry.modelSelection.model}`,
+    ].some((candidate) => candidate !== null && normalizeAgentName(candidate) === wanted),
   );
   if (matches.length === 1) {
     return { kind: "found", entry: matches[0]! };

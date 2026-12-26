@@ -854,6 +854,18 @@ describe("room_review of several agents", () => {
     }),
   );
 
+  it.effect("reviews with one agent from a list, named by the model's key", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({ thread: withSol() });
+      const result = yield* room.handlers.room_review(mainCaller(), {
+        agents: [`${CODEX}/gpt-6.1-sol`],
+        request: "Review the changes.",
+      });
+      expect(result.outcome).toBe("continuing");
+      expect(submits(room.dispatched).map((submit) => submit.to.participantId)).toEqual([SOL]);
+    }),
+  );
+
   it.effect("reviews the same capture side by side in one batch, listing every review", () =>
     Effect.gen(function* () {
       const room = yield* makeRoom({
@@ -902,7 +914,7 @@ describe("room_review of several agents", () => {
         readonly outcome: string;
       }> = [
         { input: { agent: "Opus 5.5", agents: ["Sol", "Opus 5.5"] }, outcome: "refused" },
-        { input: { agents: ["Sol"] }, outcome: "refused" },
+        { input: { agents: [] }, outcome: "refused" },
         { input: { agents: ["Sol", "Sol"] }, outcome: "refused" },
         // Two answering already: only one more fits.
         {
@@ -1043,9 +1055,20 @@ describe("room_diff, room_agents and room_history", () => {
     }),
   );
 
-  it.effect("names every agent, who is working, and which one is the caller", () =>
+  it.effect("names every agent, its level, who is working, and which one is the caller", () =>
     Effect.gen(function* () {
-      const room = yield* makeRoom({});
+      const { participants, ...rest } = makeThread();
+      const [reviewer, ...others] = participants;
+      const options = [{ id: "effort", value: "high" }];
+      const room = yield* makeRoom({
+        thread: {
+          ...rest,
+          participants: [
+            { ...reviewer!, modelSelection: { ...reviewer!.modelSelection, options } },
+            ...others,
+          ],
+        },
+      });
       const result = yield* room.handlers.room_agents(sideCaller("ask"));
       // A side runtime is not listed room_agents; the main runtime is.
       expect(result.outcome).toBe("refused");
@@ -1069,6 +1092,7 @@ describe("room_diff, room_agents and room_history", () => {
           participantId: REVIEWER,
           name: "Opus 5.5 (Reviewer)",
           model: "claude-opus-5-5",
+          reasoning: "high",
           status: "idle",
           canAnswer: true,
           canReview: true,

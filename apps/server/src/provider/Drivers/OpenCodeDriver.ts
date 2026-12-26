@@ -82,7 +82,7 @@ import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
   setEnvVar,
-  withNonInteractiveAgentGitEnv,
+  withAgentShellDefaults,
 } from "../ProviderInstanceEnvironment.ts";
 import {
   createProviderVersionAdvisory,
@@ -240,7 +240,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
       // non-interactive git defaults (with per-instance overrides winning) while
       // interactive `terminalCommand` sign-in keeps the user's normal shell env.
       const serverEnv: NodeJS.ProcessEnv = {
-        ...mergeProviderInstanceEnvironment(environment, withNonInteractiveAgentGitEnv()),
+        ...mergeProviderInstanceEnvironment(environment, withAgentShellDefaults()),
       };
       applyAccountEnvironment(serverEnv);
       const continuationIdentity = defaultProviderContinuationIdentity({
@@ -637,11 +637,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         getSettings: Effect.gen(function* () {
           refreshProviderInstanceEnvironment(environment, processEnv);
           applyAccountEnvironment(processEnv);
-          refreshProviderInstanceEnvironment(
-            environment,
-            serverEnv,
-            withNonInteractiveAgentGitEnv(),
-          );
+          refreshProviderInstanceEnvironment(environment, serverEnv, withAgentShellDefaults());
           applyAccountEnvironment(serverEnv);
           maintenance = yield* resolveMaintenance;
           return settings;

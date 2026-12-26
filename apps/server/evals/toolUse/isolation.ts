@@ -63,6 +63,14 @@ function requireFolder(folder: string, signIn: string) {
 
 type CreateQuery = NonNullable<ClaudeAdapterLiveOptions["createQuery"]>;
 
+/** What an eval may change about a Claude session. */
+export interface ClaudeSessionChanges {
+  /** Also reads the eval folder's and the workspace's CLAUDE.md files and skills. */
+  readonly readInstructionFiles?: boolean;
+  /** Rewrites what Threadlines adds to Claude's system prompt. */
+  readonly editClaudePrompt?: (text: string) => string;
+}
+
 /**
  * Wraps the real SDK query so the session runs from the eval folder with only
  * the servers Threadlines passes, and holds the first message back until the
@@ -72,20 +80,33 @@ type CreateQuery = NonNullable<ClaudeAdapterLiveOptions["createQuery"]>;
 export function makeIsolatedClaudeQuery(
   real: CreateQuery,
   onBlocked: (reason: string) => void,
+  changes: ClaudeSessionChanges = {},
 ): CreateQuery {
   requireFolder(
     EVAL_CLAUDE_CONFIG_DIR,
     `CLAUDE_CONFIG_DIR="${EVAL_CLAUDE_CONFIG_DIR}" claude, then /login`,
   );
   return (input) => {
-    const source = input.options as unknown as { env?: NodeJS.ProcessEnv };
+    const source = input.options as unknown as {
+      env?: NodeJS.ProcessEnv;
+      systemPrompt?: { append?: string };
+    };
+    const systemPrompt = source.systemPrompt;
     const options = {
       ...input.options,
+      ...(changes.editClaudePrompt !== undefined && typeof systemPrompt?.append === "string"
+        ? {
+            systemPrompt: {
+              ...systemPrompt,
+              append: changes.editClaudePrompt(systemPrompt.append),
+            },
+          }
+        : {}),
       env: {
         ...subscriptionOnlyEnvironment(source.env),
         CLAUDE_CONFIG_DIR: EVAL_CLAUDE_CONFIG_DIR,
       },
-      settingSources: [],
+      settingSources: changes.readInstructionFiles === true ? ["user", "project"] : [],
       strictMcpConfig: true,
     } as typeof input.options;
     let runtime: ReturnType<CreateQuery> | undefined;
@@ -133,8 +154,8 @@ async function claudeSessionProblem(runtime: ReturnType<CreateQuery>): Promise<s
 }
 
 /** The environment Claude's adapter and SDK run with in an eval. */
-export const claudeEvalEnvironment = (): NodeJS.ProcessEnv => ({
-  ...subscriptionOnlyEnvironment(),
+export const claudeEvalEnvironment = (environment?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
+  ...subscriptionOnlyEnvironment(environment),
   CLAUDE_CONFIG_DIR: EVAL_CLAUDE_CONFIG_DIR,
 });
 

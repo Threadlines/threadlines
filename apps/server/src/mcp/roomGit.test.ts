@@ -106,6 +106,34 @@ describe("room_diff", () => {
         });
         expect(blamedOlder.output).toContain("1) first");
         expect(blamedOlder.output).not.toContain("second");
+        // Ranges and `rev:path`, written the way git takes them.
+        git(checkout.repo, "tag", "v1", "HEAD~1");
+        for (const base of ["v1..main", "v1...main", "v1.."]) {
+          const between = yield* roomGit.view({ cwd: checkout.repo, view: "diff", base });
+          expect(between.output).toContain("+second");
+          const logged = yield* roomGit.view({ cwd: checkout.repo, view: "log", base });
+          expect(logged.output).toContain("    second");
+          expect(logged.output).not.toContain("    first");
+        }
+        const backwards = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "diff",
+          base: "main..v1",
+        });
+        expect(backwards.output).toContain("-second");
+        const older = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "show",
+          base: "v1:notes.txt",
+        });
+        expect(older.output).toBe("first\n");
+        // The whole folder, at a revision whose name has a colon in it.
+        const folder = yield* roomGit.view({
+          cwd: checkout.repo,
+          view: "show",
+          base: "main@{2100-01-01T10:00:00Z}:",
+        });
+        expect(folder.output).toContain("notes.txt");
         const status = yield* roomGit.view({ cwd: checkout.repo, view: "status" });
         expect(status.output).toContain("?? fresh.ts");
         const pending = yield* roomGit.view({ cwd: checkout.repo, view: "diff_stat" });
@@ -239,6 +267,13 @@ describe("room_diff", () => {
           { view: "grep" as const, search: "first", path: "../outside" },
           { view: "log" as const, base: "HEAD --output=x" },
           { view: "show" as const, base: "no-such-branch" },
+          { view: "show" as const, base: "HEAD:../outside" },
+          { view: "show" as const, base: "HEAD:/etc/passwd" },
+          { view: "show" as const, base: `--output=${written}:notes.txt` },
+          { view: "show" as const, base: "HEAD~1..HEAD" },
+          { view: "diff" as const, base: `--output=${written}..HEAD` },
+          { view: "diff" as const, base: `HEAD..--output=${written}` },
+          { view: "diff" as const, base: "HEAD~1..HEAD..HEAD" },
           { view: "status" as const, path: "../outside" },
           { view: "diff" as const, path: "/etc/passwd" },
           { view: "diff_stat" as const, path: ":(top)" },

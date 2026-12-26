@@ -1,5 +1,7 @@
 import type { ProviderInstanceEnvironment } from "@threadlines/contracts";
 
+import { agentZsh } from "./agentZsh.ts";
+
 /**
  * Re-reads the server's environment (PATH changes after an install) into an
  * instance's retained environment. `baseEnv` is what the instance started
@@ -48,11 +50,12 @@ export const NON_INTERACTIVE_AGENT_GIT_ENV: Readonly<Record<string, string>> = {
   GIT_SEQUENCE_EDITOR: ":",
 };
 
-export function withNonInteractiveAgentGitEnv(
+/** An agent's process environment: the git defaults above, and zsh as agents write for it. */
+export function withAgentShellDefaults(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  const next: NodeJS.ProcessEnv = { ...baseEnv, ...agentZsh.environment(baseEnv) };
   for (const [name, value] of Object.entries(NON_INTERACTIVE_AGENT_GIT_ENV)) {
     setEnvVar(next, name, value, platform);
   }
