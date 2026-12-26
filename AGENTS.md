@@ -10,14 +10,14 @@
 
 ## Toolchain and shipping
 
-- Use `vp` for all repo tasks (`vp fmt`, `vp lint`, `vp run typecheck`, `vp run --cache '<pkg>#test' <filter>`, `vp run --cache '@threadlines/web#test:browser'` for web UI). Never run `bun test` or pass `--cache` to side-effecting scripts.
-- Use `--no-cache` for flaky or opt-in tests and after changing Node or browsers.
+- Use `vp` for all repo tasks (`vp fmt`, `vp lint`, `vp run typecheck`, `vp run --cache '<pkg>#test' <filter>`, `vp run --cache '@threadlines/web#test:browser' <filters>` for web UI). Never run `bun test` or pass `--cache` to side-effecting scripts.
 - Search `.repos/effect` explicitly for Effect 4 APIs (root searches skip hidden folders).
 - Never open a PR unless asked, and never add AI attribution trailers (`Co-Authored-By`, "Generated with", model names) to commits or PRs.
 - Before building or polishing user-facing UI, read `docs/design/design-language.md` and `docs/design/polish-checklist.md`.
 
 ## Tests
 
+- Use `vp run --no-cache` for custom env vars, Node changes, live tests, benchmarks, screenshots and flake checks.
 - Add a test for new behavior someone would notice, or for a bug that really happened. For renames, refactors, copy and style changes, just update the tests that exist.
 - Write one test per behavior, as a case in an existing test when one fits. Skip inputs that take the same path, and tests that only repeat the code or check mocks.
 - Always cover failures that would lose data, expose secrets or get around permissions.

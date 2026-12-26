@@ -58,7 +58,9 @@ export interface SqliteClientConfig {
 export interface SqliteMemoryClientConfig extends Omit<
   SqliteClientConfig,
   "filename" | "readonly"
-> {}
+> {
+  readonly onOpen?: (database: DatabaseSync) => void;
+}
 
 /**
  * Verify that the current Node.js version includes the `node:sqlite` APIs
@@ -112,6 +114,7 @@ const inTransaction = timeDatabaseCall(
 const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
   createDatabase: () => DatabaseSync,
+  onOpen?: (database: DatabaseSync) => void,
 ): Effect.fn.Return<Client.SqlClient, never, Scope.Scope | Reactivity.Reactivity> {
   yield* checkNodeSqliteCompat();
 
@@ -127,6 +130,8 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       scope,
       Effect.sync(() => closeDatabase(db)),
     );
+
+    onOpen?.(db);
 
     const prepareCacheCapacity = options.prepareCacheSize ?? 1024;
     const prepareCacheTtlMs = Duration.toMillis(options.prepareCacheTTL ?? Duration.minutes(10));
@@ -419,6 +424,7 @@ const makeMemory = (
       });
       return database;
     },
+    config.onOpen,
   );
 
 export const layerConfig = (

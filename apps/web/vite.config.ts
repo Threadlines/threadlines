@@ -186,19 +186,21 @@ export default defineConfig({
       // artifacts from the input fingerprint.
       "test:browser": {
         command: "node ./node_modules/vite-plus/bin/vp test run --config vitest.browser.config.ts",
-        cache: {
-          input: [
-            { auto: true },
-            "!src/**/preview-output/**",
-            "!src/**/__screenshots__/**",
-            "!.vitest/**",
-          ],
-          // Keep local limits and Playwright's browser location in the cache key.
-          env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
-          // Tasks run in a clean environment: CI's shard jobs name the file
-          // their per-file timings go to (scripts/lib/test-shards.ts).
-          untrackedEnv: ["THREADLINES_SHARD_TIMINGS_FILE"],
-        },
+        // CI needs fresh timings. A replay would skip the reporter.
+        cache:
+          process.env.CI || process.env.THREADLINES_SHARD_TIMINGS_FILE
+            ? false
+            : {
+                input: [
+                  { auto: true },
+                  "!src/**/preview-output/**",
+                  "!src/**/__screenshots__/**",
+                  "!.vitest/**",
+                ],
+                // Reuse the verdict without restoring old preview screenshots.
+                output: [],
+                env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
+              },
       },
     },
   },
@@ -325,6 +327,8 @@ export default defineConfig({
     },
   },
   test: {
+    // Share local cores with the other three packages in a root test run.
+    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
     projects: [defineProject(unitTestProject)],
   },
 });

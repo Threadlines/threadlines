@@ -391,7 +391,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./apps/web/node_modules/.bin/playwright install chromium
+          # The tests and launch probe both use the headless shell.
+          ./apps/web/node_modules/.bin/playwright install --only-shell chromium
           probe_chromium() {
             node --input-type=module -e '
               import { chromium } from "./apps/web/node_modules/playwright/index.mjs";
