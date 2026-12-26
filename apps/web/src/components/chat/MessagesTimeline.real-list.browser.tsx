@@ -1270,6 +1270,10 @@ describe("MessagesTimeline with the real virtual list", () => {
       await vi.waitFor(() =>
         expect(document.querySelector(`[data-message-id="${answer.id}"]`)).toBeTruthy(),
       );
+      // Opening it held the chat there. Back at the end, it follows both again.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const scroller = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      scroller.scrollTop = scroller.scrollHeight;
       await new Promise((resolve) => setTimeout(resolve, 300));
       stopReading = readAfterEachPaint(() => {
         tops.answer.push(assistantBodyTop(answer.id));

@@ -315,6 +315,7 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
       data-verification-card="true"
       data-verification-run-id={run.runId}
       data-verification-status={run.status}
+      data-open-fold={toggled === true ? "header" : undefined}
     >
       <button
         type="button"

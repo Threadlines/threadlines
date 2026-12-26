@@ -273,6 +273,8 @@ describe("progress notes", () => {
     await settle();
     expect(top(note("answer-2"))).toBeLessThan(420);
     await scrollBy(-10_000);
+    // High enough in the chat for its notes to open in view.
+    await scrollBy(200);
     const before = top(progress());
     await userEvent.click(page.getByRole("button", { name: "Progress" }));
     await settle();

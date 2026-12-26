@@ -34,6 +34,8 @@ import { Button } from "../ui/button";
 import { ComposerNoticeDock } from "./ComposerNoticeDock";
 import { SidebarOpenTrigger } from "../ui/sidebar";
 import { FamilyTabs } from "./FamilyTabs";
+import { keepFoldInView, scrollToFoldStart } from "./openFolds";
+import { ShowLessButton } from "./ShowLessButton";
 
 /** The newest messages read at once: thread_read's most. */
 const LINKED_READ_LIMIT = 50;
@@ -274,6 +276,10 @@ function LinkedThreadMessages({
     if (el === null) return;
     atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   }, []);
+  const getScroller = useCallback(() => scrollRef.current, []);
+  const onScrollToFold = useCallback((fold: HTMLElement) => {
+    if (scrollRef.current) scrollToFoldStart(scrollRef.current, fold);
+  }, []);
   const messageCount = messages?.length ?? 0;
   const lastText = messages?.at(-1)?.text ?? "";
   useLayoutEffect(() => {
@@ -287,6 +293,7 @@ function LinkedThreadMessages({
       <div
         ref={scrollRef}
         onScroll={onScroll}
+        onClickCapture={(event) => void keepFoldInView(event.target, event.currentTarget)}
         data-testid="linked-thread-messages"
         className="page-gutters min-h-0 flex-1 overflow-y-auto [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]"
       >
@@ -314,12 +321,24 @@ function LinkedThreadMessages({
                   message={message}
                   parentRef={parentRef}
                   childRef={childRef}
+                  // It can put the end out of view without a scroll.
+                  onOpenChange={onScroll}
                 />
               ))}
               {/* The last page read stays; this says the newest couldn't be. */}
               {failureRow}
             </>
           )}
+        </div>
+      </div>
+      {/* Takes no room of its own: it floats over the last lines of the messages. */}
+      <div className="pointer-events-none relative z-30 h-0">
+        <div className="absolute inset-x-0 bottom-2 flex justify-center">
+          <ShowLessButton
+            containerRef={scrollRef}
+            getScroller={getScroller}
+            onScrollToFold={onScrollToFold}
+          />
         </div>
       </div>
       {/* Where the message box would be: why there is none, and the way to one. */}
@@ -357,10 +376,13 @@ const LinkedMessageRow = memo(function LinkedMessageRow({
   message,
   parentRef,
   childRef,
+  onOpenChange,
 }: {
   message: LinkedMessage;
   parentRef: ScopedThreadRef;
   childRef: ScopedThreadRef;
+  /** The whole message was drawn, or its start alone again. */
+  onOpenChange: () => void;
 }) {
   // The whole message as read for one length of it: a message still being
   // written grows, and its newer page drops a whole read of it from before.
@@ -375,6 +397,13 @@ const LinkedMessageRow = memo(function LinkedMessageRow({
     full !== null && full !== "loading" && "text" in full && full.forLength === length
       ? full
       : null;
+  const open = whole !== null;
+  const wasOpenRef = useRef(open);
+  useLayoutEffect(() => {
+    if (wasOpenRef.current === open) return;
+    wasOpenRef.current = open;
+    onOpenChange();
+  }, [onOpenChange, open]);
   const text = whole?.text ?? message.text;
   const clipped = message.clipped === true && whole === null;
 
@@ -404,25 +433,28 @@ const LinkedMessageRow = memo(function LinkedMessageRow({
     }
   }, [childRef.environmentId, childRef.threadId, length, message.messageId, parentRef]);
 
-  const footer = clipped ? (
-    <div className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground">
-      <button
-        type="button"
-        className="transition-colors hover:text-foreground disabled:hover:text-muted-foreground"
-        disabled={full === "loading"}
-        onClick={() => void showAll()}
-      >
-        {full === "loading"
-          ? "Reading…"
-          : `Show all${message.length !== undefined ? ` (${message.length.toLocaleString()} characters)` : ""}`}
-      </button>
-      {full !== null && full !== "loading" && "error" in full ? <span>{full.error}</span> : null}
-    </div>
-  ) : whole?.cut === true ? (
-    <p className="mt-1.5 text-xs text-muted-foreground">
-      The first {(FULL_MESSAGE_PART_LIMIT * 20_000).toLocaleString()} characters
-    </p>
-  ) : null;
+  const footer =
+    clipped || whole !== null ? (
+      <div className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+        <button
+          type="button"
+          className="transition-colors hover:text-foreground disabled:hover:text-muted-foreground"
+          aria-expanded={whole !== null}
+          disabled={full === "loading"}
+          onClick={() => (whole !== null ? setFull(null) : void showAll())}
+        >
+          {full === "loading"
+            ? "Reading…"
+            : whole !== null
+              ? "Show less"
+              : `Show all${message.length !== undefined ? ` (${message.length.toLocaleString()} characters)` : ""}`}
+        </button>
+        {full !== null && full !== "loading" && "error" in full ? <span>{full.error}</span> : null}
+        {whole?.cut === true ? (
+          <span>The first {(FULL_MESSAGE_PART_LIMIT * 20_000).toLocaleString()} characters</span>
+        ) : null}
+      </div>
+    ) : null;
 
   const markdown = (
     <ChatMarkdown
@@ -435,7 +467,11 @@ const LinkedMessageRow = memo(function LinkedMessageRow({
 
   if (message.role === "user") {
     return (
-      <div data-linked-message-role="user" className="flex flex-col items-end gap-1">
+      <div
+        data-linked-message-role="user"
+        data-open-fold={whole !== null ? "footer" : undefined}
+        className="flex flex-col items-end gap-1"
+      >
         {message.origin !== "user" ? (
           <span className="pe-2 text-[11px] text-muted-foreground">{message.author}</span>
         ) : null}
@@ -447,7 +483,11 @@ const LinkedMessageRow = memo(function LinkedMessageRow({
     );
   }
   return (
-    <div data-linked-message-role="assistant" className="min-w-0 px-1">
+    <div
+      data-linked-message-role="assistant"
+      data-open-fold={whole !== null ? "footer" : undefined}
+      className="min-w-0 px-1"
+    >
       {markdown}
       {footer}
     </div>

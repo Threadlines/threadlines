@@ -11,6 +11,9 @@
  */
 import type { LegendListRef } from "@legendapp/list/react";
 
+/** Where the chat puts a row it brings the reader to: a fifth of the way down. */
+export const REVEAL_VIEW_POSITION = 0.2;
+
 export function finiteScrollMetric(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
@@ -66,9 +69,49 @@ function offsetInContent(list: LegendListRef | null, row: HTMLElement): number |
   );
 }
 
+/** Hands over a drawn row, and again each time it moves while it is held. Returns a cancel. */
+export function holdTimelineRow({
+  getList,
+  findRow,
+  onRow,
+  hold,
+}: Pick<TimelineRowRevealOptions, "getList" | "findRow" | "onRow"> & {
+  readonly hold: RevealHold;
+}): () => void {
+  const until = performance.now() + hold.durationMs;
+  let cancelled = false;
+  let frameId = 0;
+  const holdRow = (lastOffset: number, stillFrames: number) => {
+    if (stillFrames >= HOLD_STILL_FRAMES || performance.now() > until) return;
+    frameId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      const row = findRow();
+      const offset = row ? offsetInContent(getList(), row) : null;
+      if (!row || offset === null) return;
+      if (Math.abs(offset - lastOffset) >= 1) {
+        onRow(row);
+        holdRow(offset, 0);
+      } else {
+        holdRow(offset, hold.isPlaced(row) ? stillFrames + 1 : 0);
+      }
+    });
+  };
+  const row = findRow();
+  if (row) {
+    onRow(row);
+    const offset = offsetInContent(getList(), row);
+    if (offset !== null) holdRow(offset, 0);
+  }
+  return () => {
+    cancelled = true;
+    window.cancelAnimationFrame(frameId);
+  };
+}
+
 /** Scrolls to a row until it is drawn, then hands it over. Returns a cancel. */
 export function revealTimelineRow(options: TimelineRowRevealOptions): () => void {
   let cancelled = false;
+  let cancelHold: (() => void) | null = null;
   const frameIds: number[] = [];
   const nextFrame = (callback: () => void) => {
     frameIds.push(
@@ -81,30 +124,12 @@ export function revealTimelineRow(options: TimelineRowRevealOptions): () => void
     if (!cancelled) options.onGiveUp?.();
   };
 
-  const holdRow = (hold: RevealHold, until: number, lastOffset: number, stillFrames: number) => {
-    if (stillFrames >= HOLD_STILL_FRAMES || performance.now() > until) return;
-    nextFrame(() => {
-      const row = options.findRow();
-      const offset = row ? offsetInContent(options.getList(), row) : null;
-      if (!row || offset === null) return;
-      if (Math.abs(offset - lastOffset) >= 1) {
-        options.onRow(row);
-        holdRow(hold, until, offset, 0);
-      } else {
-        holdRow(hold, until, offset, hold.isPlaced(row) ? stillFrames + 1 : 0);
-      }
-    });
-  };
-
   const waitForRow = (renderAttemptsLeft: number, scrollAttemptsLeft: number) => {
     nextFrame(() => {
       const row = options.findRow();
       if (row) {
-        options.onRow(row);
-        const offset = options.hold ? offsetInContent(options.getList(), row) : null;
-        if (options.hold && offset !== null) {
-          holdRow(options.hold, performance.now() + options.hold.durationMs, offset, 0);
-        }
+        if (options.hold) cancelHold = holdTimelineRow({ ...options, hold: options.hold });
+        else options.onRow(row);
       } else if (renderAttemptsLeft > 1) {
         waitForRow(renderAttemptsLeft - 1, scrollAttemptsLeft);
       } else if (scrollAttemptsLeft > 1) {
@@ -150,6 +175,7 @@ export function revealTimelineRow(options: TimelineRowRevealOptions): () => void
   scrollToRow(options.scrollAttempts);
   return () => {
     cancelled = true;
+    cancelHold?.();
     for (const frameId of frameIds) {
       window.cancelAnimationFrame(frameId);
     }

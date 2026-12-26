@@ -50,6 +50,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type TouchEvent as ReactTouchEvent,
@@ -287,9 +288,21 @@ import { renderPeerDestinations } from "./PeerDestination";
 import { SkillInlineText } from "./SkillInlineText";
 import {
   finiteScrollMetric,
+  holdTimelineRow,
+  REVEAL_VIEW_POSITION,
   revealTimelineRow,
   scrollRectIntoTimelineView,
 } from "./timelineReveal";
+import {
+  clickedFoldToggle,
+  findSectionToggle,
+  findTimelineRow,
+  foldClosingFromBelow,
+  openTimelineSections,
+  type OpenSection,
+  onceFoldDrawn,
+} from "./openFolds";
+import { ShowLessButton } from "./ShowLessButton";
 import {
   WorkingAnchorDots,
   isWaitingOnUserState,
@@ -562,11 +575,23 @@ const MAINTAIN_SCROLL_AT_END = { animated: false } as const;
 // still would push the text they are reading up as the response grows. After a
 // short scroll LegendList can still count the row as on screen, because it only
 // re-measures what is in view once the scroll crosses a row boundary.
-const HOLD_READING_POSITION = {
+//
+// Nor does anything below a row the reader just opened or closed: when that row
+// starts above the view, holding what follows it would push its text up instead.
+const holdReadingPosition = (toggledRowId: () => string | null) => ({
   data: true,
   size: true,
-  shouldRestorePosition: (row: MessagesTimelineRow) => row.kind !== "working",
-};
+  shouldRestorePosition: (
+    row: MessagesTimelineRow,
+    index: number,
+    rows: ReadonlyArray<MessagesTimelineRow>,
+  ) => {
+    if (row.kind === "working") return false;
+    const rowId = toggledRowId();
+    const toggled = rowId === null ? -1 : rows.findIndex((candidate) => candidate.id === rowId);
+    return toggled < 0 || index <= toggled;
+  },
+});
 type TimelineScrollEvent = {
   readonly nativeEvent?: {
     readonly contentOffset?: {
@@ -872,8 +897,6 @@ function findFirstTimelineSearchMatchRect(messageRow: HTMLElement, query: string
   return null;
 }
 
-/** Where a followed link puts its row: a fifth of the way down the list. */
-const REVEAL_VIEW_POSITION = 0.2;
 /** Tries to reach a followed link's row while the list moves under it. */
 const REVEAL_ATTEMPTS = 3;
 /** How long a followed link's row is held in place after it lands, at most. */
@@ -1788,6 +1811,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
 
+  // What the reader just clicked open or closed, until the list has drawn it:
+  // its row, and whether the end of the chat is still in view with it.
+  const toggledRef = useRef<{ readonly rowId: string | null; showsEnd: boolean } | null>(null);
+  const [readingPosition] = useState(() =>
+    holdReadingPosition(() => toggledRef.current?.rowId ?? null),
+  );
+
   const enableAutoStickIfAtEnd = useCallback(() => {
     // A hold owns the list until it ends: a finger that pauses is still
     // mid-gesture, a glide that passes the bottom is still moving, and so is a
@@ -1804,16 +1834,39 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onIsAtEndChange(true);
   }, [listRef, onIsAtEndChange, setAutoStickToBottomState]);
 
+  const followEndAgain = useCallback(() => {
+    findHoldsPositionRef.current = false;
+    clearUserScrollLockTimer();
+    setAutoStickToBottomState(true);
+    onIsAtEndChange(true);
+  }, [clearUserScrollLockTimer, onIsAtEndChange, setAutoStickToBottomState]);
+
   const scheduleStickReArmCheck = useCallback(() => {
     clearUserScrollLockTimer();
     userScrollLockTimerRef.current = window.setTimeout(() => {
       userScrollLockTimerRef.current = null;
+      const toggled = toggledRef.current;
+      toggledRef.current = null;
+      // A click is not a scroll: a find jump goes on holding the reader.
+      if (toggled !== null && findHoldsPositionRef.current) return;
+      // Following goes on past something short, whatever arrived meanwhile.
+      if (toggled?.showsEnd) {
+        if (listHeldRef.current) holdEndedAtBottomRef.current = true;
+        else followEndAgain();
+        return;
+      }
       enableAutoStickIfAtEnd();
+      // Something opened at the end pushes the end out of sight without a
+      // scroll that would say so.
+      if (!autoStickToBottomRef.current && !isTimelineListAtEnd(listRef.current)) {
+        onIsAtEndChange(false);
+      }
     }, USER_SCROLL_STICK_LOCK_MS);
-  }, [clearUserScrollLockTimer, enableAutoStickIfAtEnd]);
+  }, [clearUserScrollLockTimer, enableAutoStickIfAtEnd, followEndAgain, listRef, onIsAtEndChange]);
 
   const markUserScrollIntent = useCallback(
     (options?: { notifyAwayFromEnd?: boolean }) => {
+      toggledRef.current = null;
       setAutoStickToBottomState(false);
       if (options?.notifyAwayFromEnd) {
         onIsAtEndChange(false);
@@ -1823,16 +1876,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [onIsAtEndChange, scheduleStickReArmCheck, setAutoStickToBottomState],
   );
 
-  // The row stays under the reader's pointer: at the end of the chat, following
-  // would scroll it away as its notes come back.
   const onToggleProgress = useCallback(
-    (rowId: string, open: boolean) => {
-      // The click's own release may have sent the list back to its end.
-      listRef.current?.cancelScroll();
-      markUserScrollIntent();
-      setOpenedProgress((opened) => withProgressOpen(opened, rowId, open));
-    },
-    [listRef, markUserScrollIntent],
+    (rowId: string, open: boolean) =>
+      setOpenedProgress((opened) => withProgressOpen(opened, rowId, open)),
+    [],
   );
 
   const planScrollTargetRowIndex = useMemo(
@@ -1916,6 +1963,123 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     cancelMessageRevealRef.current = null;
   }, []);
 
+  /** Where a hold's next move is measured from. */
+  const rememberHeldPosition = useCallback(() => {
+    const metrics = readTimelineListMetrics(listRef.current);
+    holdLastMoveRef.current =
+      metrics === null
+        ? null
+        : {
+            scrollOffset: metrics.scrollOffset,
+            contentLength: metrics.contentLength,
+            scrollAdjust: readTimelineScrollAdjust(listRef.current),
+          };
+  }, [listRef]);
+
+  // Back to where something open inside one row starts, before its own toggle
+  // closes it. The list first measures some of the rows above it on the way.
+  const onScrollToFold = useCallback(
+    (fold: HTMLElement) => {
+      cancelMessageReveal();
+      cancelMessageRevealRef.current = holdTimelineRow({
+        getList: () => listRef.current,
+        findRow: () => (fold.isConnected ? fold : null),
+        onRow: (row) => settleRevealedRow(listRef.current, row),
+        hold: {
+          durationMs: REVEAL_HOLD_MS,
+          isPlaced: (row) => isRevealedRowPlaced(listRef.current, row),
+        },
+      });
+    },
+    [cancelMessageReveal, listRef],
+  );
+
+  // Whatever the reader opens or closes stays in view: at the end of the chat,
+  // following would scroll it away as the chat grows.
+  const handleClickCapture = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      const toggle = clickedFoldToggle(event.target, event.currentTarget);
+      if (toggle === null) return;
+      // The click's own release may have sent the list back to its end, and a
+      // finger's settles only after the click.
+      listRef.current?.cancelScroll();
+      holdEndedAtBottomRef.current = false;
+      markUserScrollIntent();
+      const toggled = {
+        rowId: toggle.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId ?? null,
+        showsEnd: false,
+      };
+      toggledRef.current = toggled;
+      const scroller = event.currentTarget;
+      const fold = foldClosingFromBelow(toggle, scroller);
+      if (fold !== null) onScrollToFold(fold);
+      onceFoldDrawn(toggle, scroller, ({ distance, animated, showsEnd }) => {
+        // The reader has scrolled, or opened something else, by now.
+        if (toggledRef.current !== toggled) return;
+        toggled.showsEnd = showsEnd;
+        if (distance === 0) return;
+        // A finger's hold tells its glide from text streaming in by the length
+        // the chat had: what just opened is part of that length.
+        if (listHeldRef.current) rememberHeldPosition();
+        void listRef.current?.scrollToOffset({ offset: scroller.scrollTop + distance, animated });
+      });
+    },
+    [listRef, markUserScrollIntent, onScrollToFold, rememberHeldPosition],
+  );
+
+  // "Show less" on a review or a run of notes: back to the row that opened
+  // them, which the list may have dropped by now.
+  const openSections = useMemo(
+    () => openTimelineSections(rows, { progress: openedProgress, sideTurns: openedSideTurns }),
+    [openedProgress, openedSideTurns, rows],
+  );
+  const onCloseSection = useCallback(
+    ({ headId }: OpenSection) => {
+      const resolveIndex = () => rowsForRevealRef.current.findIndex((row) => row.id === headId);
+      const index = resolveIndex();
+      const head = rowsForRevealRef.current[index];
+      if (head === undefined) return;
+      cancelMessageReveal();
+      listRef.current?.cancelScroll();
+      markUserScrollIntent();
+      void listRef.current?.scrollToIndex({
+        index,
+        animated: false,
+        viewPosition: REVEAL_VIEW_POSITION,
+      });
+      if (head.kind === "progress") onToggleProgress(headId, false);
+      if (head.kind === "review-arrival") onSetSideAnswerOpen(head.view.sideTurnId, false);
+      let focused = false;
+      cancelMessageRevealRef.current = revealTimelineRow({
+        getList: () => listRef.current,
+        resolveIndex,
+        findRow: () => {
+          const container = timelineContainerRef.current;
+          return container ? findTimelineRow(container, headId) : null;
+        },
+        viewPosition: REVEAL_VIEW_POSITION,
+        animated: () => false,
+        scrollAttempts: REVEAL_ATTEMPTS,
+        renderAttempts: 1,
+        onRow: (row) => {
+          settleRevealedRow(listRef.current, row);
+          // The keyboard goes on from the row that opens it again.
+          if (!focused) findSectionToggle(row)?.focus({ preventScroll: true });
+          focused = true;
+        },
+        hold: {
+          durationMs: REVEAL_HOLD_MS,
+          isPlaced: (row) => isRevealedRowPlaced(listRef.current, row),
+        },
+      });
+    },
+    [cancelMessageReveal, listRef, markUserScrollIntent, onSetSideAnswerOpen, onToggleProgress],
+  );
+  const getTimelineScroller = useCallback(
+    () => listRef.current?.getScrollableNode?.() ?? null,
+    [listRef],
+  );
+
   const cancelStickFrames = useCallback(() => {
     const pending = pendingStickRef.current;
     if (pending) window.cancelAnimationFrame(pending.frame);
@@ -1925,18 +2089,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // The reader scrolling themselves also ends a jump's hold on their position
   // and invalidates any queued stick-to-bottom settling frames.
   const onReaderScrollInput = useCallback(() => {
+    toggledRef.current = null;
     cancelStickFrames();
     findHoldsPositionRef.current = false;
     cancelMessageReveal();
     notifyReaderScrollInput?.();
   }, [cancelMessageReveal, cancelStickFrames, notifyReaderScrollInput]);
-
-  const followEndAgain = useCallback(() => {
-    findHoldsPositionRef.current = false;
-    clearUserScrollLockTimer();
-    setAutoStickToBottomState(true);
-    onIsAtEndChange(true);
-  }, [clearUserScrollLockTimer, onIsAtEndChange, setAutoStickToBottomState]);
 
   const stickToBottomNow = useCallback(() => {
     followEndAgain();
@@ -2001,22 +2159,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const beginListHold = useCallback(
     (holder: ListHolder) => {
       holdEndedAtBottomRef.current = isTimelineListAtEnd(listRef.current);
-      const metrics = readTimelineListMetrics(listRef.current);
-      holdLastMoveRef.current =
-        metrics === null
-          ? null
-          : {
-              scrollOffset: metrics.scrollOffset,
-              contentLength: metrics.contentLength,
-              scrollAdjust: readTimelineScrollAdjust(listRef.current),
-            };
+      rememberHeldPosition();
       listHoldersRef.current.add(holder);
       if (!listHeldRef.current) {
         listHeldRef.current = true;
         setListHeld(true);
       }
     },
-    [listRef],
+    [listRef, rememberHeldPosition],
   );
 
   const settleListHold = useCallback(
@@ -2866,7 +3016,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         <TimelineAgentLabelCtx value={resolveAgentLabel}>
           <TimelineRowActivityCtx value={activityState}>
             <TimelineTurnAgentsCtx value={turnAgents}>
-              <div className="relative h-full">
+              <div className="relative h-full" data-chat-timeline="">
                 <div ref={timelineContainerRef} className="relative h-full">
                   <LegendList<MessagesTimelineRow>
                     key={routeThreadKey}
@@ -2900,9 +3050,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     // Anchoring and bottom-following both adjust for streamed line wraps.
                     // Use anchoring only while reading above the tail to avoid overshoot.
                     maintainVisibleContentPosition={
-                      !autoStickToBottom && !stickToBottomRequestPending
-                        ? HOLD_READING_POSITION
-                        : false
+                      !autoStickToBottom && !stickToBottomRequestPending ? readingPosition : false
                     }
                     onScroll={handleScroll}
                     {...(onVisibleTurnIdsChange
@@ -2915,6 +3063,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     onTouchEndCapture={handleTouchEndCapture}
                     onTouchCancelCapture={handleTouchEndCapture}
                     onKeyDownCapture={handleKeyDownCapture}
+                    onClickCapture={handleClickCapture}
                     data-chat-messages-list="true"
                     className="page-gutters h-full overflow-x-hidden overscroll-y-contain [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)] [scrollbar-gutter:stable_both-edges]"
                     ListHeaderComponent={TIMELINE_LIST_HEADER}
@@ -2933,6 +3082,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                       onAddHighlight={onAddTranscriptHighlightContext}
                     />
                   ) : null}
+                </div>
+                {/* index.css moves it aside for the scroll-to-bottom button. */}
+                <div className="pointer-events-none absolute inset-x-0 bottom-2 z-30 flex justify-center py-1.5">
+                  <ShowLessButton
+                    containerRef={timelineContainerRef}
+                    getScroller={getTimelineScroller}
+                    sections={openSections}
+                    onScrollToFold={onScrollToFold}
+                    onCloseSection={onCloseSection}
+                  />
                 </div>
                 {/* Beside the list rather than in it: the bar's own keys and its count
               changing are not the transcript's. */}
@@ -3339,7 +3498,11 @@ function RestartTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "messag
   const opened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
   const failed = ctx.failedTurnRetry?.messageId === message.id;
   return (
-    <div className="mx-auto max-w-4xl px-1" data-restart-line="">
+    <div
+      className="mx-auto max-w-4xl px-1"
+      data-restart-line=""
+      data-open-fold={opened ? "header" : undefined}
+    >
       <div className="flex min-w-0 items-center gap-3">
         <button
           type="button"
@@ -3971,7 +4134,7 @@ function AgentMessageBody(props: {
     );
   }
   return (
-    <div>
+    <div data-open-fold={fold.foldable ? "footer" : undefined}>
       <div ref={messageRef} tabIndex={-1} className="outline-none" data-chat-find-body="">
         <ChatMarkdown
           text={props.text}
@@ -4210,6 +4373,7 @@ function SideQuestionStep({
       className="group flex min-w-0 items-start gap-1 px-1 py-0.5 text-muted-foreground"
       data-room-agent-message="ask"
       data-side-question=""
+      data-open-fold={opened ? "header" : undefined}
       title={ctx.formatTimestamp(message.createdAt)}
     >
       {opens ? (
@@ -4487,6 +4651,7 @@ function InviteMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
     <div
       className="min-w-0 px-1 py-0.5"
       data-room-agent-message="invite"
+      data-open-fold={showRequest ? "header" : undefined}
       title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
@@ -5822,7 +5987,11 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
         : null,
     ].filter((part) => part != null);
     return (
-      <div data-review-group="" className="px-1 pt-1 text-[13px] leading-5 text-muted-foreground">
+      <div
+        data-review-group=""
+        data-open-fold={open ? "header" : undefined}
+        className="px-1 pt-1 text-[13px] leading-5 text-muted-foreground"
+      >
         {row.agentLine?.heads ? (
           <AgentAuthorLine
             agent={row.agentLine.agent}
@@ -5898,7 +6067,11 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
     );
   }
   return (
-    <div data-review-group="" className="px-1 pt-1 text-right text-muted-foreground">
+    <div
+      data-review-group=""
+      data-open-fold={open ? "header" : undefined}
+      className="px-1 pt-1 text-right text-muted-foreground"
+    >
       <ChatCaption className="mb-0 flex-nowrap justify-end">
         <span className="min-w-0 truncate">to {names}</span>
         <CaptionSeparator />
@@ -6903,6 +7076,7 @@ function AssistantChangedFilesSectionInner({
             size="xs"
             variant="outline"
             data-scroll-anchor-ignore
+            aria-expanded={allDirectoriesExpanded}
             onClick={() =>
               setExpanded(
                 routeThreadKey,
@@ -7151,7 +7325,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
   const onFold = props.onFold;
 
   return (
-    <div>
+    <div data-open-fold={(canCollapse && expanded) || onFold ? "footer" : undefined}>
       {hasVisibleBody ? (
         <div
           className={cn("relative", isCollapsed && "max-h-44 overflow-hidden")}

@@ -562,7 +562,11 @@ export const CommandOutputMessage = memo(function CommandOutputMessage(props: {
             ? "Sent the terminal's output"
             : "Stopped before it finished";
   return (
-    <div className="flex min-w-0 flex-col gap-1" data-command-output-message={runId ?? undefined}>
+    <div
+      className="flex min-w-0 flex-col gap-1"
+      data-command-output-message={runId ?? undefined}
+      data-open-fold={open ? "header" : undefined}
+    >
       <button
         type="button"
         className="flex min-w-0 items-center gap-1.5 text-left text-[13.5px] text-foreground"

@@ -209,7 +209,10 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   };
 
   return (
-    <div className={cn("surface-group p-4 sm:p-5", status === "superseded" && "opacity-80")}>
+    <div
+      className={cn("surface-group p-4 sm:p-5", status === "superseded" && "opacity-80")}
+      data-open-fold={canCollapse && expanded ? "footer" : undefined}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <Badge variant="secondary">Plan</Badge>
@@ -286,6 +289,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
               size="sm"
               variant="outline"
               data-scroll-anchor-ignore
+              aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
             >
               {expanded ? "Collapse plan" : "Expand plan"}
