@@ -138,6 +138,12 @@ const unitTestProject = {
   },
   test: {
     name: "unit",
+    // These tests run in Node without native addons. Threads keep files
+    // isolated and cost less to start than a process per file.
+    pool: "threads",
+    // This project does not inherit the root config. Leave cores for the
+    // other three packages that can run alongside it in a local test run.
+    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
     include: ["src/**/*.test.{ts,tsx}"],
     hookTimeout: 30_000,
     testTimeout: 30_000,
@@ -337,8 +343,6 @@ export default defineConfig({
     },
   },
   test: {
-    // Share local cores with the other three packages in a root test run.
-    ...(process.env.CI ? {} : { maxWorkers: "25%" }),
     projects: [defineProject(unitTestProject)],
   },
 });
