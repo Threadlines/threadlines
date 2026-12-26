@@ -1,4 +1,4 @@
-import { assert, describe } from "@effect/vitest";
+import { describe } from "vite-plus/test";
 
 import { createOxlintRuleHarness } from "../test/utils.ts";
 
@@ -63,9 +63,7 @@ describe("threadlines/no-inline-schema-compile", () => {
 
       export const parseUser = (input: unknown) => Schema.decodeUnknownEffect(User)(input);
     `,
-    (output) => {
-      assert.match(output, /Hoist Schema\.decodeUnknownEffect/);
-    },
+    [/Hoist Schema\.decodeUnknownEffect/],
   );
 
   rule.invalid(
@@ -76,8 +74,6 @@ describe("threadlines/no-inline-schema-compile", () => {
       export const parseUser = (input: unknown) =>
         Schema.decodeUnknownEffect(Schema.Struct({ name: Schema.String }))(input);
     `,
-    (output) => {
-      assert.match(output, /inline schema literal and the compiled function/);
-    },
+    [/inline schema literal and the compiled function/],
   );
 });

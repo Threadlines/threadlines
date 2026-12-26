@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Components that expose a styled `tooltip` prop (see apps/web ui/button.tsx,
 // ui/toggle.tsx). Using the native `title` attribute on them renders an

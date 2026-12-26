@@ -1,4 +1,4 @@
-import { describe } from "@effect/vitest";
+import { describe } from "vite-plus/test";
 
 import { createOxlintRuleHarness } from "../test/utils.ts";
 
@@ -179,6 +179,8 @@ describe("threadlines/no-large-sans-tabular-nums", () => {
   rule.invalid(
     "flags direct text-2xl tabular-nums without font-mono",
     `export const bad = <dd className="text-2xl font-semibold tabular-nums">$2.72</dd>;`,
+    // The JSX attribute and its string literal both report the violation.
+    2,
   );
   rule.invalid(
     "flags text-2xl inheriting tabular-nums from a parent JSX element",

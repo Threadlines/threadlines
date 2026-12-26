@@ -117,11 +117,9 @@ longer. Set `THREADLINES_TEST_WORKERS` to override the tab count.
 - Clone outside folders that OneDrive syncs, which by default includes Desktop
   and Documents. Syncing `node_modules`, `.git` and build output makes
   installs, builds and watch mode much slower.
-- A handful of test files fail on Windows no matter what you change: the
-  git-revert checkpoint tests, the terminal PATH tests, the symlink tests and
-  the oxlint plugin tests, which spawn a POSIX-only shim. Make sure your own
-  change's tests pass and leave those alone unless your PR is about fixing
-  them.
+- The git-revert checkpoint tests, terminal PATH tests and symlink tests can
+  fail on Windows even on a clean checkout. Make sure your own tests pass.
+  Leave those failures alone unless your PR fixes them.
 
 ## The fine print
 

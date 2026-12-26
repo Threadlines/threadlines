@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 const message =
   "Do not import from `.repos/`. `.repos/effect` is a read-only reference copy of the installed Effect source; import from the installed package instead.";
