@@ -1,58 +1,43 @@
 /**
- * Progress notes: what an agent writes between steps, before its answer. The
- * newest one shows until the next message arrives, then folds with the older
- * ones under one "Progress" row above their steps (foldProgressNotes in
- * MessagesTimeline.logic.ts). Needs no label from the agent: the last message
- * of a turn always shows, so nothing has to guess whether it is the answer.
- *
- * This file holds what the timeline decides around that: which notes may fold,
- * when folding waits for the reader, and which rows the reader opened.
+ * How the chat's Feeds stand for this reader: which notes may shorten, when
+ * folding waits for them, and which parts they opened. The Feed itself, one
+ * per agent and turn, is feed.ts.
  */
-import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { type RefObject, useEffect, useState } from "react";
 
 import { CODEX_INLINE_VISUALIZATION_DIRECTIVE } from "../../lib/codexInlineVisualization";
 import { IMAGE_FILE_EXTENSIONS } from "../../lib/imageFilePaths";
 import { findBareImagePaths } from "../../markdown-links";
 import type { TimelineEntry } from "../../session-logic";
-import type { ChatMessage } from "../../types";
+import { feedStep, stepLandedAt } from "./feedSteps";
+import { userWrote } from "./timelineRowKinds";
 
-/** Where a message stands in the chat, as the chat orders them. */
-export type NotePosition = Pick<ChatMessage, "createdAt" | "eventSequence">;
-
-/** Which notes fold, and which Progress rows stand open. */
-export interface ProgressNotesView {
+export interface FeedView {
   /**
-   * Only messages up to this one fold the notes before them: later ones
-   * arrived while the reader was busy with the chat. Null when every message
-   * does.
+   * When the reader took hold of the chat (scrolled up, selected text, opened
+   * a step). What they see stays as it was then: only what lands after it is
+   * added. Null while they follow the end.
    */
-  readonly through: NotePosition | null;
-  /** The Progress rows the reader opened, by row id. */
+  readonly heldAt: string | null;
+  /** What the reader opened: a Feed's whole list by its row id, or one part
+   *  of it (feedPartId). */
   readonly opened: ReadonlySet<string>;
 }
 
-export function sameProgressNotesView(
-  left: ProgressNotesView | null | undefined,
-  right: ProgressNotesView | null | undefined,
+export function sameFeedView(
+  left: FeedView | null | undefined,
+  right: FeedView | null | undefined,
 ): boolean {
   return (
     left === right ||
     (left != null &&
       right != null &&
-      samePosition(left.through, right.through) &&
-      sameRows(left.opened, right.opened))
+      left.heldAt === right.heldAt &&
+      sameIds(left.opened, right.opened))
   );
 }
 
-function samePosition(left: NotePosition | null, right: NotePosition | null): boolean {
-  return (
-    left === right ||
-    (left !== null && right !== null && compareTranscriptPosition(left, right) === 0)
-  );
-}
-
-function sameRows(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
   return left === right || (left.size === right.size && [...left].every((id) => right.has(id)));
 }
 
@@ -70,7 +55,7 @@ const PICTURE_PATH_RE = new RegExp(
   "i",
 );
 
-/** Whether a message that is not its turn's last one may fold away. */
+/** Whether a message that is not its turn's last one may shorten and leave. */
 export function foldsAsProgressNote(text: string): boolean {
   return (
     text.trim().length < LONG_NOTE_LENGTH &&
@@ -81,49 +66,57 @@ export function foldsAsProgressNote(text: string): boolean {
   );
 }
 
-/** The last message the thread's agents started of their own. */
-export function newestAgentMessage(entries: ReadonlyArray<TimelineEntry>): ChatMessage | null {
+/** The newest thing that can move a Feed on: a step that started or ended, or
+ *  a message of the user's. */
+export interface FeedEvent {
+  readonly id: string;
+  readonly at: string;
+}
+
+/** An agent's own words are no event: an answer starting folds nothing. */
+export function newestFeedEvent(entries: ReadonlyArray<TimelineEntry>): FeedEvent | null {
+  let newest: FeedEvent | null = null;
+  // Steps end out of order, so every step since the user's message counts.
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
-    if (
-      entry.kind === "message" &&
-      entry.message.role === "assistant" &&
-      entry.message.sideTurnId === undefined &&
-      entry.message.text.trim().length > 0
-    ) {
-      return entry.message;
+    if (entry.kind === "message") {
+      if (!userWrote(entry.message)) continue;
+      const { id, createdAt } = entry.message;
+      return newest !== null && newest.at >= createdAt ? newest : { id, at: createdAt };
+    }
+    if (entry.kind !== "work" || entry.entry.sourceAgentThreadId !== undefined) continue;
+    const step = feedStep(entry.entry);
+    if (step === null) continue;
+    const at = stepLandedAt(entry.entry);
+    if (newest === null || at > newest.at) {
+      newest = { id: `${step.id}:${step.running ? "started" : "ended"}`, at };
     }
   }
-  return null;
+  return newest;
 }
 
 /** Folding that waits: the reader is scrolled up, or has hold of something. */
-export interface HeldNotes {
-  readonly through: NotePosition;
-  /** The newest message so far, so folding catches up with the next one. */
+export interface HeldFeed {
+  readonly at: string;
+  /** The newest event so far, so folding catches up with the next one. */
   readonly newestId: string | null;
 }
 
-/** Before every message: nothing folds. */
-const BEFORE_ALL: NotePosition = { createdAt: "" };
-
 /**
- * Notes fold only as a message lands while the reader follows the end of the
- * chat. Away from it they stay where they are, and coming back folds nothing
- * by itself: the next message does.
+ * Updates shorten and leave only as a step or a message of the user's lands
+ * while the reader follows the end of the chat. Away from it they stay where
+ * they are, and coming back folds nothing by itself: the next one does.
  */
-export function nextHeldNotes(
-  held: HeldNotes | null,
-  now: {
-    readonly following: boolean;
-    readonly newest: (NotePosition & { readonly id: string }) | null;
-  },
-): HeldNotes | null {
+export function nextHeldFeed(
+  held: HeldFeed | null,
+  now: { readonly following: boolean; readonly newest: FeedEvent | null },
+): HeldFeed | null {
   const newestId = now.newest?.id ?? null;
   if (now.following) {
     return held !== null && held.newestId !== newestId ? null : held;
   }
-  if (held === null) return { through: now.newest ?? BEFORE_ALL, newestId };
+  // Before every step: nothing folds.
+  if (held === null) return { at: now.newest?.at ?? "", newestId };
   return held.newestId === newestId ? held : { ...held, newestId };
 }
 
@@ -134,7 +127,7 @@ const OPENED_STEPS = '[data-activity-group] [aria-expanded="true"]';
  * Whether the reader has text selected in `containerRef`, the keyboard on
  * something in it, or steps opened: folding then would take it away. A control
  * clicked with the mouse keeps focus long after, so only a visible focus
- * counts. Looks again as each message lands (`newestId`), since opened steps
+ * counts. Looks again as each step lands (`newestId`), since opened steps
  * scroll out of the chat without an event.
  */
 export function useReaderHoldsChat(
@@ -177,28 +170,46 @@ export function useReaderHoldsChat(
   return holds;
 }
 
-export const NO_OPENED_PROGRESS: ReadonlySet<string> = new Set();
+/** A part of a Feed the reader can open: an update by its id, or one of the
+ *  lists its words stand for. */
+export type FeedList = "files" | "failed" | "warnings";
+
+export function feedPartId(feedId: string, part: string): string {
+  return `${feedId}${PART_MARK}${part}`;
+}
+
+/** No id has a line break in it. */
+const PART_MARK = "\n";
+
+export const NO_OPENED_FEEDS: ReadonlySet<string> = new Set();
 
 // By thread, while the app runs: a chat opened again is as it was left.
-const openedProgress = new Map<string, ReadonlySet<string>>();
+const openedFeeds = new Map<string, ReadonlySet<string>>();
 
-export function readOpenedProgress(threadKey: string): ReadonlySet<string> {
-  return openedProgress.get(threadKey) ?? NO_OPENED_PROGRESS;
+export function readOpenedFeeds(threadKey: string): ReadonlySet<string> {
+  return openedFeeds.get(threadKey) ?? NO_OPENED_FEEDS;
 }
 
-export function rememberOpenedProgress(threadKey: string, opened: ReadonlySet<string>): void {
-  if (opened.size === 0) openedProgress.delete(threadKey);
-  else openedProgress.set(threadKey, opened);
+export function rememberOpenedFeeds(threadKey: string, opened: ReadonlySet<string>): void {
+  if (opened.size === 0) openedFeeds.delete(threadKey);
+  else openedFeeds.set(threadKey, opened);
 }
 
-export function withProgressOpen(
+/** Opens or closes a Feed's list, or one part of it. A Feed shows one part at
+ *  a time, so the next one opens where the last one was. */
+export function withFeedOpen(
   opened: ReadonlySet<string>,
-  rowId: string,
+  id: string,
   open: boolean,
 ): ReadonlySet<string> {
-  if (opened.has(rowId) === open) return opened;
+  if (opened.has(id) === open) return opened;
   const next = new Set(opened);
-  if (open) next.add(rowId);
-  else next.delete(rowId);
-  return next.size === 0 ? NO_OPENED_PROGRESS : next;
+  const mark = id.lastIndexOf(PART_MARK);
+  if (open && mark >= 0) {
+    const siblings = id.slice(0, mark + 1);
+    for (const other of opened) if (other.startsWith(siblings)) next.delete(other);
+  }
+  if (open) next.add(id);
+  else next.delete(id);
+  return next.size === 0 ? NO_OPENED_FEEDS : next;
 }

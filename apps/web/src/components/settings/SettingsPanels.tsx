@@ -1110,8 +1110,8 @@ export const FoldProgressNotesRow = () => (
   <UnifiedSwitchRow
     place="general.progressNotes"
     setting="foldProgressNotes"
-    resetLabel="fold progress notes"
-    ariaLabel="Fold progress notes"
+    resetLabel="fold agent updates"
+    ariaLabel="Fold agent updates"
   />
 );
 

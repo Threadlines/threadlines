@@ -21,7 +21,7 @@ export type OpenFoldToggle = "header" | "footer";
 export interface OpenSection {
   readonly headId: string;
   readonly lastId: string;
-  /** The one it is in, such as the notes around a review. */
+  /** The one it is in, such as the updates around a review. */
   readonly outer?: OpenSection | undefined;
 }
 
@@ -215,26 +215,23 @@ export function findSectionToggle(headRow: HTMLElement): HTMLElement | null {
 }
 
 /**
- * The sections the reader opened, by the id of every row in them: the notes
- * under a "Progress" row, and a review or a side answer under its own row. An
+ * The sections the reader opened, by the id of every row in them: a Feed's
+ * list of updates, and a review or a side answer under its own row. An
  * answer that opened by itself is not one: closing it was never on their mind.
  */
 export function openTimelineSections(
   rows: ReadonlyArray<MessagesTimelineRow>,
   opened: {
-    readonly progress: ReadonlySet<string>;
+    readonly feeds: ReadonlySet<string>;
     readonly sideTurns: ReadonlyMap<SideTurnId, boolean>;
   },
 ): ReadonlyMap<string, OpenSection> {
-  if (opened.progress.size === 0 && opened.sideTurns.size === 0) return NO_OPEN_SECTIONS;
+  if (opened.feeds.size === 0 && opened.sideTurns.size === 0) return NO_OPEN_SECTIONS;
   const sections = new Map<string, OpenSection>();
   rows.forEach((head, start) => {
     let end = start;
-    if (head.kind === "progress" && head.open) {
-      const newestNote = head.noteIds.at(-1);
-      end = rows.findIndex(
-        (row, index) => index > start && row.kind === "message" && row.message.id === newestNote,
-      );
+    if (head.kind === "feed" && head.open) {
+      end = rows.findIndex((row, index) => index > start && row.id === head.listEndId);
     } else if (
       head.kind === "review-arrival" &&
       head.expanded &&
@@ -243,7 +240,7 @@ export function openTimelineSections(
       while (isPartOfSideTurn(rows[end + 1], head.view.sideTurnId)) end += 1;
     }
     if (end <= start) return;
-    // A review among the notes comes after their row, and keeps its own rows.
+    // A review among the updates comes after their row, and keeps its own rows.
     const section = { headId: head.id, lastId: rows[end]!.id, outer: sections.get(head.id) };
     for (let index = start; index <= end; index += 1) sections.set(rows[index]!.id, section);
   });

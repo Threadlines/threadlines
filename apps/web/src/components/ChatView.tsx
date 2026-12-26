@@ -277,7 +277,14 @@ import { CommandRunActionsContext } from "./chat/CommandRuns";
 import { useCommandRunActions } from "./chat/useCommandRunActions";
 import { markThreadSeen, selectThreadSeenAt } from "~/lib/threadInboxSync";
 import { isPageInUse, onPageUseChange, SurfaceShownContext } from "~/lib/pageAttention";
-import { mergeTurnStepHistory, turnsWithCutSteps, useTurnStepHistory } from "~/lib/turnStepHistory";
+import {
+  keepThreadTurnRows,
+  mergeTurnStepHistory,
+  readCutTurns,
+  turnsToFetch,
+  turnsWithCutSteps,
+  useFetchedTurns,
+} from "~/lib/turnStepHistory";
 import { failureNotice, stackedThreadToast, toastManager } from "./ui/toast";
 import { addComputerNotConnectedNotice, reconnectComputer } from "./computerConnectionNotices";
 import { useFirstSend, useLocalDispatchState, useLocalDispatchStore } from "./chat/localDispatch";
@@ -3212,26 +3219,44 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadId],
   );
   const cutTurnIds = useMemo(
+    () => turnsWithCutSteps({ activities: allThreadActivities, messages: timelineMessages }),
+    [allThreadActivities, timelineMessages],
+  );
+  const seenRows = useMemo(
     () =>
-      turnsWithCutSteps({
+      keepThreadTurnRows(derivationThreadKey, {
         activities: allThreadActivities,
-        messages: timelineMessages,
+        ownActivities: threadActivities,
         activeTurnId,
+        cutTurnIds,
       }),
-    [activeTurnId, allThreadActivities, timelineMessages],
+    [activeTurnId, allThreadActivities, cutTurnIds, derivationThreadKey, threadActivities],
   );
-  const historyTurnIds = useMemo(
+  const turnsAskedFor = useMemo(
     () =>
-      seenTurns.threadId === activeThreadId && cutTurnIds.size > 0
-        ? seenTurns.turnIds.filter((turnId) => cutTurnIds.has(turnId))
-        : EMPTY_TURN_IDS,
-    [activeThreadId, cutTurnIds, seenTurns],
+      turnsToFetch({
+        turnIds: seenTurns.threadId === activeThreadId ? seenTurns.turnIds : EMPTY_TURN_IDS,
+        cutTurnIds,
+        seen: seenRows,
+      }),
+    [activeThreadId, cutTurnIds, seenRows, seenTurns],
   );
-  const turnStepHistory = useTurnStepHistory({
+  const fetchedTurns = useFetchedTurns({
     environmentId,
     threadId: activeThreadId,
-    turnIds: historyTurnIds,
+    turns: turnsAskedFor,
   });
+  const { history: turnStepHistory, incompleteTurnIds } = useMemo(
+    () =>
+      readCutTurns({
+        cutTurnIds,
+        seen: seenRows,
+        fetched: fetchedTurns,
+        live: workLogEntries,
+        activeTurnId,
+      }),
+    [activeTurnId, cutTurnIds, fetchedTurns, seenRows, workLogEntries],
+  );
   const timelineWorkEntries = useMemo(
     () => mergeTurnStepHistory(workLogEntries, turnStepHistory),
     [turnStepHistory, workLogEntries],
@@ -11406,6 +11431,7 @@ export default function ChatView(props: ChatViewProps) {
                   checkBacks={activeThread.checkBacks}
                   onCancelCheckBack={cancelThreadCheckBack}
                   noteSuggestions={noteSuggestions}
+                  incompleteTurnIds={incompleteTurnIds}
                   onResolveNoteSuggestion={resolveThreadNoteSuggestion}
                   onPutMcpAppMessage={putMcpAppMessage}
                   activeStatusLabel={activeStatusLabel}
