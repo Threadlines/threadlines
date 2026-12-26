@@ -1615,6 +1615,16 @@ type NormalizedModelSelection = Omit<ModelSelection, "instanceId"> & {
   readonly instanceId: ProviderInstanceId;
 };
 
+/** A pick that names no options keeps the ones `current` has, so choosing a model keeps its effort. */
+function withKeptOptions(
+  pick: NormalizedModelSelection,
+  current: ModelSelection | undefined,
+): ModelSelection {
+  return pick.options !== undefined
+    ? pick
+    : createModelSelection(pick.instanceId, pick.model, current?.options);
+}
+
 // ── Legacy sync helpers (used only during migration from v2 storage) ──
 //
 // These operate against the legacy kind-keyed `modelOptions` map. The
@@ -3926,7 +3936,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             const nextMap: Partial<Record<ProviderInstanceId, ModelSelection>> = {
               ...state.stickyModelSelectionByProvider,
-              [normalized.instanceId]: normalized,
+              [normalized.instanceId]: withKeptOptions(
+                normalized,
+                state.stickyModelSelectionByProvider[normalized.instanceId],
+              ),
             };
             if (Equal.equals(state.stickyModelSelectionByProvider, nextMap)) {
               return state.stickyActiveProvider === normalized.instanceId
@@ -4224,18 +4237,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const base = existing ?? createEmptyThreadDraft();
             const nextMap = { ...base.modelSelectionByProvider };
             if (normalized) {
-              const current = nextMap[normalized.instanceId];
-              if (normalized.options !== undefined) {
-                // Explicit options provided → use them
-                nextMap[normalized.instanceId] = normalized as ModelSelection;
-              } else {
-                // No options in selection → preserve existing options, update provider+model
-                nextMap[normalized.instanceId] = createModelSelection(
-                  normalized.instanceId,
-                  normalized.model,
-                  current?.options,
-                );
-              }
+              nextMap[normalized.instanceId] = withKeptOptions(
+                normalized,
+                nextMap[normalized.instanceId],
+              );
             }
             const nextActiveProvider = normalized?.instanceId ?? base.activeProvider;
             // Picking a model, even the one already there, makes it the user's.

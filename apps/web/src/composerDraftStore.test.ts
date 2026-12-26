@@ -2366,6 +2366,20 @@ describe("composerDraftStore new thread defaults", () => {
     expect(draftRoom()).toEqual(room);
   });
 
+  it("keeps the last-used reasoning in the next new thread after only a model is picked", () => {
+    const store = useComposerDraftStore.getState();
+    store.setStickyModelSelection(
+      modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-5-5", { effort: "xhigh", ultracode: true }),
+    );
+    store.setStickyModelSelection(modelSelection(CLAUDE_AGENT_DRIVER, "claude-fable-5-2"));
+
+    store.applyNewThreadDefaults(draftId, { modelSelection: null, room: null });
+
+    expect(composerDraft()?.modelSelectionByProvider[CLAUDE_AGENT_INSTANCE]).toEqual(
+      modelSelection(CLAUDE_AGENT_DRIVER, "claude-fable-5-2", { effort: "xhigh", ultracode: true }),
+    );
+  });
+
   it("does not keep an old default once the setting is cleared", () => {
     const store = useComposerDraftStore.getState();
     store.applyNewThreadDefaults(draftId, { modelSelection: opus, room });
