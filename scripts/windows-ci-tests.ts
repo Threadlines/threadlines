@@ -28,14 +28,11 @@ export const WINDOWS_CI_SUITES = [
   "desktop",
   "native",
   "packages",
-  "server",
-  "providers",
-  "git",
+  "server-git",
+  "providers-cleanup",
   "builds",
   "index",
-  "cleanup",
 ] as const;
-type WindowsCiSuite = (typeof WINDOWS_CI_SUITES)[number];
 
 export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
   "@threadlines/server",
@@ -228,30 +225,46 @@ function runPackagesSuite(): void {
   );
 }
 
-const RUN_SUITE: Record<WindowsCiSuite, () => void> = {
+// Share checkout and installation for the shorter suites. Give Vitest a
+// single file list so a failure in one suite still runs the other tests.
+// Keep the individual names available for local runs.
+const serverGroups = {
+  ...serverSuites,
+  "server-git": [...serverSuites.server, ...serverSuites.git],
+  "providers-cleanup": [...serverSuites.providers, ...serverSuites.cleanup],
+} as const;
+
+export function windowsServerFiles(suite: string): ReadonlyArray<string> {
+  return Object.hasOwn(serverGroups, suite) ? serverGroups[suite as keyof typeof serverGroups] : [];
+}
+
+const otherSuites = {
   desktop: runDesktopSuite,
   native: runNativeSuite,
   packages: runPackagesSuite,
-  server: () => runServerTests("Windows server regressions", serverSuites.server),
-  providers: () => runServerTests("Windows provider and MCP tests", serverSuites.providers),
-  git: () => runServerTests("Windows server tests (git)", serverSuites.git),
-  builds: () => runServerTests("Windows server tests (builds)", serverSuites.builds),
-  index: () => runServerTests("Windows server tests (index)", serverSuites.index),
-  cleanup: () => runServerTests("Windows server tests (cleanup)", serverSuites.cleanup),
 };
+type WindowsSuite = keyof typeof serverGroups | keyof typeof otherSuites;
 
 function main(): void {
   const startedAt = performance.now();
   const named = process.argv.slice(2);
-  const suites = WINDOWS_CI_SUITES.filter((suite) => named.length === 0 || named.includes(suite));
+  const available = [...Object.keys(otherSuites), ...Object.keys(serverGroups)] as WindowsSuite[];
+  const suites =
+    named.length === 0 ? WINDOWS_CI_SUITES : available.filter((suite) => named.includes(suite));
   // A misspelled suite must fail, not pass without running anything.
   const unknown = named.filter((name) => !suites.some((suite) => suite === name));
   if (unknown.length > 0) {
     throw new Error(
-      `Unknown Windows CI suite: ${unknown.join(", ")}. Use ${WINDOWS_CI_SUITES.join(", ")}.`,
+      `Unknown Windows CI suite: ${unknown.join(", ")}. Use ${available.join(", ")}.`,
     );
   }
-  for (const suite of suites) RUN_SUITE[suite]();
+  for (const suite of suites) {
+    if (suite === "desktop" || suite === "native" || suite === "packages") {
+      otherSuites[suite]();
+    } else {
+      runServerTests(`Windows server tests (${suite})`, windowsServerFiles(suite));
+    }
+  }
 
   const totalSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
   console.log(`\n==> [windows-ci] Passed ${suites.join(", ")} in ${totalSeconds}s`);

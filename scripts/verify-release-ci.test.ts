@@ -5,7 +5,11 @@ import { assert, it } from "@effect/vitest";
 import { parse as parseYaml } from "yaml";
 
 import { DEFAULT_REQUIRED_CHECKS, evaluateRequiredChecks } from "./verify-release-ci.ts";
-import { WINDOWS_CI_SUITES, WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
+import {
+  WINDOWS_CI_SUITES,
+  WINDOWS_SERVER_TEST_FILES,
+  windowsServerFiles,
+} from "./windows-ci-tests.ts";
 
 const CHECK = "Format, Lint, Typecheck, Test, Build";
 
@@ -205,7 +209,7 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
       windows_test: {
         name: string;
         "runs-on": string;
-        strategy: { matrix: { suite: string[] } };
+        strategy: { matrix: { suite: string[]; include: { suite: string; scope: string }[] } };
         steps: Step[];
       };
       quality: { name: string };
@@ -230,7 +234,9 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
 
   // Releases and reused PR results look jobs up by name, so the required names
   // must be exactly the ones the matrices produce.
-  const { suite } = jobs.windows_test.strategy.matrix;
+  const { suite, include } = jobs.windows_test.strategy.matrix;
+  // An include row for a retired suite would schedule it as an extra job.
+  for (const row of include) assert.include(suite, row.suite);
   assert.sameMembers(suite, [...WINDOWS_CI_SUITES]);
   const shardNames = ({ name, strategy: { matrix } }: ShardJob) =>
     matrix.shard.map((shard) =>
@@ -284,6 +290,9 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     /windows-build:[\s\S]*?runs-on:\s*windows-latest/,
     "desktop-smoke.yml must define a windows-build smoke job on windows-latest",
   );
+  const scheduled = suite.flatMap(windowsServerFiles);
+  assert.sameMembers(scheduled, WINDOWS_SERVER_TEST_FILES);
+  assert.equal(new Set(scheduled).size, scheduled.length, "Run each Windows server test once");
   assert.isAbove(WINDOWS_SERVER_TEST_FILES.length, 0);
   for (const relativeTestPath of WINDOWS_SERVER_TEST_FILES) {
     const absoluteTestPath = fileURLToPath(

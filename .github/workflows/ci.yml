@@ -306,6 +306,9 @@ jobs:
         # depends on.
         run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/server' --filter '!@threadlines/web' --filter '!@threadlines/monorepo' test
 
+  # Budget 30 parallel jobs across the workflow so two full runs fit on 60
+  # runners. Eight server and nine browser shards keep the longest jobs close
+  # to the Windows desktop suite without paying for another round of setup.
   # apps/server runs its test files one at a time (`fileParallelism: false`):
   # side by side they hit load-sensitive flakes. Sharding spreads the files over
   # separate runners instead, so no two of them ever share a machine. The shards
@@ -322,7 +325,7 @@ jobs:
       # One failing shard still lets the others report their own failures.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -377,15 +380,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, native, packages, server, providers, git, builds, index, cleanup]
+        suite: [desktop, native, packages, server-git, providers-cleanup, builds, index]
         include:
           - { suite: native, scope: desktop }
-          - { suite: server, scope: server }
-          - { suite: providers, scope: server }
-          - { suite: git, scope: server }
+          - { suite: server-git, scope: server }
+          - { suite: providers-cleanup, scope: server }
           - { suite: builds, scope: server }
           - { suite: index, scope: server }
-          - { suite: cleanup, scope: server }
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -487,7 +488,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
