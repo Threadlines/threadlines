@@ -9,6 +9,7 @@ import {
   RIGHT_PANEL_SHEET_BACKDROP_CLASS_NAME,
   RIGHT_PANEL_SHEET_CLASS_NAME,
   RIGHT_PANEL_SHEET_VIEWPORT_CLASS_NAME,
+  useFloatingPanelInsetRef,
 } from "../rightPanelLayout";
 import { Drawer, DrawerPopup } from "./ui/drawer";
 
@@ -34,6 +35,7 @@ export function RightPanelSheet(props: {
   // open screen) the sheet floats: the page beside it stays in use, and the
   // sheet closes from its own button or the header's.
   const phoneLayout = useIsMobile();
+  const floatingInsetRef = useFloatingPanelInsetRef(props.open && !phoneLayout);
 
   return (
     <Drawer
@@ -54,6 +56,7 @@ export function RightPanelSheet(props: {
       }}
     >
       <DrawerPopup
+        ref={floatingInsetRef}
         side="right"
         keepMounted
         backdrop={phoneLayout}

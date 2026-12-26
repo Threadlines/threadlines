@@ -193,7 +193,6 @@ import {
   type HeldProviderRows,
   holdProviderRow,
   isProviderRowEnabled,
-  pruneHeldProviderRows,
 } from "./providerEnablement";
 import { useProviderUpdateRunner } from "./useProviderUpdateRunner";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
@@ -1619,16 +1618,33 @@ export function ProviderSettingsPanel({
 
   const rows = useMemo(() => deriveMaintainedProviderRows(settings), [settings]);
   const retiredRows = useMemo(() => deriveRetiredProviderSettingsRows(settings), [settings]);
-  // A row that was just switched stays in its group until the pointer or
-  // focus leaves the list, so it never jumps away from under the pointer.
-  const [heldRowsState, setHeldRows] = useState<HeldProviderRows>(() => new Map());
-  // A hold ends by itself once it no longer says anything: the row is gone, or
-  // it is back in the group it was held in (switched back, or a failed write
-  // rolled back). Adjusting state while rendering, so no stale hold is drawn.
-  const heldRows = pruneHeldProviderRows(heldRowsState, rows);
-  if (heldRows !== heldRowsState) setHeldRows(heldRows);
+  // A row that was just switched, or whose Install was clicked, stays in its
+  // group until the pointer or focus leaves the list. Moving it at once would
+  // slide every row below: the next click, on another agent's Install, could
+  // land on this one's switch and turn it off mid-install.
+  // A hold outlives the row looking switched back: with two Installs in a row,
+  // the server's answer to the first still has the second agent off.
+  const [heldRows, setHeldRows] = useState<HeldProviderRows>(() => new Map());
+  const agentListRef = useRef<HTMLDivElement>(null);
   const pointerInListRef = useRef(false);
   const releaseHeldRows = () => setHeldRows((held) => (held.size === 0 ? held : new Map()));
+  const holdsRows = heldRows.size > 0;
+  useEffect(() => {
+    if (!holdsRows) return;
+    // Keyboard and touch: let go once focus or a tap lands outside the list.
+    // Listened for on the page, because the Install button that had focus is
+    // gone by then and never says it lost it.
+    const letGoOutside = (event: Event) => {
+      if (pointerInListRef.current || agentListRef.current?.contains(event.target as Node)) return;
+      setHeldRows(new Map());
+    };
+    document.addEventListener("focusin", letGoOutside);
+    document.addEventListener("pointerdown", letGoOutside);
+    return () => {
+      document.removeEventListener("focusin", letGoOutside);
+      document.removeEventListener("pointerdown", letGoOutside);
+    };
+  }, [holdsRows]);
   const { inUse: inUseRows, notInUse: notInUseRows } = groupProviderRows(rows, heldRows);
 
   const providerInstancePatch = (row: ProviderSettingsRow, next: ProviderInstanceConfig) =>
@@ -1965,7 +1981,9 @@ export function ProviderSettingsPanel({
         }
         onUpdate={(next) => updateProviderInstance(row, next)}
         onSaveInstance={(next) => updateSettingsAndPersist(providerInstancePatch(row, next))}
-        onEnabledChange={(enabled, options) => setProviderInstanceEnabled(row, enabled, options)}
+        onEnabledChange={(enabled) =>
+          setProviderInstanceEnabled(row, enabled, { holdInPlace: true })
+        }
         // A community agent or retired driver entry is removed by the server
         // (its owned files go too), never just dropped from settings.
         onDelete={
@@ -2109,19 +2127,17 @@ export function ProviderSettingsPanel({
         <ProviderUsageLinkRow />
       </SettingsGroup>
       <div
+        ref={agentListRef}
         className="flex flex-col"
-        onPointerEnter={() => {
-          pointerInListRef.current = true;
+        // Not a finger: it "leaves" every time it lifts, just before the tap
+        // it made is delivered.
+        onPointerEnter={(event) => {
+          if (event.pointerType !== "touch") pointerInListRef.current = true;
         }}
-        onPointerLeave={() => {
+        onPointerLeave={(event) => {
+          if (event.pointerType === "touch") return;
           pointerInListRef.current = false;
           releaseHeldRows();
-        }}
-        // Keyboard: let go once focus moves on, unless the pointer is still
-        // over the list (a click on a row's empty space blurs the switch too).
-        onBlur={(event) => {
-          if (pointerInListRef.current) return;
-          if (!event.currentTarget.contains(event.relatedTarget)) releaseHeldRows();
         }}
       >
         {/* One keyed list, headings included: a row that moves between the
