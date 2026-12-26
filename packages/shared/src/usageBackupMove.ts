@@ -1,13 +1,8 @@
 /**
- * What a chat's messages and turns say about its move to a backup. The app needs this at
- * startup, so it stays apart from usageBackupSelection, which loads the account choice.
+ * Marks a chat's move to a backup as refused. The app needs this at startup, so it stays apart
+ * from usageBackupSelection, which loads the account choice.
  */
-import type {
-  MessageAgentModel,
-  OrchestrationMessage,
-  RefusedMove,
-  TurnId,
-} from "@threadlines/contracts";
+import type { OrchestrationMessage, RefusedMove } from "@threadlines/contracts";
 import { roomAgentKey } from "./threadParticipants.ts";
 
 /** The message with its move to a backup still unfinished, when `refused` names it. */
@@ -35,16 +30,4 @@ export function withRefusedMove<Message extends Pick<OrchestrationMessage, "id" 
       },
     },
   };
-}
-
-/** Whether the chat's latest turn came after its move to a backup and holds a message. */
-export function turnSinceSwitch(
-  move: Pick<MessageAgentModel, "automaticSwitchAfterTurn" | "automaticSwitchRefusedTurns">,
-  latestTurn: { readonly turnId: TurnId } | null | undefined,
-): boolean {
-  return (
-    latestTurn != null &&
-    latestTurn.turnId !== move.automaticSwitchAfterTurn &&
-    !move.automaticSwitchRefusedTurns?.includes(latestTurn.turnId)
-  );
 }

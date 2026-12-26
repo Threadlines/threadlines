@@ -1,9 +1,11 @@
 /** Choose where a chat goes once its own provider has no account left: the user's ordered backups. */
 import {
+  type MessageAgentModel,
   type ModelSelection,
   type ProviderInstanceId,
   type RuntimeMode,
   type ServerProvider,
+  type TurnId,
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
 import {
@@ -215,5 +217,17 @@ export function usageBackupReady(input: UsageBackupInput, target: ModelSelection
     mayLeave(input) &&
     listedBackup(input, target) !== undefined &&
     withRoom(input, target, true) !== null
+  );
+}
+
+/** Whether the chat's latest turn came after its move to a backup and holds a message. */
+export function turnSinceSwitch(
+  move: Pick<MessageAgentModel, "automaticSwitchAfterTurn" | "automaticSwitchRefusedTurns">,
+  latestTurn: { readonly turnId: TurnId } | null | undefined,
+): boolean {
+  return (
+    latestTurn != null &&
+    latestTurn.turnId !== move.automaticSwitchAfterTurn &&
+    !move.automaticSwitchRefusedTurns?.includes(latestTurn.turnId)
   );
 }

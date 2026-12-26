@@ -1,7 +1,7 @@
 import { MessageId, ProviderInstanceId, TurnId, type ModelSelection } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { turnSinceSwitch, withRefusedMove } from "./usageBackupMove.ts";
+import { withRefusedMove } from "./usageBackupMove.ts";
 
 const CLAUDE: ModelSelection = {
   instanceId: ProviderInstanceId.make("claude"),
@@ -56,28 +56,5 @@ describe("withRefusedMove", () => {
     { name: "a refusal it already holds", message: refusedIn(turnId) },
   ])("leaves $name alone", ({ message = moved, refused = refusal }) => {
     expect(withRefusedMove(message, refused)).toBe(message);
-  });
-});
-
-describe("turnSinceSwitch", () => {
-  const before = { turnId: TurnId.make("before") };
-  const refused = { turnId: TurnId.make("refused") };
-  const move = {
-    automaticSwitchAfterTurn: before.turnId,
-    automaticSwitchRefusedTurns: [refused.turnId],
-  };
-
-  it.each([
-    { name: "no turn yet", latestTurn: null, expected: false },
-    // Stop can end a refused turn before the chat records it.
-    { name: "the turn the move followed", latestTurn: before, expected: false },
-    { name: "a turn whose message was refused", latestTurn: refused, expected: false },
-    {
-      name: "a turn that took the message",
-      latestTurn: { turnId: TurnId.make("took") },
-      expected: true,
-    },
-  ])("says whether the backup has the chat: $name", ({ latestTurn, expected }) => {
-    expect(turnSinceSwitch(move, latestTurn)).toBe(expected);
   });
 });

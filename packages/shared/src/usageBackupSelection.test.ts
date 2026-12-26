@@ -1,6 +1,7 @@
 import {
   ProviderDriverKind,
   ProviderInstanceId,
+  TurnId,
   type ModelSelection,
   type ServerProvider,
   type UsageSwitchAccount,
@@ -8,7 +9,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { usageExhausted } from "./usageAccountSelection.ts";
-import { selectUsageBackup, usageBackupReady } from "./usageBackupSelection.ts";
+import { selectUsageBackup, turnSinceSwitch, usageBackupReady } from "./usageBackupSelection.ts";
 
 const NOW = "2026-07-09T00:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
@@ -611,5 +612,28 @@ describe("usageExhausted", () => {
         nowMs: NOW_MS,
       }),
     ).toBe(expected);
+  });
+});
+
+describe("turnSinceSwitch", () => {
+  const before = { turnId: TurnId.make("before") };
+  const refused = { turnId: TurnId.make("refused") };
+  const move = {
+    automaticSwitchAfterTurn: before.turnId,
+    automaticSwitchRefusedTurns: [refused.turnId],
+  };
+
+  it.each([
+    { name: "no turn yet", latestTurn: null, expected: false },
+    // Stop can end a refused turn before the chat records it.
+    { name: "the turn the move followed", latestTurn: before, expected: false },
+    { name: "a turn whose message was refused", latestTurn: refused, expected: false },
+    {
+      name: "a turn that took the message",
+      latestTurn: { turnId: TurnId.make("took") },
+      expected: true,
+    },
+  ])("says whether the backup has the chat: $name", ({ latestTurn, expected }) => {
+    expect(turnSinceSwitch(move, latestTurn)).toBe(expected);
   });
 });
