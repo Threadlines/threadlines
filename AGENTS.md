@@ -11,6 +11,7 @@
 ## Toolchain and shipping
 
 - Use `vp` for all repo tasks (`vp fmt`, `vp lint`, `vp run typecheck`, `vp run --cache '<pkg>#test' <filter>`, `vp run --cache '@threadlines/web#test:browser'` for web UI). Never run `bun test` or pass `--cache` to side-effecting scripts.
+- Use `--no-cache` for flaky or opt-in tests and after changing Node or installed browsers. A cached result can include skipped tests.
 - Search `.repos/effect` explicitly for Effect 4 APIs (root searches skip hidden folders).
 - Never open a PR unless asked, and never add AI attribution trailers (`Co-Authored-By`, "Generated with", model names) to commits or PRs.
 - Before building or polishing user-facing UI, read `docs/design/design-language.md` and `docs/design/polish-checklist.md`.

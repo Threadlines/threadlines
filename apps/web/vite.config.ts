@@ -193,6 +193,8 @@ export default defineConfig({
             "!src/**/__screenshots__/**",
             "!.vitest/**",
           ],
+          // Keep local limits and Playwright's browser location in the cache key.
+          env: ["THREADLINES_TEST_WORKERS", "XDG_CACHE_HOME"],
           // Tasks run in a clean environment: CI's shard jobs name the file
           // their per-file timings go to (scripts/lib/test-shards.ts).
           untrackedEnv: ["THREADLINES_SHARD_TIMINGS_FILE"],
