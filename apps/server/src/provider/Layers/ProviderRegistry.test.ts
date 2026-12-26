@@ -60,8 +60,10 @@ import {
 import {
   checkOpenCodeProviderStatus,
   loadOpenCodeCatalog,
+  makePendingOpenCodeProvider,
   openCodeAccountUsage,
   openCodeModelMeta,
+  withUnknownZenPrice,
   openCodeUsageLimitFromAccountUsage,
 } from "./OpenCodeProvider.ts";
 import type { OpenCodeClient } from "../opencode/OpenCodeClient.ts";
@@ -4252,6 +4254,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                       cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
                       variants: [],
                     },
+                    // Without a price, it's no sign that an account is connected.
+                    {
+                      id: "zen-unpriced",
+                      providerID: "opencode",
+                      name: "Zen Unpriced",
+                      enabled: true,
+                      status: "active",
+                      limit: { context: 131_072, output: 8_192 },
+                      cost: [],
+                      variants: [],
+                    },
                     {
                       id: "old-model",
                       providerID: "anthropic",
@@ -4325,7 +4338,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             );
             assert.deepStrictEqual(
               catalog.models.map((model) => model.slug),
-              ["anthropic/claude-sonnet-4", "opencode/zen-free"],
+              ["anthropic/claude-sonnet-4", "opencode/zen-free", "opencode/zen-unpriced"],
             );
             assert.deepStrictEqual([...catalog.excludedNonChatSlugs].toSorted(), [
               "openai/gpt-realtime",
@@ -4361,36 +4374,81 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         output,
         ...(tier ? { tier } : {}),
       });
-      // Each row: a model, and whether each use of it is charged to the OpenCode account.
-      for (const { model, providerID, cost, billed } of [
+      // Each row: a model, and how it's marked. Each use of a billed one is charged to the OpenCode account.
+      for (const { model, providerID, cost, marks } of [
         {
           model: "a paid Zen model",
           providerID: "opencode",
           cost: [priced(0.5, 2)],
-          billed: true,
+          marks: { billedPerUse: true },
         },
         {
           model: "a Zen model that is free only for short prompts",
           providerID: "opencode",
           cost: [priced(0, 0), priced(0, 4, "long")],
-          billed: true,
+          marks: { billedPerUse: true },
         },
-        { model: "a free Zen model", providerID: "opencode", cost: [priced(0, 0)], billed: false },
+        {
+          model: "a Zen model that charges only for its cache",
+          providerID: "opencode",
+          cost: [{ ...priced(0, 0), cache: { read: 0.1, write: 0 } }],
+          marks: { billedPerUse: true },
+        },
+        {
+          model: "a Zen model without a listed price",
+          providerID: "opencode",
+          cost: [],
+          marks: { billedPerUse: true },
+        },
+        {
+          model: "a free Zen model",
+          providerID: "opencode",
+          cost: [priced(0, 0)],
+          marks: { promoLabel: "Free" },
+        },
         {
           model: "another provider's model",
           providerID: "anthropic",
           cost: [priced(3, 15)],
-          billed: false,
+          marks: {},
         },
-      ]) {
-        it.effect(`says whether ${model} is billed per use`, () =>
+      ] as const) {
+        it.effect(`says whether ${model} is free or billed per use`, () =>
           Effect.sync(() => {
-            const meta = openCodeModelMeta({ providerID, cost });
+            const { metaLabel: _, ...marked } = openCodeModelMeta({ providerID, cost });
 
-            assert.strictEqual(meta.billedPerUse, billed ? true : undefined);
+            assert.deepStrictEqual(marked, marks);
           }),
         );
       }
+
+      it.effect("marks the typed-in models Zen may charge for", () =>
+        Effect.gen(function* () {
+          const customModels = ["opencode/typed-in", "no-provider", "anthropic/typed-in"];
+
+          const { models } = yield* makePendingOpenCodeProvider(
+            decodeOpenCodeSettings({ customModels }),
+          );
+
+          assert.deepStrictEqual(
+            models.filter(({ billedPerUse }) => billedPerUse).map(({ slug }) => slug),
+            ["opencode/typed-in", "no-provider"],
+          );
+        }),
+      );
+
+      it.effect("leaves the mark off a free model OpenCode lists", () =>
+        Effect.sync(() => {
+          const listed = {
+            slug: "opencode/listed-free",
+            name: "Listed",
+            isCustom: false,
+            capabilities: null,
+          };
+
+          assert.deepStrictEqual(withUnknownZenPrice(listed), listed);
+        }),
+      );
 
       it.effect("maps OpenCode Go windows and Console budgets onto accountUsage", () =>
         Effect.sync(() => {

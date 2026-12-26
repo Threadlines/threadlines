@@ -5164,11 +5164,11 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       note: "Threads skip this account until Muse Code says it has a subscription.",
     },
     {
-      why: "is on a model billed per use",
+      why: "is on a model that may be billed per use",
       login: {
         models: codexWithAstra().models.map((model) => ({ ...model, billedPerUse: true as const })),
       },
-      note: "This model is billed per use, so threads skip it.",
+      note: "This model may be billed per use, so threads skip it.",
     },
   ])("says threads skip a backup that $why", async ({ login, note }) => {
     await mountWith({ usageSwitchBackups: [astra] }, undefined, undefined, [

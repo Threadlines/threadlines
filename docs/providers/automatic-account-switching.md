@@ -74,9 +74,10 @@ attached files. Older messages that don't fit are left out.
 - **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
   unless a reading says it is out.
 - **Nothing billed per use.** Accounts and models Threadlines knows are billed per use are never
-  picked. That includes OpenCode Zen models with a price. A Meta account in Muse Code is skipped
-  until Muse shows that it has a subscription. Threadlines can't tell how OpenCode's other
-  models are billed, so check that you want one used before you add it.
+  picked. That includes OpenCode Zen models with a price, and ones whose price it can't see, such
+  as a model you typed in. A Meta account in Muse Code is skipped until Muse shows that it has a
+  subscription. Threadlines can't tell how OpenCode's other models are billed, so check that you
+  want one used before you add it.
 - **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
   added as backups.
 - **It stays there.** Messages already waiting for the account the thread leaves, or for one it

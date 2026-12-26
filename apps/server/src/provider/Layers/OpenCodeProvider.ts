@@ -35,6 +35,7 @@ import {
   type OpenCodeClient,
   OpenCodeError,
   openCodeErrorStatus,
+  parseOpenCodeModelSlug,
   runOpenCode,
 } from "../opencode/OpenCodeClient.ts";
 import {
@@ -113,6 +114,7 @@ export interface OpenCodeModelMetaInput {
     readonly tier?: unknown;
     readonly input: number;
     readonly output: number;
+    readonly cache?: { readonly read: number; readonly write: number };
   }>;
   readonly limit?: {
     readonly context?: number;
@@ -124,8 +126,19 @@ export interface OpenCodeModelMetaInput {
 function isPaidZen({ providerID, cost }: OpenCodeModelMetaInput): boolean {
   return (
     providerID === OPENCODE_ZEN_PROVIDER &&
-    (cost ?? []).some((tier) => tier.input > 0 || tier.output > 0)
+    (cost ?? []).some(({ input, output, cache }) =>
+      [input, output, cache?.read ?? 0, cache?.write ?? 0].some((price) => price > 0),
+    )
   );
+}
+
+/** Marks a model the user typed in as billed when Zen may run it, since OpenCode gives no price for it. */
+export function withUnknownZenPrice(model: ServerProviderModel): ServerProviderModel {
+  // Without a provider in its name, OpenCode runs its default model, which Zen may charge for.
+  const providerID = parseOpenCodeModelSlug(model.slug)?.providerID ?? OPENCODE_ZEN_PROVIDER;
+  return model.isCustom && providerID === OPENCODE_ZEN_PROVIDER
+    ? { ...model, billedPerUse: true }
+    : model;
 }
 
 /** Compact context window and per-M pricing line, plus whether a Zen model is free or paid. */
@@ -142,7 +155,10 @@ export function openCodeModelMeta(model: OpenCodeModelMetaInput): {
     baseCost.input >= 0 &&
     baseCost.output >= 0;
   const isZeroCost = hasPricing && baseCost.input === 0 && baseCost.output === 0;
-  const isFreeZen = isZeroCost && model.providerID === OPENCODE_ZEN_PROVIDER;
+  const isPaid = isPaidZen(model);
+  // Zen may charge for a model it lists without a price.
+  const isUnpricedZen = !model.cost?.length && model.providerID === OPENCODE_ZEN_PROVIDER;
+  const isFreeZen = isZeroCost && !isPaid && model.providerID === OPENCODE_ZEN_PROVIDER;
   const contextTokens = model.limit?.input ?? model.limit?.context;
   const parts = [
     ...(typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0
@@ -158,7 +174,7 @@ export function openCodeModelMeta(model: OpenCodeModelMetaInput): {
   return {
     ...(parts.length > 0 ? { metaLabel: parts.join(" · ") } : {}),
     ...(isFreeZen ? { promoLabel: "Free" } : {}),
-    ...(isPaidZen(model) ? { billedPerUse: true } : {}),
+    ...(isPaid || isUnpricedZen ? { billedPerUse: true } : {}),
   };
 }
 
@@ -575,7 +591,7 @@ const snapshot = (input: {
           )
         : input.settings.customModels,
       CUSTOM_MODEL_CAPABILITIES,
-    ),
+    ).map(withUnknownZenPrice),
     ...(input.catalog ? { modelCatalogSource: "live" as const } : {}),
     ...(input.catalog?.slashCommands.length ? { slashCommands: input.catalog.slashCommands } : {}),
     ...(input.catalog?.skills.length ? { skills: input.catalog.skills } : {}),

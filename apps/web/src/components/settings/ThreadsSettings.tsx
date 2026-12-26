@@ -447,7 +447,7 @@ export function UsageSwitchBackupsRow() {
                   : logins.some(planUnknown)
                     ? "Threads skip this account until Muse Code says it has a subscription."
                     : logins.some((login) => modelBilledPerUse(login, backup.model))
-                      ? "This model is billed per use, so threads skip it."
+                      ? "This model may be billed per use, so threads skip it."
                       : null;
                 const unusable =
                   unusableDefaultNote(
