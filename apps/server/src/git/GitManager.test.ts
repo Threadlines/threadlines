@@ -291,8 +291,12 @@ function initRepo(
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     yield* runGit(cwd, ["init", "--initial-branch=main"]);
-    yield* runGit(cwd, ["config", "user.email", "test@example.com"]);
-    yield* runGit(cwd, ["config", "user.name", "Test User"]);
+    // Set the author in one write while the new repo belongs only to this fixture.
+    yield* fs.writeFileString(
+      path.join(cwd, ".git", "config"),
+      "\n[user]\n\temail = test@example.com\n\tname = Test User\n",
+      { flag: "a" },
+    );
     yield* fs.writeFileString(path.join(cwd, "README.md"), "hello\n");
     yield* runGit(cwd, ["add", "README.md"]);
     yield* runGit(cwd, ["commit", "-m", "Initial commit"]);
