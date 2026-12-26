@@ -193,6 +193,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       sendQueuedFollowUpNow: true,
       threadPlacement: true,
       messagePictureRemoval: true,
+      retryAccount: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;

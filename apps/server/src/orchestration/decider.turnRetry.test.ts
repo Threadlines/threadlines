@@ -832,6 +832,154 @@ describe("decider continue at reset", () => {
     createdAt: now,
   } as const;
 
+  it("remembers when a fresh send picked the new login directly", async () => {
+    const thread = typed(makeThread());
+    const selection = { ...thread.modelSelection, instanceId: alternate };
+    const { events } = await run(
+      makeReadModel(thread),
+      { ...send, modelSelection: selection },
+      routing(),
+    );
+
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: selection,
+      usageBinding: { sourceInstanceId: primary, accountPick: "send" },
+    });
+  });
+
+  describe("retry on an account chosen after a failure", () => {
+    const lastErrorAt = failedSession.updatedAt;
+    const thread = makeThread({ session: { ...failedSession, lastErrorAt } });
+    const retry = {
+      ...retryCommand,
+      retryAccount: { instanceId: alternate, lastErrorAt, model: thread.modelSelection.model },
+    };
+
+    it.each([
+      ["both accounts included", routing(20, 150)],
+      ["automatic switching off", { ...routing(), accounts: [] }],
+    ] as const)("keeps the message and uses the chosen account with %s", async (_, snapshot) => {
+      const { events, readModel } = await run(makeReadModel(thread), retry, snapshot);
+
+      const selection = { ...thread.modelSelection, instanceId: alternate };
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({
+        messageId: thread.messages.at(-1)!.id,
+        modelSelection: selection,
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary, accountPick: "retry" },
+      });
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(selection);
+      expect(readModel.threads[0]?.modelSelection).toEqual(selection);
+    });
+
+    it("can pick the bound login again after the other account failed to start", async () => {
+      const attempted = { ...thread.modelSelection, instanceId: alternate };
+      const before = makeReadModel({
+        ...thread,
+        modelSelection: attempted,
+        sentModels: { primary: attempted },
+        session: { ...failedSession, providerInstanceId: primary, lastErrorAt },
+      });
+      const { readModel } = await run(
+        before,
+        {
+          ...retry,
+          retryAccount: { ...retry.retryAccount, instanceId: primary },
+        },
+        routing(),
+      );
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(thread.modelSelection);
+    });
+
+    it("honors a pick of the bound account after an automatic retry changed the session", async () => {
+      const picked = { ...thread.modelSelection, instanceId: alternate };
+      const before = makeReadModel({
+        ...thread,
+        sentModels: { primary: picked },
+        session: { ...failedSession, providerInstanceId: alternate, lastErrorAt },
+      });
+      const { readModel } = await run(before, retry, routing(15, 155));
+      expect(readModel.threads[0]?.modelSelection).toEqual(picked);
+    });
+
+    it("allows another pick after a backup and its peer both took the message", async () => {
+      const left = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+      const before = makeReadModel({
+        ...thread,
+        sentModels: { primary: thread.modelSelection },
+        messages: [
+          {
+            ...thread.messages.at(-1)!,
+            agentModels: {
+              primary: {
+                nameIndex: 1,
+                modelSelection: { ...thread.modelSelection, instanceId: alternate },
+                automaticSwitchFrom: left.instanceId,
+                automaticSwitchFromModel: left,
+              },
+            },
+          },
+        ],
+      });
+      const { readModel } = await run(before, retry, routing());
+      expect(readModel.threads[0]?.sentModels?.primary?.instanceId).toBe(alternate);
+    });
+
+    it("refuses a cloud billing login even outside automatic switching", async () => {
+      const providers = routing().providers.map((provider) => ({
+        ...provider,
+        driver: ProviderDriverKind.make("codex"),
+        auth: { ...provider.auth, type: provider.instanceId === alternate ? "gcp" : "chatgpt" },
+      }));
+      await expect(
+        run(makeReadModel(thread), retry, { ...routing(), accounts: [], providers }),
+      ).rejects.toThrow("bill per use");
+    });
+
+    it("refreshes stale usage before retrying a capped login", async () => {
+      const asked: string[] = [];
+      const snapshot = {
+        ...routing(),
+        nowMs: Date.parse(now) + 3_600_000,
+        onStaleUsage: Effect.sync(() => void asked.push("reading")),
+      };
+
+      await expect(run(makeReadModel(thread), retry, snapshot)).rejects.toThrow(
+        "fresh usage reading",
+      );
+      expect(asked).toEqual(["reading"]);
+    });
+
+    it.each([
+      ["a stale failure", { ...failedSession, lastErrorAt: now }, routing()],
+      [
+        "a busy thread",
+        { ...failedSession, lastErrorAt, pendingBackgroundTaskCount: 1 },
+        routing(),
+      ],
+      ["a capped target", thread.session, routing(90)],
+      [
+        "a separate history",
+        thread.session,
+        {
+          ...routing(),
+          providers: routing().providers.map((provider) => ({
+            ...provider,
+            continuation: { groupKey: provider.instanceId },
+          })),
+        },
+      ],
+    ] as const)("refuses %s instead of retrying elsewhere", async (_, session, snapshot) => {
+      const result = run(makeReadModel({ ...thread, session }), retry, snapshot);
+
+      await expect(result).rejects.toThrow("retry on that account");
+    });
+  });
+
   describe("manual room account switch", () => {
     const participantId = ThreadParticipantId.make("11111111-2222-4333-8444-555555555555");
     const original = makeThread().modelSelection;
@@ -4344,7 +4492,7 @@ describe("decider continue at reset", () => {
     ).toMatchObject({
       modelSelection: makeThread().modelSelection,
       requireSharedHistory: true,
-      usageBinding: { sourceInstanceId: alternate },
+      usageBinding: { sourceInstanceId: alternate, accountPick: "return" },
     });
   });
 

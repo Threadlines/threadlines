@@ -77,6 +77,8 @@ const pick = (name: string, driver: string): ModelSelection => ({
 const CODEX = pick("codex", "codex");
 const CARBON = pick("carbon", "antigravity");
 const COPY = pick("codex-copy", "codex");
+const FABLE = pick("claude", "claudeAgent");
+const OPUS = { ...FABLE, model: "claude-opus-5" };
 
 /** A second entry for the `codex` login, in a home folder of its own. */
 const codexCopy = (used: number | null = null) =>
@@ -133,6 +135,10 @@ const muse = (subscriptionActive?: boolean) =>
   });
 /** A long-lived Claude token whose usage figures come from another login, which is full. */
 const tokenBesideFullLogin = login("claude", "claudeAgent", 100, {
+  models: [
+    { slug: FABLE.model, name: "Claude Fable 5", isCustom: false, capabilities: null },
+    { slug: OPUS.model, name: "Claude Opus 5", isCustom: false, capabilities: null },
+  ],
   auth: {
     status: "authenticated",
     type: "longLivedOAuthToken",
@@ -140,6 +146,21 @@ const tokenBesideFullLogin = login("claude", "claudeAgent", 100, {
     usageEmail: "other@example.invalid",
   },
 });
+/** A Fable backup can also be listed as the first member of an included pool. */
+const toFable = {
+  accounts: [{ instanceId: id("codex") }],
+  backups: [FABLE, CARBON],
+  current: id("codex"),
+};
+const fablePeer = login("claude-work", "claudeAgent", 40);
+const peerPlan = fablePeer.accountUsage!.limits[0]!;
+const withFableWeek = {
+  ...fablePeer,
+  accountUsage: {
+    ...fablePeer.accountUsage!,
+    limits: [{ ...peerPlan, scoped: [{ ...peerPlan.secondary!, scopeLabel: "Fable" }] }],
+  },
+};
 /** Codex signed in through Google Cloud, which names no account and reports no usage. */
 const onGoogleCloud = login("codex", "codex", null, {
   auth: { status: "authenticated", type: "gcp" },
@@ -308,11 +329,46 @@ describe("selectUsageBackup", () => {
       name: "ignores a reading of another account than the one it chats as",
       change: {
         accounts: [{ instanceId: id("codex") }],
-        backups: [pick("claude", "claudeAgent")],
+        backups: [OPUS],
         providers: having(tokenBesideFullLogin),
         current: id("codex"),
       },
-      expected: pick("claude", "claudeAgent"),
+      expected: OPUS,
+    },
+    {
+      name: "skips a Fable backup whose usage belongs to another login",
+      change: {
+        ...toFable,
+        providers: having({ ...tokenBesideFullLogin, accountUsage: withFableWeek.accountUsage }),
+      },
+      expected: CARBON,
+    },
+    {
+      name: "skips a backup-only Fable login with just a plan week",
+      change: { ...toFable, providers: having(login("claude", "claudeAgent", 10)) },
+      expected: CARBON,
+    },
+    {
+      name: "accepts a backup-only Fable login with its own Fable week",
+      change: {
+        ...toFable,
+        backups: [pick("claude-work", "claudeAgent")],
+        providers: having(withFableWeek),
+      },
+      expected: pick("claude-work", "claudeAgent"),
+    },
+    {
+      name: "skips the listed login for a peer with a Fable week despite its later reset",
+      change: {
+        ...toFable,
+        accounts: [
+          ...toFable.accounts,
+          { instanceId: id("claude") },
+          { instanceId: id("claude-work") },
+        ],
+        providers: having(login("claude", "claudeAgent", 10, {}, 12), withFableWeek),
+      },
+      expected: pick("claude-work", "claudeAgent"),
     },
     {
       name: "passes over a community agent, which never says whether it is signed in",
@@ -443,6 +499,16 @@ describe("usageBackupReady", () => {
     readonly expected: boolean;
   }> = [
     { name: "accepts the prepared backup", change: {}, target: CODEX, expected: true },
+    {
+      name: "refuses a prepared included Fable login whose usage disappeared",
+      change: {
+        ...toFable,
+        accounts: [...toFable.accounts, { instanceId: id("claude") }],
+        providers: having(login("claude", "claudeAgent", null)),
+      },
+      target: FABLE,
+      expected: false,
+    },
     {
       name: "keeps a prepared pool login when another now resets sooner",
       change: {

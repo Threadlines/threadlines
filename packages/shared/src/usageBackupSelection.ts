@@ -9,12 +9,11 @@ import {
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
 import {
-  availableModel,
+  backupModelHasRoom,
   hasConfiguredUsageCaps,
   sameProviderAccount,
   selectUsageAccount,
   sharesUsageHistory,
-  usageStillSpent,
 } from "./usageAccountSelection.ts";
 import { hasPerUseBilling } from "./usageLimits.ts";
 
@@ -88,7 +87,7 @@ function hasIdentity({ auth }: ServerProvider): boolean {
 }
 
 /** A second entry for an included login must not get around its cap, even when one can't be read. */
-function mayShareCap(
+export function mayShareCap(
   target: ServerProvider,
   accounts: readonly UsageSwitchAccount[],
   providers: readonly ServerProvider[],
@@ -136,7 +135,7 @@ function takesNoPictures({ models }: ServerProvider, model: string): boolean {
 }
 
 /** Whether a move to this login and model could cost the user more than their plans do. */
-function mayBill(provider: ServerProvider, model: string): boolean {
+export function mayBill(provider: ServerProvider, model: string): boolean {
   return billedPerUse(provider) || planUnknown(provider) || modelBilledPerUse(provider, model);
 }
 
@@ -159,6 +158,7 @@ function withRoom(
       selection: backup,
       excluded,
       onlyCurrent,
+      automaticDestination: true,
       runtimeMode,
       nowMs,
     });
@@ -177,11 +177,7 @@ function withRoom(
   ) {
     return null;
   }
-  // This needs a confirmed sign-in, which a community agent never reports.
-  const model = availableModel(target, backup, runtimeMode, { requireUsageVerified: false });
-  if (!model) return null;
-  // Many providers report no usage. Without a reading of this login that says it is out, try it.
-  return usageStillSpent(target, model, nowMs) ? null : backup;
+  return backupModelHasRoom(target, backup, runtimeMode, nowMs) ? backup : null;
 }
 
 /** The first listed backup with room, or null when the chat should stay where it is. */

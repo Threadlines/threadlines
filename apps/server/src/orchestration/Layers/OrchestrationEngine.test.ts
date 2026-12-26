@@ -196,6 +196,14 @@ describe("OrchestrationEngine", () => {
               windowDurationMins: 10080,
               resetsAt: time + (instanceId === sooner ? 13 : 140) * 3600000,
             },
+            scoped: [
+              {
+                scopeLabel: "Fable",
+                usedPercent: 0,
+                remainingPercent: 100,
+                windowDurationMins: 10080,
+              },
+            ],
           },
         ],
       },

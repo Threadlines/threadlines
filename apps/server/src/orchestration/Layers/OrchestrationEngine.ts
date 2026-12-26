@@ -373,8 +373,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
     const { accounts, backups } = config;
-    // A room backup still needs its shared history checked before we save the choice.
-    if (accounts.length === 0 && backups.length === 0 && !isRoomAccountSwitch(command)) return null;
+    // Explicit switches still need a shared history check when automatic switching is off.
+    const pickedRetry = command.type === "thread.turn.retry" && command.retryAccount !== undefined;
+    if (
+      accounts.length === 0 &&
+      backups.length === 0 &&
+      !isRoomAccountSwitch(command) &&
+      !pickedRetry
+    )
+      return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;

@@ -65,6 +65,7 @@ import {
   selectUsageAccount,
   sharesUsageHistory,
 } from "@threadlines/shared/usageAccountSelection";
+import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -397,7 +398,7 @@ import {
 import { useCommandHandlers } from "../commands/commandHandlers";
 import { openActiveFileViewer } from "../fileViewerStore";
 import { SideBox, ScrollToBottomButton } from "./chat/SideBox";
-import { waitsOnReview } from "./chat/MessagesTimeline.logic";
+import { scheduledRunMessageId, waitsOnReview } from "./chat/MessagesTimeline.logic";
 import { useSideRise } from "./chat/useSideRise";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { McpAppSidePanel } from "./chat/McpAppCard";
@@ -461,6 +462,13 @@ import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 // switch never overwrites an account picked since then.
 const syncedAutoSwitchByThread = new Map<string, FollowedSwitches>();
 const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
+
+// Visiting Usage rebuilds the chat view. Keep explicit picks for that trip,
+// separate from drafts that may predate the failure or follow an automatic switch.
+type RetryAccount = NonNullable<
+  Extract<ClientOrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
+>;
+const retryPicks = new Map<string, RetryAccount>();
 
 const LazyPullRequestThreadDialog = lazy(() =>
   import("./PullRequestThreadDialog").then((module) => ({
@@ -8477,6 +8485,18 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, [activeThread, contextCompactDisabledReason, environmentId]);
 
+  // Match the server's slot checks at both clicks. A room's own agent also has
+  // no participant ID, and its thread stays a room after the other agents leave.
+  const canPickRetryAccount =
+    activeThread?.archivedAt === null &&
+    !threadHasRoomHistory &&
+    activeSessionParticipantId === null &&
+    !activeThread.pendingMove &&
+    !activeThread.move &&
+    !activeThread.remoteOrigin &&
+    activeThread.goal?.status !== "active" &&
+    activeThread.goal?.status !== "usageLimited" &&
+    !activeThread.latestTurn?.providerInitiated;
   const onRetryFailedTurn = useCallback(async () => {
     if (!activeThread || isRetiredGrokThreadLocked) {
       return;
@@ -8488,14 +8508,41 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const threadId = activeThread.id;
+    const pick = activeThreadKey && retryPicks.get(activeThreadKey);
+    const retryAccount =
+      pick &&
+      canPickRetryAccount &&
+      pick.lastErrorAt === activeThread.session?.lastErrorAt &&
+      pick.instanceId === composerActiveModelSelection?.instanceId &&
+      pick.model === composerActiveModelSelection.model
+        ? pick
+        : null;
     setTurnRetryDispatchingThreadId(threadId);
     try {
+      // The composer can show a fallback if the user disabled the pick in Settings.
+      if (
+        retryAccount &&
+        (selectedProviderEntry?.instanceId !== retryAccount.instanceId ||
+          !selectedProviderEntry.enabled)
+      ) {
+        throw new Error("That account is off or missing. Pick an available account to retry.");
+      }
+      // An older server could ignore the pick and retry on the wrong account.
+      if (retryAccount && !readConnectedComputerCapability(environmentId, "retryAccount")) {
+        throw new Error(
+          "Update Threadlines on the computer running this chat to retry on another account.",
+        );
+      }
       await api.orchestration.dispatchCommand({
         type: "thread.turn.retry",
         commandId: newCommandId(),
         threadId,
+        ...(retryAccount ? { retryAccount } : {}),
         createdAt: new Date().toISOString(),
       });
+      if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
+        retryPicks.delete(activeThreadKey);
+      }
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -8506,7 +8553,15 @@ export default function ChatView(props: ChatViewProps) {
     } finally {
       setTurnRetryDispatchingThreadId((current) => (current === threadId ? null : current));
     }
-  }, [activeThread, environmentId, isRetiredGrokThreadLocked]);
+  }, [
+    activeThread,
+    activeThreadKey,
+    canPickRetryAccount,
+    composerActiveModelSelection,
+    environmentId,
+    isRetiredGrokThreadLocked,
+    selectedProviderEntry,
+  ]);
 
   const retryThreadId = activeThread?.id ?? null;
   const retryMessages = activeThread?.messages;
@@ -8949,10 +9004,11 @@ export default function ChatView(props: ChatViewProps) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    const before = syncedAutoSwitchByThread.get(threadKey);
     const followed = followAutomaticSwitches(
       activeThread,
       composerDraftActiveModelSelection(draft),
-      syncedAutoSwitchByThread.get(threadKey),
+      before,
     );
     if (!followed) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
@@ -8960,7 +9016,21 @@ export default function ChatView(props: ChatViewProps) {
       if (oldestKey !== undefined) syncedAutoSwitchByThread.delete(oldestKey);
     }
     syncedAutoSwitchByThread.set(threadKey, followed.follows);
-    if (followed.moved) setComposerDraftModelSelection(threadRef, followed.moved);
+    if (!followed.moved) return;
+    // Retry reuses the original message and its automatic switch stamp. On reload,
+    // trust the saved pick even if the new session is still starting or failed to start.
+    if (
+      !before &&
+      !followed.follows.calledOffId &&
+      activeThread.latestTurn &&
+      draft?.activeProvider === activeThread.modelSelection.instanceId &&
+      (activeThread.session?.providerInstanceId === draft.activeProvider ||
+        activeThread.session?.status === "connecting" ||
+        activeThread.session?.lastError)
+    ) {
+      return;
+    }
+    setComposerDraftModelSelection(threadRef, followed.moved);
   }, [activeThread, setComposerDraftModelSelection]);
   const usageLimitAccountSwitch = useMemo<UsageLimitAccountSwitch | null>(
     () =>
@@ -10290,7 +10360,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeProposedPlan, activeThread, environmentId]);
 
   const applyModelSelection = useCallback(
-    (instanceId: ProviderInstanceId, model: string) => {
+    (instanceId: ProviderInstanceId, model: string, switchingAccount = false) => {
       if (!activeThread) return;
       const resolvedModel = resolveAppModelSelectionForInstance(
         instanceId,
@@ -10311,15 +10381,59 @@ export default function ChatView(props: ChatViewProps) {
         nextModelSelection,
       );
       setStickyComposerModelSelection(nextModelSelection);
+      // Keep stopped turns, room agents, automatic continuations and unfinished handoffs
+      // on their existing retry paths. The server owns the original model options.
+      if (activeThreadKey) retryPicks.delete(activeThreadKey);
+      if (
+        switchingAccount &&
+        canPickRetryAccount &&
+        activeThreadKey &&
+        failedTurnRetryAction &&
+        activeSessionLastError &&
+        activeSessionLastErrorAt
+      ) {
+        const message = activeThread.messages.findLast(
+          (entry) => entry.id === failedTurnRetryAction.messageId,
+        );
+        const sent = message?.agentModels?.primary;
+        if (
+          message &&
+          !message.participantId &&
+          !message.trigger &&
+          !message.imported &&
+          (!activeThread.scheduledRun || scheduledRunMessageId(timelineEntries) !== message.id) &&
+          (!sent?.automaticSwitchFromModel ||
+            (turnSinceSwitch(sent, activeThread.latestTurn) &&
+              activeThread.session?.providerInstanceId !==
+                sent.automaticSwitchFromModel.instanceId)) &&
+          resolvedModel === (sent?.modelSelection.model ?? activeThread.modelSelection.model)
+        ) {
+          if (retryPicks.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
+            const oldestKey = retryPicks.keys().next().value;
+            if (oldestKey !== undefined) retryPicks.delete(oldestKey);
+          }
+          retryPicks.set(activeThreadKey, {
+            instanceId,
+            model: resolvedModel,
+            lastErrorAt: activeSessionLastErrorAt,
+          });
+        }
+      }
       scheduleComposerFocus();
     },
     [
+      activeSessionLastError,
+      activeSessionLastErrorAt,
       activeThread,
+      activeThreadKey,
+      canPickRetryAccount,
+      failedTurnRetryAction,
       scheduleComposerFocus,
       setComposerDraftModelSelection,
       setStickyComposerModelSelection,
       providerStatuses,
       settings,
+      timelineEntries,
     ],
   );
 
@@ -10381,7 +10495,12 @@ export default function ChatView(props: ChatViewProps) {
         });
         return;
       }
-      applyModelSelection(instanceId, model);
+      applyModelSelection(
+        instanceId,
+        model,
+        (instanceId !== boundInstanceId || instanceId !== activeThread.modelSelection.instanceId) &&
+          sharesUsageHistory(currentEntry, entry),
+      );
     },
     [
       activeThread,
