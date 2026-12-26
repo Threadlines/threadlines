@@ -10,7 +10,7 @@ import {
 } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import { page, userEvent } from "vite-plus/test/browser";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
@@ -68,6 +68,12 @@ vi.mock("../lib/gitStatusState", () => ({
 
 describe("ChatView (full app): right panel and header actions", () => {
   registerChatViewSuiteHooks();
+
+  beforeAll(async () => {
+    // Warm the lazy SourceControlPanel chunk once so cold Vite transforms on a
+    // fresh browser shard do not race the 8s panel-open assertion timeout.
+    await import("./source-control/SourceControlPanel");
+  });
 
   /** Binds the open-favorite shortcut, which the default fixture leaves unbound. */
   const OPEN_FAVORITE_EDITOR_KEYBINDING = {
