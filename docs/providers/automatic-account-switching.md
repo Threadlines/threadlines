@@ -22,6 +22,15 @@ match and the transcript marks the switched turn. If a thread is too busy to swi
 (for example, background work or an open approval), Threadlines stays on its current account
 when eligible rather than blocking your send.
 
+For Claude Fable, a model listing alone doesn't show whether a subscription covers it.
+Before switching to another account or a backup for Fable, Threadlines looks for a fresh
+weekly Fable allowance with room. It doesn't count paid usage credits as plan allowance.
+
+After your message fails, you can pick the same model on another account that shares the
+chat's history and press **Retry**. Both Retry buttons use that account for this attempt,
+keeping the original message, attachments and model options. If the account reaches its cap
+or the chat can't switch safely, the retry stops. Ordinary sends still use the weekly reset order.
+
 ## Reserve part of an allowance
 
 An **Account cap** of 90% leaves the last 10% in reserve. Use **Add model cap** to pick one

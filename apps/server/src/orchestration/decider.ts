@@ -116,6 +116,7 @@ import {
   preparingHandoff,
   returnWaiting,
   routeHandoffRetry,
+  routePickedRetry,
   routeUsageSelection,
   routeUsageSend,
   standingHandoff,
@@ -5638,6 +5639,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         putBack !== undefined &&
         !triedSincePutBack
       ) {
+        if (command.retryAccount) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "A queued report is waiting. Check the latest message before retrying.",
+          });
+        }
         return yield* decideCommandSequence({
           commands: [
             {
@@ -5771,17 +5778,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         unsent !== undefined &&
         (unsent.message.id === lastUserMessage.id || isAgentOrigin(lastUserMessage)) &&
         sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
-      const retryRoute = retriesMove
-        ? yield* routeHandoffRetry(targetThread, unsent, command.type)
-        : retryParticipantId === null
-          ? yield* routeUsageSelection(
+      const retryRoute =
+        command.type === "thread.turn.retry" && command.retryAccount
+          ? yield* routePickedRetry(
               targetThread,
-              sentAgentModel(targetThread, null),
-              command.type,
-              undefined,
+              command.retryAccount,
+              lastUserMessage,
               retrySourceProposedPlan,
             )
-          : undefined;
+          : retriesMove
+            ? yield* routeHandoffRetry(targetThread, unsent, command.type)
+            : retryParticipantId === null
+              ? yield* routeUsageSelection(
+                  targetThread,
+                  sentAgentModel(targetThread, null),
+                  command.type,
+                  undefined,
+                  retrySourceProposedPlan,
+                )
+              : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user
       // message instead of appending a new one: the transcript keeps a single
       // bubble and attachments are reused as stored. A projected lastError is

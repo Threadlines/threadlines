@@ -9,12 +9,11 @@ import {
   type UsageSwitchAccount,
 } from "@threadlines/contracts";
 import {
-  availableModel,
+  backupModelHasRoom,
   hasConfiguredUsageCaps,
   sameProviderAccount,
   selectUsageAccount,
   sharesUsageHistory,
-  usageStillSpent,
 } from "./usageAccountSelection.ts";
 import { hasPerUseBilling } from "./usageLimits.ts";
 
@@ -159,6 +158,7 @@ function withRoom(
       selection: backup,
       excluded,
       onlyCurrent,
+      automaticDestination: true,
       runtimeMode,
       nowMs,
     });
@@ -177,11 +177,7 @@ function withRoom(
   ) {
     return null;
   }
-  // This needs a confirmed sign-in, which a community agent never reports.
-  const model = availableModel(target, backup, runtimeMode, { requireUsageVerified: false });
-  if (!model) return null;
-  // Many providers report no usage. Without a reading of this login that says it is out, try it.
-  return usageStillSpent(target, model, nowMs) ? null : backup;
+  return backupModelHasRoom(target, backup, runtimeMode, nowMs) ? backup : null;
 }
 
 /** The first listed backup with room, or null when the chat should stay where it is. */

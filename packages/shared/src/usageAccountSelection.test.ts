@@ -16,6 +16,7 @@ import {
   reportedWeeklyModelScopes,
   sameProviderAccount,
   selectUsageAccount,
+  usageExhausted,
   weeklyPlanSummary,
 } from "./usageAccountSelection.ts";
 
@@ -122,16 +123,97 @@ function makeProvider(
 }
 
 const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.slug };
+const FABLE_52 = { ...DEFAULT_MODEL, slug: "claude-fable-5-2", name: "Claude Fable 5.2" };
+const FABLE_WEEK = { ...window(0, undefined), scopeLabel: "Fable" };
 
 describe("selectUsageAccount", () => {
+  // Each peer advertises the same model and has the earlier plan reset.
+  it.each([
+    { name: "only a general Claude week", scoped: [{ ...FABLE_WEEK, scopeLabel: "Claude" }] },
+    { name: "another version", scoped: [{ ...FABLE_WEEK, scopeLabel: "Fable 5" }] },
+    { name: "only a session", scoped: [{ ...FABLE_WEEK, windowDurationMins: 300 }] },
+    {
+      name: "a stale Fable week",
+      scoped: [{ ...FABLE_WEEK, checkedAt: new Date(NOW_MS - HOUR).toISOString() }],
+    },
+    { name: "a spent Fable week", scoped: [{ ...window(100, 12), scopeLabel: "Fable" }] },
+    { name: "no model week", scoped: [] },
+  ])("keeps Fable 5.2 on the chosen login when a peer reports $name", ({ scoped }) => {
+    const peer = makeProvider("b", { models: [FABLE_52], weeklyResetHours: 12, scoped });
+
+    const selected = selectUsageAccount({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+      providers: [makeProvider("a", { models: [FABLE_52] }), peer],
+      selection: { ...SELECTION, model: FABLE_52.slug },
+      runtimeMode: "full-access",
+    });
+
+    expect(selected).toEqual({ kind: "selected", instanceId: id("a") });
+  });
+
+  it.each([
+    {
+      name: "refuses a missing Fable week despite available extra usage",
+      extraUsage: { used: "0", limit: "10", remainingPercent: 100 },
+      scoped: [],
+      expected: { kind: "unavailable", reason: "usage_stale" },
+    },
+    {
+      name: "accepts a matching week despite depleted extra usage",
+      extraUsage: { used: "10", limit: "10", remainingPercent: 0 },
+      scoped: [{ ...window(40, 24), scopeLabel: "Fable 5.2" }],
+      expected: { kind: "selected", instanceId: id("b") },
+    },
+  ])("rechecks the prepared Fable destination and $name", ({ extraUsage, scoped, expected }) => {
+    const target = makeProvider("b", {
+      models: [FABLE_52],
+      accountUsage: {
+        source: "claude-oauth-usage",
+        checkedAt: NOW,
+        primaryLimitId: "claude",
+        limits: [{ limitId: "claude", secondary: window(20, 12), extraUsage, scoped }],
+      },
+    });
+
+    const prepared = {
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+      providers: [makeProvider("a", { models: [FABLE_52] }), target],
+      selection: { model: FABLE_52.slug, instanceId: id("b") },
+      sourceInstanceId: id("a"),
+      onlyCurrent: true,
+      runtimeMode: "full-access",
+    } as const;
+
+    expect(selectUsageAccount(prepared)).toMatchObject(expected);
+    expect(selectUsageAccount({ ...prepared, automaticDestination: false })).toMatchObject({
+      kind: "selected",
+      instanceId: id("b"),
+    });
+  });
+
+  it("does not infer exhaustion from a peer's missing Fable week", () => {
+    const exhausted = usageExhausted({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+      providers: [makeProvider("a", { weeklyUsed: 100 }), makeProvider("b")],
+      selection: SELECTION,
+      runtimeMode: "full-access",
+    });
+
+    expect(exhausted).toBe(false);
+  });
+
   it("leaves off-pool selections manual and picks the earliest weekly reset among compatible accounts", () => {
     const a = makeProvider("a", { weeklyUsed: 10, weeklyResetHours: 140 });
     const b = makeProvider("b", {
       weeklyUsed: 70,
       weeklyResetHours: 13,
       session: window(85, 4, 300),
+      scoped: [FABLE_WEEK],
     });
-    const c = makeProvider("c", { weeklyUsed: 5, weeklyResetHours: 6 });
+    const c = makeProvider("c", { weeklyUsed: 5, weeklyResetHours: 6, scoped: [FABLE_WEEK] });
 
     expect(
       selectUsageAccount({
@@ -155,7 +237,7 @@ describe("selectUsageAccount", () => {
     ).toEqual({ kind: "selected", instanceId: id("b") });
 
     // Breaks equal reset ties in favor of the current account, independent of provider order.
-    const tied = makeProvider("b", { weeklyUsed: 5, weeklyResetHours: 140 });
+    const tied = makeProvider("b", { weeklyUsed: 5, weeklyResetHours: 140, scoped: [FABLE_WEEK] });
     expect(
       selectUsageAccount({
         nowMs: NOW_MS,
@@ -471,7 +553,7 @@ describe("selectUsageAccount", () => {
         source: "claude-oauth-usage",
         checkedAt: new Date(NOW_MS - 20 * 60_000).toISOString(),
         primaryLimitId: "claude",
-        limits: [{ limitId: "claude", secondary: window(20, 24) }],
+        limits: [{ limitId: "claude", secondary: window(20, 24), scoped: [FABLE_WEEK] }],
       },
     });
     expect(
@@ -503,7 +585,7 @@ describe("selectUsageAccount", () => {
 
     // Claude Fast Mode cannot silently switch accounts, and options must be supported by target.
     const a = makeProvider("a", { weeklyResetHours: 140 });
-    const b = makeProvider("b", { weeklyResetHours: 12 });
+    const b = makeProvider("b", { weeklyResetHours: 12, scoped: [FABLE_WEEK] });
     expect(
       selectUsageAccount({
         nowMs: NOW_MS,
@@ -537,6 +619,7 @@ describe("selectUsageAccount", () => {
     // Never switches to a fallback-only catalog or custom model.
     const fallbackTarget = makeProvider("b", {
       weeklyResetHours: 12,
+      scoped: [FABLE_WEEK],
       provider: { modelCatalogSource: "fallback" },
     });
     expect(

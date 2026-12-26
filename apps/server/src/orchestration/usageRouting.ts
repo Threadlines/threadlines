@@ -23,6 +23,7 @@ import {
 } from "@threadlines/shared/pendingRequests";
 import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import {
+  availableModel,
   compatibleUsageModel,
   selectUsageAccount,
   sharesUsageHistory,
@@ -77,7 +78,12 @@ export type UsageRoutingState =
 export interface UsageRoute {
   readonly modelSelection: ModelSelection;
   readonly switched: boolean;
-  readonly binding: (ReturnType<typeof usageBinding> & { readonly handoff?: true }) | undefined;
+  readonly binding:
+    | (ReturnType<typeof usageBinding> & {
+        readonly handoff?: true;
+        readonly accountPick?: "send" | "retry";
+      })
+    | undefined;
   /** The pick a handoff to a backup leaves. */
   readonly leaves?: ModelSelection;
   /** The chat's session is an unused backup's, so this account starts from a recap. */
@@ -597,6 +603,79 @@ function busy(
   );
 }
 
+/** Check the exact retry target twice, at selection and just before sending. */
+export function checkRetryAccount(
+  snapshot: Pick<UsageRoutingSnapshot, "accounts" | "providers" | "nowMs">,
+  source: ProviderInstanceId,
+  selection: ModelSelection,
+  runtimeMode: OrchestrationThread["runtimeMode"],
+): ReturnType<typeof selectUsageAccount> {
+  const target = snapshot.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (
+    !target ||
+    !sharedHistoryBetween(snapshot.providers, source, selection.instanceId) ||
+    !availableModel(target, selection, runtimeMode, { requireUsageVerified: false })
+  )
+    return { kind: "unavailable", reason: "unavailable" };
+  // An included account keeps its caps. A manual one needs no opt-in.
+  return selectUsageAccount({ ...snapshot, selection, runtimeMode, onlyCurrent: true });
+}
+
+/** A different account picked after a failure may run the same message, never a recap. */
+export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
+  thread: OrchestrationThread,
+  pick: NonNullable<Extract<OrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]>,
+  message: OrchestrationMessage,
+  plan?: SourceProposedPlanReference,
+): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
+  const session = thread.session;
+  const sent = sentAgentModel(thread, null);
+  const selection = { ...sent, instanceId: pick.instanceId };
+  const snapshot = yield* yield* UsageRouting;
+  if (
+    !session?.lastError ||
+    session.lastErrorAt !== pick.lastErrorAt ||
+    !ownsSlot(thread, session) ||
+    isAgentOrigin(message) ||
+    message.trigger !== undefined ||
+    (thread.scheduledRun != null &&
+      thread.messages.find((entry) => entry.role === "user")?.id === message.id) ||
+    thread.latestTurn?.providerInitiated ||
+    sent.model !== pick.model ||
+    sent.instanceId === pick.instanceId ||
+    (session.providerInstanceId && session.providerInstanceId !== sent.instanceId) ||
+    unsentHandoff(thread) ||
+    busy(thread, session, undefined, plan) ||
+    !snapshot ||
+    "blocked" in snapshot
+  ) {
+    return yield* new OrchestrationCommandInvariantError({
+      commandType: "thread.turn.retry",
+      detail:
+        "Can't retry on that account. Check the failed turn, account limits and any pending work.",
+    });
+  }
+  const checked = checkRetryAccount(snapshot, sent.instanceId, selection, thread.runtimeMode);
+  if (checked.kind === "unavailable") {
+    const stale = checked.reason === "usage_stale" || checked.hasStaleUsage;
+    if (stale && snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
+    return yield* new OrchestrationCommandInvariantError({
+      commandType: "thread.turn.retry",
+      detail: stale
+        ? "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account."
+        : "Can't retry on that account. Check the account and its limits.",
+    });
+  }
+  return {
+    modelSelection: selection,
+    switched: true,
+    binding: {
+      ...usageBinding(snapshot.providers, sent.instanceId, pick.instanceId),
+      accountPick: "retry",
+    },
+  };
+});
+
 /** Respect the source of server-created turns. Implement can send without a composer stamp. */
 export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   thread: OrchestrationThread,
@@ -992,11 +1071,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
     switched: true,
-    binding: usageBinding(
-      snapshot.providers,
-      changedBinding ? bound : selection.instanceId,
-      selected.instanceId,
-    ),
+    binding: {
+      ...usageBinding(
+        snapshot.providers,
+        changedBinding ? bound : selection.instanceId,
+        selected.instanceId,
+      ),
+      ...(start && !start.trigger && start.modelSelection?.instanceId === selected.instanceId
+        ? { accountPick: "send" as const }
+        : {}),
+    },
   };
 });
 

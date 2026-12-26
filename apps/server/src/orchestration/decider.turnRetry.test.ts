@@ -832,6 +832,89 @@ describe("decider continue at reset", () => {
     createdAt: now,
   } as const;
 
+  it("remembers when a fresh send picked the new login directly", async () => {
+    const thread = typed(makeThread());
+    const selection = { ...thread.modelSelection, instanceId: alternate };
+    const { events } = await run(
+      makeReadModel(thread),
+      { ...send, modelSelection: selection },
+      routing(),
+    );
+
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: selection,
+      usageBinding: { sourceInstanceId: primary, accountPick: "send" },
+    });
+  });
+
+  describe("retry on an account chosen after a failure", () => {
+    const lastErrorAt = failedSession.updatedAt;
+    const thread = makeThread({ session: { ...failedSession, lastErrorAt } });
+    const retry = {
+      ...retryCommand,
+      retryAccount: { instanceId: alternate, lastErrorAt, model: thread.modelSelection.model },
+    };
+
+    it.each([
+      ["both accounts included", routing(20, 150)],
+      ["automatic switching off", { ...routing(), accounts: [] }],
+    ] as const)("keeps the message and uses the chosen account with %s", async (_, snapshot) => {
+      const { events, readModel } = await run(makeReadModel(thread), retry, snapshot);
+
+      const selection = { ...thread.modelSelection, instanceId: alternate };
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({
+        messageId: thread.messages.at(-1)!.id,
+        modelSelection: selection,
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary, accountPick: "retry" },
+      });
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(selection);
+    });
+
+    it("refreshes stale usage before retrying a capped login", async () => {
+      const asked: string[] = [];
+      const snapshot = {
+        ...routing(),
+        nowMs: Date.parse(now) + 3_600_000,
+        onStaleUsage: Effect.sync(() => void asked.push("reading")),
+      };
+
+      await expect(run(makeReadModel(thread), retry, snapshot)).rejects.toThrow(
+        "fresh usage reading",
+      );
+      expect(asked).toEqual(["reading"]);
+    });
+
+    it.each([
+      ["a stale failure", { ...failedSession, lastErrorAt: now }, routing()],
+      [
+        "a busy thread",
+        { ...failedSession, lastErrorAt, pendingBackgroundTaskCount: 1 },
+        routing(),
+      ],
+      ["a capped target", thread.session, routing(90)],
+      [
+        "a separate history",
+        thread.session,
+        {
+          ...routing(),
+          providers: routing().providers.map((provider) => ({
+            ...provider,
+            continuation: { groupKey: provider.instanceId },
+          })),
+        },
+      ],
+    ] as const)("refuses %s instead of retrying elsewhere", async (_, session, snapshot) => {
+      const result = run(makeReadModel({ ...thread, session }), retry, snapshot);
+
+      await expect(result).rejects.toThrow("retry on that account");
+    });
+  });
+
   describe("manual room account switch", () => {
     const participantId = ThreadParticipantId.make("11111111-2222-4333-8444-555555555555");
     const original = makeThread().modelSelection;

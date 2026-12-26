@@ -218,6 +218,7 @@ import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
 import {
   attemptedLogins,
   awaitingUsageProbe,
+  checkRetryAccount,
   movesPicture,
   returnWaiting,
   STARTUP_PROBE_GRACE_NS,
@@ -5250,7 +5251,8 @@ const make = Effect.gen(function* () {
       );
     }
     const pool = usagePool({ accounts, backups }, sourceId, selection.instanceId);
-    if (!pool.some((account) => account.instanceId === sourceId)) return false;
+    if (binding.accountPick !== "retry" && !pool.some((account) => account.instanceId === sourceId))
+      return false;
     const sources = providers.filter((provider) => provider.instanceId === sourceId);
     const source = sources[0];
     const target = providers.find((provider) => provider.instanceId === selection.instanceId);
@@ -5263,10 +5265,21 @@ const make = Effect.gen(function* () {
     ) {
       return false;
     }
+    if (binding.accountPick === "retry") {
+      return (
+        checkRetryAccount(
+          { accounts, providers, nowMs: yield* Clock.currentTimeMillis },
+          sourceId,
+          selection,
+          runtimeMode,
+        ).kind !== "unavailable"
+      );
+    }
     const checked = selectUsageAccount({
       accounts: pool,
       providers,
       selection,
+      automaticDestination: binding.accountPick !== "send" && sourceId !== selection.instanceId,
       runtimeMode,
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,

@@ -4278,6 +4278,51 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    it("resumes the picked account even when the original resets sooner", async () => {
+      const harness = await enrolled([reading(primary), reading(alternate.instanceId, 25, 40)]);
+      const threadId = ThreadId.make("thread-1");
+      await startTurn(harness, "retry this message", { composer: "typed" });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const session = await projectedSession(harness);
+      if (!session) throw new Error("Expected the original session.");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("retry-failure"),
+          threadId,
+          session: {
+            ...session,
+            status: "error",
+            activeTurnId: null,
+            lastError: "Credits required",
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      const failed = await projectedSession(harness);
+      nextStart(harness, { resumed: true });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.retry",
+          commandId: CommandId.make("retry-picked"),
+          threadId,
+          retryAccount: { ...alternate, lastErrorAt: failed!.lastErrorAt! },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
     const pendingSwitch = async (
       retry = true,
       beforeThreadRead?: () => Effect.Effect<void>,

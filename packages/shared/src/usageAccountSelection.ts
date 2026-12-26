@@ -84,6 +84,18 @@ function listedModel(provider: ServerProvider, slug: string) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** Match the family as a whole word in either a display label or a versioned slug. */
+function namesFable(label: string): boolean {
+  return usageScopeHoldsModel({ name: "Fable", models: ["Fable"] }, label);
+}
+
+function isClaudeFable(provider: ServerProvider, selection: ModelSelection): boolean {
+  return (
+    provider.driver === "claudeAgent" &&
+    (namesFable(selection.model) || namesFable(listedModel(provider, selection.model)?.name ?? ""))
+  );
+}
+
 /** A custom name or a CLI fallback cannot establish that two picks mean the same model. */
 function advertised(provider: ServerProvider, model: ServerProviderModel | undefined): boolean {
   return (
@@ -362,6 +374,7 @@ function evaluateEligibility(
   model: ServerProviderModel,
   account: UsageSwitchAccount,
   nowMs: number,
+  requireFableWeek = false,
 ): EligibilityResult {
   // Keep the version a single word. "Opus 5" must not catch "claude-opus-5-5".
   const slugWords = model.slug.replace(/(\d)-(?=\d)/gu, "$1.").replace(/[-_/]/gu, " ");
@@ -370,18 +383,19 @@ function evaluateEligibility(
   if (!windows) return { ok: false, reason: "usage_stale" };
 
   const weekly = new Map<string | undefined, number | undefined>();
-  let hasClaudeModelWeek = false;
+  let claudeModelWeek: string | undefined;
   for (const window of windows) {
     if (window.period !== "weekly") continue;
     if (weekly.has(window.scope)) return { ok: false, reason: "usage_stale" };
     // "Fable" and "Claude Fable" both describe this model. Neither can win by order.
     if (provider.driver === "claudeAgent" && window.scope && window.scope !== "claude") {
-      if (hasClaudeModelWeek) return { ok: false, reason: "usage_stale" };
-      hasClaudeModelWeek = true;
+      if (claudeModelWeek) return { ok: false, reason: "usage_stale" };
+      claudeModelWeek = window.scope;
     }
     weekly.set(window.scope, window.reset);
   }
-  if (!weekly.has(undefined)) {
+  // A plan week or an extra usage balance cannot establish Fable access on another login.
+  if (!weekly.has(undefined) || (requireFableWeek && !namesFable(claudeModelWeek ?? ""))) {
     return { ok: false, reason: "usage_stale" };
   }
 
@@ -511,6 +525,24 @@ function canChangeAccount(source: ServerProvider, selection: ModelSelection): bo
   );
 }
 
+/** Backup-only logins need a confirmed sign-in, and Fable also needs its own weekly reading. */
+export function backupModelHasRoom(
+  provider: ServerProvider,
+  selection: ModelSelection,
+  mode: RuntimeMode,
+  nowMs: number,
+): boolean {
+  const fable = isClaudeFable(provider, selection);
+  const model = availableModel(provider, selection, mode, { requireUsageVerified: fable });
+  if (!model) return false;
+  // Other backups can run without a usage probe unless this login is known to be out.
+  if (!fable) return !usageStillSpent(provider, model, nowMs);
+  return (
+    canChangeAccount(provider, selection) &&
+    evaluateEligibility(provider, model, { instanceId: provider.instanceId }, nowMs, true).ok
+  );
+}
+
 /** Every included account this chat can use is at its cap or out. An unread one may have room. */
 export function usageExhausted(input: {
   readonly accounts: readonly UsageSwitchAccount[];
@@ -534,6 +566,7 @@ export function usageExhausted(input: {
     if (!model) continue;
     // Room on an account the pool never moves this chat to is no use to it.
     if (!isCurrent && (!movable || !advertised(provider, model))) continue;
+    // Missing Fable usage rules out a move, but doesn't prove exhaustion for a handoff.
     const verdict = evaluateEligibility(provider, model, account, nowMs);
     const out =
       !verdict.ok && (verdict.reason === "cap_reached" || usageStillSpent(provider, model, nowMs));
@@ -573,10 +606,12 @@ export function selectUsageAccount(input: {
   readonly selection: ModelSelection;
   readonly nowMs: number;
   readonly excluded?: readonly ProviderInstanceId[];
-  /** The user chose one specific account in the usage-limit notice. */
+  /** Restrict the check to the user's explicit choice or an already prepared login. */
   readonly onlyCurrent?: boolean;
   /** The original account when rechecking an already prepared switch. */
   readonly sourceInstanceId?: ProviderInstanceId;
+  /** A listed backup is automatic even with no source. A fresh pick can change the source manually. */
+  readonly automaticDestination?: boolean;
   readonly runtimeMode: RuntimeMode;
 }): UsageAccountSelectionResult {
   const { accounts, providers, selection, excluded, runtimeMode, nowMs } = input;
@@ -595,6 +630,7 @@ export function selectUsageAccount(input: {
   const from = input.sourceInstanceId ?? current;
   const original = from === current ? source : pool.find((entry) => entry.instanceId === from);
   const canSwitch = original !== undefined && canChangeAccount(original, selection);
+  const automaticFable = input.automaticDestination === true && isClaudeFable(source, selection);
 
   let best: { instanceId: ProviderInstanceId; reset: number } | undefined;
   let duplicateLogin = false;
@@ -629,8 +665,10 @@ export function selectUsageAccount(input: {
       }
       continue;
     }
-    if (id !== from && (!canSwitch || !advertised(candidate, model))) continue;
-    const verdict = evaluateEligibility(candidate, model, account, nowMs);
+    if ((id !== from || automaticFable) && (!canSwitch || !advertised(candidate, model))) continue;
+    const requireFableWeek =
+      (input.automaticDestination ?? id !== from) && isClaudeFable(candidate, selection);
+    const verdict = evaluateEligibility(candidate, model, account, nowMs, requireFableWeek);
     if (!verdict.ok) {
       if (verdict.reason === "cap_reached") {
         if (!capHit || id === current) {
@@ -659,6 +697,7 @@ export function selectUsageAccount(input: {
   });
   const currentAllowed =
     current === from &&
+    !automaticFable &&
     !excluded?.includes(current) &&
     !hasConfiguredUsageCaps(currentAccount) &&
     sourceModel !== undefined &&
