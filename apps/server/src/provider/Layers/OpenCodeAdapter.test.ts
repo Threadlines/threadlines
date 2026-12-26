@@ -1403,11 +1403,30 @@ describe("OpenCodeAdapter", () => {
         { action: "read", resource: "*.env", effect: "ask" },
         { action: "shell", resource: "du *", effect: "ask" },
       ];
+      let agentListCalls = 0;
+      let sessionUpdateStarted = 0;
+      let sessionUpdateSettled = 0;
       let updateArrives = Promise.resolve();
-      const { adapter, calls, send, next, threadId, cwd } = yield* harnessWith({
-        "agent.list": () => ({ data: [{ id: "build", mode: "primary", permissions }] }),
-        "session.update": () => updateArrives,
+      const { adapter, calls, allEvents, send, next, threadId, cwd } = yield* harnessWith({
+        "agent.list": () => {
+          agentListCalls += 1;
+          return { data: [{ id: "build", mode: "primary", permissions }] };
+        },
+        "session.update": () => {
+          sessionUpdateStarted += 1;
+          return updateArrives.finally(() => {
+            sessionUpdateSettled += 1;
+          });
+        },
       });
+      const waitUntil = (label: string, check: () => boolean, timeoutMs = 5_000) =>
+        Effect.gen(function* () {
+          const deadline = Date.now() + timeoutMs;
+          while (!check()) {
+            if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+            yield* Effect.sleep(Duration.millis(5));
+          }
+        });
       mkdirSync(join(cwd, ".git"));
       writeFileSync(join(cwd, ".git", "config"), "");
       let asks = 0;
@@ -1417,33 +1436,43 @@ describe("OpenCodeAdapter", () => {
       ) =>
         Effect.gen(function* () {
           asks += 1;
+          const permissionId = `per_${asks}`;
           const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: `call_${asks}` };
           if (input) {
             yield* send("session.tool.input.started", { ...call, name: "shell" });
             yield* send("session.tool.called", { ...call, input, executed: false });
           }
           yield* send("permission.asked", {
-            id: `per_${asks}`,
+            id: permissionId,
             sessionID: ROOT,
             action: "shell",
             resources,
             save: [],
             source: { type: "tool", messageID: "msg_a", id: call.id },
           });
-          yield* Effect.sleep(Duration.millis(40));
-          return calls.some(
-            ({ method, input: reply }) =>
-              method === "permission.reply" &&
-              (reply as { requestID: string }).requestID === `per_${asks}` &&
-              (reply as { decision: string }).decision === "once",
-          )
-            ? "ran"
-            : "asked";
+          const isRan = () =>
+            calls.some(
+              ({ method, input: reply }) =>
+                method === "permission.reply" &&
+                (reply as { requestID: string }).requestID === permissionId &&
+                (reply as { decision: string }).decision === "once",
+            );
+          const isAsked = () =>
+            allEvents.some(
+              (event) =>
+                event.type === "request.opened" &&
+                (event.raw as { payload?: { id?: string } } | undefined)?.payload?.id ===
+                  permissionId,
+            );
+          yield* waitUntil(`permission decision for ${permissionId}`, () => isRan() || isAsked());
+          return isRan() ? "ran" : "asked";
         });
 
       yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
       // OpenCode sends this as a session starts, and the rules are then read again.
+      const agentListsBefore = agentListCalls;
       yield* send("agent.updated", {});
+      yield* waitUntil("agent rules reload", () => agentListCalls > agentListsBefore);
       expect(yield* ask({ command: "ls -la", description: "List files" })).toBe("ran");
       expect(yield* ask({ command: "git status --short" })).toBe("ran");
       // Agents often name the project folder first. OpenCode's ask leaves that out.
@@ -1466,11 +1495,18 @@ describe("OpenCodeAdapter", () => {
       let updateArrived = () => {};
       updateArrives = new Promise((resolve) => (updateArrived = resolve));
       permissions.push({ action: "shell", resource: "rm *", effect: "deny" });
+      const updatesStartedBefore = sessionUpdateStarted;
+      const updatesSettledBefore = sessionUpdateSettled;
       yield* send("agent.updated", {});
+      yield* waitUntil(
+        "in-flight session.update",
+        () => sessionUpdateStarted > updatesStartedBefore,
+      );
       expect(yield* ask({ command: "git status" })).toBe("asked");
       expect(yield* ask({ command: "ls" })).toBe("ran");
       updateArrived();
-      yield* Effect.sleep(Duration.millis(20));
+      yield* waitUntil("settled session.update", () => sessionUpdateSettled > updatesSettledBefore);
+      yield* Effect.sleep(Duration.millis(50));
       expect(yield* ask({ command: "git status" })).toBe("ran");
 
       // Once the agent may edit .git, it could have git run a program of its own.
