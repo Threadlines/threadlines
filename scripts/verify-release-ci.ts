@@ -35,6 +35,9 @@ type CheckRunEvaluation = {
 // and `browser` matrices in .github/workflows/ci.yml.
 export const DEFAULT_REQUIRED_CHECKS = [
   "Checks and Build",
+  "Typecheck Web",
+  "Typecheck Packages",
+  "Web Unit Test",
   "Unit Test",
   "Server Test (1/5)",
   "Server Test (2/5)",
