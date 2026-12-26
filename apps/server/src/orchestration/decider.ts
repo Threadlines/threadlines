@@ -5901,6 +5901,19 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           childEventBase(command, command.createdAt),
           command.createdAt,
         ),
+        ...(retryRoute?.binding?.accountPick === "retry"
+          ? [
+              {
+                ...childEventBase(command, command.createdAt)(command.threadId),
+                type: "thread.meta-updated" as const,
+                payload: {
+                  threadId: command.threadId,
+                  modelSelection: retryRoute.modelSelection,
+                  updatedAt: command.createdAt,
+                },
+              },
+            ]
+          : []),
         retrySessionEvent,
         retryTurnStartRequestedEvent,
         // A lead chat's pass, run again: still held to its ceiling.

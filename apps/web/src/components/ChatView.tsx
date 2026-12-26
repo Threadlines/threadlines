@@ -65,6 +65,7 @@ import {
   selectUsageAccount,
   sharesUsageHistory,
 } from "@threadlines/shared/usageAccountSelection";
+import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -8491,12 +8492,10 @@ export default function ChatView(props: ChatViewProps) {
     !activeThread.latestTurn?.providerInitiated;
   // The draft may predate the failure or follow an automatic switch. Only a fresh pick
   // in the model picker can change which account either Retry button asks for.
-  const retryPick = useRef<{
-    threadKey: string;
-    account: NonNullable<
-      Extract<ClientOrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
-    >;
-  } | null>(null);
+  type RetryAccount = NonNullable<
+    Extract<ClientOrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
+  >;
+  const retryPicks = useRef(new Map<string, RetryAccount>());
   const onRetryFailedTurn = useCallback(async () => {
     if (!activeThread || isRetiredGrokThreadLocked) {
       return;
@@ -8508,18 +8507,23 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const threadId = activeThread.id;
-    const pick = retryPick.current;
+    const pick = activeThreadKey && retryPicks.current.get(activeThreadKey);
     const retryAccount =
       pick &&
       canPickRetryAccount &&
-      pick.threadKey === activeThreadKey &&
-      pick.account.lastErrorAt === activeThread.session?.lastErrorAt &&
-      pick.account.instanceId === composerActiveModelSelection?.instanceId &&
-      pick.account.model === composerActiveModelSelection.model
-        ? pick.account
+      pick.lastErrorAt === activeThread.session?.lastErrorAt &&
+      pick.instanceId === composerActiveModelSelection?.instanceId &&
+      pick.model === composerActiveModelSelection.model
+        ? pick
         : null;
     setTurnRetryDispatchingThreadId(threadId);
     try {
+      // An older server could ignore the pick and retry on the wrong account.
+      if (retryAccount && !readConnectedComputerCapability(environmentId, "retryAccount")) {
+        throw new Error(
+          "Update Threadlines on the computer running this chat to retry on another account.",
+        );
+      }
       await api.orchestration.dispatchCommand({
         type: "thread.turn.retry",
         commandId: newCommandId(),
@@ -8527,6 +8531,9 @@ export default function ChatView(props: ChatViewProps) {
         ...(retryAccount ? { retryAccount } : {}),
         createdAt: new Date().toISOString(),
       });
+      if (activeThreadKey && retryPicks.current.get(activeThreadKey) === retryAccount) {
+        retryPicks.current.delete(activeThreadKey);
+      }
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -8972,10 +8979,11 @@ export default function ChatView(props: ChatViewProps) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    const before = syncedAutoSwitchByThread.get(threadKey);
     const followed = followAutomaticSwitches(
       activeThread,
       composerDraftActiveModelSelection(draft),
-      syncedAutoSwitchByThread.get(threadKey),
+      before,
     );
     if (!followed) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
@@ -8983,7 +8991,21 @@ export default function ChatView(props: ChatViewProps) {
       if (oldestKey !== undefined) syncedAutoSwitchByThread.delete(oldestKey);
     }
     syncedAutoSwitchByThread.set(threadKey, followed.follows);
-    if (followed.moved) setComposerDraftModelSelection(threadRef, followed.moved);
+    if (!followed.moved) return;
+    // Retry reuses the original message and its automatic switch stamp. On reload,
+    // trust the saved pick even if the new session is still starting or failed to start.
+    if (
+      !before &&
+      !followed.follows.calledOffId &&
+      activeThread.latestTurn &&
+      draft?.activeProvider === activeThread.modelSelection.instanceId &&
+      (activeThread.session?.providerInstanceId === draft.activeProvider ||
+        activeThread.session?.status === "connecting" ||
+        activeThread.session?.lastError)
+    ) {
+      return;
+    }
+    setComposerDraftModelSelection(threadRef, followed.moved);
   }, [activeThread, setComposerDraftModelSelection]);
   const usageLimitAccountSwitch = useMemo<UsageLimitAccountSwitch | null>(
     () =>
@@ -10334,9 +10356,9 @@ export default function ChatView(props: ChatViewProps) {
         nextModelSelection,
       );
       setStickyComposerModelSelection(nextModelSelection);
-      // Keep stopped turns, room agents, automatic continuations and backup handoffs
+      // Keep stopped turns, room agents, automatic continuations and unfinished handoffs
       // on their existing retry paths. The server owns the original model options.
-      retryPick.current = null;
+      if (activeThreadKey) retryPicks.current.delete(activeThreadKey);
       if (
         switchingAccount &&
         canPickRetryAccount &&
@@ -10355,13 +10377,17 @@ export default function ChatView(props: ChatViewProps) {
           !message.trigger &&
           !message.imported &&
           (!activeThread.scheduledRun || scheduledRunMessageId(timelineEntries) !== message.id) &&
-          !sent?.automaticSwitchFromModel &&
+          (!sent?.automaticSwitchFromModel ||
+            (turnSinceSwitch(sent, activeThread.latestTurn) &&
+              activeThread.session?.providerInstanceId !==
+                sent.automaticSwitchFromModel.instanceId)) &&
           resolvedModel === (sent?.modelSelection.model ?? activeThread.modelSelection.model)
         ) {
-          retryPick.current = {
-            threadKey: activeThreadKey,
-            account: { instanceId, model: resolvedModel, lastErrorAt: activeSessionLastErrorAt },
-          };
+          retryPicks.current.set(activeThreadKey, {
+            instanceId,
+            model: resolvedModel,
+            lastErrorAt: activeSessionLastErrorAt,
+          });
         }
       }
       scheduleComposerFocus();
@@ -10443,7 +10469,8 @@ export default function ChatView(props: ChatViewProps) {
       applyModelSelection(
         instanceId,
         model,
-        instanceId !== boundInstanceId && sharesUsageHistory(currentEntry, entry),
+        (instanceId !== boundInstanceId || instanceId !== activeThread.modelSelection.instanceId) &&
+          sharesUsageHistory(currentEntry, entry),
       );
     },
     [

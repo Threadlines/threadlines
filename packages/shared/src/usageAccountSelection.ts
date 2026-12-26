@@ -366,7 +366,7 @@ type EligibilityResult =
       readonly capPercent: number;
       readonly liftsAtMs?: number;
     }
-  | { readonly ok: false; readonly reason: "usage_stale" };
+  | { readonly ok: false; readonly reason: "usage_stale" | "unconfirmed_fable" };
 
 /** The earliest applicable weekly reset, only after every applicable limit has room. */
 function evaluateEligibility(
@@ -394,8 +394,7 @@ function evaluateEligibility(
     }
     weekly.set(window.scope, window.reset);
   }
-  // A plan week or an extra usage balance cannot establish Fable access on another login.
-  if (!weekly.has(undefined) || (requireFableWeek && !namesFable(claudeModelWeek ?? ""))) {
+  if (!weekly.has(undefined)) {
     return { ok: false, reason: "usage_stale" };
   }
 
@@ -452,6 +451,10 @@ function evaluateEligibility(
         ...(liftsAtMs !== undefined ? { liftsAtMs } : {}),
       };
     }
+  }
+  // Only report missing Fable access when the login otherwise has room under its caps.
+  if (requireFableWeek && !namesFable(claudeModelWeek ?? "")) {
+    return { ok: false, reason: "unconfirmed_fable" };
   }
   const activeResets = [...weekly.values()].filter((value): value is number => value !== undefined);
   return { ok: true, reset: activeResets.length > 0 ? Math.min(...activeResets) : Infinity };
@@ -591,6 +594,8 @@ export type UsageAccountSelectionResult =
       readonly capPercent?: number;
       readonly liftsAtMs?: number;
       readonly hasStaleUsage?: true;
+      /** A candidate had plan room, but no matching Fable week to confirm access. */
+      readonly hasUnconfirmedFable?: true;
     }
   | {
       readonly kind: "selected";
@@ -636,6 +641,7 @@ export function selectUsageAccount(input: {
   let duplicateLogin = false;
   let capHit: { readonly capPercent: number; readonly liftsAtMs?: number } | undefined;
   let staleHit = false;
+  let unconfirmedFable = false;
 
   for (const account of accounts) {
     const id = account.instanceId;
@@ -679,6 +685,7 @@ export function selectUsageAccount(input: {
         }
       } else {
         staleHit = true;
+        if (verdict.reason === "unconfirmed_fable") unconfirmedFable = true;
       }
       continue;
     }
@@ -719,5 +726,6 @@ export function selectUsageAccount(input: {
     kind: "unavailable",
     reason: staleHit ? "usage_stale" : "unavailable",
     ...(staleHit ? { hasStaleUsage: true as const } : {}),
+    ...(unconfirmedFable ? { hasUnconfirmedFable: true as const } : {}),
   };
 }

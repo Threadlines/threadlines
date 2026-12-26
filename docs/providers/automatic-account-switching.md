@@ -26,10 +26,12 @@ For Claude Fable, a model listing alone doesn't show whether a subscription cove
 Before switching to another account or a backup for Fable, Threadlines looks for a fresh
 weekly Fable allowance with room. It doesn't count paid usage credits as plan allowance.
 
-After your message fails, you can pick the same model on another account that shares the
-chat's history and press **Retry**. Both Retry buttons use that account for this attempt,
+After your message fails in a single-agent chat without an active goal, you can pick the
+same model on another account that shares the chat's history and press **Retry**. Both
+Retry buttons use that account for this attempt,
 keeping the original message, attachments and model options. If the account reaches its cap
-or the chat can't switch safely, the retry stops. Ordinary sends still use the weekly reset order.
+or the chat can't switch safely, the retry stops. If another attempt fails or you reload
+before retrying, pick the account again. Ordinary sends still use the weekly reset order.
 
 ## Reserve part of an allowance
 
@@ -81,7 +83,8 @@ attached files. Older messages that don't fit are left out.
 - **Caps still hold.** A backup you also chose under **Switch accounts automatically** keeps
   its caps, and the account in its group that resets first is used.
 - **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
-  unless a reading says it is out.
+  unless a reading says it is out. Claude Fable is an exception. It needs a fresh weekly
+  Fable allowance with room before Threadlines can choose it as a backup.
 - **Nothing billed per use.** Accounts and models Threadlines knows are billed per use are never
   picked. That includes OpenCode Zen models with a price, and ones whose price it can't see, such
   as a model you typed in. A Meta account in Muse Code is skipped until Muse shows that it has a

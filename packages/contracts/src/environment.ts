@@ -504,6 +504,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * (`thread.message.picture.remove`). Older servers omit it and would refuse.
    */
   messagePictureRemoval: Schema.optionalKey(Schema.Boolean),
+  /** A retry can name an account. Older servers could silently ignore the pick. */
+  retryAccount: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

@@ -5279,7 +5279,7 @@ const make = Effect.gen(function* () {
       accounts: pool,
       providers,
       selection,
-      automaticDestination: binding.accountPick !== "send" && sourceId !== selection.instanceId,
+      automaticDestination: binding.accountPick === undefined && sourceId !== selection.instanceId,
       runtimeMode,
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,

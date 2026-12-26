@@ -8179,8 +8179,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
     Schema.Struct({
       sourceInstanceId: ProviderInstanceId,
       fingerprint: TrimmedNonEmptyString,
-      /** A change to the bound account can also be the user's own choice. */
-      accountPick: Schema.optionalKey(Schema.Literals(["send", "retry"])),
+      /** A change to the bound account can also be the user's choice or a return after reset. */
+      accountPick: Schema.optionalKey(Schema.Literals(["send", "retry", "return"])),
       /** The target is a listed backup, which starts from a recap instead of the history. */
       handoff: Schema.optionalKey(Schema.Literal(true)),
     }),

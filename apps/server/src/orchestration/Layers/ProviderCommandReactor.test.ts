@@ -4278,8 +4278,10 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
-    it("resumes the picked account even when the original resets sooner", async () => {
-      const harness = await enrolled([reading(primary), reading(alternate.instanceId, 25, 40)]);
+    /** Fail a typed message on the earlier-resetting account and retry the same message. */
+    async function failedTypedTurn(pool = accounts) {
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 40)];
+      const harness = await enrolled(providers, undefined, [], pool);
       const threadId = ThreadId.make("thread-1");
       await startTurn(harness, "retry this message", { composer: "typed" });
       await waitFor(() => harness.sendTurn.mock.calls.length === 1);
@@ -4300,19 +4302,89 @@ describe("ProviderCommandReactor", () => {
           createdAt: new Date().toISOString(),
         }),
       );
-      const failed = await projectedSession(harness);
+      const retryPicked = async (id = "retry-picked") => {
+        const lastErrorAt = (await projectedSession(harness))?.lastErrorAt;
+        if (!lastErrorAt) throw new Error("Expected a failed turn.");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.retry",
+            commandId: CommandId.make(id),
+            threadId,
+            retryAccount: { ...alternate, lastErrorAt },
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        await harness.drain();
+      };
+      return { harness, providers, retryPicked };
+    }
+
+    it.each([
+      { scenario: "the original resets sooner", pool: accounts },
+      { scenario: "automatic switching is off", pool: [] },
+    ])("resumes the picked account when $scenario", async ({ pool }) => {
+      const { harness, retryPicked } = await failedTypedTurn(pool);
       nextStart(harness, { resumed: true });
-      await Effect.runPromise(
-        harness.engine.dispatch({
-          type: "thread.turn.retry",
-          commandId: CommandId.make("retry-picked"),
-          threadId,
-          retryAccount: { ...alternate, lastErrorAt: failed!.lastErrorAt! },
-          createdAt: new Date().toISOString(),
-        }),
-      );
-      await harness.drain();
+
+      await retryPicked();
+
       expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("withholds a picked retry when the account reaches its cap during startup", async () => {
+      const { harness, providers, retryPicked } = await failedTypedTurn();
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = reading(alternate.instanceId, 90, 40);
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+
+      await retryPicked();
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    it("retries the same pick after its failed start leaves the original session", async () => {
+      const { harness, retryPicked } = await failedTypedTurn();
+      harness.startSession.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "thread.turn.start",
+            detail: "Could not start the picked account",
+          }),
+        ),
+      );
+      await retryPicked();
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(await projectedSession(harness)).toMatchObject({
+        providerInstanceId: primary,
+        lastError: expect.stringContaining("Could not start the picked account"),
+      });
+      nextStart(harness, { resumed: true });
+
+      await retryPicked("retry-picked-again");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(harness.startSession.mock.calls[2]?.[1]).toMatchObject({
         providerInstanceId: alternate.instanceId,
         resumePolicy: "required",
       });

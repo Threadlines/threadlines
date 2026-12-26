@@ -31,6 +31,8 @@ import {
 } from "@threadlines/shared/usageAccountSelection";
 import {
   listedBackup,
+  mayBill,
+  mayShareCap,
   selectUsageBackup,
   turnSinceSwitch,
   usageBackupReady,
@@ -81,7 +83,7 @@ export interface UsageRoute {
   readonly binding:
     | (ReturnType<typeof usageBinding> & {
         readonly handoff?: true;
-        readonly accountPick?: "send" | "retry";
+        readonly accountPick?: "send" | "retry" | "return";
       })
     | undefined;
   /** The pick a handoff to a backup leaves. */
@@ -609,8 +611,9 @@ export function checkRetryAccount(
   source: ProviderInstanceId,
   selection: ModelSelection,
   runtimeMode: OrchestrationThread["runtimeMode"],
-): ReturnType<typeof selectUsageAccount> {
+): ReturnType<typeof selectUsageAccount> | { kind: "unavailable"; reason: "billing" } {
   const target = snapshot.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (target && mayBill(target, selection.model)) return { kind: "unavailable", reason: "billing" };
   if (
     !target ||
     !sharedHistoryBetween(snapshot.providers, source, selection.instanceId) ||
@@ -618,7 +621,11 @@ export function checkRetryAccount(
   )
     return { kind: "unavailable", reason: "unavailable" };
   // An included account keeps its caps. A manual one needs no opt-in.
-  return selectUsageAccount({ ...snapshot, selection, runtimeMode, onlyCurrent: true });
+  const checked = selectUsageAccount({ ...snapshot, selection, runtimeMode, onlyCurrent: true });
+  if (checked.kind === "manual" && mayShareCap(target, snapshot.accounts, snapshot.providers)) {
+    return { kind: "unavailable", reason: "duplicate_login" };
+  }
+  return checked;
 }
 
 /** A different account picked after a failure may run the same message, never a recap. */
@@ -630,6 +637,10 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
 ): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
   const session = thread.session;
   const sent = sentAgentModel(thread, null);
+  // A failed launch can record the attempted pick before the new session ever binds.
+  // Resume the actual session, including when the user picks that same destination again.
+  const source = session?.providerInstanceId ?? sent.instanceId;
+  const move = unsentHandoff(thread);
   const selection = { ...sent, instanceId: pick.instanceId };
   const snapshot = yield* yield* UsageRouting;
   if (
@@ -642,12 +653,12 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
       thread.messages.find((entry) => entry.role === "user")?.id === message.id) ||
     thread.latestTurn?.providerInitiated ||
     sent.model !== pick.model ||
-    sent.instanceId === pick.instanceId ||
-    (session.providerInstanceId && session.providerInstanceId !== sent.instanceId) ||
-    unsentHandoff(thread) ||
+    (move && !move.wentElsewhere) ||
     busy(thread, session, undefined, plan) ||
     !snapshot ||
-    "blocked" in snapshot
+    "blocked" in snapshot ||
+    (source !== sent.instanceId &&
+      !sharedHistoryBetween(snapshot.providers, source, sent.instanceId))
   ) {
     return yield* new OrchestrationCommandInvariantError({
       commandType: "thread.turn.retry",
@@ -655,8 +666,14 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
         "Can't retry on that account. Check the failed turn, account limits and any pending work.",
     });
   }
-  const checked = checkRetryAccount(snapshot, sent.instanceId, selection, thread.runtimeMode);
+  const checked = checkRetryAccount(snapshot, source, selection, thread.runtimeMode);
   if (checked.kind === "unavailable") {
+    if (checked.reason === "billing") {
+      return yield* new OrchestrationCommandInvariantError({
+        commandType: "thread.turn.retry",
+        detail: "This account may bill per use. Choose a subscription account to retry.",
+      });
+    }
     const stale = checked.reason === "usage_stale" || checked.hasStaleUsage;
     if (stale && snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
     return yield* new OrchestrationCommandInvariantError({
@@ -668,9 +685,9 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
   }
   return {
     modelSelection: selection,
-    switched: true,
+    switched: source !== pick.instanceId,
     binding: {
-      ...usageBinding(snapshot.providers, sent.instanceId, pick.instanceId),
+      ...usageBinding(snapshot.providers, source, pick.instanceId),
       accountPick: "retry",
     },
   };
@@ -755,7 +772,10 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
     return {
       modelSelection: command.modelSelection,
       switched,
-      binding: usageBinding(providers, source, command.modelSelection.instanceId),
+      binding: {
+        ...usageBinding(providers, source, command.modelSelection.instanceId),
+        ...(!switched && source !== previous ? { accountPick: "return" as const } : {}),
+      },
       ...(fromRecap ? { fromRecap } : {}),
     };
   }
@@ -974,6 +994,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;
     }
+    if (selected.hasUnconfirmedFable) {
+      return yield* refuse(
+        "Couldn't confirm a weekly Fable allowance on another account. Check Usage or choose an account or model.",
+      );
+    }
     if (selected.reason === "usage_stale") {
       return yield* refuse(
         "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account.",
@@ -1068,6 +1093,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     }
     return yield* refuse(cannotSwitchYet);
   }
+  // A retry can repeat a direct pick or an automatic move that never finished starting.
+  // Only a direct pick may use a login without proof of included Fable usage.
+  const repeating = commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
+  const stamp = repeating ? steeringMessages(thread).at(-1)?.agentModels?.primary : undefined;
+  const direct = repeating
+    ? thread.modelSelection.instanceId === selection.instanceId &&
+      !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
+    : start?.composer !== undefined &&
+      !start.trigger &&
+      start.modelSelection?.instanceId === selection.instanceId;
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
     switched: true,
@@ -1077,7 +1112,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         changedBinding ? bound : selection.instanceId,
         selected.instanceId,
       ),
-      ...(start && !start.trigger && start.modelSelection?.instanceId === selected.instanceId
+      ...(direct && selected.instanceId === selection.instanceId
         ? { accountPick: "send" as const }
         : {}),
     },

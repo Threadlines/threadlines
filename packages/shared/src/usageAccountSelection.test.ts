@@ -205,6 +205,60 @@ describe("selectUsageAccount", () => {
     expect(exhausted).toBe(false);
   });
 
+  it("reports missing Fable usage when the current Fable week is spent", () => {
+    const current = makeProvider("a", { scoped: [{ ...window(100, 12), scopeLabel: "Fable" }] });
+
+    const selected = selectUsageAccount({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+      providers: [current, makeProvider("b")],
+      selection: SELECTION,
+      runtimeMode: "full-access",
+    });
+
+    expect(selected).toEqual({
+      kind: "unavailable",
+      reason: "usage_stale",
+      hasStaleUsage: true,
+      hasUnconfirmedFable: true,
+    });
+  });
+
+  it("keeps a configured cap ahead of a peer's missing Fable week", () => {
+    const selected = selectUsageAccount({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a"), capPercent: 80 }, { instanceId: id("b") }],
+      providers: [makeProvider("a", { weeklyUsed: 90 }), makeProvider("b")],
+      selection: SELECTION,
+      runtimeMode: "full-access",
+    });
+
+    expect(selected).toEqual({
+      kind: "unavailable",
+      reason: "cap_reached",
+      capPercent: 80,
+      liftsAtMs: NOW_MS + 43 * HOUR,
+      hasStaleUsage: true,
+    });
+  });
+
+  it("still switches Opus on plan usage alone", () => {
+    const opus = { ...DEFAULT_MODEL, slug: "claude-opus-5", name: "Claude Opus 5" };
+
+    const selected = selectUsageAccount({
+      nowMs: NOW_MS,
+      accounts: [{ instanceId: id("a") }, { instanceId: id("b") }],
+      providers: [
+        makeProvider("a", { models: [opus] }),
+        makeProvider("b", { models: [opus], weeklyResetHours: 12 }),
+      ],
+      selection: { ...SELECTION, model: opus.slug },
+      runtimeMode: "full-access",
+    });
+
+    expect(selected).toEqual({ kind: "selected", instanceId: id("b") });
+  });
+
   it("leaves off-pool selections manual and picks the earliest weekly reset among compatible accounts", () => {
     const a = makeProvider("a", { weeklyUsed: 10, weeklyResetHours: 140 });
     const b = makeProvider("b", {

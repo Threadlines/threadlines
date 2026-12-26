@@ -87,7 +87,7 @@ function hasIdentity({ auth }: ServerProvider): boolean {
 }
 
 /** A second entry for an included login must not get around its cap, even when one can't be read. */
-function mayShareCap(
+export function mayShareCap(
   target: ServerProvider,
   accounts: readonly UsageSwitchAccount[],
   providers: readonly ServerProvider[],
@@ -135,7 +135,7 @@ function takesNoPictures({ models }: ServerProvider, model: string): boolean {
 }
 
 /** Whether a move to this login and model could cost the user more than their plans do. */
-function mayBill(provider: ServerProvider, model: string): boolean {
+export function mayBill(provider: ServerProvider, model: string): boolean {
   return billedPerUse(provider) || planUnknown(provider) || modelBilledPerUse(provider, model);
 }
 

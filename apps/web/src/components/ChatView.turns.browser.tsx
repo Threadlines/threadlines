@@ -7,6 +7,7 @@ import {
   OutsideAgentConnectionId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   ThreadParticipantId,
   type TurnId,
 } from "@threadlines/contracts";
@@ -35,6 +36,7 @@ import {
   PHONE_VIEWPORT,
   isoAt,
   createSnapshotForTargetUser,
+  createAssistantMessage,
   createUserMessage,
   createSnapshotWithLongProposedPlan,
   createSnapshotWithPendingUserInput,
@@ -55,6 +57,7 @@ import {
   mountChatView,
   registerChatViewSuiteHooks,
   sendShellThreadUpsert,
+  threadRefFor,
   withPrimaryCapabilities,
 } from "./ChatView.browser-harness";
 
@@ -1379,6 +1382,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   /** Two accounts share history, with neither enrolled for automatic switching. */
   function mountFailedTurnWithTwoAccounts(
     overrides: Partial<TestFixture["snapshot"]["threads"][number]> = {},
+    supportsRetryAccount = true,
   ) {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-retry"),
@@ -1387,8 +1391,10 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     });
     return mountChatView({
       viewport: DEFAULT_VIEWPORT,
+      initialPath: `/${THREAD_REF.environmentId}/${overrides.id ?? THREAD_ID}`,
       configureFixture(next) {
         withEffortModel(next);
+        if (supportsRetryAccount) withPrimaryCapabilities(next, { retryAccount: true });
         const account = {
           ...next.serverConfig.providers[0]!,
           continuation: { groupKey: "shared" },
@@ -1406,12 +1412,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         ...base,
         threads: base.threads.map((thread) => ({
           ...thread,
-          ...overrides,
           session: {
             ...thread.session!,
             lastError: "Can't reach the API server (ENOTFOUND)",
             lastErrorAt: NOW_ISO,
           },
+          ...overrides,
         })),
       },
     });
@@ -1440,6 +1446,87 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
             retryAccount: { ...alternate, lastErrorAt: NOW_ISO },
           });
         });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("does not send a picked retry to an older server that could ignore the account", async () => {
+    const mounted = await mountFailedTurnWithTwoAccounts({}, false);
+    try {
+      await pickTeamAccount();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await expect.element(page.getByText(/Update Threadlines .* to retry/)).toBeVisible();
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["running", "completed"] as const)(
+    "keeps the picked account when reopening a %s retry",
+    async (state) => {
+      const original = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5");
+      const answer = createAssistantMessage({
+        id: MessageId.make("retry-answer"),
+        text: "Checked the changes.",
+        offsetSeconds: 2,
+      });
+      const turnId = "picked-retry" as TurnId;
+      // The switch tracker remembers previously opened threads across mounts.
+      const threadId = ThreadId.make(`reopen-retry-${state}`);
+      const ref = threadRefFor(threadId);
+      useComposerDraftStore.getState().setModelSelection(ref, alternate);
+      const mounted = await mountFailedTurnWithTwoAccounts({
+        id: threadId,
+        modelSelection: alternate,
+        session: {
+          threadId,
+          status: state === "running" ? "running" : "ready",
+          providerName: "codex",
+          providerInstanceId: alternate.instanceId,
+          runtimeMode: "full-access",
+          activeTurnId: state === "running" ? turnId : null,
+          lastError: null,
+          updatedAt: NOW_ISO,
+        },
+        latestTurn: {
+          turnId,
+          state,
+          requestedAt: isoAt(1),
+          startedAt: isoAt(1),
+          completedAt: state === "running" ? null : isoAt(3),
+          assistantMessageId: state === "running" ? null : answer.id,
+        },
+        messages: [
+          {
+            ...createUserMessage({ id: MessageId.make("routed"), text: "Check", offsetSeconds: 0 }),
+            agentModels: {
+              primary: {
+                modelSelection: original,
+                nameIndex: 1,
+                automaticSwitchFrom: alternate.instanceId,
+              },
+            },
+          },
+          ...(state === "running"
+            ? []
+            : [
+                {
+                  ...answer,
+                  turnId,
+                  agentModels: { primary: { modelSelection: alternate, nameIndex: 1 } },
+                },
+              ]),
+        ],
+      });
+      try {
+        await expect.element(page.getByText("Check", { exact: true })).toBeVisible();
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          alternate.instanceId,
+        );
       } finally {
         await mounted.cleanup();
       }
@@ -1494,7 +1581,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   it("keeps default retry routing when the other account was already in the draft", async () => {
     useComposerDraftStore.getState().setModelSelection(THREAD_REF, alternate);
-    const mounted = await mountFailedTurnWithTwoAccounts();
+    const mounted = await mountFailedTurnWithTwoAccounts({}, false);
     try {
       await page.getByRole("button", { name: "Retry last message" }).click();
 
