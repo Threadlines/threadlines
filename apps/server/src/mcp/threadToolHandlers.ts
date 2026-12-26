@@ -231,6 +231,10 @@ export interface ThreadToolComputer {
 export interface ThreadToolLinks {
   /** Linked computers, their descriptions refreshed when stale (five minutes). */
   readonly computers: Effect.Effect<ReadonlyArray<ThreadToolComputer>>;
+  /** Look up a remote child's computer without contacting other links. */
+  readonly computer: (
+    environmentId: EnvironmentId,
+  ) => Effect.Effect<ThreadToolComputer | undefined>;
   /** A computer's description, fresh enough to start on; why not, when it can't be had. */
   readonly describe: (
     environmentId: EnvironmentId,
@@ -2368,8 +2372,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           detail: `Keep the message under ${THREAD_PROMPT_CHAR_LIMIT.toLocaleString("en-US")} characters.`,
         };
       }
-      const computers = deps.links === undefined ? [] : yield* deps.links.computers;
-      const computer = computers.find((entry) => entry.environmentId === child.environmentId);
+      const computer =
+        deps.links === undefined ? undefined : yield* deps.links.computer(child.environmentId);
       if (computer === undefined) {
         return {
           outcome: "refused",

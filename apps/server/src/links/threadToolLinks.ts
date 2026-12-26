@@ -12,7 +12,11 @@ import type { ThreadToolComputer, ThreadToolLinks } from "../mcp/threadToolHandl
 import { resolveProjectPlace } from "../project/projectPlace.ts";
 import type { RepositoryIdentityResolverShape } from "../project/Services/RepositoryIdentityResolver.ts";
 import type { ComputerLinkClientShape } from "./ComputerLinkClient.ts";
-import { type ComputerLinkRepositoryShape, isUsableLink } from "./ComputerLinkRepository.ts";
+import {
+  type ComputerLinkRepositoryShape,
+  type ComputerLinkRow,
+  isUsableLink,
+} from "./ComputerLinkRepository.ts";
 
 /**
  * A read of one message (`messageId`) as the linked computer answered it, or
@@ -56,28 +60,33 @@ export function makeThreadToolLinks(input: {
     client
       .describe(environmentId)
       .pipe(Effect.catch((error) => Effect.succeed({ unavailable: error.message })));
+  const describeComputer = (row: ComputerLinkRow) =>
+    client.describe(row.remoteEnvironmentId).pipe(
+      Effect.timeout(DESCRIBE_WAIT),
+      Effect.option,
+      Effect.map((described): ThreadToolComputer => ({
+        environmentId: row.remoteEnvironmentId,
+        label: Option.isSome(described) ? described.value.label : row.remoteLabel,
+        deviceId: row.deviceId,
+        reachable: Option.isSome(described),
+        descriptor: Option.isSome(described)
+          ? described.value
+          : client.cachedDescribe(row.remoteEnvironmentId),
+      })),
+    );
+  const rows = repo.list.pipe(Effect.orElseSucceed(() => []));
   return {
-    computers: Effect.gen(function* () {
-      const rows = yield* repo.list.pipe(Effect.orElseSucceed(() => []));
-      return yield* Effect.forEach(
-        rows.filter(isUsableLink),
-        (row) =>
-          client.describe(row.remoteEnvironmentId).pipe(
-            Effect.timeout(DESCRIBE_WAIT),
-            Effect.option,
-            Effect.map((described): ThreadToolComputer => ({
-              environmentId: row.remoteEnvironmentId,
-              label: Option.isSome(described) ? described.value.label : row.remoteLabel,
-              deviceId: row.deviceId,
-              reachable: Option.isSome(described),
-              descriptor: Option.isSome(described)
-                ? described.value
-                : client.cachedDescribe(row.remoteEnvironmentId),
-            })),
-          ),
-        { concurrency: "unbounded" },
-      );
-    }),
+    computers: Effect.flatMap(rows, (all) =>
+      Effect.forEach(all.filter(isUsableLink), describeComputer, { concurrency: "unbounded" }),
+    ),
+    computer: (environmentId) =>
+      Effect.gen(function* () {
+        // A child already has an id. Keep the same first usable link as the full list.
+        const row = (yield* rows).find(
+          (entry) => entry.remoteEnvironmentId === environmentId && isUsableLink(entry),
+        );
+        return row === undefined ? undefined : yield* describeComputer(row);
+      }),
     describe,
     read: (environmentId: EnvironmentId, request) =>
       client

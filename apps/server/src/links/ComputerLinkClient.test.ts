@@ -225,7 +225,7 @@ describe("ComputerLinkClient offline and closed connections", () => {
             relayOrigin: relay.origin,
             hostId: "host-offline",
           });
-          yield* harness.addLink({
+          const link = yield* harness.addLink({
             linkId: "link-online",
             environmentId: onlineEnv,
             label: "Online PC",
@@ -272,10 +272,29 @@ describe("ComputerLinkClient offline and closed connections", () => {
             repo: harness.repo,
             identities: stubIdentities,
           });
+          const before = relay.dialsByHost.get("host-offline");
+          const online = yield* links.computer(onlineEnv);
+          assert.equal(online?.deviceId, "device-link-online");
+          assert.equal(relay.dialsByHost.get("host-offline"), before);
+
           const computers = yield* links.computers;
           const byId = new Map(computers.map((entry) => [entry.environmentId, entry]));
           assert.equal(byId.get(onlineEnv)?.reachable, true);
           assert.equal(byId.get(offlineEnv)?.reachable, false);
+          assert.deepEqual(online, byId.get(onlineEnv));
+          // A second link can survive a failed cleanup during relinking.
+          const newer = ComputerLinkId.make("newer");
+          yield* harness.repo.insert({
+            ...link,
+            linkId: newer,
+            deviceId: "new-device",
+            createdAt: "2026-12-13T10:00:00.000Z",
+          });
+          assert.deepEqual(yield* links.computer(onlineEnv), online);
+          yield* harness.repo.update({ linkId: link.linkId, state: "revoked" });
+          assert.equal((yield* links.computer(onlineEnv))?.deviceId, "new-device");
+          yield* harness.repo.update({ linkId: newer, state: "unlinking" });
+          assert.isUndefined(yield* links.computer(onlineEnv));
         }),
       ),
   );
