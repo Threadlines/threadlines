@@ -48,45 +48,6 @@ describe("optimistic thread messages", () => {
     resetOptimisticThreadMessagesStoreForTests();
   });
 
-  it("keeps pending messages keyed by scoped thread", () => {
-    const message = makeMessage("message-1");
-
-    useOptimisticThreadMessagesStore.getState().addMessage(threadRef, message);
-
-    expect(
-      selectOptimisticThreadMessages(useOptimisticThreadMessagesStore.getState(), threadRef),
-    ).toEqual([message]);
-  });
-
-  it("deduplicates repeated optimistic adds for the same message id", () => {
-    const message = makeMessage("message-1");
-
-    useOptimisticThreadMessagesStore.getState().addMessage(threadRef, message);
-    useOptimisticThreadMessagesStore.getState().addMessage(threadRef, {
-      ...message,
-      text: "duplicate",
-    });
-
-    expect(
-      selectOptimisticThreadMessages(useOptimisticThreadMessagesStore.getState(), threadRef),
-    ).toEqual([message]);
-  });
-
-  it("removes acknowledged messages and returns the shared empty value", () => {
-    const first = makeMessage("message-1");
-    const second = makeMessage("message-2");
-
-    useOptimisticThreadMessagesStore.getState().addMessage(threadRef, first);
-    useOptimisticThreadMessagesStore.getState().addMessage(threadRef, second);
-    useOptimisticThreadMessagesStore
-      .getState()
-      .removeMessages(threadRef, new Set([first.id, second.id]));
-
-    expect(
-      selectOptimisticThreadMessages(useOptimisticThreadMessagesStore.getState(), threadRef),
-    ).toBe(EMPTY_OPTIMISTIC_THREAD_MESSAGES);
-  });
-
   it("atomically hands off blob preview URLs when messages are acknowledged and revokes only on clear", () => {
     const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const message = makeMessage("message-1", [

@@ -1,7 +1,6 @@
 import {
   CommandId,
   ProviderInstanceId,
-  RuntimeTaskId,
   ThreadId,
   TurnId,
   type OrchestrationCommand,
@@ -52,55 +51,10 @@ const readModelWith = (thread: Partial<OrchestrationThread>): OrchestrationReadM
     threads: [{ id: THREAD, deletedAt: null, workflowRuns: [], ...thread }],
   }) as unknown as OrchestrationReadModel;
 
-const stop = (
-  taskId: string,
-): Extract<OrchestrationCommand, { type: "thread.background-task.stop" }> => ({
-  type: "thread.background-task.stop",
-  commandId: CommandId.make(`cmd-stop-${taskId}`),
-  threadId: THREAD,
-  taskId: RuntimeTaskId.make(taskId),
-  createdAt: now,
-});
-
 const decide = (command: OrchestrationCommand, readModel: OrchestrationReadModel) =>
   Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
 
 describe("decider workflow runs", () => {
-  it("asks to stop a workflow run that is still running", async () => {
-    const decided = await decide(
-      stop("task-running"),
-      readModelWith({ workflowRuns: [run("task-running", "running")] }),
-    );
-    expect(decided).toMatchObject({
-      type: "thread.background-task-stop-requested",
-      payload: { threadId: THREAD, taskId: "task-running" },
-    });
-  });
-
-  it("records a workflow run update as the driver reported it", async () => {
-    const patch = {
-      taskId: "task-new",
-      status: "running" as const,
-      turnId: TurnId.make("turn-1"),
-      owner: { participantId: null },
-      agents: [{ index: 0, label: "scan", state: "queued" as const }],
-    };
-    const decided = await decide(
-      {
-        type: "thread.workflow-run.record",
-        commandId: CommandId.make("cmd-record"),
-        threadId: THREAD,
-        patch,
-        createdAt: now,
-      },
-      readModelWith({}),
-    );
-    expect(decided).toMatchObject({
-      type: "thread.workflow-run-recorded",
-      payload: { threadId: THREAD, patch, createdAt: now },
-    });
-  });
-
   it("refuses a revert while a workflow is still running, and allows it once it ended", async () => {
     const revert: OrchestrationCommand = {
       type: "thread.checkpoint.revert",

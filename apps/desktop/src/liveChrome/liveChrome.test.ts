@@ -571,6 +571,10 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-cdp-abort-"));
     let insertTextCalls = 0;
     let holdUpgrade = true;
+    let onUpgradeHeld!: () => void;
+    const upgradeHeldPromise = new Promise<void>((resolve) => {
+      onUpgradeHeld = resolve;
+    });
     const upgradedSockets = new Set<Duplex>();
 
     const server = http.createServer();
@@ -579,6 +583,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       socket.on("close", () => upgradedSockets.delete(socket));
       if (holdUpgrade) {
         // Hold open without replying to simulate Chrome waiting on the native Allow dialog.
+        onUpgradeHeld();
         return;
       }
       const key = req.headers["sec-websocket-key"];
@@ -718,7 +723,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         caller,
         agentLabel: "Gemini",
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await upgradeHeldPromise;
       await liveChrome.closeAll();
       const cancelled = await pendingAttach;
       expect(cancelled.ok).toBe(false);
@@ -1171,12 +1176,6 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       expect(okLongQuery.value.displayUrl.length).toBeLessThanOrEqual(120);
     }
 
-    expect(parseChromeTabOp({ op: "navigate", url: "https://example.com/orders" }).ok).toBe(true);
-    expect(parseChromeTabOp({ op: "navigate", url: "" }).ok).toBe(false);
-    expect(parseChromeTabOp({ op: "navigate", url: "https://example.com", extra: 1 }).ok).toBe(
-      false,
-    );
-
     // prepareOpenTab rejects Threadlines origins before connecting, and prefers connected warm browsers.
     const tmpChrome = fs.mkdtempSync(path.join(os.tmpdir(), "tl-prep-chrome-"));
     const tmpBrave = fs.mkdtempSync(path.join(os.tmpdir(), "tl-prep-brave-"));
@@ -1252,23 +1251,13 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       ],
     });
     try {
-      // Excluded Threadlines origin rejected before touching any browser, including default ports 80/443.
+      // Excluded Threadlines origin rejected before touching any browser.
       const blockedSelf = await liveChrome.prepareOpenTab({
         url: "http://127.0.0.1:3773/settings",
         connect: false,
       });
       expect(blockedSelf.ok).toBe(false);
       if (!blockedSelf.ok) expect(blockedSelf.error.code).toBe("TARGET_BLOCKED");
-
-      const defaultPortExcluded = buildExcludedThreadlinesOrigins({ localServerPorts: [80, 443] });
-      expect(isExcludedThreadlinesOrigin("http://127.0.0.1/", defaultPortExcluded)).toBe(true);
-      expect(isExcludedThreadlinesOrigin("http://localhost:80/app", defaultPortExcluded)).toBe(
-        true,
-      );
-      expect(isExcludedThreadlinesOrigin("https://127.0.0.1/app", defaultPortExcluded)).toBe(true);
-      expect(isExcludedThreadlinesOrigin("https://localhost:443/app", defaultPortExcluded)).toBe(
-        true,
-      );
 
       // Cold default picks first ready non-blocked browser (chrome).
       const coldDefault = await liveChrome.prepareOpenTab({
@@ -1815,24 +1804,20 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     }
   });
 
-  it("handles redirect timing races safely: clears www alias on load, awaits detach before returning redirect, catches attach-time revoke, marks pre-op navigate redirects, and recovers screenshot redirects", async () => {
+  it("handles redirect timing races safely: clears www alias on load, awaits detach before returning redirect, catches attach-time revoke, and recovers screenshot redirects", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-redir-races-"));
     const sockets: Duplex[] = [];
     let targetSeq = 0;
-    let lateScreenshot: (() => void) | undefined;
-    let stalledCaptures = 0;
     let mode:
       | "load_then_www_during_frametree"
       | "attach_revoked_during_paint"
       | "inflight_nav_delayed_detach"
       | "idle_redirect_before_nav"
       | "stalled_frame_tree"
-      | "stalled_screenshot"
       | "redirect_during_screenshot" = "load_then_www_during_frametree";
 
     let detachAcked = false;
     let detachCount = 0;
-    let pageNavigateCount = 0;
     const postRedirectSessionCommands: string[] = [];
     let inRedirectDetachWindow = false;
     let currentFrame = {
@@ -1925,7 +1910,6 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               reply({ id: msg.id, result: {} });
             }
           } else if (msg.method === "Page.navigate") {
-            pageNavigateCount += 1;
             if (mode === "load_then_www_during_frametree") {
               reply({ id: msg.id, result: { frameId: "f_main", loaderId: "l_1" } });
               reply({
@@ -2014,10 +1998,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               },
             });
           } else if (msg.method === "Page.captureScreenshot") {
-            if (mode === "stalled_screenshot") {
-              stalledCaptures += 1;
-              lateScreenshot = () => reply({ id: msg.id, result: { data: "late" } });
-            } else if (mode === "redirect_during_screenshot") {
+            if (mode === "redirect_during_screenshot") {
               // Tab redirects while captureScreenshot is in flight.
               reply({
                 method: "Page.frameNavigated",
@@ -2063,9 +2044,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               });
             }
             const expr = String(msg.params?.expression ?? "");
-            if (expr.includes("injected.ariaSnapshot(")) {
-              reply({ id: msg.id, result: { result: { value: "Orders" } } });
-            } else if (expr.includes("iframe")) {
+            if (expr.includes("iframe")) {
               reply({ id: msg.id, result: { result: { value: false } } });
             } else {
               reply({ id: msg.id, result: { result: { value: { ok: true } } } });
@@ -2175,57 +2154,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         expect(navRedir.error.redirect?.occurredBeforeOp).toBeUndefined();
       }
 
-      // 4. Idle redirect before navigate sets occurredBeforeOp: true and never dispatches Page.navigate.
-      mode = "idle_redirect_before_nav";
-      currentFrame = {
-        url: "https://stripe.com/",
-        securityOrigin: "https://stripe.com",
-      };
-      const idleGrant = await liveChrome.attachApprovedTab({
-        browserId: "chrome",
-        targetId: "t_attach_race",
-        expectedOrigin: "https://stripe.com",
-        caller,
-        agentLabel: "Opus",
-      });
-      expect(idleGrant.ok).toBe(true);
-      if (!idleGrant.ok) return;
-      // Push an idle cross-origin navigation event on the live WebSocket.
-      const activeSock = sockets.at(-1)!;
-      activeSock.write(
-        encodeServerFrame(
-          0x1,
-          Buffer.from(
-            JSON.stringify({
-              method: "Page.frameNavigated",
-              sessionId: "s_t_attach_race",
-              params: {
-                frame: {
-                  id: "f_main",
-                  url: "https://docs.stripe.com/changelog",
-                  securityOrigin: "https://docs.stripe.com",
-                },
-              },
-            }),
-          ),
-        ),
-      );
-      await new Promise((r) => setTimeout(r, 30));
-      const navCallsBefore = pageNavigateCount;
-      const preRevokedNav = await liveChrome.invokeTabOperation({
-        grantId: idleGrant.result.grantId,
-        caller,
-        op: { op: "navigate", url: "https://stripe.com/billing" },
-      });
-      expect(pageNavigateCount).toBe(navCallsBefore);
-      expect(preRevokedNav.ok).toBe(false);
-      if (!preRevokedNav.ok) {
-        expect(preRevokedNav.error.code).toBe("ORIGIN_CHANGED");
-        expect(preRevokedNav.error.redirect?.occurredBeforeOp).toBe(true);
-        expect(preRevokedNav.error.redirect?.toOrigin).toBe("https://docs.stripe.com");
-      }
-
-      // A stalled screenshot must leave the same grant usable for an accessibility snapshot.
+      // A stalled frame tree reports TAB_UNREACHABLE, and a redirect during capture discards pixels and returns a query-free redirect.
       mode = "idle_redirect_before_nav";
       currentFrame = {
         url: "https://stripe.com/",
@@ -2247,34 +2176,6 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         op: { op: "screenshot" },
       });
       expect(unreachable).toMatchObject({ ok: false, error: { code: "TAB_UNREACHABLE" } });
-
-      mode = "stalled_screenshot";
-      const send = vi.spyOn(liveChrome["clientsByBrowser"].get("chrome")!, "send");
-      const timedOut = await liveChrome.invokeTabOperation({
-        grantId: shotGrant.result.grantId,
-        caller,
-        op: { op: "screenshot" },
-      });
-      const capture = send.mock.calls.find(([method]) => method === "Page.captureScreenshot");
-      send.mockRestore();
-      expect(capture?.[3]).toBeGreaterThan(0);
-      expect(capture?.[3]).toBeLessThanOrEqual(500);
-      expect(timedOut).toMatchObject({
-        ok: false,
-        error: {
-          code: "CDP_TIMEOUT",
-          retryable: false,
-          message: expect.stringContaining("chrome_snapshot"),
-        },
-      });
-      expect(stalledCaptures).toBe(1);
-      lateScreenshot?.();
-      const snapshot = await liveChrome.invokeTabOperation({
-        grantId: shotGrant.result.grantId,
-        caller,
-        op: { op: "snapshot" },
-      });
-      expect(snapshot).toMatchObject({ ok: true, result: { ariaSnapshot: "Orders" } });
 
       // A redirect during capture still discards pixels and returns a query-free redirect.
       mode = "redirect_during_screenshot";

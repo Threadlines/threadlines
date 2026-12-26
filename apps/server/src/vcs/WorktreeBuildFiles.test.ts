@@ -199,6 +199,8 @@ async function makeFixture(options: FixtureOptions = {}) {
     beforeMove?: () => Promise<unknown>;
     /** What programs were started with. */
     commands?: ReadonlyArray<string> | null;
+    /** Runs when WorktreeBuildFiles enters withWorktreeMutationPermit. */
+    onPermitRequest?: (cwd: string) => void;
   } = {};
   const discarded: string[] = [];
   const sessions: Array<{ status: string; cwd: string }> = [];
@@ -226,11 +228,26 @@ async function makeFixture(options: FixtureOptions = {}) {
         );
       }),
   } as unknown as ProjectionSnapshotQueryShape);
-  const driver = GitVcsDriver.layer.pipe(
+  const baseDriver = GitVcsDriver.layer.pipe(
     Layer.provideMerge(config),
     Layer.provideMerge(settingsLayer),
     Layer.provideMerge(NodeServices.layer),
   );
+  const driver = Layer.effect(
+    GitVcsDriver.GitVcsDriver,
+    Effect.map(GitVcsDriver.GitVcsDriver, (git) =>
+      git.withWorktreeMutationPermit
+        ? {
+            ...git,
+            withWorktreeMutationPermit: (<A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+              Effect.suspend(() => {
+                hooks.onPermitRequest?.(cwd);
+                return git.withWorktreeMutationPermit!(cwd, effect);
+              })) as typeof git.withWorktreeMutationPermit,
+          }
+        : git,
+    ),
+  ).pipe(Layer.provideMerge(baseDriver));
   const quiet = {
     readUserProcessCwds: async () => {
       hooks.whileClosed?.();
@@ -697,11 +714,17 @@ describe("starting work while a worktree is cleared", () => {
           }),
         ),
       );
+      let enteredPermit!: () => void;
+      const waitingForPermit = new Promise<void>((resolve) => (enteredPermit = resolve));
+      f.hooks.onPermitRequest = () => enteredPermit();
       await holding;
       const clear = f.clear(target);
-      // Every check has passed by now.
-      await wait(1_500);
-      for (const file of written) await NodeFs.writeFile(NodePath.join(target, file), "changed");
+      await waitingForPermit;
+      if (permitWaitMs) {
+        await wait(permitWaitMs + 150);
+      } else {
+        for (const file of written) await NodeFs.writeFile(NodePath.join(target, file), "changed");
+      }
       release();
       await permit;
       expect(await clear).toMatchObject({ status: "skipped", reason });
@@ -1346,10 +1369,17 @@ describe("a project's own checkout", () => {
           }),
         ),
       );
+      let enteredPermit!: () => void;
+      const waitingForPermit = new Promise<void>((resolve) => (enteredPermit = resolve));
+      f.hooks.onPermitRequest = () => enteredPermit();
       await holding;
       const clear = f.clearProject(f.repo);
-      await wait(1_500);
-      if (written) await NodeFs.writeFile(NodePath.join(f.repo, written), "");
+      await waitingForPermit;
+      if (permitWaitMs) {
+        await wait(permitWaitMs + 150);
+      } else if (written) {
+        await NodeFs.writeFile(NodePath.join(f.repo, written), "");
+      }
       release();
       await permit;
       expect(await clear).toMatchObject({ status: "skipped", reason });

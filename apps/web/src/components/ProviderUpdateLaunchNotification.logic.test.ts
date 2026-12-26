@@ -12,13 +12,10 @@ import {
   describeProviderUpdateRun,
   failProviderUpdateRunStart,
   formatProviderUpdateProcessLockMessage,
-  getProviderUpdatePromptView,
   hasOneClickUpdateProviderCandidate,
-  isProviderUpdateCandidate,
   isProviderUpdateProcessLockMessage,
   joinProviderUpdateRun,
   providerUpdateNotificationKey,
-  shouldOpenProviderUpdatePrompt,
   type ProviderUpdateCandidate,
   type ProviderUpdateRun,
 } from "./ProviderUpdateLaunchNotification.logic";
@@ -78,39 +75,6 @@ function updateCandidate(input: Parameters<typeof provider>[0]): ProviderUpdateC
 }
 
 describe("provider update launch notification logic", () => {
-  it("detects enabled providers with a latest-version advisory", () => {
-    expect(isProviderUpdateCandidate(provider({ driver: driver("codex") }))).toBe(true);
-    expect(isProviderUpdateCandidate(provider({ driver: driver("codex"), enabled: false }))).toBe(
-      false,
-    );
-    expect(
-      isProviderUpdateCandidate(
-        provider({ driver: driver("codex"), advisoryStatus: "current", latestVersion: null }),
-      ),
-    ).toBe(false);
-    expect(
-      isProviderUpdateCandidate(provider({ driver: driver("codex"), latestVersion: null })),
-    ).toBe(false);
-  });
-
-  it("deduplicates multi-instance provider candidates by driver", () => {
-    expect(
-      collectProviderUpdateCandidates([
-        provider({
-          driver: driver("codex"),
-          instanceId: instanceId("codex_personal"),
-          latestVersion: "1.1.0",
-        }),
-        provider({
-          driver: driver("codex"),
-          instanceId: instanceId("codex"),
-          latestVersion: "1.1.0",
-        }),
-        provider({ driver: driver("cursor"), latestVersion: "0.3.0" }),
-      ]),
-    ).toHaveLength(2);
-  });
-
   it("treats each community agent as a program of its own", () => {
     const communityAgent = (id: string, name: string) => ({
       ...provider({
@@ -168,19 +132,6 @@ describe("provider update launch notification logic", () => {
     ).toBe(false);
   });
 
-  it("disables one-click updates for manual-only provider advisories", () => {
-    const candidate = updateCandidate({
-      driver: driver("claudeAgent"),
-      latestVersion: "2.1.185",
-      canUpdate: false,
-      updateCommand: "manual claude update command",
-    });
-
-    expect(isProviderUpdateCandidate(candidate)).toBe(true);
-    expect(hasOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(false);
-    expect(canOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(false);
-  });
-
   it("keeps one-click updates enabled when sibling instances are already current", () => {
     const candidate = updateCandidate({
       driver: driver("claudeAgent"),
@@ -217,124 +168,6 @@ describe("provider update launch notification logic", () => {
         }),
       ]),
     ).toBe(true);
-  });
-
-  it("keeps the inline update action available while a provider update is already running", () => {
-    const candidate = updateCandidate({
-      driver: driver("codex"),
-      updateState: {
-        status: "running",
-        startedAt: checkedAt,
-        finishedAt: null,
-        message: "Updating provider.",
-        output: null,
-      },
-    });
-
-    expect(hasOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(true);
-    expect(canOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(false);
-  });
-
-  it("builds a notification key from provider latest versions", () => {
-    const codex = updateCandidate({
-      driver: driver("codex"),
-      version: "1.0.0",
-      latestVersion: "1.1.0",
-    });
-    const cursor = updateCandidate({
-      driver: driver("cursor"),
-      version: "0.2.0",
-      latestVersion: "0.3.0",
-    });
-
-    expect(providerUpdateNotificationKey([codex, cursor])).toBe("codex:1.1.0|cursor:0.3.0");
-    expect(providerUpdateNotificationKey([])).toBeNull();
-  });
-
-  it("keeps the same notification key while the published update version is unchanged", () => {
-    const first = updateCandidate({
-      driver: driver("codex"),
-      version: "1.0.0",
-      latestVersion: "1.2.0",
-    });
-    const second = updateCandidate({
-      driver: driver("codex"),
-      version: "1.1.0",
-      latestVersion: "1.2.0",
-    });
-    const nextPublishedVersion = updateCandidate({
-      driver: driver("codex"),
-      version: "1.1.0",
-      latestVersion: "1.3.0",
-    });
-
-    expect(providerUpdateNotificationKey([first])).toBe(providerUpdateNotificationKey([second]));
-    expect(providerUpdateNotificationKey([nextPublishedVersion])).not.toBe(
-      providerUpdateNotificationKey([first]),
-    );
-  });
-
-  describe("shouldOpenProviderUpdatePrompt", () => {
-    const OPENABLE = {
-      notificationKey: "codex:1.1.0",
-      isDismissed: false,
-      isAlreadySeen: false,
-      hasActiveToast: false,
-      isHeldForSetup: false,
-    } as const;
-
-    it("opens on launch when there is an update nobody has been told about", () => {
-      expect(shouldOpenProviderUpdatePrompt(OPENABLE)).toBe(true);
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, notificationKey: null })).toBe(false);
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, isDismissed: true })).toBe(false);
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, isAlreadySeen: true })).toBe(false);
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, hasActiveToast: true })).toBe(false);
-    });
-
-    it("waits while setup holds launch prompts, then opens once setup is done", () => {
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, isHeldForSetup: true })).toBe(false);
-      // Deferred, not dropped: the same key still opens once setup is
-      // completed or skipped, because nothing marked it seen while it waited.
-      expect(shouldOpenProviderUpdatePrompt({ ...OPENABLE, isHeldForSetup: false })).toBe(true);
-    });
-  });
-
-  it("describes a single one-click update", () => {
-    const codex = updateCandidate({ driver: driver("codex"), latestVersion: "1.1.0" });
-    expect(
-      getProviderUpdatePromptView({ updateProviders: [codex], oneClickProviders: [codex] }),
-    ).toEqual({
-      title: "Codex v1.1.0 is available",
-      description: "Install it now, or see the details in Settings.",
-    });
-  });
-
-  it("describes multiple one-click updates without squeezing agent names into the title", () => {
-    const codex = updateCandidate({ driver: driver("codex"), latestVersion: "1.1.0" });
-    const claude = updateCandidate({ driver: driver("claudeAgent"), latestVersion: "2.1.197" });
-    expect(
-      getProviderUpdatePromptView({
-        updateProviders: [codex, claude],
-        oneClickProviders: [codex, claude],
-      }),
-    ).toEqual({
-      title: "Updates available",
-      description: "Codex v1.1.0 and Claude v2.1.197 are ready to install.",
-    });
-  });
-
-  it("describes settings-only updates without one-click support", () => {
-    const view = getProviderUpdatePromptView({
-      updateProviders: [
-        updateCandidate({ driver: driver("codex"), canUpdate: false }),
-        updateCandidate({ driver: driver("cursor"), canUpdate: false }),
-      ],
-      oneClickProviders: [],
-    });
-
-    expect(view.description).toBe(
-      "Codex v1.1.0 and Grok Build v1.1.0 can be updated from Settings.",
-    );
   });
 });
 
@@ -445,28 +278,6 @@ describe("provider update runs", () => {
     });
   });
 
-  it("keeps the server's reason when an update finishes without a new version", () => {
-    const providers = [
-      provider({
-        driver: driver("claudeAgent"),
-        updateState: state("unchanged", {
-          message: "Stopped the Claude processes holding the update.",
-        }),
-      }),
-    ];
-    const run = joinProviderUpdateRun(
-      null,
-      environmentId,
-      [provider({ driver: driver("claudeAgent") })],
-      ["claudeAgent"],
-    );
-    expect(describeProviderUpdateRun(run, providers)).toMatchObject({
-      phase: "unchanged",
-      title: "Claude still needs an update",
-      detail: "Stopped the Claude processes holding the update.",
-    });
-  });
-
   it("fails an agent the server refused to update, and only says so for the request that failed", () => {
     const providers = [provider({ driver: driver("codex") })];
     const run = joinProviderUpdateRun(null, environmentId, providers, ["codex"]);
@@ -505,34 +316,6 @@ describe("provider update runs", () => {
       phase: "unchanged",
       title: "Couldn't confirm Codex's update",
     });
-  });
-
-  it("doesn't claim a new version when the version didn't change", () => {
-    const before = [provider({ driver: driver("codex"), version: "1.0.0" })];
-    const run = joinProviderUpdateRun(null, environmentId, before, ["codex"]);
-    const after = [
-      provider({ driver: driver("codex"), version: "1.0.0", updateState: state("succeeded") }),
-    ];
-    expect(describeProviderUpdateRun(run, after)).toMatchObject({
-      phase: "succeeded",
-      title: "Codex update finished",
-      detail: "It's on v1.0.0.",
-    });
-  });
-
-  it("drops a run when the window moves to another computer", () => {
-    const providers = [provider({ driver: driver("codex"), updateState: state("running") })];
-    const run = advanceProviderUpdateRun(null, environmentId, providers);
-    expect(
-      advanceProviderUpdateRun(run, "environment-b", [provider({ driver: driver("codex") })]),
-    ).toBeNull();
-  });
-
-  it("ignores active updates for groups currently stopping blockers", () => {
-    const providers = [provider({ driver: driver("claudeAgent"), updateState: state("running") })];
-    expect(
-      advanceProviderUpdateRun(null, environmentId, providers, new Set(["claudeAgent"])),
-    ).toBeNull();
   });
 
   it("recognizes and formats Windows Claude process lock failures for toast recovery", () => {

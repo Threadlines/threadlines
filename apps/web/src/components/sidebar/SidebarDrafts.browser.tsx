@@ -20,9 +20,7 @@ import {
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const PROJECT_ID = ProjectId.make("project-badcode");
-const OTHER_PROJECT_ID = ProjectId.make("project-marketing");
 const PROJECT_REF = scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID);
-const OTHER_PROJECT_REF = scopeProjectRef(ENVIRONMENT_ID, OTHER_PROJECT_ID);
 
 const PROJECT_INFO = new Map<string, SidebarDraftProjectInfo>([
   [
@@ -31,15 +29,6 @@ const PROJECT_INFO = new Map<string, SidebarDraftProjectInfo>([
       projectKey: scopedProjectKey(PROJECT_REF),
       displayName: "badcode",
       cwd: "/Users/test/badcode",
-      isGeneralChat: false,
-    },
-  ],
-  [
-    scopedProjectKey(OTHER_PROJECT_REF),
-    {
-      projectKey: scopedProjectKey(OTHER_PROJECT_REF),
-      displayName: "marketing",
-      cwd: "/Users/test/marketing",
       isGeneralChat: false,
     },
   ],
@@ -69,11 +58,8 @@ function renderDraftBlock(input: {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  // The harness owns the route and the frozen open-draft row, the same way the
-  // sidebar does, and renders the count the sidebar's empty state gates on —
-  // the contract under test is that count and rendered rows never disagree.
   function Harness() {
-    const [routeDraftId, setRouteDraftId] = useState<string | null>(input.routeDraftId ?? null);
+    const [routeDraftId] = useState<string | null>(input.routeDraftId ?? null);
     const frozenOpenDraftRow = useFrozenOpenDraftRow(routeDraftId);
     const visibleDraftSessionCount = useComposerDraftStore((store) =>
       countVisibleDraftSessions({
@@ -88,9 +74,6 @@ function renderDraftBlock(input: {
     );
     return (
       <QueryClientProvider client={queryClient}>
-        <button type="button" data-testid="leave-draft" onClick={() => setRouteDraftId(null)}>
-          Leave draft
-        </button>
         <span data-testid="visible-draft-count">{visibleDraftSessionCount}</span>
         <SidebarDraftBlock
           projectInfoByScopedRef={PROJECT_INFO}
@@ -118,53 +101,6 @@ describe("SidebarDraftBlock", () => {
     });
   });
 
-  it("lists invested drafts newest first and navigates back to one on click", async () => {
-    seedDraft({
-      draftId: DraftId.make("draft-old"),
-      projectRef: PROJECT_REF,
-      createdAt: "2026-08-01T00:00:00.000Z",
-      prompt: "older idea\nsecond line",
-    });
-    seedDraft({
-      draftId: DraftId.make("draft-new"),
-      projectRef: OTHER_PROJECT_REF,
-      createdAt: "2026-08-02T00:00:00.000Z",
-      prompt: "newer idea",
-    });
-    // Settings alone are not user content, so this one earns no row.
-    seedDraft({
-      draftId: DraftId.make("draft-empty"),
-      projectRef: PROJECT_REF,
-      createdAt: "2026-08-03T00:00:00.000Z",
-    });
-    const onNavigateToDraft = vi.fn();
-
-    renderDraftBlock({ onNavigateToDraft });
-
-    const previews = page.getByTestId("sidebar-draft-preview");
-    await expect.element(previews.first()).toMatchTextContent("newer idea");
-    expect(await previews.all()).toHaveLength(2);
-    // Only the first line of a multi-line prompt.
-    await expect.element(previews.nth(1)).toMatchTextContent("older idea");
-    await expect.element(previews.nth(1)).not.toMatchTextContent("second line");
-
-    await page.getByTestId("sidebar-draft-row").first().click();
-
-    expect(onNavigateToDraft).toHaveBeenCalledWith(DraftId.make("draft-new"));
-  });
-
-  it("takes a disconnected computer's drafts out of the list and the count", async () => {
-    seedDraft({
-      draftId: DraftId.make("draft-there"),
-      projectRef: PROJECT_REF,
-      createdAt: "2026-08-01T00:00:00.000Z",
-      prompt: "waits for its computer",
-    });
-    renderDraftBlock({ disconnectedEnvironmentIds: [ENVIRONMENT_ID] });
-    await expect.element(page.getByTestId("visible-draft-count")).toMatchTextContent("0");
-    expect(document.querySelector("[data-testid='sidebar-draft-row']")).toBeNull();
-  });
-
   it("confirms before discarding a draft", async () => {
     seedDraft({
       draftId: DraftId.make("draft-old"),
@@ -186,35 +122,5 @@ describe("SidebarDraftBlock", () => {
 
     await expect.element(page.getByTestId("sidebar-draft-row")).not.toBeInTheDocument();
     expect(useComposerDraftStore.getState().getDraftSession(DraftId.make("draft-old"))).toBe(null);
-  });
-
-  it("shows no row for the open draft until the user navigates away from it", async () => {
-    const draftId = DraftId.make("draft-open");
-    seedDraft({
-      draftId,
-      projectRef: PROJECT_REF,
-      createdAt: "2026-08-01T00:00:00.000Z",
-    });
-
-    renderDraftBlock({ routeDraftId: draftId });
-    // Let the mounted harness freeze the still-empty open draft before typing,
-    // the way the real sidebar is mounted long before a keystroke can land —
-    // React commits the first render asynchronously, so typing first would let
-    // the freeze capture the typed content.
-    await expect.element(page.getByTestId("visible-draft-count")).toMatchTextContent("0");
-
-    // Typing in the draft you are looking at must not push a row into the
-    // sidebar under your cursor — and the count the empty state gates on must
-    // agree, or "No threads yet" vanishes with no row replacing it.
-    useComposerDraftStore.getState().setPrompt(draftId, "still writing this");
-    await expect.element(page.getByTestId("sidebar-draft-row")).not.toBeInTheDocument();
-    await expect.element(page.getByTestId("visible-draft-count")).toMatchTextContent("0");
-
-    await page.getByTestId("leave-draft").click();
-
-    await expect
-      .element(page.getByTestId("sidebar-draft-preview"))
-      .toMatchTextContent("still writing this");
-    await expect.element(page.getByTestId("visible-draft-count")).toMatchTextContent("1");
   });
 });

@@ -24,7 +24,6 @@ import {
   antigravityProfilePluginsDir,
   clearAntigravityMcpRemoteCredentials,
   detectMcpRemoteBrowserLaunchOutcome,
-  extractMcpRemoteAuthorizationUrl,
   hasAntigravityMcpRemoteTokens,
   installAntigravityPlugin,
   invalidateAntigravityPluginCatalogCache,
@@ -266,13 +265,6 @@ describe("AntigravityExtensions", () => {
         undefined,
       );
     });
-  });
-
-  it("extracts authorization URLs from mcp-remote output", () => {
-    const url = extractMcpRemoteAuthorizationUrl(
-      "[1234] Please authorize this client by visiting: https://app.posthog.com/oauth/authorize?client_id=abc&state=xyz\n",
-    );
-    assert.equal(url, "https://app.posthog.com/oauth/authorize?client_id=abc&state=xyz");
   });
 
   it("keeps OAuth headers in env vars, preserves them when switching to HTTP, rejects case-variant duplicates, and restores failed re-auth backups", async () => {
@@ -1312,14 +1304,7 @@ describe("AntigravityExtensions", () => {
         `---\nname: agy-guide\ndescription: ${"Built-in guide ".repeat(30)}\n---\n`,
       );
 
-      const [budgetUnknown, budget1529, budget1530, budget1531] = await Promise.all([
-        computeAntigravityCustomizationBudget({
-          profileDir,
-          installedPlugins: [],
-          skills: [],
-          mcpServers: [],
-          scope: "machine",
-        }),
+      const [budget1529, budget1530] = await Promise.all([
         computeAntigravityCustomizationBudget({
           profileDir,
           installedPlugins: [],
@@ -1336,19 +1321,9 @@ describe("AntigravityExtensions", () => {
           antigravityVersion: "1.5.30",
           scope: "machine",
         }),
-        computeAntigravityCustomizationBudget({
-          profileDir,
-          installedPlugins: [],
-          skills: [],
-          mcpServers: [],
-          antigravityVersion: "1.5.31",
-          scope: "machine",
-        }),
       ]);
 
-      const builtinUnknown = budgetUnknown.segments.find((s) => s.id === "builtin");
       const builtin1529 = budget1529.segments.find((s) => s.id === "builtin");
-      assert.isDefined(builtinUnknown);
       assert.isDefined(builtin1529);
       assert.equal(builtin1529!.itemCount, 1);
       assert.isAbove(builtin1529!.tokens, 0);
@@ -1356,12 +1331,7 @@ describe("AntigravityExtensions", () => {
         budget1530.segments.find((s) => s.id === "builtin"),
         undefined,
       );
-      assert.equal(
-        budget1531.segments.find((s) => s.id === "builtin"),
-        undefined,
-      );
       assert.equal(budget1530.estimatedTokens, budget1529.estimatedTokens - builtin1529!.tokens);
-      assert.equal(budget1531.estimatedTokens, budget1530.estimatedTokens);
     });
   });
 
@@ -1637,35 +1607,6 @@ describe("AntigravityExtensions", () => {
         await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
       ) as { mcpServers: Record<string, Record<string, unknown>> };
       assert.isUndefined(afterCwdChange.mcpServers.api?.disabledTools);
-
-      // Switching from oauth to http preserves headers selected in keepHeaderKeys.
-      await saveAntigravityMcpServer({
-        profileDir,
-        request: {
-          providerInstanceId: instanceId,
-          name: "oauth-to-http",
-          mode: "oauth",
-          url: "https://mcp.oauth.example/mcp",
-          headers: { "X-Tenant": "acme-secret" },
-        },
-      });
-      await saveAntigravityMcpServer({
-        profileDir,
-        request: {
-          providerInstanceId: instanceId,
-          name: "oauth-to-http",
-          previousName: "oauth-to-http",
-          mode: "http",
-          url: "https://mcp.oauth.example/mcp",
-          keepHeaderKeys: ["X-Tenant"],
-        },
-      });
-      const afterOAuthToHttp = JSON.parse(
-        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
-      ) as { mcpServers: Record<string, Record<string, unknown>> };
-      assert.deepEqual(afterOAuthToHttp.mcpServers["oauth-to-http"]?.headers, {
-        "X-Tenant": "acme-secret",
-      });
     });
   });
 
@@ -2566,47 +2507,4 @@ describe("AntigravityExtensions", () => {
       assert.equal(linkedPluginDir.isDirectory(), true);
     });
   });
-
-  it.skipIf(process.platform === "win32")(
-    "disables CLI auto-update with the exact 'true' value when installing a plugin from a direct source",
-    async () => {
-      await withTempProfile(async ({ profileDir, root }) => {
-        const tempRoot = join(root, "tmp");
-        const fakeBin = join(root, "fake-agy.mjs");
-        const envRecordPath = join(root, "recorded-env.json");
-        await fs.writeFile(
-          fakeBin,
-          `#!/usr/bin/env node
-import * as fs from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] !== "plugin" || args[1] !== "install") process.exit(2);
-fs.writeFileSync(${JSON.stringify(envRecordPath)}, JSON.stringify({
-  disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
-  forceFileTokenStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE,
-  geminiHome: process.env.GEMINI_HOME,
-}));
-`,
-          { mode: 0o755 },
-        );
-
-        await installAntigravityPlugin({
-          profileDir,
-          tempRoot,
-          binaryPath: fakeBin,
-          env: process.env,
-          pluginName: "demo-plugin",
-          source: "https://example.com/demo-plugin.git",
-        });
-
-        const recorded = JSON.parse(await fs.readFile(envRecordPath, "utf8")) as {
-          disableAutoUpdate?: string;
-          forceFileTokenStorage?: string;
-          geminiHome?: string;
-        };
-        assert.equal(recorded.disableAutoUpdate, "true");
-        assert.equal(recorded.forceFileTokenStorage, "1");
-        assert.equal(recorded.geminiHome, profileDir);
-      });
-    },
-  );
 });

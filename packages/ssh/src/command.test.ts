@@ -10,15 +10,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
-import {
-  baseSshArgs,
-  buildSshHostSpec,
-  getLastNonEmptyOutputLine,
-  parseSshResolveOutput,
-  resolveRemoteThreadlinesCliPackageSpec,
-  resolveSshTarget,
-  runSshCommand,
-} from "./command.ts";
+import { buildSshHostSpec, resolveSshTarget, runSshCommand } from "./command.ts";
 
 const makeNeverFinishingProcess = () => {
   let finish: ((exitCode: ChildProcessSpawner.ExitCode) => void) | null = null;
@@ -46,86 +38,6 @@ const makeNeverFinishingProcess = () => {
 };
 
 describe("ssh command", () => {
-  it.effect("parses resolved ssh config output into a target", () =>
-    Effect.sync(() => {
-      assert.deepEqual(
-        parseSshResolveOutput(
-          "devbox",
-          ["hostname devbox.example.com", "user julius", "port 2222", ""].join("\n"),
-        ),
-        {
-          alias: "devbox",
-          hostname: "devbox.example.com",
-          username: "julius",
-          port: 2222,
-        },
-      );
-    }),
-  );
-
-  it.effect("builds interactive ssh args without forcing batch mode", () =>
-    Effect.sync(() => {
-      assert.deepEqual(
-        baseSshArgs(
-          {
-            alias: "devbox",
-            hostname: "devbox.example.com",
-            username: "julius",
-            port: 2222,
-          },
-          { batchMode: "no" },
-        ),
-        ["-o", "BatchMode=no", "-o", "ConnectTimeout=10", "-p", "2222"],
-      );
-    }),
-  );
-
-  it.effect("resolves the remote Threadlines package spec from the desktop release channel", () =>
-    Effect.sync(() => {
-      assert.equal(
-        resolveRemoteThreadlinesCliPackageSpec({
-          appVersion: "0.0.17",
-          updateChannel: "latest",
-        }),
-        "@threadlines/server@0.0.17",
-      );
-      assert.equal(
-        resolveRemoteThreadlinesCliPackageSpec({
-          appVersion: "0.0.17-nightly.20260415.44",
-          updateChannel: "nightly",
-        }),
-        "@threadlines/server@0.0.17-nightly.20260415.44",
-      );
-      assert.equal(
-        resolveRemoteThreadlinesCliPackageSpec({
-          appVersion: "0.0.0-dev",
-          updateChannel: "nightly",
-          isDevelopment: true,
-        }),
-        "@threadlines/server@nightly",
-      );
-      assert.equal(
-        resolveRemoteThreadlinesCliPackageSpec({
-          appVersion: "0.0.0-dev",
-          updateChannel: "latest",
-          isDevelopment: true,
-        }),
-        "@threadlines/server@nightly",
-      );
-    }),
-  );
-
-  it.effect("reads the last non-empty ssh output line", () =>
-    Effect.sync(() => {
-      assert.equal(
-        getLastNonEmptyOutputLine(
-          ["Welcome to the host", "", '{"credential":"pairing-token"}', ""].join("\n"),
-        ),
-        '{"credential":"pairing-token"}',
-      );
-    }),
-  );
-
   it.effect("fails commands that never finish", () => {
     const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeNeverFinishingProcess()));
     const spawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);

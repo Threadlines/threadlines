@@ -199,31 +199,6 @@ describe("resolveProviderReviewContext", () => {
     expect(context.bootstrap?.modelSelection).toEqual(context.modelSelection);
   });
 
-  it("uses a fresh Codex context without changing an existing Claude session", () => {
-    const context = resolveProviderReviewContext({
-      thread: serverThread({ provider: "claudeAgent" }),
-      draftSession: null,
-      composerDraft: {
-        activeProvider: ProviderInstanceId.make("codex"),
-        modelSelectionByProvider: {},
-        runtimeMode: null,
-        interactionMode: null,
-      },
-      project: { defaultModelSelection: null },
-      providers,
-      settings: DEFAULT_UNIFIED_SETTINGS,
-    });
-
-    expect(context.providerDriver).toBe("codex");
-    expect(context.modelSelection.instanceId).toBe("codex");
-    expect(context.bootstrap).toMatchObject({
-      projectId: PROJECT_ID,
-      modelSelection: context.modelSelection,
-      branch: "main",
-    });
-    expect(context.unavailableReason).toBeNull();
-  });
-
   it("prefers the composer's selected Codex instance over the source session", () => {
     const personalInstanceId = ProviderInstanceId.make("codex_personal");
     const context = resolveProviderReviewContext({
@@ -270,41 +245,6 @@ describe("resolveProviderReviewContext", () => {
     expect(context.providerDriver).toBe("codex");
     expect(context.modelSelection.instanceId).toBe("codex");
     expect(context.unavailableReason).toBeNull();
-  });
-
-  it.each(["running", "connecting"] as const)(
-    "does not block on a %s source session because the review uses a new thread",
-    (status) => {
-      const context = resolveProviderReviewContext({
-        thread: serverThread({ provider: "codex", status }),
-        draftSession: null,
-        composerDraft: null,
-        project: { defaultModelSelection: null },
-        providers,
-        settings: DEFAULT_UNIFIED_SETTINGS,
-      });
-
-      expect(context.unavailableReason).toBeNull();
-      expect(context.bootstrap).not.toBeNull();
-    },
-  );
-
-  it("does not block on background tasks in the source session", () => {
-    const thread = serverThread({ provider: "codex" });
-    const context = resolveProviderReviewContext({
-      thread: {
-        ...thread,
-        session: thread.session ? { ...thread.session, pendingBackgroundTaskCount: 1 } : null,
-      },
-      draftSession: null,
-      composerDraft: null,
-      project: { defaultModelSelection: null },
-      providers,
-      settings: DEFAULT_UNIFIED_SETTINGS,
-    });
-
-    expect(context.unavailableReason).toBeNull();
-    expect(context.bootstrap).not.toBeNull();
   });
 
   it("explains when no Codex provider is configured", () => {

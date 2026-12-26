@@ -1039,7 +1039,7 @@ describe("Antigravity plan limits", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
       let hanging = true;
-      const { reader, profileDir, cli, current } = yield* setup({
+      const { reader, profileDir, cli, current, awaitPublished } = yield* setup({
         token: {
           accessToken: "ya29.old-token",
           refresh: null,
@@ -1060,7 +1060,7 @@ describe("Antigravity plan limits", () => {
         expiry: "2026-10-09T14:00:00Z",
       });
       yield* reader.refresh;
-      yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
+      yield* awaitPublished;
       assert.equal(cli.interrupted, 1);
       assert.isDefined((yield* current).accountUsage);
     }),
@@ -1070,14 +1070,14 @@ describe("Antigravity plan limits", () => {
     "reconcile folds a landed read onto pending snapshots and overrides a stale account probe",
     () =>
       Effect.gen(function* () {
-        const { reader, profileDir, setSnapshot } = yield* setup({});
+        const { reader, profileDir, setSnapshot, awaitPublished } = yield* setup({});
         yield* setSnapshot({
           enabled: true,
           auth: { status: "unknown" },
         } as unknown as ServerProvider);
         const probeStatus = yield* reader.status;
         assert.equal(probeStatus.accountUsage, undefined);
-        yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
+        yield* awaitPublished;
 
         const checked = withAntigravityUsage(signedInSnapshot("oauth-personal"), probeStatus);
         assert.equal(checked.accountUsage, undefined);

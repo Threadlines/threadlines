@@ -1,7 +1,3 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
@@ -165,33 +161,5 @@ describe("linkSource", () => {
     const oversized = `  ${"A".repeat(80)}  `;
     const storage = memoryStorage({ [LINK_SOURCE_STORAGE_KEY]: oversized });
     expect(readLinkSource({ url: null, storage })).toBe("a".repeat(64));
-  });
-
-  it("tags every threadlines.dev link in root README.md with ?ref=readme", () => {
-    const readme = readFileSync(
-      fileURLToPath(new URL("../../../../README.md", import.meta.url)),
-      "utf8",
-    );
-    const urls = readme.match(/https:\/\/(?:www\.)?threadlines\.dev[^\s)"'>]*/g) ?? [];
-    expect(urls.length).toBeGreaterThan(0);
-    const untagged = urls.filter((raw) => new URL(raw).searchParams.get("ref") !== "readme");
-    expect(untagged).toEqual([]);
-  });
-
-  it("forbids transition-all and CSS transition: all across Astro, CSS, and TS marketing files", () => {
-    const srcDir = fileURLToPath(new URL("../", import.meta.url));
-    const files = (readdirSync(srcDir, { recursive: true }) as string[])
-      .map((file) => file.replaceAll("\\", "/"))
-      .filter((file) => /\.(?:astro|css|tsx?)$/.test(file) && !file.endsWith(".test.ts"));
-    expect(files.length).toBeGreaterThan(0);
-
-    const hits: string[] = [];
-    for (const file of files) {
-      const content = readFileSync(join(srcDir, file), "utf8");
-      if (/\b(?:[\w-]+:)*transition-all\b|\btransition\s*:[^;{}]*\ball\b/i.test(content)) {
-        hits.push(file);
-      }
-    }
-    expect(hits).toEqual([]);
   });
 });

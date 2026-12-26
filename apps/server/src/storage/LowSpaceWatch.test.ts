@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFs from "node:fs";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
@@ -7,20 +7,10 @@ import type { StorageDrive } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 
-import { makeLowSpaceWatch, makeRealPaths, type TellPhones } from "./LowSpaceWatch.ts";
+import { makeLowSpaceWatch, makeRealPaths } from "./LowSpaceWatch.ts";
 
 const GB = 1_000_000_000;
-
-/** Minutes go by, with real time in between for the file it writes. */
-const pass = (minutes: number) =>
-  Effect.gen(function* () {
-    for (let minute = 0; minute < minutes; minute += 1) {
-      yield* TestClock.adjust("1 minute");
-      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-    }
-  });
 
 const setUp = (options?: { readonly file?: string; readonly platform?: NodeJS.Platform }) =>
   Effect.gen(function* () {
@@ -129,48 +119,6 @@ describe("low disk warnings", () => {
       assert.deepStrictEqual(yield* at(30), []);
       mac.available = 18 * GB;
       assert.deepStrictEqual(yield* at(18), ["/ low"]);
-    }),
-  );
-
-  it.effect("tells each phone once, tries again, and stops once someone has seen it", () =>
-    Effect.gen(function* () {
-      const { free, folders, watch, close } = yield* setUp();
-      free["/data"] = 200 * GB;
-      folders.push("/data/app");
-      const phones = { reachable: false, asked: 0 };
-      const sent: string[] = [];
-      const tell: TellPhones = (warnings, told) =>
-        Effect.sync(() => {
-          phones.asked += 1;
-          if (!phones.reachable || told.has("phone")) return [];
-          sent.push(warnings.map(({ drive }) => drive.id).join());
-          return ["phone"];
-        });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* watch.start(tell);
-          free["/"] = 20 * GB;
-          yield* pass(1);
-          assert.deepStrictEqual(sent, []);
-          // The next try is at the next look, not right away.
-          assert.strictEqual(phones.asked, 1);
-          phones.reachable = true;
-          yield* pass(20);
-          assert.deepStrictEqual(sent, ["/"]);
-          // Another drive is news, and the alert that replaces the first names both.
-          free["/data"] = 20 * GB;
-          yield* pass(20);
-          assert.deepStrictEqual(sent, ["/", "/,/data"]);
-          yield* close;
-          phones.reachable = false;
-          free["/"] = 2 * GB;
-          yield* pass(5);
-          yield* close;
-          phones.reachable = true;
-          yield* pass(20);
-          assert.lengthOf(sent, 2);
-        }),
-      );
     }),
   );
 

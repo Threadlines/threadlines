@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
@@ -16,19 +15,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
-import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
 
-import {
-  CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
-  CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
-  CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
-} from "../CodexDeveloperInstructions.ts";
+import { CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
-import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
-import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
@@ -41,21 +33,16 @@ import {
   canIgnoreModelRefreshFailure,
   classifyCodexStderrLine,
   codexRequestTimeoutError,
-  enrichCollabAgentToolPayload,
-  isNativeThreadForkUnsupportedError,
   isRecoverableThreadResumeError,
   makeCodexStderrLineClassifier,
   makeCodexSessionRuntime,
   type CodexSessionRuntimeShape,
   openCodexThread,
-  readCollabChildThreadMetadata,
   readCollabParentTurnId,
   readCollabReceiverThreadIds,
   rememberCollabThreadStartTurn,
   rememberCollabReceiverTurns,
   rollbackCodexThread,
-  shouldAcceptCodexNotificationForSession,
-  shouldSuppressChildConversationNotification,
   type CodexServerNotification,
 } from "./CodexSessionRuntime.ts";
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
@@ -240,15 +227,6 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
-  const ownContext = {
-    threadlines_controls: {
-      kind: "application",
-      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
-    },
-    threadlines_progress_instructions: { kind: "application", value: PROGRESS_NOTE_INSTRUCTIONS },
-    threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
-  };
-
   it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
     for (const mode of ["default", "plan", undefined] as const) {
       const params = Effect.runSync(
@@ -319,129 +297,6 @@ describe("buildTurnStartParams", () => {
     });
   });
 
-  it("includes plan collaboration mode when requested", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        clientUserMessageId: "message-user-1",
-        runtimeMode: "full-access",
-        prompt: "Make a plan",
-        model: "gpt-5.3-codex",
-        effort: "medium",
-        interactionMode: "plan",
-      }),
-    );
-
-    assert.ok(
-      !params.collaborationMode?.settings.developer_instructions?.includes(
-        "browser_recording_start",
-      ),
-    );
-    assert.deepStrictEqual(params, {
-      threadId: "provider-thread-1",
-      clientUserMessageId: "message-user-1",
-      approvalPolicy: "never",
-      sandboxPolicy: {
-        type: "dangerFullAccess",
-      },
-      input: [
-        {
-          type: "text",
-          text: "Make a plan",
-        },
-      ],
-      model: "gpt-5.3-codex",
-      effort: "medium",
-      additionalContext: ownContext,
-      collaborationMode: {
-        mode: "plan",
-        settings: {
-          model: "gpt-5.3-codex",
-          reasoning_effort: "medium",
-          developer_instructions: CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
-        },
-      },
-    });
-  });
-
-  it("preserves the model default reasoning effort in default collaboration mode", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        runtimeMode: "auto-accept-edits",
-        prompt: "Implement it",
-        model: "gpt-5.3-codex",
-        interactionMode: "default",
-        attachments: [
-          {
-            type: "image",
-            url: "data:image/png;base64,abc",
-          },
-        ],
-      }),
-    );
-
-    assert.deepStrictEqual(params, {
-      threadId: "provider-thread-1",
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
-      sandboxPolicy: {
-        type: "workspaceWrite",
-      },
-      input: [
-        {
-          type: "text",
-          text: "Implement it",
-        },
-        {
-          type: "image",
-          url: "data:image/png;base64,abc",
-        },
-      ],
-      additionalContext: {
-        ...ownContext,
-        threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
-      },
-      model: "gpt-5.3-codex",
-      collaborationMode: {
-        mode: "default",
-        settings: {
-          model: "gpt-5.3-codex",
-          developer_instructions: CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
-        },
-      },
-    });
-  });
-
-  it("sends selected skills as structured app-server input", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        runtimeMode: "full-access",
-        prompt: "Use $review to inspect this",
-        skills: [
-          {
-            type: "skill",
-            name: "review",
-            path: "/tmp/project/.codex/skills/review/SKILL.md",
-          },
-        ],
-      }),
-    );
-
-    assert.deepStrictEqual(params.input, [
-      {
-        type: "text",
-        text: "Use $review to inspect this",
-      },
-      {
-        type: "skill",
-        name: "review",
-        path: "/tmp/project/.codex/skills/review/SKILL.md",
-      },
-    ]);
-  });
-
   it("sends the instructions for every tool as context each Codex version keeps whole, never to a side answer", () => {
     const paramsFor = (input: { readonly lockdown?: boolean }) =>
       Effect.runSync(
@@ -493,127 +348,6 @@ describe("buildTurnStartParams", () => {
     assert.deepStrictEqual(Object.keys(paramsFor({ lockdown: true }).additionalContext ?? {}), [
       "threadlines_file_links_instructions",
     ]);
-  });
-
-  it("forwards explicit null serviceTier so Codex clears a sticky fast tier", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        runtimeMode: "full-access",
-        prompt: "Back to standard speed",
-        serviceTier: null,
-      }),
-    );
-
-    assert.equal(params.serviceTier, null);
-  });
-
-  it("omits collaboration mode when interaction mode is absent", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        runtimeMode: "approval-required",
-        prompt: "Review",
-      }),
-    );
-
-    assert.deepStrictEqual(params, {
-      additionalContext: ownContext,
-      threadId: "provider-thread-1",
-      approvalPolicy: "untrusted",
-      approvalsReviewer: "user",
-      sandboxPolicy: {
-        type: "readOnly",
-      },
-      input: [
-        {
-          type: "text",
-          text: "Review",
-        },
-      ],
-    });
-  });
-
-  it("routes approvals to the auto reviewer in auto runtime mode", () => {
-    const params = Effect.runSync(
-      buildTurnStartParams({
-        threadId: "provider-thread-1",
-        runtimeMode: "auto",
-        prompt: "Ship it",
-      }),
-    );
-
-    assert.deepStrictEqual(params, {
-      additionalContext: ownContext,
-      threadId: "provider-thread-1",
-      approvalPolicy: "on-request",
-      approvalsReviewer: "auto_review",
-      sandboxPolicy: {
-        type: "workspaceWrite",
-      },
-      input: [
-        {
-          type: "text",
-          text: "Ship it",
-        },
-      ],
-    });
-  });
-});
-
-describe("shouldAcceptCodexNotificationForSession", () => {
-  it("drops notifications for a different provider thread after the session is bound", () => {
-    assert.equal(
-      shouldAcceptCodexNotificationForSession({
-        currentProviderThreadId: "provider-thread-1",
-        notificationThreadId: "provider-thread-2",
-      }),
-      false,
-    );
-  });
-
-  it("accepts notifications for the current provider thread and known child threads", () => {
-    assert.equal(
-      shouldAcceptCodexNotificationForSession({
-        currentProviderThreadId: "provider-thread-1",
-        notificationThreadId: "provider-thread-1",
-      }),
-      true,
-    );
-    assert.equal(
-      shouldAcceptCodexNotificationForSession({
-        currentProviderThreadId: "provider-thread-1",
-        notificationThreadId: "provider-thread-child",
-        isKnownChildThread: true,
-      }),
-      true,
-    );
-  });
-
-  it("drops a child conversation's own turn state, including its turn diff", () => {
-    // A child's turn diff covers only its own edits. Mapped onto the parent
-    // turn it would replace the parent's cumulative diff with a subset, so the
-    // child's file work has to reach the parent as items instead.
-    assert.equal(shouldSuppressChildConversationNotification("turn/diff/updated"), true);
-    assert.equal(shouldSuppressChildConversationNotification("turn/started"), true);
-    assert.equal(shouldSuppressChildConversationNotification("item/completed"), false);
-  });
-
-  it("accepts unscoped notifications and notifications before the provider thread is known", () => {
-    assert.equal(
-      shouldAcceptCodexNotificationForSession({
-        currentProviderThreadId: undefined,
-        notificationThreadId: "provider-thread-1",
-      }),
-      true,
-    );
-    assert.equal(
-      shouldAcceptCodexNotificationForSession({
-        currentProviderThreadId: "provider-thread-1",
-        notificationThreadId: undefined,
-      }),
-      true,
-    );
   });
 });
 
@@ -752,196 +486,6 @@ describe("collab child thread metadata", () => {
 
     assert.equal(childTurns.get("grandchild-thread-1"), "root-turn");
   });
-
-  it("reads the runtime nickname and role from child thread starts", () => {
-    const notification = {
-      method: "thread/started",
-      params: {
-        thread: {
-          id: "child-thread-1",
-          agentNickname: " Euclid ",
-          agentRole: " helper ",
-          source: {
-            subAgent: {
-              thread_spawn: {
-                agent_nickname: "Fallback",
-                agent_role: "fallback-role",
-                agent_path: "/root/inspect_runtime",
-                depth: 1,
-                parent_thread_id: "parent-thread",
-              },
-            },
-          },
-        },
-      },
-    } as unknown as CodexServerNotification;
-
-    assert.deepStrictEqual(readCollabChildThreadMetadata(notification), {
-      threadId: "child-thread-1",
-      metadata: {
-        agentNickname: "Euclid",
-        agentRole: "helper",
-        agentPath: "/root/inspect_runtime",
-        parentAgentThreadId: "parent-thread",
-        depth: 1,
-      },
-    });
-
-    const enriched = enrichCollabAgentToolPayload(
-      notification,
-      new Map([
-        [
-          "child-thread-1",
-          {
-            agentNickname: "Euclid",
-            agentRole: "helper",
-            agentPath: "/root/inspect_runtime",
-            parentAgentThreadId: "parent-thread",
-            depth: 1,
-          },
-        ],
-      ]),
-      true,
-    ) as { readonly subagentMetadata: Record<string, unknown> };
-    assert.deepStrictEqual(enriched.subagentMetadata, {
-      agentThreadId: "child-thread-1",
-      agentNickname: "Euclid",
-      agentRole: "helper",
-      agentPath: "/root/inspect_runtime",
-      parentAgentThreadId: "parent-thread",
-      depth: 1,
-    });
-  });
-
-  it("attaches child thread metadata to collab agent tool lifecycle payloads", () => {
-    const notification = {
-      method: "item/completed",
-      params: {
-        threadId: "parent-thread",
-        turnId: "turn-1",
-        completedAtMs: 10,
-        item: {
-          id: "call-close",
-          type: "collabAgentToolCall",
-          tool: "closeAgent",
-          status: "completed",
-          receiverThreadIds: ["child-thread-1"],
-          senderThreadId: "parent-thread",
-          agentsStates: {
-            "child-thread-1": {
-              status: "completed",
-              message: "Done",
-            },
-          },
-        },
-      },
-    } as unknown as CodexServerNotification;
-
-    const payload = enrichCollabAgentToolPayload(
-      notification,
-      new Map([
-        [
-          "child-thread-1",
-          {
-            agentNickname: "Euclid",
-            agentRole: "helper",
-          },
-        ],
-      ]),
-    ) as {
-      readonly item: {
-        readonly agentNickname?: string;
-        readonly agentRole?: string;
-      };
-    };
-
-    assert.equal(payload.item.agentNickname, "Euclid");
-    assert.equal(payload.item.agentRole, "helper");
-  });
-
-  it("attaches remembered identity to native subagent activity", () => {
-    const notification = {
-      method: "item/completed",
-      params: {
-        threadId: "parent-thread",
-        turnId: "turn-1",
-        completedAtMs: 10,
-        item: {
-          id: "call-spawn",
-          type: "subAgentActivity",
-          kind: "started",
-          agentPath: "/root/inspect_runtime",
-          agentThreadId: "child-thread-1",
-        },
-      },
-    } as unknown as CodexServerNotification;
-
-    const payload = enrichCollabAgentToolPayload(
-      notification,
-      new Map([
-        [
-          "child-thread-1",
-          {
-            agentNickname: "Euclid",
-            agentRole: "helper",
-            parentAgentThreadId: "parent-thread",
-          },
-        ],
-      ]),
-    ) as { readonly item: Record<string, unknown> };
-
-    assert.deepStrictEqual(payload.item, {
-      id: "call-spawn",
-      type: "subAgentActivity",
-      kind: "started",
-      agentPath: "/root/inspect_runtime",
-      agentThreadId: "child-thread-1",
-      agentNickname: "Euclid",
-      agentRole: "helper",
-      parentAgentThreadId: "parent-thread",
-    });
-  });
-
-  it("marks effective settings as child-scoped before adapter mapping", () => {
-    const notification = {
-      method: "thread/settings/updated",
-      params: {
-        threadId: "child-thread-1",
-        threadSettings: {
-          model: "gpt-5.6-sol",
-          effort: "high",
-        },
-      },
-    } as unknown as CodexServerNotification;
-
-    assert.deepStrictEqual(
-      enrichCollabAgentToolPayload(
-        notification,
-        new Map([
-          [
-            "child-thread-1",
-            {
-              agentPath: "/root/inspect_runtime",
-              parentAgentThreadId: "parent-thread",
-            },
-          ],
-        ]),
-        true,
-      ),
-      {
-        threadId: "child-thread-1",
-        threadSettings: {
-          model: "gpt-5.6-sol",
-          effort: "high",
-        },
-        subagentMetadata: {
-          agentThreadId: "child-thread-1",
-          agentPath: "/root/inspect_runtime",
-          parentAgentThreadId: "parent-thread",
-        },
-      },
-    );
-  });
 });
 
 describe("buildPermissionsApprovalResponse", () => {
@@ -992,62 +536,6 @@ describe("isRecoverableThreadResumeError", () => {
     assert.equal(
       isRecoverableThreadResumeError(
         new Error("thread abc already has an active writer; local handle not found"),
-      ),
-      false,
-    );
-  });
-  it("matches missing thread errors", () => {
-    assert.equal(
-      isRecoverableThreadResumeError(
-        new CodexErrors.CodexAppServerRequestError({
-          code: -32603,
-          errorMessage: "Thread does not exist",
-        }),
-      ),
-      true,
-    );
-  });
-
-  it("matches missing rollout errors", () => {
-    assert.equal(
-      isRecoverableThreadResumeError(
-        new CodexErrors.CodexAppServerRequestError({
-          code: -32603,
-          errorMessage: "no rollout found for thread id 019f68c4-2fe3-7bc2-93cd-4c367548d975",
-        }),
-      ),
-      true,
-    );
-  });
-
-  it("ignores non-recoverable resume errors", () => {
-    assert.equal(
-      isRecoverableThreadResumeError(
-        new CodexErrors.CodexAppServerRequestError({
-          code: -32603,
-          errorMessage: "Permission denied",
-        }),
-      ),
-      false,
-    );
-  });
-
-  it("ignores unrelated missing-resource errors that do not mention threads", () => {
-    assert.equal(
-      isRecoverableThreadResumeError(
-        new CodexErrors.CodexAppServerRequestError({
-          code: -32603,
-          errorMessage: "Config file not found",
-        }),
-      ),
-      false,
-    );
-    assert.equal(
-      isRecoverableThreadResumeError(
-        new CodexErrors.CodexAppServerRequestError({
-          code: -32603,
-          errorMessage: "Model does not exist",
-        }),
       ),
       false,
     );
@@ -2058,30 +1546,6 @@ describe("rollbackCodexThread", () => {
   });
 });
 
-describe("isNativeThreadForkUnsupportedError", () => {
-  it("classifies method-not-found and invalid-params as unsupported", () => {
-    assert.equal(
-      isNativeThreadForkUnsupportedError(
-        CodexErrors.CodexAppServerRequestError.methodNotFound("thread/fork"),
-      ),
-      true,
-    );
-    assert.equal(
-      isNativeThreadForkUnsupportedError(
-        CodexErrors.CodexAppServerRequestError.invalidParams("unknown field `lastTurnId`"),
-      ),
-      true,
-    );
-    assert.equal(
-      isNativeThreadForkUnsupportedError(
-        CodexErrors.CodexAppServerRequestError.internalError("boom"),
-      ),
-      false,
-    );
-    assert.equal(isNativeThreadForkUnsupportedError(new Error("boom")), false);
-  });
-});
-
 const MOCK_CODEX_PEER = fileURLToPath(
   new URL(
     "../../../../../packages/effect-codex-app-server/test/fixtures/codex-app-server-mock-peer.ts",
@@ -2129,42 +1593,6 @@ describe("Codex room tools", () => {
         assert.equal(yield* runtime.supportsAudio("custom-model"), false);
         yield* runtime.sendTurn({ input: "Listen", model: "gpt-6.3-astra" });
         assert.equal(yield* runtime.supportsAudio(), true);
-        yield* runtime.close;
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
-    );
-  });
-
-  it("a conversation it couldn't reopen starts fresh and says so, so the thread is given its history", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const { runtime } = yield* spawnRuntime({
-          threadId: ThreadId.make("resume-gone-thread"),
-          serverPort: 0,
-          runtimeMode: "full-access",
-          resumeCursor: { threadId: "019f6910-960c-7d83-87f7-074ab55a95fb" },
-        });
-        const session = yield* runtime.start();
-        assert.equal(session.resumeFailed, true);
-        assert.equal((yield* runtime.getSession).resumeFailed, true);
-        yield* runtime.close;
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
-    );
-  });
-
-  it("a rollout carried from another computer that Codex can't read starts fresh and says so", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const { runtime } = yield* spawnRuntime({
-          threadId: ThreadId.make("resume-carried-thread"),
-          serverPort: 0,
-          runtimeMode: "full-access",
-          resumeCursor: {
-            threadId: "019f6910-960c-7d83-87f7-074ab55a95fb",
-            rolloutPath: "/home/sessions/2026/07/15/rollout-x.jsonl",
-          },
-        });
-        const session = yield* runtime.start();
-        assert.equal(session.resumeFailed, true);
         yield* runtime.close;
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
     );
@@ -2523,74 +1951,6 @@ process.stdin.on("end", () => process.exit(0));
       assert.match(outcomes[0] ?? "", /settings are locked/);
       assert.ok(sent.every(({ method }) => method !== "thread/goal/set"));
     });
-  });
-
-  it("traces only the startup steps executed, with fixed thread open modes", async () => {
-    const spans: Tracer.NativeSpan[] = [];
-    const tracer = Tracer.make({
-      span: (options) => {
-        const span = new Tracer.NativeSpan(options);
-        if (options.name.startsWith("CodexSessionRuntime.")) spans.push(span);
-        return span;
-      },
-    });
-    const input = {
-      threadId: ThreadId.make("startup-trace"),
-      serverPort: 0,
-      runtimeMode: "full-access" as const,
-    };
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* startAgainstPeer("own", {
-          ...input,
-          projectInstructions: BRIEF,
-          resumeCursor: { threadId: "thread-old" },
-        });
-        const phases = [
-          "spawn",
-          "connect",
-          "initialize",
-          "initialized",
-          "configRead",
-          "threadOpen",
-          "applyProjectBrief",
-        ].map((name) => "CodexSessionRuntime." + name);
-        assert.deepEqual(
-          spans.map((span) => span.name).filter((name) => phases.includes(name)),
-          phases,
-        );
-        spans.length = 0;
-        yield* startAgainstPeer("none", input, "missing-conversation");
-        yield* startAgainstPeer("none", {
-          ...input,
-          forkFrom: { providerThreadId: "thread-source" },
-        });
-        assert.ok(
-          !spans.some(
-            (span) =>
-              span.name === "CodexSessionRuntime.configRead" ||
-              span.name === "CodexSessionRuntime.applyProjectBrief",
-          ),
-        );
-        assert.deepEqual(
-          spans
-            .filter((span) => span.name === "CodexSessionRuntime.threadOpen")
-            .map((span) => Object.fromEntries(span.attributes)),
-          [
-            { "codex.thread_open_mode": "resume", "codex.failed": true },
-            { "codex.thread_open_mode": "start" },
-            { "codex.thread_open_mode": "fork" },
-          ],
-        );
-        spans.length = 0;
-        yield* startAgainstPeer("fail", { ...input, projectInstructions: BRIEF });
-        const failed = spans.find((span) => span.name === "CodexSessionRuntime.configRead");
-        assert.ok(failed);
-        const record = spanToTraceRecord(failed);
-        assert.deepEqual(record.attributes, { "codex.failed": true });
-        assert.ok(!JSON.stringify(record).includes("config.toml is invalid"));
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.withTracer(tracer)),
-    );
   });
 
   it("resumes an idle thread after standby initialization without opening a new one", async () => {

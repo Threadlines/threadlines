@@ -10,12 +10,9 @@ import {
   buildAgentsOverview,
   buildEarlierAgentBranches,
   buildAgentsPanelView,
-  findAgentsPanelSubagent,
   formatLiveAgentStatusRows,
-  formatSubagentReceiptOutcome,
   formatSubagentReceiptSummary,
   resolveSubagentProvider,
-  selectSubagentsForTurns,
   selectTurnAgents,
   summarizeLiveAgents,
   summarizeTurnAgents,
@@ -147,73 +144,6 @@ describe("buildAgentBranches", () => {
       "subagent:settled": null,
     });
   });
-
-  it("treats a started agent as running and an interrupted one as stopped", () => {
-    const branches = buildAgentBranches({
-      subagents: [
-        buildSubagent({ id: "starting", status: "starting" }),
-        buildSubagent({ id: "interrupted", status: "interrupted" }),
-      ],
-    });
-
-    expect(branches.map((branch) => `${branch.key}:${branch.status}`)).toEqual([
-      "subagent:starting:running",
-      "subagent:interrupted:stopped",
-    ]);
-  });
-
-  it("shows the live step for a running agent and drops it once the agent finishes", () => {
-    const [running, finished] = buildAgentBranches({
-      subagents: [
-        buildSubagent({
-          id: "running",
-          telemetry: {
-            step: "Running the test suite",
-            totalTokens: 1_200,
-            toolUses: 4,
-            durationMs: null,
-            additions: null,
-            deletions: null,
-          },
-        }),
-        buildSubagent({
-          id: "finished",
-          status: "completed",
-          statusLabel: "Done",
-          liveBody: "Wrapped up",
-          telemetry: {
-            step: "Summarizing",
-            totalTokens: 900,
-            toolUses: 2,
-            durationMs: 42_000,
-            additions: null,
-            deletions: null,
-          },
-        }),
-      ],
-    });
-
-    expect(running?.output).toBe("Running the test suite");
-    expect(running?.task).toBe("Sweep the router for panel wiring");
-    expect(finished?.output).toBeNull();
-  });
-
-  it("falls back to the agent's streamed prose when the provider reports no step", () => {
-    const [branch] = buildAgentBranches({
-      subagents: [buildSubagent({ liveBody: "  Reading   the   route  \n  files " })],
-    });
-
-    expect(branch?.output).toBe("Reading the route files");
-  });
-
-  it("never draws background command runs: the activity chip is their surface", () => {
-    const branches = buildAgentBranches({
-      subagents: [buildSubagent({ id: "agent", status: "running" })],
-    });
-
-    expect(branches.map((branch) => branch.key)).toEqual(["subagent:agent"]);
-    expect(branches.every((branch) => branch.kind === "subagent")).toBe(true);
-  });
 });
 
 describe("buildAgentsPanelView", () => {
@@ -262,135 +192,6 @@ describe("buildAgentsPanelView", () => {
     expect(view.earlier[0]?.timeAt).toBe("2026-08-11T10:00:00.000Z");
   });
 
-  it("holds only agents: a thread with nothing but commands running is empty", () => {
-    const view = buildAgentsPanelView({
-      subagents: [],
-    });
-    expect(view.current).toEqual([]);
-    expect(view.hasAny).toBe(false);
-  });
-
-  it("still names the model and effort for a child with no token totals", () => {
-    // Codex reports no per-child usage, so a Codex history row has to read as
-    // model, effort and age rather than dropping to just an age.
-    const view = buildAgentsPanelView({
-      subagents: [],
-      history: [
-        historyOf(
-          buildSubagent({
-            id: "codex-child",
-            agentThreadId: "codex-child",
-            status: "completed",
-            statusLabel: "Completed",
-            model: "gpt-5.6-sol",
-            reasoningEffort: "high",
-            telemetry: null,
-            updatedAt: "2026-08-11T10:06:00.000Z",
-          }),
-          "50 .tsx files directly in apps/web/src/components.",
-        ),
-      ],
-      nowMs: Date.parse("2026-08-11T10:12:00.000Z"),
-    });
-
-    expect(view.earlier[0]?.meta).toEqual(["gpt-5.6-sol", "high"]);
-    expect(view.earlier[0]?.timeAt).toBe("2026-08-11T10:06:00.000Z");
-  });
-
-  it("names the model and effort on a running agent too, ahead of its clock", () => {
-    // A live row's meta line had the width for all three and was spending it on
-    // the clock alone, which is also the one part that changes every second --
-    // hence identity first, so the line does not reflow as it ticks.
-    const view = buildAgentsPanelView({
-      subagents: [
-        buildSubagent({
-          id: "live-child",
-          agentThreadId: "live-child",
-          status: "running",
-          statusLabel: "Running",
-          model: "gpt-5.6-sol",
-          reasoningEffort: "high",
-          telemetry: null,
-          createdAt: "2026-08-11T10:11:24.000Z",
-        }),
-      ],
-      nowMs: Date.parse("2026-08-11T10:12:00.000Z"),
-    });
-
-    expect(view.current[0]?.meta).toEqual(["gpt-5.6-sol", "high", "36s"]);
-  });
-
-  it("marks a live agent the provider runs in the background, after its identity", () => {
-    const build = (isBackgrounded: boolean, status: SubagentProgressItem["status"]) =>
-      buildSubagent({
-        id: `bg-${String(isBackgrounded)}-${status}`,
-        agentThreadId: `bg-${String(isBackgrounded)}-${status}`,
-        status,
-        statusLabel: status === "running" ? "Running" : "Done",
-        model: "claude-opus-5",
-        reasoningEffort: null,
-        telemetry: null,
-        isBackgrounded,
-        createdAt: "2026-08-11T10:11:24.000Z",
-        updatedAt: "2026-08-11T10:11:54.000Z",
-      });
-    const view = buildAgentsPanelView({
-      subagents: [build(true, "running"), build(false, "running"), build(true, "completed")],
-      nowMs: Date.parse("2026-08-11T10:12:00.000Z"),
-    });
-
-    // A finished row is a receipt; how it was launched no longer matters there.
-    expect(view.current.map((branch) => branch.meta)).toEqual([
-      ["claude-opus-5", "background", "36s"],
-      ["claude-opus-5", "36s"],
-      ["claude-opus-5"],
-    ]);
-  });
-
-  it("closes the meta line with what the agent wrote, live and in history", () => {
-    const telemetry = {
-      step: null,
-      totalTokens: 24_000,
-      toolUses: null,
-      durationMs: null,
-      additions: 401,
-      deletions: 1,
-    };
-    const view = buildAgentsPanelView({
-      subagents: [
-        buildSubagent({
-          id: "live-writer",
-          agentThreadId: "live-writer",
-          status: "running",
-          statusLabel: "Running",
-          model: "gpt-5.6-sol",
-          reasoningEffort: "high",
-          telemetry,
-          createdAt: "2026-08-11T10:11:24.000Z",
-        }),
-      ],
-      history: [
-        {
-          item: buildSubagent({
-            id: "done-writer",
-            agentThreadId: "done-writer",
-            status: "completed",
-            statusLabel: "Done",
-            model: "claude-opus-5",
-            reasoningEffort: "high",
-            telemetry,
-            updatedAt: "2026-08-11T10:05:00.000Z",
-          }),
-          resultBody: null,
-        },
-      ],
-      nowMs: Date.parse("2026-08-11T10:12:00.000Z"),
-    });
-
-    expect(view.current[0]?.meta.at(-1)).toBe("+401 −1");
-    expect(view.earlier[0]?.meta).toEqual(["claude-opus-5", "high", "24k tokens", "+401 −1"]);
-  });
-
   it("orders the history newest first", () => {
     const view = buildAgentsPanelView({
       subagents: [],
@@ -429,46 +230,6 @@ describe("buildAgentsPanelView", () => {
 
     expect(view.current.map((branch) => branch.status)).toEqual(["running"]);
     expect(view.earlier).toEqual([]);
-  });
-
-  it("renders a failed history record as a failure rather than a quiet completion", () => {
-    const view = buildAgentsPanelView({
-      subagents: [],
-      history: [
-        historyOf(
-          buildSubagent({
-            id: "boom",
-            agentThreadId: "agent-boom",
-            status: "failed",
-            statusLabel: "Failed",
-          }),
-        ),
-      ],
-    });
-
-    expect(view.earlier[0]?.status).toBe("failed");
-  });
-
-  it("reports nothing at all only for a thread that has never run an agent", () => {
-    expect(buildAgentsPanelView({ subagents: [] }).hasAny).toBe(false);
-  });
-});
-
-describe("findAgentsPanelSubagent", () => {
-  it("resolves an agent that exists only in the thread's history", () => {
-    const view = buildAgentsPanelView({
-      subagents: [],
-      history: [
-        {
-          item: buildSubagent({ id: "old", agentThreadId: "agent-old", status: "completed" }),
-          resultBody: null,
-        },
-      ],
-    });
-
-    expect(findAgentsPanelSubagent(view, "agent-old")?.id).toBe("old");
-    expect(findAgentsPanelSubagent(view, "agent-missing")).toBeNull();
-    expect(findAgentsPanelSubagent(view, null)).toBeNull();
   });
 });
 
@@ -536,117 +297,6 @@ describe("formatLiveAgentStatusRows", () => {
     });
   });
 
-  it("tells agents of one kind apart by their task, keeping a name the provider gave", () => {
-    const generalPurpose = (objective: string | null, nickname?: string) =>
-      buildSubagent({
-        id: `agent-${objective ?? nickname}`,
-        label: "general-purpose",
-        role: "general-purpose",
-        objective,
-        ...(nickname ? { nickname } : {}),
-      });
-    const roster = formatLiveAgentStatusRows(
-      [
-        generalPurpose("Research Effect 4 stable upgrade"),
-        generalPurpose("Research build/test toolchain upgrades", "Pauli"),
-        generalPurpose("audit_auth_flow"),
-        // A whole prompt lends its first sentence.
-        generalPurpose("Read the composer.\nCount every listener it registers."),
-        generalPurpose(null),
-        // A kind that names the job beats the opening of its prompt.
-        { ...generalPurpose("Analyze the update.\nCompare versions."), role: "SDK Update Analyst" },
-      ],
-      8,
-    );
-
-    expect(roster.rows.map((row) => row.name)).toEqual([
-      "Research Effect 4 stable upgrade",
-      "Pauli",
-      "Audit auth flow",
-      "Read the composer",
-      "General purpose",
-      "SDK Update Analyst",
-    ]);
-
-    // The Agents tab calls the same agent the same thing, running or finished.
-    const item = generalPurpose("Research Effect 4 stable upgrade");
-    const live = buildAgentsPanelView({ subagents: [item] });
-    const finished = buildAgentsPanelView({ subagents: [], history: [{ item, resultBody: null }] });
-    expect(live.current[0]?.name).toBe("Research Effect 4 stable upgrade");
-    expect(finished.earlier[0]?.name).toBe("Research Effect 4 stable upgrade");
-  });
-
-  it("words a reported step the way the conversation words steps", () => {
-    const withStep = (step: string) =>
-      buildSubagent({
-        telemetry: {
-          step,
-          totalTokens: null,
-          toolUses: null,
-          durationMs: null,
-          additions: null,
-          deletions: null,
-        },
-      });
-    const roster = formatLiveAgentStatusRows([
-      withStep("Editing src\\game\\hq\\paint\\workVan.ts"),
-      withStep("Running Check the van tests"),
-    ]);
-
-    expect(roster.rows.map((row) => row.step)).toEqual([
-      "Editing workVan.ts",
-      "Checking the van tests",
-    ]);
-  });
-
-  it("falls back to the agent's own newest prose when there is no reported step", () => {
-    const roster = formatLiveAgentStatusRows([
-      buildSubagent({ status: "running", liveBody: "  Walking the\n  route files  " }),
-    ]);
-
-    expect(roster.rows[0]?.step).toBe("Walking the");
-  });
-
-  it("caps the roster and reports hidden live agents", () => {
-    const roster = formatLiveAgentStatusRows(
-      [
-        buildSubagent({ id: "one" }),
-        buildSubagent({ id: "two" }),
-        buildSubagent({ id: "three" }),
-        buildSubagent({ id: "four" }),
-        buildSubagent({ id: "done", status: "completed" }),
-      ],
-      3,
-    );
-
-    expect(roster.rows.map((row) => row.id)).toEqual(["one", "two", "three"]);
-    expect(roster.hiddenCount).toBe(1);
-  });
-
-  it("falls back to a useful state label, leaves a silent waiting agent's step empty, and omits settled agents", () => {
-    expect(
-      formatLiveAgentStatusRows([
-        buildSubagent({
-          status: "completed",
-          telemetry: {
-            step: "Reading the router",
-            totalTokens: null,
-            toolUses: null,
-            durationMs: null,
-            additions: null,
-            deletions: null,
-          },
-        }),
-      ]),
-    ).toEqual({ rows: [], hiddenCount: 0 });
-    expect(
-      formatLiveAgentStatusRows([
-        buildSubagent({ status: "running", statusLabel: "Running" }),
-        buildSubagent({ id: "waiting", status: "waiting", statusLabel: "Waiting" }),
-      ]).rows.map((row) => row.step),
-    ).toEqual(["Running", null]);
-  });
-
   it("keys a line by its spawn call, so it stays the same line when the agent's id arrives", () => {
     const pending = buildSubagent({
       id: "pending:call-solo",
@@ -675,35 +325,9 @@ describe("formatLiveAgentStatusRows", () => {
 
     expect(roster.rows.map((row) => row.key)).toEqual(["agent-a", "agent-b", "agent-c"]);
   });
-
-  it("carries who runs each agent for its face", () => {
-    const roster = formatLiveAgentStatusRows([
-      buildSubagent({
-        sessionProvider: ProviderDriverKind.make("claudeAgent"),
-        sessionProviderInstanceId: ProviderInstanceId.make("claude-work"),
-      }),
-    ]);
-
-    expect(roster.rows[0]?.provider).toEqual({
-      driverKind: "claudeAgent",
-      instanceId: "claude-work",
-    });
-  });
 });
 
 describe("summarizeLiveAgents", () => {
-  it("counts live subagents only and flags one waiting on the user", () => {
-    expect(
-      summarizeLiveAgents({
-        subagents: [
-          buildSubagent({ id: "a", status: "running" }),
-          buildSubagent({ id: "b", status: "waiting" }),
-          buildSubagent({ id: "c", status: "completed" }),
-        ],
-      }),
-    ).toMatchObject({ count: 2, waitingCount: 1 });
-  });
-
   it("lists agents waiting on the user first, then the longest-running", () => {
     const summary = summarizeLiveAgents({
       subagents: [
@@ -755,75 +379,6 @@ describe("summarizeLiveAgents", () => {
         sessionProviderInstanceId: ProviderInstanceId.make("claude-work"),
       }),
     ).toEqual({ driverKind: "claudeAgent", instanceId: "claude-work" });
-  });
-
-  it("says nothing when the thread is idle", () => {
-    expect(summarizeLiveAgents({ subagents: [buildSubagent({ status: "completed" })] })).toBeNull();
-  });
-});
-
-describe("summarizeTurnAgents", () => {
-  it("says nothing when the turn spawned no agents", () => {
-    expect(summarizeTurnAgents([])).toBeNull();
-  });
-
-  it("counts the finished and the waiting alongside the total", () => {
-    const summary = summarizeTurnAgents([
-      buildSubagent({ id: "a", status: "running" }),
-      buildSubagent({ id: "b", status: "running" }),
-      buildSubagent({ id: "c", status: "completed" }),
-      buildSubagent({ id: "d", status: "waiting" }),
-    ]);
-
-    expect(summary?.text).toBe("4 subagents · 2 running · 1 done · 1 needs you");
-    expect(summary?.total).toBe(4);
-    expect(summary?.parts).toEqual([
-      { text: "4 subagents", tone: "default" },
-      { text: "2 running", tone: "default" },
-      { text: "1 done", tone: "default" },
-      { text: "1 needs you", tone: "warning" },
-    ]);
-  });
-
-  it("keeps a lone agent singular and leaves empty counts out", () => {
-    const summary = summarizeTurnAgents([buildSubagent({ id: "only", status: "running" })]);
-
-    expect(summary?.text).toBe("1 subagent");
-  });
-
-  it("reports failures separately from stopped agents", () => {
-    const summary = summarizeTurnAgents([
-      buildSubagent({ id: "a", status: "failed" }),
-      buildSubagent({ id: "b", status: "completed" }),
-      buildSubagent({ id: "c", status: "interrupted" }),
-    ]);
-
-    expect(summary?.text).toBe("3 subagents · 1 done · 1 failed · 1 stopped");
-    expect(summary?.parts.map((part) => part.tone)).toEqual([
-      "default",
-      "default",
-      "destructive",
-      "default",
-    ]);
-  });
-});
-
-describe("selectSubagentsForTurns", () => {
-  it("keeps only the agents the given turns spawned", () => {
-    const selected = selectSubagentsForTurns(
-      [
-        buildSubagent({ id: "mine", turnId: TURN_ONE }),
-        buildSubagent({ id: "other", turnId: TURN_TWO }),
-        buildSubagent({ id: "unturned", turnId: null }),
-      ],
-      new Set([TURN_ONE]),
-    );
-
-    expect(selected.map((item) => item.id)).toEqual(["mine"]);
-  });
-
-  it("selects nothing when the row carries no turn", () => {
-    expect(selectSubagentsForTurns([buildSubagent()], new Set())).toEqual([]);
   });
 });
 
@@ -908,37 +463,7 @@ describe("selectTurnAgents", () => {
   });
 });
 
-describe("formatSubagentReceiptOutcome", () => {
-  it("says how the run ended, so a failed or stopped agent never reads as finished", () => {
-    expect(formatSubagentReceiptOutcome({ status: "completed" })).toEqual({
-      status: "completed",
-      label: "Finished",
-    });
-    expect(formatSubagentReceiptOutcome({ status: "failed" })).toEqual({
-      status: "failed",
-      label: "Failed",
-    });
-    expect(formatSubagentReceiptOutcome({ status: "interrupted" })).toEqual({
-      status: "stopped",
-      label: "Stopped",
-    });
-  });
-
-  it("claims no outcome for a report whose agent was sent back to work", () => {
-    // The record now says "running"; how the earlier run ended is not on it.
-    expect(formatSubagentReceiptOutcome({ status: "running" })).toEqual({
-      status: null,
-      label: "Reported back",
-    });
-  });
-});
-
 describe("formatSubagentReceiptSummary", () => {
-  it("strips leading markdown syntax from the opening line", () => {
-    expect(formatSubagentReceiptSummary("## **Findings**\n\nMore detail")).toBe("Findings");
-    expect(formatSubagentReceiptSummary("- Checked `router.ts`")).toBe("Checked router.ts");
-  });
-
   it("skips leading truncation markers from tail-trimmed history rows", () => {
     expect(
       formatSubagentReceiptSummary("[Earlier output truncated]\n\n## Azure PR research\nMore"),

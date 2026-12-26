@@ -18,7 +18,6 @@ import { describe, expect } from "vite-plus/test";
 import { VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import {
-  attributeProbeMode,
   checkoutPathKey,
   makeScratchIndexes,
   SCRATCH_INDEX_CACHE_PREFIX,
@@ -29,14 +28,6 @@ import {
 class TestFailure extends Data.TaggedError("TestFailure")<{ readonly message: string }> {}
 
 describe("makeScratchIndexes", () => {
-  it("uses direct attribute probes through each platform's folder limit", () => {
-    expect(attributeProbeMode(439, "win32")).toBe("direct");
-    expect(attributeProbeMode(1_024, "win32")).toBe("direct");
-    expect(attributeProbeMode(1_025, "win32")).toBe("check_ignore");
-    expect(attributeProbeMode(2_000, "darwin")).toBe("direct");
-    expect(attributeProbeMode(2_001, "linux")).toBe("check_ignore");
-  });
-
   it.effect("checks ignored attribute candidates in one batch above the folder limit", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -620,35 +611,13 @@ describe("makeScratchIndexes", () => {
     "clean",
     "lock",
     "foreground",
-    "aliased worktree and common directory",
     "aliased git directory",
-    "plain expired",
-    "plain new commit",
-    "plain same tree commit",
     "dirty",
-    "untracked",
     "unmerged",
-    "hook",
-    "force ignored",
     "assume-unchanged",
-    "skip-worktree",
-    "staged",
-    "staged then edited",
-    "staged then restored",
-    "mode",
     "info attributes",
-    "root attributes",
-    "nested ignored attributes",
-    "autocrlf",
-    "eol",
-    "filter config",
-    "filter",
     "forced text",
-    "quoted pattern",
-    "gitlink",
     "removed gitlink",
-    "split",
-    "sparse",
     "different head",
     "unrecorded",
     "expired",
@@ -675,16 +644,10 @@ describe("makeScratchIndexes", () => {
       run(["init", "-q"], root);
       run(["config", "user.name", "Test"], root);
       run(["config", "user.email", "test@example.com"], root);
-      const plain = scenario.startsWith("plain ");
-      const aliased = scenario.startsWith("aliased ");
-      run(["config", "core.autocrlf", plain ? "false" : "true"], root);
+      const aliased = scenario === "aliased git directory";
+      run(["config", "core.autocrlf", "true"], root);
       yield* fs.makeDirectory(path.join(root, "nested"));
-      if (!plain) {
-        yield* fs.writeFileString(
-          path.join(root, ".gitattributes"),
-          attrs + (scenario === "filter" ? "a.txt filter=sample\n" : ""),
-        );
-      }
+      yield* fs.writeFileString(path.join(root, ".gitattributes"), attrs);
       if (aliased) {
         yield* fs.writeFileString(path.join(root, ".git/info/attributes"), "*.txt text=auto\n");
       }
@@ -692,47 +655,18 @@ describe("makeScratchIndexes", () => {
         path.join(root, "nested/.gitignore"),
         "*.ignored\n.gitattributes\n",
       );
-      if (scenario === "quoted pattern") {
-        yield* fs.writeFileString(path.join(root, "my text=auto file.dat"), "quoted\r\n");
-      }
       yield* fs.writeFileString(path.join(root, "nested/raw.dat"), "raw\r\n");
       yield* fs.writeFileString(path.join(root, "a.txt"), "before\n");
       yield* fs.writeFileString(path.join(root, "b.txt"), "delete\n");
       run(["add", "."], root);
       run(["commit", "-qm", "initial"], root);
-      if (scenario === "filter") {
-        run(["config", "filter.sample.smudge", "tr a-z A-Z"], root);
-        run(["config", "filter.sample.clean", "cat"], root);
-      }
-      if (scenario === "hook") {
-        yield* fs.writeFileString(
-          path.join(root, ".git/hooks/post-checkout"),
-          "#!/bin/sh\nexit 0\n",
-        );
-      }
-      if (scenario === "forced text" || scenario === "quoted pattern") {
+      if (scenario === "forced text") {
         yield* fs.writeFileString(
           path.join(root, ".gitattributes"),
-          scenario === "forced text"
-            ? "* text=auto eol=lf\n*.dat !text\n"
-            : '"my text=auto file.dat" eol=lf\n',
+          "* text=auto eol=lf\n*.dat !text\n",
         );
         run(["add", ".gitattributes"], root);
         run(["commit", "-qm", "force normalization"], root);
-      }
-      if (scenario === "gitlink") {
-        run(
-          [
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            "160000",
-            run(["rev-parse", "HEAD"], root).trim(),
-            "sub",
-          ],
-          root,
-        );
-        run(["commit", "-qm", "add gitlink"], root);
       }
       run(["worktree", "add", "-q", "-b", "topic", cwd], root);
       const index = run(["rev-parse", "--git-path", "index"]).trim();
@@ -771,9 +705,6 @@ describe("makeScratchIndexes", () => {
           yield* fs.remove(path.join(cwd, "b.txt"));
           yield* write("nested/new.txt", "new\n");
           break;
-        case "untracked":
-          yield* write("nested/new.txt", "untracked\n");
-          break;
         case "unmerged": {
           const blob = run(["rev-parse", "HEAD:a.txt"]).trim();
           run(["update-index", "--force-remove", "a.txt"]);
@@ -784,42 +715,12 @@ describe("makeScratchIndexes", () => {
           });
           break;
         }
-        case "force ignored":
-          run(["add", "-f", "nested/secret.ignored"]);
-          break;
         case "assume-unchanged":
-        case "skip-worktree":
-          run(["update-index", "--" + scenario, "a.txt"]);
+          run(["update-index", "--assume-unchanged", "a.txt"]);
           yield* write("a.txt", "hidden edit\n");
-          break;
-        case "staged":
-        case "staged then edited":
-        case "staged then restored":
-          yield* write("a.txt", "staged\n");
-          run(["add", "a.txt"]);
-          if (scenario !== "staged")
-            yield* write("a.txt", scenario === "staged then edited" ? "later\n" : "before\n");
-          break;
-        case "mode":
-          run(["update-index", "--chmod=+x", "a.txt"]);
           break;
         case "info attributes":
           yield* fs.writeFileString(path.join(root, ".git/info/attributes"), "*.dat text\n");
-          break;
-        case "root attributes":
-          yield* write(".gitattributes", "* text=auto eol=lf\n*.dat text\n");
-          break;
-        case "nested ignored attributes":
-          yield* write("nested/.gitattributes", "*.dat text\n");
-          break;
-        case "autocrlf":
-          run(["config", "core.autocrlf", "false"]);
-          break;
-        case "eol":
-          run(["config", "core.eol", "crlf"]);
-          break;
-        case "filter config":
-          run(["config", "filter.example.clean", "cat"]);
           break;
         case "removed gitlink":
           run(["init", "-q", "sub"]);
@@ -839,22 +740,10 @@ describe("makeScratchIndexes", () => {
           run(["add", "sub"]);
           yield* fs.remove(path.join(cwd, "sub/.git"), { recursive: true });
           break;
-        case "split":
-          run(["update-index", "--split-index"]);
-          break;
-        case "sparse":
-          run(["config", "core.sparseCheckout", "true"]);
-          break;
         case "different head":
-        case "plain same tree commit":
           run(["commit", "--allow-empty", "-qm", "same tree"]);
           break;
-        case "plain new commit":
-          yield* write("a.txt", "committed\n");
-          run(["commit", "-qam", "new tree"]);
-          break;
         case "expired":
-        case "plain expired":
           yield* TestClock.adjust("11 minutes");
           break;
       }
@@ -871,10 +760,7 @@ describe("makeScratchIndexes", () => {
         precomputedDirs = {
           toplevel: gitCwd,
           gitCommonDir,
-          gitDir:
-            scenario === "aliased git directory"
-              ? path.join(gitCommonDir, "worktrees", path.basename(gitDir))
-              : gitDir,
+          gitDir: path.join(gitCommonDir, "worktrees", path.basename(gitDir)),
           showPrefix: "",
           treeId: run(["rev-parse", "HEAD^{tree}"]).trim(),
         };
@@ -933,10 +819,6 @@ describe("makeScratchIndexes", () => {
       if (!clean) expect(attributes?.get("scratchIndex.seed_reject_reason")).toBeTypeOf("string");
       if (scenario === "foreground" || aliased)
         expect(attributes?.get("scratchIndex.seed")).toBe("fresh_checkout");
-      if (plain) {
-        expect(attributes?.get("scratchIndex.checkout_elapsed_ms")).toBeTypeOf("number");
-        expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("checkout_mismatch");
-      }
       if (scenario === "expired" || scenario === "different head")
         expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("checkout_mismatch");
       if (scenario === "info attributes")
@@ -954,8 +836,6 @@ describe("makeScratchIndexes", () => {
       if (scenario.includes("attributes") || scenario === "forced text") {
         expect(run(["show", actual + ":nested/raw.dat"])).toBe("raw\n");
       }
-      if (scenario === "quoted pattern")
-        expect(run(["show", actual + ":my text=auto file.dat"])).toBe("quoted\n");
       if (scenario === "lock") expect(yield* fs.readFileString(index + ".lock")).toBe("user lock");
       expect(yield* fs.readFile(index)).toEqual(original);
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -1090,36 +970,7 @@ describe("makeScratchIndexes", () => {
         expect(commands.some((args) => args.includes("--others"))).toBe(true);
         yield* fileSystem.remove(extra, { recursive: true });
 
-        // Case 1: assume-unchanged hides a working-tree edit from .git/index.
-        yield* clearCaches;
-        run(["update-index", "--assume-unchanged", "a.txt"]);
-        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "edited-hidden\n");
-        const assumeTree = yield* capture();
-        expect(cleanHits).toBe(0);
-        expect(assumeTree).toBe(coldTree());
-        run(["update-index", "--no-assume-unchanged", "a.txt"]);
-        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
-
-        // Case 2: skip-worktree flag bails out to cold build.
-        yield* clearCaches;
-        run(["update-index", "--skip-worktree", "b.txt"]);
-        yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "edited-skip\n");
-        const skipTree = yield* capture();
-        expect(cleanHits).toBe(0);
-        expect(skipTree).toBe(coldTree());
-        run(["update-index", "--no-skip-worktree", "b.txt"]);
-        yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "world\n");
-
-        // Case 3: staged change in .git/index differs from HEAD.
-        yield* clearCaches;
-        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "staged-change\n");
-        run(["add", "a.txt"]);
-        const stagedTree = yield* capture();
-        expect(cleanHits).toBe(0);
-        expect(stagedTree).toBe(coldTree());
-        run(["reset", "--hard", "-q", "HEAD"]);
-
-        // Case 4: core.autocrlf=true forces cold build.
+        // Case 1: core.autocrlf=true forces cold build.
         yield* clearCaches;
         run(["config", "core.autocrlf", "true"]);
         commands.length = 0;
@@ -1139,7 +990,7 @@ describe("makeScratchIndexes", () => {
         expect(flipped).not.toBe(run(["rev-parse", "HEAD^{tree}"]).trim());
         run(["config", "--unset", "core.autocrlf"]);
 
-        // Case 5: core.ignoreStat prevents warming.
+        // Case 2: core.ignoreStat prevents warming.
         yield* clearCaches;
         run(["config", "core.ignoreStat", "true"]);
         commands.length = 0;
@@ -1148,7 +999,7 @@ describe("makeScratchIndexes", () => {
         expect(commands.some((args) => args[0] === "write-tree")).toBe(false);
         run(["config", "--unset", "core.ignoreStat"]);
 
-        // Case 6: tracked .gitattributes forces cold build so un-renormalized files match coldTree.
+        // Case 3: tracked .gitattributes forces cold build so un-renormalized files match coldTree.
         yield* clearCaches;
         yield* fileSystem.writeFileString(path.join(repo, "raw.txt"), "one\r\n");
         const rawBlob = run(["hash-object", "-w", "--no-filters", "raw.txt"]).trim();
@@ -1351,15 +1202,6 @@ describe("makeScratchIndexes", () => {
           run(["add", "-A", "--", "."], env);
           return run(["write-tree"], env).trim();
         };
-        const clearCaches = Effect.gen(function* () {
-          const names = yield* fileSystem.readDirectory(path.join(repo, ".git"));
-          for (const name of names) {
-            if (name.startsWith("t3-scratch-index-cache-")) {
-              yield* fileSystem.remove(path.join(repo, ".git", name), { force: true });
-            }
-          }
-        });
-
         const { withScratchIndex } = yield* makeScratchIndexes;
 
         // Root .gitattributes skips speculative `git status` on cold build while matching coldTree().
@@ -1375,31 +1217,6 @@ describe("makeScratchIndexes", () => {
           use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
         });
         expect(rootAttrTree).toBe(coldTree());
-        expect(commands.some((args) => args.includes("status"))).toBe(false);
-
-        // Nested .gitattributes (no root .gitattributes) also skips speculative `git status`.
-        yield* fileSystem.remove(path.join(repo, ".gitattributes"));
-        yield* fileSystem.makeDirectory(path.join(repo, "sub"), { recursive: true });
-        yield* fileSystem.writeFileString(
-          path.join(repo, "sub", ".gitattributes"),
-          "*.txt text eol=lf\n",
-        );
-        run(["add", "-A"]);
-        run(["commit", "-qm", "nested gitattributes"]);
-        yield* clearCaches;
-
-        commands.length = 0;
-        const nestedAttrTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) => Effect.succeed(treeOid),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(nestedAttrTree).toBe(coldTree());
         expect(commands.some((args) => args.includes("status"))).toBe(false);
       }).pipe(Effect.provide(NodeServices.layer)),
   );

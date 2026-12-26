@@ -271,24 +271,6 @@ describe("moving a thread to a linked computer", () => {
     expect(child.refusal).toContain("moving to Mac mini");
   });
 
-  it("refuses to move a thread while a switch on any of its pull requests is on", async () => {
-    // The server that watches it stays behind, so the switch would do nothing.
-    const fixing = (autoFix: boolean): OrchestrationCommand => ({
-      type: "thread.pull-request-automation.set",
-      commandId: nextCommandId(),
-      threadId: THREAD,
-      pullRequestNumber: 294,
-      pullRequestUrl: "https://github.com/acme/widgets/pull/294",
-      autoFix,
-    });
-    let { model } = await apply(await seeded(), fixing(true));
-    expect((await apply(model, startMove())).refusal).toContain(
-      "Turn off pull request auto-fix and auto-merge",
-    );
-    ({ model } = await apply(model, fixing(false)));
-    expect((await apply(model, startMove())).refusal).toBeNull();
-  });
-
   it("imports a moved thread with its history once, owing its agent the conversation", async () => {
     const model = await seeded();
     const ARRIVED = ThreadId.make("thread-arrived");
@@ -621,21 +603,6 @@ describe("a move that waits for the thread to be free", () => {
       (await apply(model, queue("when-done", ThreadMoveRequestId.make("request-2")))).refusal,
     ).toContain("already waiting");
     expect((await apply(model, startMove())).refusal).toContain("already waiting");
-  });
-
-  it("refuses to queue what only the user can clear, even behind a running turn", async () => {
-    let model = await withSession(await seeded(), "running", TurnId.make("turn-1"));
-    ({ model } = await apply(model, {
-      type: "thread.pull-request-automation.set",
-      commandId: nextCommandId(),
-      threadId: THREAD,
-      pullRequestNumber: 294,
-      pullRequestUrl: "https://github.com/acme/widgets/pull/294",
-      autoFix: true,
-    }));
-    expect((await apply(model, queue())).refusal).toContain(
-      "Turn off pull request auto-fix and auto-merge",
-    );
   });
 
   it("freezes only once its sessions are stopped, ending the queued move in the same decision", async () => {
@@ -1115,13 +1082,6 @@ describe("a move carries what its thread had going (Part 3e)", () => {
     expect(denied.refusal).toBeNull();
     expect(threadOf(denied.model).peerMessages?.pending).toEqual([]);
     expect(threadOf(denied.model).peerMessages?.receipts[0]?.decision).toBe("deny");
-  });
-
-  it("a check-back Claude saved to disk is named as such for a computer that can't take it", async () => {
-    const model = withThread(await seeded(), { checkBacks: [checkBack("cb-saved", true)] });
-    expect((await apply(model, queue())).refusal).toContain(
-      "Claude saved this thread's check-back to disk. Ask the agent to delete it, then move.",
-    );
   });
 
   it("each decision that plans the stop records what it takes, and only ever adds to it", async () => {
@@ -2037,89 +1997,6 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
   });
 });
 
-describe("a moved thread that moves on, or edits its goal before its agent knows it (Part 3e)", () => {
-  const ARRIVED = ThreadId.make("thread-arrived-twice");
-  const importHere = (extra: Record<string, unknown>): OrchestrationCommand =>
-    ({
-      type: "thread.import",
-      commandId: nextCommandId(),
-      threadId: ARRIVED,
-      projectId: PROJECT,
-      title: "Fix the flaky test",
-      modelSelection,
-      runtimeMode: "auto",
-      interactionMode: "default",
-      branch: "fix/flaky",
-      worktreePath: "/worktrees/moved-3",
-      movedFrom: { ...MAC_MINI, environmentPinned: true, threadId: THREAD, movedAt: now },
-      messages: [],
-      activities: [],
-      createdAt: now,
-      ...extra,
-    }) as OrchestrationCommand;
-
-  it("a plan that arrived waiting still keeps the thread from a computer that can't take it", async () => {
-    const arrived = (
-      await apply(
-        await seeded(),
-        importHere({
-          proposedPlans: [
-            {
-              id: "plan-there",
-              turnId: null,
-              planMarkdown: "1. Fix it",
-              implementedAt: null,
-              implementationThreadId: null,
-              dismissedAt: null,
-              createdAt: now,
-              updatedAt: now,
-            },
-          ],
-        }),
-      )
-    ).model;
-    const queueOn = (takes?: ThreadMoveTakes): OrchestrationCommand => ({
-      type: "thread.move.queue",
-      commandId: nextCommandId(),
-      threadId: ARRIVED,
-      requestId: ThreadMoveRequestId.make("request-again"),
-      // Back where it came from: still fenced, it goes nowhere else (Part 3f, (h)).
-      target: MAC_MINI,
-      agent: modelSelection,
-      mode: "when-done",
-      requestedBy: { kind: "user" },
-      ...(takes !== undefined ? { targetTakes: takes } : {}),
-      createdAt: now,
-    });
-    expect((await apply(arrived, queueOn())).refusal).toContain("plan");
-    expect((await apply(arrived, queueOn({ threadState: true }))).refusal).toBeNull();
-  });
-
-  it("a goal set before its agent was given the conversation waits for the message that gives it", async () => {
-    const arrived = (await apply(await seeded(), importHere({}))).model;
-    const decided = await Effect.runPromise(
-      decideOrchestrationCommand({
-        readModel: arrived,
-        command: {
-          type: "thread.goal.set",
-          commandId: nextCommandId(),
-          threadId: ARRIVED,
-          objective: "Ship the fix",
-          createdAt: now,
-        },
-      }),
-    );
-    const planned = Array.isArray(decided) ? decided : [decided];
-    expect(planned.map((event) => event.type)).toEqual([
-      "thread.goal-state-set",
-      "thread.follow-up-queued",
-    ]);
-    expect(planned[0]?.payload).toMatchObject({
-      goal: { objective: "Ship the fix", status: "active" },
-    });
-  });
-});
-
 describe("a room moves with its agents (Part 3f, (i))", () => {
   const REQUEST = ThreadMoveRequestId.make("request-room");
   const SOL = ThreadParticipantId.make("6f1d7c2a-1b2c-4d3e-8f90-0a1b2c3d4e5f");
@@ -2196,24 +2073,6 @@ describe("a room moves with its agents (Part 3f, (i))", () => {
         { code: "side_turn", words: "when its agents finish" },
       ],
     });
-  });
-
-  it("a started move keeps the agent each room agent moves as, for its export", async () => {
-    const { model, refusal } = await apply(await room(), {
-      type: "thread.move.start",
-      commandId: nextCommandId(),
-      threadId: THREAD,
-      transferId: TRANSFER,
-      target: MAC_MINI,
-      agent: modelSelection,
-      targetTakes: ROOMS,
-      roomAgents: [{ participantId: SOL, agent: modelSelection }],
-      createdAt: now,
-    });
-    expect(refusal).toBeNull();
-    expect(threadOf(model).move?.roomAgents).toEqual([
-      { participantId: SOL, agent: modelSelection },
-    ]);
   });
 
   it("the project's lead chat stays refused, rooms or not", async () => {

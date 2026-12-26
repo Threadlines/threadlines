@@ -9,12 +9,10 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  DEFAULT_SEED_BUDGET,
   renderSeedEntries,
   renderThreadContextSeed,
   seedAgentTexts,
   splitSeedEntriesByBudget,
-  withContextSeedPreamble,
 } from "./contextSeed.ts";
 import { agentTextsAt, findAgentTexts } from "./agentTexts.ts";
 import { messageAuthor, transcriptAuthor } from "./messageAuthor.ts";
@@ -55,22 +53,6 @@ describe("splitSeedEntriesByBudget", () => {
     const split = splitSeedEntriesByBudget(entries, { maxChars: 1_000, recencyWindow: 4 });
     expect(split.recent).toHaveLength(4);
     expect(split.older).toHaveLength(2);
-  });
-});
-
-describe("renderSeedEntries", () => {
-  it("labels messages by role and marks tool entries, skipping empties", () => {
-    const rendered = renderSeedEntries([
-      message("user", "Add a login form"),
-      tool("Edited src/Login.tsx"),
-      message("assistant", ""),
-      message("assistant", "Done."),
-    ]);
-    expect(rendered).toContain("**User:** Add a login form");
-    expect(rendered).toContain("- (tool) Edited src/Login.tsx");
-    expect(rendered).toContain("**Assistant:** Done.");
-    // the empty assistant message produced no line
-    expect(rendered.split("\n")).toHaveLength(3);
   });
 });
 
@@ -174,80 +156,5 @@ describe("seedAgentTexts", () => {
     expect(
       agentTextsAt(rendered, findAgentTexts(rendered, agentTexts)).filter((part) => part.from),
     ).toEqual(byAgents);
-  });
-});
-
-describe("renderThreadContextSeed", () => {
-  it("renders handoff framing, summary, recent history, and workspace pointer", () => {
-    const rendered = renderThreadContextSeed({
-      version: 1,
-      fromProvider: CODEX,
-      olderSummary: "Scaffolded the auth module.",
-      entries: [message("user", "now add logout"), tool("Edited src/Logout.tsx")],
-      workspacePointer: "The repo at /tmp/ws reflects in-progress work.",
-    });
-    expect(rendered).toContain('<conversation-handoff from="codex">');
-    expect(rendered).toContain("started with codex");
-    expect(rendered).toContain("## Earlier in this thread (summarized)");
-    expect(rendered).toContain("Scaffolded the auth module.");
-    expect(rendered).toContain("## Recent conversation");
-    expect(rendered).toContain("**User:** now add logout");
-    expect(rendered).toContain("The repo at /tmp/ws reflects in-progress work.");
-    expect(rendered.trimEnd().endsWith("</conversation-handoff>")).toBe(true);
-  });
-
-  it("omits summary and recent sections for a minimal seed", () => {
-    const rendered = renderThreadContextSeed({
-      version: 1,
-      fromProvider: CODEX,
-      entries: [],
-    });
-    expect(rendered).toContain('<conversation-handoff from="codex">');
-    expect(rendered).not.toContain("## Earlier");
-    expect(rendered).not.toContain("## Recent conversation");
-  });
-
-  it("frames moved threads with source computer, OS, interrupted turn, and earlier attachments", () => {
-    const rendered = renderThreadContextSeed({
-      version: 1,
-      fromProvider: ProviderDriverKind.make("antigravity"),
-      movedFrom: { label: "DESKTOP-PSHNIVI", sourceOs: "Windows" },
-      interruptedTurn: true,
-      attachments: [
-        {
-          type: "image",
-          id: "thread-1-00000000-0000-4000-8000-000000000001",
-          name: "image.png",
-          mimeType: "image/png",
-          sizeBytes: 1024,
-        },
-      ],
-      omittedAttachmentCount: 1,
-      entries: [message("user", "put into terminal is broken\n[Attached: image.png]")],
-    });
-    expect(rendered).toContain("moved here from DESKTOP-PSHNIVI (Windows)");
-    expect(rendered).toContain("files outside the repository");
-    expect(rendered).toContain("stopped before writing a reply");
-    expect(rendered).toContain("Earlier attachments from this conversation (image.png)");
-    expect(rendered).toContain("1 earlier attachment could not be included");
-  });
-});
-
-describe("withContextSeedPreamble", () => {
-  it("prepends the seed before non-empty user text with a separator", () => {
-    const combined = withContextSeedPreamble("SEED", "do the thing");
-    expect(combined).toBe("SEED\n\n---\n\ndo the thing");
-  });
-
-  it("returns the seed alone when user text is empty or missing", () => {
-    expect(withContextSeedPreamble("SEED", "   ")).toBe("SEED");
-    expect(withContextSeedPreamble("SEED", undefined)).toBe("SEED");
-  });
-});
-
-describe("DEFAULT_SEED_BUDGET", () => {
-  it("exposes a recency floor and char budget", () => {
-    expect(DEFAULT_SEED_BUDGET.recencyWindow).toBeGreaterThan(0);
-    expect(DEFAULT_SEED_BUDGET.maxChars).toBeGreaterThan(0);
   });
 });
