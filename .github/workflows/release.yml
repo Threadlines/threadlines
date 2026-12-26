@@ -71,6 +71,7 @@ jobs:
       build_windows: ${{ steps.release_meta.outputs.build_windows }}
       build_macos: ${{ steps.release_meta.outputs.build_macos }}
       build_linux: ${{ steps.release_meta.outputs.build_linux }}
+      desktop_tools: ${{ steps.release_meta.outputs.desktop_tools }}
       macos_matrix: ${{ steps.release_meta.outputs.macos_matrix }}
       needs_mac_manifest_merge: ${{ steps.release_meta.outputs.needs_mac_manifest_merge }}
       draft_created: ${{ steps.create_draft.outputs.draft_created }}
@@ -298,6 +299,14 @@ jobs:
           echo "macos_matrix=$macos_matrix" >> "$GITHUB_OUTPUT"
           echo "needs_mac_manifest_merge=$needs_mac_manifest_merge" >> "$GITHUB_OUTPUT"
 
+          # All platforms install the same locked versions. Keep unrelated package
+          # updates from saving another copy of the desktop downloads.
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const electron = require("./apps/desktop/node_modules/electron/package.json");
+          const builder = require("./apps/desktop/node_modules/electron-builder/package.json");
+          console.log(`desktop_tools=${electron.version}-${builder.version}`);
+          NODE
+
       - name: Align release package versions
         run: node scripts/update-release-package-versions.ts "${{ steps.release_meta.outputs.version }}"
 
@@ -444,10 +453,7 @@ jobs:
             ~/AppData/Local/electron/Cache
             ~/AppData/Local/electron-builder/Cache
             ~/AppData/Local/TrustedSigningModule
-          key: windows-x64-desktop-ts0.5.8-${{ hashFiles('pnpm-lock.yaml', 'package.json', 'apps/desktop/package.json') }}
-          restore-keys: |
-            windows-x64-desktop-ts0.5.8-
-            windows-x64-desktop-
+          key: desktop-downloads-v1-${{ needs.preflight.outputs.desktop_tools }}-windows-x64-ts0.5.8
 
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
@@ -656,10 +662,7 @@ jobs:
           path: |
             ~/Library/Caches/electron
             ~/Library/Caches/electron-builder
-          key: macos-${{ matrix.arch }}-desktop-${{ hashFiles('pnpm-lock.yaml', 'package.json', 'apps/desktop/package.json') }}
-          restore-keys: |
-            macos-${{ matrix.arch }}-desktop-
-            macos-desktop-
+          key: desktop-downloads-v1-${{ needs.preflight.outputs.desktop_tools }}-macos-${{ matrix.arch }}
 
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
@@ -863,9 +866,8 @@ jobs:
           path: |
             ~/.cache/electron
             ~/.cache/electron-builder
-          key: linux-x64-desktop-${{ hashFiles('pnpm-lock.yaml', 'package.json', 'apps/desktop/package.json') }}
-          restore-keys: |
-            linux-x64-desktop-
+          # Match the AppImage toolset pinned in scripts/build-desktop-artifact.ts.
+          key: desktop-downloads-v1-${{ needs.preflight.outputs.desktop_tools }}-linux-x64-appimage1.0.3
 
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
