@@ -457,6 +457,16 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
+  // An account switch waits for the work the thread's agent waits on, and then
+  // carries the thread on. Work left running for good, like a dev server, may
+  // never let it go, so that thread still reads as failed.
+  if (
+    thread.session?.lastErrorUsageLimit?.switchAfterWork === true &&
+    isWaitingOnBackgroundTasks(thread.latestTurn, thread.session)
+  ) {
+    return WAITING_PILL;
+  }
+
   if (thread.session?.status === "error") {
     // Failed threads previously showed nothing -- indistinguishable from
     // healthy idle ones, which is the worst place for a failure to hide.

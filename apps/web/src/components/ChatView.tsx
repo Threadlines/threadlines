@@ -8694,6 +8694,36 @@ export default function ChatView(props: ChatViewProps) {
   const continuation = usageContinuation(activeThread?.session);
   const activeSessionContinueAt = continuation?.at ?? null;
   const switchingOnLimit = continuation?.accountSwitch !== undefined;
+  const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
+  const heldSwitchLimit = activeSessionUsageLimit?.switchAfterWork ? activeSessionUsageLimit : null;
+  const [usageClock, setUsageClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (
+      !activeSessionUsageLimit ||
+      switchingOnLimit ||
+      (heldSwitchLimit === null && (!usageSwitchAccounts?.length || providerStatuses.length < 2))
+    ) {
+      return;
+    }
+    // A new reading could be newer than the last tick. Recheck it immediately.
+    const refresh = () => setUsageClock(Date.now());
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, [
+    activeSessionUsageLimit,
+    heldSwitchLimit,
+    switchingOnLimit,
+    usageSwitchAccounts,
+    providerStatuses,
+  ]);
+  // Once the work ends, the server drops the switch if the limit has reset or
+  // the user closed the notice (an older app still lets them).
+  const switchAfterWork =
+    Date.parse(heldSwitchLimit?.resetsAt ?? "") > usageClock &&
+    activeThread?.session?.lastErrorDismissedAt == null;
+  // The notice then offers Cancel in place of the Continue at reset switch.
+  const cancelsSwitch = switchingOnLimit || switchAfterWork;
   const [continueAtResetSavingThreadId, setContinueAtResetSavingThreadId] =
     useState<ThreadId | null>(null);
   const onContinueAtResetChange = useCallback(
@@ -8703,7 +8733,7 @@ export default function ChatView(props: ChatViewProps) {
       if (!api) {
         addComputerNotConnectedNotice({
           environmentId,
-          failure: switchingOnLimit
+          failure: cancelsSwitch
             ? "Couldn't cancel the automatic switch"
             : "Couldn't change Continue at reset",
         });
@@ -8723,7 +8753,7 @@ export default function ChatView(props: ChatViewProps) {
       } catch (err) {
         toastManager.add(
           failureNotice({
-            title: switchingOnLimit
+            title: cancelsSwitch
               ? "Couldn't cancel the automatic switch"
               : enabled
                 ? "Couldn't turn on Continue at reset"
@@ -8735,7 +8765,7 @@ export default function ChatView(props: ChatViewProps) {
         setContinueAtResetSavingThreadId((current) => (current === threadId ? null : current));
       }
     },
-    [activeSessionLastErrorAt, activeThreadIdForError, environmentId, switchingOnLimit],
+    [activeSessionLastErrorAt, activeThreadIdForError, cancelsSwitch, environmentId],
   );
   const threadUsageLimitNotice = useMemo<UsageLimitNoticeState | null>(
     () =>
@@ -8746,6 +8776,7 @@ export default function ChatView(props: ChatViewProps) {
             resetsAt: activeSessionUsageLimit.resetsAt,
             continueAt: activeSessionContinueAt,
             switchingOnLimit,
+            switchAfterWork,
             canContinue: activeSessionUsageLimit.resetsAt !== null,
             isSaving:
               continueAtResetSavingThreadId !== null &&
@@ -8755,6 +8786,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeSessionContinueAt,
       switchingOnLimit,
+      switchAfterWork,
       activeSessionLastErrorAt,
       activeSessionUsageLimit,
       activeThreadIdForError,
@@ -8772,23 +8804,6 @@ export default function ChatView(props: ChatViewProps) {
         : activeThread?.participants?.find(
             (agent) => agent.id === activeSessionParticipantId && agent.leftAt === null,
           )?.modelSelection;
-  const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
-  const [usageClock, setUsageClock] = useState(() => Date.now());
-  useEffect(() => {
-    if (
-      !activeSessionUsageLimit ||
-      switchingOnLimit ||
-      !usageSwitchAccounts?.length ||
-      providerStatuses.length < 2
-    ) {
-      return;
-    }
-    // A new reading could be newer than the last tick. Recheck it immediately.
-    const refresh = () => setUsageClock(Date.now());
-    refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    return () => window.clearInterval(timer);
-  }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
     if (!activeThread || !usageLimitModel || switchingOnLimit) return [];
     const sessionInstanceId =
