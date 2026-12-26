@@ -686,6 +686,8 @@ const serverCommandId = (tag: string): CommandId =>
 
 const HANDLED_TURN_START_KEY_MAX = 10_000;
 const HANDLED_TURN_START_KEY_TTL = Duration.minutes(30);
+const ANSWERED_APPROVAL_MAX = 1_000;
+const ANSWERED_APPROVAL_TTL = Duration.minutes(30);
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const PROVIDER_INTERRUPT_ACK_TIMEOUT = Duration.seconds(10);
 /** How long preparing a session for a turn (a restart included) may take. */
@@ -1049,6 +1051,14 @@ const make = Effect.gen(function* () {
         Cache.set(handledTurnStartKeys, key, true).pipe(Effect.as(Option.isSome(cached))),
       ),
     );
+
+  // Approvals the user's answer already went out for. The first answer stands: a
+  // second one (a double click, or another device) goes nowhere and is no failure.
+  const answeredApprovals = yield* Cache.make<string, true>({
+    capacity: ANSWERED_APPROVAL_MAX,
+    timeToLive: ANSWERED_APPROVAL_TTL,
+    lookup: () => Effect.succeed(true),
+  });
 
   const threadModelSelections = new Map<string, ModelSelection>();
   /** When each turn start came off the event bus, for turn latency. */
@@ -8093,6 +8103,8 @@ const make = Effect.gen(function* () {
     if (!thread) {
       return;
     }
+    const answerKey = `${event.payload.threadId}:${event.payload.requestId}`;
+    if (Option.isSome(yield* Cache.getOption(answeredApprovals, answerKey))) return;
     const hasSession = thread.session && thread.session.status !== "stopped";
     if (!hasSession) {
       return yield* appendProviderFailureActivity({
@@ -8107,6 +8119,7 @@ const make = Effect.gen(function* () {
     }
 
     const approvalSessionKey = yield* resolveSlotSessionKey(event.payload.threadId);
+    yield* Cache.set(answeredApprovals, answerKey, true);
     yield* providerService
       .respondToRequest({
         threadId: approvalSessionKey,
@@ -8115,17 +8128,22 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.catchCause((cause) =>
-          appendProviderFailureActivity({
-            threadId: event.payload.threadId,
-            kind: "provider.approval.respond.failed",
-            summary: "Provider approval response failed",
-            detail: isUnknownPendingApprovalRequestError(cause)
-              ? stalePendingRequestDetail("approval", event.payload.requestId)
-              : Cause.pretty(cause),
-            turnId: null,
-            createdAt: event.payload.createdAt,
-            requestId: event.payload.requestId,
-          }),
+          // This answer never arrived, so the user can give another.
+          Cache.invalidate(answeredApprovals, answerKey).pipe(
+            Effect.andThen(
+              appendProviderFailureActivity({
+                threadId: event.payload.threadId,
+                kind: "provider.approval.respond.failed",
+                summary: "Provider approval response failed",
+                detail: isUnknownPendingApprovalRequestError(cause)
+                  ? stalePendingRequestDetail("approval", event.payload.requestId)
+                  : Cause.pretty(cause),
+                turnId: null,
+                createdAt: event.payload.createdAt,
+                requestId: event.payload.requestId,
+              }),
+            ),
+          ),
         ),
       );
   });

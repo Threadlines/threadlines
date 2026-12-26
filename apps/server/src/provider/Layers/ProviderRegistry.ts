@@ -690,6 +690,17 @@ export const ProviderRegistryLive = Layer.effect(
     // Serialize `syncLiveSources` so a rapid burst of reconciles doesn't
     // interleave two passes clobbering each other's fiber bookkeeping.
     const syncSemaphore = yield* Semaphore.make(1);
+    // One change or publish at a time. Saving to disk happens between the two,
+    // outside this, so a slow disk doesn't hold up the other agents.
+    const changeSemaphore = yield* Semaphore.make(1);
+    // Always the providers as they are now, never the ones a change made: while
+    // a check that saw "installing" was being saved, the install could publish
+    // "done", and clients then kept showing the install as running.
+    const publishCurrentProviders = changeSemaphore.withPermits(1)(
+      Ref.get(providersRef).pipe(
+        Effect.flatMap((providers) => PubSub.publish(changesPubSub, providers)),
+      ),
+    );
 
     const getLiveSources: Effect.Effect<ReadonlyArray<ProviderSnapshotSource>> = Ref.get(
       liveSubsRef,
@@ -731,13 +742,10 @@ export const ProviderRegistryLive = Layer.effect(
       };
     });
 
-    const upsertProviders = Effect.fn("upsertProviders")(function* (
+    /** Only under `changeSemaphore`, and the caller publishes; else `upsertProviders`. */
+    const changeProviders = Effect.fn("changeProviders")(function* (
       nextProviders: ReadonlyArray<ServerProvider>,
-      options?: {
-        readonly publish?: boolean;
-        readonly persist?: boolean;
-        readonly replace?: boolean;
-      },
+      options?: { readonly replace?: boolean },
     ) {
       const nextProvidersWithUpdateState = yield* Effect.forEach(
         nextProviders,
@@ -776,18 +784,33 @@ export const ProviderRegistryLive = Layer.effect(
         },
       );
 
-      if (haveProvidersChanged(previousProviders, providers)) {
+      return {
+        providers,
+        providersToPersist,
+        changed: haveProvidersChanged(previousProviders, providers),
+      };
+    });
+
+    const upsertProviders = Effect.fn("upsertProviders")(function* (
+      nextProviders: ReadonlyArray<ServerProvider>,
+      options?: {
+        readonly publish?: boolean;
+        readonly persist?: boolean;
+        readonly replace?: boolean;
+      },
+    ) {
+      const { providers, providersToPersist, changed } = yield* changeSemaphore.withPermits(1)(
+        changeProviders(nextProviders, options),
+      );
+      if (changed) {
         if (options?.persist !== false && providersToPersist.length > 0) {
           yield* Effect.forEach(providersToPersist, persistProvider, {
             concurrency: "unbounded",
             discard: true,
           });
         }
-        if (options?.publish !== false) {
-          yield* PubSub.publish(changesPubSub, providers);
-        }
+        if (options?.publish !== false) yield* publishCurrentProviders;
       }
-
       return providers;
     });
 
@@ -800,7 +823,7 @@ export const ProviderRegistryLive = Layer.effect(
       return yield* upsertProviders([provider], options);
     });
 
-    const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
+    const changeMaintenanceActionState = Effect.fn("changeMaintenanceActionState")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly action: ProviderMaintenanceActionKind;
@@ -829,13 +852,25 @@ export const ProviderRegistryLive = Layer.effect(
           (candidate) => candidate.instanceId === input.instanceId,
         );
         if (!matchingProvider) {
-          return existingProviders;
+          return { providers: existingProviders, changed: false };
         }
 
         const nextProvider = yield* applyProviderUpdateState(matchingProvider);
-        return yield* upsertProviders([nextProvider], {
-          persist: false,
-        });
+        return yield* changeProviders([nextProvider]);
+      },
+    );
+
+    const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
+      function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly action: ProviderMaintenanceActionKind;
+        readonly state: ServerProviderUpdateState | null;
+      }) {
+        const { providers, changed } = yield* changeSemaphore.withPermits(1)(
+          changeMaintenanceActionState(input),
+        );
+        if (changed) yield* publishCurrentProviders;
+        return providers;
       },
     );
 
@@ -1089,9 +1124,7 @@ export const ProviderRegistryLive = Layer.effect(
             return [[previousProviders, providers] as const, providers];
           },
         );
-        if (haveProvidersChanged(previousProviders, providers)) {
-          yield* PubSub.publish(changesPubSub, providers);
-        }
+        if (haveProvidersChanged(previousProviders, providers)) yield* publishCurrentProviders;
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
           for (const instanceId of previous.keys()) {

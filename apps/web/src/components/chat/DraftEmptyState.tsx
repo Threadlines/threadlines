@@ -512,12 +512,18 @@ function StarterPrompts({
   const hasContent = useComposerDraftStore((state) =>
     composerDraftHasUserContent(state.getComposerDraft(composerTarget)),
   );
-  if (environmentId === null || !isFirstChat || hasContent || !providers.some(isProviderReady)) {
-    return null;
-  }
+  const isOffered =
+    environmentId !== null && isFirstChat && !hasContent && providers.some(isProviderReady);
+  const projectCwd = useStore((state) =>
+    isOffered && !isGeneralChat
+      ? (selectProjectByRef(state, currentProjectRef)?.cwd ?? null)
+      : null,
+  );
+  const status = useGitStatus({ environmentId, cwd: projectCwd, localOnly: true });
+  if (!isOffered) return null;
   return (
     <div className={STARTER_ROW_CLASS} data-testid="starter-prompts">
-      {starterPrompts(isGeneralChat).map(({ id, text }) => (
+      {starterPrompts(isGeneralChat, status.data?.isRepo !== false).map(({ id, text }) => (
         <Button
           key={id}
           size="sm"

@@ -419,22 +419,36 @@ export function AgentSetupScreen() {
 
   let title: string;
   let lede: ReactNode;
+  // Kept whole, or a name like "SAM-PC" breaks at its hyphen.
+  const onComputer = (
+    <>
+      on <span className="inline-block max-w-full">{computerName}.</span>
+    </>
+  );
   if (phase === "looking") {
     title = "Checking your setup";
-    lede = `Looking for coding agents and projects on ${computerName}.`;
+    lede = <>Looking for coding agents and projects {onComputer}</>;
   } else if (phase === "agents") {
     const foundNames = agents.filter(agentFound).map(({ definition }) => definition.label);
     if (foundNames.length === 0) {
       title = "Add an agent to start";
-      lede = `Threadlines runs coding agents on ${computerName}. Start free, or install one you already use.`;
+      lede = (
+        <>Threadlines runs coding agents {onComputer} Start free, or install one you already use.</>
+      );
     } else {
       title = agents.some(({ status }) => status.kind === "needsSignIn")
         ? "Sign in to start"
         : "Get an agent ready";
       lede =
-        foundNames.length === 1
-          ? `${foundNames[0]} is on ${computerName}.`
-          : `${joinNames(foundNames)} are on ${computerName}. One is enough.`;
+        foundNames.length === 1 ? (
+          <>
+            {foundNames[0]} is {onComputer}
+          </>
+        ) : (
+          <>
+            {joinNames(foundNames)} are {onComputer} One is enough.
+          </>
+        );
     }
   } else {
     const signedOut = agents

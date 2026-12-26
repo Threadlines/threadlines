@@ -41,8 +41,15 @@ const PROJECT_PROMPTS: ReadonlyArray<StarterPrompt> = [
   { id: "find_small_bug", text: "Find a small bug and show me the fix" },
 ];
 
-export function starterPrompts(isGeneralChat: boolean): ReadonlyArray<StarterPrompt> {
-  return isGeneralChat ? GENERAL_CHAT_PROMPTS : PROJECT_PROMPTS;
+export function starterPrompts(
+  isGeneralChat: boolean,
+  /** False once the project's folder is known to hold no repository, so no changes to review. */
+  hasRepository = true,
+): ReadonlyArray<StarterPrompt> {
+  if (isGeneralChat) return GENERAL_CHAT_PROMPTS;
+  return hasRepository
+    ? PROJECT_PROMPTS
+    : PROJECT_PROMPTS.filter((prompt) => prompt.id !== "review_recent_changes");
 }
 
 /** Which suggestion a message was, if it was one. */

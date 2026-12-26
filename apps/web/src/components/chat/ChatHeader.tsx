@@ -78,6 +78,8 @@ interface ChatHeaderProps {
   activeProjectName: string | undefined;
   isGeneralChat?: boolean | undefined;
   isGitRepo: boolean;
+  /** There is no Git to run on the project's computer. */
+  gitMissing?: boolean;
   /** The folder the project crumb's menu acts on: the thread's worktree or
    *  saved General Chat scratch folder when it has one. Null for unsent draft
    *  General Chats and threads without a project, whose crumb is a label. */
@@ -407,6 +409,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeProjectName,
   isGeneralChat = false,
   isGitRepo,
+  gitMissing = false,
   openInCwd,
   projectCwd,
   checkoutBranch,
@@ -547,8 +550,14 @@ export const ChatHeader = memo(function ChatHeader({
           <LeadChatChip threadRef={activeThreadRef} />
         ) : null}
         {outsideOrigin ? <OutsideOriginLabel origin={outsideOrigin} /> : null}
-        {activeProjectName && !isGitRepo && sourceControlAvailable && (
-          <TooltipWrapper tooltip="This folder isn't a git repository. Chat works; source control, diffs, and refs need git. Run git init to enable them.">
+        {activeProjectName && (!isGitRepo || gitMissing) && sourceControlAvailable && (
+          <TooltipWrapper
+            tooltip={
+              gitMissing
+                ? "Git isn't installed. Chat works; source control, diffs, and branches need Git."
+                : "This folder isn't a git repository. Chat works; source control, diffs, and refs need git. Run git init to enable them."
+            }
+          >
             <span className="shrink-0 cursor-default text-[11px] leading-none text-amber-700/90 dark:text-amber-400/90">
               No Git
             </span>

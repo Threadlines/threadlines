@@ -473,6 +473,10 @@ export function formatReleaseNotes(input: FormatReleaseNotesInput): string {
   ].join("\n");
 }
 
+/** Windows doesn't know a build this new yet, and hides the way past its warning. */
+const NIGHTLY_WINDOWS_NOTE =
+  'On Windows, if you see "Windows protected your PC", choose **More info**, then **Run anyway**.';
+
 /**
  * The release body: the notes, then the hidden block the app reads for
  * "What's new" (packages/shared/src/releaseNotes.ts). The block keeps each
@@ -492,7 +496,7 @@ export function formatReleaseNotesBody(input: FormatReleaseNotesInput): string {
     ...(input.curated?.title ? { title: input.curated.title } : {}),
     changes,
   });
-  return `${formatReleaseNotes(input)}\n${block}\n`;
+  return `${formatReleaseNotes(input)}\n${input.channel === "nightly" ? `${NIGHTLY_WINDOWS_NOTE}\n\n` : ""}${block}\n`;
 }
 
 function main(): void {

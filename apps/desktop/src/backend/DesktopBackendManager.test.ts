@@ -1402,6 +1402,31 @@ describe("DesktopBackendManager", () => {
     }),
   );
 
+  it.effect("doesn't talk about an update on a computer that has no data yet", () =>
+    Effect.gen(function* () {
+      const backend = yield* compactingBackend();
+      const managerLayer = makeManagerLayer({
+        ...backend,
+        httpClientLayer: httpClientLayer(() => Effect.never),
+      });
+
+      yield* Effect.gen(function* () {
+        const manager = yield* DesktopBackendManager.DesktopBackendManager;
+        yield* manager.start;
+        yield* backend.print("Running migration 1_OrchestrationEvents (1 of 2) [step 1 of 2]");
+        yield* backend.print("Finished migration 1_OrchestrationEvents in 5ms (5ms, CPU 5ms)");
+        yield* backend.print("Running migration 2_OrchestrationReceipts (2 of 2) [step 2 of 2]");
+        yield* TestClock.adjust(Duration.seconds(5));
+        assert.isTrue(yield* backend.statusOpen);
+        assert.equal(yield* backend.lastMode, "firstStart");
+        yield* backend.print("Finished migration 2_OrchestrationReceipts in 5ms (5ms, CPU 5ms)");
+        yield* backend.print("Migrations ran successfully in 10ms");
+        yield* TestClock.adjust(Duration.seconds(5));
+        assert.equal(yield* backend.lastMode, "firstStart");
+      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
+    }),
+  );
+
   it.effect("gives up on a backend that hangs after its compaction", () =>
     Effect.gen(function* () {
       const backend = yield* compactingBackend();

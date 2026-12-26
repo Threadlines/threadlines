@@ -270,6 +270,18 @@ alsoImproved: []
   );
 });
 
+it("tells nightly readers how to get past the Windows warning", () => {
+  const body = formatReleaseNotesBody({
+    channel: "nightly",
+    currentTag: "v0.0.19-nightly.20260502.106",
+    previousTag: "v0.0.18",
+    repository: undefined,
+    commits: [],
+  });
+  assert.match(body, /Windows protected your PC/);
+  assert.deepEqual(parseReleaseNotesBlock(body)?.changes, []);
+});
+
 it("ends the body with a hidden block that keeps each change's own title and the stable title", () => {
   const curated = parseCuratedReleaseContent(`---
 title: "Fleet: your computers work as one"
@@ -304,6 +316,7 @@ alsoImproved: []
 
   // The visible notes drop the "fix(web):" type; the block keeps what it meant.
   assert.match(body, /- Rename computers from the Fleet list in \[#581\]/);
+  assert.notMatch(body, /Windows protected your PC/);
   assert.deepEqual(parseReleaseNotesBlock(body), {
     v: 2,
     title: "Fleet: your computers work as one",

@@ -1182,7 +1182,7 @@ export function createStagePackageJson(input: StagePackageJsonInput): StagePacka
     buildVersion: input.appVersion,
     threadlinesCommitHash: input.commitHash,
     private: true,
-    description: "Threadlines desktop build",
+    description: "Run coding agents on your computer",
     author: "Threadlines",
     main: "apps/desktop/dist-electron/main.cjs",
     packageManager: rootPackageJson.packageManager,

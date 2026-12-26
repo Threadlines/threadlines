@@ -1400,7 +1400,15 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           const status = await api.vcs
             .refreshLocalStatus({ cwd: createdProject.cwd })
             .catch(() => null);
-          if (status?.isRepo === false) {
+          if (status?.gitMissing) {
+            toastManager.add(
+              stackedThreadToast({
+                type: "warning",
+                title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
+                description: "Git isn't installed. Set it up in Settings › Source Control.",
+              }),
+            );
+          } else if (status?.isRepo === false) {
             try {
               await api.vcs.init({
                 cwd: createdProject.cwd,

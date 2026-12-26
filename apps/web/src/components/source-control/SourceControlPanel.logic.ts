@@ -234,6 +234,11 @@ export function formatCommitCount(count: number): string {
 
 export type SourceControlAction = "commit" | "commit_push" | "pull" | "push" | "create_pr";
 
+/** Why nothing in the Source tab can run on a project without a repository. */
+export function noRepositoryReason(status: VcsStatusResult | null | undefined): string {
+  return status?.gitMissing ? "Git isn't installed." : "No Git repository.";
+}
+
 /** Why a Source tab action can't run right now, or null when it can. */
 export function sourceControlActionDisabledReason(input: {
   readonly status: VcsStatusResult | null;
@@ -250,7 +255,7 @@ export function sourceControlActionDisabledReason(input: {
     return isJj ? "Source control action in progress." : "Git action in progress.";
   }
   if (!status?.isRepo) {
-    return "No Git repository.";
+    return noRepositoryReason(status);
   }
   if (input.action === "commit") {
     if (status.jj?.hasConflicts) {

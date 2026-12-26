@@ -22,6 +22,7 @@
 export interface CheckoutStatusLike {
   readonly isRepo: boolean;
   readonly pathMissing?: boolean | undefined;
+  readonly gitMissing?: boolean | undefined;
   readonly storedWorktreeThreadId?: string | undefined;
 }
 
@@ -151,6 +152,11 @@ export function shouldShowCheckoutPicker(input: {
     return true;
   }
   if (input.selectedStatus.isRepo) {
+    return true;
+  }
+  // Without Git nobody knows what the folder is. Hidden, a message meant for a
+  // new worktree would run in the project's own folder, unasked.
+  if (input.selectedStatus.gitMissing === true) {
     return true;
   }
   if (input.selectedStatus.pathMissing === true) {

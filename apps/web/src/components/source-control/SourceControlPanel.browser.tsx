@@ -620,6 +620,36 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("leads to Git's settings instead of initializing when there is no Git", async () => {
+    const mounted = await renderPanel({
+      status: makeStatus({
+        isRepo: false,
+        gitMissing: true,
+        refName: null,
+        hasPrimaryRemote: false,
+      }),
+    });
+
+    try {
+      await expect.element(page.getByRole("button", { name: "Open Git settings" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Initialize Git" }))
+        .not.toBeInTheDocument();
+
+      gitStatusMock.refreshGitStatus.mockClear();
+      await page.getByRole("button", { name: "Check again" }).click();
+      await vi.waitFor(() => {
+        expect(gitStatusMock.refreshGitStatus).toHaveBeenCalledWith(
+          { environmentId: ENVIRONMENT_ID, cwd: CWD },
+          undefined,
+          { force: true },
+        );
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("warns about an ancestor repository and unlocks mutations only after confirmation", async () => {
     const stageChanges: EnvironmentApi["vcs"]["stageChanges"] = vi.fn(async (input) => ({
       stagedPaths: input.filePaths,

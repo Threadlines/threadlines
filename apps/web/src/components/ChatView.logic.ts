@@ -94,6 +94,18 @@ export const DEFAULT_SCROLL_END_TOLERANCE_PX = 24;
 
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);
 
+/** How many times an agent refused an answer to this approval. */
+export function countApprovalAnswerFailures(
+  activities: ReadonlyArray<Pick<OrchestrationThreadActivity, "kind" | "payload">>,
+  requestId: string,
+): number {
+  return activities.filter(
+    (activity) =>
+      activity.kind === "provider.approval.respond.failed" &&
+      (activity.payload as { readonly requestId?: unknown } | null)?.requestId === requestId,
+  ).length;
+}
+
 export function scrollMetricsDistanceFromEnd(input: {
   readonly scrollOffset: number;
   readonly viewportLength: number;

@@ -45,6 +45,8 @@ export interface StartupMigrationSnapshot {
   readonly pendingTotal?: number | undefined;
   readonly allFinishedInCurrentRun: boolean;
   readonly telemetry: StartupMigrationTelemetrySummary;
+  /** The database is being created: this launch ran its very first migration. */
+  readonly newDatabase: boolean;
   /** The server is compacting the database, before it opens it. */
   readonly compacting: boolean;
   /** How long this run's compaction took. 0 until it finished, or without one. */
@@ -133,6 +135,7 @@ export class StartupMigrationTracker {
   // Accumulated across startup attempts until initial readiness succeeds or
   // the user explicitly retries after a fatal failure.
   private readonly recordedIds = new Set<number>();
+  private newDatabase = false;
   private totalDurationMs = 0;
   private slowestMigrationId: number | undefined = undefined;
   private slowestMigrationMs: number | undefined = undefined;
@@ -153,6 +156,7 @@ export class StartupMigrationTracker {
   resetAll(): void {
     this.beginAttempt();
     this.recordedIds.clear();
+    this.newDatabase = false;
     this.totalDurationMs = 0;
     this.slowestMigrationId = undefined;
     this.slowestMigrationMs = undefined;
@@ -210,6 +214,7 @@ export class StartupMigrationTracker {
       if (pendingTotal !== undefined) {
         this.pendingTotal = pendingTotal;
       }
+      if (this.running.id === 1) this.newDatabase = true;
       this.allFinishedInCurrentRun = false;
       return true;
     }
@@ -268,6 +273,7 @@ export class StartupMigrationTracker {
       completedInCurrentRun: this.completedInCurrentRun,
       ...(this.pendingTotal !== undefined ? { pendingTotal: this.pendingTotal } : {}),
       allFinishedInCurrentRun: this.allFinishedInCurrentRun,
+      newDatabase: this.newDatabase,
       compacting: this.compacting,
       compactionMs: this.compactionMs,
       telemetry: {

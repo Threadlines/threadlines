@@ -74,6 +74,7 @@ import {
   type VcsStatusLocalResult,
   type VcsStatusRemoteResult,
   type VcsStatusResult,
+  type VcsError,
 } from "@threadlines/contracts";
 
 import {
@@ -91,7 +92,11 @@ import {
   type GitWorktreeEntry,
 } from "../vcs/GitVcsDriver.ts";
 import { JjVcsWorkflow } from "../vcs/JjVcsWorkflow.ts";
-import { VcsDriverRegistry, type VcsDriverHandle } from "../vcs/VcsDriverRegistry.ts";
+import {
+  isMissingExecutableCause,
+  VcsDriverRegistry,
+  type VcsDriverHandle,
+} from "../vcs/VcsDriverRegistry.ts";
 import { checkoutPresence } from "../vcs/CheckoutPresence.ts";
 
 export interface GitWorkflowServiceShape {
@@ -341,6 +346,12 @@ function nonRepositoryStatus(pathMissing = false): VcsStatusResult {
   };
 }
 
+/** Git isn't on this computer: there is nothing to read, and nothing went wrong. */
+const isGitMissing = (error: VcsError) =>
+  error._tag === "VcsProcessSpawnError" &&
+  error.command.startsWith("git ") &&
+  isMissingExecutableCause(error.cause);
+
 function nonRepositoryListRefs(): VcsListRefsResult {
   return {
     refs: [],
@@ -439,19 +450,18 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
 
   const detectGitRepositoryForStatus = Effect.fn("GitWorkflowService.detectGitRepositoryForStatus")(
     function* (operation: string, cwd: string) {
-      const handle = yield* registry
-        .detect({ cwd })
-        .pipe(
-          Effect.mapError((error) =>
-            unsupportedGitWorkflow(
-              operation,
-              cwd,
-              error instanceof Error ? error.message : String(error),
-            ),
+      const handle = yield* registry.detect({ cwd }).pipe(
+        Effect.catchIf(isGitMissing, () => Effect.succeed("git-missing" as const)),
+        Effect.mapError((error) =>
+          unsupportedGitWorkflow(
+            operation,
+            cwd,
+            error instanceof Error ? error.message : String(error),
           ),
-        );
-      if (!handle) {
-        return null;
+        ),
+      );
+      if (!handle || handle === "git-missing") {
+        return handle;
       }
       if (selectWorkflowDriver(handle) === null) {
         return yield* unsupportedGitWorkflow(
@@ -469,18 +479,23 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
   )(function* (
     operation: string,
     cwd: string,
+    // Only for what is shown: work on worktrees must not take a missing Git
+    // for a folder without any.
+    options?: { readonly showMissingGitAsNoRepository: true },
   ): Effect.fn.Return<GitVcsDriverShape | null, GitCommandError> {
-    const handle = yield* registry
-      .detect({ cwd })
-      .pipe(
-        Effect.mapError((error) =>
-          unsupportedGitCommand(
-            operation,
-            cwd,
-            error instanceof Error ? error.message : String(error),
-          ),
+    const handle = yield* registry.detect({ cwd }).pipe(
+      Effect.catchIf(
+        (error) => options !== undefined && isGitMissing(error),
+        () => Effect.succeed(null),
+      ),
+      Effect.mapError((error) =>
+        unsupportedGitCommand(
+          operation,
+          cwd,
+          error instanceof Error ? error.message : String(error),
         ),
-      );
+      ),
+    );
     if (!handle) {
       return null;
     }
@@ -505,9 +520,11 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
 
   const nonRepository = <A extends VcsStatusLocalResult>(
     cwd: string,
+    handle: "git-missing" | null,
     build: (missing: boolean) => A,
   ) =>
     Effect.gen(function* () {
+      if (handle === "git-missing") return { ...build(false), gitMissing: true };
       const missing = yield* isPathMissing(cwd);
       const owner = missing && git.storedWorktreeOwner ? yield* git.storedWorktreeOwner(cwd) : null;
       return { ...build(missing), ...(owner ? { storedWorktreeThreadId: owner } : {}) };
@@ -516,27 +533,29 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     status: (input) =>
       detectGitRepositoryForStatus("GitWorkflowService.status", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          handle
+          handle && handle !== "git-missing"
             ? gitManager
                 .status(input)
                 .pipe(Effect.map((status) => withRepositoryContext(status, input.cwd, handle)))
-            : nonRepository(input.cwd, nonRepositoryStatus),
+            : nonRepository(input.cwd, handle, nonRepositoryStatus),
         ),
       ),
     localStatus: (input) =>
       detectGitRepositoryForStatus("GitWorkflowService.localStatus", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          handle
+          handle && handle !== "git-missing"
             ? gitManager
                 .localStatus(input)
                 .pipe(Effect.map((status) => withRepositoryContext(status, input.cwd, handle)))
-            : nonRepository(input.cwd, nonRepositoryLocalStatus),
+            : nonRepository(input.cwd, handle, nonRepositoryLocalStatus),
         ),
       ),
     remoteStatus: (input, options) =>
       detectGitRepositoryForStatus("GitWorkflowService.remoteStatus", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          handle ? gitManager.remoteStatus(input, options) : Effect.succeed(null),
+          handle && handle !== "git-missing"
+            ? gitManager.remoteStatus(input, options)
+            : Effect.succeed(null),
         ),
       ),
     invalidateLocalStatus: gitManager.invalidateLocalStatus,
@@ -591,7 +610,9 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       gitManager.preparePullRequestThread,
     ),
     listRefs: (input) =>
-      detectGitRepositoryForCommand("GitWorkflowService.listRefs", input.cwd).pipe(
+      detectGitRepositoryForCommand("GitWorkflowService.listRefs", input.cwd, {
+        showMissingGitAsNoRepository: true,
+      }).pipe(
         Effect.flatMap((driver) =>
           driver ? driver.listRefs(input) : Effect.succeed(nonRepositoryListRefs()),
         ),

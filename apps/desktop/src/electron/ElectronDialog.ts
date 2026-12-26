@@ -34,13 +34,18 @@ export class ElectronDialog extends Context.Service<ElectronDialog, ElectronDial
   "threadlines/desktop/electron/Dialog",
 ) {}
 
+/** Linux says "Open File" otherwise. macOS shows no title. */
+const PICK_FOLDER_TITLE = "Choose a folder";
+
 const make = ElectronDialog.of({
   pickFolder: Effect.fn("desktop.electron.dialog.pickFolder")(function* (input) {
     const openDialogOptions: Electron.OpenDialogOptions = Option.match(input.defaultPath, {
       onNone: () => ({
+        title: PICK_FOLDER_TITLE,
         properties: ["openDirectory", "createDirectory"],
       }),
       onSome: (defaultPath) => ({
+        title: PICK_FOLDER_TITLE,
         properties: ["openDirectory", "createDirectory"],
         defaultPath,
       }),

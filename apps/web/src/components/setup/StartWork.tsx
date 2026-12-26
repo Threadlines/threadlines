@@ -18,6 +18,7 @@ import {
 import { type MouseEvent, type ReactNode, useId, useRef } from "react";
 
 import { cn } from "../../lib/utils";
+import { useGitStatus } from "../../lib/gitStatusState";
 import type { Project } from "../../types";
 import { ComposerSendButton } from "../chat/ComposerSendButton";
 import { COMPOSER_SURFACE_CLASS_NAME } from "../chat/composerSurface";
@@ -205,6 +206,13 @@ export function StartWork({
   const projectLabelId = useId();
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const isBusy = starting !== null;
+  // Only a folder that is a project already: one that isn't is never read before it is started.
+  const chosenProject = projects.find((project) => project.key === choice)?.project ?? null;
+  const gitStatus = useGitStatus({
+    environmentId: chosenProject?.environmentId ?? null,
+    cwd: chosenProject?.cwd ?? null,
+    localOnly: true,
+  });
 
   if (choice === null) {
     return (
@@ -295,24 +303,26 @@ export function StartWork({
       <section className="mt-7">
         <SectionLabel className="mb-2">First message</SectionLabel>
         <div className="flex flex-wrap gap-2" data-testid="start-suggestions">
-          {starterPrompts(choice === WITHOUT_PROJECT).map(({ id, text }) => (
-            <Button
-              key={id}
-              size="sm"
-              variant="outline"
-              className="max-w-full"
-              // Someone who began to write is not asking for a suggestion.
-              disabled={!canStart || hasWords}
-              onClick={() => onStart({ kind: "suggestion", id, text })}
-            >
-              <span className="truncate">{text}</span>
-              {starting?.kind === "suggestion" && starting.id === id ? (
-                <LoaderIcon className="animate-spin" aria-hidden />
-              ) : (
-                <ArrowUpIcon aria-hidden />
-              )}
-            </Button>
-          ))}
+          {starterPrompts(choice === WITHOUT_PROJECT, gitStatus.data?.isRepo !== false).map(
+            ({ id, text }) => (
+              <Button
+                key={id}
+                size="sm"
+                variant="outline"
+                className="max-w-full"
+                // Someone who began to write is not asking for a suggestion.
+                disabled={!canStart || hasWords}
+                onClick={() => onStart({ kind: "suggestion", id, text })}
+              >
+                <span className="truncate">{text}</span>
+                {starting?.kind === "suggestion" && starting.id === id ? (
+                  <LoaderIcon className="animate-spin" aria-hidden />
+                ) : (
+                  <ArrowUpIcon aria-hidden />
+                )}
+              </Button>
+            ),
+          )}
         </div>
         <div className={cn(COMPOSER_SURFACE_CLASS_NAME, "mt-2.5 border-border")}>
           {/* The chat composer's text, edges and row, so the words look the same once sent. */}
