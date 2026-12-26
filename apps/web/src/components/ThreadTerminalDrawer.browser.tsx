@@ -236,6 +236,7 @@ vi.mock("../env", () => ({ isElectron: true }));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
   useNavigate: () => navigateSpy,
+  useLocation: () => "/",
 }));
 
 import { TerminalViewport } from "./ThreadTerminalDrawer";

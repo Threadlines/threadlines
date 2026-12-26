@@ -15,7 +15,7 @@ const visualizationReadPromises = new Map<string, Promise<string>>();
 
 type VisualizationTheme = "light" | "dark";
 
-interface CodexInlineVisualizationProps {
+export interface CodexInlineVisualizationProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly file: string;

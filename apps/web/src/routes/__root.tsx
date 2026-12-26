@@ -988,10 +988,25 @@ function useWorkspaceShown(): boolean {
 }
 
 /**
+ * The thread page, which a launch into a draft or home would otherwise wait for
+ * on its first switch to a thread, then the new-thread page, then the parts a
+ * chat opens without (chatLazyParts): in the order they are likely wanted.
+ */
+async function preloadChatCode(router: ReturnType<typeof useRouter>): Promise<void> {
+  try {
+    await router.loadRouteChunk(router.routesById["/_chat/$environmentId/$threadId"]);
+    await router.loadRouteChunk(router.routesById["/_chat/draft/$draftId"]);
+    const { preloadChatParts } = await import("../components/chat/chatLazyParts");
+    await preloadChatParts();
+  } catch {
+    // Each is fetched again when something needs it.
+  }
+}
+
+/**
  * Fetches code the first interactions need once the workspace has painted:
- * the thread page, which a launch into a draft or home would otherwise wait
- * for on its first switch to a thread, the command palette's body, so the
- * first shortcut press opens it at once, the pages' sidebar lists, so the
+ * the chat pages and their parts (preloadChatCode), the command palette's body,
+ * so the first shortcut press opens it at once, the pages' sidebar lists, so the
  * first switch from the rail shows its list at once, a browser's right-click
  * menu, and the bodies of the dialogs the menus open (rename, move, set up,
  * connect, sign in) and the one an outside agent's sign-in opens, so they open
@@ -1006,9 +1021,7 @@ function AppShellIdlePreloads() {
       return;
     }
     return whenIdleAfterFirstPaint(() => {
-      void router
-        .loadRouteChunk(router.routesById["/_chat/$environmentId/$threadId"])
-        ?.catch(() => undefined);
+      void preloadChatCode(router);
       preloadCommandPaletteDialog();
       preloadDestinationLists();
       void preloadContextMenu();

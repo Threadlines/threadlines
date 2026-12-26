@@ -83,7 +83,7 @@ import { InlinePickerTrigger } from "../ui/inline-picker";
 /** The worktree pickup a draft's screen offers; null for a general chat. */
 export type DraftWorktreePickup = WorktreePickupActions;
 
-interface DraftEmptyStateProps {
+export interface DraftEmptyStateProps {
   currentProjectRef: ScopedProjectRef | null;
   currentProjectName: string | null;
   isGeneralChat: boolean;

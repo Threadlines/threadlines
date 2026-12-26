@@ -1,31 +1,12 @@
 import type { EditorId, EnvironmentId, ResolvedKeybindingsConfig } from "@threadlines/contracts";
-import { areFilesystemPathsEqual, shortenHomePath } from "@threadlines/shared/path";
-import { threadWorkingCwdLabel } from "@threadlines/shared/threadCwd";
 import { memo, useCallback, useEffect, useMemo } from "react";
-import { ChevronDownIcon, CopyIcon, FolderGit2Icon, MessagesSquareIcon } from "lucide-react";
+import { ChevronDownIcon, MessagesSquareIcon } from "lucide-react";
 import { isOpenFavoriteEditorShortcut, shortcutLabelForCommand } from "../../keybindings";
 import { usePreferredEditor } from "../../editorPreferences";
 import { useWindowDragMenu } from "../../hooks/useWindowDragPress";
-import {
-  Menu,
-  MenuGroup,
-  MenuGroupLabel,
-  MenuItem,
-  MenuPopup,
-  MenuSeparator,
-  MenuShortcut,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
-  MenuTrigger,
-} from "../ui/menu";
-import { copyWithNotice } from "../ui/copyWithNotice";
-import {
-  EditorOpenRadioGroup,
-  editorLabel,
-  editorOpenActionLabel,
-  useEditorOpenOptions,
-} from "../EditorOpenOptions";
+import { editorLabel } from "../../editorLabels";
+import { Menu, MenuPopup, MenuTrigger } from "../ui/menu";
+import { LazyProjectCrumbMenuItems } from "./chatLazyParts";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { readLocalApi } from "~/localApi";
 import { isKeyboardOwnedByDialog } from "~/commands/shortcutBlock";
@@ -69,14 +50,10 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
   availableEditors: ReadonlyArray<EditorId>;
 }) {
   const [preferredEditor, setPreferredEditor] = usePreferredEditor(availableEditors);
-  const options = useEditorOpenOptions(availableEditors);
   const openFavoriteShortcutLabel = useMemo(
     () => shortcutLabelForCommand(keybindings, "editor.openFavorite"),
     [keybindings],
   );
-
-  const inWorktree = !areFilesystemPathsEqual(cwd, projectCwd);
-  const offersDefaultEditor = canOpenInEditor && options.length > 0;
 
   const openIn = useCallback((path: string, editor: EditorId) => {
     const api = readLocalApi();
@@ -110,32 +87,6 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
     return () => window.removeEventListener("keydown", handler);
   }, [canOpenInEditor, cwd, keybindings, openIn, preferredEditor]);
 
-  /** Every editor, then Copy path, aimed at `path`. Only the thread's own
-   *  folder shows the shortcut, since that is the one it opens. */
-  const folderItems = (path: string, shortcutLabel: string | null) => (
-    <>
-      {canOpenInEditor ? (
-        options.length === 0 ? (
-          <MenuItem disabled>No installed editors found</MenuItem>
-        ) : (
-          options.map((option) => (
-            <MenuItem key={option.value} onClick={() => openIn(path, option.value)}>
-              <option.Icon aria-hidden="true" className="text-muted-foreground" />
-              {editorOpenActionLabel(option)}
-              {option.value === preferredEditor && shortcutLabel ? (
-                <MenuShortcut>{shortcutLabel}</MenuShortcut>
-              ) : null}
-            </MenuItem>
-          ))
-        )
-      ) : null}
-      <MenuItem onClick={() => void copyWithNotice(path, "path")}>
-        <CopyIcon aria-hidden="true" className="text-muted-foreground" />
-        Copy path
-      </MenuItem>
-    </>
-  );
-
   // In the desktop app, press and drag moves the window instead.
   const dragMenu = useWindowDragMenu();
 
@@ -168,57 +119,17 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
         <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
       </MenuTrigger>
       <MenuPopup align="start" className="min-w-56">
-        {inWorktree ? (
-          <MenuGroup>
-            <MenuGroupLabel className="flex min-w-0 items-center gap-1.5">
-              <FolderGit2Icon aria-hidden="true" className="size-3.5 shrink-0" />
-              Worktree{" "}
-              <span className="min-w-0 truncate font-mono font-normal">
-                {checkoutBranch ?? threadWorkingCwdLabel(cwd)}
-              </span>
-            </MenuGroupLabel>
-            {folderItems(cwd, openFavoriteShortcutLabel)}
-          </MenuGroup>
-        ) : (
-          folderItems(cwd, openFavoriteShortcutLabel)
-        )}
-        {inWorktree || offersDefaultEditor ? <MenuSeparator /> : null}
-        {inWorktree ? (
-          <MenuSub>
-            <MenuSubTrigger>Main project</MenuSubTrigger>
-            <MenuSubPopup className="min-w-52">
-              <MenuGroup>
-                <MenuGroupLabel
-                  className="max-w-72 truncate font-mono font-normal"
-                  title={projectCwd}
-                >
-                  {shortenHomePath(projectCwd)}
-                </MenuGroupLabel>
-                {folderItems(projectCwd, null)}
-              </MenuGroup>
-            </MenuSubPopup>
-          </MenuSub>
-        ) : null}
-        {offersDefaultEditor ? (
-          <>
-            {/* Picking here only changes what the shortcut opens; it launches
-                nothing. */}
-            <MenuSub>
-              <MenuSubTrigger>
-                {openFavoriteShortcutLabel
-                  ? `Default for ${openFavoriteShortcutLabel}`
-                  : "Default editor"}
-              </MenuSubTrigger>
-              <MenuSubPopup>
-                <EditorOpenRadioGroup
-                  options={options}
-                  preferredEditor={preferredEditor}
-                  onSelect={setPreferredEditor}
-                />
-              </MenuSubPopup>
-            </MenuSub>
-          </>
-        ) : null}
+        <LazyProjectCrumbMenuItems
+          projectCwd={projectCwd}
+          cwd={cwd}
+          checkoutBranch={checkoutBranch}
+          canOpenInEditor={canOpenInEditor}
+          availableEditors={availableEditors}
+          preferredEditor={preferredEditor}
+          onPreferredEditorChange={setPreferredEditor}
+          openFavoriteShortcutLabel={openFavoriteShortcutLabel}
+          onOpenIn={openIn}
+        />
       </MenuPopup>
     </Menu>
   );

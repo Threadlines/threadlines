@@ -13,6 +13,7 @@ import {
 } from "../logicalProject";
 import { buildThreadRouteParams } from "../threadRoutes";
 import ChatView from "./ChatView";
+import { DraftEmptyState } from "./chat/DraftEmptyState";
 import { DraftSurfaceContext, type HomeDraftSurface } from "./chat/draftSurface";
 import { SidebarInset } from "./ui/sidebar";
 
@@ -118,6 +119,7 @@ export function HomeDraftView() {
             environmentId={shownSession.environmentId}
             threadId={shownSession.threadId}
             routeKind="draft"
+            newThreadScreen={DraftEmptyState}
           />
         </DraftSurfaceContext>
       ) : null}

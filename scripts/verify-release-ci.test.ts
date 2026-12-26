@@ -155,13 +155,27 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     readFileSync(fileURLToPath(new URL(`../${relativePath}`, import.meta.url)), "utf8");
 
   // Vercel SPA fallback must exclude /assets/ so missing hashed assets return 404, not HTML.
-  const vercel = JSON.parse(repoFile("vercel.json")) as {
-    rewrites?: ReadonlyArray<{ source: string; destination: string }>;
+  const { routes } = JSON.parse(repoFile("vercel.json")) as {
+    routes: ReadonlyArray<{
+      handle?: string;
+      src?: string;
+      dest?: string;
+      headers?: Record<string, string>;
+    }>;
   };
   assert.isTrue(
-    vercel.rewrites?.some((rule) => rule.source.includes("(?!assets/)")) ?? false,
+    routes.some((rule) => rule.dest === "/index.html" && rule.src?.includes("(?!assets/)")),
     "vercel.json SPA rewrite must exclude /assets/",
   );
+
+  // Long caching may cover only files that exist ("hit"). Anywhere earlier it also covers the
+  // 404 for a missing one, which a browser would then keep instead of asking again.
+  const foundFiles = routes.findIndex((rule) => rule.handle === "hit");
+  const longCached = routes.findIndex((rule) =>
+    rule.headers?.["Cache-Control"]?.includes("immutable"),
+  );
+  assert.isAbove(foundFiles, -1);
+  assert.isAbove(longCached, foundFiles, 'vercel.json must cache /assets/ after "handle": "hit"');
 
   // Push service worker must never intercept fetch requests (would cache stale app bundles).
   const pushSw = repoFile("apps/web/public/push-sw.js");

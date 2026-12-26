@@ -28,6 +28,7 @@ import {
   type RightPanelTab,
 } from "../rightPanelTabs";
 import { ChatRightPanel } from "../components/ChatRightPanel";
+import { DraftEmptyState } from "../components/chat/DraftEmptyState";
 import { useRightPanelLauncherStates } from "../components/chat/rightPanelLauncherState";
 import { cn } from "../lib/utils";
 import { preloadDiffPanel, schedulePreloadDiffPanel } from "../diffPanelPreload";
@@ -382,6 +383,7 @@ function DraftChatThreadRouteView() {
             environmentId={draftSession.environmentId}
             threadId={draftSession.threadId}
             routeKind="draft"
+            newThreadScreen={DraftEmptyState}
           />
         </SidebarInset>
         <ChatRightPanelInlineSidebar
@@ -404,6 +406,7 @@ function DraftChatThreadRouteView() {
           environmentId={draftSession.environmentId}
           threadId={draftSession.threadId}
           routeKind="draft"
+          newThreadScreen={DraftEmptyState}
         />
       </SidebarInset>
       <RightPanelSheet open={sidebarVisible} onClose={hideSidebar} size="rail">

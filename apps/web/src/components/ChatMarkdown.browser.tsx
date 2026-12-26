@@ -954,10 +954,13 @@ describe("ChatMarkdown", () => {
           file: "connection-map.html",
         });
       });
-      const iframe = document.querySelector<HTMLIFrameElement>(
-        'iframe[title="Interactive visualization: connection map"]',
-      );
-      expect(iframe).not.toBeNull();
+      const iframe = await vi.waitFor(() => {
+        const element = document.querySelector<HTMLIFrameElement>(
+          'iframe[title="Interactive visualization: connection map"]',
+        );
+        expect(element).not.toBeNull();
+        return element;
+      });
       expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
       expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
       expect(iframe?.srcdoc).toContain("Content-Security-Policy");

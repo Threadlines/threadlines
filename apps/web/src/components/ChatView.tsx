@@ -96,6 +96,7 @@ import { Debouncer } from "@tanstack/react-pacer";
 import { useQueryClient } from "@tanstack/react-query";
 import * as Option from "effect/Option";
 import {
+  type ComponentType,
   Suspense,
   lazy,
   memo,
@@ -401,8 +402,14 @@ import { SideBox, ScrollToBottomButton } from "./chat/SideBox";
 import { waitsOnReview } from "./chat/MessagesTimeline.logic";
 import { useSideRise } from "./chat/useSideRise";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
-import { McpAppSidePanel } from "./chat/McpAppCard";
-import { ThreadActionRequestCard } from "./chat/ThreadActionRequestCard";
+import {
+  LazyAddSecondAgentDialog,
+  LazyDraftEmptyState,
+  LazyMcpAppSidePanel,
+  LazyNoActiveThreadBody,
+  LazyProjectChecksDialog,
+  LazyThreadActionRequestCard,
+} from "./chat/chatLazyParts";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./chat/ComposerPullRequestRow";
 import { type ComposerGoalSetInput, threadGoalControls } from "./chat/ComposerGoalBar";
 import { getComposerProviderState } from "./chat/composerProviderState";
@@ -421,8 +428,7 @@ import { capitalize } from "./chat/activityWording";
 import { useCheckReceipt } from "./chat/useCheckReceipt";
 import type { VerificationActions } from "./chat/VerificationCheckCard";
 import { isProviderReady, thisComputerLabel } from "./settings/agentStatus";
-import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
-import { AddSecondAgentDialog } from "./chat/AddSecondAgentDialog";
+import type { DraftEmptyStateProps, DraftWorktreePickup } from "./chat/DraftEmptyState";
 import { isInstallsFirstMessage, recordFirstChatStep, useFirstChatSteps } from "./chat/firstChat";
 import { hasJoined, NextSteps, useNextSteps } from "./chat/NextSteps";
 import { useSecondAgentDialogStore } from "./chat/secondAgentDialogStore";
@@ -483,7 +489,6 @@ const LazyBrowserSplitHandle = lazy(() =>
     default: module.BrowserSplitHandle,
   })),
 );
-import { NoActiveThreadBody } from "./NoActiveThreadState";
 import { resolveEffectiveEnvMode, resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
 import {
   shouldShowProviderStatusNotice,
@@ -507,11 +512,7 @@ import {
   useThreadMoveNotice,
 } from "./chat/threadMoveNotice";
 import { useOutsideWorkNotice } from "./chat/outsideWorkNotice";
-import {
-  ProjectChecksDialog,
-  type ChecksHelpRequest,
-  type ChecksToStartWith,
-} from "./ProjectChecksDialog";
+import type { ChecksHelpRequest, ChecksToStartWith } from "./ProjectChecksDialog";
 import { openProjectSetupDialog } from "./ProjectSetupDialog";
 import { useProjectSetupTargets } from "../environments/projectSetups/projectSetupTargets";
 import { useComputerLabel } from "./sidebar/linkedComputers";
@@ -1185,6 +1186,11 @@ type ChatViewProps =
       composerFocusRequest?: number;
       routeKind: "draft";
       draftId: DraftId;
+      /**
+       * The new-thread screen (DraftEmptyState), brought by the pages that open
+       * on it: the thread page has no use for it until a draft shows there.
+       */
+      newThreadScreen: ComponentType<DraftEmptyStateProps>;
     };
 
 /** The same items in the same order: a draft list nobody touched. */
@@ -1322,6 +1328,7 @@ export default function ChatView(props: ChatViewProps) {
       ? (props.composerPullRequests ?? NO_COMPOSER_PULL_REQUESTS)
       : NO_COMPOSER_PULL_REQUESTS;
   const draftId = routeKind === "draft" ? props.draftId : null;
+  const NewThreadScreen = routeKind === "draft" ? props.newThreadScreen : LazyDraftEmptyState;
   const routeThreadRef = useMemo(
     () => scopeThreadRef(environmentId, threadId),
     [environmentId, threadId],
@@ -1902,7 +1909,7 @@ export default function ChatView(props: ChatViewProps) {
   const draftTimelineEmptyState = useMemo(
     () =>
       isLocalDraftThread && draftThread ? (
-        <DraftEmptyState
+        <NewThreadScreen
           currentProjectRef={scopeProjectRef(draftThread.environmentId, draftThread.projectId)}
           currentProjectName={activeProject?.name ?? null}
           isGeneralChat={isGeneralChatThread}
@@ -1918,6 +1925,7 @@ export default function ChatView(props: ChatViewProps) {
       isGeneralChatThread,
       isLocalDraftThread,
       composerDraftTarget,
+      NewThreadScreen,
       sendStarter,
       worktreePickup,
     ],
@@ -11397,7 +11405,7 @@ export default function ChatView(props: ChatViewProps) {
   // Empty state: no active thread. The body alone: this view already sits in
   // its route's SidebarInset.
   if (!activeThread) {
-    return <NoActiveThreadBody />;
+    return <LazyNoActiveThreadBody />;
   }
 
   return (
@@ -11467,7 +11475,7 @@ export default function ChatView(props: ChatViewProps) {
         }}
       />
       {checksSetup && checksToAdd && activeProject ? (
-        <ProjectChecksDialog
+        <LazyProjectChecksDialog
           {...checksSetup}
           scripts={activeProject.scripts}
           startWith={checksToAdd}
@@ -11583,7 +11591,7 @@ export default function ChatView(props: ChatViewProps) {
               </CommandRunActionsContext>
               {/* An MCP app open beside the chat: outside the timeline, so it keeps
                   running when its card scrolls away. */}
-              <McpAppSidePanel
+              <LazyMcpAppSidePanel
                 environmentId={environmentId}
                 threadId={activeThreadId ?? null}
                 onPutMessage={putMcpAppMessage}
@@ -11600,7 +11608,7 @@ export default function ChatView(props: ChatViewProps) {
             </div>
 
             {isServerThread && isAddingSecondAgent ? (
-              <AddSecondAgentDialog
+              <LazyAddSecondAgentDialog
                 open
                 onOpenChange={(open) => {
                   if (!open) closeSecondAgentDialog();
@@ -11681,7 +11689,7 @@ export default function ChatView(props: ChatViewProps) {
                     pullRequests={composerPullRequests}
                     stackedAbove={
                       actionRequest && showThreadActionReview ? (
-                        <ThreadActionRequestCard
+                        <LazyThreadActionRequestCard
                           key={`${routeThreadKey}:${actionRequest.activityId}:${actionRequest.guard}`}
                           source={routeThreadRef}
                           computerLabel={activeThreadComputerLabel}
