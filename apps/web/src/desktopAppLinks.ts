@@ -2,6 +2,7 @@ import type { ScopedThreadRef } from "@threadlines/contracts";
 import { type AppLinkChannel, appThreadLink } from "@threadlines/shared/appThreadLinks";
 
 import { APP_BUILD_CHANNEL_LABEL } from "./branding";
+import { chromiumPlatform } from "./lib/chromiumPlatform";
 
 /**
  * Links from the hosted app into the desktop app (see
@@ -39,14 +40,6 @@ export function tryDesktopAppLinkOnce(link: string): void {
 }
 
 function opensUnansweredLinksQuietly(): boolean {
-  const userAgentData = (
-    navigator as Navigator & {
-      readonly userAgentData?: {
-        readonly brands?: ReadonlyArray<{ readonly brand: string }>;
-        readonly platform?: string;
-      };
-    }
-  ).userAgentData;
-  const chromium = userAgentData?.brands?.some((entry) => entry.brand === "Chromium") ?? false;
-  return chromium && (userAgentData?.platform === "macOS" || userAgentData?.platform === "Windows");
+  const platform = chromiumPlatform();
+  return platform === "macOS" || platform === "Windows";
 }

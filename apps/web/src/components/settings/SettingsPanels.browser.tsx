@@ -124,6 +124,7 @@ import { AppearanceSettingsPanel } from "./AppearanceSettings";
 import { GeneralSettingsPanel, ProviderSettingsPanel, useSettingsRestore } from "./SettingsPanels";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { usePlaceArrival } from "../../hooks/usePlaceArrival";
+import { useLocalNetworkAccessStore } from "../../localNetworkAccess";
 import { SidebarProvider } from "../ui/sidebar";
 import { TitleBarSlotContext } from "../sidebar/titleBarSlot";
 import { ToastProvider, toastManager } from "../ui/toast";
@@ -558,6 +559,7 @@ const savedComputersHarness = vi.hoisted(() => {
     disconnectByUser: vi.fn(async (_environmentId: string) => undefined),
     reconnect: vi.fn(async (_environmentId: string) => undefined),
     cancelPending: vi.fn(async (_environmentId: string) => undefined),
+    connectOnThisNetwork: vi.fn(async (_environmentId: string) => undefined),
     addSavedEnvironment: vi.fn(),
     reset: () => {
       harness.registryById = {};
@@ -734,6 +736,7 @@ vi.mock("../../environments/runtime", () => {
     cancelPendingRelayJoin: savedComputersHarness.cancelPending,
     canJoinWithCode: () => true,
     connectDesktopSshEnvironment: mockConnectDesktopSshEnvironment,
+    connectOnThisNetwork: savedComputersHarness.connectOnThisNetwork,
     disconnectSavedEnvironment: vi.fn(),
     disconnectSavedEnvironmentByUser: savedComputersHarness.disconnectByUser,
     ensureEnvironmentConnectionBootstrapped: async () => undefined,
@@ -2649,12 +2652,49 @@ describe("GeneralSettingsPanel observability", () => {
       hostId: "host-1",
       deviceId: "device-1",
     };
+    const onRelay = { connectionState: "connected", authState: "authenticated", route: "relay" };
+    const localRelay = { ...relay, directRoutes: ["ws://10.0.0.219:3773/relay/direct/device-1"] };
     await showGroup({ relay }, { authState: "requires-auth" });
     await page.getByRole("button", { name: "Connect again with a new code", exact: true }).click();
     await expect
       .element(page.getByRole("dialog", { name: "Connect to a computer" }))
       .toBeInTheDocument();
     await userEvent.keyboard("{Escape}");
+
+    // On the relay with a private address saved: the tap that asks the browser,
+    // and where to allow it once it's blocked.
+    await showGroup({ relay: localRelay }, onRelay);
+    expect(document.body.textContent).not.toContain("Direct connection");
+    useLocalNetworkAccessStore.setState({ access: "prompt" });
+    await page.getByRole("button", { name: "Connect on this network", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(savedComputersHarness.connectOnThisNetwork).toHaveBeenCalledWith(environmentId);
+    });
+    useLocalNetworkAccessStore.setState({ access: "denied" });
+    await expect
+      .element(page.getByText("Local network access is blocked", { exact: false }))
+      .toBeInTheDocument();
+    // That stops its Tailscale address too, so it says so with no private one saved.
+    await showGroup(
+      { relay: { ...relay, directRoutes: ["wss://studio.example.ts.net/relay/direct/device-1"] } },
+      onRelay,
+    );
+    await expect
+      .element(page.getByText("Local network access is blocked", { exact: false }))
+      .toBeInTheDocument();
+    await showGroup({ relay: localRelay }, { ...onRelay, route: "direct" });
+    expect(document.body.textContent).not.toContain("Direct connection");
+    await showGroup({ relay: localRelay }, { replacedByAnotherWindow: true });
+    expect(document.body.textContent).not.toContain("Direct connection");
+    useLocalNetworkAccessStore.setState({ access: null });
+
+    // At the daily limit in a browser that can't ask: the way around it, beside the problem.
+    await showGroup({ relay: localRelay }, { relayIssue: "limit", lastError: "Used up." });
+    await expect
+      .element(
+        page.getByText("Used up. On the same network? Turn on Same network", { exact: false }),
+      )
+      .toBeInTheDocument();
 
     // Still being added: the number to compare, and Cancel.
     await showGroup(
