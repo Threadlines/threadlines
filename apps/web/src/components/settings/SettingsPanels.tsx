@@ -1411,7 +1411,9 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}
           <FoldProgressNotesRow />
           <FollowUpDeliveryRow />
-          <NumberedListsRow />
+          <ShownPlace place="general.numberedLists">
+            <NumberedListsRow />
+          </ShownPlace>
           <TimeFormatRow />
           <ChangedFilesInChatRow />
           <ShownPlace place="general.agentsPanel">

@@ -279,7 +279,7 @@ export const ClientSettingsSchema = Schema.Struct({
   foldProgressNotes: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Whether Shift+Enter on a numbered line in the composer starts the next number.
   composerContinueNumberedLists: Schema.Boolean.pipe(
-    Schema.withDecodingDefault(Effect.succeed(false)),
+    Schema.withDecodingDefault(Effect.succeed(true)),
   ),
   confirmThreadArchive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   confirmThreadDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
