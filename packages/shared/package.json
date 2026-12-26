@@ -267,6 +267,10 @@
       "types": "./src/syncOperationTracker.ts",
       "import": "./src/syncOperationTracker.ts"
     },
+    "./appleDeveloperTools": {
+      "types": "./src/appleDeveloperTools.ts",
+      "import": "./src/appleDeveloperTools.ts"
+    },
     "./shell": {
       "types": "./src/shell.ts",
       "import": "./src/shell.ts"

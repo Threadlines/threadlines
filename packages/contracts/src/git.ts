@@ -856,6 +856,9 @@ export type VcsMergeRefResult = typeof VcsMergeRefResult.Type;
 export const VcsInitInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   kind: Schema.optional(VcsDriverKind),
+  /** The person pressed a button for this. On a Mac without git, that may open
+   *  Apple's installer; otherwise the request only fails. */
+  offerGitSetup: Schema.optional(Schema.Boolean),
 });
 export type VcsInitInput = typeof VcsInitInput.Type;
 

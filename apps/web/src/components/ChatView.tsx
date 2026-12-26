@@ -11107,7 +11107,13 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     thread: activeThread,
     isQuiet: isThreadQuiet,
-    changedFiles: turnDiffSummaries.some((summary) => summary.files.length > 0),
+    // Without git there are no diffs, only the edits the agent reported.
+    changedFiles:
+      turnDiffSummaries.some((summary) => summary.files.length > 0) ||
+      workLogEntries.some(
+        (entry) =>
+          entry.changedFiles?.length && entry.executionState !== "failed" && !entry.blocked,
+      ),
     roomsEnabled,
     instanceEntries: providerInstanceEntries,
     composerTarget: composerDraftTarget,

@@ -43,12 +43,14 @@ describe("parseHubStartupLine", () => {
 
 describe("hubArguments", () => {
   it("binds loopback and requires the token", () => {
-    const args = hubArguments("/tools/cli.mjs", 4000, "darwin");
+    const args = hubArguments("/tools/cli.mjs", 4000, true);
     expect(args.slice(0, 5)).toEqual(["/tools/cli.mjs", "--port", "4000", "--host", "127.0.0.1"]);
     expect(args).toContain("--require-token");
     expect(args).toContain("--hide-sidebar");
     expect(args).toContain("--hide-boot-device");
-    expect(hubArguments("/tools/cli.mjs", 4000, "linux")).toContain("android");
+    expect(args).not.toContain("android");
+    // Without Apple's developer tools, listing simulators would open Apple's installer.
+    expect(hubArguments("/tools/cli.mjs", 4000, false)).toContain("android");
   });
 });
 

@@ -96,6 +96,8 @@ export interface OpenCodeServerManagerOptions {
   /** A function is asked at each start, so an install made meanwhile is found. */
   readonly binaryPath: string | (() => string);
   readonly environment: NodeJS.ProcessEnv;
+  /** The folder the server runs in. Each session names its own. */
+  readonly cwd?: string;
   /** Settings `serverUrl`: reach this server instead of starting one. */
   readonly externalServer?: { readonly url: string; readonly password: string | undefined };
   readonly idleTtl?: Duration.Duration;
@@ -302,6 +304,7 @@ export const makeOpenCodeServerManager = (
                     ? options.binaryPath()
                     : options.binaryPath,
                 environment: options.environment,
+                ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
               }),
         ).pipe(
           Effect.provideService(Scope.Scope, scope),

@@ -41,6 +41,7 @@ import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { makeOpenCodeTextGeneration } from "../../textGeneration/OpenCodeTextGeneration.ts";
+import { agentCheckFolder } from "../agentCheckFolder.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeOpenCodeAdapter } from "../Layers/OpenCodeAdapter.ts";
 import {
@@ -303,9 +304,12 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
       // Built first, so it is torn down last: the adapter's and text
       // generation's finalizers still talk to the server.
       const serverUrl = settings.serverUrl.trim();
+      // A server at a URL has folders of its own; ours mean nothing to it.
+      const checkFolder = serverUrl ? serverConfig.cwd : yield* agentCheckFolder();
       const manager = yield* makeOpenCodeServerManager({
         binaryPath: currentBinary,
         environment: serverEnv,
+        cwd: checkFolder,
         ...(serverUrl
           ? {
               externalServer: {
@@ -359,7 +363,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
             "usage.limits",
             (signal) =>
               running.client.experimental.usage.limits(
-                { location: { directory: serverConfig.cwd } },
+                { location: { directory: checkFolder } },
                 { signal },
               ),
             { timeoutMs: USAGE_LIMIT_READ_TIMEOUT_MS },
@@ -526,7 +530,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         const draft = yield* checkOpenCodeProviderStatus({
           settings: { ...settings, binaryPath: currentBinary() },
           manager,
-          cwd: serverConfig.cwd,
+          cwd: checkFolder,
           environment: processEnv,
           canMoveToOpenCodeTwo: maintenance.oneMigration.update !== null,
           onUsageLimitsFailed: () => {
@@ -710,7 +714,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
             flow === "login"
               ? runOpenCodeSignIn({
                   manager,
-                  ...(serverUrl ? {} : { cwd: serverConfig.cwd }),
+                  ...(serverUrl ? {} : { cwd: checkFolder }),
                   report,
                   ask,
                   showCode,

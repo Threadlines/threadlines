@@ -12,7 +12,7 @@ import {
   PROVIDER_DISPLAY_NAMES,
 } from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
-import { refreshWindowsPath } from "@threadlines/shared/shell";
+import { clearCommandPathCache, refreshWindowsPath } from "@threadlines/shared/shell";
 import { describeWslLaunchFailure, WSL_SETUP_HINT } from "@threadlines/shared/wsl";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -929,6 +929,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             }
 
             yield* Effect.promise(() => refreshWindowsPath({ afterInstall: true }));
+            // A lookup that missed just before the install finished is out of date.
+            clearCommandPathCache();
             const firstCheck = yield* verifyRefreshedProvider(provider, capabilities, instanceId);
 
             // A clean exit is not proof. npm skips a platform package whose

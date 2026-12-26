@@ -14,13 +14,17 @@ import * as Stream from "effect/Stream";
 import { makeOpenCodeServerManager } from "./OpenCodeServerManager.ts";
 
 const FAKE_OPENCODE_SCRIPT = `
+import * as fs from "node:fs";
 import * as http from "node:http";
+import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
   process.stdout.write("opencode v2.5.1\\n");
   process.exit(0);
 }
+
+fs.writeFileSync(fileURLToPath(new URL("started-in", import.meta.url)), process.cwd());
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -91,12 +95,17 @@ describe("OpenCodeServerManager idle shutdown and probe lifecycle", () => {
         const manager = yield* makeOpenCodeServerManager({
           binaryPath,
           environment: process.env,
+          cwd: tmpDir,
           idleTtl: Duration.seconds(30),
         });
 
         const probeServer = yield* manager.withServer(({ server }) => Effect.succeed(server), {
           keepWarm: false,
         });
+        const startedIn = yield* Effect.promise(() =>
+          NodeFS.readFile(NodePath.join(tmpDir, "started-in"), "utf8"),
+        );
+        expect(startedIn).toBe(yield* Effect.promise(() => NodeFS.realpath(tmpDir)));
         expect(probeServer.version).toBe("2.5.1");
         expect(probeServer.pid).not.toBeNull();
 

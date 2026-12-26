@@ -58,6 +58,7 @@ import {
 } from "../project/Layers/RepositoryIdentityResolver.ts";
 import { findProjectByPlace, resolveProjectPlace } from "../project/projectPlace.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
+import { resolveGitLaunch } from "../vcs/gitLaunch.ts";
 import { overallClonePercent, parseCloneProgress } from "./cloneProgress.ts";
 import {
   ProjectSetupRepository,
@@ -406,19 +407,28 @@ export const makeProjectSetups = Effect.gen(function* () {
       const staging = row.stagingPath!;
       const copy = copyPathOf(staging);
       const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_PROGRESS_DELAY: "0" };
+      const args = [
+        ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+        "clone",
+        "--progress",
+        "--origin",
+        "origin",
+        "--",
+        url,
+        copy,
+      ];
+      const launch = yield* resolveGitLaunch(args, env);
+      if (launch.notSetUp !== undefined) {
+        return yield* Effect.fail(
+          new SetupStop({
+            reason: `Git isn't installed on ${ownLabel()}. Run xcode-select --install in Terminal there, click Install, and Retry when it finishes.`,
+          }),
+        );
+      }
       const child = yield* spawner.spawn(
         ChildProcess.make(
-          "git",
-          [
-            ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
-            "clone",
-            "--progress",
-            "--origin",
-            "origin",
-            "--",
-            url,
-            copy,
-          ],
+          launch.command,
+          args,
           hideWindowsConsole({
             cwd: staging,
             env,

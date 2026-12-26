@@ -110,6 +110,7 @@ import {
   gitDiscardChangesMutationOptions,
   gitGenerateCommitMessageMutationOptions,
   gitInitMutationOptions,
+  vcsInitFailureReason,
   gitInspectForcePushMutationOptions,
   gitMergeRefMutationOptions,
   gitQueryKeys,
@@ -2360,10 +2361,13 @@ function SourceControlBranchMenu({
 function NoRepoInitCardBody({
   jjAvailable,
   isPending,
+  failureReason,
   onInitialize,
 }: {
   readonly jjAvailable: boolean;
   readonly isPending: boolean;
+  /** Stays in the box: installing Apple's tools first can take minutes. */
+  readonly failureReason: string | undefined;
   readonly onInitialize: (kind: VcsDriverKind) => void;
 }) {
   return (
@@ -2376,6 +2380,11 @@ function NoRepoInitCardBody({
           ? "Initialize Git or Jujutsu for this project to enable commits, push, and pull requests."
           : "Initialize Git for this project to enable commits, push, and pull requests."}
       </p>
+      {failureReason ? (
+        <p role="alert" className="mt-2 text-destructive-foreground">
+          {failureReason}
+        </p>
+      ) : null}
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         <Button
           type="button"
@@ -2407,10 +2416,12 @@ function NoRepoInitCardBody({
 function NoRepoInitCardWithJujutsuProbe({
   environmentId,
   isPending,
+  failureReason,
   onInitialize,
 }: {
   readonly environmentId: EnvironmentId | null;
   readonly isPending: boolean;
+  readonly failureReason: string | undefined;
   readonly onInitialize: (kind: VcsDriverKind) => void;
 }) {
   const discovery = useSourceControlDiscovery({ environmentId });
@@ -2423,6 +2434,7 @@ function NoRepoInitCardWithJujutsuProbe({
     <NoRepoInitCardBody
       jjAvailable={jjAvailable}
       isPending={isPending}
+      failureReason={failureReason}
       onInitialize={onInitialize}
     />
   );
@@ -2432,22 +2444,30 @@ function NoRepoInitCard({
   environmentId,
   supportsVcsJujutsu,
   isPending,
+  failureReason,
   onInitialize,
 }: {
   readonly environmentId: EnvironmentId | null;
   readonly supportsVcsJujutsu: boolean;
   readonly isPending: boolean;
+  readonly failureReason: string | undefined;
   readonly onInitialize: (kind: VcsDriverKind) => void;
 }) {
   if (!supportsVcsJujutsu) {
     return (
-      <NoRepoInitCardBody jjAvailable={false} isPending={isPending} onInitialize={onInitialize} />
+      <NoRepoInitCardBody
+        jjAvailable={false}
+        isPending={isPending}
+        failureReason={failureReason}
+        onInitialize={onInitialize}
+      />
     );
   }
   return (
     <NoRepoInitCardWithJujutsuProbe
       environmentId={environmentId}
       isPending={isPending}
+      failureReason={failureReason}
       onInitialize={onInitialize}
     />
   );
@@ -3930,6 +3950,7 @@ export function SourceControlPanel({
     );
   }, [dropStashMutation, pendingDropStash, refreshPanel, threadToastData]);
 
+  const hasNoRepository = status?.isRepo === false;
   const initializeRepository = useCallback(
     (kind: VcsDriverKind = "git") => {
       const label = kind === "jj" ? "Jujutsu" : "Git";
@@ -3940,16 +3961,19 @@ export function SourceControlPanel({
           title: `${label} initialized`,
           data: threadToastData,
         },
-        error: (error) =>
-          failureNotice({
+        error: (error) => {
+          const reason = vcsInitFailureReason(error);
+          return failureNotice({
             title: `Couldn't initialize ${label}`,
-            error,
+            // The "No Git repository" box says why, where the button is.
+            ...(hasNoRepository && reason ? {} : { error, reason }),
             ...(threadToastData ? { data: threadToastData } : {}),
-          }),
+          });
+        },
       });
       void promise.then(refreshPanel, () => undefined);
     },
-    [initMutation, refreshPanel, threadToastData],
+    [hasNoRepository, initMutation, refreshPanel, threadToastData],
   );
 
   const runStageChanges = useCallback(
@@ -5387,6 +5411,7 @@ export function SourceControlPanel({
             environmentId={environmentId}
             supportsVcsJujutsu={supportsVcsJujutsu}
             isPending={initMutation.isPending}
+            failureReason={vcsInitFailureReason(initMutation.error)}
             onInitialize={initializeRepository}
           />
         ) : null}

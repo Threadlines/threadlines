@@ -2173,7 +2173,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
     return {
       routine: true,
       icon: "thinking",
-      label: truncate(text || "Thought it through", 120),
+      label: truncate(withoutEmphasis(text) || "Thought it through", 120),
       liveLabel: "Thinking",
       detail: entry.detail && text !== entry.detail ? { call: entry.detail } : {},
     };
@@ -2806,6 +2806,11 @@ export function currentWorkLine(
     : null;
 }
 
+/** A thought's words without the markdown marks a single line would show as typed. */
+function withoutEmphasis(thought: string): string {
+  return thought.replace(/\*\*|__|`/gu, "");
+}
+
 /**
  * The newest words of a thought still running, for the line under the working
  * row: its last paragraph, without markdown emphasis. Null for anything else,
@@ -2822,8 +2827,7 @@ export function liveThoughtText(entry: WorkLogEntry): string | null {
   const paragraphs = (entry.detail ?? entry.label)
     .split(/\n\s*\n/u)
     .map((paragraph) =>
-      paragraph
-        .replace(/\*\*|__|`/gu, "")
+      withoutEmphasis(paragraph)
         .replace(/\s+/gu, " ")
         // The row keeps the newest text and marks a cut start with an ellipsis.
         .replace(/^(?:\.\.\.|…)/u, "")

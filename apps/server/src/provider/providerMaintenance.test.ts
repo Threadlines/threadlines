@@ -22,6 +22,8 @@ import {
   npmGlobalReinstallAction,
 } from "./providerMaintenance.ts";
 import { buildServerProvider } from "./providerSnapshot.ts";
+import { resolveClaudeMaintenanceCapabilities } from "./Drivers/ClaudeMaintenance.ts";
+import { CODEX_MAINTENANCE_RESOLVER } from "./Drivers/CodexDriver.ts";
 
 const driver = (value: string) => ProviderDriverKind.make(value);
 const noInstallOrManualUpdate = {
@@ -363,6 +365,73 @@ describe("providerMaintenance", () => {
       ).toBeNull();
     }),
   );
+
+  it.effect("installs Claude and Codex with their own installers only where there is no npm", () =>
+    Effect.gen(function* () {
+      // Looks for commands the way macOS and Linux do, which a Windows PATH can't.
+      if (process.platform === "win32") return;
+      const tempDir = yield* makeTempDir("t3-script-install-capabilities");
+      const curl = writeCommandShim(path.join(tempDir, "curl"), "curl");
+      const bash = writeCommandShim(path.join(tempDir, "bash"), "bash");
+      const npm = writeCommandShim(path.join(tempDir, "npm"), "npm");
+      const configDir = path.join(tempDir, "claude-config");
+      const installs = (folders: ReadonlyArray<string>, extraEnv: NodeJS.ProcessEnv = {}) =>
+        Effect.gen(function* () {
+          const options = {
+            platform: "darwin" as const,
+            env: { PATH: folders.join(":"), HOME: "/Users/alice", ...extraEnv },
+          };
+          const claude = yield* resolveClaudeMaintenanceCapabilities(configDir, {
+            ...options,
+            binaryPath: "claude",
+          });
+          return [
+            claude.install,
+            CODEX_MAINTENANCE_RESOLVER.resolve({ ...options, binaryPath: "codex" }).install,
+          ];
+        });
+
+      expect(yield* installs([curl, bash])).toEqual([
+        {
+          command: "curl -fsSL https://claude.ai/install.sh | bash -s latest",
+          executable: "bash",
+          // A download that breaks off must not read as an install that worked.
+          args: ["-c", "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s latest"],
+          lockKey: "claude-native",
+        },
+        {
+          command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+          executable: "bash",
+          args: ["-c", "set -o pipefail; curl -fsSL https://chatgpt.com/codex/install.sh | sh"],
+          lockKey: "codex-native",
+          environmentPatch: { CODEX_NON_INTERACTIVE: "1" },
+        },
+      ]);
+      expect((yield* installs([curl, bash, npm])).map((install) => install?.executable)).toEqual([
+        "npm",
+        "npm",
+      ]);
+      expect(yield* installs([bash])).toEqual([null, null]);
+      // An npm prefix says where installs belong, so npm is waited for.
+      expect(yield* installs([curl, bash], { NPM_CONFIG_PREFIX: tempDir })).toEqual([null, null]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("updates the Codex its own installer made by running that installer again", () => {
+    const codex = CODEX_MAINTENANCE_RESOLVER.resolve({
+      binaryPath: "/Users/alice/.local/bin/codex",
+      realCommandPath: "/Users/alice/.codex/packages/standalone/releases/0.180.0/bin/codex",
+      platform: "darwin",
+      // An instance with its own HOME: the update must reach its copy, not the server's.
+      env: { PATH: "", HOME: "/Users/alice" },
+    });
+    expect(codex.update).toMatchObject({
+      command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+      lockKey: "codex-native",
+      environmentPatch: { CODEX_NON_INTERACTIVE: "1", HOME: "/Users/alice" },
+    });
+    expect(codex.repair).toEqual(codex.update);
+  });
 
   it.effect("keeps an installed provider free of an install capability", () =>
     Effect.gen(function* () {

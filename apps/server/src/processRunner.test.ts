@@ -21,7 +21,11 @@ import {
   type ProcessRunInput,
 } from "./processRunner.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
-import { GitInstallProbe, type GitInstallProbeShape } from "./vcs/gitLaunch.ts";
+import {
+  GIT_NOT_SET_UP_ON_MAC,
+  GitInstallProbe,
+  type GitInstallProbeShape,
+} from "./vcs/gitLaunch.ts";
 
 type ChildProcessCommand = {
   readonly command: string;
@@ -188,6 +192,30 @@ describe("runProcess", () => {
       expect(status?.options.env?.LC_ALL).toBeUndefined();
     }).pipe(Effect.provideService(GitInstallProbe, windowsProbe));
   });
+
+  // Starting Apple's stand-in for git would open its installer over the app.
+  it.effect("ends a git command without starting it on a Mac that has no git", () =>
+    Effect.gen(function* () {
+      const spawned: ChildProcessCommand[] = [];
+      const spawner = makeSpawner((command) =>
+        Effect.sync(() => {
+          spawned.push(command);
+          return makeHandle({ stdout: "" });
+        }),
+      );
+      const result = yield* runWith(spawner)({ command: "git", args: ["--version"] });
+      expect(result).toMatchObject({ code: 1, stdout: "", stderr: GIT_NOT_SET_UP_ON_MAC });
+      expect(spawned).toEqual([]);
+    }).pipe(
+      Effect.provideService(GitInstallProbe, {
+        platform: "darwin",
+        findOnPath: () => null,
+        isFile: () => false,
+        readExecPath: async () => null,
+        appleDeveloperToolsInstalled: () => false,
+      }),
+    ),
+  );
 
   // Git upgraded since the probe: the remembered git.exe is gone.
   it.effect("falls back to plain git when the real git.exe cannot start", () => {

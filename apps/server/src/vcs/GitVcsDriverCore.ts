@@ -1465,21 +1465,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const configuredGitBinary = (yield* readServerSettings()).gitBinaryPath;
-        const child = yield* spawnGitWithFallback(
-          yield* resolveGitLaunch(commandInput.args, env, configuredGitBinary),
-          env,
-          (launch) =>
-            commandSpawner.spawn(
-              ChildProcess.make(
-                launch.command,
-                commandInput.args,
-                hideWindowsConsole({
-                  cwd: commandInput.cwd,
-                  env: { ...env, ...launch.env },
-                  ...(launch.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
-                }),
-              ),
+        const gitLaunch = yield* resolveGitLaunch(commandInput.args, env, configuredGitBinary);
+        if (gitLaunch.notSetUp !== undefined) {
+          if (!input.allowNonZeroExit) {
+            return yield* createGitCommandError(
+              commandInput.operation,
+              commandInput.cwd,
+              commandInput.args,
+              gitLaunch.notSetUp,
+            );
+          }
+          return {
+            exitCode: ChildProcessSpawner.ExitCode(1),
+            stdout: "",
+            stderr: gitLaunch.notSetUp,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          } satisfies GitVcsDriver.ExecuteGitResult;
+        }
+        const child = yield* spawnGitWithFallback(gitLaunch, env, (launch) =>
+          commandSpawner.spawn(
+            ChildProcess.make(
+              launch.command,
+              commandInput.args,
+              hideWindowsConsole({
+                cwd: commandInput.cwd,
+                env: { ...env, ...launch.env },
+                ...(launch.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
+              }),
             ),
+          ),
         ).pipe(Effect.mapError(toGitCommandError(commandInput, "failed to spawn.")));
 
         const [stdout, stderr, exitCode] = yield* Effect.all(

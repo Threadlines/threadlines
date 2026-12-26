@@ -1342,8 +1342,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       roomAgentNames,
       noteSuggestions,
       progressNotes,
+      workspaceRoot,
     }),
     [
+      workspaceRoot,
       progressNotes,
       noteSuggestions,
       workingParticipantId,

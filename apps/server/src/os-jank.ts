@@ -4,6 +4,7 @@ import * as Path from "effect/Path";
 import {
   readPathFromLoginShell,
   readEnvironmentFromWindowsShell,
+  resolveKnownPosixCliDirs,
   resolveKnownWindowsCliDirs,
   resolveWindowsEnvironment,
   mergePathValues,
@@ -23,6 +24,17 @@ function logPathHydrationWarning(message: string, error?: unknown): void {
   process.stderr.write(
     `[server] ${message} ${error instanceof Error ? error.message : (error ?? "")}\n`,
   );
+}
+
+/**
+ * Adds the folder vendors' installers use after everything the user's own PATH
+ * holds. Few Macs have it there, and an agent installed from Threadlines has
+ * to be found without a restart.
+ */
+function addKnownPosixCliDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): void {
+  if ((platform !== "darwin" && platform !== "linux") || !env.PATH) return;
+  const path = mergePathEntries(env.PATH, resolveKnownPosixCliDirs(env).join(":"), platform);
+  if (path) env.PATH = path;
 }
 
 export function fixPath(
@@ -58,6 +70,7 @@ export function fixPath(
         );
         if (path) env.PATH = path;
       }
+      addKnownPosixCliDirs(env, platform);
       return;
     }
 
@@ -99,6 +112,7 @@ export function fixPath(
     if (mergedPath) {
       env.PATH = mergedPath;
     }
+    addKnownPosixCliDirs(env, platform);
   } catch (error) {
     logWarning("Failed to hydrate PATH from the user environment.", error);
   }

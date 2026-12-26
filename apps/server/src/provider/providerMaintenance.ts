@@ -133,6 +133,10 @@ export interface PackageManagedProviderMaintenanceDefinition {
   readonly npmPackageName: string;
   readonly homebrewFormula: string | null;
   readonly nativeInstall?: Partial<Record<NodeJS.Platform, ProviderMaintenanceCommandDefinition>>;
+  /** The vendor's installer where installs go through npm, for a computer that has no npm. */
+  readonly installWithoutNpm?: Partial<
+    Record<NodeJS.Platform, ProviderMaintenanceCommandDefinition>
+  >;
   /**
    * The vendor's installer for a native install that cannot start, where it
    * differs from `nativeInstall` (a platform Threadlines installs through npm
@@ -142,11 +146,9 @@ export interface PackageManagedProviderMaintenanceDefinition {
   readonly nativeUpdate:
     | (ProviderMaintenanceCommandDefinition & {
         readonly isCommandPath: (commandPath: string) => boolean;
-        readonly unsupportedOneClickPlatforms?: ReadonlyArray<NodeJS.Platform>;
         readonly platformUpdateOverrides?: Partial<
           Record<NodeJS.Platform, ProviderMaintenanceCommandDefinition>
         >;
-        readonly manualCommand?: string | null | undefined;
         readonly advisoryMessage?: string | null | undefined;
       })
     | null;
@@ -287,6 +289,28 @@ export function makeWindowsNativeInstaller(input: {
   };
 }
 
+/**
+ * Runs a provider's official macOS and Linux installer, as its install page
+ * says to. A download that breaks off fails the whole command, which a plain
+ * pipe would report as done.
+ */
+export function makeUnixNativeInstaller(input: {
+  readonly url: string;
+  readonly shell: "bash" | "sh";
+  readonly shellArgs?: string;
+  readonly lockKey: string;
+  readonly environmentPatch?: Readonly<Record<string, string>>;
+}): ProviderMaintenanceCommandDefinition {
+  const command = `curl -fsSL ${input.url} | ${input.shell}${input.shellArgs ? ` ${input.shellArgs}` : ""}`;
+  return {
+    executable: "bash",
+    args: ["-c", `set -o pipefail; ${command}`],
+    lockKey: input.lockKey,
+    displayCommand: command,
+    ...(input.environmentPatch ? { environmentPatch: input.environmentPatch } : {}),
+  };
+}
+
 /** A command definition as a runnable action, under `lockKey` when it must share another command's lock. */
 export function commandActionFrom(
   definition: ProviderMaintenanceCommandDefinition,
@@ -362,7 +386,10 @@ export function npmGlobalReinstallAction(input: {
   return input.lockKey ? { ...action, lockKey: input.lockKey } : action;
 }
 
-/** Prefer a native platform installer, preserving an explicitly configured npm prefix. */
+/**
+ * Prefer a native platform installer, preserving an explicitly configured npm
+ * prefix. Everywhere else npm installs, or the vendor's script without npm.
+ */
 function resolveDefaultInstallAction(
   definition: PackageManagedProviderMaintenanceDefinition,
   options?: ProviderMaintenanceCapabilityResolutionOptions,
@@ -371,13 +398,15 @@ function resolveDefaultInstallAction(
   const platform = options?.platform ?? process.platform;
   const nativeInstall = definition.nativeInstall?.[platform];
   // An explicit npm prefix is a user's installation choice.
-  if (nativeInstall && !nonEmptyString(env.NPM_CONFIG_PREFIX)) {
+  const prefix = nonEmptyString(env.NPM_CONFIG_PREFIX);
+  if (nativeInstall && !prefix) {
     return commandActionFrom(nativeInstall);
   }
   if (!resolveCommandPath("npm", { platform, env })) {
-    return null;
+    const installer = definition.installWithoutNpm?.[platform];
+    const canRun = ["bash", "curl"].every((tool) => resolveCommandPath(tool, { platform, env }));
+    return installer && canRun && !prefix ? commandActionFrom(installer) : null;
   }
-  const prefix = nonEmptyString(env.NPM_CONFIG_PREFIX);
   return makeNpmGlobalCommandAction({
     packageName: definition.npmPackageName,
     ...(prefix ? { prefix } : {}),
@@ -594,6 +623,10 @@ function makeNativeProviderMaintenanceCapabilities(
   // installer again replaces it. The update often runs the CLI itself, which
   // a CLI that cannot start cannot do.
   const installer = definition.nativeRepair?.[platform] ?? definition.nativeInstall?.[platform];
+  const repair = installer ? installerReinstallAction(installer, update.lockKey, env) : undefined;
+  // An update that is the installer goes to the same HOME as the repair.
+  const environmentPatch =
+    update === installer ? repair?.environmentPatch : update.environmentPatch;
 
   return makeProviderMaintenanceCapabilities({
     provider: definition.provider,
@@ -602,22 +635,10 @@ function makeNativeProviderMaintenanceCapabilities(
     updateArgs: update.args,
     updateLockKey: update.lockKey,
     updateDisplayCommand: update.displayCommand,
-    ...(update.environmentPatch ? { updateEnvironmentPatch: update.environmentPatch } : {}),
-    ...(installer ? { repair: installerReinstallAction(installer, update.lockKey, env) } : {}),
+    ...(environmentPatch ? { updateEnvironmentPatch: environmentPatch } : {}),
+    ...(repair ? { repair } : {}),
     advisoryMessage: update.advisoryMessage ?? definition.nativeUpdate.advisoryMessage,
     latestVersionSource: update.latestVersionSource ?? definition.nativeUpdate.latestVersionSource,
-  });
-}
-
-function makeNativeManualOnlyProviderMaintenanceCapabilities(
-  definition: PackageManagedProviderMaintenanceDefinition,
-): ProviderMaintenanceCapabilities {
-  return makeManualOnlyProviderMaintenanceCapabilities({
-    provider: definition.provider,
-    packageName: definition.npmPackageName,
-    manualUpdateCommand: definition.nativeUpdate?.manualCommand ?? null,
-    advisoryMessage: definition.nativeUpdate?.advisoryMessage ?? null,
-    latestVersionSource: definition.nativeUpdate?.latestVersionSource,
   });
 }
 
@@ -755,9 +776,6 @@ export function resolvePackageManagedProviderMaintenance(
             platformUpdateOverride,
           ) ?? makeNpmGlobalProviderMaintenanceCapabilities(definition)
         );
-      }
-      if (nativeUpdate.unsupportedOneClickPlatforms?.includes(platform)) {
-        return makeNativeManualOnlyProviderMaintenanceCapabilities(definition);
       }
       return (
         makeNativeProviderMaintenanceCapabilities(definition, platform, options?.env) ??
