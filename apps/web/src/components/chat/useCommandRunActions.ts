@@ -295,23 +295,23 @@ export function useCommandRunActions(input: {
     [cwd, dialect, environmentId, projectCwd, terminalGroups, terminalIds, threadId, worktreePath],
   );
 
-  const insertingRef = useRef(new Set<string>());
+  const insertsRef = useRef(new Map<string, Promise<void>>());
   const startRun = useCallback<CommandRunActions["startRun"]>(
     (run) => {
-      if (run.mode === "run") {
-        void beginRun(run, null);
-        return;
-      }
-      // A second tap before the server has answered is the same request.
+      if (run.mode === "run") return beginRun(run, null);
+      // A second tap before the server has answered is the same request: a card
+      // scrolled out of the chat and back offers its button again.
       const key = JSON.stringify([run.source, run.command]);
-      const inserting = insertingRef.current;
-      if (inserting.has(key)) return;
-      inserting.add(key);
+      const inserts = insertsRef.current;
+      const underway = inserts.get(key);
+      if (underway !== undefined) return underway;
       // The shell has to know its width before the command is typed into it:
       // told after, it draws a wrapped line a second time below the first.
-      void measuredCols(measureTerminalCols)
+      const insert = measuredCols(measureTerminalCols)
         .then((cols) => beginRun(run, cols))
-        .finally(() => inserting.delete(key));
+        .finally(() => inserts.delete(key));
+      inserts.set(key, insert);
+      return insert;
     },
     [beginRun, measureTerminalCols],
   );

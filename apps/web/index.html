@@ -35,6 +35,19 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <!-- Safari keeps a preloaded code file that failed to download, and fails it
+         again after every reload without asking the network. Fetching it once
+         makes Safari let go of it, even if this download fails too. -->
+    <script>
+      window.addEventListener(
+        "error",
+        ({ target }) => {
+          if (!(target instanceof HTMLLinkElement) || target.rel !== "modulepreload") return;
+          fetch(target.href).catch(() => {});
+        },
+        true,
+      );
+    </script>
     <!-- First paint in the device's theme. Built-ins as always; a custom theme
          (a JSON choice, see src/theme/themeChoice.ts) paints from the small
          record the theme store keeps for it: its base, opaque surface and

@@ -54,11 +54,12 @@ export interface CommandRunActions {
   /** The folder runs start in, shortened for display (e.g. `~/badcode`). */
   readonly cwdLabel: string | null;
   readonly runs: ReadonlyArray<OrchestrationCommandRun>;
+  /** Settles once the server has answered. */
   readonly startRun: (input: {
     readonly command: string;
     readonly mode: CommandRunMode;
     readonly source: CommandRunSource;
-  }) => void;
+  }) => Promise<void>;
   readonly sendOutput: (runId: CommandRunId) => void;
   readonly setRequestDismissed: (requestId: CommandRequestId, dismissed: boolean) => void;
   readonly showTerminal: (terminalId: string) => void;
@@ -114,6 +115,22 @@ function isRunActive(run: OrchestrationCommandRun | null): boolean {
     run !== null &&
     (run.status === "starting" || run.status === "running" || run.status === "waiting")
   );
+}
+
+/**
+ * Whether a run is being asked for. Putting a command in the terminal can wait
+ * seconds for the terminal's code before the server hears of it, so the tap
+ * has to show on its own.
+ */
+function useStarting(): [boolean, (started: Promise<void>) => void] {
+  const [starting, setStarting] = useState(false);
+  return [
+    starting,
+    (started) => {
+      setStarting(true);
+      void started.finally(() => setStarting(false));
+    },
+  ];
 }
 
 const linkButtonClass =
@@ -339,10 +356,11 @@ export const CodeBlockRunButton = memo(function CodeBlockRunButton(props: {
   readonly language: string | undefined;
 }) {
   const command = useCodeBlockCommand(props.code, props.language);
+  const [starting, followStart] = useStarting();
   if (command === null || command.prepared.blocked !== null) return null;
   const { actions, scope, prepared, run } = command;
   const mode: CommandRunMode = prepared.action;
-  const busy = isRunActive(run);
+  const busy = starting || isRunActive(run);
   const label =
     mode === "run"
       ? run === null
@@ -360,11 +378,13 @@ export const CodeBlockRunButton = memo(function CodeBlockRunButton(props: {
     className: "chat-markdown-run-button",
     "data-command-run-mode": mode,
     onClick: () =>
-      actions.startRun({
-        command: prepared.text,
-        mode,
-        source: { kind: "message", messageId: scope.messageId },
-      }),
+      followStart(
+        actions.startRun({
+          command: prepared.text,
+          mode,
+          source: { kind: "message", messageId: scope.messageId },
+        }),
+      ),
   };
   const content = (
     <>
@@ -418,6 +438,7 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
     () => assessShellCommand(request.command, request.dialect),
     [request.command, request.dialect],
   );
+  const [starting, followStart] = useStarting();
   if (actions === null) return null;
   const agent = actions.agentLabel(request.participantId);
   const run = latestRun(
@@ -427,11 +448,13 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
   const runnable =
     actions.supported && request.dialect === actions.dialect && assessment.blocked === null;
   const start = (mode: CommandRunMode) =>
-    actions.startRun({
-      command: request.command,
-      mode,
-      source: { kind: "request", requestId: request.requestId },
-    });
+    followStart(
+      actions.startRun({
+        command: request.command,
+        mode,
+        source: { kind: "request", requestId: request.requestId },
+      }),
+    );
 
   if (request.dismissedAt !== null) {
     return (
@@ -458,7 +481,8 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
   }
 
   const oneClick = assessment.action === "run";
-  const showButtons = runnable && !isRunActive(run) && (run === null || run.status === "failed");
+  const busy = starting || isRunActive(run);
+  const showButtons = runnable && !busy && (run === null || run.status === "failed");
   return (
     <div
       className="surface-group flex flex-col gap-2 px-3.5 py-3"
@@ -483,7 +507,17 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
             : "It's written for another shell than this computer's terminal, so copy it instead."}
         </p>
       ) : null}
-      {run !== null ? <CommandRunStatusLine run={run} actions={actions} /> : null}
+      {starting && !isRunActive(run) ? (
+        <p
+          role="status"
+          className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted-foreground"
+        >
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-primary-graph" />
+          Opening a terminal
+        </p>
+      ) : run !== null ? (
+        <CommandRunStatusLine run={run} actions={actions} />
+      ) : null}
       {showButtons ? (
         <div className="flex flex-wrap items-center gap-2">
           {oneClick ? (
@@ -510,7 +544,7 @@ export const CommandRequestRow = memo(function CommandRequestRow(props: {
               : `You send ${agent} the output when you're done`}
           </span>
         </div>
-      ) : runnable && run !== null && !isRunActive(run) ? (
+      ) : runnable && run !== null && !busy ? (
         <div>
           <Button
             type="button"

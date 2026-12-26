@@ -34,7 +34,7 @@ const actionsWith = (runs: ReadonlyArray<OrchestrationCommandRun> = []): Command
   dialect: "posix",
   cwdLabel: "~/repo",
   runs,
-  startRun: vi.fn(),
+  startRun: vi.fn(async () => undefined),
   sendOutput: vi.fn(),
   setRequestDismissed: vi.fn(),
   showTerminal: vi.fn(),
@@ -88,6 +88,26 @@ describe("CommandRequestRow", () => {
       await expect
         .element(page.getByText("Codex gets the output when it finishes"))
         .toBeInTheDocument();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("says it's opening a terminal from the tap on, and offers it again if that fails", async () => {
+    // The first tap waits for the terminal's code, for seconds on a slow phone.
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const actions: CommandRunActions = { ...actionsWith(), startRun: () => answered };
+    const screen = await renderCard(request("rm -rf build"), actions);
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await expect.element(page.getByRole("status")).toHaveTextContent("Opening a terminal");
+      expect(page.getByRole("button", { name: "Put in terminal" }).elements()).toHaveLength(0);
+
+      answer();
+      await expect.element(page.getByRole("button", { name: "Put in terminal" })).toBeVisible();
     } finally {
       await screen.unmount();
     }

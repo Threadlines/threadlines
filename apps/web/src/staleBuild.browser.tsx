@@ -1,6 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import indexHtml from "../index.html?raw";
 import { isStaleBuildError } from "./staleBuild";
+
+describe("index.html", () => {
+  it("asks again for a code file that failed, so Safari doesn't fail it after every reload", async () => {
+    const script = [...new DOMParser().parseFromString(indexHtml, "text/html").scripts].find(
+      ({ textContent }) => textContent.includes("modulepreload"),
+    );
+    const fetched = vi.fn(async (_url: string) => new Response());
+    vi.stubGlobal("fetch", fetched);
+    const link = document.createElement("link");
+    link.rel = "modulepreload";
+    link.href = "/assets/gone.js";
+    try {
+      new Function(script?.textContent ?? "")();
+      document.head.append(link);
+      link.dispatchEvent(new Event("error"));
+      expect(fetched).toHaveBeenCalledWith(link.href);
+    } finally {
+      link.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("isStaleBuildError", () => {
   it("recognises a missing build file however the browser words it", () => {
