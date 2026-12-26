@@ -12,6 +12,7 @@
     "integration",
     "evals",
     "../../scripts/lib",
-    "../../vite.config.ts"
+    "../../vite.config.ts",
+    "../../vitest.threads.config.ts"
   ]
 }

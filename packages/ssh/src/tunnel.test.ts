@@ -843,8 +843,10 @@ describe("resuming an SSH connection", () => {
       try {
         await prepare(home);
         const stdout = await new Promise<string>((resolve, reject) => {
+          // Cached Vite+ runs on macOS substitute osh even for /bin/sh.
+          // Use the system dash so the test can pass the remote script on stdin with -s.
           const child = NodeChildProcess.execFile(
-            "sh",
+            process.platform === "darwin" ? "/bin/dash" : "sh",
             ["-s", "--", "key"],
             {
               env: {
