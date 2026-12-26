@@ -496,6 +496,8 @@ export interface ScheduledTaskRepositoryShape {
     readonly taskId: ScheduledTaskId;
     readonly slotUtc: string;
     readonly from?: ReadonlyArray<ScheduledRunStatus>;
+    /** Only while the run still follows this message. */
+    readonly fromMessageId?: MessageId | null;
     readonly status?: ScheduledRunStatus;
     readonly stage?: ScheduledRunStage | null;
     readonly reason?: string | null;
@@ -1080,12 +1082,20 @@ const make = Effect.gen(function* () {
       }
       if (input.summary !== undefined) set("summary", input.summary);
       const from = input.from ?? [];
-      const guard = from.length === 0 ? "" : ` AND status IN (${from.map(() => "?").join(", ")})`;
+      const guard =
+        (from.length === 0 ? "" : ` AND status IN (${from.map(() => "?").join(", ")})`) +
+        (input.fromMessageId === undefined ? "" : " AND message_id IS ?");
       const rows = yield* sql.unsafe<{ readonly taskId: string }>(
         `UPDATE scheduled_runs SET ${sets.join(", ")}
          WHERE task_id = ? AND slot_utc = ?${guard}
          RETURNING task_id AS "taskId"`,
-        [...values, input.taskId, input.slotUtc, ...from],
+        [
+          ...values,
+          input.taskId,
+          input.slotUtc,
+          ...from,
+          ...(input.fromMessageId === undefined ? [] : [input.fromMessageId]),
+        ],
       );
       return rows.length > 0;
     }).pipe(wrap("updateRun"));

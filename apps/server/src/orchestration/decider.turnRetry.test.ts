@@ -20,6 +20,7 @@ import {
   VerificationRunId,
   type ModelSelection,
   type OrchestrationCommand,
+  type OrchestrationMessage,
   type OrchestrationQueuedFollowUp,
   type OrchestrationReadModel,
   type OrchestrationSession,
@@ -4061,6 +4062,126 @@ describe("decider continue at reset", () => {
     activityId: EventId.make("restart-note"),
     createdAt: now,
   } as const;
+
+  it("leaves a scheduled run a restart continued to the user at a usage limit", async () => {
+    const cutRun = (message: Partial<OrchestrationMessage>) => {
+      const thread = typed(makeThread());
+      return makeReadModel({
+        ...thread,
+        messages: thread.messages.map(({ composer: _composer, ...entry }) => ({
+          ...entry,
+          ...message,
+        })),
+        session: { ...failedSession, status: "interrupted" },
+      });
+    };
+    const endsAtLimit = async (before: OrchestrationReadModel, scheduled: boolean) => {
+      const resumed = await run(before, {
+        ...restart,
+        ...(scheduled ? { scheduledTaskId: ScheduledTaskId.make("task") } : {}),
+      });
+      expect(resumed.readModel.threads[0]?.messages.at(-1)?.trigger).toBe("serverRestart");
+      return run(resumed.readModel, limitHit(true, "2026-01-01T00:00:10.000Z"));
+    };
+    expect((await endsAtLimit(cutRun({}), true)).session?.continueAtReset).toBeUndefined();
+    // Another thread's message waits in the queue, already written.
+    const [behind] = cutRun({}).threads;
+    const waiting = {
+      ...behind!.messages.at(-1)!,
+      id: MessageId.make("waiting"),
+      fromThread: {
+        kind: "report" as const,
+        threadId: ThreadId.make("child"),
+        title: "Child",
+        requestId: ChildRequestId.make("child-request"),
+      },
+    };
+    const withQueue = makeReadModel({
+      ...behind!,
+      messages: [...behind!.messages, waiting],
+      queuedFollowUps: [
+        {
+          messageId: waiting.id,
+          text: waiting.text,
+          attachments: [],
+          fromThread: waiting.fromThread,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: now,
+        },
+      ],
+    });
+    expect((await endsAtLimit(withQueue, true)).session?.continueAtReset).toBeUndefined();
+    // The user's own turn, for comparison.
+    const own = await endsAtLimit(cutRun({ composer: "typed" }), false);
+    expect(own.session?.continueAtReset).toBeDefined();
+  });
+
+  it("continues a scheduled run on its task's model, not the thread's", async () => {
+    const thread = makeThread();
+    const taskModel = { ...thread.modelSelection, instanceId: alternate };
+    const resumed = await run(
+      makeReadModel({
+        ...thread,
+        sentModels: { primary: taskModel },
+        session: { ...failedSession, status: "interrupted" },
+      }),
+      { ...restart, scheduledTaskId: ScheduledTaskId.make("task") },
+    );
+    expect(
+      resumed.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: taskModel });
+  });
+
+  it.each([
+    { then: "its agent got ready", named: null },
+    { then: "its turn got a name", named: TurnId.make("late-turn") },
+  ])(
+    "never continues a scheduled run stopped while it was starting, after $then",
+    async ({ named }) => {
+      const thread = makeThread();
+      const stopped = await run(
+        makeReadModel({
+          ...thread,
+          messages: thread.messages.map(({ composer: _composer, ...entry }) => entry),
+          latestTurn: null,
+          session: { ...failedSession, status: "starting", lastError: null },
+        }),
+        {
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("stop-starting-run"),
+          threadId,
+          createdAt: now,
+        },
+      );
+      let { readModel } = stopped;
+      for (const activeTurnId of named === null ? [null] : [null, named]) {
+        ({ readModel } = await run(readModel, {
+          type: "thread.session.set",
+          commandId: CommandId.make(`starting-run-${activeTurnId ?? "ready"}`),
+          threadId,
+          session: {
+            ...failedSession,
+            status: activeTurnId === null ? "starting" : "running",
+            activeTurnId,
+            lastError: null,
+          },
+          createdAt: now,
+        }));
+      }
+      const left = readModel.threads[0]!;
+      const resumed = await run(
+        makeReadModel({ ...left, session: { ...left.session!, status: "interrupted" } }),
+        {
+          ...restart,
+          turnId: named,
+          scheduledTaskId: ScheduledTaskId.make("task"),
+          chainEpoch: left.agentRequests.chainEpoch,
+        },
+      );
+      expect(resumed.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
+    },
+  );
 
   it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
     "%s invalidates a switched restart even after its session is ready",

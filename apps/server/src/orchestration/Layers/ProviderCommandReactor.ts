@@ -221,6 +221,8 @@ import {
   continuesTakenOver,
   isAutomaticContinue,
   latestTurnStartFor,
+  messagesPickedUp,
+  restartContinueVerdict,
   triggerHere,
   workStoppedByShutdown,
 } from "../continueTurns.ts";
@@ -9768,6 +9770,7 @@ const make = Effect.gen(function* () {
     }
     // The turn a restart cut off goes first: what other agents and threads
     // sent since startup is looked at again once that one is dealt with.
+    // Scheduled tasks send nothing until then (waitForThreads).
     if (!fromUser && waitingRestarts.has(thread.id)) {
       queuedDuringRestart.set(thread.id, event);
       return;
@@ -9846,6 +9849,38 @@ const make = Effect.gen(function* () {
   });
 
   /**
+   * Sends a scheduled run's message still waiting in a thread at rest: it was
+   * about to go when the server stopped, and nobody is there to send it. It
+   * started nothing yet, so like a run still launching it goes whatever the
+   * Continue after a restart setting says. One that waited for a turn that
+   * was then stopped or failed waits for the user, like anything else queued
+   * there.
+   */
+  const sendRunLeftQueued = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const thread = yield* resolveThread(threadId);
+    const next = thread && nextToSend(thread);
+    if (thread === undefined || next?.scheduledTaskId === undefined) return;
+    if (
+      thread.archivedAt !== null ||
+      thread.session?.status === "running" ||
+      thread.session?.status === "starting"
+    ) {
+      return;
+    }
+    const { latestTurn: last, session } = thread;
+    const waitedUntil = (at: string | null | undefined) =>
+      at != null && Date.parse(next.createdAt) <= Date.parse(at);
+    const heldBack =
+      ((last?.state === "interrupted" || last?.state === "error") &&
+        (last.completedAt === null || waitedUntil(last.completedAt))) ||
+      // Stopped or refused before it had a turn: only the session says so, and
+      // a refusal is dated when that turn was asked for.
+      (session?.status === "interrupted" && waitedUntil(session.updatedAt)) ||
+      session?.lastError != null;
+    if (!heldBack) yield* sendQueuedAtRest(thread, next, yield* nowIso);
+  });
+
+  /**
    * Read from the queue, so a notice an earlier startup queued and stopped
    * before sending goes out too. A thread in `working` had a turn cut off,
    * which is dealt with first (continueTurnsCutByRestart).
@@ -9853,10 +9888,19 @@ const make = Effect.gen(function* () {
   const sendRestartNotices = Effect.fnUntraced(function* (working: ReadonlySet<ThreadId>) {
     const threads = yield* projectionSnapshotQuery
       .listThreadShells({ with: "queuedFollowUps", order: "snapshot" })
-      .pipe(Effect.orElseSucceed(() => []));
+      .pipe(
+        Effect.retry({ times: 5, schedule: Schedule.spaced("1 second") }),
+        Effect.orElseSucceed(() => []),
+      );
     for (const { id, queuedFollowUps } of threads) {
-      if (working.has(id) || !(queuedFollowUps ?? []).some(isRestartNotice)) continue;
-      yield* worker.enqueue(String(id), { type: "continue", run: sendRestartNotice(id) });
+      if (working.has(id)) continue;
+      const queued = queuedFollowUps ?? [];
+      if (queued.some(isRestartNotice)) {
+        yield* worker.enqueue(String(id), { type: "continue", run: sendRestartNotice(id) });
+      }
+      if (queued.some((entry) => entry.scheduledTaskId !== undefined)) {
+        yield* worker.enqueue(String(id), { type: "continue", run: sendRunLeftQueued(id) });
+      }
     }
   });
 
@@ -11250,6 +11294,9 @@ const make = Effect.gen(function* () {
   // The ones not dealt with yet. Stop takes a thread out: it does not always
   // raise the chain epoch on a single-agent thread.
   const waitingRestarts = new Map<ThreadId, RestartContinueRecord>();
+  if (Option.isSome(scheduledTasks)) {
+    yield* scheduledTasks.value.waitForThreads((threadId) => waitingRestarts.has(threadId));
+  }
   /** The last message an agent or another thread queued behind each of them. */
   const queuedDuringRestart = new Map<
     ThreadId,
@@ -11285,11 +11332,70 @@ const make = Effect.gen(function* () {
     ),
   });
 
+  /**
+   * The scheduled run whose turn a restart cut off, held from before the
+   * scheduler starts and would end it. Only one set to go on: any other is
+   * left to the scheduler, which ends it before it claims the task's next run.
+   * Null when there is none.
+   */
+  const holdScheduledRun = Effect.fnUntraced(function* (
+    thread: OrchestrationThread,
+    cut: Pick<
+      RestartContinueRecord,
+      "turnId" | "turnMessageAssumed" | "participantId" | "waitingOnUser" | "chainEpoch" | "cutAt"
+    > & { readonly turnMessageId?: MessageId | null | undefined },
+    settingOn: boolean,
+  ) {
+    if (Option.isNone(scheduledTasks)) return null;
+    const { turnId } = cut;
+    const startedBy =
+      cut.turnMessageId === undefined
+        ? latestTurnStartFor(withoutUnsent(thread), cut.participantId)
+        : thread.messages.find((message) => message.id === cut.turnMessageId);
+    if (startedBy === undefined) return null;
+    const verdict = restartContinueVerdict(thread, {
+      turnStarted: turnId !== null,
+      turnId,
+      participantId: cut.participantId,
+      scheduledRun: true,
+      chainEpoch: cut.chainEpoch,
+      waitingOnUser: cut.waitingOnUser,
+      settingOn,
+      now: cut.cutAt,
+      turnMessageId: startedBy.id,
+    });
+    if (verdict.kind !== "continue") return null;
+    const scheduledTaskId = yield* scheduledTasks.value.holdCutRun({
+      threadId: thread.id,
+      messageIds: messagesPickedUp(thread, startedBy),
+    });
+    if (scheduledTaskId === null) return null;
+    // Some agents name a turn before they have its message, so only what the
+    // agent did in it says that the task arrived.
+    const agentWorked =
+      turnId !== null &&
+      cut.turnMessageAssumed !== true &&
+      (thread.messages.some(
+        (message) => message.role === "assistant" && message.turnId === turnId,
+      ) ||
+        thread.activities.some(
+          (activity) =>
+            activity.turnId === turnId &&
+            (activity.tone === "tool" || activity.kind === "thinking.progress"),
+        ));
+    return {
+      scheduledTaskId,
+      turnMessageId: startedBy.id,
+      ...(agentWorked ? {} : { sendTaskAgain: true as const }),
+    };
+  });
+
   /** What startup needs to continue a session's cut turn, read before the session is settled. */
   const cutTurnRecord = Effect.fn("cutTurnRecord")(function* (
     threadId: ThreadId,
     session: OrchestrationSession,
     cutAt: string,
+    continueAfterRestart: boolean,
   ) {
     const turnId = session.activeTurnId;
     const participantId = sessionSlotParticipantId(session);
@@ -11314,6 +11420,31 @@ const make = Effect.gen(function* () {
             Effect.map((pending) => Option.getOrUndefined(pending)?.messageId),
             Effect.orElseSucceed(() => undefined),
           );
+    const turnMessageId =
+      turnRow !== undefined || pendingStart !== undefined
+        ? (turnRow?.pendingMessageId ?? pendingStart ?? null)
+        : undefined;
+    // A choice card lets independent work continue, including after restart.
+    const waitingOnUser =
+      collectOpenPendingRequests(activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
+      collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(
+        ({ activity, requestId }) => activity.id !== choiceActivityId(requestId),
+      );
+    const scheduledRun =
+      thread === undefined
+        ? null
+        : yield* holdScheduledRun(
+            { ...thread, session: { ...session, status: "interrupted" } },
+            {
+              turnId,
+              participantId,
+              turnMessageId,
+              ...(pendingStart !== undefined ? { turnMessageAssumed: true as const } : {}),
+              waitingOnUser,
+              cutAt,
+            },
+            continueAfterRestart,
+          );
     const stoppingSince = turnId === null ? undefined : yield* cleanStopOf(threadId, participantId);
     const stoppedWork =
       stoppingSince === undefined || turnId === null
@@ -11322,14 +11453,14 @@ const make = Effect.gen(function* () {
     return {
       threadId,
       turnId,
-      ...(turnRow !== undefined || pendingStart !== undefined
-        ? { turnMessageId: turnRow?.pendingMessageId ?? pendingStart ?? null }
-        : {}),
+      ...(turnMessageId !== undefined ? { turnMessageId } : {}),
       ...(pendingStart !== undefined ? { turnMessageAssumed: true as const } : {}),
       participantId,
       ...(thread !== undefined ? { chainEpoch: thread.agentRequests.chainEpoch } : {}),
       ...(stoppedWork.length > 0 ? { stoppedWork } : {}),
-      ...(thread && latest && !isRoomThread(thread)
+      // It stays on its task's own account: no other is looked at.
+      ...(scheduledRun ?? {}),
+      ...(thread && latest && scheduledRun === null && !isRoomThread(thread)
         ? {
             source: {
               instanceId: sentAgentModel(thread, null).instanceId,
@@ -11338,12 +11469,7 @@ const make = Effect.gen(function* () {
           }
         : {}),
       queuedMessageIds: (thread?.queuedFollowUps ?? []).map((queued) => queued.messageId),
-      // A choice card lets independent work continue, including after restart.
-      waitingOnUser:
-        collectOpenPendingRequests(activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
-        collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(
-          ({ activity, requestId }) => activity.id !== choiceActivityId(requestId),
-        ),
+      waitingOnUser,
       commandId: serverCommandId("restart-continue"),
       messageId: MessageId.make(crypto.randomUUID()),
       activityId: EventId.make(crypto.randomUUID()),
@@ -11567,9 +11693,13 @@ const make = Effect.gen(function* () {
           session.activeTurnId === null && (yield* takeBackReportCutByRestart(thread.id));
         // Kept before the session is settled: from then on nothing else says
         // this turn was cut off.
-        const cut = reportPutBack ? null : yield* cutTurnRecord(thread.id, session, createdAt);
+        const cut = reportPutBack
+          ? null
+          : yield* cutTurnRecord(thread.id, session, createdAt, continueAfterRestart);
         if (cut !== null) {
           yield* restartContinues.put(cut).pipe(Effect.ignoreCause({ log: true }));
+          turnsCutByRestart.push({ record: cut, leftOver: false });
+          waitingRestarts.set(thread.id, cut);
         }
         yield* setThreadSession({
           threadId: thread.id,
@@ -11585,10 +11715,6 @@ const make = Effect.gen(function* () {
           createdAt,
         });
         yield* takeBackOutsideQueued(thread.id, createdAt);
-        if (cut !== null) {
-          turnsCutByRestart.push({ record: cut, leftOver: false });
-          waitingRestarts.set(thread.id, cut);
-        }
       }
       // Cut off by a restart whose own startup never got to them.
       const kept = yield* restartContinues.list().pipe(
@@ -11598,8 +11724,19 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.as([])),
         ),
       );
-      for (const record of kept) {
-        if (waitingRestarts.has(record.threadId)) continue;
+      for (const left of kept) {
+        if (waitingRestarts.has(left.threadId)) continue;
+        // Asked again: the server that kept it may not have known of runs.
+        const thread = yield* resolveThreadWithAllMessages(left.threadId).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        const scheduledRun =
+          thread === undefined ? null : yield* holdScheduledRun(thread, left, continueAfterRestart);
+        const { scheduledTaskId: _task, sendTaskAgain: _again, source, ...rest } = left;
+        const record: RestartContinueRecord = {
+          ...rest,
+          ...(scheduledRun ?? (source !== undefined ? { source } : {})),
+        };
         workingAtRestart.add(record.threadId);
         turnsCutByRestart.push({ record, leftOver: true });
         waitingRestarts.set(record.threadId, record);
@@ -11788,6 +11925,10 @@ const make = Effect.gen(function* () {
               ...(record.turnMessageAssumed === true ? { turnMessageAssumed: true as const } : {}),
               ...(record.chainEpoch !== undefined ? { chainEpoch: record.chainEpoch } : {}),
               ...(record.stoppedWork !== undefined ? { stoppedWork: record.stoppedWork } : {}),
+              ...(record.scheduledTaskId !== undefined
+                ? { scheduledTaskId: record.scheduledTaskId }
+                : {}),
+              ...(record.sendTaskAgain === true ? { sendTaskAgain: true as const } : {}),
               participantId,
               waitingOnUser: record.waitingOnUser,
               continueAfterRestart: enabled && notStopped(),
@@ -11821,23 +11962,47 @@ const make = Effect.gen(function* () {
         // Whatever the outcome (continued, noted, or the thread moved on): what
         // waited for it is told, and only then is the turn let go.
         let noticeCanGo = false;
-        const letGo = Effect.gen(function* () {
-          const continued = (yield* resolveThreadWithAllMessages(threadId))?.messages.some(
-            (message) => message.id === record.messageId,
-          );
-          // A turn that wasn't continued has no end to send a notice queued
-          // for another agent in the thread.
-          noticeCanGo = continued !== true && notStopped();
-          waitingRestarts.delete(threadId);
-          yield* dealtWith({
-            threadId,
-            continuedWith: continued === true ? record.messageId : null,
-          });
-          yield* restartContinues.remove(record);
-          const queued = queuedDuringRestart.get(threadId);
-          queuedDuringRestart.delete(threadId);
-          if (queued !== undefined) yield* processFollowUpQueued(queued);
-        }).pipe(Effect.ignoreCause({ log: true }));
+        const wasContinued = resolveThreadWithAllMessages(threadId).pipe(
+          Effect.map(
+            (thread) =>
+              thread?.messages.some((message) => message.id === record.messageId) === true,
+          ),
+        );
+        const letGoOf = (continued: boolean) =>
+          Effect.gen(function* () {
+            // A turn that wasn't continued has no end to send a notice queued
+            // for another agent in the thread.
+            noticeCanGo = !continued && notStopped();
+            waitingRestarts.delete(threadId);
+            const continuedWith = continued ? record.messageId : null;
+            yield* dealtWith({ threadId, continuedWith });
+            if (record.scheduledTaskId !== undefined && Option.isSome(scheduledTasks)) {
+              yield* scheduledTasks.value.cutRunDealtWith({ threadId, turnId, continuedWith });
+            }
+            yield* restartContinues.remove(record);
+            const queued = queuedDuringRestart.get(threadId);
+            queuedDuringRestart.delete(threadId);
+            if (queued !== undefined) yield* processFollowUpQueued(queued);
+          }).pipe(Effect.ignoreCause({ log: true }));
+        const letGo = wasContinued.pipe(
+          Effect.retry({ times: 5, schedule: Schedule.spaced("1 second") }),
+          Effect.matchCauseEffect({
+            onSuccess: letGoOf,
+            // Never let go, it would hold back its thread's queue and its
+            // task's next runs for good: read until it can be.
+            onFailure: () =>
+              scope === undefined
+                ? letGoOf(false)
+                : wasContinued.pipe(
+                    Effect.retry(Schedule.spaced("1 minute")),
+                    Effect.flatMap(letGoOf),
+                    Effect.andThen(Effect.suspend(() => sendNoticeLeft)),
+                    Effect.ignoreCause({ log: true }),
+                    Effect.forkIn(scope),
+                    Effect.asVoid,
+                  ),
+          }),
+        );
         const sendNoticeLeft = Effect.gen(function* () {
           if (!noticeCanGo) return;
           yield* worker.enqueue(String(threadId), {
