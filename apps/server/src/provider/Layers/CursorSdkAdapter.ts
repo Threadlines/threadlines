@@ -969,6 +969,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           model,
           totals: localTotals,
           costUsd: null,
+          cwd: ctx.directory,
         }).pipe(Effect.ignore);
       });
     }
@@ -998,6 +999,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             model,
             totals,
             costUsd,
+            cwd: ctx.directory,
           }).pipe(Effect.uninterruptible, Effect.ignore);
         });
 

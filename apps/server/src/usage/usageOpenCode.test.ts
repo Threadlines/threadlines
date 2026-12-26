@@ -21,7 +21,7 @@ function openCodeDatabase(): { readonly path: string; readonly database: Databas
   const path = NodePath.join(folder, "opencode.db");
   const database = new DatabaseSync(path);
   database.exec(`
-    CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, fork_session_id text, time_created integer NOT NULL);
+    CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, fork_session_id text, directory text NOT NULL, time_created integer NOT NULL);
     CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
   `);
   return { path, database };
@@ -52,14 +52,14 @@ describe("readOpenCodeUsage", () => {
     const { path, database } = openCodeDatabase();
     database
       .prepare(
-        "INSERT INTO session_v2 (id, parent_id, fork_session_id, time_created) VALUES (?, ?, ?, ?)",
+        "INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created) VALUES (?, ?, ?, ?, ?)",
       )
-      .run("ses_parent", null, null, 1_000);
+      .run("ses_parent", null, null, "/work/shop", 1_000);
     database
       .prepare(
-        "INSERT INTO session_v2 (id, parent_id, fork_session_id, time_created) VALUES (?, ?, ?, ?)",
+        "INSERT INTO session_v2 (id, parent_id, fork_session_id, directory, time_created) VALUES (?, ?, ?, ?, ?)",
       )
-      .run("ses_fork", null, "ses_parent", 5_000);
+      .run("ses_fork", null, "ses_parent", "/work/shop", 5_000);
     addMessage(database, {
       id: "msg_1",
       session: "ses_parent",
@@ -119,6 +119,7 @@ describe("readOpenCodeUsage", () => {
       cacheCreation1hTokens: 0,
       reportedCostUsd: 0.01,
       dedupeKey: "msg_1",
+      folder: "/work/shop",
     });
     // A zero cost is a model without a rate, left for the rate table to price.
     expect(records?.[1]?.reportedCostUsd).toBeNull();

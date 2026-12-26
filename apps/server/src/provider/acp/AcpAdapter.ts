@@ -2047,6 +2047,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             reasoningTokens: 0,
           },
           costUsd,
+          cwd: ctx.canonicalCwd,
         });
       });
 
@@ -6247,6 +6248,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           model: sent.resolvedModel ?? ctx.session.model ?? "default",
           totals: totals ?? EMPTY_USAGE_TOTALS,
           costUsd,
+          cwd: ctx.canonicalCwd,
         }).pipe(Effect.forkIn(adapterScope));
       });
 
@@ -6370,6 +6372,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             model: data?.resolvedModel ?? ctx.session.model ?? "default",
             totals: EMPTY_USAGE_TOTALS,
             costUsd,
+            cwd: ctx.canonicalCwd,
           }).pipe(Effect.forkIn(adapterScope));
         }
       });

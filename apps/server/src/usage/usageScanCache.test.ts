@@ -42,6 +42,7 @@ describe("scan cache round trip", () => {
     const original = cacheWith([
       ["/a.jsonl", 100, [record(), record({ dedupeKey: "msg_2:req_2", model: "claude-opus-5" })]],
       ["/b.jsonl", 200, [record({ sessionId: "session-b", reportedCostUsd: 1.5 })]],
+      ["/d.jsonl", 200, [record({ folder: "/work/shop" })]],
     ]);
     // Every provider's files are kept, not only Claude's and Codex's.
     original.set("/c.jsonl", {
@@ -56,6 +57,7 @@ describe("scan cache round trip", () => {
     expect(restored.get("/a.jsonl")).toEqual(original.get("/a.jsonl"));
     expect(restored.get("/b.jsonl")).toEqual(original.get("/b.jsonl"));
     expect(restored.get("/c.jsonl")).toEqual(original.get("/c.jsonl"));
+    expect(restored.get("/d.jsonl")).toEqual(original.get("/d.jsonl"));
   });
 
   it("interns repeated model and session strings", () => {
@@ -83,6 +85,18 @@ describe("scan cache round trip", () => {
     };
 
     expect(decodeScanCache(JSON.parse(JSON.stringify(poisoned))).size).toBe(0);
+  });
+
+  it("re-parses a file whose folder points nowhere, instead of losing its project", () => {
+    const encoded = encodeScanCache(
+      cacheWith([
+        ["/a.jsonl", 100, [record({ folder: "/work/shop" })]],
+        ["/none.jsonl", 100, [record()]],
+      ]),
+    );
+
+    const restored = decodeScanCache(JSON.parse(JSON.stringify({ ...encoded, folders: [] })));
+    expect([...restored.keys()]).toEqual(["/none.jsonl"]);
   });
 
   it("drops the whole entry when any row is corrupt, forcing a cold re-parse", () => {

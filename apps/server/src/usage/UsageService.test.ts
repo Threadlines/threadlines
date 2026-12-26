@@ -29,9 +29,14 @@ import { deriveServerPaths, ServerConfig, type ServerConfigShape } from "../conf
 import { ServerSettingsService } from "../serverSettings.ts";
 import { UsageService, UsageServiceLive } from "./UsageService.ts";
 import { appendUsageLedgerEntry } from "./usageLedger.ts";
+import { UsageProjects, type UsageProjectsShape } from "./UsageProjects.ts";
 
 const CLAUDE_MODEL = "claude-fable-5";
 const CODEX_MODEL = "gpt-5.6-sol";
+
+/** For cases that aren't about projects: no folder is one. */
+const noProjects: UsageProjectsShape["resolve"] = () =>
+  Effect.succeed({ list: [], projectOf: () => undefined });
 
 /** Minimal LiteLLM document covering just the two models the fixtures use. */
 const RATE_DOCUMENT = {
@@ -69,9 +74,11 @@ function claudeAssistantLine(input: {
   readonly timestamp: string;
   readonly sessionId: string;
   readonly outputTokens: number;
+  readonly cwd?: string;
 }): string {
   return JSON.stringify({
     type: "assistant",
+    cwd: input.cwd,
     timestamp: input.timestamp,
     sessionId: input.sessionId,
     requestId: input.requestId,
@@ -143,6 +150,8 @@ function codexRollout(input: {
 const makeFixture = Effect.fn("makeFixture")(function* (
   /** Settings in place of the two homes set the old way, given the fixture's folder. */
   makeSettings?: (root: string) => Partial<ServerSettings>,
+  /** Which project a folder is; without it, none is known. */
+  resolveProjects: UsageProjectsShape["resolve"] = noProjects,
 ) {
   // The page names folders by their real path, and macOS links its temp folder.
   const root = yield* Effect.promise(async () =>
@@ -274,6 +283,7 @@ const makeFixture = Effect.fn("makeFixture")(function* (
       }),
     ),
     Layer.provide(Layer.succeed(ServerConfig, config)),
+    Layer.provide(Layer.succeed(UsageProjects, { resolve: resolveProjects })),
     Layer.provide(ratesHttpClientLayer),
     Layer.provide(NodeServices.layer),
   );
@@ -408,9 +418,9 @@ describe("UsageService.readSummary", () => {
         ] as const) {
           const database = new DatabaseSync(NodePath.join(dataHome, "opencode", fileName));
           database.exec(`
-            CREATE TABLE session_v2 (id text PRIMARY KEY, fork_session_id text, time_created integer NOT NULL);
+            CREATE TABLE session_v2 (id text PRIMARY KEY, fork_session_id text, directory text NOT NULL, time_created integer NOT NULL);
             CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, time_created integer NOT NULL, data text NOT NULL);
-            INSERT INTO session_v2 VALUES ('ses_${output}', NULL, 0);
+            INSERT INTO session_v2 VALUES ('ses_${output}', NULL, '/work/shop', 0);
           `);
           database
             .prepare(
@@ -473,6 +483,74 @@ describe("UsageService.readSummary", () => {
         "claude",
         "codex",
       ]);
+      yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("splits usage by project when asked, and answers without it when that fails", () =>
+    Effect.gen(function* () {
+      const asked: string[][] = [];
+      let lookup: UsageProjectsShape["resolve"] = (folders) => {
+        asked.push([...folders].toSorted());
+        return Effect.succeed({
+          list: [{ projectId: null, name: "Shop", path: "/work/shop" }],
+          projectOf: (folder) => (folder.startsWith("/work/shop") ? 0 : undefined),
+        });
+      };
+      const fixture = yield* makeFixture(undefined, (folders) => lookup(folders));
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(
+          NodePath.join(fixture.claudeProjects, "session-c.jsonl"),
+          ["/work/shop", "/work/shop-old"]
+            .map((cwd, index) =>
+              claudeAssistantLine({
+                messageId: `msg_c${index}`,
+                requestId: "req_c",
+                timestamp: "2026-08-08T12:00:00.000Z",
+                sessionId: "claude-shop",
+                outputTokens: 7,
+                cwd,
+              }),
+            )
+            .join("\n"),
+        ),
+      );
+      const read = (includeProjects?: boolean) =>
+        Effect.flatMap(UsageService, (usage) =>
+          usage.readSummary({
+            ...window,
+            ...(includeProjects === undefined ? {} : { includeProjects }),
+          }),
+        );
+
+      yield* Effect.gen(function* () {
+        const plain = yield* read();
+        expect(plain.projects).toBeUndefined();
+        expect(asked).toEqual([]);
+
+        const { projects, buckets, sources } = yield* read(true);
+        // The folder a conversation started in stands for all of it.
+        expect(asked).toEqual([["/work/shop"]]);
+        const shop = projects?.buckets.filter((bucket) => bucket.project === 0);
+        expect(shop).toMatchObject([{ day: "2026-08-08", records: 2 }]);
+        expect(sources[shop![0]!.source]?.fingerprint.provider).toBe("claude");
+        // Every record is in exactly one project cell or in the one without.
+        const total = (cells: readonly { records: number; costUsd: number }[] = []) =>
+          cells.reduce(
+            (sum, cell) => ({
+              records: sum.records + cell.records,
+              costUsd: Number((sum.costUsd + cell.costUsd).toFixed(9)),
+            }),
+            { records: 0, costUsd: 0 },
+          );
+        expect(total(projects?.buckets)).toEqual(total(buckets));
+
+        lookup = () => Effect.die(new Error("no database"));
+        const without = yield* read(true);
+        expect(without.projects).toBeUndefined();
+        expect(without.buckets).toEqual(buckets);
+      }).pipe(Effect.provide(fixture.layer));
+
       yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
     }),
   );
@@ -768,6 +846,7 @@ describe("UsageService.readSummary", () => {
             }),
           ),
           Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
+          Layer.provide(Layer.succeed(UsageProjects, { resolve: noProjects })),
           Layer.provide(ratesHttpClientLayer),
           Layer.provide(countingFsLayer),
           Layer.provide(NodeServices.layer),
@@ -857,6 +936,7 @@ describe("UsageService.readSummary", () => {
             }),
           ),
           Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
+          Layer.provide(Layer.succeed(UsageProjects, { resolve: noProjects })),
           Layer.provide(ratesHttpClientLayer),
           Layer.provide(countingFsLayer),
           Layer.provide(NodeServices.layer),

@@ -18,6 +18,7 @@ import type { UsageProviderKind } from "@threadlines/contracts";
 
 import { isUsageLedgerProvider, parseUsageLedgerLine } from "./usageLedger.ts";
 import {
+  grokSessionFolder,
   initialCodexScanState,
   initialMuseScanState,
   parseClaudeLine,
@@ -26,6 +27,7 @@ import {
   parseGrokLine,
   parseMuseLine,
   parsePiLine,
+  parseSessionFolder,
   piSessionIdFromFileName,
   usageMarkers,
   type UsageRecord,
@@ -208,6 +210,10 @@ export async function readDirectoryVolumeId(path: string): Promise<string> {
  * to pass through the reducer to keep attribution and fork suppression correct.
  *
  * `mtimeMs` dates the Muse records that carry no real time of their own.
+ *
+ * Every record carries the folder its conversation started in, where the agent
+ * keeps one. Ledger lines each name their own, since one file holds many
+ * conversations.
  */
 export async function readTranscriptRecords(
   filePath: string,
@@ -218,7 +224,7 @@ export async function readTranscriptRecords(
   if (format === "cursorRuns") {
     try {
       const raw = await NodeFSP.readFile(filePath, "utf8");
-      return parseCursorSdkRunsDocument(raw);
+      return withFolder(parseCursorSdkRunsDocument(raw), await readCursorAgentFolder(filePath));
     } catch {
       return null;
     }
@@ -229,6 +235,7 @@ export async function readTranscriptRecords(
   const museState = initialMuseScanState();
   const piSessionId = provider === "pi" ? piSessionIdFromFileName(NodePath.basename(filePath)) : "";
   const readAsLedger = format === "ledger";
+  let folder: string | undefined;
 
   const markers = readAsLedger
     ? [""]
@@ -243,6 +250,7 @@ export async function readTranscriptRecords(
       }
       return;
     }
+    folder ??= parseSessionFolder(line, provider);
     if (provider === "grok") {
       records.push(...parseGrokLine(line));
       return;
@@ -255,7 +263,58 @@ export async function readTranscriptRecords(
     else record = parseClaudeLine(line);
     if (record !== null) records.push(record);
   });
-  return result === null ? null : records;
+  if (result === null) return null;
+  if (records.length === 0 || readAsLedger) return records;
+  if (provider === "grok") {
+    folder = grokSessionFolder(NodePath.basename(NodePath.dirname(NodePath.dirname(filePath))));
+  } else if (provider === "muse") {
+    folder ??= await readMuseParentFolder(filePath);
+  }
+  return withFolder(records, folder);
+}
+
+function withFolder(
+  records: readonly UsageRecord[],
+  folder: string | undefined,
+): readonly UsageRecord[] {
+  return folder === undefined ? records : records.map((record) => ({ ...record, folder }));
+}
+
+/** `@cursor/sdk` keeps an agent's folder in the `agent.json` beside its runs. */
+async function readCursorAgentFolder(runsFile: string): Promise<string | undefined> {
+  try {
+    const agent: unknown = JSON.parse(
+      await NodeFSP.readFile(NodePath.join(NodePath.dirname(runsFile), "agent.json"), "utf8"),
+    );
+    const cwd = (agent as { readonly cwd?: unknown } | null)?.cwd;
+    return typeof cwd === "string" && cwd.trim().length > 0 ? cwd : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Where Muse keeps the logs a session's own log is the parent of. */
+const MUSE_NESTED_LOG_FOLDERS = new Set(["subagent", "approval-review"]);
+
+/**
+ * The folder of the session a Muse subagent or approval check ran for. Their
+ * own logs name none; the `session.jsonl` above them does.
+ */
+async function readMuseParentFolder(filePath: string): Promise<string | undefined> {
+  let current = NodePath.dirname(filePath);
+  while (NodePath.dirname(current) !== current) {
+    const parent = NodePath.dirname(current);
+    if (MUSE_NESTED_LOG_FOLDERS.has(NodePath.basename(current))) {
+      let folder: string | undefined;
+      await scanLines(NodePath.join(parent, "session.jsonl"), ['"workspace_root"'], (line) => {
+        folder = parseSessionFolder(line, "muse");
+        return folder === undefined ? undefined : "stop";
+      });
+      if (folder !== undefined) return folder;
+    }
+    current = parent;
+  }
+  return undefined;
 }
 
 const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -310,7 +369,7 @@ export interface TranscriptReadMetrics {
 async function scanLines(
   filePath: string,
   markers: readonly string[],
-  consume: (line: string) => void,
+  consume: (line: string) => void | "stop",
   incremental?: {
     startOffset: number;
     expectedTail: string | undefined;
@@ -351,6 +410,7 @@ async function scanLines(
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let matched = false;
+    let stopped = false;
     const finish = (last: Buffer, eof: boolean) => {
       const length = totalBytes + last.length;
       if (metrics) metrics.maxLineBytes = Math.max(metrics.maxLineBytes, length);
@@ -371,7 +431,7 @@ async function scanLines(
           return false;
         }
       }
-      if (matched && line.length > 0) consume(line);
+      if (matched && line.length > 0) stopped = consume(line) === "stop";
       return true;
     };
 
@@ -402,6 +462,7 @@ async function scanLines(
           break;
         }
         finish(part, false);
+        if (stopped) return { nextOffset, tailSignature };
         chunks.length = 0;
         totalBytes = 0;
         matched = false;

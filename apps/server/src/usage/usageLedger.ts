@@ -49,6 +49,8 @@ export interface UsageLedgerEntry {
   readonly totals: UsageTokenTotals;
   /** What the agent said the turn cost, in USD, or `null` when it didn't say. */
   readonly costUsd: number | null;
+  /** The folder the session runs in. Lines from before this was kept have none. */
+  readonly cwd?: string | undefined;
 }
 
 /** The line format, version 1. Short keys: a busy day writes thousands. */
@@ -64,6 +66,7 @@ interface UsageLedgerLine {
   readonly output: number;
   readonly reasoning: number;
   readonly costUsd: number | null;
+  readonly cwd?: string;
 }
 
 export function formatUsageLedgerLine(entry: UsageLedgerEntry): string {
@@ -79,6 +82,7 @@ export function formatUsageLedgerLine(entry: UsageLedgerEntry): string {
     output: entry.totals.outputTokens,
     reasoning: entry.totals.reasoningTokens,
     costUsd: entry.costUsd,
+    ...(entry.cwd ? { cwd: entry.cwd } : {}),
   };
   return `${JSON.stringify(line)}\n`;
 }
@@ -149,5 +153,6 @@ export function parseUsageLedgerLine(
     reportedCostUsd: costUsd,
     // A turn is written once; the key guards against a line written twice.
     dedupeKey: session && turn ? `${session}:${turn}` : null,
+    ...(typeof record.cwd === "string" && record.cwd.length > 0 ? { folder: record.cwd } : {}),
   };
 }
