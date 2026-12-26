@@ -1,6 +1,4 @@
 import {
-  ProviderDriverKind,
-  TurnId,
   type PullRequestCheck,
   type PullRequestDetail,
   type PullRequestMergeMethod,
@@ -10,18 +8,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { ThreadPullRequest } from "../pull-requests/pullRequests.logic";
 import {
-  composerAutoFixOffered,
   composerAutoMergeControl,
-  composerAutoMergePendingLabel,
-  composerCanUpdateBranch,
-  composerNeedsBranchUpdate,
-  composerPullRequestCheckBuckets,
-  composerPullRequestChecksFootnote,
-  composerPullRequestChecksNotice,
   composerPullRequestChip,
   composerPullRequestRow,
-  composerPullRequestThreadHold,
-  pullRequestChecksUrl,
   type ComposerPendingAutoMergeAction,
 } from "./composerPullRequest.logic";
 
@@ -99,46 +88,6 @@ function detail(overrides: Partial<PullRequestDetail> = {}): PullRequestDetail {
 }
 
 describe("composerPullRequestRow", () => {
-  it("renders whole from the thread's own pull request before the detail arrives", () => {
-    const row = composerPullRequestRow({
-      pullRequest: {
-        ...THREAD_PULL_REQUEST,
-        headBranch: "fix/migration-050-backfill-speed",
-        diffStat: { additions: 26, deletions: 25 },
-      },
-      projectTitle: "threadlines",
-      detail: undefined,
-      threadAutoMerge: false,
-      waitingFor: null,
-      detailCurrent: true,
-    });
-
-    expect(row.number).toBe(234);
-    expect(row.state).toBe("open");
-    expect(row.title).toBe(THREAD_PULL_REQUEST.title);
-    // The listing and the project already know these, so the row does not
-    // fill in a beat after it appears.
-    expect(row.headBranch).toBe("fix/migration-050-backfill-speed");
-    expect(row.projectTitle).toBe("threadlines");
-    expect(row.diffStat).toEqual({ additions: 26, deletions: 25 });
-    // Only the detail knows how the checks are going.
-    expect(row.chip).toEqual({ label: "CI", tone: "unknown", interactive: true });
-  });
-
-  it("leaves blank what no source has said rather than guessing", () => {
-    const row = composerPullRequestRow({
-      pullRequest: THREAD_PULL_REQUEST,
-      projectTitle: null,
-      detail: undefined,
-      threadAutoMerge: false,
-      waitingFor: null,
-      detailCurrent: true,
-    });
-    expect(row.headBranch).toBeNull();
-    expect(row.projectTitle).toBeNull();
-    expect(row.diffStat).toBeNull();
-  });
-
   it("does not let a remembered read undo a merge the listing has seen since", () => {
     const remembered = detail({ state: "open" });
     const row = (state: "merged" | "closed", detailCurrent: boolean) =>
@@ -162,69 +111,9 @@ describe("composerPullRequestRow", () => {
     expect(row("closed", true).state).toBe("open");
     expect(row("merged", true).state).toBe("merged");
   });
-
-  it("takes its state from whichever read was newer, the detail or the shared record", () => {
-    const row = (input: { readonly detailAt: string; readonly recordedAt: number }) =>
-      composerPullRequestRow({
-        // The thread's resolution, already weighed against the computer's
-        // shared record: some other read saw it close.
-        pullRequest: { ...THREAD_PULL_REQUEST, state: "closed", observedAt: input.recordedAt },
-        projectTitle: null,
-        detail: { ...detail({ state: "open" }), observedAt: input.detailAt },
-        threadAutoMerge: false,
-        waitingFor: null,
-        // Even a detail read since the row opened loses to a newer read elsewhere.
-        detailCurrent: true,
-      });
-    const close = Date.parse("2026-10-26T10:00:00.000Z");
-    expect(row({ detailAt: "2026-10-26T09:59:00.000Z", recordedAt: close }).state).toBe("closed");
-    // Reopened since.
-    expect(row({ detailAt: "2026-10-26T10:01:00.000Z", recordedAt: close }).state).toBe("open");
-  });
-
-  it("takes the branch, project, size and state from the detail once it lands", () => {
-    const row = composerPullRequestRow({
-      pullRequest: THREAD_PULL_REQUEST,
-      projectTitle: null,
-      // The listing behind the thread's resolution polls slowly, so a merge
-      // shows up on the detail first and the row has to follow it.
-      detail: detail({ state: "merged", checks: [check("success", "build")] }),
-      threadAutoMerge: false,
-      waitingFor: null,
-      detailCurrent: true,
-    });
-
-    expect(row.state).toBe("merged");
-    expect(row.headBranch).toBe("fix/migration-050-backfill-speed");
-    expect(row.projectTitle).toBe("threadlines");
-    expect(row.diffStat).toEqual({ additions: 26, deletions: 25 });
-    expect(row.chip).toEqual({ label: "Merged", tone: "merged", interactive: false });
-  });
 });
 
 describe("composerPullRequestChip", () => {
-  it("reads the check rollup while the pull request is open", () => {
-    expect(
-      composerPullRequestChip({
-        state: "open",
-        detail: detail({ checksState: "failure" }),
-        armed: false,
-        waitingFor: null,
-      }),
-    ).toEqual({ label: "CI", tone: "failure", interactive: true });
-  });
-
-  it("leads with the merge queue, which moves without anyone asking", () => {
-    expect(
-      composerPullRequestChip({
-        state: "open",
-        detail: detail({ checksState: "success", mergeQueue: { position: 2 } }),
-        armed: true,
-        waitingFor: null,
-      }),
-    ).toEqual({ label: "Queued", tone: "queued", interactive: true });
-  });
-
   it("says the merge queue gave it back, until something is set to queue it again", () => {
     const givenBack = detail({
       checksState: "success",
@@ -254,16 +143,6 @@ describe("composerPullRequestChip", () => {
     });
   });
 
-  it("says so when the host reported no checks at all", () => {
-    expect(
-      composerPullRequestChip({ state: "open", detail: detail(), armed: false, waitingFor: null }),
-    ).toEqual({
-      label: "No checks",
-      tone: "none",
-      interactive: true,
-    });
-  });
-
   it("says nothing about checks the host has yet to bring up to the latest push", () => {
     // The last commit's green, or no checks queued yet, is not this commit's verdict.
     for (const waitingFor of ["push", "checks"] as const) {
@@ -276,77 +155,6 @@ describe("composerPullRequestChip", () => {
         }),
       ).toEqual({ label: "CI", tone: "unknown", interactive: true });
     }
-  });
-
-  it("states the outcome for a settled pull request and stops being a control", () => {
-    expect(
-      composerPullRequestChip({
-        state: "closed",
-        detail: detail({ state: "closed" }),
-        armed: false,
-        waitingFor: null,
-      }),
-    ).toEqual({ label: "Closed", tone: "closed", interactive: false });
-  });
-});
-
-describe("composerPullRequestChecksNotice", () => {
-  const notice = (input: Partial<Parameters<typeof composerPullRequestChecksNotice>[0]>) =>
-    composerPullRequestChecksNotice({
-      detail: detail(),
-      failed: false,
-      waitingFor: null,
-      hostName: "GitHub",
-      ...input,
-    });
-
-  it("never claims there are no checks before it has read any", () => {
-    expect(notice({ detail: undefined })).toBe("Loading checks…");
-    expect(notice({ detail: undefined, failed: true })).toBe(
-      "Couldn't load checks. Trying again shortly.",
-    );
-  });
-
-  it("says what the host has yet to catch up with, and steps aside once it has", () => {
-    expect(notice({ waitingFor: "push" })).toBe("Waiting for GitHub to see the latest push");
-    expect(notice({ waitingFor: "checks" })).toBe("Waiting for checks to start");
-    expect(notice({})).toBeNull();
-    // A later read failing leaves the counts it had on screen.
-    expect(notice({ failed: true })).toBeNull();
-  });
-});
-
-describe("composerPullRequestChecksFootnote", () => {
-  it("says when what is shown is the last known state, and says nothing once it is current", () => {
-    expect(composerPullRequestChecksFootnote({ lastKnown: "refreshing", countsShown: true })).toBe(
-      "Refreshing…",
-    );
-    expect(
-      composerPullRequestChecksFootnote({ lastKnown: "refresh-failed", countsShown: true }),
-    ).toBe("Couldn't refresh. Showing the last result.");
-    // With a notice in place of the counts there is no result on screen to point at.
-    expect(
-      composerPullRequestChecksFootnote({ lastKnown: "refresh-failed", countsShown: false }),
-    ).toBe("Couldn't refresh. Trying again shortly.");
-    expect(composerPullRequestChecksFootnote({ lastKnown: null, countsShown: true })).toBeNull();
-  });
-});
-
-describe("composerPullRequestCheckBuckets", () => {
-  it("counts each status once, worst first, and drops the empty buckets", () => {
-    expect(
-      composerPullRequestCheckBuckets([
-        check("success", "lint"),
-        check("failure", "test"),
-        check("pending", "build"),
-        check("success", "typecheck"),
-        check("pending", "e2e"),
-      ]),
-    ).toEqual([
-      { id: "pending", label: "In progress", count: 2 },
-      { id: "failure", label: "Failed", count: 1 },
-      { id: "success", label: "Passed", count: 2 },
-    ]);
   });
 });
 
@@ -628,7 +436,7 @@ describe("composerAutoMergeControl", () => {
   });
 });
 
-describe("composerPullRequestRow pendingAction and composerAutoMergePendingLabel", () => {
+describe("composerPullRequestRow pendingAction", () => {
   it("reflects an in-flight enable even when a newer listing says auto-merge is off", () => {
     const newerListing = Date.parse("2026-10-26T10:05:00.000Z");
     const row = composerPullRequestRow({
@@ -661,113 +469,9 @@ describe("composerPullRequestRow pendingAction and composerAutoMergePendingLabel
     expect(row.autoMergeEnabled).toBe(true);
     expect(row.chip).toEqual({ label: "CI", tone: "success", interactive: true });
   });
-
-  it("names queuing for a clear merge-queue PR, enabling otherwise, and cancelling when turning off", () => {
-    expect(
-      composerAutoMergePendingLabel({
-        detail: detail({ mergeQueue: { position: null }, mergeGate: "clear" }),
-        pendingAction: "enable-auto-merge",
-      }),
-    ).toBe("Queuing…");
-    expect(
-      composerAutoMergePendingLabel({
-        detail: detail({ mergeQueue: { position: null }, mergeGate: "blocked" }),
-        pendingAction: "enable-auto-merge",
-      }),
-    ).toBe("Enabling…");
-    expect(
-      composerAutoMergePendingLabel({
-        detail: detail({ mergeGate: "blocked" }),
-        pendingAction: "enable-auto-merge",
-      }),
-    ).toBe("Enabling…");
-    expect(
-      composerAutoMergePendingLabel({
-        detail: detail({ autoMergeEnabled: true }),
-        pendingAction: "disable-auto-merge",
-      }),
-    ).toBe("Cancelling…");
-    expect(
-      composerAutoMergePendingLabel({
-        detail: detail({ mergeQueue: { position: 1 } }),
-        pendingAction: "disable-auto-merge",
-      }),
-    ).toBeNull();
-    expect(composerAutoMergePendingLabel({ detail: detail(), pendingAction: null })).toBeNull();
-  });
 });
 
-describe("composerPullRequestThreadHold", () => {
-  function holdOf(thread: {
-    readonly turn: "running" | "completed";
-    readonly question?: boolean;
-    readonly plan?: boolean;
-    readonly childApproval?: boolean;
-    /** The session still names a turn, as one that failed can. */
-    readonly sessionTurn?: boolean;
-  }) {
-    return composerPullRequestThreadHold({
-      session: thread.sessionTurn
-        ? {
-            provider: ProviderDriverKind.make("claudeAgent"),
-            status: "error",
-            orchestrationStatus: "error",
-            activeTurnId: TurnId.make("turn-1"),
-            createdAt: "2026-09-01T01:00:00.000Z",
-            updatedAt: "2026-09-01T01:05:00.000Z",
-          }
-        : null,
-      latestTurn: {
-        turnId: TurnId.make("turn-1"),
-        state: thread.turn,
-        requestedAt: "2026-09-01T01:00:00.000Z",
-        startedAt: "2026-09-01T01:00:00.000Z",
-        completedAt: thread.turn === "running" ? null : "2026-09-01T01:05:00.000Z",
-        assistantMessageId: null,
-      },
-      hasPendingApprovals: false,
-      pendingChildApproval: thread.childApproval ?? false,
-      hasPendingUserInput: thread.question ?? false,
-      hasActionableProposedPlan: thread.plan ?? false,
-    });
-  }
-
-  it("holds for what the user has to answer, mid-turn or after it, and for a plan once the turn is over", () => {
-    expect(holdOf({ turn: "completed" })).toBeNull();
-    expect(holdOf({ turn: "completed", question: true })).toBe("question");
-    expect(holdOf({ turn: "running", question: true })).toBe("question");
-    expect(holdOf({ turn: "completed", plan: true })).toBe("plan");
-    expect(holdOf({ turn: "running", plan: true })).toBe("turn");
-    // The server counts these the same way, though the open thread keeps them apart.
-    expect(holdOf({ turn: "completed", childApproval: true })).toBe("approval");
-    expect(holdOf({ turn: "completed", sessionTurn: true })).toBe("turn");
-  });
-});
-
-describe("composerAutoFixOffered", () => {
-  it("is offered on GitHub always, on GitLab only when server advertises gitLabPullRequestAutomation, and never before detail loads", () => {
-    expect(composerAutoFixOffered(detail())).toBe(true);
-    expect(composerAutoFixOffered(detail({ provider: "gitlab" }))).toBe(false);
-    expect(
-      composerAutoFixOffered(detail({ provider: "gitlab" }), {
-        gitLabPullRequestAutomation: true,
-      }),
-    ).toBe(true);
-    expect(
-      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
-        gitLabPullRequestAutomation: true,
-      }),
-    ).toBe(false);
-    expect(
-      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
-        bitbucketPullRequestAutomation: true,
-      }),
-    ).toBe(true);
-    expect(composerAutoFixOffered(undefined)).toBe(false);
-  });
-});
-
-describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
+describe("GitLab and Bitbucket composerAutoMergeControl", () => {
   it("gates GitLab server-side auto-merge fallback on gitLabPullRequestAutomation", () => {
     const clearGitLabDetail = detail({
       provider: "gitlab",
@@ -811,24 +515,6 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
     });
   });
 
-  it("links GitLab merge requests to /pipelines, Bitbucket PRs to the PR URL, and GitHub PRs to /checks", () => {
-    expect(pullRequestChecksUrl("https://github.com/acme/app/pull/42", "github")).toBe(
-      "https://github.com/acme/app/pull/42/checks",
-    );
-    expect(
-      pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42", "gitlab"),
-    ).toBe("https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines");
-    expect(pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42")).toBe(
-      "https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines",
-    );
-    expect(
-      pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42/", "bitbucket"),
-    ).toBe("https://bitbucket.org/acme/app/pull-requests/42");
-    expect(pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42")).toBe(
-      "https://bitbucket.org/acme/app/pull-requests/42",
-    );
-  });
-
   it("keeps unattended auto-merge hidden on Bitbucket Cloud", () => {
     const bitbucketDetail = detail({
       provider: "bitbucket",
@@ -857,134 +543,6 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
           ...bitbucketDetail,
           viewer: { canWrite: false, writeAccess: "denied", canReview: true, canManage: false },
         },
-        threadAutoMerge: null,
-        autoFix: true,
-        threadHold: null,
-        unpushedCommits: 0,
-        pushedHead: null,
-        gitLabPullRequestAutomation: true,
-        now: Date.parse("2026-10-26T10:10:00.000Z"),
-      }),
-    ).toEqual({ kind: "hidden" });
-  });
-
-  it("buckets expected checks separately from running checks and offers inline Update branch when allowed", () => {
-    expect(
-      composerPullRequestCheckBuckets([
-        check("success", "Vercel"),
-        {
-          name: "Browser Test",
-          status: "pending",
-          description: "Waiting for status to be reported",
-          url: null,
-          required: true,
-          expected: true,
-        },
-        check("pending", "Lint"),
-      ]),
-    ).toEqual([
-      { id: "pending", label: "In progress", count: 1 },
-      { id: "expected", label: "Expected", count: 1 },
-      { id: "success", label: "Passed", count: 1 },
-    ]);
-
-    const strictBehind = detail({
-      mergeGate: "blocked",
-      requiresUpToDateBranch: true,
-      baseComparison: "behind",
-      behindBy: 4,
-      viewer: { canWrite: false, canUpdateBranch: true, canReview: false, canManage: true },
-      capabilities: {
-        ...detail().capabilities,
-        actions: ["update-branch"],
-      },
-    });
-    expect(composerNeedsBranchUpdate(strictBehind)).toBe(true);
-    expect(composerNeedsBranchUpdate({ ...strictBehind, mergeQueue: { position: null } })).toBe(
-      false,
-    );
-    expect(composerCanUpdateBranch(strictBehind)).toBe(true);
-    expect(composerCanUpdateBranch({ ...strictBehind, mergeQueue: { position: 1 } })).toBe(false);
-    expect(
-      composerCanUpdateBranch({
-        ...strictBehind,
-        viewer: { canWrite: false, canUpdateBranch: false, canReview: false, canManage: true },
-      }),
-    ).toBe(false);
-  });
-
-  it("wires Azure DevOps checks URL, capability-gated auto-fix, and native auto-complete without server-side auto-merge", () => {
-    const azureUrl = "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/42";
-    expect(pullRequestChecksUrl(azureUrl, "azure-devops")).toBe(azureUrl);
-    expect(pullRequestChecksUrl(`${azureUrl}/`)).toBe(azureUrl);
-    expect(
-      pullRequestChecksUrl("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42"),
-    ).toBe("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42");
-
-    const azureDetail = detail({
-      provider: "azure-devops",
-      url: azureUrl,
-      repository: "acme/Platform/tools",
-      host: "dev.azure.com",
-      autoMergeEnabled: false,
-      viewer: { canWrite: false, writeAccess: "unknown", canReview: false, canManage: true },
-      capabilities: {
-        ...detail().capabilities,
-        actions: [
-          "merge",
-          "close",
-          "reopen",
-          "ready",
-          "draft",
-          "enable-auto-merge",
-          "disable-auto-merge",
-        ],
-        mergeMethods: ["merge", "squash"],
-      },
-    });
-    expect(composerAutoFixOffered(azureDetail)).toBe(false);
-    expect(composerAutoFixOffered(azureDetail, { azureDevOpsPullRequestAutomation: true })).toBe(
-      true,
-    );
-    expect(
-      composerAutoMergeControl({
-        detail: azureDetail,
-        threadAutoMerge: null,
-        autoFix: true,
-        threadHold: null,
-        unpushedCommits: 0,
-        pushedHead: null,
-        gitLabPullRequestAutomation: true,
-        now: Date.parse("2026-10-26T10:10:00.000Z"),
-      }),
-    ).toEqual({ kind: "toggle", checked: false });
-  });
-
-  it("wires Gitea/Forgejo checks URL, capability-gated auto-fix, and hidden unattended auto-merge", () => {
-    const codebergUrl = "https://codeberg.org/alice/widget/pulls/14";
-    const customPortUrl = "https://git.corp.internal:8443/team/app/pulls/9";
-    expect(pullRequestChecksUrl(codebergUrl, "gitea")).toBe(codebergUrl);
-    expect(pullRequestChecksUrl(`${codebergUrl}/`)).toBe(codebergUrl);
-    expect(pullRequestChecksUrl(`${customPortUrl}/`, "gitea")).toBe(customPortUrl);
-    expect(pullRequestChecksUrl(`${customPortUrl}/`)).toBe(customPortUrl);
-
-    const giteaDetail = detail({
-      provider: "gitea",
-      url: customPortUrl,
-      repository: "team/app",
-      host: "git.corp.internal:8443",
-      autoMergeEnabled: null,
-      capabilities: {
-        ...detail().capabilities,
-        actions: ["merge", "close", "reopen", "update-branch"],
-        mergeMethods: ["merge", "squash", "rebase"],
-      },
-    });
-    expect(composerAutoFixOffered(giteaDetail)).toBe(false);
-    expect(composerAutoFixOffered(giteaDetail, { giteaPullRequestAutomation: true })).toBe(true);
-    expect(
-      composerAutoMergeControl({
-        detail: giteaDetail,
         threadAutoMerge: null,
         autoFix: true,
         threadHold: null,

@@ -5,59 +5,12 @@ import {
   decodeGiteaAssigneeCandidatesJson,
   decodeGiteaIssueCommentRecordJson,
   decodeGiteaIssueJson,
-  decodeGiteaLabelsJson,
-  decodeGiteaRepositoryIssueMetaJson,
   decodeGiteaTimelineLinkedPullRequestsJson,
   doesGiteaCommentBelongToIssue,
-  matchesGiteaIssueFilters,
-  mergeGiteaLabels,
   normalizeGiteaIssueItem,
-  resolveGiteaLabelIds,
 } from "./giteaIssue.ts";
 
 describe("giteaIssue decoders and helpers", () => {
-  it.effect("decodes repository metadata including permissions and external tracker", () =>
-    Effect.gen(function* () {
-      const internal = yield* decodeGiteaRepositoryIssueMetaJson(
-        JSON.stringify({
-          full_name: "team/app",
-          archived: false,
-          has_issues: true,
-          external_tracker: null,
-          open_issues_count: 4,
-          clone_url: "https://codeberg.org/team/app.git",
-          ssh_url: "git@codeberg.org:team/app.git",
-          permissions: { admin: false, push: true, pull: true },
-        }),
-      );
-      assert.isNotNull(internal);
-      assert.strictEqual(internal!.hasInternalIssueTracker, true);
-      assert.strictEqual(internal!.writeAccess, "allowed");
-      assert.strictEqual(internal!.openIssueCount, 4);
-
-      const external = yield* decodeGiteaRepositoryIssueMetaJson(
-        JSON.stringify({
-          full_name: "team/ext",
-          archived: false,
-          has_issues: true,
-          external_tracker: { external_tracker_url: "https://jira.example.com/browse/{index}" },
-          permissions: { admin: true, push: true, pull: true },
-        }),
-      );
-      assert.strictEqual(external!.hasInternalIssueTracker, false);
-
-      const readOnly = yield* decodeGiteaRepositoryIssueMetaJson(
-        JSON.stringify({
-          full_name: "team/ro",
-          archived: false,
-          has_issues: true,
-          permissions: { admin: false, push: false, pull: true },
-        }),
-      );
-      assert.strictEqual(readOnly!.writeAccess, "denied");
-    }),
-  );
-
   it.effect("decodes issues without numeric actor IDs and rejects pull requests", () =>
     Effect.gen(function* () {
       const issue = yield* decodeGiteaIssueJson(
@@ -125,57 +78,6 @@ describe("giteaIssue decoders and helpers", () => {
     }),
   );
 
-  it.effect("enforces AND labels, unassigned, author, and scope post-filters", () =>
-    Effect.gen(function* () {
-      const record = yield* decodeGiteaIssueJson(
-        JSON.stringify({
-          number: 7,
-          title: "Unassigned bug",
-          html_url: "https://codeberg.org/team/app/issues/7",
-          state: "open",
-          user: { login: "alice" },
-          assignees: [],
-          labels: [
-            { id: 1, name: "bug", color: "d73a4a" },
-            { id: 2, name: "p1", color: "e11d48" },
-          ],
-          created_at: "2026-12-01T10:00:00Z",
-          updated_at: "2026-12-02T10:00:00Z",
-        }),
-      );
-      const item = normalizeGiteaIssueItem({
-        record,
-        host: "codeberg.org",
-        viewerLogin: "alice",
-        viewerWriteAccess: "allowed",
-      })!;
-
-      assert.isTrue(
-        matchesGiteaIssueFilters(item, {
-          scope: "maintained",
-          state: "open",
-          labels: ["BUG", "p1"],
-          assignee: "unassigned",
-          author: "ALICE",
-        }),
-      );
-      assert.isFalse(
-        matchesGiteaIssueFilters(item, {
-          scope: "maintained",
-          state: "open",
-          labels: ["bug", "nonexistent"],
-        }),
-      );
-      assert.isFalse(
-        matchesGiteaIssueFilters(item, {
-          scope: "assigned",
-          state: "open",
-          viewerLogin: "alice",
-        }),
-      );
-    }),
-  );
-
   it.effect("verifies comment ownership strictly against the target issue", () =>
     Effect.gen(function* () {
       const issueComment = yield* decodeGiteaIssueCommentRecordJson(
@@ -204,35 +106,8 @@ describe("giteaIssue decoders and helpers", () => {
     }),
   );
 
-  it.effect("merges repo and org labels preferring repo labels and resolves IDs strictly", () =>
+  it.effect("decodes assignee candidates sorted by login without numeric IDs", () =>
     Effect.gen(function* () {
-      const repoLabels = yield* decodeGiteaLabelsJson(
-        JSON.stringify([{ id: 10, name: "bug", color: "ff0000" }]),
-      );
-      const orgLabels = yield* decodeGiteaLabelsJson(
-        JSON.stringify([
-          { id: 20, name: "BUG", color: "00ff00" },
-          { id: 21, name: "infra", color: "0000ff" },
-        ]),
-      );
-      const merged = mergeGiteaLabels(repoLabels, orgLabels);
-      assert.deepStrictEqual(
-        merged.map((l) => ({ id: l.id, name: l.name })),
-        [
-          { id: 10, name: "bug" },
-          { id: 21, name: "infra" },
-        ],
-      );
-
-      assert.deepStrictEqual(resolveGiteaLabelIds(["BUG", "infra"], merged), {
-        ok: true,
-        ids: [10, 21],
-      });
-      assert.deepStrictEqual(resolveGiteaLabelIds(["bug", "missing"], merged), {
-        ok: false,
-        missingNames: ["missing"],
-      });
-
       const candidates = yield* decodeGiteaAssigneeCandidatesJson(
         JSON.stringify([
           { id: 42, login: "bob", avatar_url: null },

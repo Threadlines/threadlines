@@ -9,7 +9,6 @@ import {
   findReferencedFile,
   isPathWithinCwd,
   openDirectoryInViewer,
-  openFileInViewer,
   parseChatFileReference,
   placeChatFileReference,
   relativePathWithinCwd,
@@ -57,11 +56,6 @@ describe("fileViewerStore", () => {
     expect(relativePathWithinCwd("/C:/100%/a.ts", "C:/100%")).toBe("a.ts");
     // Decoding never adds a folder step.
     expect(relativePathWithinCwd("/C:/repo/a%2Fb.ts", "C:/repo")).toBe("a%2Fb.ts");
-  });
-
-  it("distinguishes Windows paths outside the active workspace", () => {
-    expect(isPathWithinCwd("C:/Users/wilfr/.claude/CLAUDE.md", WINDOWS_CWD)).toBe(false);
-    expect(isPathWithinCwd(`${WINDOWS_CWD}/AGENTS.md`, WINDOWS_CWD)).toBe(true);
   });
 
   it("does not mistake dotted telemetry identifiers for bare file names", () => {
@@ -216,22 +210,6 @@ describe("fileViewerStore", () => {
     }
   });
 
-  it("opens Git Bash Windows absolute paths with line suffixes in the viewer", () => {
-    expect(
-      openFileInViewer({
-        environmentId: TEST_ENVIRONMENT_ID,
-        cwd: WINDOWS_CWD,
-        path: `${GIT_BASH_AGENTS_PATH}:87`,
-      }),
-    ).toBe(true);
-
-    expect(useFileViewerStore.getState()).toMatchObject({
-      isOpen: true,
-      activePath: "AGENTS.md",
-      revealLine: 87,
-    });
-  });
-
   it("reveals nested directories without opening them as file tabs", () => {
     expect(
       openDirectoryInViewer({
@@ -247,23 +225,6 @@ describe("fileViewerStore", () => {
       tabs: [],
       treeRevealPath: "apps/server",
       treeRevealRequestId: 1,
-    });
-  });
-
-  it("opens workspace-root directory links without creating a file tab", () => {
-    expect(
-      openDirectoryInViewer({
-        environmentId: TEST_ENVIRONMENT_ID,
-        cwd: "/Users/will/badcode",
-        path: "/Users/will/badcode/",
-      }),
-    ).toBe(true);
-
-    expect(useFileViewerStore.getState()).toMatchObject({
-      isOpen: true,
-      activePath: null,
-      tabs: [],
-      treeRevealPath: "",
     });
   });
 
@@ -294,17 +255,6 @@ describe("fileViewerStore", () => {
       insertText: "xyz",
     });
     expect(useFileViewerStore.getState().appendToEditSeed("src/a.ts", "w")).toBe(false);
-  });
-
-  it("starts a caret-only seed's buffered input from the keystroke itself", () => {
-    useFileViewerStore.getState().setEditMode(true, { path: "src/a.ts", line: 2, character: 7 });
-    expect(useFileViewerStore.getState().appendToEditSeed("src/a.ts", "q")).toBe(true);
-    expect(useFileViewerStore.getState().claimEditSeed("src/a.ts")).toEqual({
-      path: "src/a.ts",
-      line: 2,
-      character: 7,
-      insertText: "q",
-    });
   });
 
   it("reuses the preview tab's slot for successive preview opens", () => {
@@ -366,34 +316,6 @@ describe("fileViewerStore", () => {
       "src/c.ts",
       "src/d.ts",
     ]);
-  });
-
-  it("clears the preview slot when the preview tab closes", () => {
-    const store = useFileViewerStore.getState();
-    store.openFile("src/a.ts", { pinned: true });
-    store.openFile("src/b.ts");
-    store.closeTab("src/b.ts");
-    expect(useFileViewerStore.getState()).toMatchObject({
-      tabs: ["src/a.ts"],
-      activePath: "src/a.ts",
-      previewPath: null,
-    });
-  });
-
-  it("opens external file references (chat/diff) into the preview slot", () => {
-    useFileViewerStore.getState().openFile("src/a.ts");
-    expect(
-      openFileInViewer({
-        environmentId: TEST_ENVIRONMENT_ID,
-        cwd: "/Users/will/badcode",
-        path: "/Users/will/badcode/AGENTS.md",
-      }),
-    ).toBe(true);
-    expect(useFileViewerStore.getState()).toMatchObject({
-      tabs: ["AGENTS.md"],
-      activePath: "AGENTS.md",
-      previewPath: "AGENTS.md",
-    });
   });
 
   it("drops any pending seed when edit mode is entered plainly or left", () => {

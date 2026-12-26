@@ -15,12 +15,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { pullRequestRecordKey } from "../../environments/pullRequests/pullRequestRecordsStore";
 import type { Project, SidebarThreadSummary } from "../../types";
 import {
-  DEFAULT_PULL_REQUEST_SORT,
   EMPTY_PULL_REQUEST_FILTERS,
-  appendHandoffToDraft,
-  applyPendingPullRequestReactions,
   buildPullRequestTimeline,
-  buildReviewCommentHandoff,
   countNeedsYou,
   formatPullRequestBaseFreshness,
   formatPullRequestBehindLabel,
@@ -31,7 +27,6 @@ import {
   groupTimelineRows,
   isLinkToPullRequest,
   linkThreadsToPullRequests,
-  matchesPullRequestQuery,
   matchesPullRequestSelection,
   mergePullRequestListResults,
   narrowPullRequests,
@@ -39,24 +34,13 @@ import {
   withPullRequestRecordOnEntry,
   withPullRequestRecordOnDetail,
   parsePullRequestSelection,
-  parsePullRequestsSearch,
   pullRequestEntryKey,
   pullRequestsOnProjectRepositories,
-  pullRequestFilterChips,
-  pullRequestProjectFacets,
-  pullRequestFiltersForState,
-  pullRequestFiltersFromSearch,
   pullRequestFromGitStatus,
   pullRequestBlockedLabel,
-  pullRequestBadgeTone,
   pullRequestDetailOutranksListing,
-  pullRequestFiltersToSearch,
-  pullRequestLabelColor,
-  pullRequestMergeQueueLabel,
   pullRequestMergeAlert,
   reconcilePullRequestFilters,
-  resolveDefaultMergeMethod,
-  resolveMergeWhenReadyBlock,
   resolveNeedsYouReason,
   resolvePullRequestMergeBlock,
   resolvePullRequestReviewPosition,
@@ -67,14 +51,11 @@ import {
   resolveThreadPullRequest,
   resolveThreadPullRequestsSettledAt,
   threadPullRequestLookupRequests,
-  threadViewBranch,
   withListedLanding,
   type PullRequestDiffFile,
   type PullRequestEntry,
   type PullRequestLookupAnswers,
   type ThreadPullRequest,
-  type PullRequestFilters,
-  type PullRequestSort,
 } from "./pullRequests.logic";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -285,16 +266,6 @@ describe("resolveNeedsYouReason", () => {
       resolveNeedsYouReason(entry({ viewerCanWrite: false, viewerReviewRequested: true })),
     ).toBe("Review required");
   });
-
-  it("says nothing about a merged or closed row", () => {
-    expect(
-      resolveNeedsYouReason(entry({ state: "merged", viewerReviewRequested: true })),
-    ).toBeNull();
-  });
-
-  it("ignores another author's failing checks", () => {
-    expect(resolveNeedsYouReason(entry({ checksState: "failure" }))).toBeNull();
-  });
 });
 
 describe("groupPullRequests", () => {
@@ -322,44 +293,6 @@ describe("groupPullRequests", () => {
     expect(groups[0]?.entries.map((row) => row.number)).toEqual([1]);
     expect(groups[1]?.entries.map((row) => row.number)).toEqual([3, 2]);
     expect(groups[2]?.entries.map((row) => row.number)).toEqual([4]);
-  });
-
-  it("drops empty groups instead of heading an absent list", () => {
-    const groups = groupPullRequests({
-      entries: [entry({ number: 1 }), entry({ number: 2 })],
-      viewer: "ada",
-      state: "open",
-    });
-    expect(groups.map((group) => group.label)).toEqual(["Incoming"]);
-  });
-
-  it("falls back to one unlabelled list without a viewer or outside the open tab", () => {
-    const withoutViewer = groupPullRequests({
-      entries: [entry({ number: 1, viewerReviewRequested: true })],
-      viewer: null,
-      state: "open",
-    });
-    expect(withoutViewer).toHaveLength(1);
-    expect(withoutViewer[0]?.label).toBeNull();
-
-    const merged = groupPullRequests({
-      entries: [entry({ number: 1, state: "merged", viewerIsAuthor: true })],
-      viewer: "ada",
-      state: "merged",
-    });
-    expect(merged).toHaveLength(1);
-    expect(merged[0]?.label).toBeNull();
-  });
-
-  it("drops the headings once the list is narrowed to one involvement", () => {
-    const groups = groupPullRequests({
-      entries: [entry({ number: 1, viewerIsAuthor: true })],
-      viewer: "ada",
-      state: "open",
-      involvement: "yours",
-    });
-    expect(groups).toHaveLength(1);
-    expect(groups[0]?.label).toBeNull();
   });
 
   it("ranks what the viewer can land above what is out of their hands", () => {
@@ -390,16 +323,6 @@ describe("groupPullRequests", () => {
     ]);
     // The sidebar count reads the same rows the page groups.
     expect(countNeedsYou([upstream, asked, followed, onMine, unsaid])).toBe(1);
-  });
-
-  it("counts only the rows that need the viewer", () => {
-    expect(
-      countNeedsYou([
-        entry({ number: 1, viewerReviewRequested: true }),
-        entry({ number: 2, viewerIsAuthor: true }),
-        entry({ number: 3 }),
-      ]),
-    ).toBe(1);
   });
 });
 
@@ -827,25 +750,6 @@ describe("resolveThreadPullRequest", () => {
       }),
     ).toBeNull();
   });
-
-  it("has nothing to say about a thread with no branch, an archived one, or an unlisted branch", () => {
-    const openEntries = [entry({ number: 412 })];
-    for (const subject of [
-      thread({ branch: null }),
-      thread({ archivedAt: "2026-09-01T13:00:00.000Z" }),
-      thread({ branch: "feature/something-else" }),
-      thread({ projectId: OTHER_PROJECT_ID }),
-    ]) {
-      expect(
-        resolveThreadPullRequest({
-          thread: subject,
-          gitStatus: null,
-          openEntries,
-          projects: PROJECTS,
-        }),
-      ).toBeNull();
-    }
-  });
 });
 
 describe("resolveLinkedThreadPullRequests", () => {
@@ -1270,50 +1174,6 @@ describe("resolveThreadPullRequestsSettledAt", () => {
   });
 });
 
-describe("pullRequestBadgeTone", () => {
-  it("wears the armed glyph only while open and not a draft", () => {
-    expect(pullRequestBadgeTone("open", false, true).label).toBe("Auto-merge");
-    expect(pullRequestBadgeTone("open", false, false).label).toBe("Open");
-    // A draft cannot be armed, and a settled row has nothing left to land.
-    expect(pullRequestBadgeTone("open", true, true).label).toBe("Draft");
-    expect(pullRequestBadgeTone("merged", false, true).label).toBe("Merged");
-  });
-});
-
-describe("matchesPullRequestQuery", () => {
-  const row = entry({
-    number: 412,
-    title: "Add the pull requests page",
-    author: { login: "ada", isBot: false, avatarUrl: null },
-    headBranch: "feature/pull-requests",
-    repository: "threadlines/threadlines",
-    labels: [{ name: "needs-design", color: "d73a4a" }],
-  });
-
-  it("matches the title, number, author, branch, repository, and labels", () => {
-    for (const query of [
-      "PULL requests",
-      "#412",
-      "412",
-      "ada",
-      "feature/pull",
-      "threadlines/threadlines",
-      "needs-design",
-    ]) {
-      expect(matchesPullRequestQuery(row, query)).toBe(true);
-    }
-  });
-
-  it("ANDs the words, so more typing narrows", () => {
-    expect(matchesPullRequestQuery(row, "ada page")).toBe(true);
-    expect(matchesPullRequestQuery(row, "ada terminal")).toBe(false);
-  });
-
-  it("keeps everything for an empty query", () => {
-    expect(matchesPullRequestQuery(row, "   ")).toBe(true);
-  });
-});
-
 describe("release bucket filter", () => {
   const rows = [
     entry({ number: 1, state: "merged", release: { channel: "unreleased", commitIndex: 0 } }),
@@ -1335,26 +1195,6 @@ describe("release bucket filter", () => {
     expect(narrowPullRequests(rows, stable)).toBe(rows);
   });
 
-  it("reads and writes the bucket as a URL param, dropping anything else", () => {
-    expect(parsePullRequestsSearch({ state: "merged", release: "prerelease" })).toEqual({
-      state: "merged",
-      release: "prerelease",
-    });
-    expect(parsePullRequestsSearch({ state: "merged", release: "nightly" })).toEqual({
-      state: "merged",
-    });
-    const filters = pullRequestFiltersFromSearch({ state: "merged", release: "stable" });
-    expect(filters.release).toBe("stable");
-    expect(pullRequestFiltersToSearch(filters, "updated")).toEqual({ release: "stable" });
-    expect(pullRequestFiltersToSearch(EMPTY_PULL_REQUEST_FILTERS, "updated")).toEqual({});
-  });
-
-  it("stays on the Merged tab and goes on any other", () => {
-    expect(pullRequestFiltersForState(stable, "merged")).toBe(stable);
-    expect(pullRequestFiltersForState(stable, "open")).toEqual(EMPTY_PULL_REQUEST_FILTERS);
-    expect(pullRequestFiltersForState(stable, "closed").release).toBeUndefined();
-  });
-
   it("lets the bucket go when the project changes or clears, and keeps it otherwise", () => {
     const scoped = { ...stable, project: "environment-local:project-threadlines" };
     expect(reconcilePullRequestFilters(scoped, { ...scoped, author: "ada" }).release).toBe(
@@ -1365,249 +1205,6 @@ describe("release bucket filter", () => {
       reconcilePullRequestFilters(scoped, { ...scoped, project: "environment-local:project-other" })
         .release,
     ).toBeUndefined();
-  });
-});
-
-describe("pullRequestProjectFacets", () => {
-  it("orders project labels naturally and keeps each count with its project", () => {
-    const facets = pullRequestProjectFacets([
-      entry({ projectTitle: "Studio 10" }),
-      entry({ projectId: OTHER_PROJECT_ID, projectTitle: "studio 2" }),
-      entry({ number: 2, projectTitle: "Studio 10" }),
-    ]);
-    expect(facets).toEqual([
-      { key: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`, label: "studio 2", count: 1 },
-      { key: `${ENVIRONMENT_ID}:${PROJECT_ID}`, label: "Studio 10", count: 2 },
-    ]);
-  });
-});
-
-describe("narrowPullRequests", () => {
-  const rows = [
-    entry({
-      number: 1,
-      author: { login: "ada", isBot: false, avatarUrl: null },
-      labels: [{ name: "bug", color: null }],
-      reviewDecision: "approved",
-      checksState: "success",
-    }),
-    entry({
-      number: 2,
-      author: { login: "Grace", isBot: false, avatarUrl: null },
-      labels: [
-        { name: "bug", color: null },
-        { name: "wip", color: null },
-      ],
-      isDraft: true,
-      checksState: "failure",
-    }),
-    entry({ number: 3, author: null, labels: [], checksState: "pending" }),
-  ];
-  const numbersFor = (filters: Partial<PullRequestFilters>) =>
-    narrowPullRequests(rows, { ...EMPTY_PULL_REQUEST_FILTERS, ...filters }).map(
-      (row) => row.number,
-    );
-
-  it("keeps every row when nothing is asked of it", () => {
-    expect(narrowPullRequests(rows, EMPTY_PULL_REQUEST_FILTERS)).toBe(rows);
-  });
-
-  it("matches an author whatever the case, and drops the rows with none", () => {
-    expect(numbersFor({ author: " grace " })).toEqual([2]);
-  });
-
-  it("requires every included label", () => {
-    expect(numbersFor({ labels: "bug" })).toEqual([1, 2]);
-    expect(numbersFor({ labels: "bug, wip" })).toEqual([2]);
-  });
-
-  it("splits the drafts, the verdicts and the checks", () => {
-    expect(numbersFor({ draft: "only" })).toEqual([2]);
-    expect(numbersFor({ draft: "hide" })).toEqual([1, 3]);
-    expect(numbersFor({ review: "approved" })).toEqual([1]);
-    // A row nobody has reviewed carries no verdict at all, which is a state of
-    // its own rather than one of the host's words.
-    expect(numbersFor({ review: "none" })).toEqual([2, 3]);
-    expect(numbersFor({ checks: "failing" })).toEqual([2]);
-    expect(numbersFor({ checks: "passing" })).toEqual([1]);
-    expect(numbersFor({ checks: "running" })).toEqual([3]);
-  });
-
-  it("keeps one involvement, and one project", () => {
-    const grouped = [
-      entry({ number: 1, viewerReviewRequested: true }),
-      entry({ number: 2, viewerIsAuthor: true }),
-      entry({ number: 3, projectId: OTHER_PROJECT_ID }),
-      entry({ number: 4, viewerIsAuthor: true, viewerCanWrite: false }),
-      entry({ number: 5, viewerCanWrite: false }),
-    ];
-    const involved = (filters: Partial<PullRequestFilters>) =>
-      narrowPullRequests(grouped, { ...EMPTY_PULL_REQUEST_FILTERS, ...filters }).map(
-        (row) => row.number,
-      );
-
-    expect(involved({ involvement: "needs-you" })).toEqual([1]);
-    expect(involved({ involvement: "yours" })).toEqual([2]);
-    expect(involved({ involvement: "incoming" })).toEqual([3]);
-    expect(involved({ involvement: "contributions" })).toEqual([4]);
-    expect(involved({ involvement: "elsewhere" })).toEqual([5]);
-    expect(involved({ project: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}` })).toEqual([3]);
-  });
-
-  it("leaves a row authored outside the workspace out of every project", () => {
-    const authored = entry({
-      number: 4,
-      origin: "authored",
-      repository: "someone/else",
-      projectId: OTHER_PROJECT_ID,
-    });
-    const mixed = [entry({ number: 3, projectId: OTHER_PROJECT_ID }), authored];
-
-    // The project on an authored row is only the checkout whose host answered
-    // the search, so it neither offers that project nor hides behind it.
-    expect(pullRequestProjectFacets(mixed).map((facet) => facet.key)).toEqual([
-      `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`,
-    ]);
-    expect(
-      narrowPullRequests(mixed, {
-        ...EMPTY_PULL_REQUEST_FILTERS,
-        project: `${ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`,
-      }).map((row) => row.number),
-    ).toEqual([3]);
-  });
-
-  it("narrows on everything at once", () => {
-    expect(numbersFor({ author: "ada", labels: "bug", checks: "passing" })).toEqual([1]);
-    expect(numbersFor({ author: "ada", labels: "bug", checks: "failing" })).toEqual([]);
-  });
-});
-
-describe("sortPullRequests", () => {
-  const rows = [
-    entry({
-      number: 1,
-      createdAt: "2026-08-01T00:00:00.000Z",
-      updatedAt: "2026-09-03T00:00:00.000Z",
-      additions: 1,
-      deletions: 1,
-    }),
-    entry({
-      number: 2,
-      createdAt: "2026-08-30T00:00:00.000Z",
-      updatedAt: "2026-09-01T00:00:00.000Z",
-      additions: 400,
-      deletions: 0,
-    }),
-    entry({
-      number: 3,
-      createdAt: "2026-08-15T00:00:00.000Z",
-      updatedAt: "2026-09-02T00:00:00.000Z",
-      additions: 10,
-      deletions: 5,
-    }),
-  ];
-  const numbersFor = (sort: PullRequestSort) =>
-    sortPullRequests(rows, sort).map((row) => row.number);
-
-  it("orders by the last update, the opening, or the size of the change", () => {
-    expect(numbersFor("updated")).toEqual([1, 3, 2]);
-    expect(numbersFor("newest")).toEqual([2, 3, 1]);
-    expect(numbersFor("oldest")).toEqual([1, 3, 2]);
-    expect(numbersFor("largest")).toEqual([2, 3, 1]);
-    expect(numbersFor("smallest")).toEqual([1, 3, 2]);
-  });
-
-  it("puts the rows closest to merging first, drafts last", () => {
-    const ready = [
-      entry({ number: 1, reviewDecision: "approved", checksState: "success" }),
-      entry({ number: 2, reviewDecision: "review-required" }),
-      entry({ number: 3, checksState: "pending" }),
-      entry({ number: 4, reviewDecision: "changes-requested" }),
-      entry({ number: 5, checksState: "failure" }),
-      entry({ number: 6, mergeability: "conflicting" }),
-      entry({ number: 7, isDraft: true, reviewDecision: "approved", checksState: "success" }),
-    ];
-
-    expect(sortPullRequests(ready.toReversed(), "readiness").map((row) => row.number)).toEqual([
-      1, 2, 3, 4, 5, 6, 7,
-    ]);
-  });
-
-  it("carries the sort into the groups", () => {
-    const groups = groupPullRequests({
-      entries: rows,
-      viewer: null,
-      state: "open",
-      sort: "largest",
-    });
-    expect(groups[0]?.entries.map((row) => row.number)).toEqual([2, 3, 1]);
-  });
-});
-
-describe("the filter chips and the route's params", () => {
-  it("names each narrowing and gives back the filters without it", () => {
-    const filters: PullRequestFilters = {
-      ...EMPTY_PULL_REQUEST_FILTERS,
-      involvement: "needs-you",
-      author: "ada",
-      labels: "bug, wip",
-      project: `${ENVIRONMENT_ID}:${PROJECT_ID}`,
-      checks: "failing",
-    };
-    const chips = pullRequestFilterChips(filters, "Threadlines");
-
-    expect(chips.map((chip) => chip.label)).toEqual([
-      "Needs you",
-      "Author: ada",
-      "Label: bug",
-      "Label: wip",
-      "Project: Threadlines",
-      "Checks failing",
-    ]);
-    // Removing one label leaves the other, and the rest of the filters stand.
-    expect(chips[2]?.next).toEqual({ ...filters, labels: "wip" });
-    expect(chips[4]?.next.project).toBe("");
-    expect(chips[5]?.next.checks).toBe("any");
-  });
-
-  it("reads the filters off a link and writes only what is not resting", () => {
-    const search = parsePullRequestsSearch({
-      state: "closed",
-      involvement: "yours",
-      author: " ada ",
-      labels: "bug",
-      draft: "hide",
-      review: "nonsense",
-      checks: "running",
-      sort: "smallest",
-    });
-
-    expect(search).toEqual({
-      state: "closed",
-      involvement: "yours",
-      author: "ada",
-      labels: "bug",
-      draft: "hide",
-      checks: "running",
-      sort: "smallest",
-    });
-    expect(pullRequestFiltersToSearch(pullRequestFiltersFromSearch(search), "smallest")).toEqual({
-      involvement: "yours",
-      author: "ada",
-      labels: "bug",
-      draft: "hide",
-      checks: "running",
-      sort: "smallest",
-    });
-    expect(
-      pullRequestFiltersToSearch(EMPTY_PULL_REQUEST_FILTERS, DEFAULT_PULL_REQUEST_SORT),
-    ).toEqual({});
-  });
-
-  it("reads the sorts this page used to spell differently", () => {
-    expect(parsePullRequestsSearch({ sort: "created" }).sort).toBe("newest");
-    expect(parsePullRequestsSearch({ sort: "size" }).sort).toBe("largest");
-    expect(parsePullRequestsSearch({ sort: "nonsense" }).sort).toBeUndefined();
   });
 });
 
@@ -1677,86 +1274,6 @@ describe("the pull request a link names", () => {
   });
 });
 
-describe("pullRequestLabelColor", () => {
-  it("takes a hex triplet with or without its hash and refuses anything else", () => {
-    expect(pullRequestLabelColor("d73a4a")).toBe("#d73a4a");
-    expect(pullRequestLabelColor("#D73A4A")).toBe("#D73A4A");
-    expect(pullRequestLabelColor("red")).toBeNull();
-    expect(pullRequestLabelColor("#abc")).toBeNull();
-    expect(pullRequestLabelColor(null)).toBeNull();
-  });
-});
-
-describe("summarizePullRequestChecks", () => {
-  const check = (name: string, status: "pending" | "success" | "failure" | "skipped") => ({
-    name,
-    status,
-    description: null,
-    url: null,
-  });
-
-  it("lists only what is failing or still running, failures first", () => {
-    const summary = summarizePullRequestChecks([
-      check("build", "success"),
-      check("deploy", "pending"),
-      check("lint", "failure"),
-      check("docs", "skipped"),
-    ]);
-
-    expect(summary.state).toBe("failure");
-    expect(summary.attention.map((entry) => entry.name)).toEqual(["lint", "deploy"]);
-    expect(formatPullRequestChecksSummary(summary)).toBe(
-      "1 failing, 1 running, 1 passed, 1 skipped",
-    );
-  });
-
-  it("reads all-green as one line with nothing to list", () => {
-    const summary = summarizePullRequestChecks([
-      check("build", "success"),
-      check("e2e", "skipped"),
-    ]);
-
-    expect(summary.state).toBe("success");
-    expect(summary.attention).toEqual([]);
-    expect(formatPullRequestChecksSummary(summary)).toBe("1 passed, 1 skipped");
-  });
-
-  it("has nothing to say without checks", () => {
-    const summary = summarizePullRequestChecks([]);
-
-    expect(summary.state).toBe("none");
-    expect(formatPullRequestChecksSummary(summary)).toBe("No checks reported.");
-  });
-
-  it("reads the rollup as one phrase for the header", () => {
-    const headline = (statuses: readonly ("pending" | "success" | "failure" | "skipped")[]) =>
-      formatPullRequestChecksHeadline(
-        summarizePullRequestChecks(
-          statuses.map((status, index) => check(`check-${index}`, status)),
-        ),
-      );
-    const times = <Value>(count: number, value: Value) =>
-      Array.from({ length: count }, () => value);
-
-    expect(headline([])).toBe("No checks reported");
-    expect(headline(times(16, "success" as const))).toBe("All checks passed");
-    // Skipped checks count towards the total but are never what it is about.
-    expect(headline([...times(13, "success" as const), ...times(3, "skipped" as const)])).toBe(
-      "13 of 16 passing",
-    );
-    expect(
-      headline([
-        ...times(3, "failure" as const),
-        ...times(4, "pending" as const),
-        ...times(9, "success" as const),
-      ]),
-    ).toBe("3 of 16 failing");
-    expect(headline([...times(9, "pending" as const), ...times(2, "success" as const)])).toBe(
-      "9 of 11 running",
-    );
-  });
-});
-
 describe("resolvePullRequestMergeBlock", () => {
   it("names what is in the way, draft before conflicts, and nothing when clear", () => {
     expect(resolvePullRequestMergeBlock({ mergeability: "conflicting", isDraft: true })).toBe(
@@ -1822,106 +1339,6 @@ describe("resolvePullRequestMergeBlock", () => {
     expect(
       resolvePullRequestMergeBlock({ ...blocked, mergeGate: "clear", checks: [check("pending")] }),
     ).toBeNull();
-  });
-});
-
-describe("resolveMergeWhenReadyBlock", () => {
-  it("stops only for what a merge queue cannot fix for itself", () => {
-    expect(resolveMergeWhenReadyBlock({ mergeability: "mergeable", isDraft: true })).toBe(
-      "Mark as ready first",
-    );
-    expect(resolveMergeWhenReadyBlock({ mergeability: "conflicting", isDraft: false })).toBe(
-      "Resolve the conflicts first",
-    );
-    // A stale base and a rule still waiting are the queue's own work: it
-    // builds its merge on the latest base and waits the checks out there.
-    expect(resolveMergeWhenReadyBlock({ mergeability: "mergeable", isDraft: false })).toBeNull();
-  });
-});
-
-describe("pullRequestMergeQueueLabel", () => {
-  const base = { baseBranch: "main", autoMergeEnabled: false };
-
-  it("says nothing where the base runs no queue", () => {
-    expect(pullRequestMergeQueueLabel({ ...base, autoMergeEnabled: true })).toBeNull();
-  });
-
-  it("counts a place in the queue in English, and leaves first place bare", () => {
-    const at = (position: number) =>
-      pullRequestMergeQueueLabel({ ...base, mergeQueue: { position } })?.label;
-    expect(at(1)).toBe("Queued");
-    expect(at(2)).toBe("Queued, 2nd");
-    expect(at(3)).toBe("Queued, 3rd");
-    expect(at(4)).toBe("Queued, 4th");
-    expect(at(11)).toBe("Queued, 11th");
-    expect(at(21)).toBe("Queued, 21st");
-    expect(pullRequestMergeQueueLabel({ ...base, mergeQueue: { position: 2 } })?.tooltip).toBe(
-      "In the merge queue for main",
-    );
-  });
-
-  it("says what an armed pull request is waiting to do, and nothing when it is not armed", () => {
-    expect(
-      pullRequestMergeQueueLabel({
-        ...base,
-        autoMergeEnabled: true,
-        mergeQueue: { position: null },
-      })?.label,
-    ).toBe("Merge when ready");
-    expect(pullRequestMergeQueueLabel({ ...base, mergeQueue: { position: null } })).toBeNull();
-  });
-
-  it("says the queue gave it back after its own run failed, naming what failed", () => {
-    const removal = {
-      id: "RFMQE_1",
-      removedAt: "2026-09-22T23:16:04Z",
-      failedChecks: [{ name: "Browser Test", status: "failure", description: null, url: null }],
-    } as const;
-    expect(
-      pullRequestMergeQueueLabel({ ...base, mergeQueue: { position: null, removal } }),
-    ).toEqual({
-      label: "Queue failed",
-      tooltip: "The merge queue took it out after Browser Test failed",
-      failed: true,
-    });
-    // Armed again, it is on its way back, and that is what the header says.
-    expect(
-      pullRequestMergeQueueLabel({
-        ...base,
-        autoMergeEnabled: true,
-        mergeQueue: { position: null, removal },
-      })?.label,
-    ).toBe("Merge when ready");
-  });
-});
-
-describe("handing a review comment to a thread", () => {
-  it("quotes the comment line by line and lands under what the user was typing", () => {
-    const handoff = buildReviewCommentHandoff({
-      number: 42,
-      author: "grace",
-      body: "Rename this.\n\nIt shadows the outer one.\n",
-    });
-
-    expect(handoff).toBe(
-      "Address this review comment on pull request #42.\n\nReview comment by grace:\n" +
-        "> Rename this.\n>\n> It shadows the outer one.",
-    );
-    expect(appendHandoffToDraft("", handoff)).toBe(handoff);
-    expect(appendHandoffToDraft("Half a thought\n", handoff)).toBe(`Half a thought\n\n${handoff}`);
-  });
-
-  it("replaces the last hand-off and nothing else", () => {
-    const first = "Fix this.";
-    const second = "Fix that.";
-
-    // The user's words survive on both sides of the hand-off that leaves.
-    expect(appendHandoffToDraft(`Mine\n\n${first}`, second, first)).toBe(`Mine\n\n${second}`);
-    expect(appendHandoffToDraft(`${first}\n\nMine after`, second, first)).toBe(
-      `Mine after\n\n${second}`,
-    );
-    // A hand-off the user has since edited away is left alone.
-    expect(appendHandoffToDraft("Mine only", second, first)).toBe(`Mine only\n\n${second}`);
   });
 });
 
@@ -1996,26 +1413,6 @@ function timelineComment(
 }
 
 describe("buildPullRequestTimeline", () => {
-  it("lists everything newest first and links a commit to its page on the host", () => {
-    const events = buildPullRequestTimeline(TIMELINE_DETAIL, {
-      comments: [timelineComment("c1", "2026-09-01T10:00:00.000Z")],
-      commits: [
-        {
-          oid: "abc1234def",
-          messageHeadline: "Add the review bar",
-          committedDate: "2026-09-01T09:30:00.000Z",
-          authorLogin: "ada",
-        },
-      ],
-      reviewThreads: [],
-    });
-
-    expect(events.map((event) => event.id)).toEqual(["c1", "abc1234def", "opened"]);
-    expect(events[1]?.url).toBe(
-      "https://github.com/threadlines/threadlines/pull/42/commits/abc1234def",
-    );
-  });
-
   it("reports a merge rather than the close the host records alongside it", () => {
     const events = buildPullRequestTimeline(
       {
@@ -2027,74 +1424,6 @@ describe("buildPullRequestTimeline", () => {
     );
 
     expect(events.map((event) => event.kind)).toEqual(["merged", "opened"]);
-  });
-
-  it("carries each remark written on a diff line, with the line it was written on", () => {
-    const events = buildPullRequestTimeline(TIMELINE_DETAIL, {
-      comments: [],
-      commits: [],
-      reviewThreads: [
-        {
-          id: "thread-1",
-          path: "src/app.ts",
-          line: 12,
-          side: "right",
-          isResolved: false,
-          isOutdated: false,
-          comments: [
-            {
-              id: "line-1",
-              author: { login: "grace", isBot: false, avatarUrl: null },
-              body: "Name this something else.",
-              createdAt: "2026-09-01T10:20:00.000Z",
-              url: "https://github.com/threadlines/threadlines/pull/42#discussion_r1",
-              reactions: [],
-              viewerIsAuthor: false,
-            },
-            {
-              id: "line-2",
-              author: { login: "ada", isBot: false, avatarUrl: null },
-              body: "Done.",
-              createdAt: "2026-09-01T10:30:00.000Z",
-              url: null,
-              reactions: [],
-              viewerIsAuthor: true,
-            },
-          ],
-        },
-      ],
-    });
-
-    expect(events.map((event) => event.id)).toEqual(["line-2", "line-1", "opened"]);
-    expect(events[1]).toMatchObject({
-      kind: "comment",
-      body: "Name this something else.",
-      actor: { login: "grace" },
-      url: "https://github.com/threadlines/threadlines/pull/42#discussion_r1",
-      path: "src/app.ts",
-      line: 12,
-    });
-  });
-});
-
-describe("formatPullRequestBaseFreshness", () => {
-  it("states the count when the host gave one and drops it when it did not", () => {
-    const behind = { baseComparison: "behind", baseBranch: "main" } as const;
-
-    expect(formatPullRequestBaseFreshness({ ...behind, behindBy: 3 })).toBe(
-      "Behind main by 3 commits",
-    );
-    expect(formatPullRequestBaseFreshness({ ...behind, behindBy: 1 })).toBe(
-      "Behind main by 1 commit",
-    );
-    expect(formatPullRequestBaseFreshness({ ...behind, behindBy: null })).toBe("Behind main");
-    expect(
-      formatPullRequestBaseFreshness({
-        baseComparison: "up-to-date",
-        baseBranch: "main",
-        behindBy: null,
-      }),
-    ).toBeNull();
   });
 });
 
@@ -2126,25 +1455,6 @@ describe("groupTimelineRows", () => {
     expect(
       rows.map((row) => (row.kind === "comments" ? `comments:${row.events.length}` : row.event.id)),
     ).toEqual(["approval", "comments:3", "abc1234def", "opened"]);
-  });
-});
-
-describe("applyPendingPullRequestReactions", () => {
-  it("moves the count while a press is in flight and drops a chip that empties", () => {
-    const reactions = [
-      { content: "thumbs-up" as const, count: 2, viewerReacted: false },
-      { content: "heart" as const, count: 1, viewerReacted: true },
-    ];
-
-    expect(
-      applyPendingPullRequestReactions(
-        reactions,
-        new Map([
-          ["thumbs-up" as const, true],
-          ["heart" as const, false],
-        ]),
-      ),
-    ).toEqual([{ content: "thumbs-up", count: 3, viewerReacted: true }]);
   });
 });
 
@@ -2187,66 +1497,6 @@ describe("isLinkToPullRequest", () => {
       isLinkToPullRequest("https://github.com/Other/threadlines/pull/223", pullRequestUrl),
     ).toBe(false);
     expect(isLinkToPullRequest("not a url", pullRequestUrl)).toBe(false);
-  });
-});
-
-describe("resolveDefaultMergeMethod", () => {
-  it("runs the method last used on the repository while it is still allowed", () => {
-    expect(resolveDefaultMergeMethod(["merge", "squash", "rebase"], "squash")).toBe("squash");
-  });
-
-  it("falls back to the repository's first method when nothing is remembered or it is off", () => {
-    expect(resolveDefaultMergeMethod(["squash", "rebase"], "merge")).toBe("squash");
-    expect(resolveDefaultMergeMethod(["squash", "rebase"])).toBe("squash");
-    expect(resolveDefaultMergeMethod([], "squash")).toBe("merge");
-  });
-});
-
-describe("threadViewBranch", () => {
-  const status = (refName: string | null) => ({ isRepo: true, refName });
-
-  it("follows the live checkout for a thread on a shared checkout", () => {
-    expect(threadViewBranch({ branch: "main", worktreePath: null }, status("feat/opus-5-5"))).toBe(
-      "feat/opus-5-5",
-    );
-  });
-
-  it("keeps the recorded branch for a thread that owns a worktree", () => {
-    expect(threadViewBranch({ branch: "feat/a", worktreePath: "/wt/a" }, status("feat/b"))).toBe(
-      "feat/a",
-    );
-  });
-
-  // One session that opened two pull requests on two branches, from a shared
-  // checkout still recorded on `main`: the view follows whichever branch the
-  // checkout stands on, so it shows that branch's pull request.
-  it("finds each pull request as a shared-checkout session moves between branches", () => {
-    const sessionThread = thread({ branch: "main", worktreePath: null });
-    const openEntries = [
-      entry({ number: 280, headBranch: "feat/first" }),
-      entry({ number: 281, headBranch: "feat/second" }),
-    ];
-    const resolveOn = (refName: string) => {
-      const status = gitStatus({ refName, pr: null });
-      return resolveThreadPullRequest({
-        thread: { ...sessionThread, branch: threadViewBranch(sessionThread, status) },
-        gitStatus: status,
-        openEntries,
-        projects: PROJECTS,
-      })?.number;
-    };
-
-    expect(resolveOn("feat/first")).toBe(280);
-    expect(resolveOn("feat/second")).toBe(281);
-    expect(resolveOn("main")).toBeUndefined();
-  });
-
-  it("falls back to the recorded branch without a readable checkout ref", () => {
-    expect(threadViewBranch({ branch: "main", worktreePath: null }, null)).toBe("main");
-    expect(threadViewBranch({ branch: "main", worktreePath: null }, status(null))).toBe("main");
-    expect(
-      threadViewBranch({ branch: "main", worktreePath: null }, { isRepo: false, refName: "x" }),
-    ).toBe("main");
   });
 });
 

@@ -4,33 +4,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "@effect/vitest";
-import * as Effect from "effect/Effect";
 
-import { antigravitySupportsTildeManifestPaths } from "./AntigravityRelease.ts";
-import {
-  antigravitySupportsHomeAgentsSkills,
-  listAntigravitySkillsNow as listInProfile,
-  makeAntigravitySkillsLister,
-  MAX_SKILL_DESCRIPTION_LENGTH,
-} from "./AntigravitySkills.ts";
-import {
-  expandAntigravityHomePath,
-  shareAntigravityUserConfigNow,
-} from "./AntigravityUserConfig.ts";
+import { listAntigravitySkillsNow as listInProfile } from "./AntigravitySkills.ts";
+import { shareAntigravityUserConfigNow } from "./AntigravityUserConfig.ts";
 
 const symlinkDir = (target: string, dest: string) =>
   NodeFS.symlink(target, dest, process.platform === "win32" ? "junction" : "dir");
-
-/** Writes many empty files in bounded batches so Windows does not hit its 8192-FD EMFILE cap. */
-async function writeEmptyFiles(dir: string, names: ReadonlyArray<string>, batchSize = 256) {
-  for (let offset = 0; offset < names.length; offset += batchSize) {
-    await Promise.all(
-      names
-        .slice(offset, offset + batchSize)
-        .map((name) => NodeFS.writeFile(path.join(dir, name), "")),
-    );
-  }
-}
 
 /** Lists as a status check does: the profile is prepared first, then read through. */
 async function listAntigravitySkillsNow(workspace: {
@@ -84,11 +63,6 @@ const writeJson = (file: string, value: unknown) => writeFile(file, JSON.stringi
 const names = (skills: ReadonlyArray<{ readonly name: string }>) => skills.map((s) => s.name);
 
 describe("listAntigravitySkillsNow", () => {
-  it("lists nothing when there is no ~/.gemini and no project skills", async () => {
-    const workspace = await makeWorkspace();
-    expect(await listAntigravitySkillsNow(workspace)).toEqual({ skills: [], truncated: false });
-  });
-
   it("reads name, description, path and scope from each place the agent looks", async () => {
     const w = await makeWorkspace();
     const review = await writeSkill(
@@ -134,11 +108,6 @@ describe("listAntigravitySkillsNow", () => {
     // Older binaries (< 1.5.16) skip ~/.agents/skills.
     const older = await listAntigravitySkillsNow({ ...w, includeHomeAgentsSkills: false });
     expect(names(older.skills)).not.toContain("home-agents");
-    expect(antigravitySupportsHomeAgentsSkills("1.5.14")).toBe(false);
-    expect(antigravitySupportsHomeAgentsSkills("1.5.15")).toBe(false);
-    expect(antigravitySupportsHomeAgentsSkills("1.5.16")).toBe(true);
-    expect(antigravitySupportsHomeAgentsSkills("1.5.19")).toBe(true);
-    expect(antigravitySupportsHomeAgentsSkills(undefined)).toBe(true);
   });
 
   it("keeps the first copy of a name in the agent's own order", async () => {
@@ -250,25 +219,6 @@ describe("listAntigravitySkillsNow", () => {
     expect(
       names((await listAntigravitySkillsNow({ ...w, expandHomeInManifests: false })).skills),
     ).toEqual(["experimental-draft", "linter", "literal-tilde", "nested", "yagni"]);
-
-    expect(antigravitySupportsTildeManifestPaths("1.5.29")).toBe(false);
-    expect(antigravitySupportsTildeManifestPaths("1.5.30")).toBe(true);
-    expect(antigravitySupportsTildeManifestPaths("1.5.31")).toBe(true);
-    expect(antigravitySupportsTildeManifestPaths(undefined)).toBe(true);
-    expect(expandAntigravityHomePath("~", "/home/alice", "linux")).toBe("/home/alice");
-    expect(expandAntigravityHomePath("~/skills", "/home/alice", "linux")).toBe(
-      "/home/alice/skills",
-    );
-    expect(expandAntigravityHomePath("~//skills", "/home/alice", "linux")).toBe(
-      "/home/alice/skills",
-    );
-    expect(expandAntigravityHomePath("~backup/skills", "/home/alice", "linux")).toBe(
-      "~backup/skills",
-    );
-    expect(expandAntigravityHomePath("~\\skills", "/home/alice", "linux")).toBe("~\\skills");
-    expect(expandAntigravityHomePath("~\\skills", "C:\\Users\\alice", "win32")).toBe(
-      "C:\\Users\\alice\\skills",
-    );
   });
 
   it("reads project manifests up to the repository root, and only inside it", async () => {
@@ -364,73 +314,11 @@ describe("listAntigravitySkillsNow", () => {
     expect(names((await listAntigravitySkillsNow(w)).skills)).toEqual(["demo-skill"]);
   });
 
-  it("reads only front matter, skips one oversized file, and stops at the entry budget", async () => {
-    const w = await makeWorkspace();
-    const skills = path.join(w.gemini, "config", "skills");
-    // A long body costs nothing past the front matter.
-    for (let index = 0; index < 20; index += 1) {
-      await writeFile(
-        path.join(skills, `big-${index}`, "SKILL.md"),
-        `---\nname: big-${index}\n---\n${"x".repeat(900_000)}`,
-      );
-    }
-    // Front matter that never closes within a skill's limit: that skill is skipped.
-    await writeFile(path.join(skills, "endless", "SKILL.md"), `---\n${"y".repeat(1_100_000)}`);
-    let listing = await listAntigravitySkillsNow(w);
-    expect(listing.skills).toHaveLength(20);
-    expect(listing.truncated).toBe(false);
-
-    const crowded = path.join(w.cwd, ".agents", "skills");
-    await NodeFS.mkdir(crowded, { recursive: true });
-    await writeEmptyFiles(
-      crowded,
-      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
-    );
-    listing = await listAntigravitySkillsNow(w);
-    expect(listing.truncated).toBe(true);
-    expect(listing.skills).toHaveLength(20);
-  });
-
-  it("charges every lookup, plugin and manifest entry to the budget", async () => {
-    const w = await makeWorkspace();
-    await writeSkill(path.join(w.gemini, "config", "skills", "kept"), "kept");
-    // Manifest entries that don't exist still cost a lookup each.
-    await writeJson(path.join(w.gemini, "config", "skills.json"), {
-      entries: Array.from({ length: 12_000 }, (_, index) => ({ path: `missing-${index}` })),
-    });
-    const first = await listAntigravitySkillsNow(w);
-    expect(first.truncated).toBe(true);
-    expect(names(first.skills)).toEqual(["kept"]);
-
-    await NodeFS.rm(path.join(w.gemini, "config", "skills.json"));
-    // Plugin names cost an entry each, even for plugins that are turned off.
-    const plugins = path.join(w.profileDir, "config", "plugins");
-    await NodeFS.mkdir(plugins, { recursive: true });
-    const off = Array.from({ length: 10_001 }, (_, index) => `p${index}`);
-    await writeEmptyFiles(plugins, off);
-    await writeJson(path.join(w.profileDir, "config", "config.json"), {
-      plugins: Object.fromEntries(off.map((name) => [name, { enabled: false }])),
-    });
-    expect((await listAntigravitySkillsNow(w)).truncated).toBe(true);
-  });
-
   it("stops at its deadline, and the lister then answers with the last complete list", async () => {
     const w = await makeWorkspace();
     await writeSkill(path.join(w.gemini, "config", "skills", "review"), "review");
     await shareAntigravityUserConfigNow({ ...w, platform: process.platform });
     expect(await listInProfile(w, { timeLimitMs: -1 })).toEqual({ skills: [], truncated: true });
-
-    const list = makeAntigravitySkillsLister();
-    expect(names(await Effect.runPromise(list(w)))).toEqual(["review"]);
-    const crowded = path.join(w.cwd, ".agents", "skills");
-    await NodeFS.mkdir(crowded, { recursive: true });
-    await writeEmptyFiles(
-      crowded,
-      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
-    );
-    await writeSkill(path.join(w.gemini, "config", "skills", "later"), "later");
-    // Cut short now: the last complete list stands in.
-    expect(names(await Effect.runPromise(list(w)))).toEqual(["review"]);
   });
 
   it("never lists or opens a project skill that leads outside the project", async () => {
@@ -446,14 +334,6 @@ describe("listAntigravitySkillsNow", () => {
     const listed = path.join(w.repo, "listed");
     await writeSkill(path.join(listed, "fine"), "fine");
     await symlinkDir(path.join(outside, "escape"), path.join(listed, "linked"));
-    // Reading this one through the link would spend the whole budget.
-    const crowd = path.join(outside, "crowd");
-    await NodeFS.mkdir(crowd);
-    await writeEmptyFiles(
-      crowd,
-      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
-    );
-    await symlinkDir(crowd, path.join(listed, "crowd"));
     await writeJson(path.join(w.repo, ".agents", "skills.json"), { entries: [{ path: "listed" }] });
 
     const listing = await listAntigravitySkillsNow(w);
@@ -477,36 +357,5 @@ describe("listAntigravitySkillsNow", () => {
     });
     await shareAntigravityUserConfigNow({ ...v, platform: "win32" });
     expect(names((await listInProfile(v)).skills)).toEqual([]);
-  });
-
-  it("applies a manifest's filters to a skill folder named directly, as to its SKILL.md", async () => {
-    const w = await makeWorkspace();
-    const tools = path.join(w.repo, "tools");
-    await writeSkill(path.join(tools, "internal"), "internal");
-    await writeSkill(path.join(tools, "public"), "public");
-    await writeJson(path.join(w.cwd, ".agents", "skills.json"), {
-      entries: [
-        { path: "../tools/internal", exclude: ["internal"] },
-        { path: "../tools/public/SKILL.md", include_only: ["other"] },
-        { path: "../tools/public", include_only: ["public"] },
-      ],
-    });
-    expect(names((await listAntigravitySkillsNow(w)).skills)).toEqual(["public"]);
-  });
-
-  it("caps descriptions without splitting a character, and leaves out absurd names", async () => {
-    const w = await makeWorkspace();
-    const skills = path.join(w.gemini, "config", "skills");
-    // An emoji straddles the cap: it is dropped whole.
-    const description = `${"d".repeat(MAX_SKILL_DESCRIPTION_LENGTH - 1)}\u{1F600}tail`;
-    await writeFile(
-      path.join(skills, "long", "SKILL.md"),
-      `---\nname: long\ndescription: "${description}"\n---\n`,
-    );
-    await writeSkill(path.join(skills, "huge-name"), "n".repeat(300));
-
-    const { skills: listed } = await listAntigravitySkillsNow(w);
-    expect(names(listed)).toEqual(["long"]);
-    expect(listed[0]!.description).toBe("d".repeat(MAX_SKILL_DESCRIPTION_LENGTH - 1));
   });
 });

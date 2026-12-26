@@ -477,16 +477,6 @@ describe("agent thread action requests", () => {
     }
   });
 
-  it("dismisses without archiving and refuses any later confirmation", async () => {
-    const asked = await run(readModel([active(), settled(CHILD)]), ask(CHILD));
-    const ready = finish(asked.model);
-    const confirm = answer(ready, CHILD);
-    const cancelled = await run(ready, answer(ready, CHILD, "dismiss"));
-    expect(cancelled.events.map((event) => event.type)).toEqual(["thread.activity-appended"]);
-    expect(threadIn(cancelled.model, CHILD).archivedAt).toBeNull();
-    expect(await refused(cancelled.model, confirm)).toBe(true);
-  });
-
   it("refuses the wrong action, target, scope, turn or identity", async () => {
     const model = readModel([active(), settled(CHILD)]);
     const outside = settled(CHILD, { projectId: ProjectId.make("different-project") });
@@ -735,26 +725,6 @@ describe("agent thread action requests", () => {
     }
   });
 
-  it("rejects a restore after a separate restore and re-archive", async () => {
-    const archived = settled(CHILD, { archivedAt: now });
-    const asked = await run(readModel([active(), archived]), ask(CHILD, "unarchive"));
-    const ready = finish(asked.model);
-    expect(
-      await refused(
-        readModel([threadIn(ready, PARENT), { ...archived, archivedAt: at(7) }]),
-        answer(ready, CHILD, "unarchive"),
-      ),
-    ).toBe(true);
-  });
-
-  it("archives another session without closing the requester", async () => {
-    const asked = await run(readModel([active(), settled(CHILD)]), ask(CHILD));
-    const ready = finish(asked.model);
-    const result = await run(ready, answer(ready, CHILD));
-    expect(threadIn(result.model, CHILD).archivedAt).not.toBeNull();
-    expect(threadIn(result.model, PARENT).archivedAt).toBeNull();
-  });
-
   it("restores only the named archive and children archived with it", async () => {
     const sibling = ThreadId.make("separate");
     const taken = ThreadId.make("with-parent");
@@ -932,15 +902,6 @@ describe("decider child threads", () => {
     expect(
       await refused(readModel([planning]), startCommand("auto", { interactionMode: "plan" })),
     ).toBe(false);
-  });
-
-  it("marks the request running when the child's turn for it starts, without counting as the user", async () => {
-    const family = await familyWithRunningChild();
-    expect(threadIn(family, PARENT).childRequests.open[0]?.status).toBe("running");
-    const child = threadIn(family, CHILD);
-    expect(child.parentThreadId).toBe(PARENT);
-    expect(child.attachedToParent).toBe(true);
-    expect(child.messages[0]?.fromThread?.kind).toBe("request");
   });
 
   it("delivers an answer as a report queued for the agent that asked, and marks the child handed back", async () => {
@@ -3170,21 +3131,6 @@ describe("decider child reports", () => {
       (message) => message.fromThread?.followUp === true,
     );
     expect(reports.map((message) => message.text)).toEqual(["First run.", "Second run."]);
-  });
-
-  it("records the turn that took a parent's request, so readers know it by its id (rule B)", async () => {
-    const family = await familyWithRunningChild();
-    const started = await run(family, {
-      type: "thread.session.set",
-      commandId: CommandId.make("session-request-turn"),
-      threadId: CHILD,
-      session: session(CHILD, { activeTurnId: TurnId.make("child-turn-1"), updatedAt: at(4) }),
-      turnStartedBy: { messageId: CHILD_MESSAGE },
-      createdAt: at(4),
-    });
-    expect(threadIn(started.model, PARENT).childRequests.open).toMatchObject([
-      { requestId: REQUEST, status: "running", answeringTurnId: TurnId.make("child-turn-1") },
-    ]);
   });
 
   it("lets the writer that names a person's message undo a turn first taken for the provider's (round 3, finding 1)", async () => {

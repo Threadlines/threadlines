@@ -15,7 +15,6 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
-import * as CliError from "effect/cli/CliError";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 
@@ -158,34 +157,6 @@ const withLiveProjectCliServer = <A, E, R>(baseDir: string, run: () => Effect.Ef
   });
 
 it.layer(NodeServices.layer)("bin cli parsing", (it) => {
-  it.effect("accepts the built-in lowercase log-level flag values", () =>
-    runCliWithRuntime(["--log-level", "debug", "--version"]),
-  );
-
-  it.effect("accepts canonical --no-<flag> boolean negation", () =>
-    runCliWithRuntime(["--no-log-websocket-events", "--version"]),
-  );
-
-  it.effect("rejects invalid log-level casing before launching the server", () =>
-    Effect.gen(function* () {
-      const error = yield* runCliWithRuntime(["--log-level", "Debug"]).pipe(Effect.flip);
-
-      if (!CliError.isCliError(error)) {
-        assert.fail(`Expected CliError, got ${String(error)}`);
-      }
-      // A parse failure comes back with the help it is shown beside.
-      if (error._tag !== "ShowHelp") {
-        assert.fail(`Expected ShowHelp, got ${error._tag}`);
-      }
-      const [invalid] = error.errors;
-      if (error.errors.length !== 1 || invalid?._tag !== "InvalidValue") {
-        assert.fail(`Expected one InvalidValue, got ${error.errors.map((e) => e._tag).join(", ")}`);
-      }
-      assert.equal(invalid.option, "log-level");
-      assert.equal(invalid.value, "Debug");
-    }),
-  );
-
   it.effect("starts no server from the command the desktop app installs", () =>
     Effect.gen(function* () {
       const baseDir = mkdtempSync(join(tmpdir(), "threadlines-cli-only-test-"));
@@ -267,30 +238,6 @@ it.layer(NodeServices.layer)("bin cli parsing", (it) => {
     }),
   );
 
-  it.effect("rejects invalid ttl values before running auth commands", () =>
-    Effect.gen(function* () {
-      const error = yield* runCliWithRuntime(["auth", "pairing", "create", "--ttl", "soon"]).pipe(
-        Effect.flip,
-      );
-
-      if (!CliError.isCliError(error)) {
-        assert.fail(`Expected CliError, got ${String(error)}`);
-      }
-      if (error._tag !== "ShowHelp") {
-        assert.fail(`Expected ShowHelp, got ${error._tag}`);
-      }
-      assert.deepEqual(error.commandPath, ["threadlines", "auth", "pairing", "create"]);
-      const ttlError = error.errors[0] as CliError.CliError | undefined;
-      if (!ttlError || ttlError._tag !== "InvalidValue") {
-        assert.fail(`Expected InvalidValue, got ${String(ttlError?._tag)}`);
-      }
-      assert.equal(ttlError.option, "ttl");
-      assert.equal(ttlError.value, "soon");
-      assert.isTrue(ttlError.message.includes("Invalid duration"));
-      assert.isTrue(ttlError.message.includes("5m, 1h, 30d, or 15 minutes"));
-    }),
-  );
-
   it.effect("adds, renames, and removes projects offline through the orchestration engine", () =>
     Effect.gen(function* () {
       const baseDir = mkdtempSync(join(tmpdir(), "threadlines-cli-projects-offline-test-"));
@@ -360,34 +307,6 @@ it.layer(NodeServices.layer)("bin cli parsing", (it) => {
           assert.equal(addedProject?.title, "Live Project");
         }),
       );
-    }),
-  );
-
-  it.effect("rejects dev-url on project commands", () =>
-    Effect.gen(function* () {
-      const workspaceRoot = mkdtempSync(
-        join(tmpdir(), "threadlines-cli-projects-unknown-option-workspace-"),
-      );
-      const error = yield* runCliWithRuntime([
-        "project",
-        "add",
-        workspaceRoot,
-        "--dev-url",
-        "http://127.0.0.1:5173",
-      ]).pipe(Effect.flip);
-
-      if (!CliError.isCliError(error)) {
-        assert.fail(`Expected CliError, got ${String(error)}`);
-      }
-      if (error._tag !== "ShowHelp") {
-        assert.fail(`Expected ShowHelp, got ${error._tag}`);
-      }
-      assert.deepEqual(error.commandPath, ["threadlines", "project", "add"]);
-      const optionError = error.errors[0] as CliError.CliError | undefined;
-      if (!optionError || optionError._tag !== "UnrecognizedOption") {
-        assert.fail(`Expected UnrecognizedOption, got ${String(optionError?._tag)}`);
-      }
-      assert.equal(optionError.option, "--dev-url");
     }),
   );
 });

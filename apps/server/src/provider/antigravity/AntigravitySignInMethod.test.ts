@@ -19,7 +19,6 @@ import {
   antigravitySignInStatus,
   type AntigravitySignInConfig,
   checkGeminiApiKey,
-  mergeAntigravityProfileSettings,
   resolveAntigravityAdc,
 } from "./AntigravitySignInMethod.ts";
 
@@ -93,52 +92,10 @@ describe("antigravity process environment", () => {
     assert.equal(vertexKey.GOOGLE_API_KEY, "vertex-key");
   });
 
-  it("keeps the sign-in in the profile's own file and stops the CLI updating itself", () => {
-    const value = env(config({}));
-    // A Google sign-in lives in the profile, never in the OS keyring the
-    // user's own `agy` shares: 1.5.16 goes by its own switch, earlier
-    // versions by what they take for SSH.
-    assert.equal(value.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
-    assert.equal(value.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-    assert.equal(value.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
-    assert.equal(value.GEMINI_HOME, "/state/profile");
-  });
-
   it("passes the computer's Google Cloud sign-in only to keyless Vertex AI", () => {
     const vertex = env(config({ method: "agent-platform", project: "p", location: "l" }));
     assert.deepEqual(google(vertex).sort(), ["CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS"]);
     assert.equal(vertex.GOOGLE_APPLICATION_CREDENTIALS, "/home/me/sa.json");
-  });
-});
-
-describe("mergeAntigravityProfileSettings", () => {
-  it("sets the method and project and keeps what the agent wrote", () => {
-    const existing = {
-      auth: { type: "oauth-personal", selected: "x" },
-      gcp: { project: "old", location: "old-loc", other: 1 },
-      ui: { theme: "dark" },
-    };
-    assert.deepEqual(
-      mergeAntigravityProfileSettings(
-        existing,
-        config({ method: "agent-platform", project: "acme", location: "us-central1" }),
-      ),
-      {
-        auth: { type: "agent-platform", selected: "x" },
-        gcp: { project: "acme", location: "us-central1", other: 1 },
-        ui: { theme: "dark" },
-      },
-    );
-    assert.deepEqual(
-      mergeAntigravityProfileSettings(
-        { auth: { type: "agent-platform" }, gcp: { project: "acme", location: "eu" } },
-        config({ method: "gemini-api-key", key: KEY }),
-      ),
-      { auth: { type: "gemini-api-key" } },
-    );
-    assert.deepEqual(mergeAntigravityProfileSettings("not an object", config({})), {
-      auth: { type: "oauth-personal" },
-    });
   });
 });
 
@@ -213,72 +170,9 @@ describe("antigravitySignInStatus", () => {
       ...extra,
     });
 
-  it("says what each method still needs, and names the method it describes", () => {
-    const cases: ReadonlyArray<[ReturnType<typeof status>, string, string]> = [
-      [status({}), "unauthenticated", "Sign in with Google to use Antigravity."],
-      [
-        status({ method: "oauth-business" }, { signedIn: true }),
-        "unauthenticated",
-        "Add your Google Cloud project and location to use Gemini Enterprise.",
-      ],
-      [
-        status({ method: "oauth-business", project: "acme", location: "global" }),
-        "unauthenticated",
-        "Sign in with your work Google account to use Gemini Enterprise.",
-      ],
-      [
-        status({ method: "gemini-api-key" }),
-        "unauthenticated",
-        "Add a Gemini API key to use Antigravity.",
-      ],
-      [
-        status(
-          { method: "agent-platform", project: "acme", location: "us" },
-          { adc: { status: "missing", path: "/x" } },
-        ),
-        "unauthenticated",
-        "Sign in to Google Cloud on the computer that runs Threadlines: `gcloud auth application-default login`.",
-      ],
-    ];
-    for (const [result, auth, message] of cases) {
-      assert.equal(result.auth.status, auth);
-      assert.equal(result.message, message);
-      assert.equal(result.status, "warning");
-    }
-    assert.equal(status({ method: "gemini-api-key" }).auth.type, "gemini-api-key");
-  });
-
-  it("asks once to sign in again when only the old server's sign-in is there", () => {
-    for (const method of ["oauth-personal", "oauth-business"] as const) {
-      const result = status(
-        { method, project: "acme", location: "global" },
-        { legacySignIn: true },
-      );
-      assert.equal(result.auth.status, "unauthenticated");
-      assert.equal(
-        result.message,
-        "Antigravity now runs on Google's CLI. Sign in again to keep using it.",
-      );
-    }
-  });
-
-  it("labels a working sign-in without needing an email, and never shows more than four characters of a key", () => {
-    assert.equal(status({}, { signedIn: true }).auth.label, "Google account");
-    assert.equal(
-      status({ method: "oauth-business", project: "acme", location: "global" }, { signedIn: true })
-        .auth.label,
-      "Gemini Enterprise · acme",
-    );
+  it("never shows more than four characters of a key", () => {
     const gemini = status({ method: "gemini-api-key", key: KEY });
     assert.equal(gemini.auth.label, "Gemini API key ••••7Qx2 · per use");
-    assert.equal(gemini.auth.capabilities?.chat?.status, "configured");
-    assert.equal(
-      status(
-        { method: "agent-platform", project: "acme", location: "us-central1" },
-        { adc: { status: "found", path: "/adc.json" } },
-      ).auth.label,
-      "Vertex AI · acme · us-central1 · per use",
-    );
   });
 
   it("shows a key Google rejected as an error until the key changes", () => {

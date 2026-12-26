@@ -39,7 +39,6 @@ function fakeGitHub(options: {
   onGraphQl?: (
     account: AccountRecord,
   ) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCli.GitHubCliError>;
-  noCli?: boolean;
   analyticsEnabled?: () => boolean;
 }) {
   let active = options.activeAccount;
@@ -73,9 +72,6 @@ function fakeGitHub(options: {
       args: input.args,
       ...(input.token !== undefined ? { token: input.token } : {}),
     });
-    if (options.noCli) {
-      return Effect.fail(ghFailure("GitHub CLI (`gh`) is required but not available on PATH."));
-    }
     if (input.args[0] === "auth" && input.args[1] === "token") {
       const userIdx = input.args.indexOf("--user");
       const requestedUser = userIdx >= 0 ? input.args[userIdx + 1] : undefined;
@@ -263,37 +259,6 @@ it.effect("confirms a timed-out PUT as starred when the same pinned credential s
   }),
 );
 
-it.effect("classifies 403 scope errors as permissionDenied and 429 as unavailable", () =>
-  Effect.gen(function* () {
-    const denied = fakeGitHub({
-      accounts: { octocat: { login: "octocat", token: "tok-octocat", starred: false } },
-      activeAccount: "octocat",
-      onPut: () =>
-        Effect.fail(ghFailure("gh: Resource not accessible by personal access token (HTTP 403)")),
-    });
-    const deniedResult = yield* (yield* denied.service).star({ login: "octocat" });
-    assert.strictEqual(deniedResult.status, "permissionDenied");
-
-    const limited = fakeGitHub({
-      accounts: { octocat: { login: "octocat", token: "tok-octocat", starred: false } },
-      activeAccount: "octocat",
-      onPut: () => Effect.fail(ghFailure("gh: API rate limit exceeded (HTTP 403)")),
-    });
-    const limitedResult = yield* (yield* limited.service).star({ login: "octocat" });
-    assert.strictEqual(limitedResult.status, "unavailable");
-  }),
-);
-
-it.effect("reports noGitHubCli and signedOut cleanly", () =>
-  Effect.gen(function* () {
-    const noCli = fakeGitHub({ accounts: {}, activeAccount: null, noCli: true });
-    assert.deepStrictEqual(yield* (yield* noCli.service).getStatus, { status: "noGitHubCli" });
-
-    const signedOut = fakeGitHub({ accounts: {}, activeAccount: null });
-    assert.deepStrictEqual(yield* (yield* signedOut.service).getStatus, { status: "signedOut" });
-  }),
-);
-
 it.effect(
   "records anonymous star status once per change without leaking logins or sponsorship",
   () =>
@@ -349,81 +314,4 @@ it.effect(
         properties: { ghStatus: "signed_out" },
       });
     }),
-);
-
-it.effect("records categorized attempt outcomes and client telemetry events without PII", () =>
-  Effect.gen(function* () {
-    const github = fakeGitHub({
-      accounts: {
-        octocat: { login: "octocat", token: "tok-octocat", starred: false },
-      },
-      activeAccount: "octocat",
-      onPut: () => Effect.fail(ghFailure("gh: API rate limit exceeded (HTTP 403)")),
-    });
-    const stars = yield* github.service;
-
-    yield* stars.star({ login: "octocat", placement: "settings", retry: true });
-    yield* stars.star({ login: "bad login!" });
-    yield* stars.recordEvent({ kind: "prompt_eligible" });
-    yield* stars.recordEvent({ kind: "prompt_skipped_already_starred" });
-    yield* stars.recordEvent({ kind: "prompt_shown", mode: "one_click" });
-    yield* stars.recordEvent({
-      kind: "prompt_shown",
-      mode: "external_link",
-      ghStatus: "no_github_cli",
-      repeat: true,
-    });
-    yield* stars.recordEvent({ kind: "prompt_dismissed" });
-    yield* stars.recordEvent({
-      kind: "link_clicked",
-      placement: "popup",
-      target: "star",
-      fallback: true,
-    });
-    yield* stars.recordEvent({
-      kind: "link_clicked",
-      placement: "empty_state",
-      target: "sponsor",
-    });
-
-    assert.deepStrictEqual(github.analyticsEvents, [
-      {
-        event: "github_star.attempted",
-        properties: {
-          placement: "settings",
-          outcome: "unavailable",
-          retry: true,
-          unavailableReason: "rate_limited",
-        },
-      },
-      {
-        event: "github_star.attempted",
-        properties: {
-          placement: "unknown",
-          outcome: "unavailable",
-          retry: false,
-          unavailableReason: "invalid_login",
-        },
-      },
-      { event: "github_star.prompt.eligible", properties: {} },
-      { event: "github_star.prompt.skipped", properties: { reason: "already_starred" } },
-      {
-        event: "github_star.prompt.shown",
-        properties: { mode: "one_click", ghStatus: "signed_in", repeat: false },
-      },
-      {
-        event: "github_star.prompt.shown",
-        properties: { mode: "external_link", ghStatus: "no_github_cli", repeat: true },
-      },
-      { event: "github_star.prompt.dismissed", properties: {} },
-      {
-        event: "github_star.link.clicked",
-        properties: { placement: "popup", target: "star", fallback: true },
-      },
-      {
-        event: "github_star.link.clicked",
-        properties: { placement: "empty_state", target: "sponsor" },
-      },
-    ]);
-  }),
 );

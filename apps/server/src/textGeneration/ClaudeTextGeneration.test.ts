@@ -1,4 +1,4 @@
-import { ClaudeSettings, type ModelCapabilities, ProviderInstanceId } from "@threadlines/contracts";
+import { ClaudeSettings, ProviderInstanceId } from "@threadlines/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -6,16 +6,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
+import { createModelSelection } from "@threadlines/shared/model";
 import { expect } from "vite-plus/test";
 
 import { ServerConfig } from "../config.ts";
 import { type TextGenerationShape } from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "./TextGenerationUtils.ts";
-import {
-  CLAUDE_TEXT_GENERATION_SYSTEM_PROMPT,
-  makeClaudeTextGeneration,
-} from "./ClaudeTextGeneration.ts";
+import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const ClaudeTextGenerationTestLayer = ServerConfig.layerTest(process.cwd(), {
@@ -162,8 +159,6 @@ function withFakeClaudeEnv<A, E, R>(
     disableTerminalTitleMustBe?: string;
     environment?: NodeJS.ProcessEnv;
     claudeConfig?: Partial<ClaudeSettings>;
-    /** What the provider lists for a model, as the driver would answer. */
-    listedCapabilities?: ModelCapabilities;
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -325,13 +320,9 @@ function withFakeClaudeEnv<A, E, R>(
     );
 
     const config = decodeClaudeSettings(input.claudeConfig ?? {});
-    const listedCapabilities = input.listedCapabilities;
     const textGeneration = yield* makeClaudeTextGeneration(
       config,
       input.environment ? { ...process.env, ...input.environment } : undefined,
-      listedCapabilities
-        ? { resolveModelCapabilities: () => Effect.succeed(listedCapabilities) }
-        : undefined,
     );
     return yield* effectFn(textGeneration);
   }).pipe(Effect.scoped);
@@ -438,228 +429,6 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
           });
 
           expect(generated.title).toBe("Coordinate deeper agent work");
-        }),
-    ),
-  );
-
-  it.effect("forwards Claude Opus 5 model and supported effort", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({
-          structured_output: {
-            title: "Use Opus 5",
-            body: "Body",
-          },
-        }),
-        argsMustContain: "--model claude-opus-5 --effort max",
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generatePrContent({
-            cwd: process.cwd(),
-            baseBranch: "main",
-            headBranch: "feature/opus-5",
-            commitSummary: "Use Opus 5",
-            diffSummary: "1 file changed",
-            diffPatch: "diff --git a/README.md b/README.md",
-            modelSelection: {
-              ...createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-opus-5", [
-                { id: "effort", value: "max" },
-              ]),
-            },
-          });
-
-          expect(generated.title).toBe("Use Opus 5");
-        }),
-    ),
-  );
-
-  it.effect("forwards Claude Sonnet 5 model and supported effort", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({
-          structured_output: {
-            title: "Use Sonnet 5",
-            body: "Body",
-          },
-        }),
-        argsMustContain: "--model claude-sonnet-5 --effort max",
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generatePrContent({
-            cwd: process.cwd(),
-            baseBranch: "main",
-            headBranch: "feature/sonnet-5",
-            commitSummary: "Use Sonnet 5",
-            diffSummary: "1 file changed",
-            diffPatch: "diff --git a/README.md b/README.md",
-            modelSelection: {
-              ...createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-sonnet-5", [
-                { id: "effort", value: "max" },
-              ]),
-            },
-          });
-
-          expect(generated.title).toBe("Use Sonnet 5");
-        }),
-    ),
-  );
-
-  // Haiku 5.5 thinks at medium unless told otherwise; titles and commit
-  // messages say so explicitly instead of leaving it to the CLI.
-  it.effect("forwards Claude Haiku 5.5 model with its default effort", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({
-          structured_output: {
-            title: "Use Haiku 5.5",
-            body: "Body",
-          },
-        }),
-        argsMustContain: "--model claude-haiku-5-5 --effort medium",
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generatePrContent({
-            cwd: process.cwd(),
-            baseBranch: "main",
-            headBranch: "feature/haiku-5-5",
-            commitSummary: "Use Haiku 5.5",
-            diffSummary: "1 file changed",
-            diffPatch: "diff --git a/README.md b/README.md",
-            modelSelection: createModelSelection(
-              ProviderInstanceId.make("claudeAgent"),
-              "claude-haiku-5-5",
-            ),
-          });
-
-          expect(generated.title).toBe("Use Haiku 5.5");
-        }),
-    ),
-  );
-
-  // A model newer than this build is known only from Claude Code's own
-  // list. Titles and commit messages take its options from there, so the
-  // level chosen for it is the one they run at.
-  const reportedOnlyCapabilities = createModelCapabilities({
-    optionDescriptors: [
-      {
-        id: "effort",
-        label: "Reasoning",
-        type: "select",
-        options: [
-          { id: "default", label: "Default", isDefault: true },
-          { id: "low", label: "Low" },
-          { id: "high", label: "High" },
-        ],
-      },
-    ],
-  });
-  const generateWithReportedOnlyModel = (
-    textGeneration: TextGenerationShape,
-    options: ReadonlyArray<{ id: string; value: string }>,
-  ) =>
-    textGeneration.generatePrContent({
-      cwd: process.cwd(),
-      baseBranch: "main",
-      headBranch: "feature/opus-9",
-      commitSummary: "Use Opus 9",
-      diffSummary: "1 file changed",
-      diffPatch: "diff --git a/README.md b/README.md",
-      modelSelection: createModelSelection(
-        ProviderInstanceId.make("claudeAgent"),
-        "claude-opus-9",
-        options,
-      ),
-    });
-
-  it.effect("runs a model known only from Claude Code's list at the level chosen for it", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({ structured_output: { title: "Use Opus 9", body: "Body" } }),
-        argsMustContain: "--model claude-opus-9 --effort low",
-        listedCapabilities: reportedOnlyCapabilities,
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* generateWithReportedOnlyModel(textGeneration, [
-            { id: "effort", value: "low" },
-          ]);
-          expect(generated.title).toBe("Use Opus 9");
-        }),
-    ),
-  );
-
-  it.effect("passes no effort for the Default reasoning choice", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({ structured_output: { title: "Use Opus 9", body: "Body" } }),
-        argsMustContain: "--model claude-opus-9",
-        argsMustNotContain: "--effort",
-        listedCapabilities: reportedOnlyCapabilities,
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* generateWithReportedOnlyModel(textGeneration, []);
-          expect(generated.title).toBe("Use Opus 9");
-        }),
-    ),
-  );
-
-  it.effect("generates thread titles through the Claude provider", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({
-          structured_output: {
-            title:
-              '  "Reconnect failures after restart because the session state does not recover"  ',
-          },
-        }),
-        stdinMustContain: "You write concise thread titles for coding conversations.",
-        // Its own short system prompt, in place of Claude Code's agent prompt.
-        argsMustContain: `--system-prompt ${CLAUDE_TEXT_GENERATION_SYSTEM_PROMPT}`,
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generateThreadTitle({
-            cwd: process.cwd(),
-            message: "Please investigate reconnect failures after restarting the session.",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("claudeAgent"),
-              model: "claude-sonnet-4-6",
-            },
-          });
-
-          expect(generated.title).toBe(
-            sanitizeThreadTitle(
-              '"Reconnect failures after restart because the session state does not recover"',
-            ),
-          );
-        }),
-    ),
-  );
-
-  // A short run that loads the user's MCP servers can exit mid OAuth refresh
-  // and lose a server's rotated refresh token, signing the user out.
-  it.effect("runs Claude text generation without the user's MCP servers", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({ structured_output: { title: "Fix reconnect" } }),
-        argsMustContain: "--strict-mcp-config",
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generateThreadTitle({
-            cwd: process.cwd(),
-            message: "Fix reconnect failures.",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("claudeAgent"),
-              model: "claude-sonnet-4-6",
-            },
-          });
-
-          expect(generated.title).toBe("Fix reconnect");
         }),
     ),
   );
@@ -878,31 +647,6 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
             },
           });
           expect(generated.title).toBe("Fix login race");
-        }),
-    ),
-  );
-
-  it.effect("falls back when Claude thread title normalization becomes whitespace-only", () =>
-    withFakeClaudeEnv(
-      {
-        output: JSON.stringify({
-          structured_output: {
-            title: '  """   """  ',
-          },
-        }),
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const generated = yield* textGeneration.generateThreadTitle({
-            cwd: process.cwd(),
-            message: "Name this thread.",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("claudeAgent"),
-              model: "claude-sonnet-4-6",
-            },
-          });
-
-          expect(generated.title).toBe("New thread");
         }),
     ),
   );

@@ -1657,7 +1657,7 @@ describe("VcsStatusBroadcaster", () => {
 
         const fakeFs = FileSystem.makeNoop({
           ...realFs,
-          watch: (targetPath, options) => {
+          watch: (targetPath) => {
             if (targetPath.toLowerCase() === expectedRemoteWatchDir.toLowerCase()) {
               return Stream.unwrap(
                 Deferred.succeed(watchAttached, undefined).pipe(
@@ -1666,7 +1666,9 @@ describe("VcsStatusBroadcaster", () => {
                 ),
               );
             }
-            return realFs.watch(targetPath, options);
+            // Keep non-remote watch streams quiet so delayed macOS FSEvents from
+            // setting up .git/HEAD before watch registration cannot race TestClock.
+            return Stream.never;
           },
         });
 
@@ -1943,7 +1945,7 @@ describe("VcsStatusBroadcaster", () => {
 
         const fakeFs = FileSystem.makeNoop({
           ...realFs,
-          watch: (targetPath, options) => {
+          watch: (targetPath) => {
             if (targetPath.toLowerCase() === expectedRemoteWatchDir.toLowerCase()) {
               return Stream.unwrap(
                 Deferred.succeed(watchAttached, undefined).pipe(
@@ -1952,7 +1954,9 @@ describe("VcsStatusBroadcaster", () => {
                 ),
               );
             }
-            return realFs.watch(targetPath, options);
+            // Keep non-remote watch streams quiet so delayed macOS FSEvents from
+            // setting up .git/HEAD before watch registration cannot race TestClock.
+            return Stream.never;
           },
         });
 

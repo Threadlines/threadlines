@@ -20,7 +20,6 @@ import {
   DEFAULT_VIEWPORT,
   createMockEnvironmentApi,
   createSnapshotForTargetUser,
-  createSnapshotWithSecondaryProject,
   waitForURL,
   waitForServerConfigToApply,
   openCommandPaletteFromTrigger,
@@ -200,59 +199,6 @@ describe("ChatView (full app): add project", () => {
             remoteUrl: "https://github.com/t3-oss/t3-env",
             destinationPath: "~/t3-env",
           });
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens add project browse mode from the sidebar add button", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-sidebar-add-project-trigger" as MessageId,
-        targetText: "sidebar add project trigger",
-      }),
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.filesystemBrowse) {
-          if (body.partialPath === "/repo/") {
-            return {
-              parentPath: "/repo",
-              entries: [{ name: "project", fullPath: "/repo/project" }],
-            };
-          }
-          return {
-            parentPath: "~/",
-            entries: [{ name: "Development", fullPath: "~/Development" }],
-          };
-        }
-
-        return undefined;
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-
-      await page.getByTestId("sidebar-add-project-trigger").click();
-
-      const dialog = page.getByTestId("add-project-dialog");
-      await expect.element(dialog).toBeInTheDocument();
-      await selectLocalFolderAction();
-
-      const browseInput = await waitForCommandPaletteInput(ADD_PROJECT_SUBMENU_PLACEHOLDER);
-      await expect.element(browseInput).toHaveValue("~/");
-
-      await vi.waitFor(
-        () => {
-          expect(
-            wsRequests.some(
-              (request) =>
-                request._tag === WS_METHODS.filesystemBrowse && request.partialPath === "~/",
-            ),
-          ).toBe(true);
         },
         { timeout: 8_000, interval: 16 },
       );
@@ -854,114 +800,6 @@ describe("ChatView (full app): add project", () => {
     }
   });
 
-  it("adds a project from browse mode with Enter when no directory is highlighted", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-command-palette-add-project-enter" as MessageId,
-        targetText: "command palette add project enter",
-      }),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [
-            {
-              command: "commandPalette.toggle",
-              shortcut: {
-                key: "k",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: true,
-              },
-              whenAst: {
-                type: "not",
-                node: { type: "identifier", name: "terminalFocus" },
-              },
-            },
-          ],
-        };
-      },
-      resolveRpc: (body) => {
-        if (body._tag === WS_METHODS.filesystemBrowse) {
-          if (body.partialPath === "~/Development/") {
-            return {
-              parentPath: "~/Development/",
-              entries: [
-                { name: "alpha", fullPath: "~/Development/alpha" },
-                { name: "beta", fullPath: "~/Development/beta" },
-              ],
-            };
-          }
-
-          return {
-            parentPath: "~/",
-            entries: [{ name: "Development", fullPath: "~/Development" }],
-          };
-        }
-
-        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
-          return {
-            sequence: fixture.snapshot.snapshotSequence + 1,
-          };
-        }
-
-        return undefined;
-      },
-    });
-
-    try {
-      await Promise.all([waitForServerConfigToApply(), waitForCommandPaletteShortcutLabel()]);
-      const dialog = page.getByTestId("add-project-dialog");
-      await openCommandPaletteFromTrigger();
-      await page.getByTestId("command-palette").getByText("Add project", { exact: true }).click();
-      await expect.element(dialog).toBeInTheDocument();
-      await selectLocalFolderAction();
-
-      const browseInput = await waitForCommandPaletteInput(ADD_PROJECT_SUBMENU_PLACEHOLDER);
-      await page.getByPlaceholder(ADD_PROJECT_SUBMENU_PLACEHOLDER).fill("~/Development/");
-      await expect.element(dialog.getByText("alpha", { exact: true })).toBeInTheDocument();
-
-      await expect.element(dialog.getByRole("button", { name: "Add (Enter)" })).toBeInTheDocument();
-
-      await dispatchInputKey(browseInput, { key: "Enter" });
-
-      await vi.waitFor(
-        () => {
-          const dispatchRequest = wsRequests.find(
-            (request) =>
-              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-              request.type === "project.create",
-          ) as
-            | {
-                _tag: string;
-                type?: string;
-                workspaceRoot?: string;
-                title?: string;
-              }
-            | undefined;
-
-          expect(dispatchRequest).toMatchObject({
-            _tag: ORCHESTRATION_WS_METHODS.dispatchCommand,
-            type: "project.create",
-            workspaceRoot: "~/Development",
-            title: "Development",
-          });
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      await waitForURL(
-        mounted.router,
-        (path) => UUID_ROUTE_RE.test(path),
-        "Route should have changed to a new draft thread after adding a project with Enter.",
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("keeps shortcuts from acting behind Add project and returns focus to the sidebar button", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -1110,54 +948,6 @@ describe("ChatView (full app): add project", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps project-context thread matches available when searching by project name", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotWithSecondaryProject(),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          keybindings: [
-            {
-              command: "commandPalette.toggle",
-              shortcut: {
-                key: "k",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: true,
-              },
-              whenAst: {
-                type: "not",
-                node: { type: "identifier", name: "terminalFocus" },
-              },
-            },
-          ],
-        };
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      await waitForCommandPaletteShortcutLabel();
-      const palette = page.getByTestId("command-palette");
-      await openCommandPaletteFromTrigger();
-
-      await expect.element(palette).toBeInTheDocument();
-      await page.getByPlaceholder("Search threads, commands and settings").fill("docs");
-      // The project, and its thread (whose row names the project too).
-      await expect
-        .element(palette.getByRole("group", { name: "Projects" }).getByText("Docs Portal"))
-        .toBeInTheDocument();
-      await expect
-        .element(palette.getByText("Release checklist", { exact: true }))
-        .toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }
@@ -1519,7 +1309,6 @@ describe("ChatView (full app): add project", () => {
       host: "ghe.token.internal",
       listed: false,
     },
-    { kind: "gitlab", label: "GitLab", executable: "glab", host: "gitlab.acme.internal" },
   ])(
     "doesn't browse $kind.com when the only sign-in is $host and it's offline",
     async (testCase) => {

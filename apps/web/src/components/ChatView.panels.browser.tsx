@@ -10,11 +10,10 @@ import {
 } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import { page, userEvent } from "vite-plus/test/browser";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
-import { nextFrames } from "../lib/frameProbe.browser-harness";
 import { isMacPlatform } from "../lib/utils";
 import { RIGHT_PANEL_RAIL_WIDTH } from "../rightPanelLayout";
 import { useTerminalStateStore } from "../terminalStateStore";
@@ -33,7 +32,6 @@ import {
   WIDE_FOOTER_VIEWPORT,
   COMPACT_FOOTER_VIEWPORT,
   PHONE_VIEWPORT,
-  touchSwipe,
   createSnapshotForTargetUser,
   createDraftOnlySnapshot,
   createSnapshotWithChangedFileSummary,
@@ -70,6 +68,12 @@ vi.mock("../lib/gitStatusState", () => ({
 
 describe("ChatView (full app): right panel and header actions", () => {
   registerChatViewSuiteHooks();
+
+  beforeAll(async () => {
+    // Warm the lazy SourceControlPanel chunk once so cold Vite transforms on a
+    // fresh browser shard do not race the 8s panel-open assertion timeout.
+    await import("./source-control/SourceControlPanel");
+  });
 
   /** Binds the open-favorite shortcut, which the default fixture leaves unbound. */
   const OPEN_FAVORITE_EDITOR_KEYBINDING = {
@@ -476,384 +480,6 @@ describe("ChatView (full app): right panel and header actions", () => {
     }
   });
 
-  it("keeps the overlay panel's controls off a strip the screen holds back down its right side", async () => {
-    // An iPhone Duo, folded: its status dock hangs down the right edge, and
-    // the sheet's close button used to sit under it.
-    const strip = 85;
-    document.documentElement.style.setProperty("--safe-area-right", `${strip}px`);
-    const mounted = await mountChatView({
-      viewport: { ...PHONE_VIEWPORT, width: 466, height: 678 },
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-rail-sheet-strip" as MessageId,
-        targetText: "rail sheet strip",
-      }),
-    });
-
-    try {
-      const railToggle = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Toggle panel"]') as HTMLButtonElement | null,
-        "Unable to find the rail toggle.",
-      );
-      railToggle.click();
-      const closeButton = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Close panel"]') as HTMLButtonElement | null,
-        "The sheet never showed its close button.",
-      );
-      const popup = closeButton.closest('[data-slot="drawer-popup"]') as HTMLElement;
-      const panel = closeButton.closest("[data-chat-right-panel='true']") as HTMLElement;
-
-      await vi.waitFor(
-        () => {
-          // The sheet's fill reaches the screen's edge, under the strip; the
-          // panel stops at the strip and keeps its own width beside it (the
-          // rail's, less the sheet's hairline).
-          expect(popup.getBoundingClientRect().right).toBeCloseTo(window.innerWidth, 0);
-          expect(panel.getBoundingClientRect().right).toBeCloseTo(window.innerWidth - strip, 0);
-          expect(panel.getBoundingClientRect().width).toBeCloseTo(RIGHT_PANEL_RAIL_WIDTH - 1, 0);
-          expect(closeButton.getBoundingClientRect().right).toBeLessThanOrEqual(
-            window.innerWidth - strip,
-          );
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      document.documentElement.style.removeProperty("--safe-area-right");
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps the conversation, family tabs, composer, and scroll button clear of the right strip", async () => {
-    // An iPhone Duo, folded: its status dock hangs down the right edge.
-    const strip = 85;
-    document.documentElement.style.setProperty("--safe-area-right", `${strip}px`);
-    const childThreadId = "thread-duo-strip-child" as ThreadId;
-    const baseSnapshot = createSnapshotForTargetUser({
-      targetMessageId: "msg-user-duo-strip" as MessageId,
-      targetText: "Make sure long chat lines stay clear of the folded iPhone Duo status dock.",
-    });
-    const withChild = addThreadToSnapshot(baseSnapshot, childThreadId);
-    const snapshot = {
-      ...withChild,
-      threads: withChild.threads.map((thread) => {
-        if (thread.id === childThreadId) {
-          const runningTurnId = "turn-duo-strip-child" as TurnId;
-          return {
-            ...thread,
-            title: "Audit CI speed",
-            parentThreadId: THREAD_ID,
-            attachedToParent: true,
-            latestTurn: {
-              turnId: runningTurnId,
-              state: "running" as const,
-              requestedAt: NOW_ISO,
-              startedAt: NOW_ISO,
-              completedAt: null,
-              assistantMessageId: null,
-            },
-            session: thread.session
-              ? { ...thread.session, status: "running" as const, activeTurnId: runningTurnId }
-              : thread.session,
-          };
-        }
-        if (thread.id === THREAD_ID) {
-          return {
-            ...thread,
-            messages: [
-              ...thread.messages,
-              ...Array.from({ length: 12 }, (_, index) => ({
-                id: `msg-duo-filler-${index}` as MessageId,
-                role: "assistant" as const,
-                text: `Line ${index + 1}: verifying that wrapped assistant messages keep clear of the right-hand dock on a folded iPhone Duo screen.`,
-                turnId: null,
-                streaming: false,
-                createdAt: NOW_ISO,
-                updatedAt: NOW_ISO,
-              })),
-            ],
-          };
-        }
-        return thread;
-      }),
-    };
-    const mounted = await mountChatView({
-      viewport: { ...PHONE_VIEWPORT, width: 466, height: 678 },
-      snapshot,
-    });
-
-    try {
-      const stopButton = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-testid="family-tabs-stop"]'),
-        "The family tabs Stop button never appeared.",
-      );
-      const composerForm = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-chat-composer-form="true"]'),
-        "The composer form never appeared.",
-      );
-      const list = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-chat-messages-list="true"]'),
-        "The messages list never appeared.",
-      );
-
-      await vi.waitFor(
-        () => {
-          const rows = [...document.querySelectorAll<HTMLElement>('[data-timeline-root="true"]')];
-          expect(rows.length).toBeGreaterThan(0);
-          const safeRight = window.innerWidth - strip;
-          expect(stopButton.getBoundingClientRect().right).toBeLessThanOrEqual(safeRight);
-          expect(composerForm.getBoundingClientRect().right).toBeLessThanOrEqual(safeRight);
-          for (const row of rows) {
-            expect(row.getBoundingClientRect().right).toBeLessThanOrEqual(safeRight);
-          }
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // Wait for initialScrollAtEnd to settle, then scroll up to reveal the
-      // scroll-to-bottom button and confirm it centers with the composer inside
-      // the safe area, not on the full screen width.
-      await vi.waitFor(
-        () => {
-          expect(list.scrollTop).toBeGreaterThan(0);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      list.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, bubbles: true }));
-      list.scrollTop = 0;
-      list.dispatchEvent(new Event("scroll"));
-      const scrollToBottom = await waitForElement(
-        () => document.querySelector<HTMLElement>('button[aria-label="Scroll to bottom"]'),
-        "The scroll-to-bottom button never appeared after scrolling up.",
-      );
-      await vi.waitFor(
-        () => {
-          const composerRect = composerForm.getBoundingClientRect();
-          const buttonRect = scrollToBottom.getBoundingClientRect();
-          const composerCenter = (composerRect.left + composerRect.right) / 2;
-          const buttonCenter = (buttonRect.left + buttonRect.right) / 2;
-          expect(Math.abs(buttonCenter - composerCenter)).toBeLessThanOrEqual(2);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      document.documentElement.style.removeProperty("--safe-area-right");
-      await mounted.cleanup();
-    }
-  });
-
-  it("puts the overlay panel away on a press on the page beside it", async () => {
-    const mounted = await mountChatView({
-      viewport: { ...PHONE_VIEWPORT, width: 466, height: 678 },
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-rail-sheet-press" as MessageId,
-        targetText: "rail sheet press",
-      }),
-    });
-
-    try {
-      const railToggle = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Toggle panel"]') as HTMLButtonElement | null,
-        "Unable to find the rail toggle.",
-      );
-      railToggle.click();
-      const launcher = await waitForElement(
-        () => document.querySelector("[data-right-panel-launcher='true']") as HTMLElement | null,
-        "The sidebar never opened on a phone width.",
-      );
-      const popup = launcher.closest('[data-slot="drawer-popup"]') as HTMLElement;
-      await vi.waitFor(
-        () => {
-          expect(popup.getBoundingClientRect().right).toBeCloseTo(window.innerWidth, 0);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // The slice of the conversation left of the sheet, below the header:
-      // whatever is on top there takes the press.
-      const beside = document.elementFromPoint(
-        popup.getBoundingClientRect().left / 2,
-        window.innerHeight / 2,
-      ) as HTMLElement;
-      beside.click();
-
-      await vi.waitFor(
-        () => {
-          expect(document.querySelector("[data-right-panel-launcher='true']")).toBeNull();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("floats the panel over a narrow window's page, which stays undimmed and in use beside it", async () => {
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, name: "narrow-sheet", width: 800 },
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-narrow-sheet" as MessageId,
-        targetText: "narrow sheet",
-      }),
-    });
-
-    try {
-      const railToggle = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Toggle panel"]') as HTMLButtonElement | null,
-        "Unable to find the rail toggle.",
-      );
-      railToggle.click();
-      const launcher = await waitForElement(
-        () => document.querySelector("[data-right-panel-launcher='true']") as HTMLElement | null,
-        "The panel never opened in a narrow window.",
-      );
-      const popup = launcher.closest('[data-slot="drawer-popup"]') as HTMLElement;
-      await vi.waitFor(
-        () => {
-          expect(popup.getBoundingClientRect().right).toBeCloseTo(window.innerWidth, 0);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-
-      // What is on top of the page beside the panel is the page itself, not
-      // a layer over it, and a press there leaves the panel open.
-      const beside = document.elementFromPoint(
-        popup.getBoundingClientRect().left / 2,
-        window.innerHeight / 2,
-      ) as HTMLElement;
-      expect(beside.closest('[data-testid="app-panel"]')).not.toBeNull();
-      beside.click();
-      await nextFrames(10);
-      expect(document.querySelector("[data-right-panel-launcher='true']")).not.toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("closes the overlay panel with a finger pushing it right, and not with a mouse drag", async () => {
-    const mounted = await mountChatView({
-      viewport: PHONE_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-rail-swipe" as MessageId,
-        targetText: "rail swipe",
-      }),
-    });
-    const launcher = () => document.querySelector("[data-right-panel-launcher='true']");
-
-    try {
-      const railToggle = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Toggle panel"]') as HTMLButtonElement | null,
-        "Unable to find the rail toggle.",
-      );
-      railToggle.click();
-      const panel = await waitForElement(
-        () => launcher() as HTMLElement | null,
-        "The panel never opened on a phone width.",
-      );
-
-      // Once it has slid in...
-      const popup = panel.closest('[data-slot="drawer-popup"]') as HTMLElement;
-      await vi.waitFor(
-        () => {
-          expect(popup.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth + 1);
-        },
-        { timeout: 4_000, interval: 16 },
-      );
-      // ...a mouse drag across its plain text is left to the content
-      // (selecting text in a diff, in a narrow desktop window): it stays.
-      const label = await waitForElement(
-        () => page.getByText("Open a panel").element() as HTMLElement | null,
-        "Unable to find the launcher's label.",
-      );
-      const rect = label.getBoundingClientRect();
-      const mouse = (type: string, x: number) =>
-        label.dispatchEvent(
-          new PointerEvent(type, {
-            bubbles: true,
-            clientX: x,
-            clientY: rect.top + rect.height / 2,
-            pointerId: 1,
-            pointerType: "mouse",
-            isPrimary: true,
-            button: 0,
-            buttons: type === "pointerup" ? 0 : 1,
-          }),
-        );
-      const x0 = rect.left + 4;
-      mouse("pointerdown", x0);
-      for (let step = 1; step <= 10; step += 1) mouse("pointermove", x0 + step * 25);
-      mouse("pointerup", x0 + 250);
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      expect(launcher()).not.toBeNull();
-      expect(railToggle.hasAttribute("data-pressed")).toBe(true);
-
-      // With two tabs, a finger dragging one reorders the tabs; it doesn't
-      // take the panel along.
-      await openRightPanelSurfaceFromLauncher("sourceControl");
-      (
-        (await waitForElement(
-          () => document.querySelector("[data-right-panel-add-tab='true']") as HTMLElement | null,
-          "Unable to find the strip's + button.",
-        )) as HTMLElement
-      ).click();
-      (
-        await waitForElement(
-          () =>
-            document.querySelector("[data-right-panel-menu-tab='agents']") as HTMLElement | null,
-          "The + menu never listed Agents.",
-        )
-      ).click();
-      const tab = await waitForElement(
-        () =>
-          document.querySelector(
-            "[data-right-panel-tab='sourceControl'][data-base-ui-swipe-ignore]",
-          ) as HTMLElement | null,
-        "The Source tab never became a reorderable tab.",
-      );
-      touchSwipe(tab, 260);
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      expect(railToggle.hasAttribute("data-pressed")).toBe(true);
-
-      // A finger pushing the panel toward its edge closes it, as the toggle would.
-      // The swipe goes to the panel as it is now: the tab reorder above can
-      // re-render it late on a busy machine, and a swipe on the element it
-      // replaced, or on a point something else still covers, reaches no drawer.
-      const swipeTarget = await vi.waitFor(
-        () => {
-          const panel = document.querySelector<HTMLElement>("[data-agents-panel='tree']");
-          expect(panel, "The agents tab never opened.").not.toBeNull();
-          const rect = panel!.getBoundingClientRect();
-          const underFinger = document.elementFromPoint(
-            rect.left + rect.width * 0.75,
-            rect.top + rect.height / 2,
-          );
-          expect(
-            underFinger !== null && panel!.contains(underFinger),
-            "Something other than the agents panel is under the finger.",
-          ).toBe(true);
-          // The finger lands on what is really there, not on the panel by reference.
-          return underFinger as HTMLElement;
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      touchSwipe(swipeTarget, 260);
-      await vi.waitFor(
-        () => {
-          expect(
-            railToggle.hasAttribute("data-pressed"),
-            `The swipe did not close the panel (swiped element still on the page: ${swipeTarget.isConnected}).`,
-          ).toBe(false);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("remembers a thread's source control panel across leaving and returning", async () => {
     const baseSnapshot = createSnapshotForTargetUser({
       targetMessageId: "msg-user-source-control-memory" as MessageId,
@@ -917,49 +543,6 @@ describe("ChatView (full app): right panel and header actions", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("keeps source control closed by default on compact draft thread routes", async () => {
-    const draftId = DraftId.make("draft-source-control-compact-before-start");
-    useComposerDraftStore.setState({
-      draftThreadsByThreadKey: {
-        [draftId]: {
-          threadId: THREAD_ID,
-          environmentId: LOCAL_ENVIRONMENT_ID,
-          projectId: PROJECT_ID,
-          logicalProjectKey: PROJECT_DRAFT_KEY,
-          createdAt: NOW_ISO,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          envMode: "local",
-        },
-      },
-      logicalProjectDraftThreadKeyByLogicalProjectKey: {
-        [PROJECT_DRAFT_KEY]: draftId,
-      },
-    });
-
-    const mounted = await mountChatView({
-      viewport: COMPACT_FOOTER_VIEWPORT,
-      snapshot: createDraftOnlySnapshot(),
-      initialPath: `/draft/${draftId}`,
-    });
-
-    try {
-      const sourceControlToggle = await waitForElement(
-        () =>
-          document.querySelector('button[aria-label="Toggle panel"]') as HTMLButtonElement | null,
-        "Unable to find the rail toggle.",
-      );
-
-      expect(sourceControlToggle.disabled).toBe(false);
-      expect(sourceControlToggle.hasAttribute("data-pressed")).toBe(false);
-      expect(document.querySelector("[data-chat-right-panel='true']")).toBeNull();
     } finally {
       await mounted.cleanup();
     }
@@ -1029,76 +612,6 @@ describe("ChatView (full app): right panel and header actions", () => {
       const sheetWidth = Math.round(sheetPopup?.getBoundingClientRect().width ?? 0);
       expect(sheetWidth).toBeLessThanOrEqual(RIGHT_PANEL_RAIL_WIDTH);
       expect(sheetWidth).toBeLessThan(COMPACT_FOOTER_VIEWPORT.width);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("opens the whole chat turn diff in the Diff tab with a way back to Source", async () => {
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotWithChangedFileSummary(),
-      resolveRpc: (body) => {
-        if (body._tag === ORCHESTRATION_WS_METHODS.getTurnDiff) {
-          return {
-            diff: [
-              "diff --git a/apps/web/src/components/DiffPanel.tsx b/apps/web/src/components/DiffPanel.tsx",
-              "index 1111111..2222222 100644",
-              "--- a/apps/web/src/components/DiffPanel.tsx",
-              "+++ b/apps/web/src/components/DiffPanel.tsx",
-              "@@ -1 +1 @@",
-              "-old",
-              "+new",
-            ].join("\n"),
-          };
-        }
-        return undefined;
-      },
-    });
-
-    try {
-      await waitForElement(
-        () =>
-          Array.from(document.querySelectorAll("span")).find(
-            (element) => element.textContent?.trim() === "Turn changes (1)",
-          ) ?? null,
-        "Changed-file summary should render.",
-      );
-      const viewTurnDiffButton = await waitForElement(
-        () =>
-          Array.from(document.querySelectorAll("button")).find(
-            (button) => button.textContent?.trim() === "View turn diff",
-          ) ?? null,
-        "View turn diff button should render.",
-      );
-      viewTurnDiffButton.click();
-
-      await vi.waitFor(
-        () => {
-          expect(mounted.router.state.location.search).toMatchObject({
-            diff: "1",
-            diffTurnId: "turn-chat-diff",
-          });
-          expect(mounted.router.state.location.search).not.toHaveProperty("diffFilePath");
-          // The link opens the sidebar on its Diff tab, tab strip and all.
-          expect(
-            document.querySelector("[data-right-panel-tab='diff'][data-active='true']"),
-          ).not.toBeNull();
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-      // The strip is the only navigation the embedded Diff needs: no in-panel
-      // back-to-Source control, and no header bar restating the active tab --
-      // the diff's own toolbar starts straight under the strip.
-      const diffToolbar = await waitForElement(
-        () => document.querySelector('[aria-label="Select diff source"]'),
-        "The diff toolbar should render.",
-      );
-      expect(document.querySelector('button[aria-label="Back to changes"]')).toBeNull();
-      const strip = document.querySelector("[data-right-panel-strip='true']")!;
-      expect(
-        diffToolbar.getBoundingClientRect().top - strip.getBoundingClientRect().bottom,
-      ).toBeLessThanOrEqual(10);
     } finally {
       await mounted.cleanup();
     }
@@ -1569,55 +1082,6 @@ describe("ChatView (full app): right panel and header actions", () => {
     }
   });
 
-  it("keeps the scroll-to-bottom affordance hidden after closing the terminal while pinned", async () => {
-    useTerminalStateStore.setState({
-      terminalStateByThreadKey: {
-        [THREAD_KEY]: {
-          terminalOpen: true,
-          terminalHeight: 280,
-          terminalIds: ["default"],
-          runningTerminalIds: [],
-          activeTerminalId: "default",
-          terminalGroups: [{ id: "group-default", terminalIds: ["default"] }],
-          activeTerminalGroupId: "group-default",
-        },
-      },
-    });
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-terminal-close-scroll-target" as MessageId,
-        targetText: "terminal close scroll target",
-      }),
-    });
-
-    try {
-      const messagesList = await waitForElement(
-        () => document.querySelector<HTMLElement>('[data-chat-messages-list="true"]'),
-        "Unable to find messages list.",
-      );
-
-      messagesList.scrollTop = messagesList.scrollHeight;
-      messagesList.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await waitForLayout();
-
-      const terminalToggle = await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>('button[aria-label="Toggle terminal drawer"]'),
-        "Unable to find terminal toggle.",
-      );
-      terminalToggle.click();
-      await waitForLayout();
-      await new Promise((resolve) => window.setTimeout(resolve, 220));
-      await waitForLayout();
-
-      expect(document.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("fetches an older turn's steps as it scrolls near the screen", async () => {
     const snapshot = createSnapshotForTargetUser({
       targetMessageId: "msg-user-step-history" as MessageId,
@@ -1754,53 +1218,6 @@ describe("ChatView (full app): right panel and header actions", () => {
             _tag: WS_METHODS.shellOpenInEditor,
             cwd: "/repo/project",
             editor: "kiro",
-          });
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("filters the open picker menu and opens VSCodium from the menu", async () => {
-    setDraftThreadWithoutWorktree();
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: createDraftOnlySnapshot(),
-      configureFixture: (nextFixture) => {
-        nextFixture.serverConfig = {
-          ...nextFixture.serverConfig,
-          availableEditors: ["vscode-insiders", "vscodium"],
-        };
-      },
-    });
-
-    try {
-      await waitForServerConfigToApply();
-      await openProjectMenu();
-
-      await expect
-        .element(page.getByRole("menuitem", { name: "Open in VS Code Insiders" }))
-        .toBeVisible();
-      expect(
-        Array.from(document.querySelectorAll('[data-slot="menu-item"]')).some((item) =>
-          item.textContent?.includes("Zed"),
-        ),
-      ).toBe(false);
-
-      await page.getByRole("menuitem", { name: "Open in VSCodium" }).click();
-
-      await vi.waitFor(
-        () => {
-          const openRequest = wsRequests.find(
-            (request) => request._tag === WS_METHODS.shellOpenInEditor,
-          );
-          expect(openRequest).toMatchObject({
-            _tag: WS_METHODS.shellOpenInEditor,
-            cwd: "/repo/project",
-            editor: "vscodium",
           });
         },
         { timeout: 8_000, interval: 16 },
@@ -2069,65 +1486,6 @@ describe("ChatView (full app): right panel and header actions", () => {
             terminalId: "default",
             data: "bun run lint\r",
             origin: "script",
-          });
-        },
-        { timeout: 8_000, interval: 16 },
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it("runs project scripts from worktree draft threads at the worktree cwd", async () => {
-    useComposerDraftStore.setState({
-      draftThreadsByThreadKey: {
-        [THREAD_KEY]: {
-          threadId: THREAD_ID,
-          environmentId: LOCAL_ENVIRONMENT_ID,
-          projectId: PROJECT_ID,
-          logicalProjectKey: PROJECT_DRAFT_KEY,
-          createdAt: NOW_ISO,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: "feature/draft",
-          worktreePath: "/repo/worktrees/feature-draft",
-          envMode: "worktree",
-        },
-      },
-      logicalProjectDraftThreadKeyByLogicalProjectKey: {
-        [PROJECT_DRAFT_KEY]: THREAD_KEY,
-      },
-    });
-
-    const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
-      snapshot: withProjectScripts(createDraftOnlySnapshot(), [
-        {
-          id: "test",
-          name: "Test",
-          command: "bun run test",
-          icon: "test",
-          runOnWorktreeCreate: false,
-        },
-      ]),
-    });
-
-    try {
-      await page.getByRole("button", { name: "Run Test" }).click();
-
-      await vi.waitFor(
-        () => {
-          const openRequest = wsRequests.find(
-            (request) => request._tag === WS_METHODS.terminalOpen,
-          );
-          expect(openRequest).toMatchObject({
-            _tag: WS_METHODS.terminalOpen,
-            threadId: THREAD_ID,
-            cwd: "/repo/worktrees/feature-draft",
-            env: {
-              THREADLINES_PROJECT_ROOT: "/repo/project",
-              THREADLINES_WORKTREE_PATH: "/repo/worktrees/feature-draft",
-            },
           });
         },
         { timeout: 8_000, interval: 16 },

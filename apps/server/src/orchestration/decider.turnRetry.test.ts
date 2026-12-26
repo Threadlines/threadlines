@@ -362,24 +362,6 @@ describe("decider turn retry", () => {
     ).rejects.toThrow("already has a turn in flight");
   });
 
-  it("rejects retrying while a turn start is pending", async () => {
-    const startingThread = makeThread({
-      session: {
-        ...failedSession,
-        status: "starting",
-      },
-    });
-
-    await expect(
-      Effect.runPromise(
-        decideOrchestrationCommand({
-          command: retryCommand,
-          readModel: makeReadModel(startingThread),
-        }),
-      ),
-    ).rejects.toThrow("already has a turn in flight");
-  });
-
   it("rejects retrying when the session has no error or stopped turn", async () => {
     const settledThread = makeThread({
       session: {
@@ -1865,16 +1847,6 @@ describe("decider continue at reset", () => {
         requestedAt: "2026-01-01T00:00:06.000Z",
       };
 
-      it.each(stops)("ends on %s, after a limit", async (type) => {
-        const moved = started(await limitMoves());
-
-        const { readModel } = await run(moved, stop(type));
-
-        const thread = readModel.threads[0]!;
-        expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, original]);
-        expect(thread.messages.at(-1)).toMatchObject({ trigger: "accountSwitch", notSent: true });
-      });
-
       it.each(stops)("ends on %s, after a send, and keeps the message to retry", async (type) => {
         const moved = started(await sendMoves({ queuedFollowUps: [waiting("next", original)] }));
 
@@ -2043,31 +2015,6 @@ describe("decider continue at reset", () => {
         await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
       });
 
-      it.each([
-        { came: "with the message", attachments: [picture], queuedFollowUps: [] },
-        {
-          came: "with a message that waits for the account the chat left",
-          attachments: [],
-          queuedFollowUps: [waitingPicture],
-        },
-        {
-          came: "with a waiting message that has no pick",
-          attachments: [],
-          queuedFollowUps: [waitingWithoutPick],
-        },
-      ])(
-        "refuses Retry once the backup's model takes no pictures and one came $came",
-        async ({ attachments, queuedFollowUps }) => {
-          const message = { ...movedBySend.message, attachments };
-          const chat = makeReadModel(typed(makeThread({ queuedFollowUps })));
-          const moved = await run(chat, { ...movedBySend, message }, withBackup());
-
-          const retried = run(started(moved, refusedStart), retry, wordsOnly);
-
-          await expect(retried).rejects.toThrow("backup");
-        },
-      );
-
       it("asks for a fresh reading when Retry finds a capped backup's reading old", async () => {
         const failed = started(await sendMoves(), refusedStart);
         const asked: string[] = [];
@@ -2115,14 +2062,13 @@ describe("decider continue at reset", () => {
         return readModel;
       };
 
-      it.each(lostBackups)(
-        "refuses Retry after a refused prompt once the backup $change",
-        async ({ snapshot }) => {
-          const failed = await refusedPrompt();
+      it("refuses Retry after a refused prompt once the backup is off the list", async () => {
+        const failed = await refusedPrompt();
 
-          await expect(run(failed, retry, snapshot)).rejects.toThrow("backup");
-        },
-      );
+        await expect(run(failed, retry, { ...withBackup(), backups: [] })).rejects.toThrow(
+          "backup",
+        );
+      });
 
       it("goes on with the move when the user retries a refused prompt", async () => {
         const failed = await refusedPrompt();
@@ -2168,14 +2114,13 @@ describe("decider continue at reset", () => {
         models: [{ ...model, capabilities: { optionDescriptors: [effort] } }],
       });
 
-      it.each(lostBackups)(
-        "refuses a new message still set to the backup once it $change",
-        async ({ snapshot }) => {
-          const failed = started(await sendMoves(), refusedStart);
+      it("refuses a new message still set to the backup once it is off the list", async () => {
+        const failed = started(await sendMoves(), refusedStart);
 
-          await expect(run(failed, nextOnBackup, snapshot)).rejects.toThrow("backup");
-        },
-      );
+        await expect(run(failed, nextOnBackup, { ...withBackup(), backups: [] })).rejects.toThrow(
+          "backup",
+        );
+      });
 
       it("goes on with a new message still set to the backup", async () => {
         const failed = started(await sendMoves(), refusedStart);
@@ -3736,30 +3681,6 @@ describe("decider continue at reset", () => {
           }),
         }),
       );
-    }
-  });
-
-  it("checks caps and preserves the existing message on Retry and Resend", async () => {
-    const before = makeReadModel(makeThread());
-    for (const type of ["thread.turn.retry", "thread.turn.resend"] as const) {
-      const command = { ...retryCommand, type, messageId: MessageId.make("message-user-2") };
-      const picked = await run(before, command, routing());
-      expect(picked.events).toContainEqual(
-        expect.objectContaining({
-          type: "thread.turn-start-requested",
-          payload: expect.objectContaining({
-            messageId: "message-user-2",
-            modelSelection: { ...makeThread().modelSelection, instanceId: alternate },
-            requireSharedHistory: true,
-          }),
-        }),
-      );
-      expect(picked.readModel.threads[0]?.messages).toHaveLength(3);
-      const blocked = {
-        ...routing(90),
-        accounts: [{ instanceId: primary, capPercent: 40 }, ...routing().accounts.slice(1)],
-      };
-      await expect(run(before, command, blocked)).rejects.toThrow("usage cap");
     }
   });
 

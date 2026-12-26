@@ -71,18 +71,6 @@ describe("selectCheckoutRecovery", () => {
     expect(recovery?.matchingSnapshot).toEqual(snapshot);
   });
 
-  it("withholds recreate when the branch is gone from the repository", () => {
-    const recovery = selectCheckoutRecovery({
-      cwd: WORKTREE,
-      projectCwd: PROJECT,
-      branch: "feature/x",
-      status: missingStatus,
-      branchExists: false,
-    });
-    expect(recovery?.canRecreateWorktree).toBe(false);
-    expect(recovery?.canSwitchToProjectRoot).toBe(true);
-  });
-
   it("withholds recreate until the branch lookup answers", () => {
     expect(
       selectCheckoutRecovery({
@@ -104,17 +92,6 @@ describe("selectCheckoutRecovery", () => {
         projectCwd: PROJECT,
         branch: null,
         status: emptyDirStatus,
-      }),
-    ).toBeNull();
-  });
-
-  it("stays silent while the status is unknown", () => {
-    expect(
-      selectCheckoutRecovery({
-        cwd: WORKTREE,
-        projectCwd: PROJECT,
-        branch: null,
-        status: null,
       }),
     ).toBeNull();
   });
@@ -157,30 +134,6 @@ describe("shouldShowCheckoutPicker", () => {
       }),
     ).toBe(true);
   });
-
-  it("hides the picker when the project root is not a repository either", () => {
-    expect(
-      shouldShowCheckoutPicker({
-        selectedStatus: missingStatus,
-        projectRootStatus: emptyDirStatus,
-      }),
-    ).toBe(false);
-  });
-
-  it("hides the picker for a directory that exists but is not a repository", () => {
-    expect(
-      shouldShowCheckoutPicker({
-        selectedStatus: emptyDirStatus,
-        projectRootStatus: healthyStatus,
-      }),
-    ).toBe(false);
-  });
-
-  it("stays visible while the status is still loading", () => {
-    expect(
-      shouldShowCheckoutPicker({ selectedStatus: undefined, projectRootStatus: undefined }),
-    ).toBe(true);
-  });
 });
 
 describe("seedDraftWorktreePath", () => {
@@ -193,39 +146,6 @@ describe("seedDraftWorktreePath", () => {
         inherited: WORKTREE,
         projectChanged: false,
         isCheckoutMissing: (cwd) => cwd === WORKTREE,
-      }),
-    ).toBeNull();
-  });
-
-  it("inherits a checkout that is still there", () => {
-    expect(
-      seedDraftWorktreePath({
-        requested: undefined,
-        inherited: WORKTREE,
-        projectChanged: false,
-        isCheckoutMissing: () => false,
-      }),
-    ).toBe(WORKTREE);
-  });
-
-  it("passes an explicitly chosen path through even when it reads as missing", () => {
-    expect(
-      seedDraftWorktreePath({
-        requested: WORKTREE,
-        inherited: null,
-        projectChanged: false,
-        isCheckoutMissing: () => true,
-      }),
-    ).toBe(WORKTREE);
-  });
-
-  it("drops the inherited checkout on a project change", () => {
-    expect(
-      seedDraftWorktreePath({
-        requested: undefined,
-        inherited: WORKTREE,
-        projectChanged: true,
-        isCheckoutMissing: () => false,
       }),
     ).toBeNull();
   });

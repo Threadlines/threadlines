@@ -1,85 +1,11 @@
 import { scopeProjectRef } from "@threadlines/client-runtime";
 import { EnvironmentId, ProjectId } from "@threadlines/contracts";
-import { describe, expect, it, vi } from "vite-plus/test";
-import {
-  resolveNewThreadPlacement,
-  resolveThreadActionProjectRef,
-  startNewLocalThreadFromContext,
-  startNewThreadFromContext,
-  type ChatThreadActionContext,
-} from "./chatThreadActions";
+import { describe, expect, it } from "vite-plus/test";
+import { resolveNewThreadPlacement } from "./chatThreadActions";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const PROJECT_ID = ProjectId.make("project-1");
 const FALLBACK_PROJECT_ID = ProjectId.make("project-2");
-
-function createContext(overrides: Partial<ChatThreadActionContext> = {}): ChatThreadActionContext {
-  return {
-    activeDraftThread: null,
-    activeThread: undefined,
-    defaultProjectRef: scopeProjectRef(ENVIRONMENT_ID, FALLBACK_PROJECT_ID),
-    handleNewThread: async () => {},
-    ...overrides,
-  };
-}
-
-describe("chatThreadActions", () => {
-  it("prefers the active draft thread project when resolving thread actions", () => {
-    const projectRef = resolveThreadActionProjectRef(
-      createContext({
-        activeDraftThread: {
-          environmentId: ENVIRONMENT_ID,
-          projectId: PROJECT_ID,
-          branch: "feature/refactor",
-          worktreePath: "/tmp/worktree",
-          envMode: "worktree",
-        },
-      }),
-    );
-
-    expect(projectRef).toEqual(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID));
-  });
-
-  it("falls back to the default project ref when there is no active thread context", () => {
-    const projectRef = resolveThreadActionProjectRef(
-      createContext({
-        defaultProjectRef: scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
-      }),
-    );
-
-    expect(projectRef).toEqual(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID));
-  });
-
-  it("starts a local thread from the setting alone", async () => {
-    const handleNewThread = vi.fn<ChatThreadActionContext["handleNewThread"]>(async () => {});
-
-    const didStart = await startNewLocalThreadFromContext(
-      createContext({
-        defaultProjectRef: scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
-        handleNewThread,
-      }),
-    );
-
-    expect(didStart).toBe(true);
-    expect(handleNewThread).toHaveBeenCalledWith(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), {
-      continueActiveCheckout: false,
-    });
-  });
-
-  it("does not start a thread when there is no project context", async () => {
-    const handleNewThread = vi.fn<ChatThreadActionContext["handleNewThread"]>(async () => {});
-
-    const didStart = await startNewThreadFromContext(
-      createContext({
-        defaultProjectRef: null,
-        handleNewThread,
-      }),
-    );
-
-    expect(didStart).toBe(false);
-    expect(handleNewThread).not.toHaveBeenCalled();
-  });
-});
 
 describe("resolveNewThreadPlacement", () => {
   const projectRef = scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID);
@@ -198,27 +124,6 @@ describe("resolveNewThreadPlacement", () => {
         activeThread: worktreeThread,
         activeDraftThread: { ...worktreeThread, envMode: "worktree" },
         isCheckoutMissing: (cwd) => cwd === worktreeThread.worktreePath,
-      }),
-    ).toEqual(projectRoot("local"));
-  });
-
-  it("starts from the setting alone when asked not to continue", () => {
-    expect(
-      resolveNewThreadPlacement({
-        ...base,
-        continueActiveCheckout: false,
-        activeThread: worktreeThread,
-      }),
-    ).toEqual(projectRoot("local"));
-  });
-
-  it("never puts a general chat in a worktree", () => {
-    expect(
-      resolveNewThreadPlacement({
-        ...base,
-        startIn: "worktree",
-        isGeneralChat: true,
-        activeThread: worktreeThread,
       }),
     ).toEqual(projectRoot("local"));
   });

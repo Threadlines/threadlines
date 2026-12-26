@@ -44,6 +44,32 @@ function compilerEnvironment(optional) {
   return env;
 }
 
+export function computeWindowsComputerUseSourceHash() {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(fileURLToPath(import.meta.url)));
+  for (const name of fs.readdirSync(sources).sort()) {
+    if (/\.(cpp|h|manifest)$/u.test(name))
+      hash.update(name).update(fs.readFileSync(path.join(sources, name)));
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+export function computeWindowsComputerUseCacheKey({ optional = false } = {}) {
+  if (process.platform !== "win32" || process.arch !== "x64") {
+    return null;
+  }
+  const env = compilerEnvironment(optional);
+  if (!env) return null;
+  const hash = crypto.createHash("sha256");
+  hash.update(`x64-${env.VCTOOLSVERSION}-${env.WINDOWSSDKVERSION}`);
+  hash.update(fs.readFileSync(fileURLToPath(import.meta.url)));
+  for (const name of fs.readdirSync(sources).sort()) {
+    if (/\.(cpp|h|manifest)$/u.test(name))
+      hash.update(name).update(fs.readFileSync(path.join(sources, name)));
+  }
+  return { env, sourceHash: computeWindowsComputerUseSourceHash(), digest: hash.digest("hex") };
+}
+
 export function buildWindowsComputerUseHelper({
   force = false,
   test = false,
@@ -53,21 +79,14 @@ export function buildWindowsComputerUseHelper({
     return { skipped: true, binaryPath: null };
   }
   fs.mkdirSync(out, { recursive: true });
-  const env = compilerEnvironment(optional && !test);
-  if (!env)
+  const key = computeWindowsComputerUseCacheKey({ optional: optional && !test });
+  if (!key)
     return {
       skipped: true,
       binaryPath: null,
       reason: "Install Visual Studio C++ x64 build tools to enable Windows inspection.",
     };
-  const hash = crypto.createHash("sha256");
-  hash.update(`x64-${env.VCTOOLSVERSION}-${env.WINDOWSSDKVERSION}`);
-  hash.update(fs.readFileSync(fileURLToPath(import.meta.url)));
-  for (const name of fs.readdirSync(sources).sort()) {
-    if (/\.(cpp|h|manifest)$/u.test(name))
-      hash.update(name).update(fs.readFileSync(path.join(sources, name)));
-  }
-  const digest = hash.digest("hex");
+  const { env, digest } = key;
   function build(source, name, addon = false) {
     const filename = name + (addon ? ".node" : ".exe");
     const binary = path.join(out, filename);
@@ -137,6 +156,15 @@ export function buildWindowsComputerUseHelper({
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes("--source-hash")) {
+    console.log(computeWindowsComputerUseSourceHash());
+    process.exit(0);
+  }
+  if (process.argv.includes("--cache-key")) {
+    const key = computeWindowsComputerUseCacheKey({ optional: true });
+    if (key) console.log(`${key.sourceHash}-${key.digest}`);
+    process.exit(0);
+  }
   const result = buildWindowsComputerUseHelper({
     force: process.argv.includes("--force"),
     optional: process.argv.includes("--if-available"),

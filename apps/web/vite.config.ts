@@ -118,8 +118,24 @@ function preloadFirstPaintFonts(): PluginOption {
     },
   };
 }
+const webDefine = {
+  // In dev mode, tell the web app where the WebSocket server lives
+  "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
+  "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
+  "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
+  "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
+};
+
+// Unit tests run in Node and do not need TailwindCSS, TanStack Router codegen,
+// React Compiler Babel, or font preloading. Keeping only tsconfigPaths and
+// webDefine cuts import/transform overhead dramatically while preserving `~/*`
+// aliases and APP_VERSION / VITE_* constants.
 const unitTestProject = {
-  extends: true,
+  extends: false,
+  define: webDefine,
+  resolve: {
+    tsconfigPaths: true,
+  },
   test: {
     name: "unit",
     include: ["src/**/*.test.{ts,tsx}"],
@@ -220,13 +236,7 @@ export default defineConfig({
       "effect/Order",
     ],
   },
-  define: {
-    // In dev mode, tell the web app where the WebSocket server lives
-    "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
-    "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
-    "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
-    "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
-  },
+  define: webDefine,
   resolve: {
     tsconfigPaths: true,
   },
