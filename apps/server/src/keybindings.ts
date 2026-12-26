@@ -13,6 +13,7 @@ import {
   KeybindingShortcut,
   KeybindingWhenNode,
   MAX_KEYBINDINGS_COUNT,
+  NEWER_KEYBINDING_COMMANDS,
   ResolvedKeybindingRule,
   ResolvedKeybindingsConfig,
   type ServerRemoveKeybindingInput,
@@ -120,6 +121,44 @@ function hasSameShortcutContext(left: KeybindingRule, right: KeybindingRule): bo
   const rightContext = keybindingShortcutContext(right);
   if (!leftContext || !rightContext) return false;
   return leftContext === rightContext;
+}
+
+/** Whether two rules press the same keys on a Mac or on any other computer. */
+function hasSameKeys(left: KeybindingRule, right: KeybindingRule): boolean {
+  const keysOn = (rule: KeybindingRule, mod: "metaKey" | "ctrlKey") => {
+    const shortcut = parseKeybindingShortcut(rule.key);
+    return (
+      shortcut &&
+      encodeShortcut(shortcut.modKey ? { ...shortcut, modKey: false, [mod]: true } : shortcut)
+    );
+  };
+  return (["metaKey", "ctrlKey"] as const).some((mod) => {
+    const keys = keysOn(left, mod);
+    return keys !== null && keys === keysOn(right, mod);
+  });
+}
+
+/**
+ * Whether adding `defaultRule` would take a shortcut from `entry`. A user's rule
+ * without a `when` works everywhere, and the later of two matching rules wins.
+ */
+function losesShortcutTo(entry: KeybindingRule, defaultRule: KeybindingRule): boolean {
+  if (hasSameShortcutContext(entry, defaultRule)) return true;
+  // Defaults share shortcuts with each other on purpose.
+  if (DEFAULT_KEYBINDINGS.some((rule) => isSameKeybindingRule(entry, rule))) return false;
+  const worksThere = entry.when === undefined || entry.when === defaultRule.when;
+  return worksThere && hasSameKeys(entry, defaultRule);
+}
+
+/** `keybindings` as clients get them: apps that predate a command get the list without it. */
+export function keybindingsForClients(keybindings: ResolvedKeybindingsConfig): {
+  readonly keybindings: ResolvedKeybindingsConfig;
+  readonly allKeybindings?: ResolvedKeybindingsConfig;
+} {
+  const known = keybindings.filter(({ command }) => !NEWER_KEYBINDING_COMMANDS.has(command));
+  return known.length === keybindings.length
+    ? { keybindings }
+    : { keybindings: known, allKeybindings: keybindings };
 }
 
 function keybindingRuleFromUpsertInput(input: ServerUpsertKeybindingInput): KeybindingRule {
@@ -508,9 +547,7 @@ const makeKeybindings = Effect.gen(function* () {
         if (existingCommands.has(defaultRule.command)) {
           continue;
         }
-        const conflictingEntry = customConfig.find((entry) =>
-          hasSameShortcutContext(entry, defaultRule),
-        );
+        const conflictingEntry = customConfig.find((entry) => losesShortcutTo(entry, defaultRule));
         if (conflictingEntry) {
           shortcutConflictWarnings.push({
             defaultCommand: defaultRule.command,

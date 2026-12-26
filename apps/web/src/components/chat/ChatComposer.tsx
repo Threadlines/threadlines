@@ -56,6 +56,7 @@ import {
   memo,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useEffectEvent,
   useImperativeHandle,
@@ -298,7 +299,7 @@ import {
   subscribeEnvironmentConnections,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
-import { useSurfaceAttended } from "../../lib/pageAttention";
+import { SurfaceShownContext, useSurfaceAttended } from "../../lib/pageAttention";
 import { isComposerEmpty } from "./sendRetry";
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
 import {
@@ -318,7 +319,7 @@ import { scopeThreadRef } from "@threadlines/client-runtime";
 import { searchProviderSkills } from "../../providerSkillSearch";
 import { resolveComposerReferences } from "../../providerSkillReferences";
 import { useIsPhoneViewport } from "../../hooks/useMediaQuery";
-import { ComposerDictationControl } from "./ComposerDictationControl";
+import { ComposerDictationControl, useDictationGestures } from "./ComposerDictationControl";
 import { useDictation } from "../../dictation/useDictation";
 import { selectSidebarThreadSummaryByRef, useStore } from "../../store";
 import { readLeadProjectName } from "../../leadChat";
@@ -2927,8 +2928,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Dictation adds to what is typed instead of replacing it, so it lands at
   // the caret through the same replacement path the command menu uses, with a
   // space added on either side only where the neighbouring character needs one.
+  // Words spoken in a chat the user has left go to the end of its draft.
   const insertDictatedText = useCallback(
-    (text: string) => {
+    (text: string, leftChat: ScopedThreadRef | null) => {
+      if (leftChat) {
+        const draft = useComposerDraftStore.getState().getComposerDraft(leftChat)?.prompt ?? "";
+        const separator = draft === "" || /\s$/.test(draft) ? "" : " ";
+        setComposerDraftPrompt(leftChat, `${draft}${separator}${text}`);
+        return;
+      }
       const currentText = promptRef.current;
       const cursor = Math.max(0, Math.min(currentText.length, composerCursor));
       const before = currentText.slice(0, cursor).slice(-1);
@@ -2939,10 +2947,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         focusEditorAfterReplace: true,
       });
     },
-    [applyPromptReplacement, composerCursor, promptRef],
+    [applyPromptReplacement, composerCursor, promptRef, setComposerDraftPrompt],
   );
 
-  const dictation = useDictation({ environmentId, onText: insertDictatedText });
+  const dictation = useDictation({
+    environmentId,
+    chat: routeThreadRef,
+    onText: insertDictatedText,
+  });
+  // An approval or a question takes the mic's place, and the expanded browser covers it.
+  const micShown =
+    useContext(SurfaceShownContext) && !isComposerApprovalState && !hasBlockingQuestion;
+  const dictationGestures = useDictationGestures({
+    environmentId,
+    disabled: dictationDisabledReason !== null,
+    micShown,
+    dictation,
+    keybindings,
+    terminalOpen,
+    modelPickerOpen: isComposerModelPickerOpen,
+  });
   const dictationNotice: ComposerNotice | null = dictation.error
     ? {
         id: "dictation",
@@ -5033,10 +5057,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     <ComposerDictationControl
                       environmentId={environmentId}
-                      disabled={dictationDisabledReason !== null}
                       disabledReason={dictationDisabledReason}
                       isMobileViewport={isMobileViewport}
                       dictation={dictation}
+                      gestures={dictationGestures}
                     />
 
                     {!isMobileViewport && contextMeter}

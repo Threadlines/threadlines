@@ -4033,40 +4033,44 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
-  it.effect("routes websocket rpc server.upsertKeybinding", () =>
-    Effect.gen(function* () {
-      const rule: KeybindingRule = {
-        command: "terminal.toggle",
-        key: "ctrl+k",
-      };
-      const resolved: ResolvedKeybindingRule = {
-        command: "terminal.toggle",
-        shortcut: {
-          key: "k",
-          metaKey: false,
-          ctrlKey: true,
-          shiftKey: false,
-          altKey: false,
-          modKey: true,
-        },
-      };
-
-      yield* buildAppUnderTest({
-        layers: {
-          keybindings: {
-            upsertKeybindingRule: () => Effect.succeed([resolved]),
+  it.effect(
+    "routes websocket rpc server.upsertKeybinding, apart from rules older apps refuse",
+    () =>
+      Effect.gen(function* () {
+        const rule: KeybindingRule = {
+          command: "terminal.toggle",
+          key: "ctrl+k",
+        };
+        const resolved: ResolvedKeybindingRule = {
+          command: "terminal.toggle",
+          shortcut: {
+            key: "k",
+            metaKey: false,
+            ctrlKey: true,
+            shiftKey: false,
+            altKey: false,
+            modKey: true,
           },
-        },
-      });
+        };
+        const newer: ResolvedKeybindingRule = { ...resolved, command: "composer.dictate" };
 
-      const wsUrl = yield* getWsServerUrl("/ws");
-      const response = yield* Effect.scoped(
-        withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverUpsertKeybinding](rule)),
-      );
+        yield* buildAppUnderTest({
+          layers: {
+            keybindings: {
+              upsertKeybindingRule: () => Effect.succeed([newer, resolved]),
+            },
+          },
+        });
 
-      assert.deepEqual(response.issues, []);
-      assert.deepEqual(response.keybindings, [resolved]);
-    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const response = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverUpsertKeybinding](rule)),
+        );
+
+        assert.deepEqual(response.issues, []);
+        assert.deepEqual(response.keybindings, [resolved]);
+        assert.deepEqual(response.allKeybindings, [newer, resolved]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("routes websocket rpc server.removeKeybinding", () =>

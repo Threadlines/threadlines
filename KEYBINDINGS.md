@@ -32,6 +32,7 @@ See the full schema for more details: [`packages/contracts/src/keybindings.ts`](
   { "key": "mod+f", "command": "chat.find", "when": "!terminalFocus" },
   { "key": "mod+shift+m", "command": "modelPicker.toggle", "when": "!terminalFocus" },
   { "key": "mod+s", "command": "composer.stash", "when": "!terminalFocus" },
+  { "key": "mod+shift+d", "command": "composer.dictate", "when": "!terminalFocus" },
   { "key": "mod+o", "command": "editor.openFavorite" },
   { "key": "mod+b", "command": "sidebar.toggle", "when": "!terminalFocus" },
   { "key": "mod+shift+f", "command": "navigate.fleet", "when": "!terminalFocus" },
@@ -77,6 +78,7 @@ Invalid rules are ignored. Invalid config files are ignored. Warnings are logged
 - `modelPicker.toggle`: open or close the composer's model picker
 - `modelPicker.jump.1` … `modelPicker.jump.9`: pick the model at that position in the open model picker
 - `composer.stash`: stash the composer's prompt for later; with an empty composer, open the stash list
+- `composer.dictate`: record dictation into the composer. Hold to talk and let go to transcribe; with **Hold to record** off, press once to start and again to stop
 - `editor.openFavorite`: open current project/worktree in the last-used editor
 - `sidebar.toggle`: show or hide the sidebar list next to the left bar
 - `navigate.fleet`: open Fleet

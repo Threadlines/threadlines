@@ -294,13 +294,22 @@ describe("serverState", () => {
       },
     ] as const;
 
+    // A newer computer keeps some rules out of `keybindings` for older apps.
+    const everyKeybinding = [
+      ...nextKeybindings,
+      { ...nextKeybindings[0], command: "composer.dictate" },
+    ] as const;
     emitServerConfigEvent({
       version: 1,
       type: "keybindingsUpdated",
       payload: {
         keybindings: nextKeybindings,
+        allKeybindings: everyKeybinding,
         issues: [{ kind: "keybindings.malformed-config", message: "bad json" }],
       },
+    });
+    await waitFor(() => {
+      expect(getServerKeybindings()).toEqual(everyKeybinding);
     });
     emitServerConfigEvent({
       version: 1,
@@ -324,6 +333,7 @@ describe("serverState", () => {
       expect(getServerConfig()).toEqual({
         ...baseServerConfig,
         keybindings: nextKeybindings,
+        allKeybindings: everyKeybinding,
         issues: [{ kind: "keybindings.malformed-config", message: "bad json" }],
         providers: nextProviders,
         settings: {

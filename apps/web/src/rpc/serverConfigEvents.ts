@@ -24,11 +24,8 @@ export function applyServerConfigStreamEvent(
   }
   switch (event.type) {
     case "keybindingsUpdated": {
-      return {
-        ...config,
-        keybindings: event.payload.keybindings,
-        issues: event.payload.issues,
-      };
+      const { allKeybindings: _earlier, ...rest } = config;
+      return { ...rest, ...event.payload };
     }
     case "providerStatuses": {
       return { ...config, providers: event.payload.providers };

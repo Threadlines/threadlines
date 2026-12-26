@@ -7,17 +7,36 @@
  * moves. The first use, before the speech model is on the server, opens a
  * setup popover instead of recording.
  *
+ * `useDictationGestures` turns mic presses and the `composer.dictate` shortcut
+ * into recordings. `ChatComposer` calls it rather than the control, so letting
+ * go still ends a recording after the composer has swapped its footer (and the
+ * control with it) for an approval.
+ *
  * The recording state itself lives in `useDictation`, owned by `ChatComposer`,
  * because a failed clip is reported in the composer's notice dock.
  *
  * @module ComposerDictationControl
  */
-import type { DictationModelId, EnvironmentApi, EnvironmentId } from "@threadlines/contracts";
+import type {
+  DictationModelId,
+  EnvironmentApi,
+  EnvironmentId,
+  ResolvedKeybindingsConfig,
+} from "@threadlines/contracts";
 import { Link } from "@tanstack/react-router";
 import { ChevronDownIcon, LoaderCircleIcon, MicIcon, Settings2Icon } from "lucide-react";
-import { memo, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import { cn } from "~/lib/utils";
+import { isKeyboardOwnedByDialog } from "../../commands/shortcutBlock";
 import {
   DictationProgressBar,
   DictationProgressLabel,
@@ -32,7 +51,9 @@ import type { DictationControl } from "../../dictation/useDictation";
 import { useMicrophoneDevices } from "../../dictation/useMicrophoneDevices";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { readEnvironmentApi } from "../../environmentApi";
+import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { formatDownloadSize } from "../../lib/formatBytes";
+import { isTerminalFocused } from "../../lib/terminalFocus";
 import { Button } from "../ui/button";
 import {
   Menu,
@@ -52,6 +73,11 @@ const UNSUPPORTED_PLATFORM_REASON = "Dictation isn't available on this server's 
 /** A press this short in hold mode is a tap, not speech: drop it and explain. */
 const HOLD_TAP_MS = 300;
 const HOLD_HINT_MS = 2_500;
+/**
+ * How long the shortcut's key has to stay up to count as let go. fcitx5 on Linux
+ * repeats a held key as a release and a new press, neither marked as a repeat.
+ */
+const KEY_RELEASE_GRACE_MS = 50;
 /** Chromium lists the system default as its own device under this id. */
 const BROWSER_DEFAULT_DEVICE_ID = "default";
 
@@ -60,40 +86,37 @@ const MIC_CLASS_NAME =
 const CHEVRON_CLASS_NAME =
   "h-8 w-3.5 rounded-s-none rounded-e-full px-0 text-muted-foreground/70 hover:text-foreground/80 sm:h-7";
 
-export interface ComposerDictationControlProps {
+/** How a hold started: only the same input can end it. */
+type HoldSource = "pointer" | "keyboard";
+
+export function useDictationGestures(input: {
   environmentId: EnvironmentId | null | undefined;
   /** Dictation can't run right now (pending approval, blocking question, offline). */
   disabled: boolean;
-  disabledReason: string | null;
-  isMobileViewport: boolean;
+  /** Off the page, nothing would show that it records. */
+  micShown: boolean;
   dictation: DictationControl;
-}
-
-function formatTimer(elapsedMs: number): string {
-  const seconds = Math.max(0, Math.floor(elapsedMs / 1_000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
-export const ComposerDictationControl = memo(function ComposerDictationControl(
-  props: ComposerDictationControlProps,
-) {
-  const { environmentId, disabled, disabledReason, isMobileViewport, dictation } = props;
+  keybindings: ResolvedKeybindingsConfig;
+  terminalOpen: boolean;
+  modelPickerOpen: boolean;
+}) {
+  const { environmentId, disabled, micShown, dictation } = input;
   const status = useDictationStatus(environmentId);
-  const { updateSettings } = useUpdateSettings();
   const holdToRecord = useSettings((settings) => settings.dictationHoldToRecord);
-  const microphoneDeviceId = useSettings((settings) => settings.dictationMicrophoneDeviceId);
   const selectedModel: DictationModelId = useSettings((settings) => settings.dictationModel);
 
-  const [menuOpen, setMenuOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   // A tap in hold mode records nothing. Rather than a "nothing was heard"
   // error, the control says how the mic works for a moment.
   const [holdHint, setHoldHint] = useState(false);
   const holdHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const micRef = useRef<HTMLButtonElement | null>(null);
-  const pressStartedAtRef = useRef<number | null>(null);
-  const devices = useMicrophoneDevices(menuOpen);
-  const hasBrowserDefault = devices.some((device) => device.deviceId === BROWSER_DEFAULT_DEVICE_ID);
+  const holdRef = useRef<{ source: HoldSource; startedAt: number } | null>(null);
+  /** The keys holding a keyboard recording open; letting go of any one ends it. */
+  const heldKeysRef = useRef<{ code: string; modifiers: ReadonlySet<string> } | null>(null);
+  /** The shortcut's own key, whose repeats stay claimed until it is pressed afresh. */
+  const claimedCodeRef = useRef<string | null>(null);
+  /** That key has come up, but may be going straight back down as a repeat. */
+  const keyUpRef = useRef<{ at: number; timer: ReturnType<typeof setTimeout> } | null>(null);
 
   useEffect(
     () => () => {
@@ -105,33 +128,13 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
   );
 
   const isRecording = dictation.status === "recording";
-  const micSize = isMobileViewport ? "icon-xl" : "icon-sm";
   const isTranscribing = dictation.status === "transcribing";
   const platformUnsupported = status?.runtime.supported === false;
-  const modelReady = selectedModelReady(status, selectedModel);
-  const modelStatus = findDictationModel(status, selectedModel);
-  const modelPresentation = DICTATION_MODEL_PRESENTATION[selectedModel];
-  const runtimeDownloading = status?.runtime.state === "downloading";
-  const isDownloading = runtimeDownloading || modelStatus?.state === "downloading";
-  // The server keeps the last failure on whichever piece failed; either one
-  // belongs in the popover so a retry is not a blind click.
-  const downloadError = status?.runtime.error ?? modelStatus?.error ?? null;
-
   // Until the first status lands there is no way to tell "download needed"
   // from "not connected yet", so the mic waits rather than guessing.
   const statusUnknown = status === undefined;
-  const blocked = disabled || platformUnsupported || statusUnknown;
-  const blockedReason = platformUnsupported
-    ? UNSUPPORTED_PLATFORM_REASON
-    : statusUnknown
-      ? "Checking dictation on this server…"
-      : disabledReason;
-
-  // Derived rather than stored: once the model lands there is nothing left to
-  // set up. In hold mode the mic itself is the pill; in click mode a separate
-  // pill with a stop square takes its place.
-  const setupVisible = setupOpen && !modelReady;
-  const showStopSquare = isRecording && !holdToRecord;
+  const blocked = disabled || !micShown || platformUnsupported || statusUnknown;
+  const modelReady = selectedModelReady(status, selectedModel);
 
   const showHoldHint = () => {
     if (holdHintTimerRef.current !== null) {
@@ -144,42 +147,268 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
     }, HOLD_HINT_MS);
   };
 
-  const toggleRecording = () => {
-    if (blocked || isTranscribing) {
-      return;
-    }
+  const toggle = () => {
+    // Stopping comes first: a recording must be endable even once blocked.
     if (isRecording) {
       dictation.stop();
       return;
     }
+    if (blocked || isTranscribing) {
+      return;
+    }
+    if (!modelReady) {
+      setSetupOpen(true);
+      return;
+    }
     setHoldHint(false);
     dictation.start();
   };
 
-  const onMicPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    // A missing model is the popover trigger's business, not a recording gesture.
-    if (!holdToRecord || blocked || isTranscribing || isRecording || !modelReady) {
+  const press = (source: HoldSource) => {
+    if (blocked || isTranscribing || isRecording || !modelReady) {
       return;
     }
-    pressStartedAtRef.current = Date.now();
+    holdRef.current = { source, startedAt: Date.now() };
     setHoldHint(false);
-    event.currentTarget.setPointerCapture(event.pointerId);
     dictation.start();
   };
 
-  const onMicPointerRelease = () => {
-    const pressStartedAt = pressStartedAtRef.current;
-    if (pressStartedAt === null) {
+  const release = (source: HoldSource, releasedAt = Date.now()) => {
+    const hold = holdRef.current;
+    if (hold?.source !== source) {
       return;
     }
-    pressStartedAtRef.current = null;
-    if (Date.now() - pressStartedAt < HOLD_TAP_MS) {
+    holdRef.current = null;
+    if (releasedAt - hold.startedAt < HOLD_TAP_MS) {
       dictation.cancel();
       showHoldHint();
       return;
     }
     dictation.stop();
   };
+
+  // Keys still held end the recording when they come up. Nothing else can once the mic is gone.
+  const endUnseenRecording = useEffectEvent(() => {
+    if (!isRecording || holdRef.current?.source === "keyboard") {
+      return;
+    }
+    holdRef.current = null;
+    dictation.stop();
+  });
+  useEffect(() => {
+    if (!micShown) {
+      endUnseenRecording();
+    }
+  }, [micShown]);
+
+  const forgetKeyUp = () => {
+    const keyUp = keyUpRef.current;
+    if (keyUp) {
+      clearTimeout(keyUp.timer);
+      keyUpRef.current = null;
+    }
+    return keyUp;
+  };
+
+  const releaseKeys = () => {
+    // A tap is judged by when the key came up, not by when the wait ran out.
+    const releasedAt = forgetKeyUp()?.at;
+    heldKeysRef.current = null;
+    release("keyboard", releasedAt);
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    const code = event.code || event.key;
+    if (claimedCodeRef.current === code) {
+      // Straight back down after coming up: the same hold, repeating.
+      if (forgetKeyUp() || event.repeat) {
+        // With a modifier already up, a repeat would otherwise type the letter
+        // or run another shortcut.
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      claimedCodeRef.current = null;
+    }
+    const command = resolveShortcutCommand(event, input.keybindings, {
+      context: {
+        terminalFocus: isTerminalFocused(),
+        terminalOpen: input.terminalOpen,
+        modelPickerOpen: input.modelPickerOpen,
+      },
+    });
+    if (command !== "composer.dictate") {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    claimedCodeRef.current = code;
+    if (event.repeat || isKeyboardOwnedByDialog()) {
+      return;
+    }
+    if (!holdToRecord) {
+      toggle();
+      return;
+    }
+    if (!blocked && !isTranscribing && !modelReady) {
+      setSetupOpen(true);
+      return;
+    }
+    press("keyboard");
+    if (holdRef.current?.source !== "keyboard") {
+      return;
+    }
+    const modifiers = [
+      event.metaKey && "Meta",
+      event.ctrlKey && "Control",
+      event.shiftKey && "Shift",
+      event.altKey && "Alt",
+    ].filter((key): key is string => key !== false);
+    heldKeysRef.current = { code, modifiers: new Set(modifiers) };
+  };
+
+  // macOS sends no keyup for a letter while Cmd is down, so a modifier coming
+  // up ends the hold too.
+  const onKeyUp = (event: KeyboardEvent) => {
+    if ((event.code || event.key) === claimedCodeRef.current) {
+      forgetKeyUp();
+      keyUpRef.current = {
+        at: Date.now(),
+        timer: setTimeout(() => listenersRef.current.onKeyLetGo(), KEY_RELEASE_GRACE_MS),
+      };
+      return;
+    }
+    if (heldKeysRef.current?.modifiers.has(event.key)) {
+      releaseKeys();
+    }
+  };
+
+  // The listeners are added once and call through to the latest render, so a
+  // release is never judged against the state from before the recording began.
+  const listenersRef = useRef({ onKeyDown, onKeyUp, onKeyLetGo: releaseKeys });
+  useLayoutEffect(() => {
+    listenersRef.current = { onKeyDown, onKeyUp, onKeyLetGo: releaseKeys };
+  });
+  useEffect(() => {
+    const keyDown = (event: KeyboardEvent) => listenersRef.current.onKeyDown(event);
+    const keyUp = (event: KeyboardEvent) => listenersRef.current.onKeyUp(event);
+    // The keyup goes to whatever took the focus, so losing it counts as letting go.
+    const blur = () => listenersRef.current.onKeyLetGo();
+    window.addEventListener("keydown", keyDown, true);
+    window.addEventListener("keyup", keyUp, true);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", keyDown, true);
+      window.removeEventListener("keyup", keyUp, true);
+      window.removeEventListener("blur", blur);
+      // `useDictation` lets go of the microphone when the composer unmounts.
+      clearTimeout(keyUpRef.current?.timer);
+      keyUpRef.current = null;
+    };
+  }, []);
+
+  const shortcutLabel = shortcutLabelForCommand(input.keybindings, "composer.dictate", {
+    context: {
+      terminalFocus: false,
+      terminalOpen: input.terminalOpen,
+      modelPickerOpen: input.modelPickerOpen,
+    },
+  });
+
+  return {
+    status,
+    shortcutLabel,
+    holdToRecord,
+    selectedModel,
+    platformUnsupported,
+    statusUnknown,
+    blocked,
+    modelReady,
+    setupOpen,
+    setSetupOpen,
+    holdHint,
+    dismissHoldHint: () => setHoldHint(false),
+    toggle,
+    press,
+    release,
+  };
+}
+
+export interface ComposerDictationControlProps {
+  environmentId: EnvironmentId | null | undefined;
+  disabledReason: string | null;
+  isMobileViewport: boolean;
+  dictation: DictationControl;
+  gestures: ReturnType<typeof useDictationGestures>;
+}
+
+function formatTimer(elapsedMs: number): string {
+  const seconds = Math.max(0, Math.floor(elapsedMs / 1_000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+export const ComposerDictationControl = memo(function ComposerDictationControl(
+  props: ComposerDictationControlProps,
+) {
+  const { environmentId, disabledReason, isMobileViewport, dictation, gestures } = props;
+  const {
+    status,
+    shortcutLabel,
+    holdToRecord,
+    selectedModel,
+    platformUnsupported,
+    statusUnknown,
+    blocked,
+    modelReady,
+    setupOpen,
+    setSetupOpen,
+    holdHint,
+    dismissHoldHint,
+    toggle,
+    press,
+    release,
+  } = gestures;
+  const { updateSettings } = useUpdateSettings();
+  const microphoneDeviceId = useSettings((settings) => settings.dictationMicrophoneDeviceId);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const micRef = useRef<HTMLButtonElement | null>(null);
+  const devices = useMicrophoneDevices(menuOpen);
+  const hasBrowserDefault = devices.some((device) => device.deviceId === BROWSER_DEFAULT_DEVICE_ID);
+
+  const isRecording = dictation.status === "recording";
+  const micSize = isMobileViewport ? "icon-xl" : "icon-sm";
+  const isTranscribing = dictation.status === "transcribing";
+  const modelStatus = findDictationModel(status, selectedModel);
+  const modelPresentation = DICTATION_MODEL_PRESENTATION[selectedModel];
+  const runtimeDownloading = status?.runtime.state === "downloading";
+  const isDownloading = runtimeDownloading || modelStatus?.state === "downloading";
+  // The server keeps the last failure on whichever piece failed; either one
+  // belongs in the popover so a retry is not a blind click.
+  const downloadError = status?.runtime.error ?? modelStatus?.error ?? null;
+
+  const blockedReason = platformUnsupported
+    ? UNSUPPORTED_PLATFORM_REASON
+    : statusUnknown
+      ? "Checking dictation on this server…"
+      : disabledReason;
+
+  // Derived rather than stored: once the model lands there is nothing left to
+  // set up. In hold mode the mic itself is the pill; in click mode a separate
+  // pill with a stop square takes its place.
+  const setupVisible = setupOpen && !modelReady;
+  const showStopSquare = isRecording && !holdToRecord;
+
+  const onMicPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    // A missing model is the popover trigger's business, not a recording gesture.
+    if (!holdToRecord || blocked || isTranscribing || isRecording || !modelReady) {
+      return;
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+    press("pointer");
+  };
+
+  const onMicPointerRelease = () => release("pointer");
 
   const downloadProgress = runtimeDownloading
     ? { done: status?.runtime.bytesDownloaded ?? 0, total: status?.runtime.bytesTotal ?? 0 }
@@ -296,12 +525,15 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
         open={holdHint && !isRecording}
         onOpenChange={(open) => {
           if (!open) {
-            setHoldHint(false);
+            dismissHoldHint();
           }
         }}
       >
         <TooltipPopup side="top" anchor={micRef}>
-          Hold the mic while you talk, then let go
+          {/* A phone has no keys to hold. */}
+          {shortcutLabel && !isMobileViewport
+            ? `Hold the mic or ${shortcutLabel} while you talk, then let go`
+            : "Hold the mic while you talk, then let go"}
         </TooltipPopup>
       </Tooltip>
       {blocked ? (
@@ -363,7 +595,7 @@ export const ComposerDictationControl = memo(function ComposerDictationControl(
               if (!modelReady || (holdToRecord && event.detail !== 0)) {
                 return;
               }
-              toggleRecording();
+              toggle();
             }}
           >
             {isRecording ? (
