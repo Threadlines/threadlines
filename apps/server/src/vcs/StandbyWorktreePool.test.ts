@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -127,6 +127,8 @@ const makeHarness = (options?: {
     const driver = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provide(env));
     const repository = yield* StandbyWorktreeRepository.pipe(Effect.provide(env));
     const poolScope = yield* Scope.make();
+    /** Standby folders whose background index refresh finished. */
+    const refreshedIndexes = new Set<string>();
     const pool = yield* makeStandbyWorktreePool(options?.poolOptions).pipe(
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...driver,
@@ -138,7 +140,15 @@ const makeHarness = (options?: {
           ) {
             return driver.execute({ ...input, args: ["worktree", "add", "--unknown-reason"] });
           }
-          return driver.execute({ ...input, env: { ...input.env, ...options?.gitEnv } });
+          return driver.execute({ ...input, env: { ...input.env, ...options?.gitEnv } }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (input.operation === "StandbyWorktreePool.refreshIndex") {
+                  refreshedIndexes.add(input.cwd);
+                }
+              }),
+            ),
+          );
         },
       }),
       Effect.provide(env),
@@ -146,7 +156,67 @@ const makeHarness = (options?: {
     );
     yield* Effect.addFinalizer(() => Scope.close(poolScope, Exit.void).pipe(Effect.ignore));
 
-    return { env, driver, repository, pool, poolScope, discardCalls };
+    return { env, driver, repository, pool, poolScope, discardCalls, refreshedIndexes };
+  });
+
+/** Polls on real time: Git runs outside the test clock. */
+const waitUntil = <E, R>(check: () => Effect.Effect<boolean, E, R>) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      if (yield* check()) return;
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    }
+    assert.fail("timed out waiting");
+  });
+
+/** A ready standby at one commit, then a second commit on its branch (null deletes a file). */
+const prepareOutdatedStandby = (
+  harness: Effect.Success<ReturnType<typeof makeHarness>>,
+  files: Readonly<Record<string, string | null>>,
+  options?: { readonly refreshIndex?: boolean; readonly hooksPath?: string },
+) =>
+  Effect.gen(function* () {
+    const repoDir = yield* makeTmpDir("standby-outdated-");
+    const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+    if (options?.hooksPath !== undefined) {
+      yield* runGit(harness.driver, repoDir, ["config", "core.hooksPath", options.hooksPath]);
+    }
+    const lease = yield* harness.pool.ensureStandby({
+      repoRoot: repoDir,
+      baseBranch: branch,
+      baseCommitSha: headSha,
+    });
+    if (lease === null) return assert.fail("no standby was prepared");
+    if (options?.refreshIndex !== false) {
+      yield* TestClock.adjust(Duration.seconds(2));
+      yield* waitUntil(() => Effect.sync(() => harness.refreshedIndexes.has(lease.path)));
+    }
+
+    for (const [name, content] of Object.entries(files)) {
+      const target = NodePath.join(repoDir, name);
+      yield* Effect.promise(async () => {
+        await NodeFs.mkdir(NodePath.dirname(target), { recursive: true });
+        await (content === null
+          ? NodeFs.rm(target)
+          : NodeFs.writeFile(target, content, { mode: 0o755 }));
+      });
+    }
+    yield* runGit(harness.driver, repoDir, ["add", "-A", "-f"]);
+    yield* runGit(harness.driver, repoDir, ["commit", "-m", "commit B"]);
+    const shaB = yield* runGit(harness.driver, repoDir, ["rev-parse", "HEAD"]);
+    return {
+      repoDir,
+      lease,
+      shaB,
+      claimNewCommit: (claimantThreadId: ThreadId) =>
+        harness.pool.claim({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          expectedBaseCommitSha: shaB,
+          newBranch: "threadlines/from-b",
+          claimantThreadId,
+        }),
+    };
   });
 
 describe("StandbyWorktreePool", () => {
@@ -374,56 +444,105 @@ describe("StandbyWorktreePool", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
-    "never resets in place when base advances: claim falls back and retires stale standby asynchronously",
-    () =>
-      Effect.gen(function* () {
-        const harness = yield* makeHarness();
-        const repoDir = yield* makeTmpDir("standby-stale-");
-        const { branch, headSha: shaA } = yield* initRepoWithCommit(harness.driver, repoDir);
+  it.effect("moves an outdated standby to the new base commit when it is claimed", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const { repoDir, lease, claimNewCommit, shaB } = yield* prepareOutdatedStandby(harness, {
+        "b.txt": "commit B\n",
+        "README.md": "changed\n",
+        ".gitignore": null,
+      });
+      const claimant = ThreadId.make("thread-b");
+      const agentStarted = yield* Deferred.make<void>();
+      const agentStopped = yield* Deferred.make<void>();
+      yield* harness.pool.runWarmUpForStandby({
+        entryId: lease.entryId,
+        draftThreadId: claimant,
+        kind: "provider",
+        run: Deferred.succeed(agentStarted, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() => Deferred.succeed(agentStopped, undefined).pipe(Effect.ignore)),
+        ),
+      });
+      yield* Deferred.await(agentStarted);
 
-        const leaseA = yield* harness.pool.ensureStandby({
-          repoRoot: repoDir,
-          baseBranch: branch,
-          baseCommitSha: shaA,
-        });
-        assert.isNotNull(leaseA);
+      const claimed = yield* claimNewCommit(claimant);
+      assert.isNotNull(claimed);
+      assert.equal(claimed!.path, lease.path);
+      assert.equal(yield* runGit(harness.driver, lease.path, ["rev-parse", "HEAD"]), shaB);
+      assert.equal(
+        yield* runGit(harness.driver, lease.path, ["symbolic-ref", "HEAD"]),
+        "refs/heads/threadlines/from-b",
+      );
+      assert.equal(yield* runGit(harness.driver, lease.path, ["status", "--porcelain"]), "");
+      const read = (name: string) =>
+        Effect.promise(() => NodeFs.readFile(NodePath.join(lease.path, name), "utf8"));
+      assert.equal(yield* read("b.txt"), "commit B\n");
+      assert.equal(yield* read("README.md"), "changed\n");
+      assert.notInclude(yield* Effect.promise(() => NodeFs.readdir(lease.path)), ".gitignore");
+      assert.equal((yield* harness.repository.listAll()).length, 0);
 
-        // Advance main to commit B.
-        yield* Effect.promise(() =>
-          NodeFs.writeFile(NodePath.join(repoDir, "b.txt"), "commit B\n", "utf8"),
-        );
-        yield* runGit(harness.driver, repoDir, ["add", "."]);
-        yield* runGit(harness.driver, repoDir, ["commit", "-m", "commit B"]);
-        const shaB = yield* runGit(harness.driver, repoDir, ["rev-parse", "HEAD"]);
+      // The claimant's own agent goes too: it may have read the old files.
+      yield* Deferred.await(agentStopped);
+      assert.deepStrictEqual(harness.discardCalls, [{ cwd: lease.path }]);
 
-        // Claim for shaB returns null immediately so Send falls back to fresh `worktree add`.
-        const claimB = yield* harness.pool.claim({
-          repoRoot: repoDir,
-          baseBranch: branch,
-          expectedBaseCommitSha: shaB,
-          newBranch: "threadlines/from-b",
-          claimantThreadId: ThreadId.make("thread-b"),
-        });
-        assert.isNull(claimB);
-        // Retirement must happen even if nobody requests another standby.
-        for (let attempt = 0; attempt < 100; attempt++) {
-          if ((yield* harness.repository.listAll()).length === 0) break;
-          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
-        }
-        assert.equal((yield* harness.repository.listAll()).length, 0);
-        assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(leaseA!.path));
+      yield* harness.driver.removeWorktree({ cwd: repoDir, path: lease.path, force: true });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
-        // ensureStandby for shaB creates a brand-new folder path at shaB.
-        const leaseB = yield* harness.pool.ensureStandby({
-          repoRoot: repoDir,
-          baseBranch: branch,
-          baseCommitSha: shaB,
-        });
-        assert.isNotNull(leaseB);
-        assert.notEqual(leaseB!.path, leaseA!.path);
-        assert.equal(leaseB!.baseCommitSha, shaB);
-      }).pipe(Effect.provide(NodeServices.layer)),
+  it.effect.each([
+    { reason: "its index was not refreshed yet", files: { "b.txt": "B\n" }, refresh: false },
+    { reason: "line-ending rules changed", files: { "sub/.gitattributes": "* text eol=lf\n" } },
+    {
+      reason: "the new commit adds a checkout hook",
+      files: { ".githooks/post-checkout": "#!/bin/sh\nexit 0\n" },
+      hooksPath: ".githooks",
+    },
+  ])("falls back and retires an outdated standby when $reason", (scenario) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const { lease, claimNewCommit } = yield* prepareOutdatedStandby(harness, scenario.files, {
+        refreshIndex: scenario.refresh !== false,
+        ...(scenario.hooksPath !== undefined ? { hooksPath: scenario.hooksPath } : {}),
+      });
+      assert.isNull(yield* claimNewCommit(ThreadId.make("thread-b")));
+      // Retirement must happen even if nobody requests another standby.
+      yield* waitUntil(() => Effect.map(harness.repository.listAll(), (rows) => rows.length === 0));
+      assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(lease.path));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    {
+      when: "before the claim checks it",
+      name: "b.txt",
+      during: "StandbyWorktreePool.verify.status",
+    },
+    { when: "right before the move", name: ".env", during: "StandbyWorktreePool.claim.switch" },
+  ])("keeps a file added to an outdated standby $when", ({ name, during }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        observeGit: (input) => {
+          if (input.operation === during) writeFileSync(NodePath.join(input.cwd, name), "mine\n");
+        },
+      });
+      const { repoDir, lease, claimNewCommit } = yield* prepareOutdatedStandby(harness, {
+        [name]: "from commit B\n",
+      });
+
+      assert.isNull(yield* claimNewCommit(ThreadId.make("thread-b")));
+      const kept = yield* Effect.promise(() =>
+        NodeFs.readFile(NodePath.join(lease.path, name), "utf8"),
+      );
+      assert.equal(kept, "mine\n");
+      // Send makes a fresh worktree next, so the branch name has to be free.
+      assert.equal(
+        yield* runGit(harness.driver, repoDir, ["branch", "--list", "threadlines/*"]),
+        "",
+      );
+
+      yield* harness.driver.removeWorktree({ cwd: repoDir, path: lease.path, force: true });
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
