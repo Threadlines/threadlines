@@ -29,10 +29,9 @@ import { SidebarInset, SidebarOpenTrigger } from "./ui/sidebar";
 
 /**
  * Full-content status surfaces for sessions that cannot show the app yet: the
- * hosted (phone) app waiting on its relay bootstrap, a freshly paired browser
- * waiting on its first workspace snapshot, and a device whose access was taken
- * away. Routes render these instead of an empty shell that reads as "you have
- * nothing here".
+ * hosted (phone) app waiting on its relay bootstrap, and a device whose access
+ * was taken away. Routes render these instead of an empty shell that reads as
+ * "you have nothing here".
  */
 function ConnectionStatusState({
   icon,
@@ -128,23 +127,6 @@ export function HostedStaticLoadingState({ label }: { label: string | null }) {
           : "Connecting to your desktop and loading projects and threads."
       }
       detail="This can take a few seconds after pairing while the relay opens and the first workspace snapshot arrives."
-    />
-  );
-}
-
-/**
- * What a browser paired directly to a computer sees between "the socket is up"
- * and "the first workspace snapshot arrived". Without it the index route falls
- * straight through to the cold-start empty state, so a phone that just scanned
- * a QR code is told it has no projects a second before its projects appear.
- */
-export function WorkspaceLoadingState() {
-  return (
-    <ConnectionStatusState
-      icon={<LoaderCircleIcon className="size-5 animate-spin" />}
-      title="Loading your workspace"
-      description="Connected. Loading projects and threads."
-      detail="This takes a moment after pairing, while the first workspace snapshot arrives."
     />
   );
 }

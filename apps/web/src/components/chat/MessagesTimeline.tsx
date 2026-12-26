@@ -28,6 +28,7 @@ import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
 import { type AgentCheck, checksToTurnOn } from "./agentChecks.logic";
 import { AgentChecksCard } from "./AgentChecks";
 import { ChecksToTurnOnCard } from "./ChecksToTurnOn";
+import { ConversationSkeleton } from "./ConversationSkeleton";
 import {
   VerificationCheckCard,
   VerificationPausedNotice,
@@ -163,6 +164,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { buildExpandedImagePreview, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { usePinchToExpand } from "./usePinchToExpand";
 import { scopeThreadRef } from "@threadlines/client-runtime";
+import { useLoadingReveal } from "../../lib/loadingReveal";
 import { pictureDragProps } from "../../lib/pictureDrag";
 import { sentPictureRemoval } from "./sentPictureRemoval";
 import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./usePictureMenu";
@@ -3186,21 +3188,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 });
 
 /**
- * The shape of a conversation, newest at the bottom like the chat it stands
- * in for: replies as lines of text, the user's messages as bubbles. Widths are
- * representative, not a prediction of the thread's content. They hold still,
- * unlike the shimmering `Skeleton`: a slow load can last seconds, and a
- * shimmer repaints every frame for all of them.
- */
-const PENDING_THREAD_SHAPE = [
-  { id: "reply-1", kind: "reply", lines: ["w-[92%]", "w-[86%]", "w-[58%]"] },
-  { id: "bubble-1", kind: "bubble", width: "w-[38%]" },
-  { id: "reply-2", kind: "reply", lines: ["w-full", "w-[94%]", "w-[88%]", "w-[46%]"] },
-  { id: "bubble-2", kind: "bubble", width: "w-[26%]" },
-  { id: "reply-3", kind: "reply", lines: ["w-[90%]", "w-[64%]"] },
-] as const;
-
-/**
  * What a chat whose detail has not landed shows in place of its messages:
  * the outline of a conversation while its connection is up, and while it is
  * down (the connection notices say why) that it loads once the connection is
@@ -3210,6 +3197,7 @@ const PENDING_THREAD_SHAPE = [
 function PendingThreadDetailState(props: { savedEnvironmentConnected: boolean | undefined }) {
   const appConnection = useWsConnectionStatus();
   const connected = props.savedEnvironmentConnected ?? appConnection.phase === "connected";
+  const reveal = useLoadingReveal();
   if (!connected) {
     return (
       <div className="page-gutters flex h-full items-center justify-center [--side-gutter:--spacing(4)]">
@@ -3219,30 +3207,7 @@ function PendingThreadDetailState(props: { savedEnvironmentConnected: boolean | 
       </div>
     );
   }
-  return (
-    <div
-      className="page-gutters loading-reveal h-full overflow-hidden [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]"
-      role="status"
-      aria-label="Loading conversation"
-      data-testid="thread-loading-skeleton"
-    >
-      <div className="mx-auto flex h-full w-full max-w-4xl flex-col justify-end gap-6 px-2 pb-5">
-        {PENDING_THREAD_SHAPE.map((block) =>
-          block.kind === "bubble" ? (
-            <div key={block.id} className="flex justify-end">
-              <div className={cn("h-10 rounded-4xl bg-muted", block.width)} />
-            </div>
-          ) : (
-            <div key={block.id} className="flex flex-col gap-2.5">
-              {block.lines.map((width) => (
-                <div key={width} className={cn("h-3 rounded-full bg-muted", width)} />
-              ))}
-            </div>
-          ),
-        )}
-      </div>
-    </div>
-  );
+  return <ConversationSkeleton className="loading-reveal" style={reveal} />;
 }
 
 function getTimelineItemType(row: MessagesTimelineRow) {

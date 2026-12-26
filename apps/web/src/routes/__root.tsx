@@ -3,9 +3,8 @@ import {
   type DesktopTaskbarThreadSummary,
   type ScopedThreadRef,
   type ServerLifecycleWelcomePayload,
-  type ThreadId,
 } from "@threadlines/contracts";
-import { scopedProjectKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import { scopedProjectKey, scopeProjectRef } from "@threadlines/client-runtime";
 import {
   Outlet,
   createRootRouteWithContext,
@@ -92,6 +91,7 @@ import {
 import { isElectron } from "../env";
 import { preloadContextMenu, readLocalApi } from "../localApi";
 import { refreshSourceControlDiscoveryAfterReconnect } from "../lib/sourceControlDiscoveryState";
+import { useFirstPageLoaded } from "../hooks/useFirstPageLoaded";
 import { InboxThreadsProvider, useInboxThreads } from "../hooks/useInboxThreads";
 import { useUnreachableComputers } from "../lib/unreachableComputers";
 import { useSettings } from "../hooks/useSettings";
@@ -158,8 +158,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../environments/primary";
 import { hasHostedPairingRouteIntent, isHostedStaticApp } from "../hostedPairing";
-import { readLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
-import { isLaunchVisitConsumed } from "../launchVisit";
+import { readLaunchThreadRef } from "../launchThread";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import {
@@ -254,6 +253,9 @@ export const Route = createRootRouteWithContext<{
     };
   },
   component: RootRouteView,
+  // Never a loading view of its own: the router would keep it up until the page
+  // is ready, over the frame. The splash screen covers this part (router.ts).
+  pendingMs: Number.POSITIVE_INFINITY,
   errorComponent: RootRouteErrorView,
   head: () => ({
     meta: [{ name: "title", content: APP_DISPLAY_NAME }],
@@ -879,18 +881,7 @@ function resolveLaunchForegroundThreadRef(
   if (leaf?.routeId === "/_chat/$environmentId/$threadId") {
     return resolveThreadRouteRef(leaf.params);
   }
-  if (leaf?.routeId !== "/_chat/" || isLaunchVisitConsumed()) {
-    return null;
-  }
-  const environmentId =
-    getPrimaryKnownEnvironment()?.environmentId ??
-    useStore.getState().activeEnvironmentId ??
-    getPreferredSavedEnvironmentRecord()?.environmentId ??
-    null;
-  const entry = readLastVisitedThreadRoute(environmentId);
-  return environmentId && entry?.kind === "server"
-    ? scopeThreadRef(environmentId, entry.threadId as ThreadId)
-    : null;
+  return leaf?.routeId === "/_chat/" ? readLaunchThreadRef() : null;
 }
 
 function EnvironmentConnectionManagerBootstrap() {
@@ -986,6 +977,17 @@ function whenIdleAfterFirstPaint(task: () => void): () => void {
 }
 
 /**
+ * Whether the workspace is on screen: its threads have loaded, and so has the
+ * page the app opened on. The threads can come first, and what waits for this
+ * would share the connection with that page's code.
+ */
+function useWorkspaceShown(): boolean {
+  const workspaceLoaded = useStore(selectBootstrapCompleteForActiveEnvironment);
+  const pageLoaded = useFirstPageLoaded();
+  return workspaceLoaded && pageLoaded;
+}
+
+/**
  * Fetches code the first interactions need once the workspace has painted:
  * the thread page, which a launch into a draft or home would otherwise wait
  * for on its first switch to a thread, the command palette's body, so the
@@ -997,10 +999,10 @@ function whenIdleAfterFirstPaint(task: () => void): () => void {
  */
 function AppShellIdlePreloads() {
   const router = useRouter();
-  const workspaceLoaded = useStore(selectBootstrapCompleteForActiveEnvironment);
+  const workspaceShown = useWorkspaceShown();
 
   useEffect(() => {
-    if (!workspaceLoaded) {
+    if (!workspaceShown) {
       return;
     }
     return whenIdleAfterFirstPaint(() => {
@@ -1023,7 +1025,7 @@ function AppShellIdlePreloads() {
       void preloadReportProblemDialog();
       void preloadExpandedImageDialog();
     });
-  }, [router, workspaceLoaded]);
+  }, [router, workspaceShown]);
 
   return null;
 }
@@ -1033,10 +1035,10 @@ function AppShellIdlePreloads() {
  * workspace has painted (components/WhatsNewDialog.tsx).
  */
 function WhatsNewNotice() {
-  const workspaceLoaded = useStore(selectBootstrapCompleteForActiveEnvironment);
+  const workspaceShown = useWorkspaceShown();
 
   useEffect(() => {
-    if (!workspaceLoaded) {
+    if (!workspaceShown) {
       return;
     }
     return whenIdleAfterFirstPaint(() => {
@@ -1044,7 +1046,7 @@ function WhatsNewNotice() {
         console.warn("[threadlines] the update notice failed", error);
       });
     });
-  }, [workspaceLoaded]);
+  }, [workspaceShown]);
 
   return null;
 }

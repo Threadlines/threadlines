@@ -11,14 +11,12 @@ import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, retainSearchParams, useNavigate } from "@tanstack/react-router";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useShallow } from "zustand/react/shallow";
 
 import ChatView from "../components/ChatView";
 import { ChatRightPanelInlineSidebar } from "../components/ChatRightPanelInlineSidebar";
+import { ChatLoading } from "../components/ChatLoading";
 import {
   ComputerDisconnectedState,
-  HostedStaticLinkNotPairedState,
-  HostedStaticLoadingState,
   useComputerDisconnected,
 } from "../components/ConnectionStatusStates";
 import {
@@ -27,11 +25,7 @@ import {
   type DiffPanelMode,
 } from "../components/DiffPanelShell";
 import { finalizePromotedDraftThreadByRef, useComposerDraftStore } from "../composerDraftStore";
-import {
-  readEnvironmentDescriptor,
-  useSavedEnvironmentRegistryStore,
-} from "../environments/runtime";
-import { deriveHostedStaticThreadRouteState } from "./-chatIndexState";
+import { readEnvironmentDescriptor } from "../environments/runtime";
 import { type DiffRouteSearch, parseDiffRouteSearch } from "../diffRouteSearch";
 import {
   ThreadPullRequestLinkContext,
@@ -244,20 +238,9 @@ const LazyDiffPanel = (props: { mode: DiffPanelMode }) => {
 function ChatThreadRouteView() {
   const navigate = useNavigate();
   const [composerFocusRequest, setComposerFocusRequest] = useState(0);
-  const { authGateState } = Route.useRouteContext();
   const threadRef = Route.useParams({
     select: (params) => resolveThreadRouteRef(params),
   });
-  const hostedRouteState = useSavedEnvironmentRegistryStore(
-    useShallow((state) =>
-      threadRef
-        ? deriveHostedStaticThreadRouteState({
-            environmentId: threadRef.environmentId,
-            savedEnvironments: Object.values(state.byId),
-          })
-        : null,
-    ),
-  );
   const search = Route.useSearch();
   const shouldUseDiffSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const bootstrapComplete = useStore(
@@ -1237,21 +1220,8 @@ function ChatThreadRouteView() {
   }
 
   if (!threadRef || !bootstrapComplete || !routeThreadExists) {
-    // On hosted (phone) sessions the only content source is the relay
-    // bootstrap, so a refreshed deep link lands here with nothing loaded yet.
-    // Rendering nothing reads as a broken empty page; show the same loading
-    // surface the index route uses until the bootstrap resolves the thread.
-    if (authGateState.status === "hosted-static" && !bootstrapComplete) {
-      return hostedRouteState?.kind === "link-not-paired" ? (
-        <HostedStaticLinkNotPairedState
-          pairedElsewhere={hostedRouteState.pairedElsewhere}
-          threadRef={threadRef}
-        />
-      ) : (
-        <HostedStaticLoadingState label={hostedRouteState?.label ?? null} />
-      );
-    }
-    return null;
+    // A thread that isn't there once the workspace has loaded leaves for home (above).
+    return bootstrapComplete ? null : <ChatLoading threadRef={threadRef} />;
   }
 
   // Every tab in the strip stays mounted, hidden rather than unmounted, so
