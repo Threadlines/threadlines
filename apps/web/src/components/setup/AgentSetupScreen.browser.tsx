@@ -684,6 +684,47 @@ describe("AgentSetupScreen", () => {
     });
   });
 
+  it("keeps the reasoning shown when another model of the same agent is picked", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    useComposerDraftStore.getState().setStickyModelSelection({
+      instanceId,
+      model: "first",
+      options: [{ id: "effort", value: "high" }],
+    });
+    const capabilities = createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select",
+          options: [
+            { id: "medium", label: "Medium", isDefault: true },
+            { id: "high", label: "High" },
+          ],
+        },
+      ],
+    });
+    const models = ["first", "second"].map((slug) => ({
+      slug,
+      name: `${slug} model`,
+      isCustom: false,
+      capabilities,
+    }));
+    const config = serverConfig([provider("claudeAgent", { models })]);
+    // The default from Settings names no level, so the model's own is shown.
+    setServerConfigSnapshot({
+      ...config,
+      settings: { ...config.settings, newThreadModelSelection: { instanceId, model: "first" } },
+    });
+    mounted = await renderSetup().mounted;
+    await expect.element(modelPicker()).toHaveTextContent("first model·Medium");
+    await modelPicker().click();
+    await page.getByRole("option", { name: "second model" }).click();
+    await expect.element(modelPicker()).toHaveTextContent("second model·Medium");
+  });
+
   describe("while the project is being made", () => {
     const computer = (newThreadRuntimeMode: RuntimeMode, acknowledged = true) => {
       const config = serverConfig([
