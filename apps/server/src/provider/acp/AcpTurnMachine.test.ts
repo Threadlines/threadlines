@@ -5,8 +5,8 @@
  *
  * Every run explores to the default depths (`DEFAULT_STEER_DEPTH`,
  * `DEFAULT_QUEUE_DEPTH`). `ACP_EXPLORER_FULL=1` explores to the full depths
- * instead (about two and a half minutes and 2.5 GB); run it after changing
- * the machine.
+ * instead (about two and a half minutes and 2.5 GB). After changing the machine,
+ * run `ACP_EXPLORER_FULL=1 vp run --no-cache '@threadlines/server#test' AcpTurnMachine`.
  */
 import { createHash } from "node:crypto";
 

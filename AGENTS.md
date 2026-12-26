@@ -17,7 +17,7 @@
 
 ## Tests
 
-- Use `vp run --no-cache` for live tests, benchmarks, screenshots and flaky test reruns.
+- Use `vp run --no-cache` for custom env vars, Node changes, live tests, benchmarks, screenshots and flake checks.
 - Add a test for new behavior someone would notice, or for a bug that really happened. For renames, refactors, copy and style changes, just update the tests that exist.
 - Write one test per behavior, as a case in an existing test when one fits. Skip inputs that take the same path, and tests that only repeat the code or check mocks.
 - Always cover failures that would lose data, expose secrets or get around permissions.
