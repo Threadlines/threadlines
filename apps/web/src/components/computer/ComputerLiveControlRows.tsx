@@ -14,13 +14,13 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { failureNotice } from "../ui/toastHelpers";
-import { originHost } from "./ComputerApprovalCard";
 import {
   pauseComputerGrant,
   stopAllComputerGrants,
   stopComputerGrant,
   type ThreadComputerControl,
 } from "./computerState";
+import { originHost } from "./originHost";
 
 /** Whether the rows would draw anything, which squares the composer's top. */
 export function hasComputerLiveControlRows(control: ThreadComputerControl | null): boolean {

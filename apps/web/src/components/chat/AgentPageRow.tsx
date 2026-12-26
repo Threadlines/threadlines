@@ -45,6 +45,7 @@ import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ThemeOfferRow } from "../theme/ui/ThemeOfferRow";
 import { AgentPageFrame } from "./AgentPageFrame";
+import { agentPageRowId } from "./agentPageRow.logic";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 
 // Which pages the reader minimized, for this app session. Held outside the
@@ -94,18 +95,6 @@ function rememberMeasuredContentHeight(versionKey: string, width: number, height
     if (oldest !== undefined) measuredContentHeights.delete(oldest);
   }
 }
-
-/** The id of the timeline row for a page as one turn left it. */
-export const agentPageRowId = (page: Pick<OrchestrationAgentPage, "pageId" | "turnId">) =>
-  `page:${page.pageId}:${page.turnId}`;
-
-/** From the panel's top to the middle of its title line, where an agent's line
- *  bends into a paneled page (Markdown or theme) that opens an answer. */
-export const AGENT_PAGE_TITLE_MIDDLE_PX = 20;
-
-/** From a page row's top to where an agent's line bends into it. */
-export const agentPageHookMiddlePx = (page: Pick<OrchestrationAgentPage, "kind">): number =>
-  page.kind === "html" ? 14 : AGENT_PAGE_TITLE_MIDDLE_PX;
 
 // The row's actions are plain until the row is hovered, as row actions are.
 const ROW_ACTION_CLASS =

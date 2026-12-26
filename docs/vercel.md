@@ -12,6 +12,12 @@ roots separate so unrelated commits do not trigger the marketing site build.
   before a deploy asks for build files the deploy replaced; a 404 lets it see
   it is out of date and reload (`apps/web/src/staleBuild.ts`), where the app
   page in their place would fail as code with the wrong type.
+- Browsers keep files under `/assets/` for a year without asking again. Their
+  names carry a hash of their contents, so a changed file has a new name. The
+  rule sits after `"handle": "hit"` in `routes`, which only runs for files that
+  exist. A `headers` rule would also apply to the 404 for a missing file, and a
+  browser would then remember that file as missing for a year. `routes` can't be
+  combined with `headers` or `rewrites`, so those are written as `routes` too.
 
 ## `threadlines`
 

@@ -140,7 +140,7 @@ import { normalizeChatMath } from "../lib/chatMarkdownMath";
 import { fencedBlockIsClosed } from "../lib/markdownFences";
 import { DisplayMath, InlineMath } from "./chat/MarkdownMath";
 import { MarkdownDiagram } from "./chat/MarkdownDiagram";
-import { CodexInlineVisualization } from "./chat/CodexInlineVisualization";
+import { LazyCodexInlineVisualization } from "./chat/chatLazyParts";
 import {
   MARKDOWN_FILE_LINK_CLASS_NAME,
   MARKDOWN_FILE_LINK_ICON_CLASS_NAME,
@@ -2021,7 +2021,7 @@ function ChatMarkdown({
       {parsedSegments.map((segment) => {
         if (segment.type === "visualization") {
           return environmentId && threadId ? (
-            <CodexInlineVisualization
+            <LazyCodexInlineVisualization
               key={segment.key}
               environmentId={environmentId}
               threadId={threadId}

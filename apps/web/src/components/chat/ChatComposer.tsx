@@ -133,7 +133,13 @@ import {
 import { type ComposerPromptSuggestionDisplay } from "./ComposerPromptSuggestion";
 import { COMPOSER_SURFACE_CLASS_NAME } from "./composerSurface";
 import { ProviderModelPicker } from "./ProviderModelPicker";
-import { ModelPickerSettings, type ModelPickerTraitsTarget } from "./ModelPickerSettings";
+import {
+  LazyComposerSettingsChangePanel,
+  LazyComputerApprovalCard,
+  LazyModelPickerSettings,
+  LazyRoomRemovalDialog,
+} from "./chatLazyParts";
+import type { ModelPickerTraitsTarget } from "./ModelPickerSettings";
 import {
   ComposerRunControls,
   type ComposerAccessControl,
@@ -170,7 +176,6 @@ import {
   QuietPeerMessageInbox,
 } from "./ComposerPeerMessages";
 import { ComposerScheduleRequestPanel } from "./ComposerScheduleRequestPanel";
-import { ComposerSettingsChangePanel } from "./ComposerSettingsChangePanel";
 import { ComposerSecretRequestPanel } from "./ComposerSecretRequestPanel";
 import { dockedSecretRequest } from "./secretRequestCard.logic";
 import { useScheduledTaskRequestsForThread } from "../../lib/scheduledTasksState";
@@ -198,7 +203,6 @@ const LazyThemePickerStrip = lazy(() =>
 import { type ComposerNotice, selectComposerNotices } from "./composerNotices";
 import { useModelRetirementNotice } from "./modelRetirementNotice";
 import { ComposerDock, hasComposerDockContent } from "./ComposerDock";
-import { ComputerApprovalCard } from "../computer/ComputerApprovalCard";
 import {
   ComputerLiveControlRows,
   hasComputerLiveControlRows,
@@ -234,7 +238,7 @@ import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { failureNotice, toastManager } from "../ui/toast";
 import { useRoomAgents } from "./useRoomAgents";
-import { RoomRemovalDialog, type PendingRoomRemoval } from "./RoomRemovalDialog";
+import type { PendingRoomRemoval } from "./RoomRemovalDialog";
 import { RoomReviewAction } from "./RoomReviewAction";
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import {
@@ -2997,7 +3001,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showsComputerLiveControl = hasComputerLiveControlRows(computerControl);
   const computerApprovalCard =
     pendingComputerApproval !== null && computerControl !== null ? (
-      <ComputerApprovalCard
+      <LazyComputerApprovalCard
         // A new request gets a fresh card: a pick or focus left on one answer
         // must not carry over to the next request.
         key={pendingComputerApproval.requestId}
@@ -4125,7 +4129,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         />
       ) : null}
       {pendingRemoval?.threadKey === scopedThreadKey(routeThreadRef) ? (
-        <RoomRemovalDialog
+        <LazyRoomRemovalDialog
           pending={pendingRemoval}
           agents={roomAgents}
           labels={
@@ -4365,7 +4369,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </div>
             ) : pendingSettingsChange !== null ? (
               <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
-                <ComposerSettingsChangePanel
+                <LazyComposerSettingsChangePanel
                   key={pendingSettingsChange.requestId}
                   threadRef={routeThreadRef}
                   request={pendingSettingsChange}
@@ -4982,14 +4986,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         open={isComposerModelPickerOpen}
                         summary={settingsTriggerSummary}
                         settings={
-                          <ModelPickerSettings
+                          <LazyModelPickerSettings
                             traits={settingsTraitsTarget}
                             mode={settingsModeControl}
                             access={settingsAccessControl}
                           />
                         }
                         settingsWhileAdding={
-                          <ModelPickerSettings
+                          <LazyModelPickerSettings
                             traits={null}
                             traitsNote="The new agent starts at its model's usual effort. Change it once it joins."
                             mode={settingsModeControl}

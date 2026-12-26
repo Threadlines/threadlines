@@ -1,4 +1,5 @@
 import { estimateWorkflowRunCardHeight } from "./workflowRunView";
+import { estimateAgentPageRowHeight } from "./agentPageRow.logic";
 import { MCP_APP_CARD_ESTIMATED_PX } from "./mcpAppClient";
 import { nextCheckBack } from "./checkBacks";
 import {
@@ -15,7 +16,6 @@ import {
 import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
-import { agentPageFrameHeight } from "@threadlines/shared/agentPages";
 import {
   foldedQuestion,
   questionAnswerText,
@@ -3236,10 +3236,6 @@ export function movedInBroughtLine(brought: ReadonlyArray<string>): string | nul
   return `${line.charAt(0).toUpperCase()}${line.slice(1)}`;
 }
 
-/** An agent page's panel around its frame (AgentPageRow): padding, and the
- *  title line above the frame with its margin. */
-const AGENT_PAGE_PANEL_PX = { sides: 28, chrome: 50 } as const;
-
 /** The guessed height of `row` in a timeline `width` pixels wide. */
 export function estimateTimelineRowHeight(
   row: MessagesTimelineRow,
@@ -3419,17 +3415,7 @@ function estimateRowContentHeight(
     case "proposed-plan":
       return 240;
     case "page":
-      if (row.page.kind === "html") {
-        // Borderless HTML sits straight on the canvas with an 8px gutter each side
-        // compensated by -mx-2, plus a 1-line note only when updated or shared.
-        const captionPx = row.updated || row.page.shareUrl !== undefined ? 22 : 0;
-        return captionPx + agentPageFrameHeight(row.page, Math.max(80, contentWidth + 16));
-      }
-      // Markdown and theme rows keep their quiet panel and title line.
-      return (
-        AGENT_PAGE_PANEL_PX.chrome +
-        agentPageFrameHeight(row.page, Math.max(80, contentWidth - AGENT_PAGE_PANEL_PX.sides))
-      );
+      return estimateAgentPageRowHeight(row, contentWidth);
     case "command-request":
       // Header, reason, the command's lines, the folder line and the buttons.
       return 150 + 20 * Math.min(row.request.command.split("\n").length, 12);

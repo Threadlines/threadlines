@@ -43,8 +43,13 @@ import {
 import { shortcutLabelForCommand } from "~/keybindings";
 import { useCommandHandlers } from "~/commands/commandHandlers";
 import { useWindowDragMenu, useWindowDragPress } from "~/hooks/useWindowDragPress";
-import { ProjectChecksDialog, type ProjectChecksDialogProps } from "./ProjectChecksDialog";
-import { WorktreePortsDialog, type WorktreePortsDialogProps } from "./WorktreePortsDialog";
+import {
+  LazyProjectChecksDialog,
+  LazyProjectCheckSwitchesDialog,
+  LazyWorktreePortsDialog,
+} from "./chat/chatLazyParts";
+import type { ProjectChecksDialogProps } from "./ProjectChecksDialog";
+import type { WorktreePortsDialogProps } from "./WorktreePortsDialog";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -54,7 +59,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "./ui/alert-dialog";
-import { ProjectCheckSwitchesDialog, type SetProjectChecks } from "./ProjectCheckSwitchesDialog";
+import type { SetProjectChecks } from "./ProjectCheckSwitchesDialog";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -506,7 +511,7 @@ export default function ProjectScriptsControl({
       )}
 
       {onSetChecks ? (
-        <ProjectCheckSwitchesDialog
+        <LazyProjectCheckSwitchesDialog
           open={checksOpen}
           onOpenChange={setChecksOpen}
           scripts={scripts}
@@ -742,11 +747,11 @@ export default function ProjectScriptsControl({
       </Dialog>
 
       {worktreePorts ? (
-        <WorktreePortsDialog {...worktreePorts} open={portsOpen} onOpenChange={setPortsOpen} />
+        <LazyWorktreePortsDialog {...worktreePorts} open={portsOpen} onOpenChange={setPortsOpen} />
       ) : null}
 
       {checksSetup ? (
-        <ProjectChecksDialog
+        <LazyProjectChecksDialog
           {...checksSetup}
           scripts={scripts}
           open={checksSetupOpen}

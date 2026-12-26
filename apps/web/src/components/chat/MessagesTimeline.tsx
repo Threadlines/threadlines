@@ -101,8 +101,8 @@ import {
   DEFAULT_SCROLL_END_TOLERANCE_PX,
   isScrollMetricsAtEnd,
 } from "../ChatView.logic";
-import { agentPageHookMiddlePx, AgentPageRow } from "./AgentPageRow";
-import { McpAppCard } from "./McpAppCard";
+import { agentPageHookMiddlePx } from "./agentPageRow.logic";
+import { LazyAgentPageRow, LazyMcpAppCard } from "./chatLazyParts";
 import { isSecretAnswerMessage, SecretAnswerRow } from "./SecretAnswerRow";
 import { QuestionReplyItems } from "./QuestionReply";
 import { questionReplyOpens, questionReplyText } from "../../questionReply";
@@ -5681,7 +5681,7 @@ function PageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "page" }> 
           />
         </div>
       ) : null}
-      <AgentPageRow
+      <LazyAgentPageRow
         environmentId={ctx.activeThreadEnvironmentId}
         threadId={ctx.activeThreadId}
         page={row.page}
@@ -5743,7 +5743,7 @@ function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mcp-app
           asWritten={row.agentLine.asWritten}
         />
       ) : null}
-      <McpAppCard
+      <LazyMcpAppCard
         environmentId={ctx.activeThreadEnvironmentId}
         threadId={ctx.activeThreadId}
         app={row.app}

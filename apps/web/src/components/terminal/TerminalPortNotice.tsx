@@ -23,7 +23,7 @@ import { selectEnvironmentState, selectProjectByRef, useStore } from "~/store";
 import { useThreadTitle } from "../../childThreads";
 import { selectTerminalTabs, useTerminalStateStore } from "../../terminalStateStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { WorktreePortsDialog } from "../WorktreePortsDialog";
+import { LazyWorktreePortsDialog } from "../chat/chatLazyParts";
 import { TerminalNotice } from "./TerminalNotice";
 
 /**
@@ -245,7 +245,7 @@ export function TerminalPortNotice({
         }
       />
       {worktreeProject !== null ? (
-        <WorktreePortsDialog
+        <LazyWorktreePortsDialog
           projectRef={scopeProjectRef(threadRef.environmentId, worktreeProject.id)}
           variables={worktreeProject.worktreeVariables ?? []}
           cwd={cwd}

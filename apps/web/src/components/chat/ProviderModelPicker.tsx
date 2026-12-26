@@ -23,7 +23,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Drawer, DrawerPopup, DrawerTitle } from "../ui/drawer";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
-import { ModelPickerContent } from "./ModelPickerContent";
+import { LazyModelPickerContent, LazyRoomAgentsBar } from "./chatLazyParts";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import {
   ModelEsque,
@@ -39,7 +39,6 @@ import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../pr
 import { useRoomRecipientStore } from "../../rooms";
 import { THREAD_STATUS_DOT_CLASSES } from "../Sidebar.logic";
 import { failureNotice, toastManager } from "../ui/toast";
-import { RoomAgentsBar } from "./RoomAgentsBar";
 import { useUltracodeGlint } from "./TraitsPicker";
 import type { RoomAgentRow, RoomAgents } from "./useRoomAgents";
 
@@ -376,12 +375,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   );
 
   const pickerBody = (
-    <ModelPickerContent
+    <LazyModelPickerContent
       variant={asSheet ? "sheet" : "popover"}
       notice={
         <>
           {room !== null ? (
-            <RoomAgentsBar
+            <LazyRoomAgentsBar
               agents={room}
               adding={adding}
               onStartAdding={() => setAdding(true)}
