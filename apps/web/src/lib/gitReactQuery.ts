@@ -327,6 +327,12 @@ export function gitCommitDetailsQueryOptions(input: {
   });
 }
 
+/** Why a folder didn't become a repository, in the tool's own words when it gave any. */
+export function vcsInitFailureReason(error: unknown): string | undefined {
+  const detail = (error as { readonly detail?: unknown } | null)?.detail;
+  return typeof detail === "string" ? detail : undefined;
+}
+
 /**
  * @deprecated Use a VCS-named mutation helper once the UI naming migration lands.
  */
@@ -343,6 +349,7 @@ export function gitInitMutationOptions(input: {
       return api.vcs.init({
         cwd: input.cwd,
         ...(kind !== undefined ? { kind } : {}),
+        offerGitSetup: true,
       });
     },
     onSettled: async () => {

@@ -4493,13 +4493,180 @@ describe("decider continue at reset", () => {
     );
     expect(stopped.session?.continueAtReset).toBeUndefined();
     expect(stopped.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    const approval = {
+      id: EventId.make("open-approval"),
+      kind: "approval.requested",
+      tone: "approval" as const,
+      summary: "Needs you",
+      payload: { requestId: "open" },
+      turnId: null,
+      createdAt: now,
+    };
     const busy = await run(
-      before,
-      { ...hit, session: { ...hit.session, pendingBackgroundTaskCount: 1 } },
+      makeReadModel({ ...typed(makeThread()), activities: [approval] }),
+      hit,
       routing(),
     );
     expect(busy.session?.continueAtReset).toBeUndefined();
-    expect(busy.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    expect(busy.session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+  });
+
+  describe("a switch background work holds back", () => {
+    const stoppedWorking = (settingOn: boolean, snapshot = routing()) => {
+      const hit = limitHit(settingOn);
+      return run(
+        makeReadModel(typed(makeThread())),
+        { ...hit, session: { ...hit.session, pendingBackgroundTaskCount: 2 } },
+        snapshot,
+      );
+    };
+    // As ingestion records a task that ended: the same failure, with fewer tasks left.
+    const tasksLeft = (
+      stopped: Awaited<ReturnType<typeof run>>,
+      count: number,
+      at = "2026-01-01T00:01:00.000Z",
+    ) =>
+      run(stopped.readModel, {
+        type: "thread.session.set",
+        commandId: CommandId.make(`tasks-left-${count}`),
+        threadId,
+        session: { ...stopped.session!, pendingBackgroundTaskCount: count, updatedAt: at },
+        createdAt: at,
+      });
+
+    it.each([
+      { settingOn: false, wait: undefined, mode: "only" },
+      { settingOn: true, wait: { resetsAt, at: "2026-01-01T05:01:00.000Z" }, mode: "orReset" },
+    ])("goes ahead when that work ends, with the setting $settingOn", async (expected) => {
+      const stopped = await stoppedWorking(expected.settingOn);
+      expect(stopped.session?.continueAtReset).toEqual(expected.wait);
+      const oneLeft = await tasksLeft(stopped, 1);
+      expect(oneLeft.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      expect(oneLeft.session?.continueAtReset).toEqual(expected.wait);
+
+      const ended = await tasksLeft(oneLeft, 0);
+      expect(ended.session?.lastErrorUsageLimit).toEqual({
+        window: "session",
+        resetsAt,
+        pendingSwitch: expected.mode,
+      });
+      expect(ended.session?.continueAtReset).toBeUndefined();
+      const switched = await run(
+        ended.readModel,
+        fire(ended.session!.lastErrorAt!, "2026-01-01T00:01:01.000Z"),
+        routing(),
+      );
+      expect(
+        switched.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({ modelSelection: { instanceId: alternate } });
+    });
+
+    const chosen = { threadId, createdAt: "2026-01-01T00:00:30.000Z" };
+    const failure = { lastErrorAt: "2026-01-01T00:00:04.000Z" };
+    it.each<{ name: string; settingOn: boolean; command: OrchestrationCommand; waits?: true }>([
+      {
+        name: "Continue at reset turned on",
+        settingOn: false,
+        command: {
+          ...chosen,
+          ...failure,
+          type: "thread.continue-at-reset.set",
+          commandId: CommandId.make("choose-reset"),
+          enabled: true,
+        },
+        waits: true,
+      },
+      {
+        name: "Continue at reset turned off",
+        settingOn: true,
+        command: {
+          ...chosen,
+          ...failure,
+          type: "thread.continue-at-reset.set",
+          commandId: CommandId.make("cancel-reset"),
+          enabled: false,
+        },
+      },
+      {
+        name: "the notice closed",
+        settingOn: false,
+        command: {
+          ...chosen,
+          ...failure,
+          type: "thread.error.dismiss",
+          commandId: CommandId.make("close-notice"),
+          lastError: limitText,
+        },
+      },
+      {
+        name: "Stop",
+        settingOn: false,
+        command: {
+          ...chosen,
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("stop-work"),
+        },
+      },
+      {
+        name: "the session stopped",
+        settingOn: false,
+        command: {
+          ...chosen,
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop-session"),
+        },
+      },
+      {
+        name: "the thread archived",
+        settingOn: false,
+        command: {
+          type: "thread.archive",
+          commandId: CommandId.make("archive-held"),
+          threadId,
+        },
+      },
+    ])("stays off after $name", async ({ settingOn, command, waits }) => {
+      const stopped = await stoppedWorking(settingOn);
+      const left = await run(stopped.readModel, command, routing());
+      const ended = await tasksLeft(left, 0);
+      expect(ended.session?.lastErrorUsageLimit).toEqual({ window: "session", resetsAt });
+      expect(ended.session?.continueAtReset != null).toBe(waits === true);
+    });
+
+    it.each([{ settingOn: false }, { settingOn: true }])(
+      "stays off after a queued move taken back, with the setting $settingOn",
+      async ({ settingOn }) => {
+        const stopped = await stoppedWorking(settingOn);
+        const requestId = ThreadMoveRequestId.make("held-move");
+        const queued = await run(stopped.readModel, {
+          ...chosen,
+          type: "thread.move.queue",
+          commandId: CommandId.make("queue-held-move"),
+          requestId,
+          target: { environmentId: EnvironmentId.make("another"), label: "Another computer" },
+          agent: makeThread().modelSelection,
+          mode: "when-done",
+          requestedBy: { kind: "user" },
+        });
+        const waiting = await run(queued.readModel, {
+          ...chosen,
+          type: "thread.move.unqueue",
+          commandId: CommandId.make("take-back-held-move"),
+          requestId,
+        });
+        const ended = await tasksLeft(waiting, 0);
+        expect(ended.session?.lastErrorUsageLimit).toEqual({ window: "session", resetsAt });
+        expect(ended.session?.continueAtReset).toEqual(stopped.session?.continueAtReset);
+      },
+    );
+
+    it("leaves the thread stopped when no account had room, or its own limit reset first", async () => {
+      const full = await tasksLeft(await stoppedWorking(false, routing(90)), 0);
+      expect(full.session?.lastErrorUsageLimit).toEqual({ window: "session", resetsAt });
+      const late = await tasksLeft(await stoppedWorking(false), 0, "2026-01-01T05:00:00.000Z");
+      expect(late.session?.lastErrorUsageLimit).toEqual({ window: "session", resetsAt });
+      expect(late.session?.continueAtReset).toBeUndefined();
+    });
   });
 
   it("waits for a limit the user's own turn hit only when the setting is on", async () => {
@@ -4509,6 +4676,20 @@ describe("decider continue at reset", () => {
 
     const on = await run(makeReadModel(typed(makeThread())), limitHit(true));
     expect(on.session?.continueAtReset).toEqual({ resetsAt, at: "2026-01-01T05:01:00.000Z" });
+
+    // A question card's answer comes from the user's device, without a composer.
+    const answered = typed(makeThread());
+    const card = await run(
+      makeReadModel({
+        ...answered,
+        messages: answered.messages.map(({ composer: _composer, ...message }) => ({
+          ...message,
+          sentFrom: { kind: "phone" as const },
+        })),
+      }),
+      limitHit(true),
+    );
+    expect(card.session?.continueAtReset).toEqual({ resetsAt, at: "2026-01-01T05:01:00.000Z" });
 
     // A turn another thread's agent asked for doesn't belong to the user.
     const requested = await run(makeReadModel(makeThread({ session: null })), limitHit(true));
@@ -4919,6 +5100,19 @@ describe("a usage limit pauses a thread an agent started", () => {
         snapshot,
       );
       const session = threadIn(stopped.readModel, childId).session!;
+      if (id === alternate) {
+        // With background work left the parent's request fails now, so no later switch may run it.
+        const working = await run(
+          current,
+          {
+            ...hit,
+            session: { ...hit.session, providerInstanceId: id, pendingBackgroundTaskCount: 1 },
+          },
+          snapshot,
+        );
+        const left = threadIn(working.readModel, childId).session;
+        expect(left?.lastErrorUsageLimit?.switchAfterWork).toBeUndefined();
+      }
       if (id === third) {
         expect(session.continueAtReset).toBeUndefined();
         expect(session.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
@@ -5196,6 +5390,16 @@ describe("a usage limit pauses a thread an agent started", () => {
       session: { ...limitHit(true).session, threadId },
     });
     expect(threadIn(reported.readModel, threadId).session?.continueAtReset).toBeDefined();
+    // With the setting off too: no request waits on it, so it can switch once its work ends.
+    const working = { ...limitHit(false).session, threadId, pendingBackgroundTaskCount: 1 };
+    const held = await run(
+      makeReadModel(reporting),
+      { ...limitHit(false), threadId, session: working },
+      routing(),
+    );
+    expect(threadIn(held.readModel, threadId).session?.lastErrorUsageLimit?.switchAfterWork).toBe(
+      true,
+    );
 
     const goalPaused = model();
     const onGoal = {
@@ -5319,6 +5523,41 @@ describe("a usage limit pauses a thread an agent started", () => {
       createdAt: "2026-01-01T05:01:30.000Z",
     });
     expect(openRequests(fired.readModel)).toEqual([]);
+  });
+
+  it("fails the parent's request at once when background work holds the switch back", async () => {
+    const hit = limitHit(false);
+    const failed = await run(
+      model({ answeringTurnId: turnId }),
+      { ...hit, session: { ...hit.session, pendingBackgroundTaskCount: 1 } },
+      routing(),
+    );
+    const session = threadIn(failed.readModel, childId).session;
+    expect(session?.lastErrorUsageLimit).toEqual(hit.usageLimit);
+    expect(turnEnded(failed.readModel, askId)).not.toBeNull();
+  });
+
+  it("keeps the parent's request open when the setting holds the switch for that work", async () => {
+    const hit = limitHit(true);
+    const working = { ...hit.session, pendingBackgroundTaskCount: 1 };
+    const held = await run(
+      model({ answeringTurnId: turnId }),
+      { ...hit, session: working },
+      routing(),
+    );
+    const session = threadIn(held.readModel, childId).session;
+    expect(session?.lastErrorUsageLimit?.switchAfterWork).toBe(true);
+    expect(turnEnded(held.readModel, askId)).toBeNull();
+
+    const ended = await run(held.readModel, {
+      ...hit,
+      commandId: CommandId.make("held-work-ended"),
+      session: { ...session!, pendingBackgroundTaskCount: 0 },
+    });
+    expect(threadIn(ended.readModel, childId).session?.lastErrorUsageLimit?.pendingSwitch).toBe(
+      "orReset",
+    );
+    expect(openRequests(ended.readModel)).toHaveLength(1);
   });
 
   it("arms nothing for a request waiting on background work, which no later turn answers", async () => {

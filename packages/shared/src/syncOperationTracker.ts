@@ -32,7 +32,8 @@ type SyncOperation =
   | "process.environment"
   | "process.spawnPowerShell"
   | "process.spawnPs"
-  | "process.ps";
+  | "process.ps"
+  | "process.xcodeSelect";
 
 interface SlowSyncOperation {
   readonly category: string;

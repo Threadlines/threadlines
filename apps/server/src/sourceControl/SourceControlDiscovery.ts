@@ -54,6 +54,9 @@ interface DiscoveryProbeResult<Kind extends string> {
   readonly gitDetails?: GitDiscoveryDetails;
 }
 
+const MAC_GIT_INSTALL_HINT =
+  "Git comes with Apple's command line developer tools. Run xcode-select --install in Terminal to install them.";
+
 const VCS_PROBES: ReadonlyArray<VcsProbe> = [
   {
     kind: "git",
@@ -373,7 +376,13 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
     discover: Effect.suspend(() =>
       Effect.all({
         versionControlSystems: Effect.all(
-          VCS_PROBES.map((entry) => probe(entry)) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+          VCS_PROBES.map((entry) =>
+            probe(
+              platform === "darwin" && entry.kind === "git"
+                ? { ...entry, installHint: MAC_GIT_INSTALL_HINT }
+                : entry,
+            ),
+          ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
           { concurrency: "unbounded" },
         ).pipe(
           Effect.flatMap((items) =>

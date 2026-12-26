@@ -41,6 +41,7 @@ import {
   stagingPathFor,
 } from "./ProjectSetups.ts";
 import { ProjectSetupSource, ProjectSetupSourceLive } from "./ProjectSetupSource.ts";
+import { GitInstallProbe } from "../vcs/gitLaunch.ts";
 
 const run = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
@@ -437,6 +438,48 @@ describe("ProjectSetups", () => {
       }).pipe(Effect.provide(testLayer(repos, dispatched)));
     },
   );
+
+  it.live("says how to set up git on a Mac without Apple's developer tools", () => {
+    const repos = makeRepos();
+    return Effect.gen(function* () {
+      const setups = yield* ProjectSetups;
+      const setupId = ProjectSetupId.make("setup-no-git");
+      const destinationPath = path.join(repos.root, "copies", "app");
+      const repositoryKey = normalizeGitRemoteUrl(repos.origin);
+      const remotes = [{ name: "origin", url: repos.origin, protocol: "other" as const }];
+      yield* setups.inspectDestination({ path: destinationPath, repositoryKey, remotes });
+      yield* setups.start({
+        setupId,
+        source: { environmentId: "env-a" as never, projectId: PROJECT_A, label: "Mac" },
+        title: "App",
+        repositoryKey,
+        subdirectory: "",
+        remotes,
+        primaryRemoteName: "origin",
+        protocol: "other",
+        scripts: [],
+        destinationPath,
+        files: [],
+      });
+      const job = yield* finished(setupId);
+      assert.equal(job.stage, "failed");
+      assert.include(job.error ?? "", "Git isn't installed on Test PC. Run xcode-select --install");
+    }).pipe(
+      Effect.provide(
+        testLayer(repos, []).pipe(
+          Layer.provideMerge(
+            Layer.succeed(GitInstallProbe, {
+              platform: "darwin",
+              findOnPath: () => null,
+              isFile: () => false,
+              readExecPath: () => Promise.resolve(null),
+              appleDeveloperToolsInstalled: () => false,
+            }),
+          ),
+        ),
+      ),
+    );
+  });
 
   it.live("keeps telling the app the latest progress while git reports it nonstop", () =>
     Effect.gen(function* () {

@@ -1373,10 +1373,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       noteSuggestions,
       feed,
       incompleteTurnIds,
+      workspaceRoot,
     }),
     [
       feed,
       incompleteTurnIds,
+      workspaceRoot,
       noteSuggestions,
       workingParticipantId,
       roomAgentNames,

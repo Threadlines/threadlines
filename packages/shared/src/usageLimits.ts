@@ -42,13 +42,17 @@ export function usageContinuation(
   return session?.continueAtReset ?? null;
 }
 
-/** A reset choice, cancellation or successful dispatch consumes the failure's one-shot switch. */
+/**
+ * A reset choice, cancellation or successful dispatch consumes the failure's
+ * one-shot switch, also one still waiting for background work.
+ */
 export function clearPendingSwitch<T extends Pick<OrchestrationSession, "lastErrorUsageLimit">>(
   session: T,
 ): T {
-  if (!session.lastErrorUsageLimit?.pendingSwitch) return session;
-  const { pendingSwitch: _pending, ...limit } = session.lastErrorUsageLimit;
-  return { ...session, lastErrorUsageLimit: limit };
+  const limit = session.lastErrorUsageLimit;
+  if (!limit?.pendingSwitch && !limit?.switchAfterWork) return session;
+  const { pendingSwitch: _pending, switchAfterWork: _held, ...rest } = limit;
+  return { ...session, lastErrorUsageLimit: rest };
 }
 
 /** Filing and child state use small session summaries without timestamps. */

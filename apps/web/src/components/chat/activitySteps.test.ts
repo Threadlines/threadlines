@@ -2035,7 +2035,7 @@ describe("groups", () => {
       command("rg foo src"),
       command("cat b.ts"),
       activityStepFromWorkLogEntry(
-        entry({ label: "Thinking", tone: "thinking", detail: "The caller passes it in." }),
+        entry({ label: "Thinking", tone: "thinking", detail: "**The caller** passes it `in`." }),
       ),
       command("pnpm install"),
       command("cat c.ts"),
@@ -2051,6 +2051,7 @@ describe("groups", () => {
       "Installed dependencies",
       "Read c.ts",
     ]);
+    // One line has no markdown, so the marks go.
     expect(earlier.map((step) => step.label)).toEqual(["Read a.ts", "The caller passes it in."]);
   });
 

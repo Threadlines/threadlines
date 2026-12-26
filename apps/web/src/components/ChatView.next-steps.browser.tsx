@@ -1,4 +1,5 @@
 import {
+  EventId,
   type MessageId,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
@@ -155,6 +156,39 @@ describe("ChatView (full app): a new install's next steps", () => {
     resetLaunchVisitForTests();
     useSecondAgentDialogStore.getState().close();
     useRoomRecipientStore.getState().choose(THREAD_REF, null);
+  });
+
+  // Without git no diff says what changed; the agent's own edit does.
+  it("offers to test an edit made in a project without git", async () => {
+    await updateClientSettingsAndPersist({ gettingStarted: started() });
+    const snapshot = answeredSnapshot("Review recent changes");
+    await using _mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          activities: [
+            {
+              id: EventId.make("activity-edit"),
+              tone: "tool" as const,
+              kind: "tool.completed" as const,
+              summary: "File change",
+              payload: {
+                itemType: "file_change",
+                status: "completed",
+                data: { item: { type: "fileChange", changes: [{ path: "src/cart.js" }] } },
+              },
+              turnId: "turn-first" as TurnId,
+              sequence: 1,
+              createdAt: NOW_ISO,
+            },
+          ],
+        })),
+      },
+      resolveRpc: accept,
+    });
+    await expect.element(page.getByRole("button", { name: "Test the change" })).toBeVisible();
   });
 
   it("asks the agent that joined, and only once it is in the thread", async () => {

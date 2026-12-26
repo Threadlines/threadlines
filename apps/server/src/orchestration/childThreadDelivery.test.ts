@@ -263,6 +263,15 @@ describe("childReportForTurnEnd", () => {
     expect(report(waitingForReset, { turnId, outcome: "failed", error: "Usage limit" })?.text).toBe(
       "'Write the changelog' failed: Usage limit. It continues by itself when the limit resets.",
     );
+    const switchesLater = owing({
+      session: session({
+        status: "error",
+        lastErrorUsageLimit: { window: "session", resetsAt: now, switchAfterWork: true },
+      }),
+    });
+    expect(report(switchesLater, { turnId, outcome: "failed", error: "Usage limit" })?.text).toBe(
+      "'Write the changelog' failed: Usage limit. It will try another eligible account when its background work ends.",
+    );
     const queuedReport = (id: string) => ({
       messageId: MessageId.make(id),
       text: "done",

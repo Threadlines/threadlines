@@ -193,7 +193,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
         UPDATE projection_thread_sessions
         SET continue_at_reset = ${continueAtReset === null ? null : JSON.stringify(continueAtReset)},
             last_error_usage_limit = CASE WHEN json_valid(last_error_usage_limit)
-              THEN json_remove(last_error_usage_limit, '$.pendingSwitch')
+              THEN json_remove(last_error_usage_limit, '$.pendingSwitch', '$.switchAfterWork')
               ELSE last_error_usage_limit
             END
         WHERE thread_id = ${threadId}

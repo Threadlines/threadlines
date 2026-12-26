@@ -281,6 +281,8 @@ interface HubProcess {
   readonly origin: string;
   readonly token: string;
   readonly startedAtMillis: number;
+  /** False when it was started for Android only. */
+  readonly listsSimulators: boolean;
 }
 
 interface RunningHost {
@@ -604,12 +606,12 @@ const deviceHostEnvironment = (
     : rest;
 };
 
-/** Only a Mac can list Apple simulators; elsewhere the hub's attempt surfaces as an error. */
-const hubPlatformArguments = (hostPlatform: NodeJS.Platform) =>
-  hostPlatform === "darwin" ? [] : ["--platform", "android"];
+/** Only a Mac with Apple's developer tools can list simulators; without them `xcrun` offers to install them. */
+const canListSimulators = (hostPlatform: NodeJS.Platform) =>
+  hostPlatform === "darwin" && isCommandAvailable("xcrun");
 
 /** The hub's arguments: loopback only, token required, no device list or boot controls of its own. */
-export const hubArguments = (entryPath: string, port: number, hostPlatform: NodeJS.Platform) => [
+export const hubArguments = (entryPath: string, port: number, listsSimulators: boolean) => [
   entryPath,
   "--port",
   String(port),
@@ -618,7 +620,7 @@ export const hubArguments = (entryPath: string, port: number, hostPlatform: Node
   "--require-token",
   "--hide-sidebar",
   "--hide-boot-device",
-  ...hubPlatformArguments(hostPlatform),
+  ...(listsSimulators ? [] : ["--platform", "android"]),
 ];
 
 const isProcessAlive = (pid: number) =>
@@ -674,7 +676,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     platform: DevicePlatform,
   ): Effect.fn.Return<DevicePlatformAvailability> {
     if (platform === "ios") {
-      const hasXcrun = hostPlatform === "darwin" && isCommandAvailable("xcrun");
+      const hasXcrun = canListSimulators(hostPlatform);
       const reason = platformReason(platform, hostPlatform, EMPTY_ANDROID_SDK, hasXcrun);
       return reason !== null
         ? { platform, available: false, reason }
@@ -832,9 +834,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         withPath,
         Effect.mapError(installFailure("preparing Node.js")),
       );
+      const listsSimulators = canListSimulators(hostPlatform);
       const child = yield* spawner
         .spawn(
-          ChildProcess.make(node.node, hubArguments(hubTool.entryPath, reserved, hostPlatform), {
+          ChildProcess.make(node.node, hubArguments(hubTool.entryPath, reserved, listsSimulators), {
             cwd: deviceStateDir(path, stateDir),
             detached: false,
             shell: false,
@@ -875,6 +878,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         token: announced.value.token,
         startedAtMillis,
         nodePath: node.node,
+        listsSimulators,
       };
       yield* recordHub(hub, hubTool);
       yield* Effect.logInfo("Device hub started", {
@@ -1214,7 +1218,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     // daemon outlives the hub, and close needs its endpoint if the restart fails.
     if (running) {
       const alive = yield* running.hub.child.isRunning.pipe(Effect.orElseSucceed(() => false));
-      if (alive) return running;
+      // Apple's tools installed since it started: a new hub lists simulators too.
+      const missesSimulators = !running.hub.listsSimulators && canListSimulators(hostPlatform);
+      if (alive && !missesSimulators) return running;
     }
     if (!(yield* isDeviceToolInstalled(stateDir, "hub").pipe(services, withPath))) {
       yield* onPhase("installing", `Installing the device hub ${DEVICE_HUB_VERSION}…`);
