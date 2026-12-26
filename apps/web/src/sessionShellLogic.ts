@@ -421,7 +421,7 @@ export function derivePendingApprovals(
     });
 }
 
-function parseUserInputQuestions(
+export function parseUserInputQuestions(
   payload: Record<string, unknown> | null,
 ): ReadonlyArray<UserInputQuestion> | null {
   const questions = payload?.questions;

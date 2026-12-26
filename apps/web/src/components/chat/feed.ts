@@ -32,7 +32,7 @@ import { feedStep, stepLandedAt } from "./feedSteps";
 import { feedPartId, foldsAsProgressNote, type FeedList, type FeedView } from "./feedView";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 import { isSideRow, sideLive, type SideAnswerView } from "./sideAnswers";
-import { isAgentRow, isAnswerPanel, rowTurnId, startsExchange } from "./timelineRowKinds";
+import { isAgentRow, isAnswerPanel, rowTurnId, userWrote } from "./timelineRowKinds";
 
 /** How many updates stay in short form above the one the agent is on. */
 const SHORT_UPDATES = 2;
@@ -166,7 +166,7 @@ export function placeFeeds(
   const owners = roomTurnOwners(
     rows.flatMap((row) => (row.kind === "message" ? [row.message] : [])),
   );
-  // A message you send mid-turn starts another Feed of the same turn. The
+  // A message or an answer you send mid-turn starts another Feed of the same turn. The
   // checkpoint is the whole turn's, so each then lists its own files.
   const feedsOf = new Map<TurnId, number>();
   const diffs = new Map<TurnId, TurnDiffSummary>();
@@ -219,7 +219,7 @@ function endsStretch(row: MessagesTimelineRow): boolean {
   return (
     row.kind === "fork-context" ||
     row.kind === "moved-in" ||
-    (row.kind === "message" && (startsExchange(row.message) || row.message.fromAgent !== undefined))
+    (row.kind === "message" && (userWrote(row.message) || row.message.fromAgent !== undefined))
   );
 }
 
@@ -257,7 +257,7 @@ function findStretches(rows: ReadonlyArray<MessagesTimelineRow>, heldAt: string 
       boundary = row.id;
       inExchange = 0;
       askedFrom = null;
-      if (row.kind === "message" && startsExchange(row.message)) {
+      if (row.kind === "message" && userWrote(row.message)) {
         // Sent from another device while this reader holds the chat, it waits.
         if (heldAt === null || row.message.createdAt <= heldAt) {
           for (; exchange < stretches.length; exchange += 1) stretches[exchange]!.over = true;

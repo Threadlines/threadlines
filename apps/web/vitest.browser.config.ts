@@ -36,7 +36,7 @@ export default mergeConfig(
       },
       include: ["src/**/*.browser.tsx"],
       // CI splits the suite across `--shard` jobs by recorded file time.
-      sequence: { sequencer: createWeightedShardSequencer(shardWeights) },
+      sequence: { sequencer: createWeightedShardSequencer(shardWeights, { parallelFiles: true }) },
       ...shardTimingsConfig(),
       // Each tab runs a Chromium renderer. Leave room for other worktrees.
       // THREADLINES_TEST_WORKERS overrides the local default.

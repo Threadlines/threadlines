@@ -16,6 +16,12 @@ import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { agentPageFrameHeight } from "@threadlines/shared/agentPages";
+import {
+  foldedQuestion,
+  questionAnswerText,
+  type QuestionReply,
+  questionReplyOpens,
+} from "../../questionReply";
 import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
 import { type RoomAgentNames, roomAgentKey, roomTurnOwners } from "../../rooms";
 import {
@@ -70,7 +76,14 @@ import {
   type FeedUpdateRowData,
 } from "./feed";
 import { sameFeedView, type FeedView } from "./feedView";
-import { isAgentRow, isAnswerPanel, rowTurnId, startsExchange } from "./timelineRowKinds";
+import {
+  answersWaitingAgent,
+  isAgentRow,
+  isAnswerPanel,
+  rowTurnId,
+  startsExchange,
+  userWrote,
+} from "./timelineRowKinds";
 import type { LiveCommandOutput } from "./backgroundRunOutput";
 import {
   deriveTimelineRowsShared,
@@ -701,6 +714,7 @@ function independentExchange(input: TimelineRowsInput): number {
       if (entry.message.sideTurnId !== undefined || entry.message.fromAgent !== undefined)
         return -1;
       if (startsExchange(entry.message)) return concrete ? i : -1;
+      if (answersWaitingAgent(entry.message)) continue;
       if (
         entry.message.role !== "assistant" ||
         (entry.message.turnId ?? null) !== (activeTurnId ?? null)
@@ -1505,7 +1519,7 @@ function placeAgentLines(
     row.kind === "moved-in" ||
     (row.kind === "message" &&
       !isSideRow(row) &&
-      (startsExchange(row.message) || row.message.fromAgent !== undefined));
+      (userWrote(row.message) || row.message.fromAgent !== undefined));
   const isAnswer = (row: MessagesTimelineRow) => row.kind === "message" && row.turnSummary !== null;
 
   // Side exchanges: who answers each (null: the thread's own agent), how it
@@ -3290,6 +3304,10 @@ function estimateRowContentHeight(
         return RESTART_ROW_ESTIMATED_PX;
       }
       if (row.message.role === "user") {
+        const reply = row.message.questionReply;
+        // The bubble takes 80% of the content box, less its padding.
+        const bubbleWidth = Math.max(80, contentWidth * 0.8 - 34);
+        if (reply) return 78 + estimateQuestionReplyHeight(reply, bubbleWidth);
         const text = deriveDisplayedUserMessageState(row.message.text, {
           hasAttachments: (row.message.attachments?.length ?? 0) > 0,
         }).visibleText;
@@ -3304,14 +3322,7 @@ function estimateRowContentHeight(
         if (shouldCollapseUserMessage(text)) {
           return 252 + images + files + gap;
         }
-        // The bubble takes 80% of the content box, less its padding.
-        return (
-          78 +
-          gap +
-          estimateTextLines(text, Math.max(80, contentWidth * 0.8 - 34)) * TEXT_LINE_PX +
-          images +
-          files
-        );
+        return 78 + gap + estimateTextLines(text, bubbleWidth) * TEXT_LINE_PX + images + files;
       }
       return 0;
     }
@@ -3610,6 +3621,25 @@ function estimateMarkdownHeight(text: string, widthPx: number): number {
 
   flushProseBuffer();
   return height;
+}
+
+/** An answer to an agent's questions as it shows folded (QuestionReply.tsx):
+ *  each question in small text, up to three lines, over its answer. */
+function estimateQuestionReplyHeight(reply: QuestionReply, widthPx: number): number {
+  const items = reply.items.reduce((height, item) => {
+    const question = Math.min(3, estimateTextLines(foldedQuestion(item.question), widthPx * 1.15));
+    // Answers stand past their glyph, 4px apart.
+    const answers = questionAnswerText(item);
+    const picks = item.answer === "picked" ? answers.split("\n").length : answers ? 1 : 0;
+    return (
+      height + question * 18 + estimateTextLines(answers, widthPx - 22) * TEXT_LINE_PX + picks * 4
+    );
+  }, 0);
+  const chat =
+    reply.chatReply === null ? 0 : 6 + estimateTextLines(reply.chatReply, widthPx) * TEXT_LINE_PX;
+  // On a phone "Show all choices" takes a line above the time.
+  const toggle = questionReplyOpens(reply) && widthPx < 260 ? 26 : 0;
+  return items + (reply.items.length - 1) * 12 + chat + toggle;
 }
 
 /** Rendered lines of `text` in a box `widthPx` wide, a blank line counting

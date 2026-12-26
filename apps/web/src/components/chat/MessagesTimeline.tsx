@@ -103,6 +103,8 @@ import {
 import { agentPageHookMiddlePx, AgentPageRow } from "./AgentPageRow";
 import { McpAppCard } from "./McpAppCard";
 import { isSecretAnswerMessage, SecretAnswerRow } from "./SecretAnswerRow";
+import { QuestionReplyItems } from "./QuestionReply";
+import { questionReplyOpens, questionReplyText } from "../../questionReply";
 import {
   CodeBlockRunScopeContext,
   CommandOutputMessage,
@@ -304,7 +306,7 @@ import {
   onceFoldDrawn,
 } from "./openFolds";
 import { createStillEnd, END_ROOM_ATTRIBUTE, type StillEnd } from "./stillEnd";
-import { startsExchange } from "./timelineRowKinds";
+import { userWrote } from "./timelineRowKinds";
 import { ShowLessButton } from "./ShowLessButton";
 import {
   WorkingAnchorDots,
@@ -2768,7 +2770,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   // Your next message folds the last Feed away: the chat starts over at its end.
   const exchangeId = useMemo(
-    () => rows.findLast((row) => row.kind === "message" && startsExchange(row.message))?.id,
+    () => rows.findLast((row) => row.kind === "message" && userWrote(row.message))?.id,
     [rows],
   );
   useLayoutEffect(() => stillEndRef.current?.drop({ now: true }), [exchangeId]);
@@ -3991,9 +3993,22 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
     foldRef: runFoldRef,
     messageRef: runMessageRef,
   } = useRunMessageFold(row.id, runMessage !== null);
-  const displayedUserMessage = deriveDisplayedUserMessageState(row.message.text, {
-    hasAttachments: messageAttachments.length > 0,
-  });
+  // An answer to an agent's questions shows them over it; the message's own
+  // text is only what the user wrote in the chat instead of choosing.
+  const reply = row.message.questionReply;
+  const replyOpened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
+  const displayedUserMessage = deriveDisplayedUserMessageState(
+    reply ? (reply.chatReply ?? "") : row.message.text,
+    { hasAttachments: messageAttachments.length > 0 },
+  );
+  const copyText = reply ? questionReplyText(reply) : displayedUserMessage.copyText;
+  const threadRef = useMemo(
+    () =>
+      ctx.activeThreadId === null
+        ? null
+        : { environmentId: ctx.activeThreadEnvironmentId, threadId: ctx.activeThreadId },
+    [ctx.activeThreadEnvironmentId, ctx.activeThreadId],
+  );
   const terminalContexts = displayedUserMessage.contexts;
   const transcriptHighlights = displayedUserMessage.transcriptHighlights;
   const pickedElements = displayedUserMessage.pickedElements.map((context, index) => ({
@@ -4063,6 +4078,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
           ref={runMessageRef}
           // A run's message, just opened, takes focus from the line that opened it.
           tabIndex={runMessage !== null ? -1 : undefined}
+          data-open-fold={reply && replyOpened ? "footer" : undefined}
           className="group relative max-w-[80%] rounded-4xl bg-secondary px-3.5 py-2.5 outline-none"
         >
           <TimelineFileAttachmentChips attachments={messageAttachments} className="mb-2" />
@@ -4077,6 +4093,25 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
               {row.message.removedPictures === 1
                 ? "Picture removed"
                 : `${row.message.removedPictures} pictures removed`}
+            </div>
+          ) : null}
+          {reply ? (
+            <div className={cn(reply.chatReply !== null && "mb-1.5")}>
+              <QuestionReplyItems
+                reply={reply}
+                opened={replyOpened || !questionReplyOpens(reply)}
+                // A message has one body to quote from: a chat reply's own words.
+                transcriptMessageId={
+                  reply.standIn || reply.chatReply !== null ? undefined : row.message.id
+                }
+                skills={ctx.skills}
+                threadRef={threadRef}
+                searchHighlightQuery={
+                  ctx.activeSearchTargetMessageId === row.message.id
+                    ? ctx.searchTargetQuery
+                    : undefined
+                }
+              />
             </div>
           ) : null}
           <CollapsibleUserMessageBody
@@ -4096,17 +4131,32 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
             searchHighlightQuery={
               ctx.activeSearchTargetMessageId === row.message.id ? ctx.searchTargetQuery : undefined
             }
+            footerStart={
+              reply && questionReplyOpens(reply) ? (
+                <MessageFoldButton
+                  expanded={replyOpened}
+                  label={
+                    reply.items.some((item) => item.choices.length > 0)
+                      ? "Show all choices"
+                      : reply.items.length > 1
+                        ? "Show full questions"
+                        : "Show full question"
+                  }
+                  onToggle={() => setAgentMessageOpened(ctx.routeThreadKey, row.id, !replyOpened)}
+                />
+              ) : undefined
+            }
             footer={
               <>
                 <div className="flex items-center gap-1.5">
                   <div className={USER_MESSAGE_ACTIONS_CLASS}>
-                    {displayedUserMessage.copyText && (
+                    {copyText && (
                       <MessageCopyButton
-                        text={displayedUserMessage.copyText}
+                        text={copyText}
                         className="text-muted-foreground hover:text-foreground"
                       />
                     )}
-                    {(displayedUserMessage.copyText || messageAttachments.length > 0) && (
+                    {(copyText || messageAttachments.length > 0) && reply?.standIn !== true && (
                       <ContinueInNewThreadButton messageId={row.message.id} />
                     )}
                     {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}
@@ -7667,6 +7717,8 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
    *  click would, and the reader can fold it again. */
   findOpenRequest?: number | undefined;
   searchHighlightQuery?: string | undefined;
+  /** What stands at the start of the footer's line, before the message's own fold. */
+  footerStart?: ReactNode;
   footer?: ReactNode;
   /**
    * A run's first message, opened from its one-line fold: drawn whole (no
@@ -7751,10 +7803,13 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
         <div
           className={cn(
             "mt-1.5 flex flex-wrap items-center gap-x-2",
-            (canCollapse || onFold) && props.footer ? "justify-between" : "justify-end",
+            (canCollapse || onFold || props.footerStart) && props.footer
+              ? "justify-between"
+              : "justify-end",
           )}
           data-user-message-footer="true"
         >
+          {props.footerStart}
           {canCollapse ? (
             <MessageFoldButton
               expanded={expanded}
@@ -7773,7 +7828,12 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
 });
 
 /** Opens a folded message or folds it again, under its text. */
-function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
+function MessageFoldButton(props: {
+  expanded: boolean;
+  onToggle: () => void;
+  /** What it opens, when that is not the message itself. */
+  label?: string | undefined;
+}) {
   return (
     <Button
       type="button"
@@ -7782,9 +7842,10 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
       aria-expanded={props.expanded}
       data-scroll-anchor-ignore
       onClick={props.onToggle}
-      className="-ml-1 h-6 rounded-md px-1.5 text-xs text-muted-foreground/72 hover:bg-muted/55 hover:text-foreground/85"
+      // Its words start where the message's do.
+      className="-ml-[7px] h-6 rounded-md px-1.5 text-xs text-muted-foreground/72 hover:bg-muted/55 hover:text-foreground/85"
     >
-      {props.expanded ? "Show less" : "Show full message"}
+      {props.expanded ? "Show less" : (props.label ?? "Show full message")}
     </Button>
   );
 }

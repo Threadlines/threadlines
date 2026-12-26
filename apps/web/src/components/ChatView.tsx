@@ -205,6 +205,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
 import { usePendingUserInputDraft } from "../hooks/usePendingUserInputDraft";
+import { questionReplyText } from "../questionReply";
 import {
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
@@ -3293,6 +3294,8 @@ export default function ChatView(props: ChatViewProps) {
       derivationThreadKey,
     ],
   );
+  const timelineEntriesRef = useRef(timelineEntries);
+  timelineEntriesRef.current = timelineEntries;
   const [sideBoxHost, setSideBoxHost] = useState<HTMLDivElement | null>(null);
   const rise = useSideRise(activeThreadId, sideAnswers, timelineEntries, legendListRef);
   const sideBoxShown = sideBoxHost !== null && rise.visible.size > 0;
@@ -9607,10 +9610,20 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
 
-      const selectedMessage = activeThread.messages.find((message) => message.id === messageId);
-      if (!selectedMessage) {
+      const storedMessage = activeThread.messages.find((message) => message.id === messageId);
+      if (!storedMessage) {
         return;
       }
+      // An answer to an agent's questions reads as the chat shows it, without
+      // the words written for the agent.
+      const reply = timelineEntriesRef.current.flatMap((entry) =>
+        entry.kind === "message" && entry.message.id === messageId && entry.message.questionReply
+          ? [entry.message.questionReply]
+          : [],
+      )[0];
+      const selectedMessage = reply
+        ? { ...storedMessage, text: questionReplyText(reply) }
+        : storedMessage;
 
       const editsUserPrompt = selectedMessage.role === "user";
       const displayedUserMessage = editsUserPrompt
@@ -9636,8 +9649,8 @@ export default function ChatView(props: ChatViewProps) {
         // A message from before the server kept those has at least its
         // attached blocks after the user's words.
         instructionPastes:
-          selectedMessage.pastedRanges !== undefined
-            ? pastedTextsIn(selectedMessage.text, selectedMessage.pastedRanges)
+          storedMessage.pastedRanges !== undefined
+            ? pastedTextsIn(storedMessage.text, storedMessage.pastedRanges)
             : [preservedInstructionSuffix],
         replacementAttachments: editsUserPrompt ? (selectedMessage.attachments ?? []) : [],
         replacementSkills: editsUserPrompt ? (selectedMessage.skills ?? []) : [],

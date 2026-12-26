@@ -623,6 +623,8 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
       return notable(phrase("Asked to change settings", "Asking to change settings"));
     case "secret_request":
       return notable(phrase("Asked for a key", "Asking for a key"));
+    case "ask_choice":
+      return notable(phrase("Asked you a question", "Asking you a question"), "question");
     case "project_note_read":
       return routine(phrase("Read a project note", "Reading a project note"), "read");
     case "project_note_write":

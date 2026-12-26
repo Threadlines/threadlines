@@ -6,6 +6,10 @@ import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import type { ChatMessage } from "../../types";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
+/** An answer the agent stopped for, partway through its turn (questionReply.ts). */
+export const answersWaitingAgent = (message: Pick<ChatMessage, "questionReply">) =>
+  message.questionReply?.agentWaited === true;
+
 /**
  * The user writing starts an exchange. A message one room agent wrote to
  * another (a hand-off, its reply) happens inside the exchange: it neither
@@ -13,11 +17,13 @@ import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
  * another thread (child threads: a parent's request, a child's answer) or
  * from an agent outside Threadlines starts a turn of its own, so it starts an
  * exchange the way the user's would, unless it was steered into the turn
- * already running (isTurnAside).
+ * already running (isTurnAside). Nor does an answer the agent waited for: its
+ * turn goes on, and so do that turn's time, edits and checks.
  */
 export const startsExchange = (
   message: Pick<
     ChatMessage,
+    | "questionReply"
     | "role"
     | "fromAgent"
     | "fromThread"
@@ -28,10 +34,15 @@ export const startsExchange = (
     | "requestOutcome"
   >,
 ) =>
-  isUserWrittenMessage(message) ||
+  (isUserWrittenMessage(message) && !answersWaitingAgent(message)) ||
   (message.role === "user" &&
     (message.fromThread !== undefined || message.fromOutside !== undefined) &&
     !isTurnAside(message));
+
+/** Whether the agent's rows above a message end there: it starts an exchange,
+ *  or answers what the agent stopped to ask and its turn goes on below. */
+export const userWrote = (message: Parameters<typeof startsExchange>[0]) =>
+  startsExchange(message) || answersWaitingAgent(message);
 
 /** The turn a row shows, for placing what belongs after it; null when it names none. */
 export function rowTurnId(row: MessagesTimelineRow): TurnId | null {

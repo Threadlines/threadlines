@@ -4812,6 +4812,60 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
     }),
   );
 
+  it.effect("marks only the answer an outside agent gave as that agent's", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const session = yield* provider.startSession(asThreadId("thread-answers"), {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId: asThreadId("thread-answers"),
+        runtimeMode: "full-access",
+      });
+      const receivedRef = yield* Ref.make<Array<unknown>>([]);
+      const consumer = yield* Stream.take(provider.streamEvents, 2).pipe(
+        Stream.runForEach((event) =>
+          Ref.update(receivedRef, (current) => [...current, event.payload]),
+        ),
+        Effect.forkChild,
+      );
+      yield* advanceTestClock(50);
+      const answers = { color: "Blue" };
+      const respond = (requestId: string, answeredBy?: string) =>
+        provider.respondToUserInput({
+          threadId: session.threadId,
+          requestId: asRequestId(requestId),
+          answers,
+          ...(answeredBy !== undefined ? { answeredBy } : {}),
+        });
+      const resolve = (requestId: string) =>
+        fanout.codex.emit({
+          type: "user-input.resolved",
+          eventId: asEventId(`evt-${requestId}`),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          threadId: session.threadId,
+          requestId: asRequestId(requestId),
+          payload: { answers },
+        });
+
+      yield* respond("outside", "Scout (outside agent)");
+      resolve("outside");
+      // The agent's answer was refused, and the user gave their own.
+      fanout.codex.respondToUserInput.mockImplementationOnce(() =>
+        Effect.die(new Error("not taken")),
+      );
+      yield* respond("mine", "Scout (outside agent)").pipe(Effect.exit);
+      yield* respond("mine");
+      resolve("mine");
+
+      yield* Fiber.join(consumer);
+      assert.deepEqual(yield* Ref.get(receivedRef), [
+        { answers, answeredBy: "Scout (outside agent)" },
+        { answers },
+      ]);
+    }),
+  );
+
   it.effect("fans out canonical runtime events in emission order", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;

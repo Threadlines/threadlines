@@ -82,6 +82,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../session-logic";
+import { withoutRepeatedQuestions, withQuestionReplies } from "../questionReply";
 import { deriveSideAnswers, isSideActivity, isSideMessage } from "./chat/sideAnswers";
 
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "threadlines:last-invoked-script-by-project";
@@ -3079,8 +3080,9 @@ export const deriveThreadSideAnswers = threadMemo(
 );
 
 /**
- * The conversation's rows: messages (side questions aside), plans, steps,
- * pages, command cards, agents and where a moved thread's history ends.
+ * The conversation's rows: messages (side questions aside, the user's answers
+ * to questions included), plans, steps, pages, command cards, agents and where
+ * a moved thread's history ends.
  */
 export const deriveThreadTimelineEntries = threadMemo(
   (
@@ -3094,11 +3096,15 @@ export const deriveThreadTimelineEntries = threadMemo(
     commandRequests: ReadonlyArray<OrchestrationCommandRequest>,
     workflowRuns: ReadonlyArray<OrchestrationWorkflowRun>,
     movedInEntries: ReadonlyArray<MovedInEntry>,
-  ) =>
-    deriveTimelineEntries(
+  ) => {
+    const shownMessages = withQuestionReplies(
       messages.filter((message) => !isSideMessage(message)),
-      proposedPlans,
       workEntries,
+    );
+    return deriveTimelineEntries(
+      shownMessages,
+      proposedPlans,
+      withoutRepeatedQuestions(workEntries, shownMessages),
       subagentResults,
       forkContexts,
       subagentLiveEntries,
@@ -3106,7 +3112,8 @@ export const deriveThreadTimelineEntries = threadMemo(
       commandRequests,
       workflowRuns,
       movedInEntries,
-    ),
+    );
+  },
 );
 
 /** Whether a context compaction is under way (it holds the Compact control). */

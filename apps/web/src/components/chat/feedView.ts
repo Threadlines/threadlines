@@ -10,7 +10,7 @@ import { IMAGE_FILE_EXTENSIONS } from "../../lib/imageFilePaths";
 import { findBareImagePaths } from "../../markdown-links";
 import type { TimelineEntry } from "../../session-logic";
 import { feedStep, stepLandedAt } from "./feedSteps";
-import { startsExchange } from "./timelineRowKinds";
+import { userWrote } from "./timelineRowKinds";
 
 export interface FeedView {
   /**
@@ -80,7 +80,7 @@ export function newestFeedEvent(entries: ReadonlyArray<TimelineEntry>): FeedEven
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     if (entry.kind === "message") {
-      if (!startsExchange(entry.message)) continue;
+      if (!userWrote(entry.message)) continue;
       const { id, createdAt } = entry.message;
       return newest !== null && newest.at >= createdAt ? newest : { id, at: createdAt };
     }

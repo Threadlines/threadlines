@@ -1580,6 +1580,38 @@ describe("finished turns and the live step", () => {
       ).toEqual(["user", "feed", "waited", "answer", "next"]);
     });
 
+    it("starts again under your answer to a question it stopped for", () => {
+      const picked = userEntry("picked", at(9));
+      const rows = derive(
+        [
+          ...turn,
+          workEntry("asked", at(8), { itemType: "dynamic_tool_call", toolTitle: "Question" }),
+          {
+            ...picked,
+            message: {
+              ...picked.message,
+              turnId: "turn-1" as never,
+              questionReply: { items: [], chatReply: null, agentWaited: true, standIn: true },
+            },
+          },
+          assistantEntry("note-4", at(10)),
+          workEntry("read-5", at(11)),
+        ],
+        { ...working, ...feed },
+      );
+      expect(shown(rows)).toEqual([
+        "user",
+        "feed",
+        "note-3",
+        "asked",
+        "picked",
+        "feed",
+        "note-4",
+        "newest read-5",
+      ]);
+      expect(rows.flatMap((row) => (row.kind === "feed" ? [row.live] : []))).toEqual([false, true]);
+    });
+
     it("draws the work of an agent it asked, and folds the question once that is answered", () => {
       const sideTurnId = SideTurnId.make("side");
       const asked = (state: "answering" | "answered") => {
@@ -1940,6 +1972,25 @@ describe("finished turns and the live step", () => {
     ]);
 
     // Timed from the user's message, with the work before the hand-off.
+    expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({ workedMs: 75_000 });
+  });
+
+  it("keeps a turn whole when you answer the question it waited on", () => {
+    const answered = userEntry("picked", "2026-01-01T00:00:50Z");
+    const rows = derive([
+      userEntry("user-1", "2026-01-01T00:00:00Z"),
+      workEntry("read", "2026-01-01T00:00:07Z"),
+      {
+        ...answered,
+        message: {
+          ...answered.message,
+          turnId: "turn-1" as never,
+          questionReply: { items: [], chatReply: null, agentWaited: true, standIn: true },
+        },
+      },
+      assistantEntry("answer", "2026-01-01T00:01:00Z", "2026-01-01T00:01:15Z"),
+    ]);
+
     expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({ workedMs: 75_000 });
   });
 

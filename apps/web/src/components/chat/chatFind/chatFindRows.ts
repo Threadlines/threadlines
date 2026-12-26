@@ -12,6 +12,7 @@
 import { deriveDisplayedUserMessageState } from "../../../lib/terminalContext";
 import type { InlineSkill } from "../../../lib/inlineMarkdownTokens";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "../../../proposedPlan";
+import { questionReplyTexts } from "../../../questionReply";
 import type { ChatMessage } from "../../../types";
 import { type MessagesTimelineRow, timelineMessageView } from "../MessagesTimeline.logic";
 import { sideLive, sideResult } from "../sideAnswers";
@@ -76,14 +77,21 @@ function messageBlocks(
     }
     case "user":
       return cached(message, `${view}|${contextKey}`, () => {
-        const displayed = deriveDisplayedUserMessageState(message.text, {
-          hasAttachments: (message.attachments?.length ?? 0) > 0,
-        });
-        return findableUserMessageBlocks({
-          text: displayed.visibleText,
-          terminalContexts: displayed.contexts,
-          skills: context.skills,
-        });
+        const reply = message.questionReply;
+        const displayed = deriveDisplayedUserMessageState(
+          reply ? (reply.chatReply ?? "") : message.text,
+          { hasAttachments: (message.attachments?.length ?? 0) > 0 },
+        );
+        return [
+          ...(reply ? questionReplyTexts(reply) : []).flatMap((text) =>
+            findableUserMessageBlocks({ text, terminalContexts: [], skills: context.skills }),
+          ),
+          ...findableUserMessageBlocks({
+            text: displayed.visibleText,
+            terminalContexts: displayed.contexts,
+            skills: context.skills,
+          }),
+        ];
       });
     case "agent-message":
       // A hand-off's reply that repeats the answer above it shows one line.
