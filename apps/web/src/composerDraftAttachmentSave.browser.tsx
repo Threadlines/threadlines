@@ -1,7 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
-import { EnvironmentId, ThreadId } from "@threadlines/contracts";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, MessageId, ThreadId } from "@threadlines/contracts";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { addFilesToThreadDraft } from "./components/chat/threadDraftFiles";
 import { saveComposerDraftAttachments } from "./composerDraftAttachmentSave";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
@@ -15,6 +16,7 @@ import {
   clearAttachmentBlobsForTest,
   createMemoryAttachmentBlobBackend,
   draftAttachmentBlobKey,
+  drawingAttachmentBlobKey,
   putAttachmentBlob,
   readAttachmentBlob,
   setAttachmentBlobBackendForTest,
@@ -346,10 +348,17 @@ describe("saveComposerDraftAttachments", () => {
 describe("drafts kept across tabs and reloads", () => {
   const otherThread = scopeThreadRef(EnvironmentId.make("env-save"), ThreadId.make("thread-other"));
   const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
+  interface StoredDraft {
+    prompt: string;
+    attachments?: Array<{ id: string; name: string; mimeType: string; sizeBytes: number }>;
+    terminalContexts?: Array<{ lineEnd: number }>;
+    transcriptHighlightContexts?: Array<{ note: string | null }>;
+    drawingContexts?: Array<{ id: string; note: string | null }>;
+  }
   const storedDrafts = () =>
     (
       JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "{}") as {
-        state?: { draftsByThreadKey?: Record<string, { prompt: string }> };
+        state?: { draftsByThreadKey?: Record<string, StoredDraft> };
       }
     ).state?.draftsByThreadKey ?? {};
 
@@ -361,13 +370,18 @@ describe("drafts kept across tabs and reloads", () => {
   });
 
   /** Another tab's write: it changes storage and leaves its own writer stamp. */
-  function writeFromAnotherTab(edit: (drafts: Record<string, { prompt: string }>) => void) {
+  function writeFromAnotherTab(edit: (drafts: Record<string, StoredDraft>) => void) {
     const raw = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "{}") as {
-      state: { draftsByThreadKey: Record<string, { prompt: string }> };
+      state: { draftsByThreadKey: Record<string, StoredDraft> };
     };
     edit(raw.state.draftsByThreadKey);
     localStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, JSON.stringify(raw));
     localStorage.setItem(`${COMPOSER_DRAFT_STORAGE_KEY}:writer`, "another-tab:1");
+  }
+
+  /** What the browser tells every window but the one that saved. */
+  function tellOfSave() {
+    window.dispatchEvent(new StorageEvent("storage", { key: COMPOSER_DRAFT_STORAGE_KEY }));
   }
 
   it("keeps a draft another tab changed when this tab saves a different one", async () => {
@@ -461,6 +475,349 @@ describe("drafts kept across tabs and reloads", () => {
     await settle();
 
     expect(storedDrafts()[threadKey]?.prompt).toBe("newer prompt from other tab");
+  });
+
+  it("adds a picture beside what another window put in the draft since, not to the copy held here", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "first words");
+    await settle();
+    // The other window goes on writing, and adds a picture of its own.
+    await putAttachmentBlob(
+      draftAttachmentBlobKey("theirs"),
+      new Blob([new Uint8Array(8)], { type: "image/png" }),
+    );
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey]!.prompt = "first words and more";
+      drafts[threadKey]!.attachments = [
+        { id: "theirs", name: "theirs.png", mimeType: "image/png", sizeBytes: 8 },
+      ];
+    });
+
+    expect(
+      await addFilesToThreadDraft(threadRef, [
+        new File([new Uint8Array(16)], "ours.png", { type: "image/png" }),
+      ]),
+    ).toBe(true);
+    await settle();
+
+    const names = (attachments?: ReadonlyArray<{ readonly name: string }>) =>
+      attachments?.map(({ name }) => name);
+    const shown = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    expect([shown?.prompt, names(shown?.attachments)]).toEqual([
+      "first words and more",
+      ["theirs.png", "ours.png"],
+    ]);
+    const saved = storedDrafts()[threadKey];
+    expect([saved?.prompt, names(saved?.attachments)]).toEqual([
+      "first words and more",
+      ["theirs.png", "ours.png"],
+    ]);
+  });
+
+  it("keeps a picture another window adds while this one is changing the same draft", async () => {
+    const store = useComposerDraftStore.getState();
+    const shown = () => useComposerDraftStore.getState().getComposerDraft(threadRef);
+    const names = () => ({
+      shown: shown()?.attachments.map(({ id }) => id),
+      saved: storedDrafts()[threadKey]?.attachments?.map(({ id }) => id),
+    });
+    const addFromAnotherWindow = async (id: string) => {
+      await putAttachmentBlob(
+        draftAttachmentBlobKey(id),
+        new Blob([new Uint8Array(8)], { type: "image/png" }),
+      );
+      writeFromAnotherTab((drafts) => {
+        const { prompt, attachments = [] } = drafts[threadKey]!;
+        const added = { id, name: `${id}.png`, mimeType: "image/png", sizeBytes: 8 };
+        drafts[threadKey] = { prompt, attachments: [...attachments, added] };
+      });
+      tellOfSave();
+      await waitForComposerDraftHydration();
+      await settle();
+    };
+    store.setPrompt(threadRef, "first words");
+    store.addAttachments(threadRef, [imageFile("ours", 16)]);
+    await saveComposerDraftAttachments(threadRef);
+    await settle();
+
+    // Typed here, not written yet.
+    store.setPrompt(threadRef, "first words, and more typed here");
+    await addFromAnotherWindow("added-there");
+    expect(shown()?.prompt).toBe("first words, and more typed here");
+    expect(storedDrafts()[threadKey]?.prompt).toBe("first words, and more typed here");
+    expect(names()).toEqual({ shown: ["ours", "added-there"], saved: ["ours", "added-there"] });
+
+    // One removed here stays removed.
+    store.removeAttachment(threadRef, "ours");
+    await addFromAnotherWindow("second");
+    expect(names()).toEqual({ shown: ["added-there", "second"], saved: ["added-there", "second"] });
+
+    // Sent here: what went out with the message is gone, the newcomer waits in the draft.
+    store.clearComposerContent(threadRef);
+    await addFromAnotherWindow("late");
+    expect(shown()?.prompt).toBe("");
+    expect(names()).toEqual({ shown: ["late"], saved: ["late"] });
+  });
+
+  it("undoes nothing another window did while a picture added here was being saved", async () => {
+    const names = () => ({
+      shown: useComposerDraftStore
+        .getState()
+        .getComposerDraft(threadRef)
+        ?.attachments.map(({ name }) => name),
+      saved: storedDrafts()[threadKey]?.attachments?.map(({ name }) => name),
+    });
+    const changeFromAnotherWindow = (edit: (draft: StoredDraft) => void) => {
+      writeFromAnotherTab((drafts) => edit(drafts[threadKey]!));
+      tellOfSave();
+    };
+    useComposerDraftStore.getState().setPrompt(threadRef, "first words");
+    await settle();
+    // A drop on the thread's row leaves a second save waiting for a moment.
+    const shot = new File([new Uint8Array(16)], "shot.png", { type: "image/png" });
+    await addFilesToThreadDraft(threadRef, [shot]);
+    changeFromAnotherWindow((draft) => {
+      draft.prompt = "first words, and more typed there";
+    });
+    await settle();
+    expect(storedDrafts()[threadKey]?.prompt).toBe("first words, and more typed there");
+    expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(
+      "first words, and more typed there",
+    );
+    expect(names()).toEqual({ shown: ["shot.png"], saved: ["shot.png"] });
+
+    const second = new File([new Uint8Array(24)], "second.png", { type: "image/png" });
+    await addFilesToThreadDraft(threadRef, [second]);
+    changeFromAnotherWindow((draft) => {
+      draft.attachments = draft.attachments!.filter(({ name }) => name !== "second.png");
+    });
+    await settle();
+    expect(names()).toEqual({ shown: ["shot.png"], saved: ["shot.png"] });
+  });
+
+  it("shows both pictures another window adds one right after the other", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "two of them");
+    await settle();
+    const ids = ["quick-one", "quick-two"];
+    for (const id of ids) {
+      await putAttachmentBlob(
+        draftAttachmentBlobKey(id),
+        new Blob([new Uint8Array(8)], { type: "image/png" }),
+      );
+    }
+    for (const count of [1, 2]) {
+      writeFromAnotherTab((drafts) => {
+        drafts[threadKey]!.attachments = ids
+          .slice(0, count)
+          .map((id) => ({ id, name: `${id}.png`, mimeType: "image/png", sizeBytes: 8 }));
+      });
+      tellOfSave();
+    }
+    await expect
+      .poll(() =>
+        useComposerDraftStore
+          .getState()
+          .getComposerDraft(threadRef)
+          ?.attachments.map(({ id }) => id),
+      )
+      .toEqual(ids);
+  });
+
+  it("says who wrote before other windows hear of the save", async () => {
+    // One that heard first would write its old copy of every draft over it.
+    const written: string[] = [];
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation((key) => {
+      written.push(key);
+    });
+    try {
+      useComposerDraftStore.getState().setPrompt(threadRef, "saved");
+      await settle();
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(written).toEqual([`${COMPOSER_DRAFT_STORAGE_KEY}:writer`, COMPOSER_DRAFT_STORAGE_KEY]);
+  });
+
+  it("keeps what storage doesn't have when another window changes the draft", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "first words");
+    store.addTerminalContexts(threadRef, [
+      {
+        id: "terminal-1",
+        threadId: threadRef.threadId,
+        createdAt: "2026-12-25T00:00:00.000Z",
+        terminalId: "default",
+        terminalLabel: "Terminal 1",
+        lineStart: 1,
+        lineEnd: 1,
+        text: "error: it broke",
+      },
+    ]);
+    // Still on its way to storage: nothing has saved it yet.
+    store.addAttachments(threadRef, [imageFile("fresh", 16)]);
+    await settle();
+
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey]!.prompt = "words from the other window";
+    });
+    tellOfSave();
+
+    const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    expect(draft?.prompt).toBe("words from the other window");
+    expect(draft?.terminalContexts.map(({ text }) => text)).toEqual(["error: it broke"]);
+    expect(draft?.attachments.map(({ id }) => id)).toEqual(["fresh"]);
+
+    // The chip covers more lines there now: the output held here is not theirs.
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey]!.terminalContexts![0]!.lineEnd = 3;
+    });
+    tellOfSave();
+    const [chip] =
+      useComposerDraftStore.getState().getComposerDraft(threadRef)?.terminalContexts ?? [];
+    expect([chip?.lineEnd, chip?.text]).toEqual([3, ""]);
+  });
+
+  /** Holds writes and reads of files until each is released, as large ones would take. */
+  function holdFiles() {
+    const backing = createMemoryAttachmentBlobBackend();
+    const gate = () => {
+      let release: () => void = () => {};
+      const opened = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { opened, release };
+    };
+    const [writes, reads] = [gate(), gate()];
+    setAttachmentBlobBackendForTest({
+      ...backing,
+      get: async (key) => {
+        await reads.opened;
+        return backing.get(key);
+      },
+      put: async (key, blob, updatedAt) => {
+        await writes.opened;
+        return backing.put(key, blob, updatedAt);
+      },
+    });
+    return { backing, releaseWrites: writes.release, releaseReads: reads.release };
+  }
+
+  it("keeps what another window saves while the first picture here is on its way", async () => {
+    const shown = () => useComposerDraftStore.getState().getComposerDraft(threadRef);
+    useComposerDraftStore.getState().setPrompt(otherThread, "unrelated");
+    await settle();
+    const { backing, releaseWrites, releaseReads } = holdFiles();
+    const added = addFilesToThreadDraft(threadRef, [
+      new File([new Uint8Array(16)], "shot.png", { type: "image/png" }),
+    ]);
+    await vi.waitFor(() => expect(shown()?.attachments).toHaveLength(1));
+    await backing.put(
+      draftAttachmentBlobKey("theirs"),
+      new Blob([new Uint8Array(8)], { type: "image/png" }),
+      Date.now(),
+    );
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey] = {
+        prompt: "typed there",
+        attachments: [{ id: "theirs", name: "theirs.png", mimeType: "image/png", sizeBytes: 8 }],
+      };
+    });
+    tellOfSave();
+    expect([shown()?.prompt, storedDrafts()[threadKey]?.prompt]).toEqual([
+      "typed there",
+      "typed there",
+    ]);
+
+    // Ours is saved before theirs has loaded here.
+    releaseWrites();
+    await settle();
+    expect(storedDrafts()[threadKey]?.attachments?.map(({ name }) => name)).toContain("theirs.png");
+    releaseReads();
+    await added;
+    await settle();
+    for (const draft of [shown(), storedDrafts()[threadKey]]) {
+      expect(draft?.attachments?.map(({ name }) => name)).toEqual(["theirs.png", "shot.png"]);
+    }
+  });
+
+  it("leaves the order another window saved alone, so two windows never take turns", async () => {
+    const store = useComposerDraftStore.getState();
+    store.addAttachments(threadRef, [imageFile("one", 16), imageFile("two", 24)]);
+    await saveComposerDraftAttachments(threadRef);
+    await settle();
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey]!.attachments!.reverse();
+    });
+    tellOfSave();
+    // What the open message box does once the draft changes.
+    expect(await saveComposerDraftAttachments(threadRef)).toBe("saved");
+    expect(await savedIds()).toEqual(["two", "one"]);
+  });
+
+  it("keeps both notes when two windows write one on different chips", async () => {
+    const chip = (id: string) => ({
+      id,
+      threadId: threadRef.threadId,
+      createdAt: "2026-12-25T00:00:00.000Z",
+      sourceMessageId: MessageId.make(`message-${id}`),
+      sourceRole: "assistant" as const,
+      selectedText: `text ${id}`,
+      note: "old",
+    });
+    const store = useComposerDraftStore.getState();
+    store.addTranscriptHighlightContext(threadRef, chip("one"));
+    store.addTranscriptHighlightContext(threadRef, chip("two"));
+    await settle();
+    store.updateTranscriptHighlightContextNote(threadRef, "one", "written here");
+    writeFromAnotherTab((drafts) => {
+      drafts[threadKey]!.transcriptHighlightContexts![1]!.note = "written there";
+    });
+    tellOfSave();
+    const notes = (chips?: ReadonlyArray<{ readonly note: string | null }>) =>
+      chips?.map(({ note }) => note);
+    const shown = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    expect(notes(shown?.transcriptHighlightContexts)).toEqual(["written here", "written there"]);
+    expect(notes(storedDrafts()[threadKey]?.transcriptHighlightContexts)).toEqual([
+      "written here",
+      "written there",
+    ]);
+  });
+
+  it("shows the note another window gave a drawing while it was loading here", async () => {
+    const { backing, releaseReads } = holdFiles();
+    await backing.put(
+      drawingAttachmentBlobKey("sketch"),
+      new Blob([new Uint8Array(8)], { type: "image/png" }),
+      Date.now(),
+    );
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "with a drawing");
+    await settle();
+    const drawing = {
+      id: "sketch",
+      threadId: threadRef.threadId,
+      createdAt: "2026-12-25T00:00:00.000Z",
+      note: "old",
+      url: "http://localhost/",
+      elements: [],
+    };
+    for (const note of ["old", "new"]) {
+      writeFromAnotherTab((drafts) => {
+        drafts[threadKey]!.drawingContexts = [{ ...drawing, note }];
+      });
+      tellOfSave();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    releaseReads();
+    await expect
+      .poll(() =>
+        useComposerDraftStore
+          .getState()
+          .getComposerDraft(threadRef)
+          ?.drawingContexts.map(({ note }) => note),
+      )
+      .toEqual(["new"]);
   });
 
   it("brings an empty file back after a reload", async () => {

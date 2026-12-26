@@ -97,8 +97,10 @@ import {
   inboxLiveRowHasAttention,
   inboxLiveRowHolds,
   inboxLiveRowHoldsOpenChild,
+  inboxFamilyRows,
   inboxLiveRowThreadKeys,
   isNeedsUserStatus,
+  placedParentKeyOf,
   labelWrappedRowsByDay,
   inboxThreadKey,
   createInboxRowCache,
@@ -128,6 +130,7 @@ import {
   wrappedShelfRowDoneAt,
   useThreadJumpHintVisibility,
   WRAPPED_DAY_GROUP_LABELS,
+  drawnParentKey,
   type InboxLiveRow,
   type InboxRemoteChild,
   type WrappedDayGroup,
@@ -141,6 +144,8 @@ import {
   InboxRemoteChildRow,
   InboxRemoteDoneRow,
   InboxThreadRow,
+  ONLY_CHILD_PLACE,
+  type FamilyRowPlace,
   type InboxThreadFamily,
   type RemoteChildOpen,
   type RemoteChildSetDone,
@@ -176,10 +181,11 @@ import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
 import {
   InboxLiveList,
   InboxReorderGroup,
-  InboxReorderRow,
   type InboxGroupReorder,
-  type InboxReorder,
+  type InboxThreadDrag,
 } from "./sidebar/InboxLiveList";
+import { PLACEMENT_REFUSALS } from "@threadlines/shared/threadPlacement";
+import { environmentSupportsThreadPlacement, placementCheck } from "../threadPlacement";
 import { GettingStartedList } from "./sidebar/GettingStartedList";
 import { ProjectScopeMenu } from "./sidebar/ProjectScopeMenu";
 import {
@@ -310,6 +316,18 @@ function threadRefsFromKeyList(keyList: string): ScopedThreadRef[] {
     const ref = threadKey ? parseScopedThreadKey(threadKey) : null;
     return ref ? [ref] : [];
   });
+}
+
+/** One object per shape, so a row that keeps its place keeps its props. */
+const FAMILY_ROW_PLACES = new Map<string, FamilyRowPlace>();
+function familyRowPlaceOf({ line, starterLine }: FamilyRowPlace): FamilyRowPlace {
+  const key = JSON.stringify([line, starterLine]);
+  let place = FAMILY_ROW_PLACES.get(key);
+  if (place === undefined) {
+    place = { line, starterLine };
+    FAMILY_ROW_PLACES.set(key, place);
+  }
+  return place;
 }
 
 /** A run of live rows, under a group header while the inbox is grouped. */
@@ -1089,6 +1107,7 @@ export default function Sidebar() {
       index: inboxEntryByKey,
       rowCache,
       parentKeyOf: (entry) => familyParentKeyOf(entry.thread),
+      placedParentKeyOf: (entry) => placedParentKeyOf(entry.thread),
       inScope,
       standsAlone: (child, parent) =>
         scopedEnvironmentIdValue !== null &&
@@ -1481,12 +1500,15 @@ export default function Sidebar() {
             : (sidebarThreadByKey.get(
                 scopedThreadKey(scopeThreadRef(entry.thread.environmentId, parentThreadId)),
               )?.title ?? null);
+      const placedUnderKey = placedParentKeyOf(entry.thread);
+      const placedUnder =
+        placedUnderKey === null ? null : (sidebarThreadByKey.get(placedUnderKey)?.title ?? null);
       const threads =
         children.length === 0 && remoteChildren.length === 0
           ? null
           : childThreadsHoverLine(summarizeChildThreads([...children, ...remoteChildren]));
-      if (startedBy !== null || threads !== null) {
-        byKey.set(entry.threadKey, { startedBy, threads });
+      if (startedBy !== null || threads !== null || placedUnder !== null) {
+        byKey.set(entry.threadKey, { startedBy, placedUnder, threads });
       }
     };
     for (const row of liveEntries) {
@@ -1851,10 +1873,79 @@ export default function Sidebar() {
     [inboxSort, labelsTurnComputers, liveSections, sidebarGrouping, sortsByTurn],
   );
   const turnListRef = useTurnSlide(turnRows, inboxListLayoutKey);
-  const inboxReorder = useMemo<InboxReorder | null>(
-    () => (inboxSort === "custom" ? { peersOf: inboxPeersOf, onMove: moveInboxRow } : null),
-    [inboxPeersOf, inboxSort, moveInboxRow],
-  );
+  // A swipe on a row runs the menu's action of the same name; the two that
+  // file a thread away without asking offer Undo (see useThreadRowSwipes), as
+  // a drag that changes what a thread is under does.
+  const { handleRowSwipe, swipeUndo, dismissSwipeUndo, offerUndo } = useThreadRowSwipes();
+  const inboxThreadDrag = useMemo<InboxThreadDrag>(() => {
+    const rowsNow = () => inboxMoveSourceRef.current.liveEntries;
+    const peersNow = (threadKey: string) =>
+      inboxSortRef.current === "custom" ? inboxPeersOf(threadKey) : [];
+    const threadNow = (threadKey: string) => sidebarThreadByKeyRef.current.get(threadKey);
+    return {
+      canDrag: (threadKey) => {
+        const thread = threadNow(threadKey);
+        if (thread === undefined) return false;
+        const parent = parseScopedThreadKey(drawnParentKey(rowsNow(), threadKey) ?? "");
+        return (
+          environmentSupportsThreadPlacement(thread.environmentId) ||
+          (parent !== null && environmentSupportsThreadPlacement(parent.environmentId)) ||
+          peersNow(threadKey).length > 1
+        );
+      },
+      titleOf: (threadKey) => threadNow(threadKey)?.title ?? "",
+      // One another computer's agent started stays that thread's.
+      isUnderAnother: (threadKey) =>
+        drawnParentKey(rowsNow(), threadKey) !== null && !threadNow(threadKey)?.remoteOrigin,
+      rulesOf: (threadKey) => {
+        const thread = threadNow(threadKey);
+        if (thread === undefined) return null;
+        return {
+          rows: rowsNow(),
+          peers: peersNow(threadKey),
+          refusalOf: (underKey) => {
+            const under = threadNow(underKey);
+            return under === undefined
+              ? PLACEMENT_REFUSALS.gone
+              : placementCheck(useStore.getState(), thread)(under);
+          },
+        };
+      },
+      onDrop: async (threadKey, drop) => {
+        if (drop.kind === "refused") return;
+        if (drop.kind === "reorder") {
+          moveInboxRow(threadKey, drop.toIndex);
+          return;
+        }
+        const thread = threadNow(threadKey);
+        const under = drop.kind === "under" ? threadNow(drop.underKey) : null;
+        if (thread === undefined || under === undefined) return;
+        const before = drop.kind === "under" && drop.beforeKey ? threadNow(drop.beforeKey) : null;
+        const joins =
+          drop.kind === "under" && drawnParentKey(rowsNow(), threadKey) !== drop.underKey;
+        try {
+          const { moveThreadUnder } = await import("../threadPlacementMoves");
+          const undo = await moveThreadUnder({
+            threadRef: scopeThreadRef(thread.environmentId, thread.id),
+            under: under === null ? null : scopeThreadRef(under.environmentId, under.id),
+            beforeId: before?.id ?? null,
+          });
+          // Under a folded thread it would vanish into the count.
+          if (joins) setChildThreadFamilyOpen(drop.underKey, true);
+          releaseTurnHold();
+          if (undo !== null) {
+            offerUndo(
+              under === null
+                ? { verb: "Now its own thread:", title: thread.title, undo }
+                : { verb: "Put under", title: under.title, movedTitle: thread.title, undo },
+            );
+          }
+        } catch (error) {
+          toastManager.add(failureNotice({ title: "Couldn't move the thread", error }));
+        }
+      },
+    };
+  }, [inboxPeersOf, moveInboxRow, offerUndo, releaseTurnHold, setChildThreadFamilyOpen]);
   const inboxGroupReorder = useMemo<InboxGroupReorder | null>(
     () => (sidebarGrouping === "none" ? null : { onMove: moveInboxGroup }),
     [moveInboxGroup, sidebarGrouping],
@@ -2151,9 +2242,58 @@ export default function Sidebar() {
     [clearSelection, removeFromSelection, threadMenu],
   );
 
-  // The custom order's menu items: only for a top-level row in that sort.
+  // The menu's Move up and Move down: for a thread under another one among
+  // the ones beside it, and for a top-level row in the custom order.
   const inboxCustomOrderMenu = useCallback(
     (threadKey: string) => {
+      const siblingsNow = () => {
+        const { liveEntries: rows } = inboxMoveSourceRef.current;
+        const parentKey = drawnParentKey(rows, threadKey);
+        return parentKey === null
+          ? null
+          : {
+              parentKey,
+              keys: rows.flatMap((row) =>
+                row.children.flatMap((child) =>
+                  drawnParentKey([row], child.threadKey) === parentKey ? [child.threadKey] : [],
+                ),
+              ),
+            };
+      };
+      const siblings = siblingsNow();
+      if (siblings !== null) {
+        const ref = parseScopedThreadKey(threadKey);
+        const parentRef = parseScopedThreadKey(siblings.parentKey);
+        if (
+          ref === null ||
+          parentRef === null ||
+          !environmentSupportsThreadPlacement(parentRef.environmentId)
+        ) {
+          return null;
+        }
+        const at = siblings.keys.indexOf(threadKey);
+        return {
+          canMoveUp: at > 0,
+          canMoveDown: at < siblings.keys.length - 1,
+          move: async (delta: -1 | 1) => {
+            const current = siblingsNow();
+            if (current === null || current.parentKey !== siblings.parentKey) return;
+            const from = current.keys.indexOf(threadKey);
+            if (current.keys[from + delta] === undefined) return;
+            const beforeKey = current.keys[delta === -1 ? from - 1 : from + 2];
+            try {
+              const { moveThreadUnder } = await import("../threadPlacementMoves");
+              await moveThreadUnder({
+                threadRef: ref,
+                under: parentRef,
+                beforeId: beforeKey ? (parseScopedThreadKey(beforeKey)?.threadId ?? null) : null,
+              });
+            } catch (error) {
+              toastManager.add(failureNotice({ title: "Couldn't move the thread", error }));
+            }
+          },
+        };
+      }
       if (inboxSortRef.current !== "custom") return null;
       const peers = inboxPeersOf(threadKey);
       const index = peers.indexOf(threadKey);
@@ -2196,10 +2336,6 @@ export default function Sidebar() {
     },
     [inboxCustomOrderMenu, threadMenu],
   );
-
-  // A swipe on a row runs the menu's action of the same name; the two that
-  // file a thread away without asking offer Undo (see useThreadRowSwipes).
-  const { handleRowSwipe, swipeUndo, dismissSwipeUndo } = useThreadRowSwipes();
 
   // Compose follows the thread you are in, kept inside the scope while the
   // list is narrowed to projects (see resolveScopedComposeTarget).
@@ -2497,7 +2633,7 @@ export default function Sidebar() {
 
   // One live row and the children shown under it. The two lists place it.
   const renderLiveRow = (row: InboxLiveRow<InboxEntry>, underComputerLabel = false) => {
-    const { entry, shownChildren, shownRemoteChildren, childShortTitles, wrappedParent } = row;
+    const { entry, childShortTitles, wrappedParent } = row;
     const turnRow = turnRowByKey?.get(entry.threadKey);
     const indentsChildren = turnRow !== undefined;
     return (
@@ -2543,6 +2679,7 @@ export default function Sidebar() {
           family={familyByThreadKey.get(entry.threadKey) ?? null}
           onToggleFamily={toggleChildThreadFamily}
           wrappedParentTitle={wrappedParent?.thread.title ?? null}
+          wrappedParentPlacedIt={placedParentKeyOf(entry.thread) !== null}
           remoteParent={remoteParentByThreadKey.get(entry.threadKey) ?? null}
           lineage={lineageByThreadKey.get(entry.threadKey)}
           onSwipeAction={handleRowSwipe}
@@ -2552,54 +2689,69 @@ export default function Sidebar() {
           startedWorkSince={turnRow?.turn === "working" ? startedWorkSince(row) : undefined}
           showComputerMark={!underComputerLabel}
         />
-        {shownChildren.map((child) => (
-          <InboxChildRow
-            key={child.threadKey}
-            thread={child.thread}
-            shortTitle={childShortTitles.get(child.threadKey)}
-            status={child.status}
-            outOfReach={child.outOfReach}
-            isDone={child.isDone}
-            doneAt={child.doneAt}
-            isActive={routeThreadKey === child.threadKey}
-            jumpLabel={visibleThreadJumpLabelByKey.get(child.threadKey) ?? null}
-            canMarkDone={child.canMarkDone}
-            orderedThreadKeys={orderedThreadKeys}
-            renamingThreadKey={renamingThreadKey}
-            renamingTitle={renamingTitle}
-            setRenamingTitle={setRenamingTitle}
-            renamingInputRef={renamingInputRef}
-            renamingCommittedRef={renamingCommittedRef}
-            handleThreadClick={handleThreadClick}
-            navigateToThread={navigateToThread}
-            handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-            handleThreadContextMenu={handleThreadContextMenu}
-            clearSelection={clearSelection}
-            commitRename={commitRename}
-            cancelRename={cancelRename}
-            markThreadDone={markThreadDone}
-            reopenThread={reopenThread}
-            lineage={lineageByThreadKey.get(child.threadKey)}
-            onSwipeAction={handleRowSwipe}
-            indented={indentsChildren}
-            computerLabel={
-              child.thread.environmentId === entry.thread.environmentId
-                ? null
-                : computerLabel(child.thread.environmentId, "another computer")
-            }
-          />
-        ))}
-        {shownRemoteChildren.map((child) => (
-          <InboxRemoteChildRow
-            key={child.threadKey}
-            child={child}
-            shortTitle={childShortTitles.get(child.threadKey)}
-            onSetDone={setRemoteChildDone}
-            onOpen={linkedChildOpener(child)}
-            isActive={child.threadKey === linkedRouteKey}
-            indented={indentsChildren}
-          />
-        ))}
+        {inboxFamilyRows(row).map((item) => {
+          if (item.kind === "remote") {
+            return (
+              <InboxRemoteChildRow
+                key={item.child.threadKey}
+                child={item.child}
+                shortTitle={childShortTitles.get(item.child.threadKey)}
+                onSetDone={setRemoteChildDone}
+                onOpen={linkedChildOpener(item.child)}
+                isActive={item.child.threadKey === linkedRouteKey}
+                indented={indentsChildren}
+                place={familyRowPlaceOf(item)}
+              />
+            );
+          }
+          const { child } = item;
+          return (
+            <InboxChildRow
+              key={child.threadKey}
+              thread={child.thread}
+              shortTitle={childShortTitles.get(child.threadKey)}
+              status={child.status}
+              outOfReach={child.outOfReach}
+              isDone={child.isDone}
+              doneAt={child.doneAt}
+              isActive={routeThreadKey === child.threadKey}
+              jumpLabel={visibleThreadJumpLabelByKey.get(child.threadKey) ?? null}
+              canMarkDone={child.canMarkDone}
+              orderedThreadKeys={orderedThreadKeys}
+              renamingThreadKey={renamingThreadKey}
+              renamingTitle={renamingTitle}
+              setRenamingTitle={setRenamingTitle}
+              renamingInputRef={renamingInputRef}
+              renamingCommittedRef={renamingCommittedRef}
+              handleThreadClick={handleThreadClick}
+              navigateToThread={navigateToThread}
+              handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+              handleThreadContextMenu={handleThreadContextMenu}
+              clearSelection={clearSelection}
+              commitRename={commitRename}
+              cancelRename={cancelRename}
+              markThreadDone={markThreadDone}
+              reopenThread={reopenThread}
+              lineage={lineageByThreadKey.get(child.threadKey)}
+              onSwipeAction={handleRowSwipe}
+              indented={indentsChildren}
+              place={familyRowPlaceOf(item)}
+              showProjectMark={
+                // Beside the thread it is drawn under, which may itself be a child.
+                child.projectKey !==
+                (row.children.find(
+                  (other) =>
+                    other.threadKey === row.placement?.starterKeyByKey.get(child.threadKey),
+                )?.projectKey ?? entry.projectKey)
+              }
+              computerLabel={
+                child.thread.environmentId === entry.thread.environmentId
+                  ? null
+                  : computerLabel(child.thread.environmentId, "another computer")
+              }
+            />
+          );
+        })}
       </>
     );
   };
@@ -2668,7 +2820,7 @@ export default function Sidebar() {
                 />
                 {/* The live list takes what the shelf leaves. The undo bar
                   floats over its foot, so it never covers the shelf. */}
-                <div className="relative flex min-h-0 flex-1 flex-col">
+                <div data-inbox-list-frame className="relative flex min-h-0 flex-1 flex-col">
                   <SidebarContent ref={inboxLiveContentRef} className="gap-0 pb-3">
                     <ProjectScopeMenu
                       options={scopeOptions}
@@ -2767,7 +2919,7 @@ export default function Sidebar() {
                           {yourTurnFolded ? null : linkRequestRows}
                         </ul>
                         <InboxLiveList
-                          reorder={inboxReorder}
+                          threadDrag={inboxThreadDrag}
                           groupReorder={null}
                           layoutKey={inboxListLayoutKey}
                         >
@@ -2797,14 +2949,9 @@ export default function Sidebar() {
                                     {...describeComputer(environmentId)}
                                   />
                                 ) : null,
-                                <InboxReorderRow
-                                  key={row.entry.threadKey}
-                                  threadKey={row.entry.threadKey}
-                                  // "Your turn" goes by the wait, not by hand.
-                                  movable={turn?.key !== "yours"}
-                                >
+                                <React.Fragment key={row.entry.threadKey}>
                                   {renderLiveRow(row, isLabelled)}
-                                </InboxReorderRow>,
+                                </React.Fragment>,
                               ];
                             }),
                           ])}
@@ -2821,7 +2968,7 @@ export default function Sidebar() {
                       </div>
                     ) : (
                       <InboxLiveList
-                        reorder={inboxReorder}
+                        threadDrag={inboxThreadDrag}
                         groupReorder={inboxGroupReorder}
                         layoutKey={inboxListLayoutKey}
                       >
@@ -2857,9 +3004,7 @@ export default function Sidebar() {
                                 staysOnTop(section.rows[rowIndex - 1]!.entry) ? (
                                   <InboxPinDivider />
                                 ) : null}
-                                <InboxReorderRow threadKey={row.entry.threadKey}>
-                                  {renderLiveRow(row)}
-                                </InboxReorderRow>
+                                {renderLiveRow(row)}
                               </React.Fragment>
                             ))}
                           </InboxReorderGroup>
@@ -3020,6 +3165,7 @@ export default function Sidebar() {
                           openChild,
                           childShortTitles,
                           startedBy,
+                          placedUnder,
                         } = shelfRow.row;
                         return (
                           <React.Fragment key={entry.threadKey}>
@@ -3045,6 +3191,7 @@ export default function Sidebar() {
                               openPrLink={openPrLink}
                               childCount={children.length + remoteChildren.length}
                               startedByTitle={startedBy?.thread.title ?? null}
+                              placedUnderTitle={placedUnder?.thread.title ?? null}
                               lineage={lineageByThreadKey.get(entry.threadKey)}
                               onSwipeAction={handleRowSwipe}
                             />
@@ -3078,6 +3225,7 @@ export default function Sidebar() {
                                 markThreadDone={markThreadDone}
                                 reopenThread={reopenThread}
                                 lineage={lineageByThreadKey.get(openChild.threadKey)}
+                                place={ONLY_CHILD_PLACE}
                                 onSwipeAction={handleRowSwipe}
                                 computerLabel={
                                   openChild.thread.environmentId === entry.thread.environmentId

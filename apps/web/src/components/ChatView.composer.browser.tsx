@@ -16,14 +16,17 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
+import { saveComposerDraftAttachments } from "../composerDraftAttachmentSave";
 import {
   clearAttachmentBlobsForTest,
+  createMemoryAttachmentBlobBackend,
   readAttachmentBlob,
   setAttachmentBlobBackendForTest,
   stashAttachmentBlobKey,
 } from "../lib/attachmentBlobStore";
 import { PROMPT_STASH_STORAGE_KEY, usePromptStashStore } from "../promptStashStore";
 import { useRoomRecipientStore } from "../rooms";
+import { pictureDragProps } from "../lib/pictureDrag";
 import { isMacPlatform } from "../lib/utils";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { chooseTheme, readThemeState } from "../theme/themeStore";
@@ -2719,6 +2722,148 @@ describe("ChatView (full app): composer", () => {
       setAttachmentBlobBackendForTest(null);
       usePromptStashStore.setState({ entries: [] });
       localStorage.removeItem(PROMPT_STASH_STORAGE_KEY);
+      await clearAttachmentBlobsForTest();
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends nothing when a picture joins the draft after Send was pressed", async () => {
+    const picture = (id: string) => {
+      const data = new File([id], `${id}.png`, { type: "image/png" });
+      return {
+        type: "image" as const,
+        id,
+        name: data.name,
+        mimeType: data.type,
+        sizeBytes: data.size,
+        previewUrl: URL.createObjectURL(data),
+        file: data,
+      };
+    };
+    const names = () =>
+      useComposerDraftStore
+        .getState()
+        .getComposerDraft(THREAD_REF)
+        ?.attachments.map(({ name }) => name);
+    const sent = () =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.turn.start",
+      );
+    // The draft's own picture is still loading, as right after a reload.
+    const storage = createMemoryAttachmentBlobBackend();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setAttachmentBlobBackendForTest(storage);
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "Look at this");
+    useComposerDraftStore.getState().addAttachments(THREAD_REF, [picture("own")]);
+    await saveComposerDraftAttachments(THREAD_REF);
+    setAttachmentBlobBackendForTest({
+      ...storage,
+      get: async (key) => {
+        await held;
+        return storage.get(key);
+      },
+    });
+    useComposerDraftStore.setState({ draftsByThreadKey: {} });
+    await useComposerDraftStore.persist.rehydrate();
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-late-picture" as MessageId,
+        targetText: "late picture",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await pressComposerKey("Enter");
+      // Dropped on the thread's row while the first one loads.
+      useComposerDraftStore.getState().addAttachments(THREAD_REF, [picture("late")]);
+      release();
+      await expect.element(page.getByText("A file was just added to this draft")).toBeVisible();
+      expect(sent()).toEqual([]);
+      expect(names()).toEqual(["own.png", "late.png"]);
+
+      await pressComposerKey("Enter");
+      await vi.waitFor(() =>
+        expect(sent()).toEqual([
+          expect.objectContaining({
+            message: expect.objectContaining({
+              attachments: [
+                expect.objectContaining({ name: "own.png" }),
+                expect.objectContaining({ name: "late.png" }),
+              ],
+            }),
+          }),
+        ]),
+      );
+    } finally {
+      release();
+      setAttachmentBlobBackendForTest(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps a picture dropped in the message box when the user leaves before it loads", async () => {
+    const otherId = "thread-left-for" as ThreadId;
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-slow-picture" as MessageId,
+          targetText: "slow picture",
+        }),
+        otherId,
+      ),
+    });
+    let arrive = () => {};
+    const slow = new Promise<Response>((resolve) => {
+      arrive = () =>
+        resolve(new Response(new Blob(["slow"], { type: "image/png" }), { status: 200 }));
+    });
+    const realFetch = window.fetch;
+    const fetchSpy = vi
+      .spyOn(window, "fetch")
+      .mockImplementation((input, init) =>
+        input === "/slow-picture" ? slow : realFetch(input, init),
+      );
+
+    try {
+      await waitForServerConfigToApply();
+      const carried = new DataTransfer();
+      const source = document.createElement("img");
+      source.addEventListener("dragstart", (event) =>
+        pictureDragProps({ src: "/slow-picture", name: "slow.png" }).onDragStart(
+          event as unknown as React.DragEvent<HTMLImageElement>,
+        ),
+      );
+      source.dispatchEvent(new DragEvent("dragstart", { dataTransfer: carried }));
+      const editor = await waitForComposerEditor();
+      editor.dispatchEvent(
+        new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: carried }),
+      );
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/slow-picture"));
+      await page.getByTestId(`thread-row-${otherId}`).click();
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(otherId),
+        "The other thread should open.",
+      );
+      arrive();
+      await vi.waitFor(() => {
+        const stored = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "{}") as {
+          state?: { draftsByThreadKey?: Record<string, { attachments: Array<{ name: string }> }> };
+        };
+        expect(
+          stored.state?.draftsByThreadKey?.[THREAD_KEY]?.attachments.map(({ name }) => name),
+        ).toEqual(["slow.png"]);
+      });
+    } finally {
+      fetchSpy.mockRestore();
       await clearAttachmentBlobsForTest();
       await mounted.cleanup();
     }

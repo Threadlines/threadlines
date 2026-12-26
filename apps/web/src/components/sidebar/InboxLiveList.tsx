@@ -1,18 +1,32 @@
-import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
-
 import {
-  dragReorderVisual,
-  usePointerDragReorder,
-  type DragReorderVisual,
-} from "../../hooks/usePointerDragReorder";
-import { cn } from "../../lib/utils";
-import { useThreadHoverCardHandle } from "./ThreadHoverCard";
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 
-/** What the list needs to let rows be dragged: the inbox's custom order. */
-export interface InboxReorder {
-  /** The rows this one can swap with, in the order they're drawn. */
-  readonly peersOf: (threadKey: string) => readonly string[];
-  readonly onMove: (threadKey: string, toIndex: number) => void;
+import type { PointerDragPoint } from "../../hooks/usePointerDrag";
+import type { DragReorderVisual } from "../../hooks/usePointerDragReorder";
+import { lazyWithPreload } from "../../lib/lazyWithPreload";
+import { OptionalChunk } from "../../lib/OptionalChunk";
+import { cn } from "../../lib/utils";
+import type { InboxDrop, InboxDropRules } from "./threadDrag.logic";
+
+/** What the list needs to let thread rows be dragged onto and between one another. */
+export interface InboxThreadDrag {
+  /** Whether it can go anywhere at all. */
+  readonly canDrag: (threadKey: string) => boolean;
+  readonly titleOf: (threadKey: string) => string;
+  /** Whether it sits under another thread, so the list offers a way out. */
+  readonly isUnderAnother: (threadKey: string) => boolean;
+  /** What decides where it can land now; null for one that is gone. */
+  readonly rulesOf: (threadKey: string) => InboxDropRules | null;
+  /** Does it. The row stays dimmed until this settles. */
+  readonly onDrop: (threadKey: string, drop: InboxDrop) => Promise<void> | void;
 }
 
 /** What the list needs to let group headers be dragged, in any sort. */
@@ -20,163 +34,190 @@ export interface InboxGroupReorder {
   readonly onMove: (groupKey: string, toIndex: number) => void;
 }
 
-interface InboxDragContextValue {
-  readonly visualOf: (threadKey: string) => DragReorderVisual | null;
-  readonly beginDrag: (threadKey: string, event: React.PointerEvent) => void;
-  readonly suppressDragClick: (event: React.MouseEvent) => void;
+/** A thread drag as it stands. */
+export interface InboxThreadDragView {
+  readonly threadKey: string;
+  readonly title: string;
+  /** The rows that go with it, itself included. */
+  readonly sourceKeys: ReadonlySet<string>;
+  readonly point: PointerDragPoint;
+  /** Where the way out floats, for a thread that is under another one. */
+  readonly outFrame: HTMLElement | null;
+  readonly drop: InboxDrop | null;
+  /** Where the insertion line goes, down the list. */
+  readonly lineTop: number | null;
+  /** Let go: the row stays dimmed until the move has landed. */
+  readonly landing: boolean;
 }
 
-const InboxDragContext = createContext<InboxDragContextValue | null>(null);
-const InboxGroupDragContext = createContext<InboxDragContextValue | null>(null);
+/** A group drag as it stands. */
+export interface InboxGroupDragView {
+  readonly visualOf: (groupKey: string) => DragReorderVisual | null;
+  /** How tall the list was when it began. */
+  readonly listHeight: number;
+}
 
-/** Where each item sits, in the scroller's own coordinates, which scrolling doesn't change. */
-function measureItems(
-  order: readonly string[],
-  elementByKey: ReadonlyMap<string | null, HTMLElement>,
-  scroller: HTMLElement | null,
-) {
-  const origin = scroller === null ? 0 : scroller.getBoundingClientRect().top;
-  const scrolled = scroller === null ? 0 : scroller.scrollTop;
+/** What the list hands its drags: presses to start one from, and the click one ends on. */
+export interface InboxDragHandle {
+  readonly pressRow: (event: React.PointerEvent) => void;
+  readonly pressGroup: (groupKey: string, event: React.PointerEvent) => void;
+  readonly suppressClick: (event: React.MouseEvent) => void;
+}
+
+/** Lets each row follow a drag alone, so a frame redraws only the rows it changes. */
+export interface InboxDragStore<View> {
+  readonly get: () => View | null;
+  readonly set: (view: View | null) => void;
+  readonly subscribe: (listener: () => void) => () => void;
+}
+
+function createDragStore<View>(): InboxDragStore<View> {
+  let view: View | null = null;
+  const listeners = new Set<() => void>();
   return {
-    order,
-    bounds: order.map((key) => {
-      const box = elementByKey.get(key)!.getBoundingClientRect();
-      return { start: box.top - origin + scrolled, size: box.height };
-    }),
+    get: () => view,
+    set: (next) => {
+      if (next === view) return;
+      view = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
 }
 
-function listItems(list: HTMLElement, attribute: string) {
-  return new Map(
-    Array.from(list.querySelectorAll<HTMLElement>(`[${attribute}]`)).map(
-      (element) => [element.getAttribute(attribute), element] as const,
-    ),
+const ThreadDragContext = createContext(createDragStore<InboxThreadDragView>());
+
+/** What a group follows where none can be dragged: nothing. */
+const NO_GROUP_DRAG = createDragStore<InboxGroupDragView>();
+/** Null where groups can't be dragged. */
+const GroupDragContext = createContext<{
+  readonly store: InboxDragStore<InboxGroupDragView>;
+  readonly press: (groupKey: string, event: React.PointerEvent) => void;
+} | null>(null);
+
+/** The row that files or a picture are held over, by its thread's key. */
+export const filesOverRow = createDragStore<string>();
+
+/** What a row being dragged, or dragged onto, shows. `files`: what is held over it is not a thread. */
+export type InboxRowDragState = "dragged" | "target" | "files" | null;
+
+/** How this row takes part in the drag under way, or null. */
+export function useInboxRowDrag(threadKey: string): InboxRowDragState {
+  const store = useContext(ThreadDragContext);
+  const holdsFiles = useSyncExternalStore(
+    filesOverRow.subscribe,
+    () => filesOverRow.get() === threadKey,
   );
+  const state = useSyncExternalStore(store.subscribe, () => {
+    const view = store.get();
+    if (view === null) return null;
+    if (view.sourceKeys.has(threadKey)) return "dragged";
+    return view.drop?.kind === "under" &&
+      view.drop.line === null &&
+      view.drop.underKey === threadKey &&
+      !view.landing
+      ? "target"
+      : null;
+  });
+  return holdsFiles ? "files" : state;
 }
 
-// A drag owns the row, not its controls: a press on a button, a link or the
-// rename box stays theirs, and so does a child thread's row under its parent.
-const NOT_A_DRAG_HANDLE = "button, a, input, textarea";
+/** Marks a row's list item for the drag; `data-inbox-row-key` is how the list finds it. */
+export const inboxDragRowProps = (threadKey: string, state: InboxRowDragState) => ({
+  "data-inbox-row-key": threadKey,
+  "data-dragging": state === "dragged" ? "true" : undefined,
+  "data-drop-target": state === "target" || state === "files" ? "true" : undefined,
+});
+
+/** Cmd, Ctrl and Shift clicks select rows, and a finger scrolls, swipes or holds for the menu. */
+const startsDrag = (event: React.PointerEvent) =>
+  event.pointerType !== "touch" &&
+  !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+
+const InboxListDragsLazy = lazyWithPreload(() =>
+  import("./InboxListDrags").then((module) => module.InboxListDrags),
+);
+/** Fetches the drags' code ahead of the list, which otherwise does so once it has drawn. */
+export const preloadInboxListDrags = InboxListDragsLazy.preload;
 
 /**
- * The inbox's live list. Owns the drag so its frames redraw only the rows that
- * move: the sidebar around it, and the rows themselves, don't render for them.
+ * The inbox's live list. Its drags (InboxListDrags.tsx) redraw only the rows
+ * they change: the sidebar around it, and the other rows, don't render for them.
+ *
+ * A thread row is dragged with a small label at the pointer, and the list stays
+ * put: rows that slid away could not be dropped on. Mouse and pen only: a
+ * finger's swipes and press-and-hold menu already belong to the row, and that
+ * menu moves threads on a phone.
  */
 export function InboxLiveList(props: {
-  readonly reorder: InboxReorder | null;
+  readonly threadDrag: InboxThreadDrag | null;
   readonly groupReorder: InboxGroupReorder | null;
-  /** Changes when a row's place or height does, which cancels a drag in progress. */
+  /** Changes when a row's place or height does: a group's drag ends, a thread's reads the rows again. */
   readonly layoutKey: string;
   readonly children: ReactNode;
 }) {
-  const { reorder, groupReorder, layoutKey } = props;
+  const { threadDrag, groupReorder, layoutKey } = props;
   const listRef = useRef<HTMLUListElement | null>(null);
-  const scrollContainer = () =>
-    listRef.current?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
-  const { drag, beginDrag, suppressDragClick } = usePointerDragReorder<string>({
-    axis: "y",
-    measure: (threadKey) => {
-      const list = listRef.current;
-      if (list === null || reorder === null) return null;
-      const elementByKey = listItems(list, "data-inbox-reorder-row");
-      return measureItems(
-        reorder.peersOf(threadKey).filter((key) => elementByKey.has(key)),
-        elementByKey,
-        scrollContainer(),
-      );
-    },
-    onReorder: reorder?.onMove,
-    layoutKey,
-    scrollContainer,
-  });
-  const groupDragListHeightRef = useRef(0);
-  const groupDrag = usePointerDragReorder<string>({
-    axis: "y",
-    measure: (groupKey) => {
-      const list = listRef.current;
-      if (list === null) return null;
-      groupDragListHeightRef.current = list.offsetHeight;
-      const elementByKey = listItems(list, "data-inbox-reorder-group");
-      const measured = measureItems(
-        [...elementByKey.keys()].flatMap((key) => (key === null ? [] : [key])),
-        elementByKey,
-        scrollContainer(),
-      );
-      // The held group rides as just its header, so a long one doesn't cover the
-      // list. Everything after it moves up by what that takes away.
-      const from = measured.order.indexOf(groupKey);
-      const own = measured.bounds[from];
-      const header = elementByKey
-        .get(groupKey)
-        ?.querySelector("[data-inbox-group-header]")
-        ?.getBoundingClientRect().height;
-      if (own === undefined || header === undefined) return measured;
-      return {
-        order: measured.order,
-        bounds: measured.bounds.map((box, index) =>
-          index === from
-            ? { start: box.start, size: header }
-            : index > from
-              ? { start: box.start - (own.size - header), size: box.size }
-              : box,
-        ),
-      };
-    },
-    onReorder: groupReorder?.onMove,
-    layoutKey,
-    scrollContainer,
-  });
-
-  // A card already open would sit over the row being moved.
-  const hoverCard = useThreadHoverCardHandle();
-  const dragging = drag !== null || groupDrag.drag !== null;
-  useEffect(() => {
-    if (dragging) hoverCard?.close();
-  }, [dragging, hoverCard]);
-
-  const context = useMemo<InboxDragContextValue | null>(
-    () =>
-      reorder === null
-        ? null
-        : {
-            visualOf: (threadKey) => dragReorderVisual(drag, threadKey),
-            beginDrag,
-            suppressDragClick,
-          },
-    [beginDrag, drag, reorder, suppressDragClick],
+  const handleRef = useRef<InboxDragHandle | null>(null);
+  const [store] = useState(createDragStore<InboxThreadDragView>);
+  const [groupStore] = useState(createDragStore<InboxGroupDragView>);
+  const draggingThread = useSyncExternalStore(
+    store.subscribe,
+    () => store.get()?.landing === false,
   );
-  const groupContext = useMemo<InboxDragContextValue | null>(
-    () =>
-      groupReorder === null
-        ? null
-        : {
-            visualOf: (groupKey) => dragReorderVisual(groupDrag.drag, groupKey),
-            beginDrag: groupDrag.beginDrag,
-            suppressDragClick: groupDrag.suppressDragClick,
-          },
-    [groupDrag.beginDrag, groupDrag.drag, groupDrag.suppressDragClick, groupReorder],
+  const groupDrag = useSyncExternalStore(groupStore.subscribe, groupStore.get);
+  const movesGroups = groupReorder !== null;
+  const pressGroup = useCallback(
+    (groupKey: string, event: React.PointerEvent) => handleRef.current?.pressGroup(groupKey, event),
+    [],
+  );
+  const groupContext = useMemo(
+    () => (movesGroups ? { store: groupStore, press: pressGroup } : null),
+    [groupStore, movesGroups, pressGroup],
   );
 
   return (
-    <InboxGroupDragContext.Provider value={groupContext}>
-      <InboxDragContext.Provider value={context}>
+    <GroupDragContext.Provider value={groupContext}>
+      <ThreadDragContext.Provider value={store}>
         <ul
           ref={listRef}
           data-testid="inbox-thread-list"
           data-inbox-live-list
           // Rows ignore the pointer while one rides it: no hover fills or cards
           // firing underneath, and the list itself shows the grab.
-          className={cn(dragging && "cursor-grabbing [&>*]:pointer-events-none")}
+          className={cn(
+            "relative",
+            (draggingThread || groupDrag !== null) && "cursor-grabbing [&>*]:pointer-events-none",
+          )}
+          onPointerDown={(event) => {
+            if (threadDrag !== null && startsDrag(event)) handleRef.current?.pressRow(event);
+          }}
+          onClickCapture={(event) => handleRef.current?.suppressClick(event)}
+          // A project's picture would otherwise start the browser's own image drag.
+          onDragStart={(event) => event.preventDefault()}
           // A group riding as its header leaves the list shorter. Holding the
           // height keeps the scroller from jumping, during the drag or after a cancel.
-          {...(groupDrag.drag !== null
-            ? { style: { minHeight: groupDragListHeightRef.current } }
-            : {})}
+          {...(groupDrag !== null ? { style: { minHeight: groupDrag.listHeight } } : {})}
         >
           {props.children}
+          {/* Without its code (offline, say) rows just can't be dragged. */}
+          <OptionalChunk>
+            <InboxListDragsLazy.Component
+              handleRef={handleRef}
+              listRef={listRef}
+              store={store}
+              groupStore={groupStore}
+              threadDrag={threadDrag}
+              groupReorder={groupReorder}
+              layoutKey={layoutKey}
+            />
+          </OptionalChunk>
         </ul>
-      </InboxDragContext.Provider>
-    </InboxGroupDragContext.Provider>
+      </ThreadDragContext.Provider>
+    </GroupDragContext.Provider>
   );
 }
 
@@ -211,12 +252,14 @@ export function InboxReorderGroup(props: {
   readonly groupKey: string;
   readonly children: ReactNode;
 }) {
-  const context = useContext(InboxGroupDragContext);
+  const context = useContext(GroupDragContext);
+  const store = context?.store ?? NO_GROUP_DRAG;
+  const drag = useSyncExternalStore(store.subscribe, store.get);
   if (context === null) {
     return <>{props.children}</>;
   }
   const { groupKey } = props;
-  const visual = context.visualOf(groupKey);
+  const visual = drag?.visualOf(groupKey) ?? null;
   const itemProps = dragItemProps(visual);
   return (
     <li
@@ -228,51 +271,10 @@ export function InboxReorderGroup(props: {
         visual?.kind === "dragged" && "[&>ul>*:not([data-inbox-group-header])]:hidden",
       )}
       onPointerDown={(event) => {
-        if (event.pointerType === "touch") return;
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (!startsDrag(event)) return;
         if (!(event.target as Element).closest("[data-inbox-group-header]")) return;
-        context.beginDrag(groupKey, event);
+        context.press(groupKey, event);
       }}
-      onClickCapture={context.suppressDragClick}
-      onDragStart={(event) => event.preventDefault()}
-    >
-      <ul>{props.children}</ul>
-    </li>
-  );
-}
-
-/**
- * One top-level row and the child rows under it, moving as one while the custom
- * order is on. Otherwise it draws nothing of its own. Mouse and pen only: a
- * finger's swipes and press-and-hold menu already belong to the row, and the
- * menu's Move up and Move down are how a phone reorders.
- */
-export function InboxReorderRow(props: {
-  readonly threadKey: string;
-  /** False for a row whose place isn't the user's to choose. */
-  readonly movable?: boolean;
-  readonly children: ReactNode;
-}) {
-  const context = useContext(InboxDragContext);
-  if (context === null || props.movable === false) {
-    return <>{props.children}</>;
-  }
-  const { threadKey } = props;
-  return (
-    <li
-      data-inbox-reorder-row={threadKey}
-      {...dragItemProps(context.visualOf(threadKey))}
-      onPointerDown={(event) => {
-        if (event.pointerType === "touch") return;
-        // Cmd, Ctrl and Shift clicks select rows.
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        const target = event.target as Element;
-        if (target.closest(NOT_A_DRAG_HANDLE) || !target.closest("[data-inbox-live-row]")) return;
-        context.beginDrag(threadKey, event);
-      }}
-      onClickCapture={context.suppressDragClick}
-      // A project's picture would otherwise start the browser's own image drag.
-      onDragStart={(event) => event.preventDefault()}
     >
       <ul>{props.children}</ul>
     </li>

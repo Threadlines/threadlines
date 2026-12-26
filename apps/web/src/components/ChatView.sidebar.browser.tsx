@@ -87,6 +87,7 @@ import {
   waitForServerConfigToApply,
   withCodexModels,
   sendShellThreadUpsert,
+  withPrimaryCapabilities,
   mountChatView,
   fixture,
   rpcHarness,
@@ -95,6 +96,7 @@ import {
   registerChatViewSuiteHooks,
   openCommandPaletteCommands,
 } from "./ChatView.browser-harness";
+import { preloadInboxListDrags } from "./sidebar/InboxLiveList";
 
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
@@ -1544,6 +1546,27 @@ describe("ChatView (full app): sidebar", () => {
       await expect.element(liveStatus).toMatchTextContent(/^working/);
       await expect.element(page.getByTestId("inbox-chats-new-chat")).toBeVisible();
 
+      // A chat takes a dropped picture into its draft, as a project's thread does.
+      const askingRow = page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" });
+      const askingElement = askingRow.element();
+      const files = new DataTransfer();
+      files.items.add(new File(["shot"], "shot.png", { type: "image/png" }));
+      const holdOver = { bubbles: true, cancelable: true, dataTransfer: files };
+      askingElement.dispatchEvent(new DragEvent("dragover", holdOver));
+      await expect
+        .element(page.getByTestId("chats-list"))
+        .toMatchTextContent(/Drop to add it to the draft/);
+      askingElement.dispatchEvent(new DragEvent("drop", holdOver));
+      await expect.element(askingRow).toBeVisible();
+      await vi.waitFor(() =>
+        expect(
+          useComposerDraftStore
+            .getState()
+            .getComposerDraft(scopeThreadRef(LOCAL_ENVIRONMENT_ID, askingChatId))
+            ?.attachments.map(({ name }) => name),
+        ).toEqual(["shot.png"]),
+      );
+
       // The row shows both states. Count the chat once under needs you.
       setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
         hasPendingUserInput: true,
@@ -1949,6 +1972,202 @@ describe("ChatView (full app): sidebar", () => {
       expect(useUiStateStore.getState().collapsedInboxGroups).toEqual({
         [secondHeader.dataset.testid!.slice("inbox-group-".length)]: true,
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("puts a thread under another one when it is dropped there, with its own project's mark, and Undo takes it out", async () => {
+    const releaseId = "thread-drag-release" as ThreadId;
+    const designId = "thread-drag-design" as ThreadId;
+    const base = addThreadToSnapshot(
+      addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-thread-drag" as MessageId,
+          targetText: "thread drag",
+        }),
+        releaseId,
+      ),
+      designId,
+    );
+    const moves: Array<Record<string, unknown>> = [];
+    // The list fetches these once it has drawn; here the drag comes straight after.
+    await preloadInboxListDrags();
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        projects: [
+          ...base.projects,
+          {
+            ...base.projects[0]!,
+            id: SECOND_PROJECT_ID,
+            title: "Second project",
+            workspaceRoot: "/repo/second-project",
+          },
+        ],
+        threads: base.threads.map((thread) =>
+          thread.id === designId
+            ? { ...thread, projectId: SECOND_PROJECT_ID, title: "Design the page" }
+            : thread.id === releaseId
+              ? { ...thread, title: "Ship the release" }
+              : thread,
+        ),
+      },
+      configureFixture: (nextFixture) =>
+        withPrimaryCapabilities(nextFixture, { threadPlacement: true }),
+      // The server's answer: the thread's new place, on the shell stream.
+      resolveRpc: (body) => {
+        if (
+          body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand ||
+          body.type !== "thread.place"
+        ) {
+          return undefined;
+        }
+        moves.push(body);
+        const underThreadId = body.underThreadId as ThreadId | null;
+        fixture.snapshot = {
+          ...fixture.snapshot,
+          snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+          threads: fixture.snapshot.threads.map((thread) =>
+            thread.id === designId ? { ...thread, placedUnderThreadId: underThreadId } : thread,
+          ),
+        };
+        sendShellThreadUpsert(designId);
+        return { sequence: fixture.snapshot.snapshotSequence };
+      },
+    });
+    const pointer = (type: string, target: Element) => {
+      const box = target.getBoundingClientRect();
+      return new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerType: "mouse",
+        clientX: box.left + box.width / 2,
+        clientY: box.top + box.height / 2,
+      });
+    };
+
+    try {
+      await waitForServerConfigToApply();
+      const release = page.getByTestId(`thread-row-${releaseId}`);
+      const design = page.getByTestId(`thread-row-${designId}`);
+      await expect.element(design).toBeVisible();
+      design.element().dispatchEvent(pointer("pointerdown", design.element()));
+      window.dispatchEvent(pointer("pointermove", release.element()));
+      await expect.element(release).toMatchTextContent("Drop to put it under this thread");
+      window.dispatchEvent(pointer("pointerup", release.element()));
+
+      // Under it, open to show it, and marked with the project it is from.
+      await expect.element(page.getByTestId(`child-row-${designId}`)).toBeVisible();
+      await expect
+        .element(page.getByTestId(`child-project-${designId}`))
+        .toHaveAccessibleName("Second project");
+      await expect.element(design).not.toBeInTheDocument();
+      expect(moves).toEqual([
+        expect.objectContaining({
+          threadId: designId,
+          underThreadId: releaseId,
+          childOrder: [designId],
+        }),
+      ]);
+
+      const undo = page.getByTestId("swipe-undo-bar");
+      await expect.element(undo).toMatchTextContent(/Put under Ship the release/);
+      await undo.getByRole("button", { name: "Undo" }).click();
+      await expect.element(design).toBeVisible();
+      expect(moves[1]).toMatchObject({ threadId: designId, underThreadId: null });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("adds a picture dropped on a thread's row to its draft, beside what is there, and sends nothing", async () => {
+    const releaseId = "thread-picture-release" as ThreadId;
+    const releaseRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, releaseId);
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-picture-drag" as MessageId,
+        targetText: "picture drag",
+      }),
+      releaseId,
+    );
+    await preloadInboxListDrags();
+    const draft = (ref: typeof releaseRef) =>
+      useComposerDraftStore.getState().getComposerDraft(ref);
+    const picture = (id: string) => {
+      const data = new File([id], `${id}.png`, { type: "image/png" });
+      return {
+        type: "image" as const,
+        id,
+        name: data.name,
+        mimeType: data.type,
+        sizeBytes: data.size,
+        previewUrl: URL.createObjectURL(data),
+        file: data,
+      };
+    };
+    useComposerDraftStore.getState().setPrompt(releaseRef, "Use these for the post");
+    useComposerDraftStore.getState().addAttachments(releaseRef, [picture("logo")]);
+    useComposerDraftStore.getState().addAttachments(THREAD_REF, [picture("shot")]);
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot: base });
+
+    try {
+      await waitForServerConfigToApply();
+      const release = page.getByTestId(`thread-row-${releaseId}`);
+      const own = page.getByTestId(`thread-row-${THREAD_ID}`);
+      await expect.element(release).toBeVisible();
+      const drag = (type: string, target: Element, dataTransfer: DataTransfer) => {
+        const box = target.getBoundingClientRect();
+        target.dispatchEvent(
+          new DragEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer,
+            clientX: box.left + box.width / 2,
+            clientY: box.top + box.height / 2,
+          }),
+        );
+      };
+      const shot = page.getByRole("img", { name: "shot.png" });
+      await expect.element(shot).toBeVisible();
+      const carried = new DataTransfer();
+      drag("dragstart", shot.element(), carried);
+
+      // Back on the thread it is from, it isn't added a second time.
+      drag("dragover", own.element(), carried);
+      drag("drop", own.element(), carried);
+      drag("dragover", release.element(), carried);
+      await expect.element(release).toMatchTextContent("Drop to add it to the draft");
+      drag("drop", release.element(), carried);
+      await expect.element(page.getByText("Added to the draft in", { exact: false })).toBeVisible();
+      expect(draft(releaseRef)?.prompt).toBe("Use these for the post");
+      expect(draft(releaseRef)?.attachments.map(({ name }) => name)).toEqual([
+        "logo.png",
+        "shot.png",
+      ]);
+      expect(draft(THREAD_REF)?.attachments.map(({ name }) => name)).toEqual(["shot.png"]);
+
+      // A file from outside the app goes the same way.
+      const outside = new DataTransfer();
+      outside.items.add(new File(["desk"], "desk.png", { type: "image/png" }));
+      drag("dragover", release.element(), outside);
+      drag("drop", release.element(), outside);
+      await vi.waitFor(() =>
+        expect(draft(releaseRef)?.attachments.map(({ name }) => name)).toEqual([
+          "logo.png",
+          "shot.png",
+          "desk.png",
+        ]),
+      );
+      expect(
+        wsRequests.some(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            request.type === "thread.turn.start",
+        ),
+      ).toBe(false);
     } finally {
       await mounted.cleanup();
     }

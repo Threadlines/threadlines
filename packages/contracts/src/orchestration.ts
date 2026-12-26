@@ -1623,6 +1623,12 @@ export const OrchestrationMessage = Schema.Struct({
    */
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
   /**
+   * How many of its pictures the user took out of the chat after sending it
+   * (`thread.message.picture.remove`). They are gone from `attachments`, and
+   * the agent may still have them in its own history. Absent: none.
+   */
+  removedPictures: Schema.optional(PositiveInt),
+  /**
    * The turn the message belongs to. A user message that starts a turn is
    * written before the turn exists and keeps null. One that carries a turn id
    * joined that turn while it ran (the user's steer, their answer to the
@@ -3748,6 +3754,10 @@ export const OrchestrationThread = Schema.Struct({
   attachedToParent: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** See OrchestrationThreadShell.stopsWithParent. */
   stopsWithParent: Schema.optional(Schema.Literal(true)),
+  /** See OrchestrationThreadShell.placedUnderThreadId. */
+  placedUnderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  /** See OrchestrationThreadShell.childOrder. */
+  childOrder: Schema.optional(Schema.Array(ThreadId)),
   /**
    * Raised each time this child's answers to its parent are cut off (it was
    * separated, put back, or stopped), so an answer delivered under an earlier
@@ -4033,6 +4043,23 @@ export const OrchestrationThreadShell = Schema.Struct({
    */
   stopsWithParent: Schema.optional(Schema.Literal(true)),
   /**
+   * The thread the user put this one under in the sidebar, whatever project
+   * either is in. It only says where the row sits: unlike `parentThreadId`
+   * and `attachedToParent`, it gives that thread's agent no say over this one,
+   * and archiving, deleting or stopping that thread leaves this one alone
+   * (@threadlines/shared/threadPlacement). It is kept while that thread is
+   * archived, and counts again once it is back. Null or absent: not put
+   * under any.
+   */
+  placedUnderThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  /**
+   * The order the user gave the threads under this one, the ones its agent
+   * started and the ones put there alike. A thread missing here comes after
+   * the named ones, oldest first; an id that is under this thread no longer is
+   * skipped. Absent: oldest first throughout.
+   */
+  childOrder: Schema.optional(Schema.Array(ThreadId)),
+  /**
    * The turn whose answer last went back to the parent, and when: as a report,
    * as a late reply its agent was told of at its next turn, or a turn the
    * parent's agent cut off with thread_stop. The parent's agent has that
@@ -4252,6 +4279,12 @@ export const OrchestrationSubscribeThreadInput = Schema.Struct({
    * it sends: the snapshot, a replay and live events.
    */
   acceptsStoredPictures: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The client knows `thread.message-picture-removed`. One without it isn't
+   * sent the event, which it could not decode, and shows the picture until it
+   * next loads the thread.
+   */
+  acceptsPictureRemovals: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThreadInput.Type;
 
@@ -5210,6 +5243,55 @@ const ThreadParentAttachmentSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** A thread's children in the user's order name at most this many; the rest follow by age. */
+export const THREAD_CHILD_ORDER_MAX = 1_000;
+
+const ThreadChildOrderInput = Schema.Array(ThreadId).check(
+  Schema.isMaxLength(THREAD_CHILD_ORDER_MAX),
+);
+
+/**
+ * The user puts a thread under another one in the sidebar, or takes it out
+ * (`underThreadId` null). It only moves the row
+ * (`OrchestrationThreadShell.placedUnderThreadId`). `childOrder` is the new
+ * parent's order with this thread in its place; absent, it goes last.
+ *
+ * A thread its parent's agent started leaves that family on the way, as "Make
+ * it its own thread" does, but only while that agent is owed nothing from it.
+ */
+const ThreadPlaceCommand = Schema.Struct({
+  type: Schema.Literal("thread.place"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  underThreadId: Schema.NullOr(ThreadId),
+  childOrder: Schema.optional(ThreadChildOrderInput),
+  createdAt: IsoDateTime,
+});
+
+/**
+ * The user takes one picture out of a message they already sent. It leaves
+ * the chat and this computer's disk; the agent keeps what it has already read
+ * in its own history. Refused while the thread is working, when the picture
+ * may still be on its way to the agent.
+ */
+const ThreadMessagePictureRemoveCommand = Schema.Struct({
+  type: Schema.Literal("thread.message.picture.remove"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  attachmentId: ChatAttachmentId,
+  createdAt: IsoDateTime,
+});
+
+/** The user reorders the threads under this one (`OrchestrationThreadShell.childOrder`). */
+const ThreadChildOrderSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.child-order.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  childOrder: ThreadChildOrderInput,
+  createdAt: IsoDateTime,
+});
+
 /**
  * Child threads: stop threads in this thread's family, whole sessions with
  * their background work. Their answers no longer come back, and this
@@ -5463,6 +5545,9 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadChildRequestRespondCommand,
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
+  ThreadPlaceCommand,
+  ThreadMessagePictureRemoveCommand,
+  ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
   ThreadSessionStopCommand,
@@ -5525,6 +5610,9 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadChildRequestRespondCommand,
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
+  ThreadPlaceCommand,
+  ThreadMessagePictureRemoveCommand,
+  ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
   ThreadSessionStopCommand,
@@ -7308,6 +7396,9 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.history-seed-delivered",
   "thread.handed-back",
   "thread.parent-attachment-set",
+  "thread.placed",
+  "thread.message-picture-removed",
+  "thread.child-order-set",
   "thread.meta-updated",
   "thread.runtime-mode-set",
   "thread.interaction-mode-set",
@@ -7918,6 +8009,28 @@ export const ThreadParentAttachmentSetPayload = Schema.Struct({
       fromLink: ThreadAdoptedFromLink,
     }),
   ),
+});
+
+/** The user took one picture out of a message they had sent. No `updatedAt`: not work on the thread. */
+export const ThreadMessagePictureRemovedPayload = Schema.Struct({
+  threadId: ThreadId,
+  messageId: MessageId,
+  attachmentId: ChatAttachmentId,
+  at: IsoDateTime,
+});
+
+/** The user put this thread under another one, or took it out (null). No `updatedAt`: not work on it. */
+export const ThreadPlacedPayload = Schema.Struct({
+  threadId: ThreadId,
+  underThreadId: Schema.NullOr(ThreadId),
+  at: IsoDateTime,
+});
+
+/** The user's order for the threads under this one. No `updatedAt`, as above. */
+export const ThreadChildOrderSetPayload = Schema.Struct({
+  threadId: ThreadId,
+  childOrder: Schema.Array(ThreadId),
+  at: IsoDateTime,
 });
 
 export const ThreadRoomContextRecordedPayload = Schema.Struct({
@@ -8876,6 +8989,21 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.parent-attachment-set"),
     payload: ThreadParentAttachmentSetPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.message-picture-removed"),
+    payload: ThreadMessagePictureRemovedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.placed"),
+    payload: ThreadPlacedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.child-order-set"),
+    payload: ThreadChildOrderSetPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

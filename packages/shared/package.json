@@ -71,6 +71,10 @@
       "types": "./src/advertisedEndpoint.ts",
       "import": "./src/advertisedEndpoint.ts"
     },
+    "./removedPictures": {
+      "types": "./src/removedPictures.ts",
+      "import": "./src/removedPictures.ts"
+    },
     "./storedPictures": {
       "types": "./src/storedPictures.ts",
       "import": "./src/storedPictures.ts"
@@ -502,6 +506,10 @@
     "./threadGoal": {
       "types": "./src/threadGoal.ts",
       "import": "./src/threadGoal.ts"
+    },
+    "./threadPlacement": {
+      "types": "./src/threadPlacement.ts",
+      "import": "./src/threadPlacement.ts"
     },
     "./projectLead": {
       "types": "./src/projectLead.ts",

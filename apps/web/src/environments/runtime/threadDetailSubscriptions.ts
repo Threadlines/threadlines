@@ -99,6 +99,8 @@ type ThreadDetailSubscriptionEntry = {
     readonly acceptsPayloadRefs: true;
     /** Tool steps may name their pictures' files instead of holding the bytes. */
     readonly acceptsStoredPictures: true;
+    /** Knows the event for a picture the user took out of a sent message. */
+    readonly acceptsPictureRemovals: true;
   };
   unsubscribe: () => void;
   unsubscribeConnectionListener: (() => void) | null;
@@ -420,7 +422,12 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       key,
       environmentId,
       threadId,
-      resumeInput: { threadId, acceptsPayloadRefs: true, acceptsStoredPictures: true },
+      resumeInput: {
+        threadId,
+        acceptsPayloadRefs: true,
+        acceptsStoredPictures: true,
+        acceptsPictureRemovals: true,
+      },
       unsubscribe: NOOP,
       unsubscribeConnectionListener: null,
       refCount: 0,

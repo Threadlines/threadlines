@@ -158,6 +158,10 @@ import { StickyGroupHeader } from "../ui/StickyGroupHeader";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { buildExpandedImagePreview, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { usePinchToExpand } from "./usePinchToExpand";
+import { scopeThreadRef } from "@threadlines/client-runtime";
+import { pictureDragProps } from "../../lib/pictureDrag";
+import { sentPictureRemoval } from "./sentPictureRemoval";
+import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./usePictureMenu";
 import type { FilePreviewRequest } from "./FilePreviewDialog";
 import { loadChatAttachmentBlob } from "../../lib/attachmentPreviewQuery";
 import { ProposedPlanCard, type ProposedPlanCardStatus } from "./ProposedPlanCard";
@@ -3815,9 +3819,17 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
           <TimelineFileAttachmentChips attachments={messageAttachments} className="mb-2" />
           <TimelineImagePreviewGrid
             images={userImages}
+            sentWith={row.message}
             className="mb-2 max-w-[420px]"
             imageClassName="max-h-[220px] object-cover"
           />
+          {row.message.removedPictures ? (
+            <div className="mb-2 text-xs text-muted-foreground/70 select-none last:mb-0">
+              {row.message.removedPictures === 1
+                ? "Picture removed"
+                : `${row.message.removedPictures} pictures removed`}
+            </div>
+          ) : null}
           <CollapsibleUserMessageBody
             text={visiblePluginMentions(displayedUserMessage.visibleText)}
             terminalContexts={terminalContexts}
@@ -4575,6 +4587,8 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
 
 const TimelineImagePreviewGrid = memo(function TimelineImagePreviewGrid(props: {
   images: ReadonlyArray<TimelineImagePreviewItem>;
+  /** The message these were sent with, whose sender can take one out again. */
+  sentWith?: ChatMessage | undefined;
   className?: string | undefined;
   imageClassName?: string | undefined;
 }) {
@@ -4595,6 +4609,7 @@ const TimelineImagePreviewGrid = memo(function TimelineImagePreviewGrid(props: {
           key={image.id}
           image={image}
           images={props.images}
+          sentWith={props.sentWith}
           imageClassName={props.imageClassName}
         />
       ))}
@@ -4614,6 +4629,7 @@ const TimelineImagePreviewGrid = memo(function TimelineImagePreviewGrid(props: {
 function TimelineImagePreviewTile(props: {
   image: TimelineImagePreviewItem;
   images: ReadonlyArray<TimelineImagePreviewItem>;
+  sentWith?: ChatMessage | undefined;
   imageClassName?: string | undefined;
 }) {
   const ctx = use(TimelineRowCtx);
@@ -4629,6 +4645,26 @@ function TimelineImagePreviewTile(props: {
     picture: stored,
   });
   const previewUrl = props.image.previewUrl ?? storedPicture.src ?? loaded.dataUrl;
+  const picture = previewUrl ? { src: previewUrl, name: props.image.name } : null;
+  const { isWorking } = use(TimelineRowActivityCtx);
+  const { sentWith } = props;
+  const { activeThreadId } = ctx;
+  const menu = usePictureMenu<HTMLDivElement>({
+    picture,
+    fromThreadKey: ctx.routeThreadKey,
+    readRemoval:
+      sentWith === undefined || activeThreadId === null
+        ? undefined
+        : () =>
+            sentPictureRemoval({
+              threadRef: scopeThreadRef(ctx.activeThreadEnvironmentId, activeThreadId),
+              message: sentWith,
+              attachmentId: props.image.id,
+              inRoom: ctx.roomAgents !== null,
+              isWorking,
+              isQueued: ctx.queuedFollowUpIds.has(sentWith.id),
+            }),
+  });
   const expand = previewUrl
     ? () => {
         const preview = buildExpandedImagePreview(
@@ -4670,7 +4706,10 @@ function TimelineImagePreviewTile(props: {
   );
 
   return (
-    <div className="overflow-hidden rounded-lg border border-border/80 bg-background/70">
+    <div
+      {...menu.frameProps}
+      className="group/picture relative overflow-hidden rounded-lg border border-border/80 bg-background/70"
+    >
       {previewUrl ? (
         <button
           ref={pinchRef}
@@ -4680,11 +4719,13 @@ function TimelineImagePreviewTile(props: {
           onClick={expand}
         >
           <img
+            {...pictureDragProps({ src: previewUrl, name: props.image.name })}
             src={previewUrl}
             alt={props.image.name}
             width={stored?.width}
             height={stored?.height}
             className={cn(
+              PICTURE_TOUCH_CLASS_NAME,
               "block h-auto w-full",
               // Nothing holds a place for one of unknown size but this.
               stored && !stored.width && "min-h-[72px]",
@@ -4699,6 +4740,7 @@ function TimelineImagePreviewTile(props: {
       ) : (
         nameTile
       )}
+      {menu.button}
     </div>
   );
 }

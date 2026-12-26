@@ -441,6 +441,26 @@ describe("ThreadAutoArchiveSweeper", () => {
     expect(stopped).not.toContain("check-back-child");
   });
 
+  it("keeps a thread the user put others under until those are archived", async () => {
+    const group = thread("group");
+    const emptied = thread("emptied-group");
+    const { dispatched, sweeper } = await createHarness({
+      inactiveDays: 30,
+      threads: [
+        group,
+        thread("in-group", {
+          placedUnderThreadId: group.id,
+          updatedAt: daysAgo(1),
+          latestUserMessageAt: daysAgo(1),
+        }),
+        emptied,
+        thread("was-in-group", { placedUnderThreadId: emptied.id, archivedAt: daysAgo(2) }),
+      ],
+    });
+    await runtime!.runPromise(sweeper.sweepNow());
+    expect(dispatched.map((command) => command.threadId)).toEqual([emptied.id]);
+  });
+
   it("stops counting a check-back once its time is long past, and checks again right before archiving", async () => {
     const checkBack = (scheduledForMs: number) => ({
       id: "cb-1",

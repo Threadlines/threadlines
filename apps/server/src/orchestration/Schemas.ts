@@ -44,6 +44,9 @@ import {
   ThreadMoveRestoreSetPayload as ContractsThreadMoveRestoreSetPayloadSchema,
   ThreadRemoteChildUpdatedPayload as ContractsThreadRemoteChildUpdatedPayloadSchema,
   ThreadParentAttachmentSetPayload as ContractsThreadParentAttachmentSetPayloadSchema,
+  ThreadPlacedPayload as ContractsThreadPlacedPayloadSchema,
+  ThreadMessagePictureRemovedPayload as ContractsThreadMessagePictureRemovedPayloadSchema,
+  ThreadChildOrderSetPayload as ContractsThreadChildOrderSetPayloadSchema,
   ThreadSideTurnInterruptRequestedPayload as ContractsThreadSideTurnInterruptRequestedPayloadSchema,
   ThreadSideTurnRunningPayload as ContractsThreadSideTurnRunningPayloadSchema,
   ThreadSideTurnSettledPayload as ContractsThreadSideTurnSettledPayloadSchema,
@@ -154,6 +157,9 @@ export const ThreadMovedAwayPayload = ContractsThreadMovedAwayPayloadSchema;
 export const ThreadHistorySeedDeliveredPayload = ContractsThreadHistorySeedDeliveredPayloadSchema;
 export const ThreadMoveRestoreSetPayload = ContractsThreadMoveRestoreSetPayloadSchema;
 export const ThreadParentAttachmentSetPayload = ContractsThreadParentAttachmentSetPayloadSchema;
+export const ThreadPlacedPayload = ContractsThreadPlacedPayloadSchema;
+export const ThreadMessagePictureRemovedPayload = ContractsThreadMessagePictureRemovedPayloadSchema;
+export const ThreadChildOrderSetPayload = ContractsThreadChildOrderSetPayloadSchema;
 export const ThreadSideTurnInterruptRequestedPayload =
   ContractsThreadSideTurnInterruptRequestedPayloadSchema;
 export const ThreadSideTurnRunningPayload = ContractsThreadSideTurnRunningPayloadSchema;

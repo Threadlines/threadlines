@@ -132,11 +132,20 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
           )
           .map((thread) => thread.parentThreadId),
       );
+      // A thread the user put others under holds their group together: it stays
+      // until they are archived.
+      const groupParents = new Set(
+        decoratedThreads.flatMap((thread) =>
+          thread.archivedAt === null && thread.placedUnderThreadId != null
+            ? [thread.placedUnderThreadId]
+            : [],
+        ),
+      );
       const candidates = selectAutoArchiveCandidates({
         threads: decoratedThreads,
         inactiveDays,
         nowMs,
-        isExcluded: (thread) => liveChildParents.has(thread.id),
+        isExcluded: (thread) => liveChildParents.has(thread.id) || groupParents.has(thread.id),
       });
       let archivedCount = 0;
 

@@ -335,7 +335,8 @@ type ProviderIntentEvent = Extract<
       | "thread.participant-removed"
       | "thread.side-turn-started"
       | "thread.side-turn-interrupt-requested"
-      | "thread.side-turn-settled";
+      | "thread.side-turn-settled"
+      | "thread.message-picture-removed";
   }
 >;
 
@@ -10760,6 +10761,21 @@ const make = Effect.gen(function* () {
         }
         return;
       }
+      case "thread.message-picture-removed": {
+        // A conversation still owed to an agent was read before the picture
+        // went. Its file is gone, and the send would fail reading it.
+        for (const [sessionKey, owed] of owedHistorySeeds) {
+          const { carriedAttachments } = owed;
+          if (!carriedAttachments?.some(({ id }) => id === event.payload.attachmentId)) continue;
+          owedHistorySeeds.set(sessionKey, {
+            ...owed,
+            carriedAttachments: carriedAttachments.filter(
+              ({ id }) => id !== event.payload.attachmentId,
+            ),
+          });
+        }
+        return;
+      }
       case "thread.participant-removed": {
         const consentSnapshot = takeQueuedEventConsentSnapshot(event.eventId);
         const removedKey = participantSessionKey(
@@ -11903,7 +11919,8 @@ const make = Effect.gen(function* () {
         event.type === "thread.participant-removed" ||
         event.type === "thread.side-turn-started" ||
         event.type === "thread.side-turn-interrupt-requested" ||
-        event.type === "thread.side-turn-settled"
+        event.type === "thread.side-turn-settled" ||
+        event.type === "thread.message-picture-removed"
       ) {
         if (
           (event.type === "thread.participant-updated" && event.payload.joined === true) ||

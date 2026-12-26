@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 /** How far a press must travel before it becomes a drag: below this it is a
  *  click, and the item must not so much as twitch. */
-const DRAG_THRESHOLD_PX = 4;
+export const DRAG_THRESHOLD_PX = 4;
 
 /** Must match the `duration-150` on the shift and settle transitions of whoever draws the drag. */
 const DRAG_SETTLE_MS = 150;
@@ -10,6 +10,18 @@ const DRAG_SETTLE_MS = 150;
 /** How close to a scroll container's edge the pointer has to be to scroll it. */
 const AUTO_SCROLL_EDGE_PX = 28;
 const AUTO_SCROLL_MAX_STEP_PX = 10;
+
+/** How far to scroll this frame for a pointer near an edge of the scroller: 0 when it isn't. */
+export function dragAutoScrollStep(pointer: number, low: number, high: number): number {
+  const intoLow = low + AUTO_SCROLL_EDGE_PX - pointer;
+  const intoHigh = pointer - (high - AUTO_SCROLL_EDGE_PX);
+  const depth = Math.max(intoLow, intoHigh);
+  if (depth <= 0) return 0;
+  return (
+    Math.ceil(Math.min(depth / AUTO_SCROLL_EDGE_PX, 1) * AUTO_SCROLL_MAX_STEP_PX) *
+    (intoLow > intoHigh ? -1 : 1)
+  );
+}
 
 /** One item's place along the drag axis, in the coordinates `measure` chooses. */
 export interface DragReorderBox {
@@ -256,15 +268,10 @@ export function usePointerDragReorder<Item>(input: PointerDragReorderInput<Item>
       const box = scroller.getBoundingClientRect();
       const [low, high] =
         inputRef.current.axis === "x" ? [box.left, box.right] : [box.top, box.bottom];
-      const intoLow = low + AUTO_SCROLL_EDGE_PX - pointer;
-      const intoHigh = pointer - (high - AUTO_SCROLL_EDGE_PX);
-      const depth = Math.max(intoLow, intoHigh);
-      if (depth <= 0) {
+      const step = dragAutoScrollStep(pointer, low, high);
+      if (step === 0) {
         return;
       }
-      const step =
-        Math.ceil(Math.min(depth / AUTO_SCROLL_EDGE_PX, 1) * AUTO_SCROLL_MAX_STEP_PX) *
-        (intoLow > intoHigh ? -1 : 1);
       const before = scrollOf(scroller);
       if (inputRef.current.axis === "x") {
         scroller.scrollLeft += step;

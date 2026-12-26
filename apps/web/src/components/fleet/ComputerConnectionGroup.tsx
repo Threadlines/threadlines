@@ -13,6 +13,7 @@ import {
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatElapsedDurationLabel, formatRelativeTimeLabel } from "../../timestampFormat";
 import { resolveServerConfigVersionMismatch } from "../../versionSkew";
+import { useDirectConnection } from "../directConnection";
 import { disconnectComputer } from "../disconnectComputer";
 import {
   ConnectionStatusDot,
@@ -88,6 +89,7 @@ export function ComputerConnectionGroup({
   const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId] ?? null);
   const runtime = useSavedEnvironmentRuntimeStore((state) => state.byId[environmentId] ?? null);
   const [busy, setBusy] = useState<"connect" | "cancel" | null>(null);
+  const direct = useDirectConnection(record, { atDailyLimit: runtime?.relayIssue === "limit" });
   if (record === null) return null;
 
   const relayLink = record.relay && "version" in record.relay ? record.relay : null;
@@ -168,6 +170,13 @@ export function ComputerConnectionGroup({
     (!problem || runtime?.relayIssue === "limit" || problem.retry?.kind === "socket")
       ? (runtime?.lastError ?? null)
       : null;
+  const showsDirect =
+    direct.available &&
+    !(isConnected && runtime?.route === "direct") &&
+    !pending &&
+    !needsNewCode &&
+    !isDisconnected &&
+    runtime?.replacedByAnotherWindow !== true;
 
   const controls = pending ? (
     <Button
@@ -254,7 +263,12 @@ export function ComputerConnectionGroup({
         status={
           lastError || versionMismatch ? (
             <span className="flex flex-col gap-1">
-              {lastError ? <span className="text-destructive-foreground">{lastError}</span> : null}
+              {lastError ? (
+                <span className="text-destructive-foreground">
+                  {lastError}
+                  {runtime?.relayIssue === "limit" && !showsDirect ? ` ${direct.advice}` : null}
+                </span>
+              ) : null}
               {versionMismatch ? (
                 <span className="flex items-center gap-1 text-warning">
                   <TriangleAlertIcon className="size-3.5 shrink-0" />
@@ -267,6 +281,19 @@ export function ComputerConnectionGroup({
         }
         control={controls}
       />
+      {showsDirect ? (
+        <SettingsRow
+          place="fleet.directConnection"
+          description={direct.advice}
+          control={
+            direct.connect ? (
+              <Button size="xs" variant="outline" disabled={direct.asking} onClick={direct.connect}>
+                {direct.asking ? "Connecting…" : "Connect on this network"}
+              </Button>
+            ) : null
+          }
+        />
+      ) : null}
     </SettingsSection>
   );
 }

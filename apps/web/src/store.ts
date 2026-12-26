@@ -110,6 +110,7 @@ import {
   type ThreadMoveState,
 } from "@threadlines/shared/threadMoveProjection";
 import { withQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import { withoutPicture } from "@threadlines/shared/removedPictures";
 import {
   roomSideModelSelection,
   roomSideRole,
@@ -463,6 +464,7 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.headline !== undefined ? { headline: message.headline } : {}),
     ...(message.trigger ? { trigger: message.trigger } : {}),
     ...(message.notSent ? { notSent: true as const } : {}),
+    ...(message.removedPictures ? { removedPictures: message.removedPictures } : {}),
     ...(message.imported ? { imported: true as const } : {}),
     ...(message.afterMove ? { afterMove: true as const } : {}),
   };
@@ -490,11 +492,45 @@ function madeOwnBy(
     : thread;
 }
 
+interface ThreadPlacementFields {
+  readonly placedUnderThreadId?: ThreadId | null | undefined;
+  readonly childOrder?: ReadonlyArray<ThreadId> | undefined;
+}
+
+/** Where the user put the thread, and the order they gave the ones under it; absent for neither. */
+function threadPlacement(
+  thread: ThreadPlacementFields,
+): Pick<ThreadShell, "placedUnderThreadId" | "childOrder"> {
+  return {
+    ...(thread.placedUnderThreadId != null
+      ? { placedUnderThreadId: thread.placedUnderThreadId }
+      : {}),
+    ...(thread.childOrder !== undefined && thread.childOrder.length > 0
+      ? { childOrder: thread.childOrder }
+      : {}),
+  };
+}
+
+const NO_CHILD_ORDER: ReadonlyArray<ThreadId> = [];
+
+function threadPlacementsEqual(left: ThreadPlacementFields, right: ThreadPlacementFields): boolean {
+  const leftOrder = left.childOrder ?? NO_CHILD_ORDER;
+  const rightOrder = right.childOrder ?? NO_CHILD_ORDER;
+  return (
+    (left.placedUnderThreadId ?? null) === (right.placedUnderThreadId ?? null) &&
+    (leftOrder === rightOrder ||
+      (leftOrder.length === rightOrder.length &&
+        leftOrder.every((id, index) => id === rightOrder[index])))
+  );
+}
+
 /**
  * A thread's place in a family of child threads, as every web copy of it
  * carries it: normalized so a missing field and its empty value read alike.
  */
 function threadLineage(thread: {
+  readonly placedUnderThreadId?: ThreadId | null | undefined;
+  readonly childOrder?: ReadonlyArray<ThreadId> | undefined;
   readonly parentThreadId?: ThreadId | null | undefined;
   readonly parentTurnId?: TurnId | null | undefined;
   readonly attachedToParent?: boolean | undefined;
@@ -510,6 +546,8 @@ function threadLineage(thread: {
   | "parentTurnId"
   | "attachedToParent"
   | "stopsWithParent"
+  | "placedUnderThreadId"
+  | "childOrder"
   | "handedBackAt"
   | "handedBackTurnId"
   | "scheduledRun"
@@ -517,6 +555,7 @@ function threadLineage(thread: {
   | "outsideOrigin"
 > {
   return {
+    ...threadPlacement(thread),
     parentThreadId: thread.parentThreadId ?? null,
     parentTurnId: thread.parentTurnId ?? null,
     attachedToParent: thread.attachedToParent ?? false,
@@ -818,6 +857,8 @@ function sidebarLineage(
     | "parentTurnId"
     | "attachedToParent"
     | "stopsWithParent"
+    | "placedUnderThreadId"
+    | "childOrder"
     | "handedBackAt"
     | "handedBackTurnId"
     | "awaitedChildThreadCount"
@@ -840,6 +881,8 @@ function sidebarLineage(
   | "parentTurnId"
   | "attachedToParent"
   | "stopsWithParent"
+  | "placedUnderThreadId"
+  | "childOrder"
   | "handedBackAt"
   | "handedBackTurnId"
   | "awaitedChildThreadCount"
@@ -856,6 +899,7 @@ function sidebarLineage(
 > {
   const moveStatus = threadMoveStatus(thread);
   return {
+    ...threadPlacement(thread),
     scheduledRun: thread.scheduledRun ?? null,
     worktreeOrigin: thread.worktreeOrigin ?? null,
     outsideOrigin: thread.outsideOrigin ?? null,
@@ -1562,6 +1606,7 @@ function sidebarThreadSummariesEqual(
     (left.parentTurnId ?? null) === (right.parentTurnId ?? null) &&
     (left.attachedToParent ?? false) === (right.attachedToParent ?? false) &&
     (left.stopsWithParent ?? false) === (right.stopsWithParent ?? false) &&
+    threadPlacementsEqual(left, right) &&
     (left.handedBackAt ?? null) === (right.handedBackAt ?? null) &&
     (left.handedBackTurnId ?? null) === (right.handedBackTurnId ?? null) &&
     (left.awaitedChildThreadCount ?? 0) === (right.awaitedChildThreadCount ?? 0) &&
@@ -1739,6 +1784,7 @@ function threadShellsEqual(left: ThreadShell | undefined, right: ThreadShell): b
     (left.parentTurnId ?? null) === (right.parentTurnId ?? null) &&
     (left.attachedToParent ?? false) === (right.attachedToParent ?? false) &&
     (left.stopsWithParent ?? false) === (right.stopsWithParent ?? false) &&
+    threadPlacementsEqual(left, right) &&
     (left.handedBackAt ?? null) === (right.handedBackAt ?? null) &&
     (left.handedBackTurnId ?? null) === (right.handedBackTurnId ?? null) &&
     (left.awaitedChildThreadCount ?? 0) === (right.awaitedChildThreadCount ?? 0) &&
@@ -2866,9 +2912,19 @@ export function syncServerThreadDetail(
 ): AppState {
   const environmentState = getStoredEnvironmentState(state, environmentId);
   const previousThread = getThreadFromEnvironmentState(environmentState, thread.id);
+  const mapped = mapThread(thread, environmentId);
   const nextEnvironmentState = writeThreadState(
     environmentState,
-    mapThread(thread, environmentId),
+    // The thread's own feed never says where the user puts it (older apps
+    // couldn't read that), so the list's word on it stays: a snapshot read a
+    // moment earlier must not move a row back.
+    previousThread === undefined
+      ? mapped
+      : {
+          ...mapped,
+          placedUnderThreadId: previousThread.placedUnderThreadId ?? null,
+          childOrder: previousThread.childOrder ?? NO_CHILD_ORDER,
+        },
     previousThread,
   );
   return commitEnvironmentState(
@@ -3638,6 +3694,16 @@ function applyEnvironmentOrchestrationEvent(
             }
           : thread,
       );
+
+    case "thread.message-picture-removed":
+      return updateThreadState(state, event.payload.threadId, (thread) => ({
+        ...thread,
+        messages: thread.messages.map((message) =>
+          message.id === event.payload.messageId
+            ? withoutPicture(message, event.payload.attachmentId)
+            : message,
+        ),
+      }));
 
     case "thread.continue-at-reset-skipped":
       return updateThreadState(state, event.payload.threadId, (thread) => ({

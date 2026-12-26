@@ -41,10 +41,11 @@ import {
   X25519,
 } from "./relaySecure.ts";
 import {
-  probeDirectRoutes,
   SECURE_CLOSE_CODE_NO_ROUTE,
   SECURE_CLOSE_CODE_STALE,
   SecureChannel,
+  probeDirectRoutes,
+  usableDirectRoutes,
 } from "./relaySecureSocket.ts";
 
 /**
@@ -802,6 +803,33 @@ describe("pairing", () => {
   });
 });
 
+describe("usableDirectRoutes", () => {
+  // Each route, and whether an https page may open it once local network access is allowed.
+  it.each([
+    ["wss://studio.tailnet.ts.net/relay/direct/d", true],
+    ["ws://10.0.0.5:3773/relay/direct/d", true],
+    ["ws://172.16.0.5:3773/relay/direct/d", true],
+    ["ws://172.31.255.5:3773/relay/direct/d", true],
+    ["ws://192.168.1.20:3773/relay/direct/d", true],
+    ["ws://172.15.0.5:3773/relay/direct/d", false],
+    ["ws://172.32.0.5:3773/relay/direct/d", false],
+    ["ws://100.64.0.5:3773/relay/direct/d", false],
+    ["ws://203.0.113.5:3773/relay/direct/d", false],
+    ["ws://192.168.1.20.example.com:3773/relay/direct/d", false],
+    ["ws://studio.local:3773/relay/direct/d", false],
+    ["ws://192.168.1.1/settings?reboot=1", false],
+    ["not a url", false],
+  ])("on an https page with access allowed, %s: %s", (route, usable) => {
+    expect(usableDirectRoutes([route], "https:", true)).toEqual(usable ? [route] : []);
+  });
+
+  it("keeps plain routes off an https page until access is allowed, and on an http page always", () => {
+    const routes = ["ws://192.168.1.20:3773/relay/direct/d", "wss://studio.tailnet.ts.net/d"];
+    expect(usableDirectRoutes(routes, "https:")).toEqual([routes[1]]);
+    expect(usableDirectRoutes(routes, "http:")).toEqual(routes);
+  });
+});
+
 describe("SecureChannel close code preservation", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -903,7 +931,7 @@ describe("SecureChannel close code preservation", () => {
         super();
         this.record = { url, closed: false };
         created.push(this.record);
-        const isDirect = url.startsWith("wss://direct.test");
+        const isDirect = !url.startsWith("wss://relay.test");
         if (scenario === "fast-direct" && isDirect) {
           queueMicrotask(() => this.openNow());
         } else if (scenario === "slow-direct-relay-wins") {
@@ -978,22 +1006,33 @@ describe("SecureChannel close code preservation", () => {
 
     globalThis.WebSocket = HandshakingSocket as unknown as typeof WebSocket;
     try {
-      const openChannel = (directHeadStartMs?: number) =>
+      const directRoute = "wss://direct.test/relay/direct/device-1";
+      const privateRoute = "ws://192.168.1.20:3773/relay/direct/device-1";
+      const openChannel = (
+        directHeadStartMs?: number,
+        directRoutes: ReadonlyArray<string> = [directRoute],
+        localNetworkAccess?: Promise<boolean>,
+      ) =>
         new Promise<{
           channel: SecureChannel;
           route: "direct" | "relay" | null;
           closeCode?: number;
         }>((resolve) => {
+          let allowed = false;
           const channel = new SecureChannel({
-            resolveTarget: async () => ({
-              hostId: "host-1",
-              deviceId: "device-1",
-              hostPublicKey: hostKey.publicKey,
-              deviceKey,
-              directRoutes: ["wss://direct.test/relay/direct/device-1"],
-              relay: { url: "wss://relay.test/connect", protocols: [] },
-            }),
+            resolveTarget: async () => {
+              allowed = (await localNetworkAccess) === true;
+              return {
+                hostId: "host-1",
+                deviceId: "device-1",
+                hostPublicKey: hostKey.publicKey,
+                deviceKey,
+                directRoutes,
+                relay: { url: "wss://relay.test/connect", protocols: [] },
+              };
+            },
             pageProtocol: "https:",
+            localNetworkAllowed: () => allowed,
             ...(directHeadStartMs !== undefined ? { directHeadStartMs } : {}),
             handlers: {
               onOpen: (route) => resolve({ channel, route }),
@@ -1016,7 +1055,26 @@ describe("SecureChannel close code preservation", () => {
       ]);
       fastDirect.channel.close();
 
+      // The browser's answer can arrive after the connection started.
+      created.length = 0;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const onThisNetwork = await openChannel(
+        undefined,
+        [privateRoute],
+        Promise.resolve().then(() => true),
+      );
+      vi.useRealTimers();
+      expect(onThisNetwork.route).toBe("direct");
+      expect(created.map((entry) => entry.url)).toEqual([privateRoute]);
+      onThisNetwork.channel.close();
+
       scenario = "slow-direct-relay-wins";
+      created.length = 0;
+      const notAllowed = await openChannel(undefined, [privateRoute], Promise.resolve(false));
+      expect(notAllowed.route).toBe("relay");
+      expect(created.map((entry) => entry.url)).toEqual(["wss://relay.test/connect"]);
+      notAllowed.channel.close();
+
       created.length = 0;
       const relayWin = await openChannel(50);
       expect(relayWin.route).toBe("relay");

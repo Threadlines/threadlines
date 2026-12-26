@@ -14,6 +14,7 @@ import {
   CrownIcon,
   GitBranchIcon,
   GitForkIcon,
+  ListTreeIcon,
   MonitorIcon,
   TerminalIcon,
   UsersRoundIcon,
@@ -69,6 +70,8 @@ export interface ThreadHoverCardPayload {
 export interface ThreadHoverCardLineage {
   /** The title of the thread whose agent started this one; it stays after separating. */
   readonly startedBy: string | null;
+  /** The title of the thread the user put this one under. */
+  readonly placedUnder?: string | null | undefined;
   /** "Threads: 3 · 1 needs you" for a parent; null for anything else. */
   readonly threads: string | null;
 }
@@ -353,6 +356,11 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
         {lineage?.startedBy ? (
           <HoverCardDetailRow icon={<CornerDownRightIcon className="size-3.5" />}>
             Started by {lineage.startedBy}
+          </HoverCardDetailRow>
+        ) : null}
+        {lineage?.placedUnder ? (
+          <HoverCardDetailRow icon={<ListTreeIcon className="size-3.5" />}>
+            You put it under {lineage.placedUnder}
           </HoverCardDetailRow>
         ) : null}
         {scheduledRunLabel !== null ? (
