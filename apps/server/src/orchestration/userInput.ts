@@ -172,6 +172,19 @@ export type MessageQuestionClosure =
   | { readonly agentId: ThreadParticipantId | null; readonly messageId: MessageId }
   | { readonly agentId: ThreadParticipantId; readonly agentLeft: true };
 
+/** Match the asking agent and exclude prompts that require a live provider callback. */
+export function isMessageQuestionFor(
+  activity: OrchestrationThreadActivity,
+  agentId: ThreadParticipantId | null,
+): boolean {
+  const question = readRequestedUserInput(activity.payload);
+  return (
+    Option.isSome(question) &&
+    question.value.responseMode === "message" &&
+    (activity.participantId ?? null) === agentId
+  );
+}
+
 /** Leave other agents' questions and live provider callbacks alone. */
 export function messageQuestionClosures(
   input: MessageQuestionClosure & {
@@ -193,12 +206,7 @@ export function messageQuestionClosures(
     .filter(({ activity, requestId }) => {
       // A normal steer can concern other work. Only an explicit reply answers a choice card.
       if (closedByMessage && activity.id === choiceActivityId(requestId)) return false;
-      const question = readRequestedUserInput(activity.payload);
-      return (
-        Option.isSome(question) &&
-        question.value.responseMode === "message" &&
-        (activity.participantId ?? null) === input.agentId
-      );
+      return isMessageQuestionFor(activity, input.agentId);
     })
     .map(({ requestId, activity }) => ({
       requestId: ApprovalRequestId.make(requestId),

@@ -56,7 +56,7 @@ import { continuesEarlierTurn } from "./continueTurns.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { sentAgentModel } from "./messageAgentModels.ts";
 import { hasBackgroundWork } from "./sessionBackgroundTasks.ts";
-import { messageQuestionClosures } from "./userInput.ts";
+import { isMessageQuestionFor, messageQuestionClosures } from "./userInput.ts";
 
 export interface UsageRoutingSnapshot {
   readonly accounts: readonly UsageSwitchAccount[];
@@ -550,23 +550,25 @@ function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boo
   const open = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
   if (!open.length) return false;
   if (!start) return true;
+  // The reactor closes the answered card after dispatch. It stays open on ordinary messages.
+  if (start.answering !== undefined) {
+    return open.some(
+      ({ requestId, activity }) =>
+        requestId !== start.answering || !isMessageQuestionFor(activity, null),
+    );
+  }
   const typedNow =
     start.composer !== undefined &&
     !(thread.queuedFollowUps ?? []).some((queued) => queued.messageId === start.message.messageId);
-  if (!typedNow && !start.answering) return true;
-  // Match the decider's close events. An answer card resolves just its own
-  // message question after dispatch. Provider prompts remain blocking.
+  if (!typedNow) return true;
+  // A typed message can only clear the questions the decider closes with it.
   const answered = messageQuestionClosures({
     thread,
     agentId: null,
     messageId: start.message.messageId,
     createdAt: start.createdAt,
   });
-  return open.some(
-    ({ requestId }) =>
-      (!typedNow && requestId !== start.answering) ||
-      !answered.some((item) => item.requestId === requestId),
-  );
+  return open.some(({ requestId }) => !answered.some((item) => item.requestId === requestId));
 }
 
 function busy(

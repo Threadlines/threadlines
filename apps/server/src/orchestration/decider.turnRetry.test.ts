@@ -41,6 +41,7 @@ import {
   type UsageRoutingSnapshot,
   type UsageRoutingState,
 } from "./usageRouting.ts";
+import { choiceActivityId } from "./userInput.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
 const threadId = ThreadId.make("thread-retry");
@@ -3488,6 +3489,19 @@ describe("decider continue at reset", () => {
       accounts: [{ instanceId: primary, capPercent: 30 }, ...routing().accounts.slice(1)],
     };
     await expect(run(unrelated, reply, primaryCapped)).rejects.toThrow("pending work");
+    // A choice stays open on ordinary messages. Only its own answer can move it.
+    const choice = makeReadModel({
+      ...typed(makeThread()),
+      activities: [{ ...question("one"), id: choiceActivityId("one") }],
+    });
+    await expect(run(choice, send, primaryCapped)).rejects.toThrow("pending work");
+    await expect(
+      run(choice, { ...reply, answering: ApprovalRequestId.make("other") }, primaryCapped),
+    ).rejects.toThrow("pending work");
+    const moved = await run(choice, reply, primaryCapped);
+    expect(
+      moved.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ requireSharedHistory: true, modelSelection: { instanceId: alternate } });
     const blocking = makeReadModel({
       ...typed(makeThread()),
       activities: [
