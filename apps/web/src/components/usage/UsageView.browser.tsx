@@ -54,7 +54,7 @@ function makeCodex(): ServerProvider {
     installed: true,
     version: null,
     status: "ready",
-    auth: { status: "authenticated", accountId: "account-1" },
+    auth: { status: "authenticated" },
     checkedAt,
     models: [],
     slashCommands: [],
@@ -64,6 +64,7 @@ function makeCodex(): ServerProvider {
       checkedAt,
       rateLimitResetCredits: {
         availableCount: 1,
+        accountId: "account-1",
         credits: [
           {
             id: "reset-1",

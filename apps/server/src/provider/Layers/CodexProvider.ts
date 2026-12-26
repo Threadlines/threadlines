@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -250,6 +253,7 @@ function normalizeCodexUsageCredits(
 
 function normalizeCodexRateLimitResetCredits(
   credits: CodexSchema.V2GetAccountRateLimitsResponse["rateLimitResetCredits"],
+  accountId: string | undefined,
 ): ServerProviderRateLimitResetCredits | undefined {
   if (!credits) return undefined;
 
@@ -290,6 +294,7 @@ function normalizeCodexRateLimitResetCredits(
 
   return {
     availableCount,
+    ...(accountId ? { accountId } : {}),
     ...(detailedCredits ? { credits: detailedCredits } : {}),
   };
 }
@@ -482,11 +487,13 @@ function normalizeCodexAccountUsage(
   rateLimits: CodexSchema.V2GetAccountRateLimitsResponse | undefined,
   tokenUsage: CodexSchema.V2GetAccountTokenUsageResponse | undefined,
   checkedAt: string,
+  accountId: string | undefined,
 ): ServerProviderAccountUsage | undefined {
   const limits: ServerProviderUsageLimit[] = [];
   const seen = new Set<string>();
   const rateLimitResetCredits = normalizeCodexRateLimitResetCredits(
     rateLimits?.rateLimitResetCredits,
+    accountId,
   );
   const appendLimit = (
     snapshot: CodexSchema.V2GetAccountRateLimitsResponse__RateLimitSnapshot,
@@ -1257,8 +1264,11 @@ const CODEX_ACCOUNT_SESSIONS_TIMEOUT = Duration.seconds(8);
  * known). Undefined from a Codex without it (before 0.167), on a failure, or
  * when it doesn't answer in time.
  */
-export const readCodexAccountSessions = (client: CodexClient.CodexAppServerClientShape) =>
-  client.request("accountSession/list", { refreshWorkspaceMetadata: true }).pipe(
+export const readCodexAccountSessions = (
+  client: CodexClient.CodexAppServerClientShape,
+  options = { refreshWorkspaceMetadata: true },
+) =>
+  client.request("accountSession/list", options).pipe(
     Effect.timeoutOption(CODEX_ACCOUNT_SESSIONS_TIMEOUT),
     Effect.map(Option.getOrUndefined),
     Effect.orElseSucceed(() => undefined),
@@ -1750,6 +1760,40 @@ function codexWorkspacesForCheck(
   };
 }
 
+/**
+ * An opaque name for the user and workspace Codex is signed in to, undefined
+ * when signed out. Codex can leave the workspace out of the account; the
+ * active login has it too. Whatever it doesn't say counts as empty, so a
+ * sign-in it says more about still gets another name.
+ */
+function codexAccountId(
+  account: CodexSchema.V2GetAccountResponse,
+  sessions: CodexSchema.V2AccountSessionsResponse | undefined,
+): string | undefined {
+  if (!account.account) return undefined;
+  const user =
+    optionalString(account.userId) ??
+    optionalString(codexAccountEmail(account.account))?.toLowerCase() ??
+    "";
+  const workspace =
+    optionalString(account.workspaceRouting?.chatgptAccountId) ??
+    optionalString(sessions && activeCodexSession(sessions)?.selectedWorkspaceAccountId) ??
+    "";
+  return createHash("sha256")
+    .update(`codex-account-id/1\0${user}\0${workspace}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export class CodexAccountChangedError extends Data.TaggedError("CodexAccountChangedError")<{
+  readonly message: string;
+}> {}
+
+/**
+ * Uses one of the account's resets, which can't be undone. With an
+ * `accountId`, Codex is asked who is signed in first, in the process that
+ * then uses the reset, and any other account's resets are left alone.
+ */
 export const consumeCodexRateLimitResetCredit = Effect.fn("consumeCodexRateLimitResetCredit")(
   function* (input: {
     readonly binaryPath: string;
@@ -1757,10 +1801,26 @@ export const consumeCodexRateLimitResetCredit = Effect.fn("consumeCodexRateLimit
     readonly cwd: string;
     readonly idempotencyKey: string;
     readonly creditId?: string;
+    readonly accountId?: string | undefined;
     readonly environment?: NodeJS.ProcessEnv;
   }) {
     const client = yield* makeCodexAppServerClient(input);
     yield* initializeCodexAppServerClient(client);
+    if (input.accountId !== undefined) {
+      const account = yield* client.request("account/read", {});
+      const sessions = account.workspaceRouting
+        ? undefined
+        : yield* readCodexAccountSessions(client, { refreshWorkspaceMetadata: false });
+      const current = codexAccountId(account, sessions);
+      if (current !== input.accountId) {
+        return yield* new CodexAccountChangedError({
+          message:
+            current === undefined
+              ? "Couldn't tell which account Codex is signed in to, so no reset was used. Check that Codex is signed in, then try again."
+              : "Codex is signed in to a different account now, so no reset was used. Close this and open resets again.",
+        });
+      }
+    }
     return yield* client.request("account/rateLimitResetCredit/consume", {
       idempotencyKey: input.idempotencyKey,
       ...(input.creditId ? { creditId: input.creditId } : {}),
@@ -2005,6 +2065,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       : snapshot.rateLimits,
     snapshot.tokenUsage,
     checkedAt,
+    codexAccountId(snapshot.account, snapshot.accountSessions),
   );
 
   return buildServerProvider({

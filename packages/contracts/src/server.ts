@@ -341,6 +341,12 @@ export type ServerProviderRateLimitResetCredit = typeof ServerProviderRateLimitR
 
 export const ServerProviderRateLimitResetCredits = Schema.Struct({
   availableCount: NonNegativeInt,
+  /**
+   * An opaque name for the account that holds these resets, sent back when one
+   * is used. Codex sets it here and leaves `ServerProviderAuth.accountId` unset:
+   * account switching reads that one, and Codex can't always name the account.
+   */
+  accountId: Schema.optional(TrimmedNonEmptyString),
   credits: Schema.optional(Schema.Array(ServerProviderRateLimitResetCredit)),
 });
 export type ServerProviderRateLimitResetCredits = typeof ServerProviderRateLimitResetCredits.Type;
