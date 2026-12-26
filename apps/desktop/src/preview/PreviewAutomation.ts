@@ -13,7 +13,7 @@
  */
 
 import { readMacScreenLock } from "./macScreenLock.ts";
-import { createPreviewClip } from "./PreviewClip.ts";
+import { createPreviewClip, drawAppPage } from "./PreviewClip.ts";
 import type {
   DesktopPreviewAnnotationMode,
   DesktopPreviewContainerStep,
@@ -214,15 +214,15 @@ const PAGE_HAS_NO_PICTURE =
 const NEXT_TWO_FRAMES_SCRIPT =
   "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))";
 /**
- * How long a capture may take while the screen is locked. A capture normally
- * answers in well under a second, and a locked Mac's waits until the user is
- * back, so this is only long enough to take a picture on a system that does
- * paint while locked, if there is one, or after a missed unlock notice.
+ * How long a capture may take while the screen is locked. It normally answers
+ * in well under a second there too (`drawAppPage`). On a system that draws
+ * nothing while locked it would wait until the user is back, so it gives up
+ * sooner than usual and says why.
  */
 const LOCKED_CAPTURE_TIMEOUT = "3 seconds";
 /** Said to the agent as the reason; it reads as "screenshot failed: ...". */
 const SCREEN_LOCKED =
-  "the screen is locked, so the page is not being painted and cannot be captured. browser_snapshot and browser_evaluate still work, and screenshots work again once the screen is unlocked";
+  "the screen is locked and the page did not draw, so it cannot be captured. browser_snapshot and browser_evaluate still work, and captures work again once the screen is unlocked";
 /**
  * How long an agent's keys wait for the page to take focus. The renderer
  * focuses it straight after sending them, so this is normally one poll.
@@ -787,18 +787,17 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const popupCertificateHandlers = new Map<number, SignInPopupCertificateRefusal>();
 
   /**
-   * Whether the screen is locked, from the system's own notices.
+   * Whether the screen is locked, from the system's own notices. A capture then
+   * gives up sooner and says why, and only macOS records (`drawsWhileLocked`).
    *
-   * Behind a locked screen the page is not painted, so a capture waits for a
-   * frame that comes only once the user is back: every screenshot timeout
-   * traced in the logs happened while the Mac was locked. Covered, minimised
-   * and hidden windows are not the same -- tried on a real window, all three
-   * captured a fresh picture in under a tenth of a second on macOS. On Windows
-   * a minimised window's pages draw about twice a second, so a capture takes a
-   * few seconds, and a hidden one's draw only while `working` (see
-   * `setLifecycle`). `powerMonitor`
-   * cannot be used before the app is ready, which is after this service is
-   * built, hence the wait.
+   * Behind a locked screen macOS counts the app's window as out of sight, and
+   * a tab that came up since is in no picture of it until `drawAppPage` puts it
+   * there. Minimised and hidden windows are not the same -- tried on a real
+   * window, both captured a fresh picture in under a tenth of a second on
+   * macOS. On Windows a minimised window's pages draw about twice a second, so
+   * a capture takes a few seconds, and a hidden one's draw only while
+   * `working` (see `setLifecycle`). `powerMonitor` cannot be used before the
+   * app is ready, which is after this service is built, hence the wait.
    */
   let screenLocked = false;
   // The notices only cover locks that began after the app was ready to hear
@@ -821,11 +820,22 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       return false;
     }
   };
+  /** Tried on macOS only. Elsewhere a recording could freeze at the lock and still look saved. */
+  const drawsWhileLocked = process.platform === "darwin";
+  /**
+   * `drawAppPage` before a tab is used or captured: the first draw lays a new
+   * tab out, which is one pixel wide until then, and the second shows it at that
+   * size. A window that will not draw does not hold the rest up.
+   */
+  const ensureDrawn = (contents: WebContents) =>
+    Effect.promise(() => drawAppPage(contents).then(() => drawAppPage(contents))).pipe(
+      Effect.timeoutOption("1 second"),
+    );
   void app.whenReady().then(() => {
     powerMonitor.on("lock-screen", () => {
       screenLockKnown = true;
       screenLocked = true;
-      for (const clip of clips.values()) clip.stop();
+      if (!drawsWhileLocked) for (const clip of clips.values()) clip.stop();
     });
     powerMonitor.on("unlock-screen", () => {
       screenLockKnown = true;
@@ -3961,6 +3971,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         if ((from === "working") !== (state === "working")) {
           // Kept by Electron for the page's life, new renderers included.
           contents.setBackgroundThrottling(state !== "working");
+          if (state === "working") yield* ensureDrawn(contents);
         }
         if (state === "frozen") {
           yield* sendCommand(contents, "Page.setWebLifecycleState", { state: "frozen" });
@@ -5397,6 +5408,8 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const forAgent = input.forAgent === true;
       yield* learnScreenLock;
       const lockedAtStart = isScreenLocked();
+      // Before anything is measured: this can change the tab's size.
+      yield* ensureDrawn(contents);
 
       const captureFrame = () =>
         Effect.gen(function* () {
@@ -6045,14 +6058,24 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             cause: "Recording interrupted.",
           });
         }
-        return yield* Effect.tryPromise({
+        const frame = yield* Effect.tryPromise({
           try: () => current.next(),
           catch: (cause) => new PreviewCommandError({ webContentsId, method: "record", cause }),
         });
+        if (frame === "" && current.isStarved() && isScreenLocked()) {
+          return yield* new PreviewCommandError({
+            webContentsId,
+            method: "record",
+            cause: SCREEN_LOCKED,
+          });
+        }
+        return frame;
       }
       const contents = yield* resolveAttached(webContentsId);
       yield* learnScreenLock;
-      if (isScreenLocked()) return yield* failCommand(contents, "record", SCREEN_LOCKED);
+      if (!drawsWhileLocked && isScreenLocked()) {
+        return yield* failCommand(contents, "record", SCREEN_LOCKED);
+      }
       if (
         clips.has(webContentsId) ||
         attached.get(webContentsId)?.controlEpoch !== input.controlEpoch
@@ -6061,12 +6084,19 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       }
       const clip = createPreviewClip(contents, token, () => clips.delete(webContentsId));
       clips.set(webContentsId, clip);
-      yield* sendCommand(contents, "Page.startScreencast", {
-        format: "jpeg",
-        quality: 88,
-        maxWidth: 1600,
-        maxHeight: 1200,
-        everyNthFrame: 1,
+      yield* Effect.gen(function* () {
+        yield* ensureDrawn(contents);
+        // Discarded, or taken over by the user, in the meantime.
+        if (clips.get(webContentsId) !== clip) {
+          return yield* failCommand(contents, "record", "Recording interrupted.");
+        }
+        yield* sendCommand(contents, "Page.startScreencast", {
+          format: "jpeg",
+          quality: 88,
+          maxWidth: 1600,
+          maxHeight: 1200,
+          everyNthFrame: 1,
+        });
       }).pipe(Effect.onError(() => Effect.sync(clip.stop)));
       return "";
     }),
