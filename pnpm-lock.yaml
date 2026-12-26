@@ -21,9 +21,6 @@ catalogs:
     '@github/copilot-sdk':
       specifier: 1.0.34
       version: 1.0.34
-    '@oxlint/plugins':
-      specifier: 1.99.0
-      version: 1.99.0
     '@pierre/diffs':
       specifier: 1.6.2
       version: 1.6.2
@@ -117,9 +114,6 @@ importers:
       '@effect/tsgo':
         specifier: 'catalog:'
         version: 0.63.0
-      '@oxlint/plugins':
-        specifier: 'catalog:'
-        version: 1.99.0
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -526,22 +520,10 @@ importers:
 
   oxlint-plugin-threadlines:
     dependencies:
-      '@effect/platform-node':
-        specifier: 4.1.2
-        version: 4.1.2(effect@4.1.2)(redis@6.3.1(@opentelemetry/api@1.9.1))
-      '@oxlint/plugins':
-        specifier: 'catalog:'
-        version: 1.99.0
       effect:
         specifier: 4.1.2
         version: 4.1.2
     devDependencies:
-      '@effect/vitest':
-        specifier: 4.1.2
-        version: 4.1.2(effect@4.1.2)(vitest@5.1.2)
-      oxlint:
-        specifier: 1.99.0
-        version: 1.99.0(vite-plus@1.12.0(@astrojs/compiler-rs@0.6.0)(@opentelemetry/api@1.9.1)(@types/node@24.19.5)(@vitest/browser-playwright@5.1.2(@voidzero-dev/vite-plus-core@8.4.5000(@types/node@24.19.5)(@volar/typescript@2.4.28)(esbuild@0.28.2)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))(msw@3.0.3(@types/node@24.19.5)(@voidzero-dev/vite-plus-core@8.4.5000(@types/node@24.19.5)(@volar/typescript@2.4.28)(esbuild@0.28.2)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))(graphql@16.14.2)(typescript@7.0.2))(playwright@1.64.1)(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(@volar/typescript@2.4.28)(esbuild@0.28.2)(jiti@2.7.0)(msw@3.0.3(@types/node@24.19.5)(@voidzero-dev/vite-plus-core@8.4.5000(@types/node@24.19.5)(@volar/typescript@2.4.28)(esbuild@0.28.2)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))(graphql@16.14.2)(typescript@7.0.2))(playwright@1.64.1)(typescript@7.0.2)(yaml@2.9.1))
       typescript:
         specifier: 'catalog:'
         version: 7.0.2

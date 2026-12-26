@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Hardcoded Tailwind palette scales ignore custom themes and force manual
 // dark: pairs. Use semantic tokens (--warning, --success, --destructive,

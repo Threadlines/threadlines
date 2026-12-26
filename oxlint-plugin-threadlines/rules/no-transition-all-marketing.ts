@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Marketing transitions must name the properties they animate, never `all`.
 const TRANSITION_ALL = /\b(?:[\w-]+:)*(transition-all)\b|\btransition\s*:[^;{}]*\ball\b/i;

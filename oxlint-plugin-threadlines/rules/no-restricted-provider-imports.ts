@@ -1,4 +1,4 @@
-import { defineRule } from "@oxlint/plugins";
+import { defineRule } from "vite-plus/lint/plugins";
 
 // Provider SDK/stdlib pitfalls that silently break protocol invariants:
 // 1. `@muse-code/sdk`'s `MuseClient` facade drops sessionless notifications
