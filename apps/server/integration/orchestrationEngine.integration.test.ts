@@ -99,7 +99,7 @@ function withHarness<A, E>(
   provider: IntegrationProvider = CODEX_PROVIDER,
 ) {
   return Effect.acquireUseRelease(
-    makeOrchestrationIntegrationHarness({ provider }),
+    makeOrchestrationIntegrationHarness({ provider, reuseEmptyDatabase: true }),
     use,
     (harness) => harness.dispose,
   ).pipe(Effect.provide(NodeServices.layer));
