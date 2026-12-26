@@ -1523,6 +1523,8 @@ const make = Effect.gen(function* () {
     readonly refusedMove?: RefusedMove;
     readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
+    /** For a session read a while ago: tasks that ended since stay ended. */
+    readonly keepBackgroundTasks?: true;
     readonly peerDelivery?: "failed" | "retried";
     readonly sourceProposedPlan?: SourceProposedPlanReference;
   }) =>
@@ -1538,6 +1540,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
+      ...(input.keepBackgroundTasks === true ? { keepBackgroundTasks: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
         input.session.lastError === null || input.session.lastError === undefined
@@ -1786,6 +1789,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
+      keepBackgroundTasks: true,
       ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       createdAt: updatedAt,
       turnStartedBy,
@@ -7132,6 +7136,8 @@ const make = Effect.gen(function* () {
           lastError: null,
           updatedAt: event.payload.createdAt,
         },
+        // Read before the interrupt, which can end background tasks too.
+        keepBackgroundTasks: true,
         createdAt: event.payload.createdAt,
       });
     }

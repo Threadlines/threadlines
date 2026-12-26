@@ -392,10 +392,11 @@ export interface ProviderAdapterShape<TError> {
 
   /**
    * The user moved on to another agent while background commands this
-   * session started are still running: stop counting them as work the agent
-   * is waiting on, the same as when the user's next message starts a new
-   * turn. Background agents keep counting. Drivers without background
-   * commands omit it.
+   * session started are still running: stop counting them all as work the
+   * agent is waiting on. (The user's next message to this same agent stops
+   * counting only the ones that have run for long, leftRunningCommands.ts.)
+   * Background agents keep counting. Drivers without background commands
+   * omit it.
    */
   readonly releaseBackgroundCommands?: (threadId: ThreadId) => Effect.Effect<void, TError>;
 

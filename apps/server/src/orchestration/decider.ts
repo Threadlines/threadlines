@@ -2890,6 +2890,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // parent stops waiting on it.
       const plan = childArchivePlan(readModel, thread);
       const familyEvents: ReadonlyArray<PlannedOrchestrationEvent> = [
+        // Archiving stops its agent, and the background work with it: restored,
+        // it must not read as waiting for work that is gone. First, as it writes
+        // the whole session: what the events below end in it stays ended.
+        ...(thread.session !== null && hasBackgroundWork(thread.session, "any")
+          ? [
+              {
+                ...baseFor(thread.id),
+                type: "thread.session-set" as const,
+                payload: {
+                  threadId: thread.id,
+                  session: { ...thread.session, ...NO_BACKGROUND_TASKS, updatedAt: occurredAt },
+                },
+              },
+            ]
+          : []),
         ...verificationCancelEvents(thread, () => baseFor(thread.id), occurredAt),
         ...expirePeerMessagesForRemovedThreads(
           readModel,
@@ -7459,10 +7474,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...answeredRequests,
         ...acceptedEvents,
       ];
+      const nextSession: OrchestrationSession =
+        command.keepBackgroundTasks === true
+          ? { ...command.session, ...carriedBackgroundTasks(thread.session) }
+          : command.session;
       const switchable =
         command.usageLimit !== undefined &&
         (yield* nextUsageAccount(thread, { ...command.session, ...NO_BACKGROUND_TASKS })) !== null;
-      const switchWhen = hasBackgroundWork(command.session, "any") ? "afterWork" : "now";
+      const switchWhen = hasBackgroundWork(nextSession, "any") ? "afterWork" : "now";
       const refusedMove =
         command.refusedMove ?? turnBeforeBackup(thread, command.session.providerInstanceId);
       const sessionSetEvent = {
@@ -7484,7 +7503,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             readModel,
             thread,
             withLastErrorState(
-              command.session,
+              nextSession,
               thread.session,
               command.createdAt,
               command.usageLimit !== undefined
@@ -7515,7 +7534,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.session.status !== "starting" &&
         command.session.status !== "running" &&
         command.session.activeTurnId === null &&
-        (command.session.pendingBackgroundTaskCount ?? 0) === 0 &&
+        (nextSession.pendingBackgroundTaskCount ?? 0) === 0 &&
         (command.session.status === "stopped" || !checkoutDiffers);
       const stoppedCheckoutMove =
         command.session.status === "stopped" && checkoutDiffers && thread.effectiveCwd !== null;
