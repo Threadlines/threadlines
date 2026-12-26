@@ -1787,6 +1787,57 @@ describe("deriveWorkLogEntries", () => {
     }
   });
 
+  it("shows a command once when another ran beside it and its task ended first", () => {
+    const call = (id: string, command: string, second: number, status: string, reply?: string) =>
+      makeActivity({
+        id: `${id}-${status}`,
+        createdAt: `2026-02-23T00:00:${String(second).padStart(2, "0")}.000Z`,
+        kind: status === "inProgress" ? "tool.updated" : "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: id,
+          status,
+          title: "Command run",
+          detail: command,
+          data: {
+            toolName: "Bash",
+            input: { command },
+            ...(reply ? { result: { type: "tool_result", content: reply } } : {}),
+          },
+        },
+      });
+    const entriesFor = (typesEnd: OrchestrationThreadActivity) =>
+      deriveWorkLogEntries([
+        call("types", "vp run typecheck", 1, "inProgress"),
+        call("lint", "vp lint", 2, "inProgress"),
+        call("lint", "vp lint", 8, "completed"),
+        makeActivity({
+          id: "types-task",
+          createdAt: "2026-02-23T00:00:09.000Z",
+          kind: "task.completed",
+          summary: "Task failed",
+          tone: "error",
+          payload: {
+            taskId: "b1",
+            status: "failed",
+            taskType: "local_bash",
+            detail: "vp run typecheck",
+            toolUseId: "types",
+          },
+        }),
+        typesEnd,
+      ]).map((entry) => [entry.command, entry.executionState, entry.unfinished]);
+    const shown = [
+      ["vp lint", "completed", undefined],
+      ["vp run typecheck", "failed", undefined],
+    ];
+    expect(entriesFor(call("types", "vp run typecheck", 10, "failed"))).toEqual(shown);
+    // Its reply only says that it went to the background. How it ended is the task's to say.
+    const moved = "Command running in background with ID: b1. Output is being written to: /tmp/b1";
+    expect(entriesFor(call("types", "vp run typecheck", 10, "completed", moved))).toEqual(shown);
+  });
+
   it("keeps a foreground command's own result when its task disagrees", () => {
     // The build worked and the final `grep -c` counted nothing, which fails
     // the task but not the command.

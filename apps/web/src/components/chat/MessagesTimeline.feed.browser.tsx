@@ -325,11 +325,84 @@ describe("the Feed in the chat", () => {
     expect(note("note-1")).not.toBeNull();
     await expect.element(page.getByText("first-1.ts")).toBeVisible();
 
-    await userEvent.click(page.getByRole("button", { name: "1 step failed" }));
+    await userEvent.click(page.getByRole("button", { name: "1 of 8 steps failed" }));
     await settle();
     expect(note("note-1")).toBeNull();
     expect(document.querySelector('[data-feed-list="failed"]')?.textContent).toContain("deploy");
     expect(page.getByText("first-1.ts").query()).toBeNull();
+  });
+
+  it("keeps what stopped the agent in the chat, but not a background command that failed", async () => {
+    const ended = (
+      id: string,
+      activityKind: string,
+      label: string,
+      second: number,
+      detail?: string,
+    ): TimelineEntry => ({
+      id,
+      kind: "work",
+      createdAt: at(second),
+      entry: {
+        id,
+        createdAt: at(second),
+        label,
+        tone: "error",
+        activityKind,
+        ...(activityKind === "task.completed" ? { taskType: "local_bash" } : {}),
+        turnId: TURN_ID,
+        ...(detail === undefined ? {} : { detail }),
+      } as Extract<TimelineEntry, { kind: "work" }>["entry"],
+    });
+    const entries = turn(4, "");
+    await render(
+      chat(
+        [
+          ...entries.slice(0, 3),
+          ended("background", "task.completed", "vp run typecheck", 12),
+          ...entries.slice(3),
+          ended(
+            "restart",
+            "provider.session.restart-interrupted",
+            "Turn interrupted by a server restart",
+            59,
+            "Threadlines restarted while this turn was in progress, so its agent session is gone. Send a message to continue.",
+          ),
+        ],
+        { isWorking: false, activeTurnInProgress: false },
+      ),
+    );
+    await settle();
+    await expect.element(page.getByText("Stopped when Threadlines restarted")).toBeVisible();
+    await expect.element(page.getByText("Send a message to continue.")).toBeVisible();
+    expect(page.getByText("vp run typecheck").query()).toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "1 of 9 steps failed" }));
+    await settle();
+    await expect.element(page.getByText("Background command failed")).toBeVisible();
+    await expect.element(page.getByText("vp run typecheck")).toBeVisible();
+  });
+
+  it("says that checks failed in red only once the agent stopped on them", async () => {
+    const failed = failedCommand("read-2-b", "npx vitest run", 22);
+    const entries = turn(2, "").map((entry) => (entry.id === failed.id ? failed : entry));
+    const isRed = () =>
+      document
+        .querySelector('[data-feed-fact="checks"]')!
+        .classList.contains("text-destructive-foreground");
+    const screen = await render(chat(entries));
+    await settle();
+    await expect.element(page.getByText("Last checks failed")).toBeVisible();
+    expect(isRed()).toBe(false);
+
+    const stopped = { isWorking: false, activeTurnInProgress: false };
+    await screen.rerender(chat(entries, stopped));
+    await settle();
+    expect(isRed()).toBe(true);
+
+    await screen.rerender(chat([...entries, message("reply", "user", "Fix it.", 40)]));
+    await settle();
+    expect(isRed()).toBe(false);
   });
 
   it("leaves the text the reader selected alone", async () => {
