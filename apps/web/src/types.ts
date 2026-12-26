@@ -1,4 +1,5 @@
 import { DEFAULT_NEW_THREAD_RUNTIME_MODE } from "@threadlines/contracts";
+import type { QuestionReply } from "./questionReply";
 import type {
   MessagePastedRanges,
   MessageSentFrom,
@@ -155,6 +156,8 @@ export interface ChatMessage {
   notSent?: true | undefined;
   /** See OrchestrationMessage.removedPictures: pictures the user took out after sending it. */
   removedPictures?: number | undefined;
+  /** What it answers, for the user's answer to an agent's questions (questionReply.ts). */
+  questionReply?: QuestionReply | undefined;
   /**
    * See OrchestrationMessage.imported: brought over when the thread moved
    * here from another computer. Outside this computer's turns, so it never

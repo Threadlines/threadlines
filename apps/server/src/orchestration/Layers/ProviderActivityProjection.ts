@@ -913,6 +913,7 @@ export function projectRuntimeEventToActivities(
             ...(event.requestId ? { requestId: event.requestId } : {}),
             answers: event.payload.answers,
             ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+            ...(event.payload.answeredBy ? { answeredBy: event.payload.answeredBy } : {}),
           },
         }),
       ];

@@ -49,6 +49,7 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { MAX_RETAINED_ANSWERED_QUESTIONS } from "@threadlines/shared/threadActivityRetention";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Deferred from "effect/Deferred";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -20115,19 +20116,27 @@ describe("ProviderCommandReactor", () => {
       ).toMatchObject([{ payload: { answers: { "choice-1": ["Portrait"] } } }]);
 
       // A device can submit again after both prompt activities have fallen
-      // out of the recent window. This still belongs to the closed Choice.
+      // out of the recent window, behind newer answered questions and a
+      // window's worth of steps. This still belongs to the closed Choice.
+      const newer = 2 * MAX_RETAINED_ANSWERED_QUESTIONS;
       await Effect.runPromise(harness.sql`
-        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM steps WHERE n < ${MAX_THREAD_ACTIVITIES})
+        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM steps WHERE n < ${newer + MAX_THREAD_ACTIVITIES})
         INSERT INTO projection_thread_activities
           (activity_id, thread_id, event_sequence, tone, kind, summary, payload_json, created_at)
         SELECT 'after-choice-' || n, ${threadId},
           (SELECT MAX(event_sequence) FROM projection_thread_activities WHERE thread_id = ${threadId}) + n,
-          'tool', 'tool.completed', 'Step', '{}', ${now}
+          'tool',
+          CASE WHEN n > ${newer} THEN 'tool.completed'
+            WHEN n % 2 = 1 THEN 'user-input.requested' ELSE 'user-input.resolved' END,
+          'Step',
+          CASE WHEN n > ${newer} THEN '{}'
+            ELSE json_object('requestId', 'newer-' || ((n + 1) / 2), 'answers', json('{"a":"b"}')) END,
+          ${now}
         FROM steps
       `);
       const recent = (await harness.readModel()).threads[0]!.activities;
-      expect(recent).toHaveLength(MAX_THREAD_ACTIVITIES);
-      expect(recent.every((item) => item.kind === "tool.completed")).toBe(true);
+      expect(recent).toHaveLength(newer + MAX_THREAD_ACTIVITIES);
+      expect(recent.every((item) => item.id.startsWith("after-choice-"))).toBe(true);
       await submit("phone", "Landscape");
       await harness.drain();
       expect(harness.steerTurn).toHaveBeenCalledTimes(1);

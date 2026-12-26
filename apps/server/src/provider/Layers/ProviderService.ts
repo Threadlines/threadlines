@@ -601,6 +601,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const turnLatency = makeTurnLatencyTracker();
+  /** Who is answering a question in the user's place, by request, until its
+   *  provider says it took the answer. */
+  const outsideAnswerers = new Map<string, string>();
   const earlySessions = makeEarlySessionLedger<ProviderRuntimeEvent>();
   /**
    * Server-wide admission tracker for process-holding standbys so waiting
@@ -944,8 +947,18 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       ),
     );
 
+  /** The answer's own record says when the user didn't give it, so nothing can
+   *  show it as theirs. */
+  const namingOutsideAnswerer = (event: ProviderRuntimeEvent): ProviderRuntimeEvent => {
+    if (event.type !== "user-input.resolved" || event.requestId === undefined) return event;
+    const answeredBy = outsideAnswerers.get(event.requestId);
+    if (answeredBy === undefined) return event;
+    outsideAnswerers.delete(event.requestId);
+    return { ...event, payload: { ...event.payload, answeredBy } };
+  };
+
   const publishRuntimeEvent = (event: ProviderRuntimeEvent): Effect.Effect<void> =>
-    Effect.succeed(event).pipe(
+    Effect.sync(() => namingOutsideAnswerer(event)).pipe(
       Effect.tap((canonicalEvent) =>
         canonicalEventLogger
           ? canonicalEventLogger
@@ -4361,16 +4374,27 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         secretScrubber.restoreAnswer(routed.threadId, input.requestId, value);
       const answers = restored(input.answers);
       const plain = input.unanswered === undefined && input.answeredBy === undefined;
-      yield* plain
-        ? routed.adapter.respondToUserInput(routed.threadId, input.requestId, answers)
-        : routed.adapter.respondToUserInput(
-            routed.threadId,
-            input.requestId,
-            answers,
-            restored(input.unanswered),
-            restored(input.pastes),
-            input.answeredBy,
-          );
+      const { answeredBy } = input;
+      if (answeredBy !== undefined) outsideAnswerers.set(input.requestId, answeredBy);
+      yield* (
+        plain
+          ? routed.adapter.respondToUserInput(routed.threadId, input.requestId, answers)
+          : routed.adapter.respondToUserInput(
+              routed.threadId,
+              input.requestId,
+              answers,
+              restored(input.unanswered),
+              restored(input.pastes),
+              answeredBy,
+            )
+      ).pipe(
+        // Not taken: whoever answers next is not that agent.
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (answeredBy !== undefined) outsideAnswerers.delete(input.requestId);
+          }),
+        ),
+      );
     }).pipe(
       withMetrics({
         counter: providerTurnsTotal,

@@ -16,6 +16,32 @@ describe("retainThreadActivities", () => {
     ]);
   });
 
+  it("keeps an answered question with its answer, never the question alone", () => {
+    const question = (id: string) => ({
+      id,
+      kind: "user-input.requested",
+      payload: { requestId: id },
+    });
+    const answer = (id: string) => ({
+      id: `${id}-answer`,
+      kind: "user-input.resolved",
+      payload: { requestId: id, answers: { color: "Blue" } },
+    });
+    const old = Array.from({ length: 20 }, (_, index) => [
+      question(`q${index}`),
+      answer(`q${index}`),
+    ]).flat();
+    const kept = retainThreadActivities(
+      [...old, { id: "recent", kind: "tool.started", payload: {} }],
+      1,
+    );
+
+    expect(kept.map((activity) => activity.id)).toEqual([
+      ...old.slice(-32).map((activity) => activity.id),
+      "recent",
+    ]);
+  });
+
   it("keeps only the latest prompt suggestion from before the recent window", () => {
     const activities = [
       { id: "suggestion-old", kind: "prompt-suggestion.updated", turnId: "turn-1" },

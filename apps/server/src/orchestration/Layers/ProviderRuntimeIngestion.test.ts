@@ -9589,6 +9589,7 @@ describe("ProviderRuntimeIngestion", () => {
         answers: {
           sandbox_mode: "workspace-write",
         },
+        answeredBy: "Grok Bot (outside agent)",
       },
     });
 
@@ -9619,6 +9620,7 @@ describe("ProviderRuntimeIngestion", () => {
     expect(resolvedPayload?.answers).toEqual({
       sandbox_mode: "workspace-write",
     });
+    expect(resolvedPayload?.answeredBy).toBe("Grok Bot (outside agent)");
   });
 
   it("continues processing runtime events after a single event handler failure", async () => {

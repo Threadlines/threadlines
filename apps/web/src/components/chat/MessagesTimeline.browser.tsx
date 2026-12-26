@@ -32,6 +32,7 @@ import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { useUiStateStore } from "../../uiStateStore";
 import { __resetClientSettingsPersistenceForTests } from "../../hooks/useSettings";
 import { deriveTimelineEntries } from "../../session-logic";
+import { questionReplyTexts } from "../../questionReply";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const scrollToEndSpy = vi.fn();
@@ -106,6 +107,7 @@ vi.mock("@legendapp/list/react", async () => {
 });
 
 import { MessagesTimeline } from "./MessagesTimeline";
+import { readDrawnBlocks } from "./chatFind/chatFindDom";
 import type { SideAnswerView } from "./sideAnswers";
 
 const MESSAGE_CREATED_AT = "2026-04-13T12:00:00.000Z";
@@ -1569,6 +1571,98 @@ describe("MessagesTimeline", () => {
       expect(
         document.querySelector<HTMLButtonElement>('button[aria-label="Branch from here"]'),
       ).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("shows what you picked under its question, and every choice once opened", async () => {
+    const entry = buildUserTimelineEntry("Which name should it have?\nAlder");
+    const answer: ChatMessage = {
+      ...entry.message,
+      questionReply: {
+        items: [
+          {
+            id: "name",
+            question: "Which name should it have?",
+            choices: [
+              { label: "Alder", recommended: true, description: "Short and plain.", picked: true },
+              { label: "Birch", recommended: false, description: null, picked: false },
+            ],
+            answer: "picked",
+            typed: null,
+          },
+        ],
+        chatReply: null,
+        agentWaited: true,
+        standIn: true,
+      },
+    };
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        onContinueInNewThread={vi.fn()}
+        timelineEntries={[{ ...entry, message: answer }]}
+      />,
+    );
+
+    try {
+      const drawn = () =>
+        readDrawnBlocks(document.querySelector("[data-timeline-row-id]")!).map(({ text }) => text);
+      await expect.element(page.getByText("Alder")).toBeVisible();
+      expect(drawn()).toEqual(["Which name should it have?", "Alder"]);
+      // No message holds this answer, so there is nothing to branch from.
+      expect(document.querySelector('button[aria-label="Branch from here"]')).toBeNull();
+
+      await page.getByRole("button", { name: "Show all choices" }).click();
+
+      await expect.element(page.getByText("Birch")).toBeVisible();
+      // Find in chat counts these same texts, in this order (chatFindRows).
+      expect(drawn()).toEqual(questionReplyTexts(answer.questionReply!));
+
+      await page.getByRole("button", { name: "Show less" }).click();
+      await expect.element(page.getByText("Birch")).not.toBeInTheDocument();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("quotes from your own words when you replied in the chat instead of choosing", async () => {
+    const entry = buildUserTimelineEntry("Which name should it have?\n(for the agent)\n\nNeither");
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            ...entry,
+            message: {
+              ...entry.message,
+              questionReply: {
+                items: [
+                  {
+                    id: "name",
+                    question: "Which name should it have?",
+                    choices: [],
+                    answer: "chat",
+                    typed: null,
+                  },
+                ],
+                chatReply: "Neither",
+                agentWaited: false,
+                standIn: false,
+              },
+            },
+          },
+        ]}
+      />,
+    );
+
+    try {
+      await expect.element(page.getByText("Which name should it have?")).toBeVisible();
+      expect(document.body.textContent).not.toContain("for the agent");
+      // A quote is placed by its offset in the message's one body.
+      const bodies = document.querySelectorAll('[data-transcript-message-id="message-1"]');
+      expect([...bodies].map((body) => body.textContent)).toEqual(["Neither"]);
     } finally {
       await screen.unmount();
     }

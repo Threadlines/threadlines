@@ -1754,6 +1754,25 @@ describe("finished turns and the live step", () => {
     expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({ workedMs: 75_000 });
   });
 
+  it("keeps a turn whole when you answer the question it waited on", () => {
+    const answered = userEntry("picked", "2026-01-01T00:00:50Z");
+    const rows = derive([
+      userEntry("user-1", "2026-01-01T00:00:00Z"),
+      workEntry("read", "2026-01-01T00:00:07Z"),
+      {
+        ...answered,
+        message: {
+          ...answered.message,
+          turnId: "turn-1" as never,
+          questionReply: { items: [], chatReply: null, agentWaited: true, standIn: true },
+        },
+      },
+      assistantEntry("answer", "2026-01-01T00:01:00Z", "2026-01-01T00:01:15Z"),
+    ]);
+
+    expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({ workedMs: 75_000 });
+  });
+
   it("keeps a turn whole when a thread it started reports back into it partway", () => {
     const report = {
       ...userEntry("report", "2026-01-01T00:00:50Z"),
