@@ -34,6 +34,7 @@ import {
   promptTexts,
   replyTo,
   startAgy,
+  TEST_OUTCOME_WATCH_MS,
   testServices,
 } from "./AntigravityTurns.test-harness.ts";
 
@@ -396,7 +397,7 @@ describe("Antigravity turn driver, the orderings", () => {
     Effect.gen(function* () {
       const agy = yield* startAgy("quiet-activity", (descriptor) => ({
         ...descriptor,
-        turnMachine: { ...descriptor.turnMachine!, silentLimit: Duration.millis(1_500) },
+        turnMachine: { ...descriptor.turnMachine!, silentLimit: Duration.millis(1_000) },
       }));
       const { turnId } = yield* agy.adapter.sendTurn({
         threadId: agy.threadId,
@@ -407,9 +408,9 @@ describe("Antigravity turn driver, the orderings", () => {
       const answeredAt = Date.now();
       yield* agy.waitFor((events) => completedTurns(events).length === 1, 1_000);
       const elapsed = Date.now() - answeredAt;
-      // Activity 100 ms in: the limit ends 1.6 s in, not after a second full wait (3 s).
-      expect(elapsed).toBeGreaterThanOrEqual(1_400);
-      expect(elapsed).toBeLessThan(2_500);
+      // Activity 100 ms in: the limit ends ~1.1 s in, not after a second full wait (~2 s).
+      expect(elapsed).toBeGreaterThanOrEqual(900);
+      expect(elapsed).toBeLessThan(1_600);
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
@@ -424,7 +425,7 @@ describe("Antigravity turn driver, the orderings", () => {
           attachments: [],
         });
         yield* agy.waitFor((events) => replyTo(events, turnId).includes("I'll report"));
-        yield* Effect.sleep("300 millis");
+        yield* Effect.sleep("200 millis");
         yield* agy.adapter.interruptTurn(agy.threadId);
         // The turn shows cancelled at once.
         yield* agy.waitFor((events) => completedTurns(events).length === 1);
@@ -433,9 +434,9 @@ describe("Antigravity turn driver, the orderings", () => {
         const waiting = yield* agy.adapter
           .sendTurn({ threadId: agy.threadId, input: "next", attachments: [] })
           .pipe(Effect.exit, Effect.forkScoped);
-        yield* Effect.sleep("500 millis");
+        yield* Effect.sleep("250 millis");
         expect(agy.events.filter((event) => event.type === "turn.started")).toHaveLength(1);
-        // The cancel deadline (15 seconds) passes and the agent is restarted.
+        // The cancel deadline passes and the agent is restarted.
         yield* agy.waitFor(
           (events) =>
             events.some(
@@ -571,6 +572,7 @@ describe("Antigravity turn driver, the orderings", () => {
         ...descriptor,
         turnMachine: {
           ...descriptor.turnMachine!,
+          outcomeWatchTimeout: Duration.millis(TEST_OUTCOME_WATCH_MS),
           outcome: { watch: () => Effect.never },
         },
       }));
@@ -633,7 +635,7 @@ describe("Antigravity turn driver, the orderings", () => {
           turnMachine: {
             ...descriptor.turnMachine!,
             silentLimit: Duration.millis(500),
-            replyQuietLimit: Duration.millis(500),
+            replyQuietLimit: Duration.millis(300),
           },
         }),
         "approval-required",
@@ -644,8 +646,8 @@ describe("Antigravity turn driver, the orderings", () => {
         attachments: [],
       });
       yield* agy.waitFor((events) => opened(events).length === 2);
-      // Past the reply's quiet limit and the settle after it (2 seconds).
-      yield* Effect.sleep("3000 millis");
+      // Past the reply's quiet limit (300 ms) and the settle after it (200 ms).
+      yield* Effect.sleep("900 millis");
       expect(completedTurns(agy.events)).toHaveLength(0);
       const reasked = opened(agy.events)[1]!;
       yield* agy.adapter.respondToRequest(

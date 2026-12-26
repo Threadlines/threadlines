@@ -213,7 +213,11 @@ describe("acpMcpStdioBridge", () => {
             }
           });
         }),
-      ).pipe(Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }))),
+      ).pipe(
+        Effect.provide(
+          NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+        ),
+      ),
     );
   });
 });

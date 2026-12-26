@@ -67,39 +67,58 @@ const findFreePort = async () => {
 it(
   "stops cleanly when the desktop that started it is gone",
   async () => {
-    const port = await findFreePort();
-    const child = spawn(
-      process.execPath,
-      [join(import.meta.dirname, "bin.ts"), "--bootstrap-fd", "3", "--base-dir", home],
-      {
-        cwd: home,
-        env: { ...environmentWithoutSettings(), THREADLINES_TELEMETRY_ENABLED: "false" },
-        stdio: ["pipe", "pipe", "pipe", "pipe"],
-      },
-    );
-    server = child;
-    // Nobody reads its output either, so every line it logs from here on fails.
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-    const exited = once(child, "exit");
-    (child.stdio[3] as Writable).end(
-      `${JSON.stringify({
-        mode: "desktop",
-        noBrowser: true,
-        port,
-        threadlinesHome: home,
-        host: "127.0.0.1",
-        desktopBootstrapToken: "stdin-end-test-token",
-        tailscaleServeEnabled: false,
-        tailscaleServePort: 443,
-        stopOnStdinEnd: true,
-      })}\n`,
-    );
     const runtimeState = join(home, "userdata", "server-runtime.json");
-    await vi.waitFor(() => expect(existsSync(runtimeState)).toBe(true), {
-      timeout: 40_000,
-      interval: 50,
-    });
+    let child!: ChildProcess;
+    let exited!: Promise<unknown[]>;
+
+    // Another parallel worker can grab the probed ephemeral port before the
+    // spawned server binds it; retry startup with a fresh port if the child
+    // exits before publishing runtime state.
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const port = await findFreePort();
+      child = spawn(
+        process.execPath,
+        [join(import.meta.dirname, "bin.ts"), "--bootstrap-fd", "3", "--base-dir", home],
+        {
+          cwd: home,
+          env: { ...environmentWithoutSettings(), THREADLINES_TELEMETRY_ENABLED: "false" },
+          stdio: ["pipe", "pipe", "pipe", "pipe"],
+        },
+      );
+      server = child;
+      // Nobody reads its output either, so every line it logs from here on fails.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      exited = once(child, "exit");
+      (child.stdio[3] as Writable).end(
+        `${JSON.stringify({
+          mode: "desktop",
+          noBrowser: true,
+          port,
+          threadlinesHome: home,
+          host: "127.0.0.1",
+          desktopBootstrapToken: "stdin-end-test-token",
+          tailscaleServeEnabled: false,
+          tailscaleServePort: 443,
+          stopOnStdinEnd: true,
+        })}\n`,
+      );
+
+      let exitedEarly = false;
+      void exited.then(() => {
+        exitedEarly = true;
+      });
+      await vi.waitFor(() => expect(existsSync(runtimeState) || exitedEarly).toBe(true), {
+        timeout: 40_000,
+        interval: 50,
+      });
+      if (existsSync(runtimeState)) {
+        break;
+      }
+      if (attempt === 3) {
+        expect(existsSync(runtimeState)).toBe(true);
+      }
+    }
 
     // What the system does to the pipe when the desktop dies, however it dies.
     child.stdin?.end();

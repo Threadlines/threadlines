@@ -238,7 +238,9 @@ function makeFakeRelay(knownHosts: ReadonlyArray<string>) {
       ),
     ),
     { disableLogger: true, disableListenLog: true },
-  ).pipe(Layer.provideMerge(NodeHttpServer.layer(() => createServer(), { port: 0 })));
+  ).pipe(
+    Layer.provideMerge(NodeHttpServer.layer(() => createServer(), { host: "127.0.0.1", port: 0 })),
+  );
   return { state, layer };
 }
 
@@ -426,8 +428,16 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
 
       const minted = yield* hooks.mint({ keptHeaders: ["x-custom"] });
       assert.equal(minted.hostId, HOST_ID);
-      // A wanted hook is relay work: the control socket opens for it.
-      yield* waitFor("the control socket", () => fake.controls.length === 1);
+      // A wanted hook is relay work: wait for the initial control socket and
+      // its post-snapshot sync (`reachable`) to finish so connection #1 cannot
+      // race the disconnect below and retire the hook before reconnect.
+      yield* hooks.changes.pipe(
+        Stream.filter((entry) => entry.kind === "reachable"),
+        Stream.take(1),
+        Stream.runCollect,
+        withinWallClock(3_000),
+      );
+      assert.equal(fake.controls.length, 1);
       yield* hooks.setActive([{ hookId: minted.hookId, keptHeaders: ["x-custom"] }]);
 
       // Retire it while the relay can't take the change.
@@ -646,15 +656,24 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
     Effect.gen(function* () {
       const { fake, relayHost, link, hooks } = yield* startHost([HOST_ID], registeredAs(HOST_ID));
       yield* relayHost.start("http://127.0.0.1:1");
+      let reachableCount = 0;
       const seenReachable = yield* hooks.changes.pipe(
         Stream.filter((entry) => entry.kind === "reachable"),
+        Stream.tap(() =>
+          Effect.sync(() => {
+            reachableCount += 1;
+          }),
+        ),
         Stream.take(2),
         Stream.runCollect,
         Effect.forkChild,
       );
       yield* Effect.yieldNow;
       yield* link.keepOnline("assistants", true);
-      yield* waitFor("initial control socket", () => fake.controls.includes(HOST_ID));
+      yield* waitFor(
+        "initial control socket",
+        () => fake.controls.includes(HOST_ID) && reachableCount >= 1,
+      );
 
       yield* link.forgetHost(HOST_ID);
       const events = yield* Fiber.join(seenReachable).pipe(withinWallClock(5_000));
