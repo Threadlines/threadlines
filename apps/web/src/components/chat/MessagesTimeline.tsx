@@ -1811,9 +1811,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
 
-  // What the reader just clicked open or closed, until the list has drawn it:
-  // its row, and whether the end of the chat is still in view with it.
-  const toggledRef = useRef<{ readonly rowId: string | null; showsEnd: boolean } | null>(null);
+  // What the reader just clicked open or closed, until a moment after the list
+  // has drawn it: its row, and whether the end of the chat is in view with it.
+  const toggledRef = useRef<{
+    readonly rowId: string | null;
+    drawn: boolean;
+    showsEnd: boolean;
+  } | null>(null);
   const [readingPosition] = useState(() =>
     holdReadingPosition(() => toggledRef.current?.rowId ?? null),
   );
@@ -1843,9 +1847,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   const scheduleStickReArmCheck = useCallback(() => {
     clearUserScrollLockTimer();
-    userScrollLockTimerRef.current = window.setTimeout(() => {
-      userScrollLockTimerRef.current = null;
+    const check = () => {
       const toggled = toggledRef.current;
+      // A slow computer is still drawing it: following stays off until it has.
+      if (toggled?.drawn === false) {
+        userScrollLockTimerRef.current = window.setTimeout(check, USER_SCROLL_STICK_LOCK_MS);
+        return;
+      }
+      userScrollLockTimerRef.current = null;
       toggledRef.current = null;
       // A click is not a scroll: a find jump goes on holding the reader.
       if (toggled !== null && findHoldsPositionRef.current) return;
@@ -1861,7 +1870,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (!autoStickToBottomRef.current && !isTimelineListAtEnd(listRef.current)) {
         onIsAtEndChange(false);
       }
-    }, USER_SCROLL_STICK_LOCK_MS);
+    };
+    userScrollLockTimerRef.current = window.setTimeout(check, USER_SCROLL_STICK_LOCK_MS);
   }, [clearUserScrollLockTimer, enableAutoStickIfAtEnd, followEndAgain, listRef, onIsAtEndChange]);
 
   const markUserScrollIntent = useCallback(
@@ -2007,6 +2017,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       markUserScrollIntent();
       const toggled = {
         rowId: toggle.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId ?? null,
+        drawn: false,
         showsEnd: false,
       };
       toggledRef.current = toggled;
@@ -2016,7 +2027,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onceFoldDrawn(toggle, scroller, ({ distance, animated, showsEnd }) => {
         // The reader has scrolled, or opened something else, by now.
         if (toggledRef.current !== toggled) return;
+        toggled.drawn = true;
         toggled.showsEnd = showsEnd;
+        scheduleStickReArmCheck();
         if (distance === 0) return;
         // A finger's hold tells its glide from text streaming in by the length
         // the chat had: what just opened is part of that length.
@@ -2024,7 +2037,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         void listRef.current?.scrollToOffset({ offset: scroller.scrollTop + distance, animated });
       });
     },
-    [listRef, markUserScrollIntent, onScrollToFold, rememberHeldPosition],
+    [listRef, markUserScrollIntent, onScrollToFold, rememberHeldPosition, scheduleStickReArmCheck],
   );
 
   // "Show less" on a review or a run of notes: back to the row that opened

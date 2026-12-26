@@ -93,7 +93,11 @@ export function onceFoldDrawn(
   // The first frame draws it, and the list has measured it by the second.
   window.requestAnimationFrame(() =>
     window.requestAnimationFrame(() => {
-      if (!scroller.isConnected) return;
+      // Another chat took its place. Whoever waits on this can go on.
+      if (!scroller.isConnected) {
+        reveal({ distance: 0, animated: false, showsEnd: false });
+        return;
+      }
       const toEnd = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
       // Text that goes on above its toggle can be read on from where it was.
       const isFooter = toggle.closest('[data-open-fold="footer"]') !== null;

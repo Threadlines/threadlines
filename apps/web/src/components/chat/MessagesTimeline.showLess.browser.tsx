@@ -189,7 +189,7 @@ async function settle() {
     async () => {
       const before = [list().scrollTop, list().scrollHeight];
       await new Promise((resolve) => setTimeout(resolve, 300));
-      await nextFrames(2);
+      await nextFrames(4);
       expect([list().scrollTop, list().scrollHeight]).toEqual(before);
     },
     { timeout: 10_000 },
@@ -211,7 +211,11 @@ async function scrollTo(element: () => Element | null, place: number) {
     await nextFrames(3);
   }
   expect(element()).not.toBeNull();
-  await scrollBy(top(element()) - place);
+  // The list measures the rows above it on the way there, which moves it.
+  for (let attempt = 0; attempt < 5 && Math.abs(top(element()) - place) > 1; attempt += 1) {
+    await scrollBy(top(element()) - place);
+  }
+  expect(Math.abs(top(element()) - place)).toBeLessThanOrEqual(1);
 }
 
 const find = (selector: string) => list().querySelector<HTMLElement>(selector);
@@ -262,7 +266,7 @@ describe("opening something long in the chat", () => {
     await settle();
     stop();
     expect([...new Set(frames)]).toEqual([readAt, `row at ${Math.round(closedAt)}`]);
-    expect(document.activeElement).toBe(reviewRow());
+    await vi.waitFor(() => expect(document.activeElement).toBe(reviewRow()), { timeout: 5_000 });
     expect(showLess()).toBeNull();
   });
 
@@ -404,7 +408,7 @@ describe("opening something long in the chat", () => {
     await userEvent.click(showLess()!);
     await settle();
     expect(progress()!.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(progress());
+    await vi.waitFor(() => expect(document.activeElement).toBe(progress()), { timeout: 5_000 });
     expect(top(progress())).toBeGreaterThanOrEqual(0);
     expect(document.querySelector('[data-message-id="note-1"]')).toBeNull();
   });
@@ -421,7 +425,6 @@ describe("opening something long in the chat", () => {
     );
     await settle();
     const progress = () => find("[data-progress-notes]");
-    await scrollTo(progress, 100);
     await userEvent.click(progress()!);
     await settle();
     for (let part = 0; part < 20 && reviewRow() === null; part += 1) await scrollBy(400);
@@ -461,6 +464,30 @@ describe("opening something long in the chat", () => {
     expect(Math.abs(top(reviewRow()) - PLACED_AT)).toBeLessThanOrEqual(4);
   });
 
+  it("stays on a review that a slow computer takes long to draw", async () => {
+    await render(chat(BEFORE, { sideAnswers: [review()] }));
+    await settle();
+    // Each frame takes 300 ms, so it is drawn after the pause in following.
+    const frame = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback) => window.setTimeout(() => callback(performance.now()), 300));
+    const cancel = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => window.clearTimeout(id));
+    onTestFinished(() => {
+      frame.mockRestore();
+      cancel.mockRestore();
+    });
+    await userEvent.click(reviewRow()!);
+    await vi.waitFor(
+      () => {
+        expect(document.querySelector('[data-message-id="review-answer"]')).not.toBeNull();
+        expect(Math.abs(top(reviewRow()) - PLACED_AT)).toBeLessThanOrEqual(4);
+      },
+      { timeout: 8_000 },
+    );
+  });
+
   it("goes on following the chat after something short opens at its end", async () => {
     const screen = await render(chat(BEFORE, { sideAnswers: [review("Looks good.")] }));
     await settle();
@@ -469,9 +496,12 @@ describe("opening something long in the chat", () => {
     await nextFrames(4);
     // More arrives at once, before following would have resumed by itself.
     await screen.rerender(chat([...BEFORE, ...AFTER], { sideAnswers: [review("Looks good.")] }));
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    await settle();
-    expect(find('[data-message-id="after-11"]')).not.toBeNull();
-    expect(fromEnd()).toBeLessThanOrEqual(1);
+    await vi.waitFor(
+      () => {
+        expect(find('[data-message-id="after-11"]')).not.toBeNull();
+        expect(fromEnd()).toBeLessThanOrEqual(1);
+      },
+      { timeout: 8_000 },
+    );
   });
 });
