@@ -16,8 +16,9 @@ import { scopeProjectRef } from "@threadlines/client-runtime";
 import {
   defaultInstanceIdForDriver,
   type EnvironmentId,
+  type ModelSelection,
   ProviderDriverKind,
-  type ProviderInstanceId,
+  type RuntimeMode,
   type SetupTelemetryEvent,
 } from "@threadlines/contracts";
 import { useQuery } from "@tanstack/react-query";
@@ -35,9 +36,9 @@ import {
 import { APP_BASE_NAME } from "../../branding";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useNavigateBackWithinApp } from "../../hooks/useNavigateBackWithinApp";
 import { scopeGeneralChatsProjectRef } from "../../lib/generalChats";
-import { cn } from "../../lib/utils";
 import { ensureProjectAtPath } from "../../lib/projectAtPath";
 import { normalizeProjectPathForComparison } from "../../lib/projectPaths";
 import { waitForProjectInStore } from "../../lib/waitForProject";
@@ -46,16 +47,17 @@ import {
   defaultModelSelectionFor,
   fallbackNewThreadInstanceId,
   lastUsedSelection,
+  offeredModelSelection,
 } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
-import { useServerConfig } from "../../rpc/serverState";
+import { getServerConfig, useServerConfig } from "../../rpc/serverState";
 import { selectGeneralChatsProjectForEnvironment, useStore } from "../../store";
 import { openAddProject } from "../addProject/addProjectStore";
+import { HeaderEdgeFade } from "../HeaderEdgeFade";
 import { ThreadlinesGlyph } from "../Icons";
 import { isProviderReady, thisComputerLabel } from "../settings/agentStatus";
 import { DATA_SHARING_LABEL } from "../settings/ProviderDataSharing";
 import { useProviderUpdateRunner } from "../settings/useProviderUpdateRunner";
-import { ThreadlinesFigure } from "../ThreadlinesFigure";
 import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
 import {
@@ -66,6 +68,7 @@ import {
   joinNames,
   listStartProjects,
 } from "./agentSetup.logic";
+import { AgentThreads } from "./AgentThreads";
 import { dismissFirstRunSetup } from "./firstRunGate";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
 import { AgentQuestionRow, hasSetupAction, SetupAgentRow } from "./SetupAgentRow";
@@ -92,11 +95,11 @@ function useRecentAgentFolders(environmentId: EnvironmentId | null, isSupported:
 
 function PageHeading({ title, lede }: { title: string; lede: ReactNode }) {
   return (
-    <div className="flex flex-col items-center text-center">
-      <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-balance text-foreground">
+    <div className="mx-auto flex max-w-[27rem] flex-col items-center text-center">
+      <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-balance text-foreground sm:text-[27px]">
         {title}
       </h1>
-      <p className="mt-1.5 max-w-[34rem] text-[13.5px] text-balance text-muted-foreground">
+      <p className="mt-2 max-w-full text-[13.5px] text-balance wrap-anywhere text-muted-foreground">
         {lede}
       </p>
     </div>
@@ -128,6 +131,7 @@ export function AgentSetupScreen() {
       ),
     [providers],
   );
+  const readyDrivers = new Set(readyAgents.map(({ driverKind }) => driverKind));
   const anyAgentReady = readyAgents.length > 0;
   const anyAgentFound = agents.some(agentFound);
   const checkingAgents = agents.filter(
@@ -260,13 +264,14 @@ export function AgentSetupScreen() {
   // Kept up here: the box goes away if the last ready agent signs out, and the
   // words in it must not.
   const [prompt, setPrompt] = useState("");
-  const [pickedAgent, setPickedAgent] = useState<ProviderInstanceId | null>(null);
+  const [pickedSelection, setPickedSelection] = useState<ModelSelection | null>(null);
+  const [pickedRuntimeMode, setPickedRuntimeMode] = useState<RuntimeMode | null>(null);
   const [starting, setStarting] = useState<FirstMessage | null>(null);
   const savedSelection = config?.settings.newThreadModelSelection ?? null;
   const lastSelection = lastUsedSelection();
   const agent = chooseStartAgent({
     ready: readyAgents,
-    picked: pickedAgent,
+    picked: pickedSelection?.instanceId ?? null,
     guesses: [
       savedSelection?.instanceId,
       lastSelection?.instanceId,
@@ -276,12 +281,29 @@ export function AgentSetupScreen() {
       fallbackNewThreadInstanceId(providers),
     ],
   });
+  const chosenSelection = [pickedSelection, savedSelection, lastSelection].find(
+    (selection) => selection?.instanceId === agent?.instanceId,
+  );
+  const modelSelection =
+    config === null || agent === null
+      ? null
+      : chosenSelection
+        ? offeredModelSelection(config, chosenSelection)
+        : defaultModelSelectionFor(config, agent.instanceId);
+  // Remembered for the next thread too, as a pick in the chat is.
+  const pickModelSelection = (selection: ModelSelection) => {
+    setPickedSelection(selection);
+    useComposerDraftStore.getState().setStickyModelSelection(selection);
+  };
+  const runtimeMode = pickedRuntimeMode ?? config?.settings.newThreadRuntimeMode;
   const generalChatsProject = useStore((state) =>
     selectGeneralChatsProjectForEnvironment(state, environmentId),
   );
 
   const start = async (message: FirstMessage) => {
-    if (starting !== null || environmentId === null || config === null || agent === null) return;
+    if (starting !== null || environmentId === null || agent === null || modelSelection === null) {
+      return;
+    }
     setStarting(message);
     try {
       const projectRef = project
@@ -290,6 +312,12 @@ export function AgentSetupScreen() {
           ? scopeProjectRef(environmentId, generalChatsProject.id)
           : scopeGeneralChatsProjectRef(environmentId);
       if (projectRef === null) return;
+      // Making the project takes a moment, and the agent can turn out to have a
+      // question by then. The page asks it, and the words stay in the box.
+      const latest = getServerConfig()?.providers.find(
+        ({ instanceId }) => instanceId === agent.instanceId,
+      );
+      if (hasOpenSetupChoice(latest)) return;
       if (isFirstRun) turnOffMissing();
       record({
         kind: "finished",
@@ -304,10 +332,10 @@ export function AgentSetupScreen() {
       dismissFirstRunSetup(environmentId);
       await handleNewThread(projectRef, {
         replace: true,
-        modelSelection:
-          [savedSelection, lastSelection].find(
-            (selection) => selection?.instanceId === agent.instanceId,
-          ) ?? defaultModelSelectionFor(config, agent.instanceId),
+        modelSelection,
+        // A message runs at the level shown when it was sent, even if the
+        // computer's default changes meanwhile. An empty thread shows its own.
+        ...(runtimeMode && (pickedRuntimeMode || message.kind !== "none") ? { runtimeMode } : {}),
         ...(message.kind === "none"
           ? {}
           : { initialPrompt: message.text, sendInitialPrompt: true }),
@@ -413,7 +441,9 @@ export function AgentSetupScreen() {
           : "What should we work on?";
     lede = (
       <>
-        {joinNames(readyAgents.map((entry) => entry.displayName))}{" "}
+        {readyAgents.length > 3
+          ? `${readyAgents.length} agents`
+          : joinNames(readyAgents.map((entry) => entry.displayName))}{" "}
         {readyAgents.length === 1 ? "is" : "are"} ready.{" "}
         {choice === null
           ? "Choose a folder with code you know. "
@@ -435,7 +465,7 @@ export function AgentSetupScreen() {
       data-testid="agent-setup"
       data-phase={phase}
     >
-      <header className="drag-region relative flex h-[var(--workspace-topbar-height)] shrink-0 items-center gap-3 border-b border-border/60 pr-[var(--workspace-controls-right)] pl-[var(--workspace-controls-left)]">
+      <header className="drag-region relative flex h-[var(--workspace-topbar-height)] shrink-0 items-center gap-3 pr-[var(--workspace-controls-right)] pl-[var(--workspace-controls-left)]">
         <span className="flex items-center gap-1.5 text-sm font-semibold tracking-tight">
           <ThreadlinesGlyph aria-hidden="true" className="h-3 w-auto shrink-0" />
           {APP_BASE_NAME}
@@ -450,19 +480,26 @@ export function AgentSetupScreen() {
         >
           {isFirstRun ? "Set up later" : "Close"}
         </Button>
+        <HeaderEdgeFade at="below" />
       </header>
-      <main className="window-gutters min-h-0 flex-1 overflow-y-auto pt-10 pb-10 [--side-gutter:--spacing(5)] sm:pt-12 sm:[--side-gutter:--spacing(10)]">
-        <div className="mx-auto w-full max-w-[42rem]">
-          {/* On a phone the projects and the message box need its room. */}
-          <div className={cn("flex flex-col items-center", phase === "work" && "max-sm:hidden")}>
-            <ThreadlinesFigure compact />
-          </div>
+      <main className="window-gutters @container min-h-0 flex-1 overflow-y-auto pt-5 pb-10 [--side-gutter:--spacing(5)] sm:pt-[clamp(1.25rem,15vh-3.5rem,7rem)] sm:[--side-gutter:--spacing(10)]">
+        {/* Where there is room, the agents stand beside the heading and their
+            threads run under it; otherwise they sit above it. */}
+        <div className="relative @min-[55rem]:pt-6 @min-[55rem]:pb-19">
+          <AgentThreads
+            agents={agents}
+            ready={readyDrivers}
+            offersAll={phase === "agents" && !anyAgentFound}
+          />
           <PageHeading title={title} lede={lede} />
+        </div>
+        <div className="mx-auto w-full max-w-[42rem]">
           {phase === "looking" ? null : (
             <>
               {/* One place in both phases, so a sign-in under way keeps its row. */}
               {listedAgents.length + otherQuestions.length > 0 ? (
-                <div className="mt-6" data-testid="setup-agents">
+                // The threads' node sits on the list's top edge.
+                <div className="mt-6 @min-[55rem]:-mt-1" data-testid="setup-agents">
                   {listedAgents.map((listed) => (
                     <SetupAgentRow
                       key={listed.driverKind}
@@ -514,16 +551,21 @@ export function AgentSetupScreen() {
               </div>
             </>
           )}
-          {phase === "work" && agent ? (
+          {phase === "work" && agent && modelSelection && runtimeMode ? (
             <StartWork
               projects={projects}
               choice={choice}
               onChoose={setChosenProject}
               onOpenFolder={openFolder}
               onNewProject={(event) => openAddProjectDialog(event, "create")}
-              agents={readyAgents}
-              agent={agent}
-              onChooseAgent={setPickedAgent}
+              run={{
+                agents: readyAgents,
+                agent,
+                modelSelection,
+                onModelSelectionChange: pickModelSelection,
+                runtimeMode,
+                onRuntimeModeChange: setPickedRuntimeMode,
+              }}
               blockedReason={
                 hasOpenSetupChoice(agent.snapshot)
                   ? `First confirm "${DATA_SHARING_LABEL}" above.`

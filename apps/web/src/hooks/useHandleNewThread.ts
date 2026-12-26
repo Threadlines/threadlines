@@ -3,6 +3,7 @@ import {
   DEFAULT_NEW_THREAD_RUNTIME_MODE,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   type ModelSelection,
+  type RuntimeMode,
   type ScopedProjectRef,
   type ScopedThreadRef,
   type ThreadEnvMode,
@@ -90,6 +91,9 @@ function useNewThreadState() {
         /** The agent and model somebody chose for this thread, in place of the
          *  ones new threads start with. */
         modelSelection?: ModelSelection;
+        /** The access level somebody chose for this thread, in place of the one
+         *  new threads start with. */
+        runtimeMode?: RuntimeMode;
         /** The thread the draft must become, for a caller that already named it
          *  to the server (the checkout dialog starts the worktree's setup script
          *  under it). Always mints a fresh draft, since a reused one has its own. */
@@ -120,9 +124,28 @@ function useNewThreadState() {
         }
       };
       const setUpDraft = async (draftId: DraftId) => {
-        await applyNewThreadDefaultsToDraft(draftId, projectRef.environmentId);
+        if (options?.runtimeMode) {
+          const { setDraftThreadContext, setRuntimeMode } = useComposerDraftStore.getState();
+          setRuntimeMode(draftId, options.runtimeMode);
+          setDraftThreadContext(draftId, { runtimeMode: options.runtimeMode });
+        }
+        await applyNewThreadDefaultsToDraft(draftId, projectRef.environmentId, {
+          keepRuntimeMode: options?.runtimeMode !== undefined,
+        });
         if (options?.modelSelection) {
-          useComposerDraftStore.getState().setModelSelection(draftId, options.modelSelection);
+          const { applyNewThreadDefaults, getDraftSession, setModelSelection } =
+            useComposerDraftStore.getState();
+          // Written whole first, as the default is: set alone, a pick without
+          // reasoning would keep the reasoning of the default it replaces.
+          applyNewThreadDefaults(
+            draftId,
+            {
+              modelSelection: options.modelSelection,
+              room: getDraftSession(draftId)?.room ?? null,
+            },
+            { keepRuntimeMode: true, keepInteractionMode: true },
+          );
+          setModelSelection(draftId, options.modelSelection);
         }
         if (sendsPrompt) requestNewThreadSend(draftId, initialPrompt);
       };

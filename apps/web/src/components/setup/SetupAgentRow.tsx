@@ -370,6 +370,8 @@ function SetupAgentRowFrame({
         needs: agent.definition.needs,
         snapshot: agent.snapshot,
       })}
+      // What an agent needs is the one thing to know here, so a phone shows all of it.
+      wrapStatus={agent.status.kind !== "problem"}
       tone={agentRowTone(agent.status)}
       actions={actions}
     >

@@ -54,6 +54,20 @@ function ProjectMonogram(props: { glyph: string; hue: number; className: string 
   );
 }
 
+/** The tinted letter alone, for a folder nothing may look into yet. */
+export function ProjectLetter(props: { cwd: string; name: string; className?: string }) {
+  const glyph = projectMonogramGlyph(props.name);
+  return glyph ? (
+    <ProjectMonogram
+      glyph={glyph}
+      hue={projectMonogramHue(props.cwd)}
+      className={props.className}
+    />
+  ) : (
+    <FolderIcon className={cn("size-3.5 shrink-0 text-muted-foreground", props.className)} />
+  );
+}
+
 /**
  * The project's own icon, fetched over the environment's WebSocket RPC.
  *

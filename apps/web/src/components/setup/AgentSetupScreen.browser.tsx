@@ -1,5 +1,6 @@
 import "../../index.css";
 
+import { createModelCapabilities } from "@threadlines/shared/model";
 import {
   GENERAL_CHATS_PROJECT_ID,
   DEFAULT_SERVER_SETTINGS,
@@ -9,6 +10,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RuntimeMode,
   type ServerConfig,
   type ServerProvider,
   type ServerSettings,
@@ -42,7 +44,8 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import { composerDraftActiveModelSelection, useComposerDraftStore } from "../../composerDraftStore";
+import { lastUsedSelection } from "../../newThreadDefaults";
 import { useStore } from "../../store";
 import { ToastProvider } from "../ui/toast";
 import { AddProjectDialog } from "../addProject/AddProjectDialog";
@@ -67,7 +70,14 @@ function provider(driver: string, overrides: Partial<ServerProvider> = {}): Serv
     status: "ready",
     auth: { status: "authenticated" },
     checkedAt: "2026-10-04T00:00:00.000Z",
-    models: [],
+    models: [
+      {
+        slug: `${driver}-model`,
+        name: `${driver} model`,
+        isCustom: false,
+        capabilities: createModelCapabilities({ optionDescriptors: [] }),
+      },
+    ],
     slashCommands: [],
     skills: [],
     ...overrides,
@@ -191,6 +201,10 @@ describe("AgentSetupScreen", () => {
     mounted = null;
     resetPrimaryEnvironmentDescriptorForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
+    useComposerDraftStore.setState({
+      stickyModelSelectionByProvider: {},
+      stickyActiveProvider: null,
+    });
     resetServerStateForTests();
     __resetEnvironmentApiOverridesForTests();
     resetAppAtomRegistryForTests();
@@ -278,7 +292,26 @@ describe("AgentSetupScreen", () => {
       auth: { status: "unknown" },
       detection: { status: "found", path: `/usr/local/bin/${driver}` },
     });
+  const agentsWithThread = () => [
+    ...new Set(
+      [...document.querySelectorAll<HTMLElement>("[data-agent][data-ready=true]")].map(
+        (logo) => logo.dataset.agent,
+      ),
+    ),
+  ];
   const heading = (name: string) => page.getByRole("heading", { name, level: 1 });
+  const modelPicker = () =>
+    page.getByRole("group", { name: "Agent" }).getByRole("button", { name: / model/ });
+  const pickModelOf = async (driver: string) => {
+    await modelPicker().click();
+    await vi.waitFor(() => {
+      const tab = document.querySelector<HTMLElement>(`[data-model-picker-tab="${driver}"]`);
+      expect(tab).not.toBeNull();
+      tab!.click();
+    });
+    await page.getByRole("option", { name: `${driver} model` }).click();
+    await expect.element(modelPicker()).toHaveTextContent(`${driver} model`);
+  };
   const agentRows = () =>
     page
       .getByTestId("setup-agent-row")
@@ -460,10 +493,13 @@ describe("AgentSetupScreen", () => {
     setServerConfigSnapshot(serverConfig([signedOut("codex"), missing("claudeAgent")]));
     await expect.element(heading("Sign in to start")).toBeVisible();
     expect(agentRows()).toEqual(["codex", "opencode"]);
+    expect(agentsWithThread()).toEqual([]);
 
     // The folders it was used with never do.
     setServerConfigSnapshot(serverConfig([provider("codex"), missing("claudeAgent")]));
     await expect.element(heading("Open a project to start")).toBeVisible();
+    // Only an agent that can work has its thread drawn in.
+    expect(agentsWithThread()).toEqual(["codex"]);
   });
 
   it("calls only the folder Threadlines was started from its launch folder", async () => {
@@ -471,7 +507,7 @@ describe("AgentSetupScreen", () => {
     showProjects({ id: "shop", name: "Shop", cwd: "/repo/project" });
     mounted = await renderSetup().mounted;
     const row = page.getByTestId("start-project-row").first();
-    const launchFolder = row.getByText("Where you started Threadlines");
+    const launchFolder = row.getByText("Current folder");
     await expect.element(launchFolder).toBeVisible();
     showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
     await expect.element(row.getByText("/repo/shop")).toBeVisible();
@@ -511,7 +547,7 @@ describe("AgentSetupScreen", () => {
     mounted = await renderSetup().mounted;
     await page.getByRole("radio", { name: /site/ }).click();
     // The agent this folder was used with.
-    await expect.element(page.getByRole("combobox", { name: "Agent" })).toHaveTextContent("Claude");
+    await expect.element(modelPicker()).toHaveTextContent("claudeAgent model");
     const box = page.getByRole("textbox", { name: "Your first message" });
     await box.fill("Fix the login page");
     expect(dispatchCommand).not.toHaveBeenCalled();
@@ -552,24 +588,114 @@ describe("AgentSetupScreen", () => {
     setServerConfigSnapshot(muse(false));
     mounted = await renderSetup().mounted;
     const suggestion = page.getByRole("button", { name: "Explain this project" });
-    const answeredBy = async (from: string, to: string) => {
-      await page.getByRole("combobox", { name: "Agent" }).click();
-      await page.getByRole("option", { name: to }).click();
-      await expect
-        .element(page.getByRole("combobox", { name: "Agent" }))
-        .not.toHaveTextContent(from);
-    };
     await expect.element(suggestion).toBeEnabled();
-    await answeredBy("Codex", "Muse");
+    await pickModelOf("muse");
     await expect.element(suggestion).toBeDisabled();
     await expect.element(page.getByTestId("setup-agent-row")).toBeVisible();
     // Not answering is fine too: another agent can take the message.
-    await answeredBy("Muse", "Codex");
+    await pickModelOf("codex");
     await expect.element(suggestion).toBeEnabled();
-    await answeredBy("Codex", "Muse");
+    await pickModelOf("muse");
     setServerConfigSnapshot(muse(true));
     await expect.element(suggestion).toBeEnabled();
     await expect.element(page.getByTestId("setup-agent-row")).not.toBeInTheDocument();
+  });
+
+  it("starts the thread with the model and the access picked for it", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const config = serverConfig([provider("codex"), provider("claudeAgent")]);
+    const saved = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claudeAgent-model",
+      options: [{ id: "effort", value: "high" }],
+    };
+    setServerConfigSnapshot({
+      ...config,
+      settings: { ...config.settings, newThreadModelSelection: saved },
+    });
+    mounted = await renderSetup().mounted;
+    // Away and back: the pick shows its own effort now, not the saved one.
+    await pickModelOf("codex");
+    await pickModelOf("claudeAgent");
+    await page.getByRole("button", { name: /^Access level/ }).click();
+    await page.getByRole("menuitemradio", { name: /Supervised/ }).click();
+    // Picking hands the cursor back to the message.
+    await expect.element(page.getByRole("textbox", { name: "Your first message" })).toHaveFocus();
+    await userEvent.keyboard("Fix the login page{Enter}");
+    await vi.waitFor(() => {
+      const store = useComposerDraftStore.getState();
+      const session = store.getDraftSessionByProjectRef({
+        environmentId: ENVIRONMENT_ID,
+        projectId: ProjectId.make("shop"),
+      });
+      expect(session?.runtimeMode).toBe("approval-required");
+      const draft = store.getComposerDraft(session!.draftId);
+      expect(draft?.runtimeMode).toBe("approval-required");
+      const picked = { instanceId: "claudeAgent", model: "claudeAgent-model" };
+      expect(composerDraftActiveModelSelection(draft)).toEqual(picked);
+      // The next thread starts with it too.
+      expect(lastUsedSelection()).toEqual(picked);
+    });
+  });
+
+  describe("while the project is being made", () => {
+    const computer = (newThreadRuntimeMode: RuntimeMode, acknowledged = true) => {
+      const config = serverConfig([
+        provider("muse", { dataSharing: { enabled: true, acknowledged } }),
+      ]);
+      return { ...config, settings: { ...config.settings, newThreadRuntimeMode } };
+    };
+
+    /** Presses a suggestion for a new folder, changes the computer, then lets the project appear. */
+    async function startAcross(change: ServerConfig) {
+      setCapabilities({ recentAgentFolders: true });
+      stubServer({
+        listRecentAgentFolders: async () => ({
+          folders: [{ path: "/code/api", agent: "muse", lastUsedAt: new Date().toISOString() }],
+        }),
+      });
+      let finish = () => {};
+      const dispatchCommand = vi.fn(
+        (_command: { projectId?: string }) =>
+          new Promise((resolve) => {
+            finish = () => resolve({ sequence: 1 });
+          }),
+      );
+      __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+        orchestration: { dispatchCommand },
+      } as unknown as EnvironmentApi);
+      setServerConfigSnapshot(computer("approval-required"));
+      mounted = await renderSetup().mounted;
+      const openFolder = page.getByRole("button", { name: /Open a folder/ });
+      await page.getByRole("button", { name: "Explain this project" }).click();
+      await vi.waitFor(() => expect(dispatchCommand).toHaveBeenCalledTimes(1));
+      await expect.element(openFolder).toBeDisabled();
+      setServerConfigSnapshot(change);
+      const projectId = dispatchCommand.mock.calls[0]![0].projectId!;
+      showProjects({ id: projectId, name: "api", cwd: "/code/api" });
+      finish();
+      return {
+        openFolder,
+        thread: () =>
+          useComposerDraftStore.getState().getDraftSessionByProjectRef({
+            environmentId: ENVIRONMENT_ID,
+            projectId: ProjectId.make(projectId),
+          }),
+      };
+    }
+
+    it("sends nothing once the agent has a question to answer first", async () => {
+      const { openFolder, thread } = await startAcross(computer("approval-required", false));
+      await expect.element(openFolder).toBeEnabled();
+      await expect.element(page.getByText(/First confirm "/)).toBeVisible();
+      expect(thread()).toBeNull();
+    });
+
+    it("keeps the access that was shown, though the computer's default widens", async () => {
+      const { thread } = await startAcross(computer("full-access"));
+      await vi.waitFor(() => expect(thread()?.runtimeMode).toBe("approval-required"));
+    });
   });
 
   it("keeps its top bar clear of the window's own buttons", async () => {

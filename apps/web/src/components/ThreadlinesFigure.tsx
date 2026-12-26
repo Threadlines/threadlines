@@ -10,23 +10,11 @@ export function riseDelay(delay: string): React.CSSProperties {
 
 /* Decorative thread graph: branches draw themselves in, commits surface
    left-to-right, and the one still-open branch ends on a live accent node. */
-export function ThreadlinesFigure({
-  /**
-   * Two-thirds scale with tighter margins, for surfaces that put content
-   * under the figure (the setup screen) rather than existing around it.
-   */
-  compact = false,
-}: {
-  compact?: boolean;
-} = {}) {
+export function ThreadlinesFigure() {
   return (
     <div
       aria-hidden="true"
-      className={
-        compact
-          ? "no-thread-rise relative mb-4 w-full max-w-[200px] sm:max-w-[224px]"
-          : "no-thread-rise relative mb-7 w-full max-w-[300px] sm:max-w-[336px] lg:max-w-[384px]"
-      }
+      className="no-thread-rise relative mb-7 w-full max-w-[300px] sm:max-w-[336px] lg:max-w-[384px]"
       style={riseDelay("0.05s")}
     >
       <div className="pointer-events-none absolute -inset-x-14 -inset-y-8 rounded-full bg-primary-graph/[0.05] blur-2xl dark:bg-primary-graph/[0.07]" />
