@@ -3077,6 +3077,16 @@ const ROWS = [
     about: "Agents can never use these apps.",
     keywords: ["block list", "deny", "blocked apps", "bundle id"],
   },
+  // Fleet › Connection
+  {
+    id: "fleet.directConnection",
+    kind: "row",
+    parent: "fleet.connection",
+    title: "Direct connection",
+    about:
+      "On the same network, this app can connect straight to the computer, without the relay's daily limit. The browser asks for permission first.",
+    keywords: ["same network", "local network", "wifi", "lan", "relay limit"],
+  },
   // Fleet › Software
   {
     id: "fleet.threadlines",

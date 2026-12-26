@@ -26,6 +26,7 @@ import {
 } from "../relaySessionStatus";
 import { useStore } from "../store";
 import { resolveThreadRouteRef } from "../threadRoutes";
+import { useDirectConnection } from "./directConnection";
 import { connectComputer } from "./disconnectComputer";
 import { Button } from "./ui/button";
 import { Spinner } from "./ui/spinner";
@@ -61,6 +62,8 @@ export interface SavedEnvironmentOverlayInput {
   readonly probe: RelaySessionStatusProbe | null;
   /** "Connect a device" (v2) device probe. */
   readonly deviceProbe?: RelayDeviceStatusProbe | null;
+  /** Why the relay closed the last connection, which is known before the next probe. */
+  readonly relayIssue: SavedEnvironmentRuntimeState["relayIssue"];
   /** A code join still waiting for the host to click Allow. */
   readonly awaitingApproval?: boolean;
   /** The user disconnected it, so it stays disconnected until they connect. */
@@ -104,7 +107,7 @@ export function deriveSavedEnvironmentOverlayPhase(
     return "replaced";
   }
   if (input.retriesPaused) return "retries-paused";
-  if (device?.kind === "status" && device.status.limited) {
+  if (device?.kind === "status" ? device.status.limited : input.relayIssue === "limit") {
     return "daily-limit";
   }
   if (device?.kind === "status" && device.status.relayBusy) {
@@ -147,7 +150,8 @@ export function describeSavedEnvironmentOverlay(
     readonly label: string;
     readonly isRelay: boolean;
     readonly matchNumber?: string;
-    readonly isHttpsPage?: boolean;
+    /** How to reach the computer without the relay, from `directConnectionAdvice`. */
+    readonly directAdvice?: string;
   },
 ): OverlayCopy {
   const target = input.isRelay ? "your computer" : input.label;
@@ -215,19 +219,18 @@ export function describeSavedEnvironmentOverlay(
         showSpinner: false,
         showRetry: false,
       };
-    case "daily-limit": {
-      const httpsPage =
-        input.isHttpsPage ??
-        (typeof globalThis.location !== "undefined" && globalThis.location?.protocol === "https:");
+    case "daily-limit":
       return {
         title: "Today's relay allowance is used up",
-        description: httpsPage
-          ? `${input.label} used its free relay time for today. It resets at midnight UTC. Set up Tailscale HTTPS on your computer for unlimited direct use.`
-          : `${input.label} used its free relay time for today. It resets at midnight UTC. On the same network? Turn on Same network on your computer for unlimited use.`,
+        description: [
+          `${input.label} used its free relay time for today. It resets at midnight UTC.`,
+          input.directAdvice,
+        ]
+          .filter(Boolean)
+          .join(" "),
         showSpinner: false,
         showRetry: true,
       };
-    }
     case "relay-busy":
       return {
         title: "The relay is busy",
@@ -322,6 +325,7 @@ function OfflineComputerOverlay({
   const [isRetrying, setIsRetrying] = useState(false);
   const expiredHandledRef = useRef(false);
   const navigate = useNavigate();
+  const direct = useDirectConnection(record, { atDailyLimit: true });
   const disconnectedComputers = useSavedEnvironmentRegistryStore(
     useShallow((state) =>
       Object.values(state.byId).filter(
@@ -475,6 +479,7 @@ function OfflineComputerOverlay({
     msSinceDisconnect,
     probe,
     deviceProbe,
+    relayIssue: runtime?.relayIssue ?? null,
     awaitingApproval: pendingApproval !== null,
     disconnectedByUser: record.disconnectedByUser === true,
     retriesPaused,
@@ -508,8 +513,10 @@ function OfflineComputerOverlay({
   const copy = describeSavedEnvironmentOverlay(phase, {
     label: record.label,
     isRelay: relay !== null,
+    directAdvice: direct.advice,
     ...(pendingApproval ? { matchNumber: pendingApproval.matchNumber } : {}),
   });
+  const connectOnThisNetwork = phase === "daily-limit" ? direct.connect : null;
 
   const handleRetry = () => {
     if (isRetrying) {
@@ -550,15 +557,26 @@ function OfflineComputerOverlay({
         {runtime?.lastError &&
         phase !== "link-expired" &&
         phase !== "replaced" &&
-        phase !== "access-removed" ? (
+        phase !== "access-removed" &&
+        phase !== "daily-limit" ? (
           <div className="mt-5 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
             {runtime.lastError}
           </div>
         ) : null}
 
         <div className="mt-6 flex flex-wrap gap-2">
+          {connectOnThisNetwork ? (
+            <Button disabled={direct.asking} onClick={connectOnThisNetwork} size="sm">
+              {direct.asking ? "Connecting…" : "Connect on this network"}
+            </Button>
+          ) : null}
           {copy.showRetry ? (
-            <Button disabled={isRetrying} onClick={handleRetry} size="sm">
+            <Button
+              disabled={isRetrying}
+              onClick={handleRetry}
+              size="sm"
+              variant={connectOnThisNetwork ? "outline" : "default"}
+            >
               {isRetrying ? "Retrying..." : (copy.retryLabel ?? "Retry now")}
             </Button>
           ) : null}
