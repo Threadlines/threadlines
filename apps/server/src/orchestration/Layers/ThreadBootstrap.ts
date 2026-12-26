@@ -285,8 +285,9 @@ const make = Effect.gen(function* () {
   // ---------------------------------------------------------------------------
 
   /**
-   * Stage 1: the plan's worktree, made once. Its branch is the plan's alone
-   * (named from the plan's key), so one already on it is an earlier run's:
+   * The worktree on the plan's branch, or null when that branch doesn't exist.
+   * The branch is the plan's alone (named from the plan's key), so a worktree
+   * already on it is an earlier run's:
    *
    * - unlocked: that run made it; it is used.
    * - locked `initializing`: git was still adding it when a crash cut it
@@ -299,10 +300,10 @@ const make = Effect.gen(function* () {
    * its own, never the usual one: a cut-off git may still be running there
    * and clean that folder up when it fails.
    */
-  const ensureWorktree = (
+  const placeOnExistingBranch = (
     worktree: NonNullable<SetupPlan["worktree"]>,
-    claimantThreadId: ThreadId,
     projectId: ProjectId | undefined,
+    worktreePrefs: Effect.Success<ReturnType<typeof readWorktreePreferences>>,
   ) =>
     Effect.gen(function* () {
       const cwd = worktree.projectCwd;
@@ -333,7 +334,6 @@ const make = Effect.gen(function* () {
           saveSnapshot: false,
         });
       }
-      const worktreePrefs = yield* readWorktreePreferences(projectId);
       const branchExists = yield* gitWorkflow.branchExists({
         cwd,
         branchName: worktree.branch,
@@ -352,6 +352,25 @@ const make = Effect.gen(function* () {
           madeWorktree: true,
           madeBranch: false,
         } satisfies PlacedWorktree;
+      }
+      return null;
+    });
+
+  /**
+   * Stage 1: the plan's worktree, made once: an earlier run's when it left one,
+   * else a prepared one, else a new one.
+   */
+  const ensureWorktree = (
+    worktree: NonNullable<SetupPlan["worktree"]>,
+    claimantThreadId: ThreadId,
+    projectId: ProjectId | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const cwd = worktree.projectCwd;
+      const worktreePrefs = yield* readWorktreePreferences(projectId);
+      const fromEarlierRun = yield* placeOnExistingBranch(worktree, projectId, worktreePrefs);
+      if (fromEarlierRun !== null) {
+        return fromEarlierRun;
       }
 
       const canClaimStandby =
@@ -399,6 +418,19 @@ const make = Effect.gen(function* () {
             madeWorktree: true,
             madeBranch: true,
           } satisfies PlacedWorktree;
+        }
+        // The branch didn't exist above. If it does now, git made it for the
+        // claim and then stalled. Making it a second time would fail this start.
+        // A worktree found on it counts as found, so a refused start leaves it.
+        const claimMadeBranch = yield* gitWorkflow
+          .branchExists({ cwd, branchName: worktree.branch })
+          .pipe(Effect.orElseSucceed(() => false));
+        if (claimMadeBranch) {
+          const recovered = yield* placeOnExistingBranch(worktree, projectId, worktreePrefs);
+          if (recovered !== null) {
+            yield* refreshGitStatus(recovered.path);
+            return recovered;
+          }
         }
       }
 
