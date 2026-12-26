@@ -2936,11 +2936,14 @@ label:has(> select#reasoning-effort) select {
 
 @media (prefers-reduced-motion: reduce) {
   .diff-file-flash,
-  .loading-reveal,
   [data-show-less],
   .diff-panel-enter,
   .terminal-context-attachment-updated {
     animation: none;
+  }
+  /* Still held back, so a fast load doesn't flash it, but with no fade. */
+  .loading-reveal {
+    animation-duration: 1ms;
   }
 }
 

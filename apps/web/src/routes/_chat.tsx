@@ -6,6 +6,7 @@ import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
 import { FirstRunSetupRedirect } from "../components/setup/firstRunGateState";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { wakeSavedEnvironment } from "../environments/runtime";
+import { useFirstPageLoaded } from "../hooks/useFirstPageLoaded";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { recordLastVisitedThreadRoute, recordRecentThreadVisit } from "../lastVisitedThreadRoute";
 import { markLaunchVisitConsumed } from "../launchVisit";
@@ -117,6 +118,7 @@ function LastVisitedThreadRouteRecorder() {
     routeDraftId ? (store.getDraftSession(routeDraftId)?.environmentId ?? null) : null,
   );
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
+  const pageLoaded = useFirstPageLoaded();
 
   useEffect(() => {
     const id = routeThreadId ? routeThreadEnvironmentId : routeDraftId ? draftEnvironmentId : null;
@@ -128,6 +130,8 @@ function LastVisitedThreadRouteRecorder() {
       // Being on any thread means the launch already landed somewhere; a later
       // trip to `/` is deliberate and must render the home surface.
       markLaunchVisitConsumed();
+      // Still loading as the app opens: it can be left without ever being seen.
+      if (!pageLoaded) return;
       const threadRef = scopeThreadRef(routeThreadEnvironmentId, routeThreadId);
       recordLastVisitedThreadRoute(routeThreadEnvironmentId, { kind: "server", threadRef });
       recordRecentThreadVisit(scopedThreadKey(threadRef));
@@ -135,6 +139,7 @@ function LastVisitedThreadRouteRecorder() {
     }
     if (routeDraftId) {
       markLaunchVisitConsumed();
+      if (!pageLoaded) return;
       recordLastVisitedThreadRoute(draftEnvironmentId ?? activeEnvironmentId, {
         kind: "draft",
         draftId: routeDraftId,
@@ -143,6 +148,7 @@ function LastVisitedThreadRouteRecorder() {
   }, [
     activeEnvironmentId,
     draftEnvironmentId,
+    pageLoaded,
     routeDraftId,
     routeThreadEnvironmentId,
     routeThreadId,
@@ -172,4 +178,8 @@ export const Route = createFileRoute("/_chat")({
     }
   },
   component: ChatRouteLayout,
+  // Part of the app's first files, and never the level that shows as loading, so
+  // a loading view belongs to one thread: picking another replaces it at once.
+  codeSplitGroupings: [],
+  pendingMs: Number.POSITIVE_INFINITY,
 });
