@@ -127,6 +127,12 @@ export function modelBilledPerUse({ models }: ServerProvider, model: string): bo
   return models.some(({ slug, billedPerUse: billed }) => slug === model && billed === true);
 }
 
+/** Whether the provider says this model takes no pictures. The message box refuses them on the same word. */
+function takesNoPictures({ models }: ServerProvider, model: string): boolean {
+  const modalities = models.find(({ slug }) => slug === model)?.capabilities?.inputModalities;
+  return modalities !== undefined && !modalities.includes("image");
+}
+
 /** Whether a move to this login and model could cost the user more than their plans do. */
 function mayBill(provider: ServerProvider, model: string): boolean {
   return billedPerUse(provider) || planUnknown(provider) || modelBilledPerUse(provider, model);
@@ -174,18 +180,20 @@ function withRoom(
 }
 
 /** The first listed backup with room, or null when the chat should stay where it is. */
-export function selectUsageBackup(input: UsageBackupInput): ModelSelection | null {
-  const { backups, providers, current } = input;
+export function selectUsageBackup(
+  input: UsageBackupInput & {
+    /** The words that need an answer came with a picture. */
+    readonly withPicture?: boolean;
+  },
+): ModelSelection | null {
+  const { backups, providers, current, withPicture } = input;
   if (!mayLeave(input)) return null;
   const source = onlyProvider(providers, current);
   for (const backup of backups) {
+    const listed = onlyProvider(providers, backup.instanceId);
     // Logins that share this chat's history are the account pool's to choose from.
-    if (
-      backup.instanceId === current ||
-      sharesUsageHistory(source, onlyProvider(providers, backup.instanceId))
-    ) {
-      continue;
-    }
+    if (backup.instanceId === current || sharesUsageHistory(source, listed)) continue;
+    if (withPicture && listed && takesNoPictures(listed, backup.model)) continue;
     const ready = withRoom(input, backup, false);
     if (ready) return ready;
   }

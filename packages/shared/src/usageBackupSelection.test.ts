@@ -160,6 +160,18 @@ const paidZen = login("zen", "opencode", null, {
   ],
 });
 
+/** Codex on a model it reports as taking no pictures. */
+const wordsOnly = login("codex", "codex", 40, {
+  models: [
+    {
+      slug: MODELS.codex!,
+      name: "Words only",
+      isCustom: false,
+      capabilities: { inputModalities: ["text"] },
+    },
+  ],
+});
+
 const base = {
   accounts: [{ instanceId: id("claude") }] as readonly UsageSwitchAccount[],
   backups: [CODEX, CARBON] as readonly ModelSelection[],
@@ -408,6 +420,16 @@ describe("selectUsageBackup", () => {
         providers: having(paidZen),
       },
       expected: CARBON,
+    },
+    {
+      name: "passes over a model that takes no pictures when the message has one",
+      change: { withPicture: true, providers: having(wordsOnly) },
+      expected: CARBON,
+    },
+    {
+      name: "moves words to a model that takes no pictures",
+      change: { providers: having(wordsOnly) },
+      expected: CODEX,
     },
     {
       name: "passes over a backup without the chat's access mode",

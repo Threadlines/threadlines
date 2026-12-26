@@ -1172,6 +1172,59 @@ describe("decider continue at reset", () => {
       });
     });
 
+    describe("whose model takes no pictures", () => {
+      const picture = {
+        type: "image",
+        id: "picture",
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 256,
+      } as const;
+      const chat = makeThread();
+      const withPicture = makeReadModel(
+        typed({
+          ...chat,
+          messages: chat.messages.map((message) =>
+            message.role === "user" ? { ...message, attachments: [picture] } : message,
+          ),
+        }),
+      );
+      const wordsOnly: UsageRoutingSnapshot = {
+        ...withBackup(),
+        providers: withBackup().providers.map((provider) =>
+          provider.instanceId === codex
+            ? {
+                ...provider,
+                models: provider.models.map((model) => ({
+                  ...model,
+                  capabilities: { inputModalities: ["text"] },
+                })),
+              }
+            : provider,
+        ),
+      };
+
+      it("takes no send with a picture", async () => {
+        const message = { ...send.message, attachments: [picture] };
+
+        const sent = run(existing, { ...send, message }, wordsOnly);
+
+        await expect(sent).rejects.toMatchObject({ refusal: "usage_routing" });
+      });
+
+      it("takes no message with a picture that hit the limit", async () => {
+        const { session } = await run(withPicture, limitHit(false), wordsOnly);
+
+        expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+      });
+
+      it("takes new words after a picture", async () => {
+        const { events } = await run(withPicture, send, wordsOnly);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: backup });
+      });
+    });
+
     const opencode = { instanceId: ProviderInstanceId.make("opencode"), model: "big-pickle" };
     const unlisted = { ...original, instanceId: ProviderInstanceId.make("claude-unlisted") };
     const waiting = (

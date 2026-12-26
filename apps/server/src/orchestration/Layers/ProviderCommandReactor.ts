@@ -3752,7 +3752,10 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         messageId: input.messageId,
         participantId: input.participantId,
-        wholeHistory: input.requireSharedHistory === true || input.fromOutside !== undefined,
+        wholeHistory:
+          input.requireSharedHistory === true ||
+          input.usageHandoff ||
+          input.fromOutside !== undefined,
       }));
     // Its history may hold only what this prompt needs (`wholeHistory`).
     const thread = turnThread?.thread;
@@ -3873,7 +3876,15 @@ const make = Effect.gen(function* () {
     // recap of it first.
     const continues =
       storedMessage?.trigger !== undefined && storedMessage.trigger !== "verificationRetry";
-    const recapRequired = (input.usageHandoff || continues) && !turnThread.first;
+    // The user's own words can go to a backup without one when the chat holds nothing to tell:
+    // a message is left empty once its only picture is removed.
+    const saysSomething = thread.messages.some(
+      (message) =>
+        message.id !== input.messageId &&
+        reachedAgent(message, thread) &&
+        (message.text.trim() !== "" || !!message.attachments?.length),
+    );
+    const recapRequired = (continues || (input.usageHandoff && saysSomething)) && !turnThread.first;
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
@@ -5292,7 +5303,9 @@ const make = Effect.gen(function* () {
       messageId: event.payload.messageId,
       participantId: event.payload.participantId ?? null,
       wholeHistory:
-        event.payload.requireSharedHistory === true || event.payload.fromOutside !== undefined,
+        event.payload.requireSharedHistory === true ||
+        event.payload.usageBinding?.handoff === true ||
+        event.payload.fromOutside !== undefined,
     });
     const turnThread = yield* readTurnThread;
     if (!turnThread) {

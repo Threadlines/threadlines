@@ -482,6 +482,15 @@ export function isRoomAccountSwitch(command: OrchestrationCommand | undefined): 
   );
 }
 
+/** Whether the words that need an answer came with a picture. A continue answers the message before it. */
+function answersPicture(thread: OrchestrationThread, start?: TurnStart): boolean {
+  const message =
+    start && start.trigger === undefined
+      ? start.message
+      : steeringMessages(thread).findLast(({ trigger }) => trigger === undefined);
+  return message?.attachments?.some(({ type }) => type === "image") ?? false;
+}
+
 function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boolean {
   const open = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
   if (!open.length) return false;
@@ -803,6 +812,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
             ...snapshot,
             current: selection.instanceId,
             runtimeMode: subject.runtimeMode,
+            withPicture: answersPicture(thread, start),
             ...(used ? { excluded: used } : {}),
           })
         : null;
@@ -1022,5 +1032,6 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
     current: selection.instanceId,
     excluded,
     runtimeMode: thread.runtimeMode,
+    withPicture: answersPicture(thread),
   });
 });
