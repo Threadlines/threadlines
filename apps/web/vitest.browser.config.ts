@@ -40,11 +40,13 @@ export default mergeConfig(
       ...shardTimingsConfig(),
       // Each tab runs a Chromium renderer. Leave room for other worktrees.
       // THREADLINES_TEST_WORKERS overrides the local default.
-      maxWorkers: process.env.CI
-        ? undefined
-        : process.env.THREADLINES_TEST_WORKERS
-          ? Number(process.env.THREADLINES_TEST_WORKERS)
-          : "25%",
+      ...(process.env.CI
+        ? {}
+        : {
+            maxWorkers: process.env.THREADLINES_TEST_WORKERS
+              ? Number(process.env.THREADLINES_TEST_WORKERS)
+              : "25%",
+          }),
       browser: {
         enabled: true,
         provider: playwright(),
