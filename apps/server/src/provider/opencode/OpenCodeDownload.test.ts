@@ -1,8 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - builds npm packages and inspects the installed files
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import * as NodeFS from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 
 import { assert, describe, it } from "@effect/vitest";
@@ -114,6 +117,41 @@ describe("installOpenCodeDownload", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.live.skipIf(process.platform !== "win32")("replaces OpenCode while it is running", () =>
+    Effect.gen(function* () {
+      const home = yield* tempHome;
+      const program = "opencode.exe";
+      const target = NodePath.join(home, ".opencode", "bin", program);
+      yield* Effect.promise(async () => {
+        await NodeFS.mkdir(NodePath.dirname(target), { recursive: true });
+        await NodeFS.copyFile(process.execPath, target);
+      });
+      const running = spawn(target, ["-e", "console.log('up'); setInterval(() => {}, 1000)"], {
+        stdio: ["ignore", "pipe", "inherit"],
+        windowsHide: true,
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          if (running.exitCode !== null || !running.kill()) return;
+          await once(running, "exit");
+        }),
+      );
+      yield* Effect.promise(() => once(running.stdout, "data"));
+
+      const build = "@opencode/cli-windows-x64";
+      yield* installOpenCodeDownload({
+        target,
+        env: {},
+        platform: "win32",
+        arch: "x64",
+        fetch: registry({ builds: [build], program }).fetch,
+        start: async () => VERSION,
+      });
+      assert.equal(yield* read(target), build);
+      assert.isNull(running.exitCode);
+    }).pipe(Effect.scoped),
+  );
+
   it.live("tries the build for older processors when the first doesn't start", () =>
     Effect.gen(function* () {
       const home = yield* tempHome;
@@ -199,5 +237,26 @@ describe("installOpenCodeDownload", () => {
       assert.equal(yield* read(target), "the OpenCode in use");
       assert.deepEqual(yield* list(NodePath.join(home, ".opencode")), ["bin"]);
     }).pipe(Effect.scoped),
+  );
+
+  // Run by Desktop Smoke on Windows. Downloads about 130 MB.
+  it.live.runIf(process.env.THREADLINES_LIVE_OPENCODE_DOWNLOAD === "1")(
+    "installs the OpenCode npm has now, twice, and it runs from where it was put",
+    () =>
+      Effect.gen(function* () {
+        const home = yield* tempHome;
+        const program = process.platform === "win32" ? "opencode.exe" : "opencode";
+        const target = NodePath.join(home, ".opencode", "bin", program);
+        yield* installOpenCodeDownload({ target, env: { HOME: home, USERPROFILE: home } });
+        const { output } = yield* installOpenCodeDownload({ target, env: { HOME: home } });
+        const { stdout } = yield* Effect.promise(() =>
+          promisify(execFile)(target, ["--version"], { env: { ...process.env, HOME: home } }),
+        );
+        const version = /\d+\.\d+\.\d+/u.exec(stdout)?.[0];
+        assert.isDefined(version);
+        assert.equal(output, `OpenCode ${version} is installed.`);
+        assert.deepEqual(yield* list(NodePath.dirname(target)), [program]);
+      }).pipe(Effect.scoped),
+    600_000,
   );
 });

@@ -306,6 +306,15 @@ jobs:
             }
           }
 
+      # "Start free" on a computer without npm: the real download from npm's
+      # registry, started and replaced on real Windows.
+      - name: Install OpenCode the way Threadlines does without npm
+        timeout-minutes: 10
+        shell: bash
+        env:
+          THREADLINES_LIVE_OPENCODE_DOWNLOAD: "1"
+        run: vp run --no-cache '@threadlines/server#test' src/provider/opencode/OpenCodeDownload.test.ts
+
       - name: Dump app logs on failure
         if: failure()
         shell: pwsh
