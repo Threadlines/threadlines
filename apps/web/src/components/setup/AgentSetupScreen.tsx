@@ -290,10 +290,11 @@ export function AgentSetupScreen() {
       : chosenSelection
         ? offeredModelSelection(config, chosenSelection)
         : defaultModelSelectionFor(config, agent.instanceId);
-  // Remembered for the next thread too, as a pick in the chat is.
+  // Remembered for the next thread too, as a pick in the chat is. Read back, so
+  // this thread starts with the reasoning a pick without its own was given.
   const pickModelSelection = (selection: ModelSelection) => {
-    setPickedSelection(selection);
     useComposerDraftStore.getState().setStickyModelSelection(selection);
+    setPickedSelection(lastUsedSelection());
   };
   const runtimeMode = pickedRuntimeMode ?? config?.settings.newThreadRuntimeMode;
   const generalChatsProject = useStore((state) =>

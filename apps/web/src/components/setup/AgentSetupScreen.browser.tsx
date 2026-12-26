@@ -639,6 +639,37 @@ describe("AgentSetupScreen", () => {
     });
   });
 
+  it("starts the thread with the reasoning last used with the agent picked for it", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const lastUsed = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claudeAgent-model",
+      options: [{ id: "effort", value: "high" }],
+    };
+    const { setStickyModelSelection } = useComposerDraftStore.getState();
+    setStickyModelSelection(lastUsed);
+    setStickyModelSelection({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "codex-model",
+    });
+    setServerConfigSnapshot(serverConfig([provider("codex"), provider("claudeAgent")]));
+    mounted = await renderSetup().mounted;
+    await pickModelOf("claudeAgent");
+    await page.getByRole("button", { name: "Explain this project" }).click();
+    await vi.waitFor(() => {
+      const store = useComposerDraftStore.getState();
+      const session = store.getDraftSessionByProjectRef({
+        environmentId: ENVIRONMENT_ID,
+        projectId: ProjectId.make("shop"),
+      });
+      const draft = store.getComposerDraft(session!.draftId);
+      expect(composerDraftActiveModelSelection(draft)).toEqual(lastUsed);
+      // The next thread starts with it too.
+      expect(lastUsedSelection()).toEqual(lastUsed);
+    });
+  });
+
   describe("while the project is being made", () => {
     const computer = (newThreadRuntimeMode: RuntimeMode, acknowledged = true) => {
       const config = serverConfig([
