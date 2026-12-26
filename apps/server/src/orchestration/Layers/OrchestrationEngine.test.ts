@@ -155,7 +155,11 @@ const hasMetricSnapshot = (
 
 describe("OrchestrationEngine", () => {
   /** Stop a real projected turn on the account with the earliest weekly reset. */
-  async function hitUsageLimit(continueAfterUsageLimits: boolean, dbPath?: string) {
+  async function hitUsageLimit(
+    continueAfterUsageLimits: boolean,
+    dbPath?: string,
+    pendingBackgroundTaskCount = 0,
+  ) {
     const time = Date.now() - 60_000;
     const resetsAt = time + 13 * 3600000;
     const createdAt = new Date(time).toISOString();
@@ -266,6 +270,7 @@ describe("OrchestrationEngine", () => {
           activeTurnId: null,
           providerSessionId: "history-1",
           providerThreadId: "conversation-1",
+          pendingBackgroundTaskCount,
           lastError: "Weekly limit reached",
         },
         usageLimit: { window: "weekly", resetsAt: new Date(resetsAt).toISOString() },
@@ -346,6 +351,38 @@ describe("OrchestrationEngine", () => {
       },
     });
     expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+  });
+
+  it("switches when the background work that held it back ends with a restart", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "threadlines-engine-held-switch-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, "state.sqlite");
+    const { system, providers, threadId, model, sooner, later, waiting } = await hitUsageLimit(
+      false,
+      dbPath,
+      1,
+    );
+    expect(await system.sweep()).toBe(0);
+    await system.dispose();
+    const restarted = await createOrchestrationSystem(providers, { dbPath });
+    onTestFinished(() => restarted.dispose());
+    expect(await restarted.sweep()).toBe(0);
+
+    // Startup records that the previous process's tasks are gone.
+    const endedAt = new Date().toISOString();
+    await restarted.run(
+      restarted.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("tasks-gone"),
+        threadId,
+        session: { ...waiting.session!, pendingBackgroundTaskCount: 0, updatedAt: endedAt },
+        createdAt: endedAt,
+      }),
+    );
+    expect(await restarted.sweep()).toBe(1);
+    const result = (await restarted.readModel()).threads[0]!;
+    expect(result.modelSelection).toEqual({ instanceId: later, model });
+    expect(result.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom).toBe(sooner);
   });
 
   it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {

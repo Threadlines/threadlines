@@ -226,7 +226,11 @@ import {
   decideThreadImport,
   threadMoveGuardRefusal,
 } from "./threadMoveDecisions.ts";
-import { carriedBackgroundTasks } from "./sessionBackgroundTasks.ts";
+import {
+  carriedBackgroundTasks,
+  hasBackgroundWork,
+  NO_BACKGROUND_TASKS,
+} from "./sessionBackgroundTasks.ts";
 import {
   choiceRequestRefusal,
   isQuestionAnswerMessageId,
@@ -1053,7 +1057,7 @@ function withLastErrorStamps(
   // belongs to this exact failure until a turn starts or the wait is cleared.
   const previous = prior.lastErrorUsageLimit;
   const carriedUsageLimit =
-    !movedOn && (previous?.pendingSwitch || previous?.retryInstanceId)
+    !movedOn && (previous?.pendingSwitch || previous?.switchAfterWork || previous?.retryInstanceId)
       ? previous
       : (usageLimit ??
         (previous ? { window: previous.window, resetsAt: previous.resetsAt } : null));
@@ -1182,17 +1186,42 @@ function continueAtResetWaiting(
 }
 
 /**
+ * The background work that held a switch back is over: the switch is due, and
+ * its dispatch checks the accounts again. A notice the user closed, or a reset
+ * that came first, drops the switch. A wait for the reset stays.
+ */
+function withReleasedSwitch(
+  session: OrchestrationSession,
+  { switchAfterWork: _held, ...limit }: OrchestrationSessionUsageLimit,
+  at: string,
+): OrchestrationSession {
+  const resetPassed = Date.parse(limit.resetsAt ?? at) <= Date.parse(at);
+  if (session.lastErrorDismissedAt != null || resetPassed) {
+    return { ...session, lastErrorUsageLimit: limit };
+  }
+  const { continueAtReset, ...rest } = session;
+  return {
+    ...rest,
+    lastErrorUsageLimit: { ...limit, pendingSwitch: continueAtReset ? "orReset" : "only" },
+  };
+}
+
+/**
  * Arms "Continue at reset" when a usage limit with a known reset first lands
  * on a failure: always when the stopped turn was itself a continue (the user
  * asked this thread to keep going), and with the setting on when the user
- * asked for it (typed it, moved it to another account, or it is a turn a
- * restart cut off that Threadlines continued). With the setting on, also a
- * turn answering its parent's request on this computer, whose request then
- * waits for the continue, and a report turn in a thread no parent waits on.
- * A turn a scheduled run, a
- * linked computer, an outside agent or a room agent started waits for the
- * user: continuing it would not finish the run or answer the request.
+ * asked for it (typed it, answered a question card, moved it to another
+ * account, or it is a turn a restart cut off that Threadlines continued).
+ * With the setting on, also a turn answering its parent's request on this
+ * computer, whose request then waits for the continue, and a report turn in
+ * a thread no parent waits on. A turn a scheduled run, a linked computer, an
+ * outside agent or a room agent started waits for the user: continuing it
+ * would not finish the run or answer the request.
  * Never for a turn the user asked to stop.
+ *
+ * An account with room is tried first (`accountSwitch`): at once, or after the
+ * thread's background work, which a switch would end. Meanwhile the thread
+ * waits for the reset if it may, in case that work outlasts it.
  */
 function withArmedContinueAtReset(
   readModel: OrchestrationReadModel,
@@ -1200,7 +1229,8 @@ function withArmedContinueAtReset(
   session: OrchestrationSession,
   prior: OrchestrationSession | null,
   settingOn: boolean,
-  switchAvailable: boolean,
+  accountSwitch: "now" | "afterWork" | null,
+  at: string,
 ): OrchestrationSession {
   const limit = session.lastErrorUsageLimit;
   if (!limit?.resetsAt) return session;
@@ -1209,9 +1239,11 @@ function withArmedContinueAtReset(
   if ((thread.pendingMove ?? null) !== null) return session;
   // The user stopped this turn: a limit landing after Stop never brings it back.
   if ((session.stopRequestedTurnId ?? null) !== null) return session;
-  if (waitsForUsage(session) || session.status === "starting" || session.status === "running") {
-    return session;
+  if (session.status === "starting" || session.status === "running") return session;
+  if (limit.switchAfterWork) {
+    return hasBackgroundWork(session, "any") ? session : withReleasedSwitch(session, limit, at);
   }
+  if (waitsForUsage(session)) return session;
   // Decided once per failure: a limit this failure already had was decided then.
   if (
     prior != null &&
@@ -1238,10 +1270,8 @@ function withArmedContinueAtReset(
     originalTrigger === "usageLimitReset" ||
     (originalTrigger === "accountSwitch" &&
       original?.agentModels?.primary?.resetAfterSwitch !== undefined);
-  // Implement comes from a user's device but has no composer stamp.
-  const fromUser =
-    !continuing &&
-    (userAskedForTurn(startedBy) || (switchAvailable && startedBy.sentFrom !== undefined));
+  // Implement and a card's answer come from a user's device but have no composer stamp.
+  const fromUser = !continuing && (userAskedForTurn(startedBy) || startedBy.sentFrom !== undefined);
   // Read past messages still queued: an agent's is written when it queues.
   const ran = failedTurnMessage({ ...thread, session }) ?? startedBy;
   const forAnotherThread =
@@ -1249,18 +1279,23 @@ function withArmedContinueAtReset(
     triggerHere(ran) === undefined &&
     (answersHeldableRequest(readModel, thread, session, ran) ||
       reportsToTopLevel(thread, session, ran));
-  if (!continuing && !((settingOn || switchAvailable) && (fromUser || forAnotherThread)))
-    return session;
-  if (switchAvailable) {
-    return {
-      ...session,
-      lastErrorUsageLimit: {
-        ...limit,
-        pendingSwitch: settingOn || continuing ? "orReset" : "only",
-      },
-    };
-  }
-  return { ...session, continueAtReset: continueAtResetFor(resetsAt) };
+  const mayWait = settingOn || continuing;
+  const switching: OrchestrationSession = {
+    ...session,
+    lastErrorUsageLimit: { ...limit, pendingSwitch: mayWait ? "orReset" : "only" },
+  };
+  // Without a wait to hold it, a parent's request fails now, so nothing continues it later.
+  const maySwitch =
+    accountSwitch === "now" ||
+    (accountSwitch !== null &&
+      (mayWait || heldRequestsOf(readModel, { ...thread, session: switching }) === null));
+  if (!continuing && !((settingOn || maySwitch) && (fromUser || forAnotherThread))) return session;
+  if (accountSwitch === "now") return switching;
+  return {
+    ...session,
+    ...(maySwitch ? { lastErrorUsageLimit: { ...limit, switchAfterWork: true as const } } : {}),
+    ...(mayWait ? { continueAtReset: continueAtResetFor(resetsAt) } : {}),
+  };
 }
 
 /**
@@ -1790,16 +1825,19 @@ const decideWaitEndOnStop = Effect.fn("decideWaitEndOnStop")(function* (
 ) {
   const session = thread.session;
   const lastErrorAt = session?.lastErrorAt ?? null;
-  if (!waitsForUsage(session) || lastErrorAt === null) {
+  const waiting = waitsForUsage(session);
+  if ((!waiting && !session?.lastErrorUsageLimit?.switchAfterWork) || lastErrorAt === null) {
     return [] as ReadonlyArray<PlannedOrchestrationEvent>;
   }
-  const settled = yield* decideHeldRequestsEnd({
-    readModel,
-    child: thread,
-    outcome: "stopped",
-    why,
-    createdAt,
-  });
+  const settled = waiting
+    ? yield* decideHeldRequestsEnd({
+        readModel,
+        child: thread,
+        outcome: "stopped",
+        why,
+        createdAt,
+      })
+    : [];
   return [
     {
       ...withEventBase({
@@ -1954,7 +1992,8 @@ const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation
     command.mode === "stop-now";
   const handoff = stopsWork ? preparingHandoff(thread) : undefined;
   const preparing = stopsWork && (handoff !== undefined || preparingAccountSwitch(thread));
-  if (!thread.session?.lastErrorUsageLimit?.pendingSwitch && !preparing) return events;
+  const limit = thread.session?.lastErrorUsageLimit;
+  if (!limit?.pendingSwitch && !limit?.switchAfterWork && !preparing) return events;
   const base = () =>
     withEventBase({
       aggregateKind: "thread",
@@ -1985,7 +2024,21 @@ const planMoveWithSwitchCancellation = Effect.fn("planMoveWithSwitchCancellation
       });
     }
   }
-  const ended = thread.session?.lastErrorUsageLimit?.pendingSwitch
+  const lastErrorAt = thread.session?.lastErrorAt ?? null;
+  if (limit?.switchAfterWork && lastErrorAt !== null) {
+    // Only the switch ends here: a move leaves a wait for the reset as it was.
+    prepCancel.push({
+      ...base(),
+      type: "thread.continue-at-reset-set",
+      payload: {
+        threadId: thread.id,
+        lastErrorAt,
+        continueAtReset: thread.session?.continueAtReset ?? null,
+        updatedAt: command.createdAt,
+      },
+    });
+  }
+  const ended = limit?.pendingSwitch
     ? yield* decideWaitEndOnStop(
         readModel,
         thread,
@@ -2905,9 +2958,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ),
         // An archived thread doesn't continue by itself, now or after it comes back.
         ...[thread, ...plan.archive].flatMap((archived): PlannedOrchestrationEvent[] => {
-          const waiting = usageContinuation(archived.session);
+          const waits =
+            usageContinuation(archived.session) !== null ||
+            archived.session?.lastErrorUsageLimit?.switchAfterWork === true;
           const lastErrorAt = archived.session?.lastErrorAt ?? null;
-          return waiting === null || lastErrorAt === null
+          return !waits || lastErrorAt === null
             ? []
             : [
                 {
@@ -7404,9 +7459,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...answeredRequests,
         ...acceptedEvents,
       ];
-      const switchAvailable =
+      const switchable =
         command.usageLimit !== undefined &&
-        (yield* nextUsageAccount(thread, command.session)) !== null;
+        (yield* nextUsageAccount(thread, { ...command.session, ...NO_BACKGROUND_TASKS })) !== null;
+      const switchWhen = hasBackgroundWork(command.session, "any") ? "afterWork" : "now";
       const refusedMove =
         command.refusedMove ?? turnBeforeBackup(thread, command.session.providerInstanceId);
       const sessionSetEvent = {
@@ -7437,7 +7493,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ),
             thread.session,
             command.continueAfterUsageLimits === true,
-            switchAvailable,
+            switchable ? switchWhen : null,
+            command.createdAt,
           ),
         },
       } as const;
