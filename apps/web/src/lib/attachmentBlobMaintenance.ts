@@ -340,7 +340,11 @@ export async function runHydrateDraftAttachments(
 
     const drawingsById = new Map<string, DrawingContextDraft>();
     for (const drawing of current.drawingContexts) drawingsById.set(drawing.id, drawing);
-    for (const [id, drawing] of loadedDrawingsById) drawingsById.set(id, drawing);
+    for (const [id, drawing] of loadedDrawingsById) {
+      // The note as it is now: another window may have changed it during the read.
+      const saved = current.persistedDrawingContexts.find((entry) => entry.id === id);
+      drawingsById.set(id, saved ? { ...drawing, note: saved.note } : drawing);
+    }
     const orderedDrawings: DrawingContextDraft[] = [];
     const placedDrawings = new Set<string>();
     for (const persisted of current.persistedDrawingContexts) {

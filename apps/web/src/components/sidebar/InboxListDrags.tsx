@@ -1,3 +1,4 @@
+import { parseScopedThreadKey } from "@threadlines/client-runtime";
 import {
   useEffect,
   useImperativeHandle,
@@ -9,7 +10,9 @@ import { createPortal } from "react-dom";
 
 import { usePointerDrag, type PointerDragPoint } from "../../hooks/usePointerDrag";
 import { dragReorderVisual, usePointerDragReorder } from "../../hooks/usePointerDragReorder";
+import { dragBringsFiles, readDroppedFiles } from "../../lib/pictureDrag";
 import { cn } from "../../lib/utils";
+import { filesOverRow } from "./InboxLiveList";
 import type {
   InboxDragHandle,
   InboxDragStore,
@@ -20,6 +23,7 @@ import type {
 } from "./InboxLiveList";
 import { useThreadHoverCardHandle } from "./ThreadHoverCard";
 import { type InboxDropLine, type InboxDropSpot, resolveInboxDrop } from "./threadDrag.logic";
+import { useDropOnThread } from "./useDropOnThread";
 
 interface MeasuredRow {
   readonly key: string;
@@ -78,6 +82,55 @@ const NOT_A_DRAG_HANDLE = "button, a, input, textarea";
 /** The rows a drag can start on: a thread here, at the top level or under another. */
 const DRAG_ROW = "[data-inbox-live-row], [data-inbox-child-row='local']";
 
+/** The rows files can be dropped on: every thread with its own chat in this window. */
+const FILE_DROP_ROW = "[data-inbox-live-row], [data-inbox-child-row='local']";
+
+/**
+ * Pictures and files held over a thread's row go into that thread's draft,
+ * from a chat, another window or another app. The browser's own drag brings
+ * them, so the list hears of it through that drag's events alone.
+ */
+function useFileDropsOnRows(listRef: React.RefObject<HTMLUListElement | null>) {
+  const dropOnThread = useDropOnThread();
+  useEffect(() => {
+    const list = listRef.current;
+    if (list === null) return;
+    const rowOf = (event: DragEvent) =>
+      event.target instanceof Element ? event.target.closest<HTMLElement>(FILE_DROP_ROW) : null;
+    const onDragOver = (event: DragEvent) => {
+      if (event.dataTransfer === null || !dragBringsFiles(event.dataTransfer)) return;
+      const row = rowOf(event);
+      // Taken all over the list, so a drop between two rows doesn't open the file here.
+      event.preventDefault();
+      event.dataTransfer.dropEffect = row === null ? "none" : "copy";
+      filesOverRow.set(row?.getAttribute("data-inbox-row-key") ?? null);
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
+      filesOverRow.set(null);
+    };
+    const onDrop = (event: DragEvent) => {
+      if (event.dataTransfer === null || !dragBringsFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      filesOverRow.set(null);
+      const row = rowOf(event);
+      const threadRef = parseScopedThreadKey(row?.getAttribute("data-inbox-row-key") ?? "");
+      if (row === null || threadRef === null) return;
+      const isOpen = row.querySelector("[data-active='true']") !== null;
+      void dropOnThread(threadRef, readDroppedFiles(event.dataTransfer), isOpen);
+    };
+    list.addEventListener("dragover", onDragOver);
+    list.addEventListener("dragleave", onDragLeave);
+    list.addEventListener("drop", onDrop);
+    return () => {
+      list.removeEventListener("dragover", onDragOver);
+      list.removeEventListener("dragleave", onDragLeave);
+      list.removeEventListener("drop", onDrop);
+      filesOverRow.set(null);
+    };
+  }, [dropOnThread, listRef]);
+}
+
 /** The relative box around the scrolling list, where the way out floats over its foot. */
 const LIST_FRAME = "[data-inbox-list-frame]";
 
@@ -96,6 +149,7 @@ export function InboxListDrags(props: {
   readonly layoutKey: string;
 }) {
   const { handleRef, listRef, store, groupStore, threadDrag, groupReorder, layoutKey } = props;
+  useFileDropsOnRows(listRef);
   const scrollContainer = () =>
     listRef.current?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
   const view = useSyncExternalStore(store.subscribe, store.get);

@@ -45,6 +45,7 @@ import {
   ThreadRemoteChildUpdatedPayload as ContractsThreadRemoteChildUpdatedPayloadSchema,
   ThreadParentAttachmentSetPayload as ContractsThreadParentAttachmentSetPayloadSchema,
   ThreadPlacedPayload as ContractsThreadPlacedPayloadSchema,
+  ThreadMessagePictureRemovedPayload as ContractsThreadMessagePictureRemovedPayloadSchema,
   ThreadChildOrderSetPayload as ContractsThreadChildOrderSetPayloadSchema,
   ThreadSideTurnInterruptRequestedPayload as ContractsThreadSideTurnInterruptRequestedPayloadSchema,
   ThreadSideTurnRunningPayload as ContractsThreadSideTurnRunningPayloadSchema,
@@ -157,6 +158,7 @@ export const ThreadHistorySeedDeliveredPayload = ContractsThreadHistorySeedDeliv
 export const ThreadMoveRestoreSetPayload = ContractsThreadMoveRestoreSetPayloadSchema;
 export const ThreadParentAttachmentSetPayload = ContractsThreadParentAttachmentSetPayloadSchema;
 export const ThreadPlacedPayload = ContractsThreadPlacedPayloadSchema;
+export const ThreadMessagePictureRemovedPayload = ContractsThreadMessagePictureRemovedPayloadSchema;
 export const ThreadChildOrderSetPayload = ContractsThreadChildOrderSetPayloadSchema;
 export const ThreadSideTurnInterruptRequestedPayload =
   ContractsThreadSideTurnInterruptRequestedPayloadSchema;

@@ -117,6 +117,9 @@ import { useLocalImagePreview } from "../hooks/useLocalImagePreview";
 import { LocalImageThumbnail } from "./chat/LocalImageThumbnail";
 import { openExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { usePinchToExpand } from "./chat/usePinchToExpand";
+import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./chat/usePictureMenu";
+import { pictureDragProps } from "../lib/pictureDrag";
+import { scopedThreadKey } from "@threadlines/client-runtime";
 import { parseCodexInlineVisualizations } from "../lib/codexInlineVisualization";
 import {
   buildFileLinkLabel,
@@ -592,7 +595,7 @@ const IMAGE_FIGURE_CLASS_NAME = "my-1 flex w-fit max-w-full flex-col items-start
  * A file the server reports gone dims its chip.
  */
 function MarkdownImageFigure({ name, chip }: { name: string; chip: MarkdownFileLinkProps }) {
-  const { cwd, environmentId } = useContext(MarkdownDocumentContext);
+  const { cwd, environmentId, threadRef } = useContext(MarkdownDocumentContext);
   const preview = useLocalImagePreview({ environmentId, cwd, path: chip.filePath });
   const dataUrl = preview.status === "ready" ? preview.dataUrl : undefined;
   // The same span either way, so the chip keeps its place in the tree and is
@@ -600,7 +603,12 @@ function MarkdownImageFigure({ name, chip }: { name: string; chip: MarkdownFileL
   return (
     <span className={dataUrl ? IMAGE_FIGURE_CLASS_NAME : undefined}>
       {dataUrl ? (
-        <LocalImageThumbnail dataUrl={dataUrl} filePath={chip.filePath} name={name} />
+        <LocalImageThumbnail
+          dataUrl={dataUrl}
+          filePath={chip.filePath}
+          name={name}
+          threadKey={threadRef ? scopedThreadKey(threadRef) : null}
+        />
       ) : null}
       <MarkdownFileLink {...chip} isMissing={preview.status === "missing"} />
     </span>
@@ -1143,10 +1151,24 @@ function MarkdownPre({ node, children, ...props }: MarkdownRendererProps<"pre">)
  * missing, and a broken-image glyph says nothing; the alt text at least says
  * what was meant to be there. Clicking or pinching it opens the image viewer;
  * in a link, a click follows the link and only a pinch opens it.
+ *
+ * Another site's picture keeps the browser's own right-click menu, which can
+ * copy one that its site doesn't let the page read. The "…" button is left off
+ * small ones, such as a row of badges.
  */
 function RemoteMarkdownImage({ alt, src, ...rest }: React.ComponentProps<"img">) {
   const inLink = useContext(InsideMarkdownLinkContext);
+  const { threadRef } = useContext(MarkdownDocumentContext);
   const [failed, setFailed] = useState(false);
+  const [roomForButton, setRoomForButton] = useState(false);
+  const picture = src
+    ? { src, name: alt || /([^/?#]+)(?:[?#]|$)/.exec(src.slice(0, 2_000))?.[1] || "picture" }
+    : null;
+  const menu = usePictureMenu<HTMLSpanElement>({
+    picture,
+    fromThreadKey: threadRef ? scopedThreadKey(threadRef) : null,
+    keepsBrowserMenu: !src?.startsWith("data:"),
+  });
   const expand = src
     ? () => {
         openExpandedImagePreview({ images: [{ src, name: alt || "Image" }], index: 0 });
@@ -1169,20 +1191,31 @@ function RemoteMarkdownImage({ alt, src, ...rest }: React.ComponentProps<"img">)
       src={src}
       loading="lazy"
       onError={() => setFailed(true)}
+      onLoad={({ currentTarget }) =>
+        setRoomForButton(currentTarget.width >= 96 && currentTarget.height >= 64)
+      }
+      {...(picture === null ? {} : pictureDragProps(picture))}
       {...rest}
+      className={cn(!inLink && PICTURE_TOUCH_CLASS_NAME, rest.className)}
     />
   );
   if (inLink) return image;
   return (
-    <button
-      ref={pinchRef}
-      type="button"
-      className="inline-block max-w-full cursor-zoom-in align-bottom"
-      aria-label={`Preview ${alt || "image"}`}
-      onClick={expand}
+    <span
+      {...menu.frameProps}
+      className="group/picture relative inline-block max-w-full align-bottom"
     >
-      {image}
-    </button>
+      <button
+        ref={pinchRef}
+        type="button"
+        className="inline-block max-w-full cursor-zoom-in align-bottom"
+        aria-label={`Preview ${alt || "image"}`}
+        onClick={expand}
+      >
+        {image}
+      </button>
+      {roomForButton ? menu.button : null}
+    </span>
   );
 }
 

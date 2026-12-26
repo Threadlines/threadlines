@@ -29,6 +29,7 @@ import {
   type OrchestrationWorkflowRunPatch,
 } from "@threadlines/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { PEER_MESSAGE_RECEIPTS_KEPT } from "@threadlines/shared/peerMessageState";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -46,6 +47,7 @@ import {
   SqlitePersistenceMemory,
 } from "../../persistence/Layers/Sqlite.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
+import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
 import { RepositoryIdentityResolverLive } from "../../project/Layers/RepositoryIdentityResolver.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import {
@@ -904,6 +906,87 @@ it.layer(
       assert.isTrue(yield* exists(keepFilePath));
       assert.isFalse(yield* exists(removePath));
       assert.isTrue(yield* exists(otherThreadPath));
+    }),
+  );
+
+  it.effect("deletes a removed picture's file, unless another message still shows it", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const messages = yield* ProjectionThreadMessageRepository;
+      const { attachmentsDir } = yield* ServerConfig;
+      const now = "2026-01-01T00:00:00.000Z";
+      const threadId = ThreadId.make("Thread Removed.Pictures");
+      const pictureId = (n: number) =>
+        `thread-removed-pictures-00000000-0000-4000-8000-00000000000${n}`;
+      const only = pictureId(1);
+      const shared = pictureId(2);
+      const fileOf = (id: string) => path.join(attachmentsDir, `${id}.png`);
+      let count = 0;
+      const event = <Type extends string, Payload>(type: Type, payload: Payload) => {
+        const id = `removed-pictures-${++count}`;
+        return {
+          type,
+          eventId: EventId.make(`evt-${id}`),
+          aggregateKind: "thread" as const,
+          aggregateId: threadId,
+          occurredAt: now,
+          commandId: CommandId.make(`cmd-${id}`),
+          causationEventId: null,
+          correlationId: CorrelationId.make(`cmd-${id}`),
+          metadata: {},
+          payload,
+        };
+      };
+      const appendAndProject = (next: Parameters<typeof eventStore.append>[0]) =>
+        eventStore
+          .append(next)
+          .pipe(Effect.flatMap((savedEvent) => projectionPipeline.projectEvent(savedEvent)));
+      const send = (messageId: MessageId, ids: ReadonlyArray<string>) =>
+        appendAndProject(
+          event("thread.message-sent", {
+            threadId,
+            messageId,
+            role: "user" as const,
+            text: ATTACHMENT_ONLY_PROVIDER_PROMPT,
+            attachments: ids.map((id) => ({
+              type: "image" as const,
+              id,
+              name: "shot.png",
+              mimeType: "image/png",
+              sizeBytes: 4,
+            })),
+            turnId: null,
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+      const remove = (messageId: MessageId, attachmentId: string) =>
+        appendAndProject(
+          event("thread.message-picture-removed", { threadId, messageId, attachmentId, at: now }),
+        );
+
+      const first = MessageId.make("message-pictures-first");
+      const second = MessageId.make("message-pictures-second");
+      yield* send(first, [only, shared]);
+      yield* send(second, [shared]);
+      yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
+      yield* fileSystem.writeFileString(fileOf(only), "only");
+      yield* fileSystem.writeFileString(fileOf(shared), "both");
+
+      yield* remove(first, only);
+      assert.isFalse(yield* exists(fileOf(only)));
+      yield* remove(first, shared);
+      assert.isTrue(yield* exists(fileOf(shared)));
+
+      const row = Option.getOrThrow(yield* messages.getByMessageId({ messageId: first }));
+      // Saved as none, not left out, which would bring the pictures back on a reload.
+      assert.deepEqual(row.attachments, []);
+      assert.equal(row.removedPictures, 2);
+      assert.equal(row.text, "");
     }),
   );
 });

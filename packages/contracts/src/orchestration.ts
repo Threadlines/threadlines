@@ -1623,6 +1623,12 @@ export const OrchestrationMessage = Schema.Struct({
    */
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
   /**
+   * How many of its pictures the user took out of the chat after sending it
+   * (`thread.message.picture.remove`). They are gone from `attachments`, and
+   * the agent may still have them in its own history. Absent: none.
+   */
+  removedPictures: Schema.optional(PositiveInt),
+  /**
    * The turn the message belongs to. A user message that starts a turn is
    * written before the turn exists and keeps null. One that carries a turn id
    * joined that turn while it ran (the user's steer, their answer to the
@@ -4273,6 +4279,12 @@ export const OrchestrationSubscribeThreadInput = Schema.Struct({
    * it sends: the snapshot, a replay and live events.
    */
   acceptsStoredPictures: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The client knows `thread.message-picture-removed`. One without it isn't
+   * sent the event, which it could not decode, and shows the picture until it
+   * next loads the thread.
+   */
+  acceptsPictureRemovals: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThreadInput.Type;
 
@@ -5256,6 +5268,21 @@ const ThreadPlaceCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * The user takes one picture out of a message they already sent. It leaves
+ * the chat and this computer's disk; the agent keeps what it has already read
+ * in its own history. Refused while the thread is working, when the picture
+ * may still be on its way to the agent.
+ */
+const ThreadMessagePictureRemoveCommand = Schema.Struct({
+  type: Schema.Literal("thread.message.picture.remove"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  attachmentId: ChatAttachmentId,
+  createdAt: IsoDateTime,
+});
+
 /** The user reorders the threads under this one (`OrchestrationThreadShell.childOrder`). */
 const ThreadChildOrderSetCommand = Schema.Struct({
   type: Schema.Literal("thread.child-order.set"),
@@ -5519,6 +5546,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadPlaceCommand,
+  ThreadMessagePictureRemoveCommand,
   ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -5583,6 +5611,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadPlaceCommand,
+  ThreadMessagePictureRemoveCommand,
   ThreadChildOrderSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -7368,6 +7397,7 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.handed-back",
   "thread.parent-attachment-set",
   "thread.placed",
+  "thread.message-picture-removed",
   "thread.child-order-set",
   "thread.meta-updated",
   "thread.runtime-mode-set",
@@ -7979,6 +8009,14 @@ export const ThreadParentAttachmentSetPayload = Schema.Struct({
       fromLink: ThreadAdoptedFromLink,
     }),
   ),
+});
+
+/** The user took one picture out of a message they had sent. No `updatedAt`: not work on the thread. */
+export const ThreadMessagePictureRemovedPayload = Schema.Struct({
+  threadId: ThreadId,
+  messageId: MessageId,
+  attachmentId: ChatAttachmentId,
+  at: IsoDateTime,
 });
 
 /** The user put this thread under another one, or took it out (null). No `updatedAt`: not work on it. */
@@ -8951,6 +8989,11 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.parent-attachment-set"),
     payload: ThreadParentAttachmentSetPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.message-picture-removed"),
+    payload: ThreadMessagePictureRemovedPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

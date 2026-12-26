@@ -11,6 +11,7 @@ import {
   ChatSkillReferenceList,
   MessageId,
   NonNegativeInt,
+  PositiveInt,
   OrchestrationMessageRole,
   ThreadId,
   SideTurnId,
@@ -87,6 +88,8 @@ export const ProjectionThreadMessage = Schema.Struct({
   trigger: Schema.optional(MessageTrigger),
   /** See OrchestrationMessage.notSent. Once set, kept. */
   notSent: Schema.optional(Schema.Literal(true)),
+  /** See OrchestrationMessage.removedPictures. Kept when a later write leaves it out. */
+  removedPictures: Schema.optional(PositiveInt),
   /** See OrchestrationMessage.afterMove. Once set, kept. */
   afterMove: Schema.optional(Schema.Literal(true)),
   /** See MessageAccessFields. Written with the message and kept. */

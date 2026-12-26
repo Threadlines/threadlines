@@ -42,6 +42,7 @@ import {
   ThreadRenameDialogHost,
 } from "../components/ThreadRenameDialog";
 import { preloadThreadPlaceDialog, ThreadPlaceDialogHost } from "../components/ThreadPlaceDialog";
+import { PictureDialogsHost } from "../components/chat/PictureDialogs";
 import {
   announceUpdateOnce,
   preloadWhatsNewDialog,
@@ -348,6 +349,7 @@ function RootRouteView() {
           <ProjectSetupDialogHost />
           <ThreadRenameDialogHost />
           <ThreadPlaceDialogHost />
+          <PictureDialogsHost />
           <DeviceRenameDialogHost />
           <ConnectComputerDialogHost />
           <WhatsNewDialogHost />

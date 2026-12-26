@@ -5970,6 +5970,57 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("tells only the apps that know about removed pictures that one was removed", () =>
+    Effect.gen(function* () {
+      const removed: OrchestrationEvent = {
+        ...makeThreadMessageEvent(11),
+        type: "thread.message-picture-removed",
+        payload: {
+          threadId: defaultThreadId,
+          messageId: MessageId.make("message-with-picture"),
+          attachmentId: "picture-1",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      };
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            subscribeDomainEvents: Effect.succeed(Stream.make(removed, makeThreadMessageEvent(12))),
+          },
+          projectionSnapshotQuery: {
+            getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 10 }),
+            getThreadDetailById: () =>
+              Effect.succeed(Option.some(makeDefaultOrchestrationReadModel().threads[0]!)),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const firstEvent = (accepts: { acceptsPictureRemovals?: true }) =>
+        Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeThread]({
+              threadId: defaultThreadId,
+              ...accepts,
+            }).pipe(
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.map((items) =>
+                Array.from(items).flatMap((item) =>
+                  item.kind === "event" ? [item.event.type] : [],
+                ),
+              ),
+            ),
+          ),
+        );
+
+      assert.deepEqual(yield* firstEvent({ acceptsPictureRemovals: true }), [
+        "thread.message-picture-removed",
+      ]);
+      // One it can't read would end an older app's whole stream.
+      assert.deepEqual(yield* firstEvent({}), ["thread.message-sent"]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("resumes threads that missed few events and snapshots ones that missed many", () =>
     Effect.gen(function* () {
       const replayedEvent = makeThreadMessageEvent(595);

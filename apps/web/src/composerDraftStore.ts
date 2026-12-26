@@ -101,8 +101,9 @@ const COMPOSER_PERSIST_DEBOUNCE_MS = 300;
  * store's own object identity (an untouched draft keeps its object). Another
  * tab's write changes storage under this tab; then each write keeps every
  * draft this tab did not change as storage has it, so one tab never writes
- * its stale copy of a draft another tab edited, sent or cleared. Two tabs
- * changing the same draft is the one case left: the last write wins for it.
+ * its stale copy of a draft another tab edited, sent or cleared. When two tabs
+ * change the same draft, the last write wins for the parts both changed
+ * (`mergeDraftWithStored`).
  */
 const changedSinceWrite = {
   drafts: new Set<string>(),
@@ -117,6 +118,15 @@ const changedSinceWrite = {
    */
   emptiedRemovals: new Set<string>(),
 };
+
+type PersistedDrafts = PersistedComposerDraftStoreState["draftsByThreadKey"];
+
+/** The drafts as this tab last loaded, took in or wrote them: its changes are what differs since. */
+let syncedDrafts: PersistedDrafts = {};
+let draftsBeingWritten: PersistedDrafts = {};
+
+const hasId = (items: ReadonlyArray<{ readonly id: string }>, id: string) =>
+  items.some((item) => item.id === id);
 
 function resetChangedSinceWrite() {
   changedSinceWrite.drafts.clear();
@@ -175,10 +185,61 @@ function mergeChangedEntries<V>(
   return merged;
 }
 
+/**
+ * A list of files, drawings or chips that both tabs changed: what either tab
+ * added since `before` is in it, and what either removed is not. An item this
+ * tab didn't edit is as storage has it.
+ */
+function mergeChangedLists<T extends { readonly id: string }>(
+  own: ReadonlyArray<T>,
+  stored: ReadonlyArray<T>,
+  before: ReadonlyArray<T>,
+): T[] {
+  return [
+    ...own.flatMap((item) => {
+      const [theirs, was] = [stored, before].map((items) => items.find(({ id }) => id === item.id));
+      if (theirs === undefined) return was === undefined ? [item] : [];
+      return JSON.stringify(item) === JSON.stringify(was) ? [theirs] : [item];
+    }),
+    ...stored.filter(({ id }) => !hasId(own, id) && !hasId(before, id)),
+  ];
+}
+
+/**
+ * One draft that another tab may have changed too. Only the parts this tab
+ * changed since `before` replace what storage has, so a picture dropped on a
+ * thread's row in one window never undoes the words being typed in another.
+ */
+function mergeDraftWithStored(
+  own: PersistedComposerThreadDraftState,
+  stored: PersistedComposerThreadDraftState,
+  before: PersistedComposerThreadDraftState,
+): PersistedComposerThreadDraftState {
+  const fields = (draft: PersistedComposerThreadDraftState) => draft as Record<string, unknown>;
+  const lists = (value: unknown) => (value ?? []) as ReadonlyArray<{ readonly id: string }>;
+  const merged: Record<string, unknown> = { ...stored };
+  for (const field of Object.keys({ ...before, ...own })) {
+    const [mine, theirs, was] = [own, stored, before].map((draft) => fields(draft)[field]);
+    if (JSON.stringify(mine) === JSON.stringify(was)) continue;
+    merged[field] = Array.isArray(mine ?? was)
+      ? mergeChangedLists(lists(mine), lists(theirs), lists(was))
+      : mine;
+  }
+  // Marks of what the user did not write: one too many finds nothing in the
+  // prompt, one too few would pass someone else's words off as theirs.
+  const pastedTexts = new Set([...(stored.pastedTexts ?? []), ...(own.pastedTexts ?? [])]);
+  if (merged.prompt && pastedTexts.size > 0) merged.pastedTexts = [...pastedTexts];
+  else delete merged.pastedTexts;
+  return merged as unknown as PersistedComposerThreadDraftState;
+}
+
+const EMPTY_PERSISTED_DRAFT: PersistedComposerThreadDraftState = { prompt: "", attachments: [] };
+
 function mergeComposerDraftsWithStored(
   next: StorageValue<PersistedComposerDraftStoreState>,
   stored: StorageValue<PersistedComposerDraftStoreState> | null,
 ): StorageValue<PersistedComposerDraftStoreState> {
+  draftsBeingWritten = next.state.draftsByThreadKey;
   // Another version's shape can't be merged into; this tab's whole state wins, as before.
   if (stored === null || stored.version !== next.version || typeof stored.state !== "object") {
     return next;
@@ -190,12 +251,32 @@ function mergeComposerDraftsWithStored(
   const keepFilledElsewhere = (key: string) =>
     changedSinceWrite.emptiedRemovals.has(key) &&
     persistedDraftHasUserContent(stored.state.draftsByThreadKey?.[key]);
+  const ownDrafts = { ...next.state.draftsByThreadKey };
+  for (const key of changedSinceWrite.drafts) {
+    const own = ownDrafts[key];
+    const theirs = stored.state.draftsByThreadKey?.[key] ?? EMPTY_PERSISTED_DRAFT;
+    const before = syncedDrafts[key] ?? EMPTY_PERSISTED_DRAFT;
+    if (own !== undefined) {
+      ownDrafts[key] = mergeDraftWithStored(own, theirs, before);
+      continue;
+    }
+    // The new thread itself went, and its draft with it.
+    const discarded =
+      changedSinceWrite.draftThreads.has(key) && !next.state.draftThreadsByThreadKey[key];
+    if (discarded || keepFilledElsewhere(key)) continue;
+    // Sent or cleared here, or holding only a file that is still being saved.
+    // What another tab put in since wasn't part of that.
+    const left = mergeDraftWithStored(EMPTY_PERSISTED_DRAFT, theirs, before);
+    if (Object.values(left).some((value) => (Array.isArray(value) ? value.length > 0 : value))) {
+      ownDrafts[key] = left;
+    }
+  }
   return {
     ...next,
     state: {
       draftsByThreadKey: mergeChangedEntries(
         stored.state.draftsByThreadKey,
-        next.state.draftsByThreadKey,
+        ownDrafts,
         changedSinceWrite.drafts,
         keepFilledElsewhere,
       ),
@@ -270,6 +351,7 @@ const baseComposerDebouncedStorage = createDebouncedJSONStorage<PersistedCompose
   {
     mergeWithStored: mergeComposerDraftsWithStored,
     onWritten: () => {
+      syncedDrafts = draftsBeingWritten;
       resetChangedSinceWrite();
       retireLegacyComposerDraftKeys();
     },
@@ -5042,7 +5124,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
       storage: composerDebouncedStorage,
       // Loading from storage is not a change of this tab's; hydrate IndexedDB
       // blobs and migrate any legacy inline dataUrls in the background.
-      onRehydrateStorage: () => () => {
+      onRehydrateStorage: () => (state) => {
+        if (state) syncedDrafts = partializeComposerDraftStoreState(state).draftsByThreadKey;
         resetChangedSinceWrite();
         void scheduleComposerDraftPostRehydrate();
       },
@@ -5107,15 +5190,98 @@ function createDraftHydrationContext() {
   };
 }
 
+/**
+ * Takes in the drafts another window saved, so this one never adds a picture
+ * to an old copy of a draft, or shows one that has gone out of date. A draft
+ * this window changed and hasn't saved yet stays as it is.
+ */
+export function adoptStoredComposerDrafts(): void {
+  let stored: StorageValue<PersistedComposerDraftStoreState> | null;
+  try {
+    composerDebouncedStorage.flush();
+    const saved = composerRawStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) as string | null;
+    stored = JSON.parse(saved ?? "null");
+  } catch {
+    // Storage is full or can't be read: what is held here stands.
+    return;
+  }
+  if (stored?.version !== COMPOSER_DRAFT_STORAGE_VERSION) return;
+  const saved = normalizeCurrentPersistedComposerDraftStoreState(stored.state).draftsByThreadKey;
+  const state = composerDraftStore.getState();
+  const own = normalizeCurrentPersistedComposerDraftStoreState(
+    partializeComposerDraftStoreState(state),
+  ).draftsByThreadKey;
+  const drafts = { ...state.draftsByThreadKey };
+  const adopted = Object.keys({ ...own, ...saved }).filter(
+    (key) =>
+      !changedSinceWrite.drafts.has(key) && JSON.stringify(own[key]) !== JSON.stringify(saved[key]),
+  );
+  if (adopted.length === 0) return;
+  for (const key of adopted) {
+    const draft = saved[key];
+    const held = drafts[key] ?? createEmptyThreadDraft();
+    const next = draft === undefined ? createEmptyThreadDraft() : toHydratedThreadDraft(draft);
+    // What is open here stays open, so only new files have to load. One that
+    // storage doesn't have yet, or couldn't take, has its only copy here.
+    const attachments = held.attachments.filter(
+      ({ id }) => hasId(next.persistedAttachments, id) || !hasId(held.persistedAttachments, id),
+    );
+    const drawingContexts = held.drawingContexts.flatMap((drawing) => {
+      const saved = next.persistedDrawingContexts.find(({ id }) => id === drawing.id);
+      if (saved === undefined && hasId(held.persistedDrawingContexts, drawing.id)) return [];
+      return [{ ...drawing, ...saved } as DrawingContextDraft];
+    });
+    if (draft === undefined && attachments.length + drawingContexts.length === 0) {
+      delete drafts[key];
+      continue;
+    }
+    drafts[key] = {
+      ...next,
+      attachments: [
+        ...attachments,
+        ...next.attachments.filter(({ id }) => !hasId(attachments, id)),
+      ],
+      nonPersistedAttachmentIds: held.nonPersistedAttachmentIds,
+      hydratingAttachmentIds: next.hydratingAttachmentIds.filter((id) => !hasId(attachments, id)),
+      drawingContexts,
+      nonPersistedDrawingContextIds: held.nonPersistedDrawingContextIds,
+      hydratingDrawingContextIds: next.hydratingDrawingContextIds.filter(
+        (id) => !hasId(drawingContexts, id),
+      ),
+      // Storage never has a terminal's output, only which lines it was: a chip
+      // that covers other lines now has its output in the other window.
+      terminalContexts: next.terminalContexts.map(
+        (context) =>
+          held.terminalContexts.find(
+            ({ id, lineStart, lineEnd }) =>
+              id === context.id && lineStart === context.lineStart && lineEnd === context.lineEnd,
+          ) ?? context,
+      ),
+    };
+  }
+  runInternalHydrationUpdate(() => composerDraftStore.setState({ draftsByThreadKey: drafts }));
+  // Nothing changed here is waiting: the flush above wrote it.
+  syncedDrafts = partializeComposerDraftStoreState(composerDraftStore.getState()).draftsByThreadKey;
+  for (const key of adopted) void hydrateDraftAttachmentsByKey(key);
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  // Sent to every window but the one that saved.
+  window.addEventListener("storage", (event) => {
+    if (event.key === COMPOSER_DRAFT_STORAGE_KEY) adoptStoredComposerDrafts();
+  });
+}
+
 async function hydrateDraftAttachmentsByKey(
   threadKey: string,
   options?: { readonly retryFailed?: boolean },
 ): Promise<void> {
   if (threadKey.length === 0) return;
-  const existing = hydrationInFlightByThreadKey.get(threadKey);
-  if (existing) {
+  // The load under way knows only the files it started with.
+  for (;;) {
+    const existing = hydrationInFlightByThreadKey.get(threadKey);
+    if (!existing) break;
     await existing;
-    if (!options?.retryFailed) return;
   }
 
   const initialDraft = composerDraftStore.getState().draftsByThreadKey[threadKey];

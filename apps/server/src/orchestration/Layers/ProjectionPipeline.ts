@@ -56,6 +56,7 @@ import {
   nextThreadMoveState,
 } from "@threadlines/shared/threadMoveProjection";
 import { withQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import { hasPicture, withoutPicture } from "@threadlines/shared/removedPictures";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionPendingApprovalRepository } from "../../persistence/Services/ProjectionPendingApprovals.ts";
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
@@ -154,10 +155,15 @@ interface ProjectorDefinition {
 interface AttachmentSideEffects {
   readonly deletedThreadIds: Set<string>;
   readonly prunedThreadRelativePaths: Map<string, Set<string>>;
+  readonly removedRelativePaths: Set<string>;
 }
 
 function hasAttachmentSideEffects(sideEffects: AttachmentSideEffects): boolean {
-  return sideEffects.deletedThreadIds.size > 0 || sideEffects.prunedThreadRelativePaths.size > 0;
+  return (
+    sideEffects.deletedThreadIds.size > 0 ||
+    sideEffects.prunedThreadRelativePaths.size > 0 ||
+    sideEffects.removedRelativePaths.size > 0
+  );
 }
 
 const materializeAttachmentsForProjection = Effect.fn("materializeAttachmentsForProjection")(
@@ -406,6 +412,13 @@ const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function*
   yield* Effect.forEach(sideEffects.deletedThreadIds, deleteThreadAttachments, {
     concurrency: 1,
   });
+
+  yield* Effect.forEach(
+    sideEffects.removedRelativePaths,
+    (relativePath) =>
+      fileSystem.remove(path.join(attachmentsRootDir, relativePath), { force: true }),
+    { concurrency: 1, discard: true },
+  );
 
   yield* Effect.forEach(
     sideEffects.prunedThreadRelativePaths.entries(),
@@ -1785,6 +1798,30 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           });
           if (Option.isSome(message) && message.value.notSent !== true) {
             yield* projectionThreadMessageRepository.upsert({ ...message.value, notSent: true });
+          }
+          return;
+        }
+
+        case "thread.message-picture-removed": {
+          const { threadId, messageId, attachmentId } = event.payload;
+          const messages = yield* projectionThreadMessageRepository.listByThreadId({ threadId });
+          const message = messages.find((row) => row.messageId === messageId);
+          if (message === undefined || !hasPicture(message, attachmentId)) {
+            return;
+          }
+          yield* projectionThreadMessageRepository.upsert(withoutPicture(message, attachmentId));
+          const threadRow = yield* projectionThreadRepository.getById({ threadId });
+          const stillNamed = collectThreadAttachmentRelativePaths(threadId, [
+            ...messages.filter((row) => row !== message),
+            ...(Option.isSome(threadRow) ? (threadRow.value.queuedFollowUps ?? []) : []),
+          ]);
+          const removed = collectThreadAttachmentRelativePaths(threadId, [
+            { attachments: message.attachments!.filter(({ id }) => id === attachmentId) },
+          ]);
+          for (const relativePath of removed) {
+            if (!stillNamed.has(relativePath)) {
+              attachmentSideEffects.removedRelativePaths.add(relativePath);
+            }
           }
           return;
         }
@@ -3196,6 +3233,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     const makeAttachmentSideEffects = (): AttachmentSideEffects => ({
       deletedThreadIds: new Set<string>(),
       prunedThreadRelativePaths: new Map<string, Set<string>>(),
+      removedRelativePaths: new Set<string>(),
     });
 
     const flushAttachmentSideEffects = (

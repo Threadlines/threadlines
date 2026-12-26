@@ -188,13 +188,16 @@ export function createDebouncedJSONStorage<S>(
         sharedKeys.add(name);
       }
       const stored = sharedKeys.has(name) ? readStored(name) : null;
-      resolvedStorage.setItem(name, JSON.stringify(merge.mergeWithStored(value, stored)));
+      const merged = JSON.stringify(merge.mergeWithStored(value, stored));
+      // Before the value: another tab hears of the value and may write at once,
+      // and has to see by then that it must merge.
       const stamp = `${tabWriterId}:${++writes}`;
       try {
         resolvedStorage.setItem(stampKey(name), stamp);
       } catch {
         // The stamp is small; if even it can't be written, the next write merges.
       }
+      resolvedStorage.setItem(name, merged);
       knownStamps.set(name, stamp);
       merge.onWritten();
     },
