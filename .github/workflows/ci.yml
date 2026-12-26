@@ -478,17 +478,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, browsers, native, packages, server, providers, git, builds, index, cleanup]
+        suite: [desktop, browsers, native, packages, server-git, providers-cleanup, builds, index]
         include:
           - { suite: desktop, scope: desktop }
           - { suite: browsers, scope: desktop }
           - { suite: native, scope: desktop }
-          - { suite: server, scope: server }
-          - { suite: providers, scope: server }
-          - { suite: git, scope: server }
+          - { suite: server-git, scope: server }
+          - { suite: providers-cleanup, scope: server }
           - { suite: builds, scope: server }
           - { suite: index, scope: server }
-          - { suite: cleanup, scope: server }
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
