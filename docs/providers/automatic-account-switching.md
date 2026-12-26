@@ -108,8 +108,8 @@ independent.
 If background work is still running when the limit stops the turn, the switch waits for it,
 because changing accounts would end that work. The thread switches when the work ends. It stays
 where it is if you press Stop, close the notice, move or archive the thread, or turn **Continue
-at reset** on or off before then, or if the limit resets first. With **Continue at reset** off,
-a request from another thread fails right away instead of waiting for that work.
+at reset** on or off before then, or if the reset time in the notice comes first. With **Continue
+at reset** off, a request from another thread fails right away instead of waiting for that work.
 
 With **Continue at reset** on, a switch between accounts that fails before sending can still
 wait for the original reset. A move to another provider that fails while starting shows the
