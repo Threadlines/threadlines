@@ -341,7 +341,7 @@ export function FleetDesktopRow({
                         : blockers
                     : forcing
                       ? continueAfterRestart
-                        ? `${label} will install ${offer.version} and briefly disconnect while busy with ${status.blockers.join(", ")}.${failedMoves.length ? " The threads that did not move will stay here." : ""} Continue after a restart is on, so turns you started will pick back up after reconnect. Terminals, background tasks, side turns, unsent question drafts, turns waiting on approval or a question, and running scheduled tasks will stop.`
+                        ? `${label} will install ${offer.version} and briefly disconnect while busy with ${status.blockers.join(", ")}.${failedMoves.length ? " The threads that did not move will stay here." : ""} Continue after a restart is on, so scheduled tasks and turns you started will pick back up after reconnect. Terminals, background tasks, side turns, unsent question drafts, and turns waiting on approval or a question will stop.`
                         : `${label} will install ${offer.version} and briefly disconnect while busy with ${status.blockers.join(", ")}.${failedMoves.length ? " The threads that did not move will stay here." : ""} Continue after a restart is off on ${label}, so active threads, terminals, background tasks, side turns, and unsent question drafts will stop.`
                       : `${label} will install ${offer.version} and briefly disconnect.${failedMoves.length ? " The threads that did not move will stay here." : ""} Restarting closes its terminals. Threadlines will check for active work again first.`
                   : `${label} will keep running. You decide when to restart Threadlines.`}

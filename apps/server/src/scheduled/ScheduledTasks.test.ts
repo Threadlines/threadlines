@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -1150,6 +1151,221 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
         assert.equal((yield* computer.runs(done.id))[0]?.status, "finished");
       }),
   );
+
+  it.effect("a run for a thread whose cut turn isn't dealt with yet launches after that", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      yield* setClock("2026-10-20T08:00:00.000Z");
+      const before = yield* computer.boot();
+      const opener = yield* before.create(draft({ name: "Opener", cadence: { kind: "manual" } }));
+      const opened = yield* before.runNow({ id: opener.id });
+      const target = scheduledRunThreadId(opener.id, opened.slotUtc);
+      yield* eventually(
+        computer.thread(target).pipe(Effect.map((thread) => thread !== undefined)),
+        "the thread exists",
+      );
+      const follow = yield* before.create(
+        draft({
+          name: "Follow-up",
+          cadence: { kind: "manual" },
+          target: { kind: "thread", threadId: target },
+        }),
+      );
+      const status = computer.runs(follow.id).pipe(Effect.map((rows) => rows[0]?.status));
+      const queued = computer
+        .thread(target)
+        .pipe(Effect.map((thread) => (thread?.queuedFollowUps ?? []).map((q) => q.messageId)));
+
+      let waiting = true;
+      yield* before.waitForThreads((threadId) => waiting && threadId === target);
+      const run = yield* before.runNow({ id: follow.id });
+      yield* wallClockSleep(50);
+      assert.equal(yield* status, "launching");
+
+      // Nor is it lost when the server stops again before that.
+      const after = yield* computer.boot();
+      yield* after.waitForThreads((threadId) => waiting && threadId === target);
+      yield* after.tick;
+      yield* wallClockSleep(50);
+      assert.equal(yield* status, "launching");
+      assert.deepEqual(yield* queued, []);
+
+      waiting = false;
+      yield* after.tick;
+      yield* eventually(status.pipe(Effect.map((now) => now === "queued")), "the run was sent");
+      assert.deepEqual(yield* queued, [scheduledRunMessageId(follow.id, run.slotUtc)]);
+    }),
+  );
+
+  for (const { left, launching, continues, overtaken, unwritable } of [
+    { left: "started", launching: false, continues: true },
+    { left: "still marked launching", launching: true, continues: true },
+    { left: "started, when nothing continues it", launching: false, continues: false },
+    {
+      left: "started, when the user wrote first",
+      launching: false,
+      continues: true,
+      overtaken: true,
+    },
+    {
+      left: "started, when that can't be stored at first",
+      launching: false,
+      continues: true,
+      unwritable: true,
+    },
+  ]) {
+    it.effect(`after a restart, a run goes on with the turn that continues it, left ${left}`, () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock("2026-10-20T08:00:00.000Z");
+        const before = yield* computer.boot(
+          launching
+            ? {
+                bootstrap: {
+                  startChild: (input) =>
+                    computer.bootstrap.startChild(input).pipe(Effect.andThen(Effect.interrupt)),
+                },
+              }
+            : {},
+        );
+        const task = yield* before.create(draft({ cadence: { kind: "manual" } }));
+        const run = yield* before.runNow({ id: task.id });
+        const threadId = scheduledRunThreadId(task.id, run.slotUtc);
+        const messageId = scheduledRunMessageId(task.id, run.slotUtc);
+        yield* eventually(
+          computer
+            .thread(threadId)
+            .pipe(
+              Effect.map((detail) => detail?.messages.some((m) => m.id === messageId) === true),
+            ),
+          "the run's message was delivered",
+        );
+        if (!launching) {
+          yield* eventually(
+            computer.runs(task.id).pipe(Effect.map((rows) => rows[0]?.status === "started")),
+            "the run started",
+          );
+        }
+        const cutTurn = TurnId.make("cut-turn");
+        yield* computer.turnRuns(threadId, cutTurn);
+        yield* computer.repo.recordRunFinish({
+          taskId: task.id,
+          slotUtc: run.slotUtc,
+          turnId: cutTurn,
+          nothingToReport: true,
+          summary: null,
+          now: AT,
+        });
+        yield* computer.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cut-session-interrupted"),
+          threadId,
+          session: {
+            threadId,
+            status: "interrupted",
+            providerName: "codex",
+            providerInstanceId: CODEX,
+            runtimeMode: "auto",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: AT,
+          },
+          createdAt: AT,
+        });
+
+        const after = yield* computer.boot();
+        assert.isNull(
+          yield* after.holdCutRun({ threadId, messageIds: [MessageId.make("another-turn")] }),
+        );
+        assert.equal(yield* after.holdCutRun({ threadId, messageIds: [messageId] }), task.id);
+        yield* after.tick;
+        assert.equal(
+          (yield* computer.runs(task.id))[0]?.status,
+          launching ? "launching" : "started",
+        );
+        const continuedWith = continues ? MessageId.make("restart-continue") : null;
+        yield* computer.engine.dispatch({
+          type: "thread.restart.continue",
+          commandId: CommandId.make("restart-continue"),
+          threadId,
+          turnId: cutTurn,
+          turnMessageId: messageId,
+          scheduledTaskId: task.id,
+          participantId: null,
+          waitingOnUser: false,
+          continueAfterRestart: continues,
+          messageId: MessageId.make("restart-continue"),
+          activityId: EventId.make("restart-note"),
+          createdAt: AT,
+        });
+        if (overtaken && continuedWith !== null) {
+          yield* computer.engine.dispatch({
+            type: "thread.continue-at-reset.skip",
+            commandId: CommandId.make("restart-continue-overtaken"),
+            threadId,
+            messageId: continuedWith,
+            createdAt: AT,
+          });
+        }
+        if (unwritable) {
+          yield* computer.sql`
+            CREATE TRIGGER refuse_continue BEFORE UPDATE OF message_id ON scheduled_runs
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END
+          `;
+        }
+        yield* after.cutRunDealtWith({ threadId, turnId: cutTurn, continuedWith });
+        yield* after.tick;
+        if (unwritable) {
+          // Its cut turn doesn't end it meanwhile.
+          assert.equal((yield* computer.runs(task.id))[0]?.status, "started");
+          yield* computer.sql`DROP TRIGGER refuse_continue`;
+          yield* after.tick;
+        }
+        const settled = (yield* computer.runs(task.id))[0];
+        if (continuedWith === null || overtaken) {
+          assert.equal(settled?.status, "interrupted");
+          assert.equal(settled?.reason, "A restart cut its turn off.");
+          return;
+        }
+        assert.equal(settled?.status, "started");
+        // What the turn that was cut off said doesn't speak for this one.
+        assert.isFalse(yield* after.nothingToReport(threadId, continuedWith));
+        // A sweep that read the run before that can't end it with the cut turn.
+        assert.isFalse(
+          yield* computer.repo.updateRun({
+            taskId: task.id,
+            slotUtc: run.slotUtc,
+            from: ["started"],
+            fromMessageId: messageId,
+            status: "interrupted",
+            now: AT,
+          }),
+        );
+
+        // The continued turn can finish the run, and its end files it away.
+        const turnId = TurnId.make("continued-turn");
+        yield* computer.turnRuns(threadId, turnId);
+        assert.equal(
+          yield* after.recordFinish({ threadId, turnId, nothingToReport: true, summary: null }),
+          "recorded",
+        );
+        yield* computer.turnCompletes(threadId, turnId);
+        yield* after.onTurnEnd({
+          threadId,
+          turnId,
+          outcome: "completed",
+          error: undefined,
+          pendingMessageId: continuedWith,
+        });
+        assert.equal((yield* computer.runs(task.id))[0]?.status, "nothing_to_report");
+        assert.equal((yield* computer.thread(threadId))?.doneOverride?.state, "done");
+        const started = (yield* computer.events).filter(
+          (event) => event.type === "thread.turn-start-requested",
+        );
+        assert.equal(started.length, 2);
+      }),
+    );
+  }
 
   it.effect("after a restart, a run that ended unseen never makes the overdue slot skip", () =>
     Effect.gen(function* () {

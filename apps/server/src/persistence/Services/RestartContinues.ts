@@ -11,6 +11,7 @@ import {
   MessageId,
   NonNegativeInt,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   ThreadParticipantId,
   TurnId,
@@ -32,6 +33,10 @@ export const RestartContinueRecord = Schema.Struct({
   waitingOnUser: Schema.Boolean,
   chainEpoch: Schema.optional(NonNegativeInt),
   stoppedWork: Schema.optional(Schema.Array(Schema.String)),
+  /** The turn is a run of this scheduled task. */
+  scheduledTaskId: Schema.optional(ScheduledTaskId),
+  /** See ThreadRestartContinueCommand. */
+  sendTaskAgain: Schema.optional(Schema.Literal(true)),
   source: Schema.optional(Schema.Struct({ instanceId: ProviderInstanceId, messageId: MessageId })),
   /** Messages already waiting in the thread's queue at the cut. */
   queuedMessageIds: Schema.Array(MessageId),

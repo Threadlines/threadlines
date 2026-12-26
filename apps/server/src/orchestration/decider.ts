@@ -251,10 +251,13 @@ import {
   latestTurnStartFor,
   restartContinueMessage,
   restartContinueVerdict,
+  restartedMessage,
+  restartedTaskMessage,
   triggerHere,
   turnStartingMessage,
   userAskedForTurn,
 } from "./continueTurns.ts";
+import { turnMessageOrigin } from "./turnOrigin.ts";
 import {
   SETTINGS_CHANGE_CANCELLED,
   type SettingsChangeDecision,
@@ -1001,23 +1004,32 @@ function withLastErrorState(
   prior: OrchestrationSession | null | undefined,
   at: string,
   usageLimit?: OrchestrationSessionUsageLimit,
+  /** The message still on its way to its agent, for an update of that same start. */
+  starting?: MessageId,
 ): OrchestrationSession {
-  const stopped = carriedStopRequest(next, prior);
+  const stopped = carriedStopRequest(next, prior, starting);
   const withStop = (session: OrchestrationSession): OrchestrationSession =>
     stopped === null ? session : { ...session, stopRequestedTurnId: stopped };
   return withStop(withLastErrorStamps(next, prior, at, usageLimit));
 }
 
 /**
- * The stopped turn a session update keeps: until a turn starts (the session
- * is starting, or running another turn than the one stopped).
+ * The stopped turn a session update keeps: until another turn starts (the
+ * session starts for it, or runs another turn than the one stopped). One
+ * stopped on its way stays so while its agent gets ready, and then under the
+ * name its turn gets.
  */
 function carriedStopRequest(
   next: OrchestrationSession,
   prior: OrchestrationSession | null | undefined,
+  starting?: MessageId,
 ) {
   const stopped = prior?.stopRequestedTurnId ?? null;
-  if (stopped === null || next.status === "starting") return null;
+  if (stopped === null) return null;
+  if (starting !== undefined && stopped === startingTurnId(starting)) {
+    return next.activeTurnId ?? stopped;
+  }
+  if (next.status === "starting") return null;
   return next.activeTurnId !== null && next.activeTurnId !== stopped ? null : stopped;
 }
 
@@ -1112,22 +1124,21 @@ function isUserTurnStart(
 }
 
 /**
- * The continue message (a usage limit reset's or a restart's) still on its
- * way to `agentId`: the session's latest start, while its turn starts or has
- * just begun. Null when there is none, or the message is addressed to another
- * agent.
+ * The message still on its way to `agentId`: the session's latest start,
+ * while its turn starts or has just begun. Undefined when there is none, or
+ * the message is addressed to another agent.
  */
-function continueStillStarting(
+function messageStillStarting(
   thread: OrchestrationThread,
   agentId: ThreadParticipantId | null,
-): MessageId | null {
+): OrchestrationMessage | undefined {
   const session = thread.session;
   if (
     session === null ||
     (session.status !== "starting" && session.status !== "running") ||
     sessionSlotParticipantId(session) !== agentId
   ) {
-    return null;
+    return undefined;
   }
   // A request from another thread is written when it joins the queue: it started nothing yet.
   const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
@@ -1135,9 +1146,16 @@ function continueStillStarting(
     { ...thread, messages: thread.messages.filter((message) => !queued.has(message.id)) },
     session,
   );
-  return started !== undefined && isAutomaticContinue(started) && started.notSent !== true
-    ? started.id
-    : null;
+  return started?.notSent === true ? undefined : started;
+}
+
+/** The continue message (a usage limit reset's or a restart's) still on its way to `agentId`. */
+function continueStillStarting(
+  thread: OrchestrationThread,
+  agentId: ThreadParticipantId | null,
+): MessageId | null {
+  const started = messageStillStarting(thread, agentId);
+  return started !== undefined && isAutomaticContinue(started) ? started.id : null;
 }
 
 /** The pick this message left for a backup on another provider, if it moved the chat to one. */
@@ -1214,9 +1232,10 @@ function withReleasedSwitch(
  * account, or it is a turn a restart cut off that Threadlines continued).
  * With the setting on, also a turn answering its parent's request on this
  * computer, whose request then waits for the continue, and a report turn in
- * a thread no parent waits on. A turn a scheduled run, a linked computer, an
- * outside agent or a room agent started waits for the user: continuing it
- * would not finish the run or answer the request.
+ * a thread no parent waits on. A turn a scheduled run (also one a restart
+ * continued), a linked computer, an outside agent or a room agent started
+ * waits for the user: continuing it would not finish the run or answer the
+ * request.
  * Never for a turn the user asked to stop.
  *
  * An account with room is tried first (`accountSwitch`): at once, or after the
@@ -1271,7 +1290,17 @@ function withArmedContinueAtReset(
     (originalTrigger === "accountSwitch" &&
       original?.agentModels?.primary?.resetAfterSwitch !== undefined);
   // Implement and a card's answer come from a user's device but have no composer stamp.
-  const fromUser = !continuing && (userAskedForTurn(startedBy) || startedBy.sentFrom !== undefined);
+  // Nothing marks a scheduled run's message, and a restart continues no other without a mark.
+  const pickedUp = restartedMessage(thread, startedBy);
+  const continuesRun =
+    pickedUp !== undefined &&
+    pickedUp !== startedBy &&
+    triggerHere(pickedUp) === undefined &&
+    turnMessageOrigin({ message: pickedUp }) === "automatic";
+  const fromUser =
+    !continuing &&
+    !continuesRun &&
+    (userAskedForTurn(startedBy) || startedBy.sentFrom !== undefined);
   // Read past messages still queued: an agent's is written when it queues.
   const ran = failedTurnMessage({ ...thread, session }) ?? startedBy;
   const forAnotherThread =
@@ -2072,15 +2101,19 @@ export function turnBeingStopped(thread: OrchestrationThread): TurnId | undefine
 
 /**
  * The turn a Stop is recorded for (OrchestrationSession.stopRequestedTurnId).
- * A continue still on its way has none yet and is named by its message, so a
- * restart right after can't bring it back.
+ * A continue or a scheduled run still on its way has none yet and is named by
+ * its message, so a restart right after can't bring it back.
  */
 function turnToKeepStopped(thread: OrchestrationThread): TurnId | undefined {
   const starting =
     thread.session !== null && thread.session.activeTurnId === null
-      ? continueStillStarting(thread, sessionSlotParticipantId(thread.session))
-      : null;
-  return starting !== null ? startingTurnId(starting) : turnBeingStopped(thread);
+      ? messageStillStarting(thread, sessionSlotParticipantId(thread.session))
+      : undefined;
+  // Nothing marks a scheduled run's message.
+  return starting !== undefined &&
+    (isAutomaticContinue(starting) || turnMessageOrigin({ message: starting }) === "automatic")
+    ? startingTurnId(starting.id)
+    : turnBeingStopped(thread);
 }
 
 /**
@@ -7509,6 +7542,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               command.usageLimit !== undefined
                 ? usageLimitAsOf(command.usageLimit, command.createdAt)
                 : undefined,
+              thread.session?.activeTurnId === null
+                ? messageStillStarting(thread, sessionSlotParticipantId(thread.session))?.id
+                : undefined,
             ),
             thread.session,
             command.continueAfterUsageLimits === true,
@@ -8150,6 +8186,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command.participantId === null &&
           thread.goal?.status !== "usageLimited" &&
           requestsRestartCutOff(readModel, thread, cut) !== null,
+        scheduledRun: command.scheduledTaskId !== undefined,
         ...(command.chainEpoch !== undefined ? { chainEpoch: command.chainEpoch } : {}),
         participantId: command.participantId,
         waitingOnUser: command.waitingOnUser,
@@ -8194,6 +8231,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       );
       const restartCeilingRefusal = requestCeilingRefusal(restartAccess.requestCeiling, thread);
       if (restartCeilingRefusal !== null) return interrupted(restartCeilingRefusal);
+      // Nobody else would send it again.
+      const unsentTask =
+        command.sendTaskAgain === true
+          ? thread.messages.find((message) => message.id === command.turnMessageId)
+          : undefined;
       return yield* decideCommandSequence({
         commands: [
           {
@@ -8203,10 +8245,22 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             message: {
               messageId: command.messageId,
               role: "user",
-              text: restartContinueMessage(command.stoppedWork),
+              text:
+                unsentTask === undefined
+                  ? restartContinueMessage(command.stoppedWork)
+                  : triggerHere(unsentTask) === "serverRestart"
+                    ? unsentTask.text
+                    : restartedTaskMessage(unsentTask.text),
               attachments: [],
             },
             continuesTurn: cut,
+            // On the task's own model, which the thread's can differ from.
+            ...(command.scheduledTaskId !== undefined
+              ? {
+                  scheduledTaskId: command.scheduledTaskId,
+                  modelSelection: sentAgentModel(thread, verdict.participantId),
+                }
+              : {}),
             ...(verdict.participantId !== null ? { participantId: verdict.participantId } : {}),
             runtimeMode: thread.runtimeMode,
             interactionMode: thread.interactionMode,

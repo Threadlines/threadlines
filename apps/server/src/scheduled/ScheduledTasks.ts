@@ -16,7 +16,9 @@
  *   resumes the launch at startup and never makes a second thread or message.
  * - A run ends with the turn its own message started (ScheduledRunTurnEnds),
  *   or, when that is missed (a session that never started, a restart), with
- *   what the thread's turns say when a sweep looks.
+ *   what the thread's turns say when a sweep looks. One whose turn a restart
+ *   cut off waits (holdCutRun), then goes on with the message that continues
+ *   it, or ends as interrupted.
  * - `scheduled_run_finish` (the run's agent) records whether there was
  *   anything to report; the run's end applies it, and wraps a new thread
  *   that had nothing to report.
@@ -347,6 +349,32 @@ export interface ScheduledTasksShape {
    */
   readonly nothingToReport: (threadId: ThreadId, messageId: MessageId) => Effect.Effect<boolean>;
   readonly onTurnEnd: ScheduledRunTurnEndsShape["onTurnEnd"];
+  /**
+   * Which threads still have a turn a restart cut off to be continued or
+   * noted. A run for one of them launches on a later pass: sent now, it would
+   * take that turn's place.
+   */
+  readonly waitForThreads: (waiting: (threadId: ThreadId) => boolean) => Effect.Effect<void>;
+  /**
+   * A restart cut off the turn one of `messageIds` started. The run it
+   * belongs to is left as it is until `cutRunDealtWith`. Called before
+   * `start`, whose first pass would end it. Its task, or null for a turn that
+   * is no run's.
+   */
+  readonly holdCutRun: (input: {
+    readonly threadId: ThreadId;
+    readonly messageIds: ReadonlyArray<MessageId>;
+  }) => Effect.Effect<ScheduledTaskId | null>;
+  /**
+   * The held run goes on with the turn `continuedWith` starts, or (null) ends
+   * as interrupted. `turnId` is the turn that was cut off, null when its
+   * agent hadn't taken it yet.
+   */
+  readonly cutRunDealtWith: (input: {
+    readonly threadId: ThreadId;
+    readonly turnId: TurnId | null;
+    readonly continuedWith: MessageId | null;
+  }) => Effect.Effect<void>;
   // Event tasks ---------------------------------
   /** An event task's addresses: through the relay (once it gave one), and on this computer. */
   readonly webhookAddress: (
@@ -670,6 +698,20 @@ const make = Effect.gen(function* () {
 
   /** Launches running in this process, so a tick never starts a second one. */
   const launching = new Set<string>();
+  /**
+   * Runs whose turn a restart cut off: nothing settles or launches them
+   * (holdCutRun). `continuedWith` is the message each goes on with, once known.
+   */
+  const cutRuns = new Map<
+    string,
+    { readonly run: ScheduledRunRow; readonly continuedWith: MessageId | null }
+  >();
+  /** Threads a run isn't sent into yet (waitForThreads). */
+  let threadWaits: (threadId: ThreadId) => boolean = () => false;
+  const waitForThreads: ScheduledTasksShape["waitForThreads"] = (waiting) =>
+    Effect.sync(() => {
+      threadWaits = waiting;
+    });
   /** Slots we already emitted a pre-warm hint for, mapped to their UTC slot timestamp. */
   const warmedSlots = new Map<string, number>();
   /** Threads with a run still working: the domain events worth reading. */
@@ -1875,6 +1917,7 @@ const make = Effect.gen(function* () {
       const alreadySent =
         (thread.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId) ||
         (yield* hasThreadMessage(threadId, messageId));
+      if (!alreadySent && threadWaits(threadId)) return;
       if (!alreadySent) {
         const liveProviders = yield* providers.getProviders;
         const launchProvider = liveProviders.find(
@@ -2099,6 +2142,8 @@ const make = Effect.gen(function* () {
           taskId: run.taskId,
           slotUtc: run.slotUtc,
           from: WORKING_RUN_STATUSES,
+          // Read before a restart's continue took it over: that turn ends it.
+          fromMessageId: run.messageId,
           status,
           reason: status === "failed" ? yield* failedRunReason(run, end.reason) : end.reason,
           ...(end.turnId !== null ? { turnId: end.turnId } : {}),
@@ -2224,8 +2269,39 @@ const make = Effect.gen(function* () {
       if (end !== null) yield* endRun(run, end);
     });
 
+  /**
+   * A held run goes on with the turn `continuedWith` starts, without what the
+   * turn that was cut off reported. Held until that is stored, or it would end
+   * with that turn: the next pass tries again.
+   */
+  const followContinue = (run: ScheduledRunRow, continuedWith: MessageId) =>
+    Effect.gen(function* () {
+      yield* repo.updateRun({
+        taskId: run.taskId,
+        slotUtc: run.slotUtc,
+        from: WORKING_RUN_STATUSES,
+        fromMessageId: run.messageId,
+        // One still marked launching had its message delivered, so it is
+        // never launched again.
+        status: "started",
+        messageId: continuedWith,
+        finish: null,
+        now: yield* nowIso,
+      });
+      cutRuns.delete(runKey(run));
+      if (run.status === "launching" && run.threadId !== null) {
+        yield* subjectThreadStarted(run, run.threadId);
+      }
+      yield* changedRuns;
+    });
+
   const settleRun = (run: ScheduledRunRow, now: number) =>
     Effect.gen(function* () {
+      const cut = cutRuns.get(runKey(run));
+      if (cut !== undefined) {
+        if (cut.continuedWith !== null) yield* followContinue(cut.run, cut.continuedWith);
+        return;
+      }
       if (run.status === "launching") return yield* settleDeliveredLaunch(run);
       if (run.status !== "queued" && run.status !== "started") return;
       if (run.threadId === null || run.messageId === null) return;
@@ -2263,8 +2339,8 @@ const make = Effect.gen(function* () {
           reason: "Its thread was archived before it ran.",
         });
       }
-      const sent = yield* hasThreadMessage(thread.id, messageId);
-      if (!sent) {
+      const message = yield* snapshots.getThreadMessage({ threadId: thread.id, messageId });
+      if (Option.isNone(message)) {
         if (run.status === "queued") {
           // Delivered, then neither waiting nor sent: its agent left the
           // room (which takes back what waited for it, and stops the task
@@ -2280,6 +2356,15 @@ const make = Effect.gen(function* () {
           });
         }
         return;
+      }
+      // The user wrote before the message that continues it was sent, and
+      // theirs went instead.
+      if (message.value.trigger === "serverRestart" && message.value.notSent === true) {
+        return yield* endRun(run, {
+          turnId: null,
+          outcome: "interrupted",
+          reason: "A restart cut its turn off.",
+        });
       }
       if (run.status === "queued") {
         yield* repo.updateRun({
@@ -2338,6 +2423,56 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
 
+  const holdCutRun: ScheduledTasksShape["holdCutRun"] = ({ threadId, messageIds }) =>
+    repo.listRunsByThread(threadId).pipe(
+      Effect.retry({ times: 5, schedule: Schedule.spaced("1 second") }),
+      Effect.map((runs) => {
+        const run = runs.find(
+          (entry) =>
+            isWorkingRun(entry) && entry.messageId !== null && messageIds.includes(entry.messageId),
+        );
+        if (run === undefined) return null;
+        cutRuns.set(runKey(run), { run, continuedWith: null });
+        return run.taskId;
+      }),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("scheduled tasks could not read a run a restart cut off", {
+          threadId,
+          cause: Cause.pretty(cause),
+        }).pipe(Effect.as(null)),
+      ),
+    );
+
+  const cutRunDealtWith: ScheduledTasksShape["cutRunDealtWith"] = (input) =>
+    Effect.gen(function* () {
+      for (const [key, { run }] of cutRuns) {
+        if (run.threadId !== input.threadId) continue;
+        if (input.continuedWith === null) {
+          cutRuns.delete(key);
+          yield* endRun(run, {
+            turnId: input.turnId,
+            outcome: "interrupted",
+            reason:
+              input.turnId === null
+                ? "A restart cut it off before its turn started."
+                : "A restart cut its turn off.",
+          });
+          continue;
+        }
+        cutRuns.set(key, { run, continuedWith: input.continuedWith });
+        yield* followContinue(run, input.continuedWith);
+        // Its turn may have ended already.
+        yield* settleThreadRuns(input.threadId);
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("scheduled tasks could not go on with a run a restart cut off", {
+          threadId: input.threadId,
+          cause: Cause.pretty(cause),
+        }),
+      ),
+    );
+
   const recordFinish: ScheduledTasksShape["recordFinish"] = (input) =>
     Effect.gen(function* () {
       const runs = yield* repo.listRunsByThread(input.threadId);
@@ -2375,7 +2510,8 @@ const make = Effect.gen(function* () {
   const resumeLaunches = Effect.gen(function* () {
     const working = yield* repo.listWorkingRuns.pipe(Effect.orElseSucceed(() => []));
     const stalled = working.filter(
-      (run) => run.status === "launching" && !launching.has(runKey(run)),
+      (run) =>
+        run.status === "launching" && !launching.has(runKey(run)) && !cutRuns.has(runKey(run)),
     );
     if (stalled.length === 0) return;
     const awake = stalled.every((run) => run.trigger === "manual")
@@ -2793,6 +2929,9 @@ const make = Effect.gen(function* () {
     recordFinish,
     nothingToReport,
     onTurnEnd,
+    waitForThreads,
+    holdCutRun,
+    cutRunDealtWith,
     webhookAddress,
     rotateWebhookAddress,
     setWebhookSigningSecret,

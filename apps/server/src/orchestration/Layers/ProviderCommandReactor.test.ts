@@ -113,7 +113,11 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
-import { ScheduledTasks, type ScheduledWarmUpHint } from "../../scheduled/ScheduledTasks.ts";
+import {
+  ScheduledTasks,
+  type ScheduledTasksShape,
+  type ScheduledWarmUpHint,
+} from "../../scheduled/ScheduledTasks.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
@@ -289,6 +293,9 @@ describe("ProviderCommandReactor", () => {
     /** Optional scheduled-task warm-up hints stream consumed on reactor start. */
     readonly scheduledWarmUpHints?: Stream.Stream<ScheduledWarmUpHint>;
     readonly scheduledNothingToReport?: () => boolean;
+    /** Scheduled tasks' word on the runs a restart cut off. */
+    readonly scheduledRuns?: Pick<ScheduledTasksShape, "holdCutRun" | "cutRunDealtWith"> &
+      Partial<Pick<ScheduledTasksShape, "waitForThreads">>;
     /** Outside agents' live grants (their queued messages, their answers). */
     readonly outsideConnections?: OutsideAgentConnectionsShape;
     /** Scheduled tasks' answers for agents. */
@@ -883,13 +890,15 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(
         Layer.mergeAll(
-          input?.scheduledWarmUpHints || input?.scheduledNothingToReport
+          input?.scheduledWarmUpHints || input?.scheduledNothingToReport || input?.scheduledRuns
             ? Layer.mock(ScheduledTasks)({
                 changes: Stream.empty,
                 waitingThreadIds: Effect.succeed(new Set<ThreadId>()),
                 upcomingWarmUps: input.scheduledWarmUpHints ?? Stream.empty,
                 nothingToReport: () =>
                   Effect.sync(() => input.scheduledNothingToReport?.() ?? false),
+                waitForThreads: () => Effect.void,
+                ...input.scheduledRuns,
               })
             : Layer.empty,
           input?.getProviders
@@ -13587,9 +13596,17 @@ describe("ProviderCommandReactor", () => {
     beforeContinue,
     restartClock,
     beforeThreadRead,
+    failThreadRead,
     switchedFrom,
+    scheduledRun,
   }: {
     settingOn: boolean;
+    /** The turn is a scheduled task's run, and how far its agent had got with it. */
+    scheduledRun?: {
+      readonly agent: "not started" | "named the turn" | "worked";
+      readonly tasks: Pick<ScheduledTasksShape, "holdCutRun" | "cutRunDealtWith"> &
+        Partial<Pick<ScheduledTasksShape, "waitForThreads">>;
+    };
     /** The account whose limit moved the chat to the turn that is cut. */
     switchedFrom?: ModelSelection | undefined;
     waitingOnApproval?: boolean;
@@ -13609,6 +13626,7 @@ describe("ProviderCommandReactor", () => {
     beforeContinue?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
     restartClock?: Clock.Clock;
     beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
+    failThreadRead?: (threadId: ThreadId) => boolean;
   }) {
     const now = new Date().toISOString();
     const threadId = ThreadId.make("thread-cut-by-restart");
@@ -13624,6 +13642,8 @@ describe("ProviderCommandReactor", () => {
       ...(beforeContinue ? { beforeContinue } : {}),
       ...(restartClock ? { restartClock } : {}),
       ...(beforeThreadRead ? { beforeThreadRead } : {}),
+      ...(failThreadRead ? { failThreadRead } : {}),
+      ...(scheduledRun ? { scheduledRuns: scheduledRun.tasks } : {}),
       beforeStart: (engine, sql) =>
         Effect.gen(function* () {
           yield* engine.dispatch({
@@ -13658,7 +13678,9 @@ describe("ProviderCommandReactor", () => {
               text: "Refactor the parser.",
               attachments: [],
             },
-            composer: "typed",
+            ...(scheduledRun
+              ? { scheduledTaskId: ScheduledTaskId.make("task-cut") }
+              : { composer: "typed" as const }),
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             runtimeMode: "approval-required",
             createdAt: now,
@@ -13692,12 +13714,16 @@ describe("ProviderCommandReactor", () => {
               ? { trigger: "usageLimitReset" as const, modelSelection: selection }
               : {}),
           });
+          if (scheduledRun?.agent === "not started") return;
           yield* engine.dispatch({
             type: "thread.session.set",
             commandId: CommandId.make("cmd-session-set-cut"),
             threadId,
             // The process stops before the reactor names the message: the
             // turn is judged by the start still pending (round 4, finding 7).
+            ...(scheduledRun
+              ? { turnStartedBy: { messageId: asMessageId("user-message-cut"), turnId } }
+              : {}),
             session: {
               threadId,
               status: "running",
@@ -13725,6 +13751,23 @@ describe("ProviderCommandReactor", () => {
             },
             createdAt: now,
           });
+          if (scheduledRun?.agent === "worked") {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-tool-cut"),
+              threadId,
+              activity: {
+                id: EventId.make("tool-cut"),
+                kind: "tool.completed",
+                tone: "tool",
+                summary: "Read file",
+                payload: {},
+                turnId,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
+          }
           if (choice) {
             yield* engine.dispatch({
               type: "thread.activity.append",
@@ -13966,6 +14009,227 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
+  // Nobody is there to send a scheduled run's message again.
+  const taskAgain =
+    /^Threadlines restarted while this scheduled task was starting.*Refactor the parser\.$/s;
+  it.each([
+    { agent: "worked", settingOn: true, sent: /^Threadlines.*Continue/ },
+    // Pi and ACP agents name a turn before they have its message.
+    { agent: "named the turn", settingOn: true, sent: taskAgain },
+    { agent: "not started", settingOn: true, sent: taskAgain },
+    { agent: "worked", settingOn: false, sent: null },
+  ] as const)(
+    "continues a scheduled run a restart cut off: agent $agent, setting $settingOn",
+    async ({ agent, settingOn, sent }) => {
+      const taskId = ScheduledTaskId.make("task-cut");
+      let held = 0;
+      let waits = (_threadId: ThreadId) => false;
+      let waitedAtFirst = false;
+      const dealtWith: Array<Parameters<ScheduledTasksShape["cutRunDealtWith"]>[0]> = [];
+      const { harness, threadId, turnId } = await restartHarness({
+        settingOn,
+        beforeContinue: () =>
+          Effect.sync(() => {
+            waitedAtFirst = waits(ThreadId.make("thread-cut-by-restart"));
+          }),
+        scheduledRun: {
+          agent,
+          tasks: {
+            holdCutRun: ({ messageIds }) =>
+              Effect.sync(() => {
+                held += 1;
+                return messageIds.includes(asMessageId("user-message-cut")) ? taskId : null;
+              }),
+            cutRunDealtWith: (outcome) => Effect.sync(() => void dealtWith.push(outcome)),
+            waitForThreads: (waiting) =>
+              Effect.sync(() => {
+                waits = waiting;
+              }),
+          },
+        },
+      });
+      // Another task due in the thread waits until its cut turn is dealt with.
+      expect(waitedAtFirst).toBe(true);
+      await waitFor(() => !waits(threadId));
+      const thread = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      if (sent === null) {
+        await waitFor(
+          async () =>
+            (await thread())?.activities.some(
+              ({ kind }) => kind === "provider.session.restart-interrupted",
+            ) === true,
+        );
+        await harness.drain();
+        // The scheduler ends it at once, so it can't hold back the task's next run.
+        expect(held).toBe(0);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        return;
+      }
+      await waitFor(() => dealtWith.length === 1);
+      await harness.drain();
+      const last = (await thread())?.messages.at(-1);
+      expect(dealtWith).toEqual([
+        { threadId, turnId: agent === "not started" ? null : turnId, continuedWith: last?.id },
+      ]);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input: expect.stringMatching(sent),
+      });
+      expect(last?.trigger).toBe("serverRestart");
+      // Still the task's turn, so what holds for a scheduled run holds for it.
+      const starts = await Effect.runPromise(
+        harness.sql<{ readonly payload: string }>`
+        SELECT payload_json AS "payload" FROM orchestration_events
+        WHERE event_type = 'thread.turn-start-requested' ORDER BY sequence DESC LIMIT 1
+      `,
+      );
+      expect(JSON.parse(starts[0]!.payload)).toMatchObject({
+        messageId: last?.id,
+        scheduledTaskId: taskId,
+      });
+    },
+  );
+
+  it("goes on with a cut run whose thread can't be read for a while", async () => {
+    const clockScope = await Effect.runPromise(Scope.make());
+    onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
+    const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(clockScope)));
+    await Effect.runPromise(clock.setTime(Date.now()));
+    const passing = setInterval(() => void Effect.runPromise(clock.adjust("1 minute")), 5);
+    onTestFinished(() => clearInterval(passing));
+    let readsToFail = 0;
+    const dealtWith: Array<Parameters<ScheduledTasksShape["cutRunDealtWith"]>[0]> = [];
+    const { harness, threadId, turnId } = await restartHarness({
+      settingOn: true,
+      restartClock: clock,
+      failThreadRead: () => readsToFail > 0 && readsToFail-- > 0,
+      beforeContinue: () => Effect.sync(() => void (readsToFail = 25)),
+      scheduledRun: {
+        agent: "worked",
+        tasks: {
+          holdCutRun: () => Effect.succeed(ScheduledTaskId.make("task-cut")),
+          cutRunDealtWith: (outcome) => Effect.sync(() => void dealtWith.push(outcome)),
+        },
+      },
+    });
+    await waitFor(() => dealtWith.length === 1);
+    expect(dealtWith).toEqual([{ threadId, turnId, continuedWith: expect.any(String) }]);
+    await waitFor(
+      async () =>
+        (await Effect.runPromise(harness.sql`SELECT * FROM restart_continues`)).length === 0,
+    );
+  });
+
+  // It started nothing yet, so the setting has no say in it.
+  it.each([true, false])(
+    "sends a scheduled run still queued at a restart, unless the turn it waited for was stopped or refused (setting on: %s)",
+    async (continueAfterRestart) => {
+      const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+      const idle = ThreadId.make("thread-run-queued-idle");
+      const stopped = ThreadId.make("thread-run-queued-stopped");
+      // The turn it waited for never got a name.
+      const refused = ThreadId.make("thread-run-queued-refused");
+      // The server stopped before it wrote that the turn completed.
+      const ended = ThreadId.make("thread-run-queued-ended");
+      const harness = await createHarness({
+        serverSettings: { continueAfterRestart },
+        beforeStart: (engine) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "project.create",
+              commandId: CommandId.make("cmd-project-run-queued"),
+              projectId: asProjectId("project-run-queued"),
+              title: "Queued runs",
+              workspaceRoot: PROJECT_ROOT,
+              defaultModelSelection: null,
+              createdAt: at(0),
+            });
+            for (const threadId of [idle, stopped, refused, ended]) {
+              const session = (
+                name: string,
+                second: number,
+                state: Partial<OrchestrationSession>,
+              ) =>
+                engine.dispatch({
+                  type: "thread.session.set",
+                  commandId: CommandId.make(`cmd-${name}-${threadId}`),
+                  threadId,
+                  session: {
+                    threadId,
+                    status: "interrupted",
+                    providerName: "codex",
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    runtimeMode: "approval-required",
+                    activeTurnId: null,
+                    lastError: null,
+                    updatedAt: at(second),
+                    ...state,
+                  },
+                  createdAt: at(second),
+                });
+              yield* engine.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make(`cmd-create-${threadId}`),
+                threadId,
+                projectId: asProjectId("project-run-queued"),
+                title: "Queued run",
+                modelSelection: createModelSelection(
+                  ProviderInstanceId.make("codex"),
+                  "gpt-5-codex",
+                ),
+                interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                runtimeMode: "approval-required",
+                branch: null,
+                worktreePath: null,
+                createdAt: at(0),
+              });
+              if (threadId === stopped || threadId === ended) {
+                yield* session("running", 1, {
+                  status: "running",
+                  activeTurnId: asTurnId("turn-stopped"),
+                });
+              }
+              yield* engine.dispatch({
+                type: "thread.follow-up.submit",
+                commandId: CommandId.make(`cmd-submit-${threadId}`),
+                threadId,
+                turnId: asTurnId("turn-stopped"),
+                message: {
+                  messageId: asMessageId(`run-${threadId}`),
+                  role: "user",
+                  text: "Check the crons.",
+                  attachments: [],
+                },
+                delivery: "queue",
+                interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                runtimeMode: "approval-required",
+                scheduledTaskId: ScheduledTaskId.make("task-queued"),
+                createdAt: at(2),
+              });
+              if (threadId === stopped) yield* session("stopped", 3, {});
+              if (threadId === ended) yield* session("ended", 3, { status: "ready" });
+              if (threadId === refused) {
+                yield* session("refused", 3, { status: "ready", lastError: "Not signed in." });
+              }
+            }
+          }),
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length > 1);
+      await harness.drain();
+      const sent = harness.sendTurn.mock.calls.map(
+        ([request]) => request as { threadId: ThreadId; input: string },
+      );
+      expect(sent.map(({ threadId }) => threadId).toSorted()).toEqual([ended, idle].toSorted());
+      for (const { input } of sent) expect(input).toContain("Check the crons.");
+      const { threads } = await harness.readModel();
+      for (const threadId of [stopped, refused]) {
+        const waiting = threads.find((entry) => entry.id === threadId);
+        expect(waiting?.queuedFollowUps).toMatchObject([{ messageId: `run-${threadId}` }]);
+      }
+    },
+  );
+
   it("tells the agent what a clean quit stopped", async () => {
     const { harness, threadId } = await restartHarness({
       settingOn: true,
@@ -14006,12 +14270,34 @@ describe("ProviderCommandReactor", () => {
 
   it.each([
     { left: "untouched", continues: true },
+    // The record is one from before scheduled runs were continued.
+    {
+      left: "untouched by a build that didn't continue scheduled runs",
+      continues: true,
+      run: true,
+    },
     { left: "after the user wrote again", continues: false },
   ])(
     "picks up a cut turn an earlier startup stopped before getting to, left $left",
-    async ({ continues }) => {
+    async ({ continues, run }) => {
       const { harness, threadId } = await restartHarness({
         settingOn: true,
+        ...(run
+          ? {
+              scheduledRun: {
+                agent: "worked",
+                tasks: {
+                  holdCutRun: ({ messageIds }) =>
+                    Effect.succeed(
+                      messageIds.includes(asMessageId("user-message-cut"))
+                        ? ScheduledTaskId.make("task-cut")
+                        : null,
+                    ),
+                  cutRunDealtWith: () => Effect.void,
+                },
+              },
+            }
+          : {}),
         whileCut: ({ engine, sql, threadId, turnId, now }) =>
           Effect.gen(function* () {
             // That startup had settled the session and kept the turn, no more.

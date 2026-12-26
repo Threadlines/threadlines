@@ -37,6 +37,14 @@ export function restartContinueMessage(stoppedWork: ReadonlyArray<string> = []):
   ].join("\n\n");
 }
 
+/**
+ * The same for a scheduled task's run that may not have reached its agent yet:
+ * the task again, since nobody is there to send it.
+ */
+export function restartedTaskMessage(task: string): string {
+  return `Threadlines restarted while this scheduled task was starting, so it may not have reached you. Do it now. If you had already started, continue where you left off, and check before you repeat anything that changes files or state.\n\n${task}`;
+}
+
 const STOPPED_WORK_MAX_ITEMS = 8;
 const STOPPED_WORK_MAX_CHARS = 200;
 
@@ -186,7 +194,7 @@ export function triggerHere(
  * The user asked for this turn: they typed it, moved it to another account,
  * or it is a continue Threadlines sent for a turn they asked for. A scheduled
  * run's, another thread's, an outside agent's or a room agent's message is none
- * of these: continuing it would not finish the run or answer the request.
+ * of these.
  */
 export function userAskedForTurn(message: OrchestrationMessage): boolean {
   const trigger = triggerHere(message);
@@ -348,6 +356,24 @@ export function restartedMessage(
   );
 }
 
+/**
+ * The message that started a turn, then each one it picks back up after a
+ * restart, newest first. A scheduled run is known by one of them.
+ */
+export function messagesPickedUp(
+  thread: OrchestrationThread,
+  startedBy: OrchestrationMessage,
+): ReadonlyArray<MessageId> {
+  const earlier = turnStartsBefore(thread, startedBy);
+  const ids: MessageId[] = [];
+  let message: OrchestrationMessage | undefined = startedBy;
+  while (message !== undefined) {
+    ids.push(message.id);
+    message = triggerHere(message) === "serverRestart" ? earlier.pop() : undefined;
+  }
+  return ids;
+}
+
 /** The messages that started a turn of the same agent before `start`, oldest first. */
 function turnStartsBefore(
   thread: OrchestrationThread,
@@ -376,8 +402,9 @@ const queuedMessageIds = (thread: OrchestrationThread): ReadonlySet<MessageId> =
  * for it, a settled room reply continued one they asked for, or another thread
  * on this computer did: a parent's request it still waits on
  * (`answersOpenRequest`), or a report from one of its own threads. A lead
- * chat's pass, a linked computer's request, an outside agent's message and a
- * scheduled run are none of these.
+ * chat's pass, a linked computer's request and an outside agent's message are
+ * none of these. A scheduled run's message says nothing of it, so the caller
+ * does (`scheduledRun`).
  */
 function continuesAfterRestart(
   thread: OrchestrationThread,
@@ -404,8 +431,9 @@ function continuesAfterRestart(
 /**
  * What to do with a turn the previous server process was running when it
  * stopped. Continue it when the setting is on, the turn had reached its agent
- * (or was itself a restart continue still on its way), someone here waits on
- * it (`continuesAfterRestart`), nothing in it waits on the user, the user has
+ * (or was itself a restart continue still on its way, or a scheduled run's,
+ * which is sent again), it is a scheduled run's or someone here waits on it
+ * (`continuesAfterRestart`), nothing in it waits on the user, the user has
  * not stopped it, and restarts have not cut off its continues `RESTART_CONTINUE_CHAIN_LIMIT` times within the window. Otherwise
  * the thread gets the note that the restart stopped it.
  * `movedOn`: a turn started (or failed to) since the restart left the session
@@ -422,6 +450,8 @@ export function restartContinueVerdict(
     readonly turnId?: TurnId | null | undefined;
     /** Its parent still waits on the request the cut turn was answering. */
     readonly answersOpenRequest?: boolean | undefined;
+    /** It is the turn of a scheduled task's run still waiting for its end. */
+    readonly scheduledRun?: boolean | undefined;
     /** The thread's Stop count at the cut (`agentRequests.chainEpoch`), when known. */
     readonly chainEpoch?: number | undefined;
     /** An approval or a question was open when the server stopped. */
@@ -458,6 +488,7 @@ export function restartContinueVerdict(
     // A continue a second restart caught on its way never reached its agent.
     !(
       input.turnStarted ||
+      input.scheduledRun === true ||
       (startedBy !== undefined && triggerHere(startedBy) === "serverRestart")
     ) ||
     thread.archivedAt !== null ||
@@ -477,7 +508,8 @@ export function restartContinueVerdict(
   }
   if (
     startedBy === undefined ||
-    !continuesAfterRestart(thread, startedBy, participantId, input.answersOpenRequest === true)
+    (input.scheduledRun !== true &&
+      !continuesAfterRestart(thread, startedBy, participantId, input.answersOpenRequest === true))
   ) {
     return stopped;
   }

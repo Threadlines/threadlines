@@ -192,6 +192,18 @@ describe("restartContinueVerdict", () => {
     ).toBe("continue");
   });
 
+  it("continues a scheduled run, also one its agent never got, but no other message like it", () => {
+    const task = userMessage("task", minutesAgo(1));
+    expect(verdict(cutThread([task])).kind).toBe("note");
+    expect(verdict(cutThread([task]), { scheduledRun: true }).kind).toBe("continue");
+    expect(verdict(cutThread([task]), { scheduledRun: true, turnStarted: false }).kind).toBe(
+      "continue",
+    );
+    expect(verdict(cutThread([task]), { scheduledRun: true, waitingOnUser: true }).kind).toBe(
+      "note",
+    );
+  });
+
   it("continues for another thread only while that thread still waits on the turn", () => {
     const from = (kind: "request" | "report", extra: object = {}) => ({
       fromThread: {
