@@ -8,7 +8,7 @@ import { applyPullRequestDismissed } from "@threadlines/shared/pullRequestDismis
 import { sameAwaitedBackgroundTasks } from "@threadlines/shared/awaitedBackgroundTasks";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
-import { withRefusedMove } from "@threadlines/shared/usageBackupSelection";
+import { withRefusedMove } from "@threadlines/shared/usageBackupMove";
 import type {
   EnvironmentId,
   OrchestrationAgentRequestState,

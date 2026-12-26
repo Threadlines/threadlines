@@ -39,7 +39,7 @@ import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
-import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
+import { turnSinceSwitch } from "@threadlines/shared/usageBackupMove";
 import type { DesktopCapturedScreenshot } from "@threadlines/contracts";
 import { getModelPickerProviderAvailability } from "./chat/modelPickerEmptyState";
 import { isProviderUsageLimitErrorMessage } from "./ProviderRateLimitResetCredit";
