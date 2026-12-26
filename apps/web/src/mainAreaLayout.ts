@@ -1,6 +1,7 @@
 import { type CSSProperties, type RefObject, useEffect } from "react";
 import { create } from "zustand";
 
+import { useMediaQuery } from "./hooks/useMediaQuery";
 import { useSideStrips } from "./sideStrips";
 
 /**
@@ -20,9 +21,15 @@ interface MainAreaBounds {
   readonly start: number;
   /** How much of the window's right edge the open right panel takes, in px. */
   readonly endInset: number;
+  /** How much of it a right panel floating over the page takes, in px (narrow windows). */
+  readonly floatingInset: number;
 }
 
-const useMainAreaStore = create<MainAreaBounds>()(() => ({ start: 0, endInset: 0 }));
+const useMainAreaStore = create<MainAreaBounds>()(() => ({
+  start: 0,
+  endInset: 0,
+  floatingInset: 0,
+}));
 
 export function readMainAreaBounds(): MainAreaBounds {
   return useMainAreaStore.getState();
@@ -36,6 +43,19 @@ export function publishMainAreaStart(start: number): void {
 /** Publishes the right panel's width (0 while it is closed or gone). */
 export function publishMainAreaEndInset(endInset: number): void {
   if (useMainAreaStore.getState().endInset !== endInset) useMainAreaStore.setState({ endInset });
+}
+
+/** By panel: an MCP app can float beside the chat with the right panel open over it. */
+const floatingPanelWidths = new Map<object, number>();
+
+/** Publishes a floating right panel's width (0 once it is closed or gone). */
+export function publishFloatingPanelInset(panel: object, width: number): void {
+  if (width > 0) floatingPanelWidths.set(panel, width);
+  else floatingPanelWidths.delete(panel);
+  const floatingInset = Math.max(0, ...floatingPanelWidths.values());
+  if (useMainAreaStore.getState().floatingInset !== floatingInset) {
+    useMainAreaStore.setState({ floatingInset });
+  }
 }
 
 /**
@@ -94,8 +114,24 @@ export function useMainAreaCenterStyle(): CSSProperties {
   return { "--main-area-offset": `${offset}px` } as CSSProperties;
 }
 
-/** Inline style for a layer anchored to the window's right edge: `--right-panel-inset`. */
-export function useRightPanelInsetStyle(): CSSProperties {
+/** What a notice needs beside a floating panel: its 20rem, the gap to the panel, and some air. */
+const NOTICE_ROOM = "22rem";
+
+/**
+ * Where the notices sit at the window's right edge: beside the right panel,
+ * docked or floating (`--right-panel-inset`). A floating panel can leave too
+ * little room for that; then they go over it (`overPanel`), never under.
+ */
+export function useNoticePlacement(): {
+  readonly style: CSSProperties;
+  readonly overPanel: boolean;
+} {
   const endInset = useMainAreaStore((bounds) => bounds.endInset);
-  return { "--right-panel-inset": `${endInset}px` } as CSSProperties;
+  const floatingInset = useMainAreaStore((bounds) => bounds.floatingInset);
+  const hasRoom = useMediaQuery(`(min-width: calc(${floatingInset}px + ${NOTICE_ROOM}))`);
+  const inset = hasRoom ? Math.max(endInset, floatingInset) : endInset;
+  return {
+    style: { "--right-panel-inset": `${inset}px` } as CSSProperties,
+    overPanel: floatingInset > 0 && !hasRoom,
+  };
 }

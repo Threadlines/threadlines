@@ -50,6 +50,7 @@ import {
 import type { SidebarThreadSummary } from "~/types";
 import type { EnvironmentConnection } from "./connection";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
+import { clearThreadDerivationMemos } from "~/lib/derivationMemo";
 
 const THREAD_DETAIL_SUBSCRIPTION_IDLE_EVICTION_MS = 15 * 60 * 1000;
 /**
@@ -370,6 +371,10 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
           // sending it, so the fresh snapshot has the revert in it. After this
           // delivery: the restart closes the stream delivering it.
           if (item.event.type === "thread.reverted") {
+            // The chat keeps steps the window dropped (keepThreadTurnRows).
+            clearThreadDerivationMemos(
+              scopedThreadKey(scopeThreadRef(entry.environmentId, entry.threadId)),
+            );
             queueMicrotask(() => refresh(entry.environmentId, entry.threadId));
           }
         }

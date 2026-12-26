@@ -1,5 +1,5 @@
 import type { LegendListRef } from "@legendapp/list/react";
-import type { SideTurnId } from "@threadlines/contracts";
+import type { MessageId, SideTurnId } from "@threadlines/contracts";
 import {
   type RefObject,
   useCallback,
@@ -59,8 +59,8 @@ export interface ChatFindProps {
   readonly onOpenRow: (rowId: string) => void;
   /** Opens a side answer folded to its status line. */
   readonly onOpenSideExchange: (sideTurnId: SideTurnId) => void;
-  /** Opens the Progress row a note is folded into. */
-  readonly onOpenProgress: (rowId: string) => void;
+  /** Opens the Feed update a note is folded into. */
+  readonly onOpenFeedNote: (feedId: string, messageId: MessageId) => void;
   /** Stops the list following new output: the reader is looking back. */
   readonly onStopFollowing: () => void;
 }
@@ -233,22 +233,25 @@ export default function ChatFindSession(props: ChatFindSessionProps) {
       const drawnIndex = rowsRef.current.findIndex((row) => row.id === match.rowId);
       if (drawnIndex < 0) {
         // Folded out of the list (a side exchange's folded row): open
-        // its exchange, and jump once the list draws it. A progress note
-        // opens the row it is folded into.
-        if (findRow.kind !== "message") return;
-        const { id: messageId, sideTurnId } = findRow.message;
-        if (sideTurnId !== undefined) {
-          callbacks.onOpenSideExchange(sideTurnId);
-          pendingJumpRef.current = match;
-          return;
-        }
-        const progress = rowsRef.current.find(
-          (row) => row.kind === "progress" && row.noteIds.includes(messageId),
+        // its exchange, and jump once the list draws it. An update that has
+        // left the chat, or shortened, opens in its Feed, and so does what an
+        // agent asked another one.
+        const message =
+          findRow.kind === "message"
+            ? findRow.message
+            : findRow.kind === "review-group"
+              ? findRow.members[0]!.view.question
+              : null;
+        if (message === null) return;
+        const feed = rowsRef.current.find(
+          (row) =>
+            row.kind === "feed" &&
+            (row.noteIds.includes(message.id) || row.foldedAskIds.includes(message.id)),
         );
-        if (progress) {
-          callbacks.onOpenProgress(progress.id);
-          pendingJumpRef.current = match;
-        }
+        if (feed) callbacks.onOpenFeedNote(feed.id, message.id);
+        else if (message.sideTurnId !== undefined) callbacks.onOpenSideExchange(message.sideTurnId);
+        else return;
+        pendingJumpRef.current = match;
         return;
       }
       const container = containerRef.current;

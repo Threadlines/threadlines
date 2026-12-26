@@ -1880,6 +1880,19 @@ describe("other steps", () => {
     });
   });
 
+  it("opens a warning, a blocked step and an error to all they said", () => {
+    const said = "The reviewer could not check this command. ".repeat(12).trim();
+    for (const fields of [
+      { tone: "warning", label: "Careful" },
+      { tone: "error", label: "Lost the connection" },
+      { tone: "info", label: "Auto-review denied command", activityKind: "task.completed" },
+    ] as const) {
+      const step = activityStepFromWorkLogEntry(entry({ ...fields, detail: said }));
+      expect(step?.note?.length).toBeLessThan(said.length);
+      expect(step?.detail).toEqual({ output: said });
+    }
+  });
+
   it("stays quiet about progress chatter the live line already covers", () => {
     expect(
       activityStepFromWorkLogEntry(

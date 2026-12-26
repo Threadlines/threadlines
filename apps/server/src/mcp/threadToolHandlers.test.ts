@@ -28,7 +28,7 @@ import * as Effect from "effect/Effect";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
-import { linkThreadId } from "../links/linkIds.ts";
+import { linkMessageId, linkThreadId } from "../links/linkIds.ts";
 import { decideThreadActionReview } from "../orchestration/threadActionDecisions.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
@@ -1186,16 +1186,16 @@ const MAC_DESCRIPTOR: PeerDescriptor = {
   projects: [{ name: "threadlines", canonicalKey: "github.com/threadlines/threadlines" }],
 };
 
+const MAC_COMPUTER = {
+  environmentId: MAC_MINI,
+  label: "Mac mini",
+  deviceId: "device-1",
+  reachable: true,
+  descriptor: MAC_DESCRIPTOR,
+};
 const fakeLinks = (patch: Partial<ThreadToolLinks> = {}): ThreadToolLinks => ({
-  computers: Effect.succeed([
-    {
-      environmentId: MAC_MINI,
-      label: "Mac mini",
-      deviceId: "device-1",
-      reachable: true,
-      descriptor: MAC_DESCRIPTOR,
-    },
-  ]),
+  computers: Effect.succeed([MAC_COMPUTER]),
+  computer: (id) => Effect.succeed(id === MAC_MINI ? MAC_COMPUTER : undefined),
   describe: () => Effect.succeed(MAC_DESCRIPTOR),
   read: () => Effect.succeed({ unavailable: "it is offline" }),
   projectPlace: () =>
@@ -1252,7 +1252,52 @@ const solThere = (levels: ReadonlyArray<string>): PeerDescriptor => {
   };
 };
 
+const remoteChild = (threadId: string, cachedStatus: string) => ({
+  environmentId: MAC_MINI,
+  label: "Mac mini",
+  threadId: ThreadId.make(threadId),
+  handle: "Codex",
+  title: "Write the changelog",
+  attachmentEpoch: 0,
+  cachedStatus,
+  updatedAt: AT,
+});
+const withRemoteChildren = (...children: ReadonlyArray<ReturnType<typeof remoteChild>>) =>
+  makeThread({ childRequests: { ...EMPTY_CHILD_REQUEST_STATE, remoteChildren: children } });
+
 describe("thread tools across linked computers", () => {
+  it.effect("sends to a remote child without asking about any other computer", () =>
+    Effect.gen(function* () {
+      const caller = withRemoteChildren(remoteChild(CHILD, "idle"));
+      const tools = yield* makeTools({
+        caller,
+        links: fakeLinks({
+          computers: Effect.die("a send should not contact every computer"),
+          computer: (id) =>
+            Effect.succeed(
+              id === MAC_MINI
+                ? {
+                    ...MAC_COMPUTER,
+                    descriptor: { ...MAC_DESCRIPTOR, enforcesRequestCeiling: true },
+                  }
+                : undefined,
+            ),
+        }),
+      });
+      const message = { threadId: CHILD, message: "Continue" };
+      const result = yield* tools.handlers.thread_send(mainCaller(), message);
+      expect(result.outcome).toBe("sent");
+      const [sent] = ofType(tools.dispatched, "thread.child.send");
+      expect(sent?.childMessageId).toBe(linkMessageId(MAC_COMPUTER.deviceId, sent!.requestId));
+
+      const older = yield* makeTools({ caller, links: fakeLinks() });
+      expect((yield* older.handlers.thread_send(mainCaller(), message)).outcome).toBe(
+        "not_allowed",
+      );
+      expect(older.dispatched).toHaveLength(0);
+    }),
+  );
+
   it.effect("starts a thread on a linked computer with that computer's own agent", () =>
     Effect.gen(function* () {
       const tools = yield* makeTools({ links: fakeLinks() });
@@ -1865,19 +1910,6 @@ describe("thread_request_action and thread_archived", () => {
 });
 
 describe("thread_wrap", () => {
-  const remoteChild = (threadId: string, cachedStatus: string) => ({
-    environmentId: MAC_MINI,
-    label: "Mac mini",
-    threadId: ThreadId.make(threadId),
-    handle: "Codex",
-    title: "Write the changelog",
-    attachmentEpoch: 0,
-    cachedStatus,
-    updatedAt: AT,
-  });
-  const withRemoteChildren = (...children: ReadonlyArray<ReturnType<typeof remoteChild>>) =>
-    makeThread({ childRequests: { ...EMPTY_CHILD_REQUEST_STATE, remoteChildren: children } });
-
   it.effect(
     "wraps up finished threads it started, here as their parent and on a linked computer",
     () =>

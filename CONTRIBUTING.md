@@ -91,8 +91,13 @@ your installed Threadlines app.
 
 ### Checks
 
-Before a change is done, `vp fmt`, `vp lint` and `vp run typecheck` must all
-pass. Run the tests that cover the code you changed, for example
+Before a change is done, `vp fmt`, `vp run -w lint:all` and `vp run typecheck`
+must all pass. The lint task reuses results for unchanged groups of files.
+It stops on the first failing group. To see all errors in one run, use
+`vp lint --report-unused-disable-directives` from the repo root. Use
+`vp lint <path>` to check a file or folder and `vp lint --fix` to apply fixes.
+
+Run the tests that cover the code you changed, for example
 `vp run --cache '@threadlines/server#test' <filename substring>`. Web UI changes
 also need `vp run --cache '@threadlines/web#test:browser'`, which CI runs
 separately. Save `vp run test`, the full suite, for broad changes. Never run

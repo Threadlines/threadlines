@@ -582,6 +582,8 @@ export interface ActivityGroupProps {
    *  line as they land, and the ones before them fold above. A folded stretch
    *  is never live. */
   live?: boolean | undefined;
+  /** Every step takes a line, in the order they landed, and nothing folds. */
+  listed?: boolean | undefined;
   /** How long the stretch took, shown on its folded line. */
   durationMs?: number | null | undefined;
   className?: string | undefined;
@@ -592,6 +594,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   renderExtras,
   folded = false,
   live = false,
+  listed = false,
   durationMs = null,
   className,
 }: ActivityGroupProps) {
@@ -609,8 +612,13 @@ export const ActivityGroup = memo(function ActivityGroup({
   }, []);
   const open = useMemo(() => ({ openIds, toggle }), [openIds, toggle]);
   const liveLines = useMemo(
-    () => (live && !folded ? liveStretchLines(steps) : null),
-    [folded, live, steps],
+    () =>
+      listed
+        ? { earlier: [], tail: steps.filter((step) => !step.running) }
+        : live && !folded
+          ? liveStretchLines(steps)
+          : null,
+    [folded, listed, live, steps],
   );
 
   if (!steps.some((step) => !step.running)) {

@@ -3,9 +3,9 @@
  * every agent Threadlines can instruct. A side answer goes without: it writes
  * one reply.
  *
- * The chat folds an agent's older notes into a Progress row (foldProgressNotes
- * in the web app), so "keep the laptop open" is gone with the next note, while
- * it still holds. A note with a quote stays (`foldsAsProgressNote`). A request
+ * The chat shortens an agent's older notes and then folds them (placeFeeds in
+ * the web app), so "keep the laptop open" is gone a few notes later, while it
+ * still holds. A note with a quote stays (`foldsAsProgressNote`). A request
  * on a card or in a question needs none: the quote would outlast the answer.
  *
  * A message of its own, and short, for Claude: a longer note before a tool call

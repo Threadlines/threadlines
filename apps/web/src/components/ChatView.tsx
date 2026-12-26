@@ -205,7 +205,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
 import { usePendingUserInputDraft } from "../hooks/usePendingUserInputDraft";
-import { questionReplyText } from "../questionReply";
+import { queuedQuestionReplies, questionReplyText, sameQueuedReplies } from "../questionReply";
 import {
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
@@ -277,7 +277,14 @@ import { CommandRunActionsContext } from "./chat/CommandRuns";
 import { useCommandRunActions } from "./chat/useCommandRunActions";
 import { markThreadSeen, selectThreadSeenAt } from "~/lib/threadInboxSync";
 import { isPageInUse, onPageUseChange, SurfaceShownContext } from "~/lib/pageAttention";
-import { mergeTurnStepHistory, turnsWithCutSteps, useTurnStepHistory } from "~/lib/turnStepHistory";
+import {
+  keepThreadTurnRows,
+  mergeTurnStepHistory,
+  readCutTurns,
+  turnsToFetch,
+  turnsWithCutSteps,
+  useFetchedTurns,
+} from "~/lib/turnStepHistory";
 import { failureNotice, stackedThreadToast, toastManager } from "./ui/toast";
 import { addComputerNotConnectedNotice, reconnectComputer } from "./computerConnectionNotices";
 import { useFirstSend, useLocalDispatchState, useLocalDispatchStore } from "./chat/localDispatch";
@@ -3212,26 +3219,44 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadId],
   );
   const cutTurnIds = useMemo(
+    () => turnsWithCutSteps({ activities: allThreadActivities, messages: timelineMessages }),
+    [allThreadActivities, timelineMessages],
+  );
+  const seenRows = useMemo(
     () =>
-      turnsWithCutSteps({
+      keepThreadTurnRows(derivationThreadKey, {
         activities: allThreadActivities,
-        messages: timelineMessages,
+        ownActivities: threadActivities,
         activeTurnId,
+        cutTurnIds,
       }),
-    [activeTurnId, allThreadActivities, timelineMessages],
+    [activeTurnId, allThreadActivities, cutTurnIds, derivationThreadKey, threadActivities],
   );
-  const historyTurnIds = useMemo(
+  const turnsAskedFor = useMemo(
     () =>
-      seenTurns.threadId === activeThreadId && cutTurnIds.size > 0
-        ? seenTurns.turnIds.filter((turnId) => cutTurnIds.has(turnId))
-        : EMPTY_TURN_IDS,
-    [activeThreadId, cutTurnIds, seenTurns],
+      turnsToFetch({
+        turnIds: seenTurns.threadId === activeThreadId ? seenTurns.turnIds : EMPTY_TURN_IDS,
+        cutTurnIds,
+        seen: seenRows,
+      }),
+    [activeThreadId, cutTurnIds, seenRows, seenTurns],
   );
-  const turnStepHistory = useTurnStepHistory({
+  const fetchedTurns = useFetchedTurns({
     environmentId,
     threadId: activeThreadId,
-    turnIds: historyTurnIds,
+    turns: turnsAskedFor,
   });
+  const { history: turnStepHistory, incompleteTurnIds } = useMemo(
+    () =>
+      readCutTurns({
+        cutTurnIds,
+        seen: seenRows,
+        fetched: fetchedTurns,
+        live: workLogEntries,
+        activeTurnId,
+      }),
+    [activeTurnId, cutTurnIds, fetchedTurns, seenRows, workLogEntries],
+  );
   const timelineWorkEntries = useMemo(
     () => mergeTurnStepHistory(workLogEntries, turnStepHistory),
     [turnStepHistory, workLogEntries],
@@ -3268,6 +3293,13 @@ export default function ChatView(props: ChatViewProps) {
       timelineWorkEntries,
       derivationThreadKey,
     ],
+  );
+  const queuedReplies = useKept(
+    useMemo(
+      () => queuedQuestionReplies(queuedFollowUps, timelineWorkEntries),
+      [queuedFollowUps, timelineWorkEntries],
+    ),
+    sameQueuedReplies,
   );
   const timelineEntriesRef = useRef(timelineEntries);
   timelineEntriesRef.current = timelineEntries;
@@ -7700,6 +7732,11 @@ export default function ChatView(props: ChatViewProps) {
         .choose(scopeThreadRef(environmentId, threadId), lastTaken.participantId ?? null);
     }
 
+    // An answer comes back in the user's words, without what was only for the agent.
+    const restoredText = (followUp: OrchestrationQueuedFollowUp) => {
+      const reply = queuedReplies.get(followUp.messageId);
+      return reply ? questionReplyText(reply) : followUp.text;
+    };
     const nextPrompt = appendRestoredFollowUpText(
       useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "",
       taken
@@ -7707,7 +7744,7 @@ export default function ChatView(props: ChatViewProps) {
           (followUp) =>
             !(followUp.attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(followUp.text)),
         )
-        .map((followUp) => followUp.text),
+        .map(restoredText),
     );
     setComposerDraftPrompt(
       target,
@@ -8669,6 +8706,36 @@ export default function ChatView(props: ChatViewProps) {
   const continuation = usageContinuation(activeThread?.session);
   const activeSessionContinueAt = continuation?.at ?? null;
   const switchingOnLimit = continuation?.accountSwitch !== undefined;
+  const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
+  const heldSwitchLimit = activeSessionUsageLimit?.switchAfterWork ? activeSessionUsageLimit : null;
+  const [usageClock, setUsageClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (
+      !activeSessionUsageLimit ||
+      switchingOnLimit ||
+      (heldSwitchLimit === null && (!usageSwitchAccounts?.length || providerStatuses.length < 2))
+    ) {
+      return;
+    }
+    // A new reading could be newer than the last tick. Recheck it immediately.
+    const refresh = () => setUsageClock(Date.now());
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, [
+    activeSessionUsageLimit,
+    heldSwitchLimit,
+    switchingOnLimit,
+    usageSwitchAccounts,
+    providerStatuses,
+  ]);
+  // Once the work ends, the server drops the switch if the limit has reset or
+  // the user closed the notice (an older app still lets them).
+  const switchAfterWork =
+    Date.parse(heldSwitchLimit?.resetsAt ?? "") > usageClock &&
+    activeThread?.session?.lastErrorDismissedAt == null;
+  // The notice then offers Cancel in place of the Continue at reset switch.
+  const cancelsSwitch = switchingOnLimit || switchAfterWork;
   const [continueAtResetSavingThreadId, setContinueAtResetSavingThreadId] =
     useState<ThreadId | null>(null);
   const onContinueAtResetChange = useCallback(
@@ -8678,7 +8745,7 @@ export default function ChatView(props: ChatViewProps) {
       if (!api) {
         addComputerNotConnectedNotice({
           environmentId,
-          failure: switchingOnLimit
+          failure: cancelsSwitch
             ? "Couldn't cancel the automatic switch"
             : "Couldn't change Continue at reset",
         });
@@ -8698,7 +8765,7 @@ export default function ChatView(props: ChatViewProps) {
       } catch (err) {
         toastManager.add(
           failureNotice({
-            title: switchingOnLimit
+            title: cancelsSwitch
               ? "Couldn't cancel the automatic switch"
               : enabled
                 ? "Couldn't turn on Continue at reset"
@@ -8710,7 +8777,7 @@ export default function ChatView(props: ChatViewProps) {
         setContinueAtResetSavingThreadId((current) => (current === threadId ? null : current));
       }
     },
-    [activeSessionLastErrorAt, activeThreadIdForError, environmentId, switchingOnLimit],
+    [activeSessionLastErrorAt, activeThreadIdForError, cancelsSwitch, environmentId],
   );
   const threadUsageLimitNotice = useMemo<UsageLimitNoticeState | null>(
     () =>
@@ -8721,6 +8788,7 @@ export default function ChatView(props: ChatViewProps) {
             resetsAt: activeSessionUsageLimit.resetsAt,
             continueAt: activeSessionContinueAt,
             switchingOnLimit,
+            switchAfterWork,
             canContinue: activeSessionUsageLimit.resetsAt !== null,
             isSaving:
               continueAtResetSavingThreadId !== null &&
@@ -8730,6 +8798,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeSessionContinueAt,
       switchingOnLimit,
+      switchAfterWork,
       activeSessionLastErrorAt,
       activeSessionUsageLimit,
       activeThreadIdForError,
@@ -8747,23 +8816,6 @@ export default function ChatView(props: ChatViewProps) {
         : activeThread?.participants?.find(
             (agent) => agent.id === activeSessionParticipantId && agent.leftAt === null,
           )?.modelSelection;
-  const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
-  const [usageClock, setUsageClock] = useState(() => Date.now());
-  useEffect(() => {
-    if (
-      !activeSessionUsageLimit ||
-      switchingOnLimit ||
-      !usageSwitchAccounts?.length ||
-      providerStatuses.length < 2
-    ) {
-      return;
-    }
-    // A new reading could be newer than the last tick. Recheck it immediately.
-    const refresh = () => setUsageClock(Date.now());
-    refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    return () => window.clearInterval(timer);
-  }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
     if (!activeThread || !usageLimitModel || switchingOnLimit) return [];
     const sessionInstanceId =
@@ -11051,6 +11103,7 @@ export default function ChatView(props: ChatViewProps) {
       <ComposerFollowUpQueue
         steering={queuedSteeringMessages}
         queued={visibleQueuedFollowUps}
+        questionReplies={queuedReplies}
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
@@ -11068,6 +11121,7 @@ export default function ChatView(props: ChatViewProps) {
       getQueuedFollowUpSendNowMode,
       isWorking,
       visibleQueuedFollowUps,
+      queuedReplies,
       queuedSteeringMessages,
       sendingQueuedFollowUpIds,
       agentModelLabeler,
@@ -11406,6 +11460,7 @@ export default function ChatView(props: ChatViewProps) {
                   checkBacks={activeThread.checkBacks}
                   onCancelCheckBack={cancelThreadCheckBack}
                   noteSuggestions={noteSuggestions}
+                  incompleteTurnIds={incompleteTurnIds}
                   onResolveNoteSuggestion={resolveThreadNoteSuggestion}
                   onPutMcpAppMessage={putMcpAppMessage}
                   activeStatusLabel={activeStatusLabel}

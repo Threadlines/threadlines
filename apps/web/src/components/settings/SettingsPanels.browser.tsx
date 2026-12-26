@@ -87,7 +87,11 @@ import { useStore } from "../../store";
 import { useTerminalStateStore } from "../../terminalStateStore";
 import { formatDateAndTime } from "../../timestampFormat";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
-import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
+import {
+  applySettingsUpdated,
+  resetServerStateForTests,
+  setServerConfigSnapshot,
+} from "../../rpc/serverState";
 import {
   recordWsConnectionOpened,
   resetWsConnectionStateForTests,
@@ -4001,6 +4005,86 @@ describe("GeneralSettingsPanel observability", () => {
       instanceId: ProviderInstanceId.make("claudeAgent"),
       action: "install",
     });
+  });
+
+  it("keeps every Install button still while installing several agents", async () => {
+    const updateSettings = vi
+      .fn<LocalApi["server"]["updateSettings"]>()
+      .mockResolvedValue(DEFAULT_SERVER_SETTINGS);
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: { updateSettings, updateProvider: vi.fn().mockResolvedValue({ providers: [] }) },
+    } as unknown as LocalApi;
+    const offAndMissing = (driver: string): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver: ProviderDriverKind.make(driver),
+      checkedAt: "2026-05-04T10:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      enabled: false,
+      installed: false,
+      version: null,
+      status: "disabled",
+      auth: { status: "unknown" },
+      detection: { status: "notFound" },
+    });
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      providers: [offAndMissing("muse"), offAndMissing("pi")],
+    });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    const row = (id: string) =>
+      document.querySelector<HTMLElement>(`[data-provider-instance-id="${id}"]`)!;
+    const tops = () => ({
+      muse: row("muse").getBoundingClientRect().top,
+      pi: row("pi").getBoundingClientRect().top,
+    });
+    const savedAsOn = (...drivers: string[]) =>
+      applySettingsUpdated({
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: Object.fromEntries(
+          drivers.map((driver) => [
+            ProviderInstanceId.make(driver),
+            { driver: ProviderDriverKind.make(driver), enabled: true },
+          ]),
+        ),
+      });
+    const installPi = page.getByRole("button", { name: "Install Pi" });
+    await expect.element(installPi).toBeInTheDocument();
+    row("pi").scrollIntoView({ block: "center" });
+    const before = tops();
+
+    await installPi.click();
+    await expect.element(page.getByRole("switch", { name: "Use Pi" })).toBeChecked();
+    // Still where it was, so the next click hits the row it aims at.
+    expect(tops()).toEqual(before);
+
+    // By keyboard. The server's answer to the first install comes after it.
+    (page.getByRole("button", { name: "Install Muse Code" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    savedAsOn("pi");
+    await expect.element(page.getByRole("switch", { name: "Use Pi" })).toBeChecked();
+    savedAsOn("pi", "muse");
+    await expect.element(page.getByRole("switch", { name: "Use Muse Code" })).toBeChecked();
+    expect(tops()).toEqual(before);
+
+    // Focus outside doesn't count while the pointer is still on the list.
+    const refresh = page.getByRole("button", { name: "Refresh provider status" });
+    (refresh.element() as HTMLElement).focus();
+    expect(tops()).toEqual(before);
+    await userEvent.hover(page.getByText(/^Agents run on this computer/));
+    await vi.waitFor(() => expect(tops()).not.toEqual(before));
   });
 
   it("reinstalls a provider CLI that cannot start, instead of offering a sign-in", async () => {

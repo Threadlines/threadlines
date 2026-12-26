@@ -5,7 +5,6 @@ import {
   MessageId,
   OutsideAgentConnectionId,
   RoomAgentRequestId,
-  ScheduledTaskId,
   ThreadId,
   ThreadParticipantId,
   TurnId,
@@ -18,7 +17,6 @@ const USER_THREAD = {
   parentThreadId: null,
   attachedToParent: false,
   remoteOrigin: null,
-  scheduledRun: null,
   outsideOrigin: null,
   outsideWork: [],
   agentRequests: EMPTY_AGENT_REQUEST_STATE,
@@ -69,65 +67,28 @@ describe("shouldSuggestNextMessage", () => {
     kind: "request" as const,
   };
 
-  it("suggests for user messages and user-facing wakeups on a top-level thread", () => {
-    expect(
-      shouldSuggestNextMessage({
-        origin: "person",
-        message: {},
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "room_agent",
-        message: {
-          fromAgent: { participantId: ThreadParticipantId.make("reviewer") },
-          requestKind: "reply",
-        },
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: { trigger: "serverRestart" },
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: { trigger: "usageLimitReset" },
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
-    // The output of a command the user ran from the chat.
-    expect(
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: { id: MessageId.make("command-output:run-1") },
-        thread: USER_THREAD,
-      }),
-    ).toBe(true);
+  it("suggests after any turn whose reply waits for the user, whoever started it", () => {
+    const reviewer = { participantId: ThreadParticipantId.make("reviewer") };
+    const starts: ReadonlyArray<
+      Pick<Parameters<typeof shouldSuggestNextMessage>[0], "origin" | "message">
+    > = [
+      { origin: "person", message: {} },
+      { origin: "other_thread", message: {} },
+      { origin: "room_agent", message: { fromAgent: reviewer, requestKind: "reply" } },
+      { origin: "automatic", message: { trigger: "serverRestart" } },
+      { origin: "automatic", message: { trigger: "verificationRetry" } },
+      // The output of a command the user ran from the chat.
+      { origin: "automatic", message: { id: MessageId.make("command-output:run-1") } },
+      // A pull request fix, or a scheduled run's message sent again with Retry.
+      { origin: "automatic", message: {} },
+      { origin: "task", message: {} },
+    ];
+    for (const start of starts) {
+      expect(shouldSuggestNextMessage({ ...start, thread: USER_THREAD }), start.origin).toBe(true);
+    }
   });
 
-  it("skips agent-to-agent requests, automatic alerts, and non-user threads", () => {
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childRequest },
-        fromThread: childRequest,
-        thread: USER_THREAD,
-      }),
-    ).toBe(false);
+  it("skips replies that go back to another agent, thread or computer", () => {
     expect(
       shouldSuggestNextMessage({
         origin: "room_agent",
@@ -140,84 +101,40 @@ describe("shouldSuggestNextMessage", () => {
     ).toBe(false);
     expect(
       shouldSuggestNextMessage({
-        origin: "automatic",
-        message: {},
-        thread: USER_THREAD,
-      }),
-    ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
         origin: "outside_agent",
         message: {},
         thread: USER_THREAD,
       }),
     ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "task",
-        message: {},
-        thread: USER_THREAD,
-      }),
-    ).toBe(false);
-    // Child report waking an attached child, remote child, scheduled task, or outside-agent thread.
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
-        thread: {
-          ...USER_THREAD,
-          parentThreadId: ThreadId.make("thread-grandparent"),
-          attachedToParent: true,
+    const threadsThatAnswerSomeoneElse = [
+      {
+        ...USER_THREAD,
+        parentThreadId: ThreadId.make("thread-parent"),
+        attachedToParent: true,
+      },
+      {
+        ...USER_THREAD,
+        remoteOrigin: {
+          linkDeviceId: "device-remote",
+          environmentId: EnvironmentId.make("env-remote"),
+          environmentLabel: "Remote Mac",
+          threadId: ThreadId.make("thread-remote-parent"),
+          threadTitle: "Remote parent",
         },
-      }),
-    ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
-        thread: {
-          ...USER_THREAD,
-          remoteOrigin: {
-            linkDeviceId: "device-remote",
-            environmentId: EnvironmentId.make("env-remote"),
-            environmentLabel: "Remote Mac",
-            threadId: ThreadId.make("thread-remote-parent"),
-            threadTitle: "Remote parent",
-          },
+      },
+      {
+        ...USER_THREAD,
+        outsideOrigin: {
+          connectionId: OutsideAgentConnectionId.make("conn-1"),
+          name: "Grok Bot",
         },
-      }),
-    ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
-        thread: {
-          ...USER_THREAD,
-          scheduledRun: {
-            taskId: ScheduledTaskId.make("task-1"),
-            taskName: "Nightly",
-            slotUtc: "2026-11-24T00:00:00.000Z",
-          },
-        },
-      }),
-    ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
-        thread: {
-          ...USER_THREAD,
-          outsideOrigin: {
-            connectionId: OutsideAgentConnectionId.make("conn-1"),
-            name: "Grok Bot",
-          },
-        },
-      }),
-    ).toBe(false);
+      },
+    ];
+    for (const thread of threadsThatAnswerSomeoneElse) {
+      for (const origin of ["other_thread", "task", "automatic"] as const) {
+        expect(shouldSuggestNextMessage({ origin, message: {}, thread }), origin).toBe(false);
+      }
+    }
     // Outside work is scoped per participant: another participant's mark does not block primary.
     const otherAgent = ThreadParticipantId.make("agent-outside");
     const outsideWork = [
@@ -236,8 +153,7 @@ describe("shouldSuggestNextMessage", () => {
     expect(
       shouldSuggestNextMessage({
         origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
+        message: {},
         participantId: null,
         thread: { ...USER_THREAD, outsideWork },
       }),
@@ -245,8 +161,7 @@ describe("shouldSuggestNextMessage", () => {
     expect(
       shouldSuggestNextMessage({
         origin: "other_thread",
-        message: { fromThread: childReport },
-        fromThread: childReport,
+        message: {},
         participantId: otherAgent,
         thread: { ...USER_THREAD, outsideWork },
       }),
@@ -285,7 +200,7 @@ describe("shouldSuggestNextMessage", () => {
     ).toBe(false);
   });
 
-  it("suggests on continues and room replies in non-top-level threads when they carry forward a person's turn", () => {
+  it("suggests on continues and room replies in a thread that answers someone else when they carry forward a person's turn", () => {
     const attachedChild = {
       ...USER_THREAD,
       parentThreadId: ThreadId.make("thread-parent"),
@@ -302,7 +217,11 @@ describe("shouldSuggestNextMessage", () => {
         readonly fromAgent: { readonly participantId: ThreadParticipantId | null };
         readonly requestKind: "hand_off" | "reply";
         readonly requestOutcome: "cancelled";
-        readonly trigger: "serverRestart" | "usageLimitReset" | "accountSwitch";
+        readonly trigger:
+          | "serverRestart"
+          | "usageLimitReset"
+          | "accountSwitch"
+          | "verificationRetry";
         readonly notSent: true;
       }> = {},
     ) => ({
@@ -382,18 +301,27 @@ describe("shouldSuggestNextMessage", () => {
       }),
     ).toBe(true);
 
-    // Output of a command the user ran carries on the turn before it, even with earlier
-    // output in between. On a parent's request, it does not qualify.
-    const firstOutput = msg("command-output:run-1");
-    const secondOutput = msg("command-output:run-2");
-    const suggestsAfterOutput = (starter: ReturnType<typeof msg>) =>
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: secondOutput,
-        thread: { ...attachedChild, messages: [starter, firstOutput, secondOutput] },
-      });
-    expect(suggestsAfterOutput(msg("msg-person", { composer: "typed" }))).toBe(true);
-    expect(suggestsAfterOutput(msg("msg-parent-req", { fromThread: childRequest }))).toBe(false);
+    // Output of a command the user ran, or a failed check's retry, carries on the turn before
+    // it, even with an earlier one in between. On a parent's request, it does not qualify.
+    const results = [
+      [msg("command-output:run-1"), msg("command-output:run-2")],
+      [
+        msg("msg-retry-1", { trigger: "verificationRetry" }),
+        msg("msg-retry-2", { trigger: "verificationRetry" }),
+      ],
+    ] as const;
+    for (const [first, second] of results) {
+      const suggestsAfter = (starter: ReturnType<typeof msg>) =>
+        shouldSuggestNextMessage({
+          origin: "automatic",
+          message: second,
+          thread: { ...attachedChild, messages: [starter, first, second] },
+        });
+      expect(suggestsAfter(msg("msg-person", { composer: "typed" })), second.id).toBe(true);
+      expect(suggestsAfter(msg("msg-parent-req", { fromThread: childRequest })), second.id).toBe(
+        false,
+      );
+    }
 
     // Continuing a parent request (even after an earlier person turn, a steered aside, or a restart) does not qualify.
     const limitAfterParent = msg("msg-limit-parent", { trigger: "usageLimitReset" });
@@ -414,40 +342,5 @@ describe("shouldSuggestNextMessage", () => {
         },
       }),
     ).toBe(false);
-
-    // A scheduled run's own continue does not qualify, while continuing a follow-up the user sent does.
-    const scheduledThread = {
-      ...USER_THREAD,
-      scheduledRun: {
-        taskId: ScheduledTaskId.make("task-1"),
-        taskName: "Nightly",
-        slotUtc: "2026-11-24T00:00:00.000Z",
-      },
-    };
-    const scheduledContinue = msg("msg-sched-continue", { trigger: "usageLimitReset" });
-    expect(
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: scheduledContinue,
-        thread: {
-          ...scheduledThread,
-          messages: [msg("msg-sched-initial"), scheduledContinue],
-        },
-      }),
-    ).toBe(false);
-    expect(
-      shouldSuggestNextMessage({
-        origin: "automatic",
-        message: scheduledContinue,
-        thread: {
-          ...scheduledThread,
-          messages: [
-            msg("msg-sched-initial"),
-            msg("msg-user-followup", { composer: "typed" }),
-            scheduledContinue,
-          ],
-        },
-      }),
-    ).toBe(true);
   });
 });

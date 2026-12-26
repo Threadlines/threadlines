@@ -190,7 +190,12 @@ import {
   resolveActiveAgentGitScopes,
 } from "@threadlines/shared/agentGitGuardrails";
 import type { ProviderTurnOrigin } from "@threadlines/contracts";
-import { shouldSuggestNextMessage, continuesPersonTurn, turnMessageOrigin } from "../turnOrigin.ts";
+import {
+  continuesPersonTurn,
+  shouldSuggestNextMessage,
+  turnMessageOrigin,
+  waitsForNextMessage,
+} from "../turnOrigin.ts";
 import { negotiatesSuggestionsAtStartup } from "../../provider/promptSuggestions.ts";
 import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
@@ -2322,11 +2327,11 @@ const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     );
     // ACP negotiates native suggestions only at startup. Avoid requesting
-    // them on unattended sessions. Local samplers and Claude gate each turn.
+    // them where replies go to someone else (shouldSuggestNextMessage). Local
+    // samplers and Claude gate each turn.
     const automatedSession =
       isAttachedChild(thread) ||
       (thread.remoteOrigin ?? null) !== null ||
-      (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
     syncUnixComputerSelection(toolSettings);
     const computerToolsWanted = fencedOff ? "" : computerMode(toolSettings);
@@ -3874,7 +3879,6 @@ const make = Effect.gen(function* () {
         shouldSuggestNextMessage({
           origin: input.turnOrigin,
           message: storedMessage,
-          fromThread: input.fromThread,
           participantId: input.participantId,
           thread,
         }));
@@ -6571,33 +6575,32 @@ const make = Effect.gen(function* () {
             roomAgentCount: 1 + activeParticipants(suggestionThread).length,
             chatMessageCount: turnThread.messageCount,
             ...(clientDevice !== undefined ? { clientDevice } : {}),
-            // Goals and queued messages already have a next step. Check the
-            // thread again just before making an extra model request.
+            // Goals and queued messages already have a next step, and a run
+            // with nothing to report files itself away unread. Check again
+            // just before making an extra model request.
             ...((turnRequest.interactionMode ?? thread.interactionMode) !== "plan" &&
             suggestionThread.goal?.status !== "active" &&
             !suggestionThread.queuedFollowUps?.some((queued) => queued.messageId !== message.id) &&
             shouldSuggestNextMessage({
               origin,
               message,
-              fromThread: event.payload.fromThread,
               participantId: event.payload.participantId,
               thread: suggestionThread,
             })
               ? {
                   suggestNextMessage: true,
-                  suggestionReady: projectionSnapshotQuery
-                    .getThreadShellById(event.payload.threadId)
-                    .pipe(
-                      Effect.map(
-                        (result) =>
-                          Option.isSome(result) &&
-                          !result.value.archivedAt &&
-                          result.value.interactionMode !== "plan" &&
-                          result.value.goal?.status !== "active" &&
-                          !result.value.queuedFollowUps?.length,
-                      ),
-                      Effect.orElseSucceed(() => false),
+                  suggestionReady: waitsForNextMessage(
+                    projectionSnapshotQuery,
+                    event.payload.threadId,
+                  ).pipe(
+                    Effect.flatMap((ready) =>
+                      ready && origin === "task" && Option.isSome(scheduledTasks)
+                        ? scheduledTasks.value
+                            .nothingToReport(event.payload.threadId, message.id)
+                            .pipe(Effect.map((quiet) => !quiet))
+                        : Effect.succeed(ready),
                     ),
+                  ),
                 }
               : {}),
             ...(resend !== undefined ? { resend } : {}),
@@ -6985,19 +6988,7 @@ const make = Effect.gen(function* () {
         ...(steerSuggestsNextMessage
           ? {
               suggestNextMessage: true,
-              suggestionReady: projectionSnapshotQuery
-                .getThreadShellById(event.payload.threadId)
-                .pipe(
-                  Effect.map(
-                    (result) =>
-                      Option.isSome(result) &&
-                      !result.value.archivedAt &&
-                      result.value.interactionMode !== "plan" &&
-                      result.value.goal?.status !== "active" &&
-                      !result.value.queuedFollowUps?.length,
-                  ),
-                  Effect.orElseSucceed(() => false),
-                ),
+              suggestionReady: waitsForNextMessage(projectionSnapshotQuery, event.payload.threadId),
             }
           : {}),
       })
@@ -12306,17 +12297,6 @@ const make = Effect.gen(function* () {
 
       const sessionKey = participantSessionKey(input.threadId, input.participantId);
       const scheduledRunTools = options.scheduledRun === true;
-      const draftDriverKind = scheduledRunTools
-        ? Option.getOrUndefined(
-            yield* providerService
-              .getInstanceInfo(input.modelSelection.instanceId)
-              .pipe(Effect.option),
-          )?.driverKind
-        : undefined;
-      const suppressStartupSuggestions =
-        scheduledRunTools &&
-        draftDriverKind !== undefined &&
-        negotiatesSuggestionsAtStartup(draftDriverKind);
       const invitesOn = agentInvitesMode(settings) !== "off";
       const threadsOn = agentThreadsMode(settings) !== "off";
       const roomToolsWanted = invitesOn || threadsOn || scheduledRunTools;
@@ -12354,7 +12334,6 @@ const make = Effect.gen(function* () {
               return { computerTools: true };
             })()
           : {}),
-        ...(suppressStartupSuggestions ? { promptSuggestions: false } : {}),
       });
 
       if (
@@ -12576,7 +12555,6 @@ const make = Effect.gen(function* () {
         modelSelection: hint.modelSelection,
         early: { runtimeMode: saferRuntimeMode(hint.runtimeMode, thread.runtimeMode) },
         preloadedShell: thread,
-        initialSuggestNextMessage: false,
       });
     }).pipe(
       Effect.catchCause((cause) =>

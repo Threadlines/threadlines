@@ -477,6 +477,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const handlers = makeRoomToolHandlers({
       engine,
       readThread,
+      readThreadShell,
       readProjectRoot: (projectId) =>
         snapshots.getProjectShellById(projectId).pipe(
           Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
@@ -487,13 +488,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         providers.getProviders.pipe(
           Effect.map((all) => all.find((provider) => provider.instanceId === instanceId)?.driver),
         ),
-      roomToolsOf: (sessionKey) =>
-        providerService.listSessions().pipe(
-          Effect.map(
-            (sessions) => sessions.find((entry) => entry.threadId === sessionKey)?.roomTools,
-          ),
-          Effect.orElseSucceed(() => undefined),
-        ),
+      listSessions: () => providerService.listSessions().pipe(Effect.orElseSucceed(() => [])),
       modelNameOf,
       threadTitleOf: (threadId) =>
         readThreadShell(threadId).pipe(

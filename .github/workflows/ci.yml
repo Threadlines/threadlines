@@ -229,12 +229,14 @@ jobs:
       matrix:
         include:
           - name: Typecheck Web
+            scope: web
             command: vp exec vp run --filter @threadlines/web typecheck
           - name: Typecheck Server
             command: vp exec vp run --filter @threadlines/server typecheck
           - name: Typecheck Packages
             command: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' --filter '!@threadlines/server' typecheck
           - name: Web Unit Test
+            scope: web
             command: vp exec vp run --filter @threadlines/web test
     steps:
       - name: Reuse passing pull_request CI verdict
@@ -246,12 +248,23 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # The build verifies the vendored Effect source. Tests use the
+        # installed package and only need the marketing site's source files.
+        with: &test-checkout
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/.repos/effect/
+            !/docs/marketing/
+            !/docs/design/*.png
+            !/apps/marketing/public/
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
+          install-scope: ${{ matrix.scope || 'all' }}
           skip-electron-download: "true"
 
       - name: ${{ matrix.name }}
@@ -276,6 +289,7 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *test-checkout
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -320,12 +334,14 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *test-checkout
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
+          install-scope: server
           skip-electron-download: "true"
 
       - name: Server test
@@ -363,6 +379,14 @@ jobs:
       fail-fast: false
       matrix:
         suite: [desktop, native, packages, server, providers, git, builds, index, cleanup]
+        include:
+          - { suite: native, scope: desktop }
+          - { suite: server, scope: server }
+          - { suite: providers, scope: server }
+          - { suite: git, scope: server }
+          - { suite: builds, scope: server }
+          - { suite: index, scope: server }
+          - { suite: cleanup, scope: server }
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -374,6 +398,7 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *test-checkout
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
@@ -381,6 +406,7 @@ jobs:
         with:
           # One Windows cache writer on full main runs.
           cache-mode: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'desktop' && 'write' || 'read' }}
+          install-scope: ${{ matrix.scope || 'all' }}
           skip-electron-download: "true"
 
       # Parallel desktop tests can race to extract electron.exe on first import.
@@ -473,12 +499,14 @@ jobs:
       - name: Checkout
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *test-checkout
 
       - name: Setup Vite+ and install dependencies
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
+          install-scope: web
           skip-electron-download: "true"
 
       # Hosted ubuntu-latest images already ship Chromium's shared libraries.

@@ -11,15 +11,13 @@
  * The timeline reads the anchor once when it mounts and writes it once when
  * it is left; nothing here runs while scrolling.
  */
-import type { NotePosition } from "./components/chat/progressNotes";
-
 /** The row at the top of the view, and how far into it the view starts. */
 export interface ScrollAnchor {
   readonly rowKey: string;
   readonly offsetPx: number;
-  /** How far progress notes had folded (HeldNotes.through), so the row is
-   *  still there to come back to. */
-  readonly notesFoldedThrough?: NotePosition | undefined;
+  /** When the reader took hold of the chat (HeldFeed.at), so the row is still
+   *  there to come back to. */
+  readonly feedHeldAt?: string | undefined;
 }
 
 /** Threads remembered at once; the one left longest ago goes first. */

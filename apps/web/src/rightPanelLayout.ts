@@ -3,7 +3,7 @@ import { type RefCallback, useCallback, useEffect, useRef } from "react";
 import { isElectron } from "./env";
 import { useMediaQuery } from "./hooks/useMediaQuery";
 import { useSettings } from "./hooks/useSettings";
-import { publishMainAreaEndInset } from "./mainAreaLayout";
+import { publishFloatingPanelInset, publishMainAreaEndInset } from "./mainAreaLayout";
 
 export const RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY = "(max-width: 980px)";
 
@@ -86,6 +86,29 @@ export function useRightPanelInsetRef(): RefCallback<HTMLElement> {
       publishMainAreaEndInset(0);
     };
   }, []);
+}
+
+/**
+ * The same for a panel that floats over the page (RightPanelSheet in a narrow
+ * window), so notices sit beside it instead of under it. Attach the returned
+ * ref to the panel; it publishes only while `floating`.
+ */
+export function useFloatingPanelInsetRef(floating: boolean): RefCallback<HTMLElement> {
+  return useCallback(
+    (node: HTMLElement | null) => {
+      if (!node || !floating || typeof ResizeObserver === "undefined") return undefined;
+      const publish = () =>
+        publishFloatingPanelInset(node, Math.round(node.getBoundingClientRect().width));
+      const observer = new ResizeObserver(publish);
+      observer.observe(node);
+      publish();
+      return () => {
+        observer.disconnect();
+        publishFloatingPanelInset(node, 0);
+      };
+    },
+    [floating],
+  );
 }
 
 /**

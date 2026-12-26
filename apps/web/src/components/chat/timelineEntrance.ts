@@ -18,6 +18,7 @@ export const TIMELINE_ENTRANCE_ANIMATION_ID = "timeline-entrance";
 // on their dim level, not full strength.
 const ROW_ENTRANCE: Keyframe[] = [{ offset: 0, opacity: 0, transform: "translateY(3px)" }];
 const DETAIL_ENTRANCE: Keyframe[] = [{ offset: 0, opacity: 0 }];
+const BAR_ENTRANCE: Keyframe[] = [{ offset: 0, opacity: 0, transform: "scaleY(0.2)" }];
 
 function playEntrance(
   element: HTMLElement | null,
@@ -42,6 +43,11 @@ function playEntrance(
 /** A live row settling into the timeline. */
 export function rowEntranceRef(element: HTMLElement | null) {
   return playEntrance(element, ROW_ENTRANCE, 180);
+}
+
+/** A step's bar rising in its Feed. */
+export function barEntranceRef(element: HTMLElement | null) {
+  return playEntrance(element, BAR_ENTRANCE, 260);
 }
 
 /** A detail that arrives after its row already exists. */

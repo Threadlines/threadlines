@@ -3524,11 +3524,15 @@ export function registerChatViewSuiteHooks(): void {
   });
 
   afterAll(async () => {
+    await __resetLocalApiForTests();
     await rpcHarness.disconnect();
     await worker.stop();
   });
 
   beforeEach(async () => {
+    // Stop subscriptions before the mock server closes their streams.
+    // Otherwise the client starts retrying them between tests.
+    await __resetLocalApiForTests();
     await rpcHarness.reset({
       resolveUnary: resolveWsRpc,
       getInitialStreamValues: (request) => {
@@ -3588,7 +3592,6 @@ export function registerChatViewSuiteHooks(): void {
         return [];
       },
     });
-    await __resetLocalApiForTests();
     await setViewport(DEFAULT_VIEWPORT);
     localStorage.clear();
     // Each spec is a fresh window: session storage would otherwise carry the

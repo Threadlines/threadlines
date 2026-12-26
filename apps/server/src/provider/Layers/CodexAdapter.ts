@@ -40,7 +40,6 @@ import {
   RuntimeRequestId,
   RuntimeTaskId,
   ProviderApprovalDecision,
-  type ProviderStartReviewInput,
   ThreadId,
   TurnId,
   type ProviderSteerTurnInput,
@@ -742,7 +741,7 @@ export interface CodexAdapterLiveOptions {
 /** A session's suggestions: the turns to suggest after, and the one being made. */
 interface CodexSuggestionState {
   readonly allowed: boolean;
-  /** Turns a person started, with the model each runs on, until they end. */
+  /** Turns whose reply waits for a person, with the model each runs on, until they end. */
   readonly awaiting: Map<
     TurnId,
     {
@@ -4629,37 +4628,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     if (pendingContextSeedText !== undefined) {
       session.pendingContextSeedText = undefined;
     }
-    const promptSuggestions = options?.promptSuggestions;
-    if (
-      input.suggestNextMessage === true &&
-      input.interactionMode !== "plan" &&
-      promptSuggestions &&
-      session.suggestions.allowed
-    ) {
-      // A turn quicker than its own start reply has ended already.
-      const ended = session.suggestions.endedUnmarked.get(turn.turnId);
-      session.suggestions.endedUnmarked.delete(turn.turnId);
-      const fallbackModel = session.turnProgress.activeModel;
-      if (ended === undefined) {
-        session.suggestions.awaiting.set(turn.turnId, {
-          model,
-          ...(fallbackModel !== undefined ? { fallbackModel } : {}),
-          ready: input.suggestionReady ?? Effect.succeed(true),
-        });
-      } else if (ended.completed) {
-        yield* startSuggestion({
-          promptSuggestions,
-          threadId: session.threadId,
-          runtime: session.runtime,
-          scope: session.scope,
-          suggestions: session.suggestions,
-          turnId: turn.turnId,
-          model,
-          ...(fallbackModel !== undefined ? { fallbackModel } : {}),
-          ready: input.suggestionReady ?? Effect.succeed(true),
-          completedEventId: ended.eventId,
-        });
-      }
+    if (input.suggestNextMessage === true && input.interactionMode !== "plan") {
+      yield* suggestAfterTurn(session, {
+        turnId: turn.turnId,
+        model,
+        ready: input.suggestionReady ?? Effect.succeed(true),
+      });
     }
     return turn;
   });
@@ -4695,7 +4669,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   });
 
   const startReview: NonNullable<CodexAdapterShape["startReview"]> = Effect.fn("startReview")(
-    function* (input: ProviderStartReviewInput) {
+    function* (input) {
       const session = yield* requireSession(input.threadId);
       yield* reloadMcpServersIfStale(session);
       const reviewTurn = yield* session.runtime
@@ -4714,6 +4688,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             reviewTurn.turnId,
             session.turnProgress.activeModel,
           );
+        }
+        if (input.suggestionReady !== undefined) {
+          yield* suggestAfterTurn(session, {
+            turnId: reviewTurn.turnId,
+            model: input.modelSelection?.model,
+            ready: input.suggestionReady,
+          });
         }
       }
       return reviewTurn;
@@ -5444,10 +5425,47 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     input.suggestions.making = yield* makeSuggestion(input).pipe(Effect.forkIn(input.scope));
   });
 
+  /** Asks for a suggestion once `turnId` completes, or now when it already has. */
+  const suggestAfterTurn = Effect.fnUntraced(function* (
+    session: CodexAdapterSessionContext,
+    turn: {
+      readonly turnId: TurnId;
+      readonly model: string | undefined;
+      readonly ready: Effect.Effect<boolean>;
+    },
+  ) {
+    const promptSuggestions = options?.promptSuggestions;
+    const { suggestions } = session;
+    if (!promptSuggestions || !suggestions.allowed) return;
+    // A turn quicker than its own start reply has ended already.
+    const ended = suggestions.endedUnmarked.get(turn.turnId);
+    suggestions.endedUnmarked.delete(turn.turnId);
+    const fallbackModel = session.turnProgress.activeModel;
+    const request = {
+      model: turn.model,
+      ...(fallbackModel !== undefined ? { fallbackModel } : {}),
+      ready: turn.ready,
+    };
+    if (ended === undefined) {
+      suggestions.awaiting.set(turn.turnId, request);
+    } else if (ended.completed) {
+      yield* startSuggestion({
+        ...request,
+        promptSuggestions,
+        threadId: session.threadId,
+        runtime: session.runtime,
+        scope: session.scope,
+        suggestions,
+        turnId: turn.turnId,
+        completedEventId: ended.eventId,
+      });
+    }
+  });
+
   /**
    * Follows a session's turns for its suggestions: a turn that starts ends
-   * the one being made, and a turn a person started that completes starts
-   * the next, in the session's scope.
+   * the one being made, and an awaited turn that completes starts the next,
+   * in the session's scope.
    */
   const followTurnsForSuggestions = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;

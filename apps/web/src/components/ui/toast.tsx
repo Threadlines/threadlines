@@ -37,7 +37,7 @@ import { buttonVariants } from "~/components/ui/button";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { usePageAttended } from "~/lib/pageAttention";
-import { useRightPanelInsetStyle } from "~/mainAreaLayout";
+import { useNoticePlacement } from "~/mainAreaLayout";
 import { useCollisionPadding } from "~/sideStrips";
 import { resolveThreadRouteTarget } from "~/threadRoutes";
 import { useNoticesRaisedAboveBackdrops } from "./noticeLayer";
@@ -767,7 +767,7 @@ function Toasts({ position = "top-right" }: { position: ToastPosition }) {
   );
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
   const raisedAboveBackdrops = useNoticesRaisedAboveBackdrops();
-  const rightPanelInsetStyle = useRightPanelInsetStyle();
+  const placement = useNoticePlacement();
   const windowInFront = usePageAttended();
   const hiddenForThread = toasts.filter(
     (toast) =>
@@ -815,8 +815,9 @@ function Toasts({ position = "top-right" }: { position: ToastPosition }) {
           // would go to whichever was added to the body last, and the browser
           // page and the device float both arrive after this viewport.
           // A dimmed backdrop is the exception: the user is in a dialog, and
-          // a notice raised then must not sit blurred underneath it.
-          raisedAboveBackdrops ? "z-60" : "z-45",
+          // a notice raised then must not sit blurred underneath it. So is a
+          // floating right panel that leaves no room for notices beside it.
+          raisedAboveBackdrops || placement.overPanel ? "z-60" : "z-45",
           "fixed mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-[20rem] [--toast-header-offset:52px] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(6)]",
           // Vertical positioning
           "data-[position*=top]:top-[calc(var(--toast-inset)+var(--toast-header-offset))]",
@@ -844,7 +845,7 @@ function Toasts({ position = "top-right" }: { position: ToastPosition }) {
         )}
         style={
           {
-            ...rightPanelInsetStyle,
+            ...placement.style,
             "--toast-frontmost-height": `${visibleToastLayout.frontmostHeight}px`,
           } as CSSProperties
         }

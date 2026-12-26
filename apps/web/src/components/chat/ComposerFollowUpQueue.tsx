@@ -20,7 +20,9 @@ import {
 import { deriveDisplayedUserMessageState } from "~/lib/terminalContext";
 import { formatTranscriptHighlightContextLabel } from "~/lib/transcriptHighlightContext";
 import { cn } from "~/lib/utils";
+import type { QuestionReply } from "../../questionReply";
 import { type AgentModelLabeler, type RoomAgentLabel, roomAgentKey } from "../../rooms";
+import { QuestionReplyLine } from "./QuestionReply";
 
 /** A steer on its way into the running turn, shown until the turn takes it. */
 export interface ComposerPendingSteer {
@@ -134,6 +136,7 @@ const SEND_NOW_ACTION_CLASS =
 export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   steering,
   queued,
+  questionReplies,
   paused,
   roomAgents = null,
   modelLabeler,
@@ -146,6 +149,8 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
 }: {
   readonly steering: ReadonlyArray<ComposerPendingSteer>;
   readonly queued: ReadonlyArray<OrchestrationQueuedFollowUp>;
+  /** What the queued answers to an agent's questions say, by message id. */
+  readonly questionReplies?: ReadonlyMap<string, QuestionReply> | undefined;
   readonly paused: boolean;
   /** In a room, who each queued message is for. */
   readonly roomAgents?: ReadonlyMap<string, RoomAgentLabel> | null;
@@ -184,6 +189,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
         <QueuedFollowUpLine
           key={followUp.messageId}
           followUp={followUp}
+          questionReply={questionReplies?.get(followUp.messageId)}
           paused={paused}
           roomAgents={roomAgents}
           modelLabeler={modelLabeler}
@@ -211,6 +217,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
  */
 function QueuedFollowUpLine({
   followUp,
+  questionReply,
   paused,
   roomAgents,
   modelLabeler,
@@ -223,6 +230,7 @@ function QueuedFollowUpLine({
   onRemove,
 }: {
   readonly followUp: OrchestrationQueuedFollowUp;
+  readonly questionReply: QuestionReply | undefined;
   readonly paused: boolean;
   readonly roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
   readonly modelLabeler: AgentModelLabeler | undefined;
@@ -314,7 +322,11 @@ function QueuedFollowUpLine({
           notUsers ? "text-muted-foreground" : "text-foreground/80",
         )}
       >
-        {renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)}
+        {questionReply ? (
+          <QuestionReplyLine reply={questionReply} />
+        ) : (
+          renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)
+        )}
       </span>
       {byAgent && !fromOutside ? null : (
         <div className="flex shrink-0 items-center gap-0.5">

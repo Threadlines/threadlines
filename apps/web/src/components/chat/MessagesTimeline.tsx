@@ -139,6 +139,7 @@ import {
   FileIcon,
   FileTextIcon,
   GitForkIcon,
+  ImageIcon,
   KeyRoundIcon,
   LoaderIcon,
   LogInIcon,
@@ -304,6 +305,8 @@ import {
   type OpenSection,
   onceFoldDrawn,
 } from "./openFolds";
+import { createStillEnd, END_ROOM_ATTRIBUTE, type StillEnd } from "./stillEnd";
+import { userWrote } from "./timelineRowKinds";
 import { ShowLessButton } from "./ShowLessButton";
 import {
   WorkingAnchorDots,
@@ -351,6 +354,7 @@ import {
   foldedSideExchanges,
   sideLive,
   sideResult,
+  sideRowId,
   sideStatus,
   type SideAnswerView,
 } from "./sideAnswers";
@@ -365,16 +369,28 @@ import {
   useAllowedGitLabHosts,
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
+import { feedTailEntries, isFeedList, isRecordedCall } from "./feed";
 import {
-  type HeldNotes,
-  newestAgentMessage,
-  nextHeldNotes,
-  type ProgressNotesView,
-  readOpenedProgress,
-  rememberOpenedProgress,
+  FeedBars,
+  type FeedBarGroup,
+  FeedFiles,
+  FeedUpdate,
+  FeedWords,
+  COMPACT_FEED_PX,
+  useFeedWidth,
+} from "./FeedRow";
+import { feedStep, isCheckpointFileList, readFeedFacts } from "./feedSteps";
+import {
+  feedPartId,
+  type FeedView,
+  type HeldFeed,
+  newestFeedEvent,
+  nextHeldFeed,
+  readOpenedFeeds,
+  rememberOpenedFeeds,
   useReaderHoldsChat,
-  withProgressOpen,
-} from "./progressNotes";
+  withFeedOpen,
+} from "./feedView";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
 
 // ---------------------------------------------------------------------------
@@ -439,8 +455,8 @@ interface TimelineRowSharedState {
     | undefined;
   /** Opens or folds a side exchange's row in the chat. */
   onSetSideAnswerOpen: (sideTurnId: SideTurnId, open: boolean) => void;
-  /** Opens or folds a Progress row, in place. */
-  onToggleProgress: (rowId: string, open: boolean) => void;
+  /** Opens or folds a Feed's list or one part of it (feedPartId), in place. */
+  onToggleFeed: (id: string, open: boolean) => void;
   /** Scrolls to a message, or to a side exchange's row by its id. */
   onRevealMessage: (messageId: MessageId) => void;
   /** Shows a sent message's picked element again in the preview; absent
@@ -541,7 +557,13 @@ type AgentLabelResolver = (
 ) => RoomAgentLabel | undefined;
 const TimelineAgentLabelCtx = createContext<AgentLabelResolver>(() => undefined);
 const TIMELINE_LIST_HEADER = <div className="h-3 sm:h-4" />;
-const TIMELINE_LIST_FOOTER = <div className="h-3 sm:h-4" />;
+const END_ROOM = <div aria-hidden="true" {...{ [END_ROOM_ATTRIBUTE]: "" }} />;
+const TIMELINE_LIST_FOOTER = (
+  <>
+    <div className="h-3 sm:h-4" />
+    {END_ROOM}
+  </>
+);
 const EMPTY_TIMELINE_SKILLS: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">> = [];
 type McpAuthReconnectStatus = "running" | "completed";
 // What holds the list: a finger (until its glide settles) or a mouse button.
@@ -722,7 +744,7 @@ function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
   if (message >= 0) return message;
   return rows.findIndex(
     (row) =>
-      (row.kind === "progress" && row.noteIds.includes(id)) ||
+      (row.kind === "feed" && (row.noteIds.includes(id) || row.foldedAskIds.includes(id))) ||
       (row.kind === "review-arrival" &&
         (row.id === id ||
           row.view.question.id === id ||
@@ -1003,6 +1025,8 @@ interface MessagesTimelineProps {
    * Each shows as a row after its turn's content. Stable while unchanged.
    */
   noteSuggestions?: ReadonlyArray<ProjectNoteSuggestion> | undefined;
+  /** Turns whose older steps are still to come. */
+  incompleteTurnIds?: ReadonlySet<TurnId> | undefined;
   /** Keeps or discards a suggested note; rejects with what went wrong. */
   onResolveNoteSuggestion?: NoteSuggestionResolver | undefined;
   /** Puts a message an MCP app card asked to send into the composer. */
@@ -1139,6 +1163,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   checkBacks,
   onCancelCheckBack: onCancelCheckBackProp,
   noteSuggestions = EMPTY_NOTE_SUGGESTIONS,
+  incompleteTurnIds,
   onResolveNoteSuggestion: onResolveNoteSuggestionProp,
   onPutMcpAppMessage: onPutMcpAppMessageProp,
   activeStatusLabel,
@@ -1274,25 +1299,30 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return readThreadScroll(scrollMemory.threadKey);
   });
   const opensAtRememberedPlace = rememberedPlace !== null;
-  // How this chat's progress notes fold (progressNotes.ts).
-  const foldsProgressNotes = useSettings((settings) => settings.foldProgressNotes);
-  const [heldNotes, setHeldNotes] = useState<HeldNotes | null>(() =>
-    rememberedPlace?.notesFoldedThrough === undefined
+  // How this chat's Feeds stand (feedView.ts).
+  const showsFeed = useSettings((settings) => settings.foldProgressNotes);
+  const [heldFeed, setHeldFeed] = useState<HeldFeed | null>(() =>
+    rememberedPlace?.feedHeldAt === undefined
       ? null
-      : { through: rememberedPlace.notesFoldedThrough, newestId: null },
+      : { at: rememberedPlace.feedHeldAt, newestId: null },
   );
-  const [openedProgress, setOpenedProgress] = useState(() => readOpenedProgress(routeThreadKey));
+  const [openedFeeds, setOpenedFeeds] = useState(() => readOpenedFeeds(routeThreadKey));
   useEffect(() => {
-    rememberOpenedProgress(routeThreadKey, openedProgress);
-  }, [openedProgress, routeThreadKey]);
-  const notesFoldedThrough = heldNotes?.through ?? null;
-  const progressNotes = useMemo<ProgressNotesView | null>(
-    () => (foldsProgressNotes ? { through: notesFoldedThrough, opened: openedProgress } : null),
-    [foldsProgressNotes, notesFoldedThrough, openedProgress],
+    rememberOpenedFeeds(routeThreadKey, openedFeeds);
+  }, [openedFeeds, routeThreadKey]);
+  const feedHeldAt = heldFeed?.at ?? null;
+  const feed = useMemo<FeedView | null>(
+    () => (showsFeed ? { heldAt: feedHeldAt, opened: openedFeeds } : null),
+    [feedHeldAt, openedFeeds, showsFeed],
   );
-  const openProgress = useCallback(
-    (rowId: string) => setOpenedProgress((opened) => withProgressOpen(opened, rowId, true)),
+  const onToggleFeed = useCallback(
+    (id: string, open: boolean) => setOpenedFeeds((opened) => withFeedOpen(opened, id, open)),
     [],
+  );
+  /** Opens the update a note went into. */
+  const openFeedNote = useCallback(
+    (feedId: string, messageId: MessageId) => onToggleFeed(feedPartId(feedId, messageId), true),
+    [onToggleFeed],
   );
   const roomAgentNames = useRoomAgentNames(roomAgents);
   // In a room with teammates each agent goes by its name there. Anywhere else
@@ -1341,12 +1371,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       workingParticipantId,
       roomAgentNames,
       noteSuggestions,
-      progressNotes,
+      feed,
+      incompleteTurnIds,
       workspaceRoot,
     }),
     [
+      feed,
+      incompleteTurnIds,
       workspaceRoot,
-      progressNotes,
       noteSuggestions,
       workingParticipantId,
       roomAgentNames,
@@ -1383,24 +1415,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Index the full text of folded side exchanges and progress notes.
+  // Index the full text of folded side exchanges and of every update.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
     if (!findOpen) return rows;
     const folded = foldedSideExchanges(sideAnswers, openedSideTurns);
-    const progress = rows.flatMap((row) => (row.kind === "progress" && !row.open ? [row.id] : []));
-    if (folded.length === 0 && progress.length === 0) return rows;
+    const feeds = rows.flatMap((row) => (row.kind === "feed" && !row.open ? [row.id] : []));
+    if (folded.length === 0 && feeds.length === 0) return rows;
     const opened = new Map(openedSideTurns);
     for (const sideTurnId of folded) opened.set(sideTurnId, true);
     return deriveFindTimelineRows({
       ...rowsInput,
       openedSideTurns: opened,
-      progressNotes: progressNotes && {
-        ...progressNotes,
-        opened: new Set([...progressNotes.opened, ...progress]),
-      },
+      feed: feed && { ...feed, opened: new Set([...feed.opened, ...feeds]) },
     });
-  }, [findOpen, openedSideTurns, progressNotes, rows, rowsInput, sideAnswers]);
+  }, [feed, findOpen, openedSideTurns, rows, rowsInput, sideAnswers]);
   // How many times find asked each folded row to open: each ask opens it,
   // even after the reader folded it again.
   const [findOpenRequests, setFindOpenRequests] =
@@ -1469,7 +1498,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   if (searchTarget && searchRow && searchTarget.requestKey !== openedReviewJump) {
     setOpenedReviewJump(searchTarget.requestKey);
     if (searchRow.kind === "review-arrival") onFindOpenSideExchange(searchRow.view.sideTurnId);
-    if (searchRow.kind === "progress") openProgress(searchRow.id);
+    if (searchRow.kind === "feed") openFeedNote(searchRow.id, searchTarget.messageId);
   }
   // Wait for the answer body before scrolling. If the reader folds it again
   // the header must not become a second scroll target for the same jump.
@@ -1539,19 +1568,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const touchLiftListenersRef = useRef<AbortController | null>(null);
   const pointerReleaseListenersRef = useRef<AbortController | null>(null);
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
-  // Progress notes fold as a message lands, while the reader follows the end
-  // and has nothing in the chat under their hands.
-  const newestMessage = useMemo(() => newestAgentMessage(timelineEntries), [timelineEntries]);
-  const readerHoldsChat = useReaderHoldsChat(timelineContainerRef, newestMessage?.id ?? null);
+  // Updates shorten as a step or your message lands, while the reader follows
+  // the end and has nothing in the chat under their hands.
+  const newestEvent = useMemo(() => newestFeedEvent(timelineEntries), [timelineEntries]);
+  const readerHoldsChat = useReaderHoldsChat(timelineContainerRef, newestEvent?.id ?? null);
   if (!detailPending) {
-    const nextHeld = nextHeldNotes(heldNotes, {
+    const nextHeld = nextHeldFeed(heldFeed, {
       following: autoStickToBottom && !listHeld && !readerHoldsChat,
-      newest: newestMessage,
+      newest: newestEvent,
     });
-    if (nextHeld !== heldNotes) setHeldNotes(nextHeld);
+    if (nextHeld !== heldFeed) setHeldFeed(nextHeld);
   }
-  const notesFoldedThroughRef = useRef(notesFoldedThrough);
-  notesFoldedThroughRef.current = notesFoldedThrough;
+  const feedHeldAtRef = useRef(feedHeldAt);
+  feedHeldAtRef.current = feedHeldAt;
   // The timeline's width, for guessing how tall an undrawn row is. Read on
   // first use, then kept current by the resize observer.
   const timelineWidthRef = useRef(0);
@@ -1582,7 +1611,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
         }
       } else if (
-        (row.kind === "work" || row.kind === "progress" || row.kind === "review-group") &&
+        (row.kind === "work" || row.kind === "feed" || row.kind === "review-group") &&
         row.agentLine?.heads
       ) {
         hasAuthorLine =
@@ -1653,7 +1682,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       });
       rememberThreadScroll(
         scrollMemoryKey,
-        anchor && { ...anchor, notesFoldedThrough: notesFoldedThroughRef.current ?? undefined },
+        anchor && { ...anchor, feedHeldAt: feedHeldAtRef.current ?? undefined },
       );
     };
   }, [listRef, scrollMemoryKey]);
@@ -1822,6 +1851,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     drawn: boolean;
     showsEnd: boolean;
   } | null>(null);
+  const stillEndRef = useRef<StillEnd | null>(null);
   const [readingPosition] = useState(() =>
     holdReadingPosition(() => toggledRef.current?.rowId ?? null),
   );
@@ -1890,12 +1920,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [onIsAtEndChange, scheduleStickReArmCheck, setAutoStickToBottomState],
   );
 
-  const onToggleProgress = useCallback(
-    (rowId: string, open: boolean) =>
-      setOpenedProgress((opened) => withProgressOpen(opened, rowId, open)),
-    [],
-  );
-
   const planScrollTargetRowIndex = useMemo(
     () =>
       planScrollTarget
@@ -1939,7 +1963,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       const arrival =
         rowsForRevealRef.current[timelineMessageIndex(rowsForRevealRef.current, messageId)];
       if (arrival?.kind === "review-arrival") onFindOpenSideExchange(arrival.view.sideTurnId);
-      if (arrival?.kind === "progress") openProgress(arrival.id);
+      if (arrival?.kind === "feed") openFeedNote(arrival.id, messageId);
       let targetId = messageId;
       cancelMessageRevealRef.current = revealTimelineRow({
         getList: () => listRef.current,
@@ -1966,7 +1990,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         },
       });
     },
-    [listRef, markUserScrollIntent, onFindOpenSideExchange, openProgress],
+    [listRef, markUserScrollIntent, onFindOpenSideExchange, openFeedNote],
   );
 
   // A message jump still on its way ends when the reader takes the list
@@ -2044,11 +2068,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [listRef, markUserScrollIntent, onScrollToFold, rememberHeldPosition, scheduleStickReArmCheck],
   );
 
-  // "Show less" on a review or a run of notes: back to the row that opened
+  // "Show less" on a review or a list of updates: back to the row that opened
   // them, which the list may have dropped by now.
   const openSections = useMemo(
-    () => openTimelineSections(rows, { progress: openedProgress, sideTurns: openedSideTurns }),
-    [openedProgress, openedSideTurns, rows],
+    () => openTimelineSections(rows, { feeds: openedFeeds, sideTurns: openedSideTurns }),
+    [openedFeeds, openedSideTurns, rows],
   );
   const onCloseSection = useCallback(
     ({ headId }: OpenSection) => {
@@ -2064,7 +2088,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         animated: false,
         viewPosition: REVEAL_VIEW_POSITION,
       });
-      if (head.kind === "progress") onToggleProgress(headId, false);
+      if (head.kind === "feed") onToggleFeed(headId, false);
       if (head.kind === "review-arrival") onSetSideAnswerOpen(head.view.sideTurnId, false);
       let focused = false;
       cancelMessageRevealRef.current = revealTimelineRow({
@@ -2090,7 +2114,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         },
       });
     },
-    [cancelMessageReveal, listRef, markUserScrollIntent, onSetSideAnswerOpen, onToggleProgress],
+    [cancelMessageReveal, listRef, markUserScrollIntent, onSetSideAnswerOpen, onToggleFeed],
   );
   const getTimelineScroller = useCallback(
     () => listRef.current?.getScrollableNode?.() ?? null,
@@ -2277,6 +2301,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   const handleScroll = useCallback(
     (event: TimelineScrollEvent) => {
+      if (!autoStickToBottomRef.current) stillEndRef.current?.drop();
       const eventAtEnd = isTimelineScrollEventAtEnd(event);
       const nextIsAtEnd =
         eventAtEnd !== null ? eventAtEnd : Boolean(listRef.current?.getState?.().isAtEnd);
@@ -2325,6 +2350,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // own listeners hearing it; the scroll itself says the reader left.
       if (
         metrics !== null &&
+        !stillEndRef.current?.listIsBehind() &&
         upwardScrollDetectorRef.current.observe(metrics) &&
         autoStickToBottomRef.current &&
         !stickToBottomRequestPending
@@ -2693,13 +2719,28 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // frame and snap back. The list's position writes are DOM mutations, and
   // their observer runs before that frame paints. The scroll is written
   // directly: the list's scrollToEnd queues a render and lands after paint.
+  const feedWorksRef = useRef(false);
+  useLayoutEffect(() => {
+    feedWorksRef.current = showsFeed && isWorking;
+  }, [isWorking, showsFeed]);
   useEffect(() => {
-    const content = timelineContainerRef.current?.querySelector(".legend-list-content-container");
-    if (!legendListReady || !content || searchTargetRowIndex >= 0) {
+    const content = timelineContainerRef.current?.querySelector<HTMLElement>(
+      ".legend-list-content-container",
+    );
+    const scroller = listRef.current?.getScrollableNode?.();
+    if (
+      !legendListReady ||
+      !content ||
+      !(scroller instanceof HTMLElement) ||
+      searchTargetRowIndex >= 0
+    ) {
       return;
     }
+    const stillEnd = createStillEnd(scroller, content);
+    stillEndRef.current = stillEnd;
     const observer = new MutationObserver((records) => {
       if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
+        stillEnd.release();
         return;
       }
       // The list sizes its container and positions the rows directly inside
@@ -2715,19 +2756,26 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       }
       // Like the list's own follow, only while its last scroll left it at the
       // end; anything else that moved it (a followed link, find in page) wins.
-      const state = listRef.current?.getState?.();
-      const node = listRef.current?.getScrollableNode?.();
-      if (!state?.isWithinMaintainScrollAtEndThreshold || !(node instanceof HTMLElement)) {
+      if (!listRef.current?.getState?.().isWithinMaintainScrollAtEndThreshold) {
+        stillEnd.release();
         return;
       }
-      const end = state.contentLength - node.clientHeight;
-      if (end - node.scrollTop > 1) {
-        node.scrollTop = end;
-      }
+      stillEnd.follow(feedWorksRef.current);
     });
     observer.observe(content, { attributes: true, attributeFilter: ["style"], subtree: true });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      stillEnd.dispose();
+      stillEndRef.current = null;
+    };
   }, [legendListReady, listRef, routeThreadKey, searchTargetRowIndex]);
+
+  // Your next message folds the last Feed away: the chat starts over at its end.
+  const exchangeId = useMemo(
+    () => rows.findLast((row) => row.kind === "message" && userWrote(row.message))?.id,
+    [rows],
+  );
+  useLayoutEffect(() => stillEndRef.current?.drop({ now: true }), [exchangeId]);
 
   useEffect(() => {
     return () => {
@@ -2839,24 +2887,29 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return TIMELINE_LIST_FOOTER;
     }
     return (
-      <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
-        <div className="px-1">
-          {standaloneVerificationRuns.map((run) => (
-            <VerificationCheckCard
-              key={run.runId}
-              run={run}
-              isLatestRun={run.runId === latestVisibleVerificationRunId}
-              actions={verificationActions}
-              formatTime={formatCheckTime}
-              agentChecks={NO_AGENT_CHECKS}
-              agentName={null}
-            />
-          ))}
-          {showPausedVerificationNotice && verificationActions ? (
-            <VerificationPausedNotice onResume={() => verificationActions.onTogglePaused(false)} />
-          ) : null}
+      <>
+        <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
+          <div className="px-1">
+            {standaloneVerificationRuns.map((run) => (
+              <VerificationCheckCard
+                key={run.runId}
+                run={run}
+                isLatestRun={run.runId === latestVisibleVerificationRunId}
+                actions={verificationActions}
+                formatTime={formatCheckTime}
+                agentChecks={NO_AGENT_CHECKS}
+                agentName={null}
+              />
+            ))}
+            {showPausedVerificationNotice && verificationActions ? (
+              <VerificationPausedNotice
+                onResume={() => verificationActions.onTogglePaused(false)}
+              />
+            ) : null}
+          </div>
         </div>
-      </div>
+        {END_ROOM}
+      </>
     );
   }, [
     formatCheckTime,
@@ -2893,7 +2946,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
       ...(onInterrupt ? { onInterrupt } : {}),
       onSetSideAnswerOpen,
-      onToggleProgress,
+      onToggleFeed,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
       onImageExpand,
@@ -2948,7 +3001,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onStopSideAnswer,
       onInterrupt,
       onSetSideAnswerOpen,
-      onToggleProgress,
+      onToggleFeed,
       onRevealMessage,
       onRevealPickedElement,
       onImageExpand,
@@ -3120,7 +3173,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   containerRef={timelineContainerRef}
                   onOpenRow={onFindOpenRow}
                   onOpenSideExchange={onFindOpenSideExchange}
-                  onOpenProgress={openProgress}
+                  onOpenFeedNote={openFeedNote}
                   onStopFollowing={onFindStopFollowing}
                 />
               </div>
@@ -3238,9 +3291,13 @@ function rowBottomPadding(row: TimelineRow): string {
           : "pb-4";
       }
       return hasAnswerFooter(row) ? "pb-2" : "pb-1";
+    case "feed":
+      // The words' own margin, unless a list is open under them.
+      return "";
+    case "feed-update":
+      return "pb-[9px]";
     case "side-status":
     case "work":
-    case "progress":
     case "subagent-result":
     case "workflow-run":
     case "mcp-app":
@@ -3270,7 +3327,7 @@ function agentLineOffsets(row: TimelineRow): CSSProperties {
           ? [0, 8]
           : [4, 8]
         : row.kind === "message"
-          ? [2, 13]
+          ? [row.divided ? 10 : 2, 13]
           : row.kind === "subagent-result"
             ? // The block's middle, where its face sits.
               [0, 23]
@@ -3323,8 +3380,18 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       data-message-role={row.kind === "message" ? row.message.role : undefined}
       data-thread-search-target={isActiveSearchTarget ? "true" : undefined}
     >
-      {row.kind === "work" ? <WorkGroupSection row={row} /> : null}
-      {row.kind === "progress" ? <ProgressTimelineRow row={row} /> : null}
+      {row.kind === "work" ? (
+        row.feedTail ? (
+          <FeedTail row={row} />
+        ) : (
+          <WorkGroupSection row={row} />
+        )
+      ) : null}
+      {row.kind === "feed" ? <FeedTimelineRow row={row} /> : null}
+      {row.kind === "feed-update" ? <FeedUpdateTimelineRow row={row} /> : null}
+      {row.kind === "message" && row.divided ? (
+        <div className="mx-1 mb-[7px] border-t border-border" />
+      ) : null}
       {row.kind === "message" ? <MessageTimelineRow row={row} /> : null}
       {row.kind === "fork-context" ? <ForkContextTimelineRow row={row} /> : null}
       {row.kind === "moved-in" ? <MovedInTimelineRow row={row} /> : null}
@@ -4867,6 +4934,8 @@ function TimelineImagePreviewTile(props: {
   images: ReadonlyArray<TimelineImagePreviewItem>;
   sentWith?: ChatMessage | undefined;
   imageClassName?: string | undefined;
+  /** Its size as a thumbnail: cropped to it, and without the options button. */
+  thumbnailClassName?: string | undefined;
 }) {
   const ctx = use(TimelineRowCtx);
   const loaded = useLocalImagePreview({
@@ -4929,6 +4998,36 @@ function TimelineImagePreviewTile(props: {
     storedPicture.status === "loading" && stored?.width && stored.height
       ? `${stored.width} / ${stored.height}`
       : null;
+  const { thumbnailClassName } = props;
+  if (thumbnailClassName !== undefined) {
+    const className = cn(
+      "block shrink-0 overflow-hidden rounded-[5px] border border-border bg-muted",
+      thumbnailClassName,
+    );
+    return previewUrl ? (
+      <div {...menu.frameProps} className={className}>
+        <button
+          ref={pinchRef}
+          type="button"
+          className="block h-full w-full cursor-zoom-in"
+          aria-label={`Preview ${props.image.name}`}
+          onClick={expand}
+        >
+          <img
+            {...pictureDragProps({ src: previewUrl, name: props.image.name })}
+            src={previewUrl}
+            alt={props.image.name}
+            className="block h-full w-full object-cover object-top"
+            onError={stored ? storedPicture.onError : undefined}
+          />
+        </button>
+      </div>
+    ) : (
+      <span className={cn(className, "flex items-center justify-center text-muted-foreground")}>
+        <ImageIcon className="size-3.5" aria-label={props.image.name} />
+      </span>
+    );
+  }
   const nameTile = (
     <div
       className={cn(
@@ -5178,7 +5277,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
         <div
           className={cn(
             "group/assistant-message block w-full max-w-full align-top [&_.chat-markdown]:transition-colors [&_.chat-markdown]:duration-300",
-            row.settledNote && "[&_.chat-markdown]:text-muted-foreground/80",
+            row.settledNote && "[&_.chat-markdown]:text-muted-foreground",
             summary && "[&_.chat-markdown]:text-foreground",
           )}
           data-assistant-message-section="true"
@@ -5320,7 +5419,9 @@ function AssistantTurnFooter({ row }: { row: Extract<TimelineRow, { kind: "messa
       className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
       data-turn-footer="true"
     >
-      {row.turnSummary && <TurnSummaryDetails summary={row.turnSummary} />}
+      {row.turnSummary && (
+        <TurnSummaryDetails summary={row.turnSummary} underFeed={row.underFeed === true} />
+      )}
       <div className="flex items-center gap-1.5">
         <MessageTimestamp createdAt={row.message.createdAt} />
         <span className="ml-1 flex shrink-0 items-center gap-2">
@@ -5334,7 +5435,14 @@ function AssistantTurnFooter({ row }: { row: Extract<TimelineRow, { kind: "messa
   );
 }
 
-function TurnSummaryDetails({ summary }: { summary: TurnSummary }) {
+function TurnSummaryDetails({
+  summary,
+  underFeed,
+}: {
+  summary: TurnSummary;
+  /** Its Feed says what changed and how the checks ended. */
+  underFeed: boolean;
+}) {
   const { onOpenAgentsPanel } = use(TimelineRowCtx);
   const tracker = useTurnAgentTracker(summary.trackerTurnIds, summary.trackerAgentSpawnIds);
   const parts: Array<{ key: string; node: ReactNode }> = [];
@@ -5344,13 +5452,13 @@ function TurnSummaryDetails({ summary }: { summary: TurnSummary }) {
       node: <span className="shrink-0">Worked for {formatWorkingDuration(summary.workedMs)}</span>,
     });
   }
-  if (summary.editedFileCount > 0) {
+  if (summary.editedFileCount > 0 && !underFeed) {
     parts.push({
       key: "edited",
       node: <span className="shrink-0">edited {pluralize(summary.editedFileCount, "file")}</span>,
     });
   }
-  if (summary.checks) {
+  if (summary.checks && !underFeed) {
     const failed = summary.checks.failed > 0;
     parts.push({
       key: "checks",
@@ -6417,6 +6525,7 @@ const WorkGroupSection = memo(function WorkGroupSection({
           renderExtras={renderExtras}
           folded={row.folded && !waitsOnSignIn}
           live={!row.folded}
+          listed={row.kept}
           durationMs={row.folded ? stretchDurationMs(row.groupedEntries) : null}
         />
       ) : null}
@@ -6442,37 +6551,276 @@ const WorkGroupSection = memo(function WorkGroupSection({
   );
 });
 
-/** The notes a stretch's agent has written past, as one line that puts them
- *  back between their steps (foldProgressNotes). */
-function ProgressTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "progress" }> }) {
-  const { onToggleProgress } = use(TimelineRowCtx);
+/** An agent's work on one turn: who it is, a bar per step, and what they add
+ *  up to. Its updates are rows of their own (feed.ts). */
+function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> }) {
+  const { onToggleFeed, onRevealMessage, onOpenTurnDiff, workspaceRoot } = use(TimelineRowCtx);
+  const labelOf = use(TimelineAgentLabelCtx);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const width = useFeedWidth(boxRef);
+  const compact = width !== null && width < COMPACT_FEED_PX;
+  const facts = useMemo(
+    () =>
+      readFeedFacts(
+        row.groups.flatMap(({ entries, review }) => (review === null ? [entries] : [])),
+        { live: row.live, diff: row.wholeTurn ? row.diff : undefined, workspaceRoot },
+      ),
+    [row.diff, row.groups, row.live, row.wholeTurn, workspaceRoot],
+  );
+  const own = row.groups.filter(({ review }) => review === null);
+  const logoOf = (label: RoomAgentLabel | undefined) =>
+    label?.entry ? (
+      <RoomAgentIcon entry={label.entry} className="size-[13px]" iconClassName="size-[13px]" />
+    ) : null;
+  const ownLabel = labelOf(row.participantId, row.turnId, row.asWritten);
+  let updateNumber = 0;
+  const groups = row.groups.map(({ id, entries, review }): FeedBarGroup => {
+    if (review !== null) {
+      const label = labelOf(
+        review.participantId,
+        null,
+        review.answer?.agentModels?.[roomAgentKey(review.participantId)] ?? null,
+      );
+      return {
+        id,
+        label: label ? `${label.name}'s answer` : "Another agent's answer",
+        agentKey: roomAgentKey(review.participantId),
+        logo: logoOf(label),
+        entries,
+        review: true,
+        running: sideLive(review),
+        open: false,
+      };
+    }
+    updateNumber += 1;
+    return {
+      id,
+      label: `Update ${updateNumber}, ${pluralize(entries.filter((entry) => feedStep(entry) !== null).length, "step")}`,
+      agentKey: roomAgentKey(row.participantId),
+      logo: logoOf(ownLabel),
+      entries,
+      review: false,
+      running: row.runningGroupId === id,
+      open: row.part === id,
+    };
+  });
+  // One update is all there is to list, so the line opens its steps.
+  const only = own.length === 1 && row.updateCount === 1 ? own[0]! : null;
+  const listId = only === null ? row.id : feedPartId(row.id, only.id);
+  const listOpen = only === null ? row.open : row.part === only.id;
+  const steps = only?.entries.filter((entry) => feedStep(entry) !== null).length ?? 0;
+  const list = isFeedList(row.part) ? row.part : null;
+  const { turnId, diff } = row;
   return (
-    <div className="min-w-0 px-1 pt-0.5">
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
-      <button
-        type="button"
-        className="relative flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-foreground/85 transition-colors duration-150 select-none hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-2"
-        aria-expanded={row.open}
-        onClick={() => onToggleProgress(row.id, !row.open)}
-        data-progress-notes="true"
-      >
-        <ChevronRightIcon
-          className={cn(
-            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
-            row.open && "rotate-90",
-          )}
-          aria-hidden="true"
-        />
-        <span>Progress</span>
-      </button>
+    <div className="min-w-0 px-1 pt-0.5" data-feed={row.id}>
+      <AgentAuthorLine
+        agent={row.participantId}
+        turnId={row.agentLine?.turnId ?? turnId}
+        asWritten={row.agentLine?.asWritten ?? row.asWritten}
+        named={row.agentLine?.heads ?? false}
+        end={
+          <button
+            type="button"
+            className="relative ml-auto flex shrink-0 items-center gap-[5px] pl-2 text-xs leading-5 text-muted-foreground tabular-nums transition-colors duration-150 select-none hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0"
+            aria-expanded={listOpen}
+            onClick={() => onToggleFeed(listId, !listOpen)}
+            data-feed-toggle="true"
+          >
+            {only === null ? pluralize(row.updateCount, "update") : pluralize(steps, "step")}
+            <ChevronRightIcon
+              className={cn(
+                "size-3 shrink-0 transition-transform duration-150",
+                listOpen && "rotate-90",
+              )}
+              aria-hidden="true"
+            />
+          </button>
+        }
+      />
+      <div ref={boxRef} className="min-w-0">
+        {row.incomplete || groups.length === 0 ? null : (
+          <>
+            <FeedBars
+              groups={groups}
+              width={width}
+              onOpenGroup={(id) => {
+                const review = row.groups.find((group) => group.id === id)?.review;
+                if (review) onRevealMessage(reviewTarget(review));
+                else onToggleFeed(feedPartId(row.id, id), row.part !== id);
+              }}
+              onOpenList={() => onToggleFeed(listId, !listOpen)}
+            />
+            {own.length > 0 ? (
+              <div data-open-fold={list === null ? undefined : "header"}>
+                <FeedWords
+                  facts={facts}
+                  live={row.live}
+                  compact={compact}
+                  open={list}
+                  onOpen={(part) => onToggleFeed(feedPartId(row.id, part), list !== part)}
+                />
+                {list === null ? null : (
+                  <div className="pb-2.5" data-feed-list={list}>
+                    <div className="border-l border-border pl-3">
+                      {list === "files" ? (
+                        <FeedFiles
+                          files={facts.files}
+                          onOpenFile={
+                            turnId !== null && diff !== undefined
+                              ? (path) => onOpenTurnDiff(turnId, path)
+                              : null
+                          }
+                        />
+                      ) : (
+                        <FeedSteps entries={list === "failed" ? facts.failed : facts.warnings} />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
     </div>
   );
+}
+
+/** Its answer, or without one the line that says how it ended. */
+function reviewTarget(review: SideAnswerView): MessageId {
+  if (review.answer) return review.answer.id;
+  return sideLive(review) ? review.question.id : (sideRowId(review.sideTurnId) as MessageId);
+}
+
+/** An update of a Feed that has left its place as the one its agent is on. */
+function FeedUpdateTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed-update" }> }) {
+  const { onToggleFeed, workspaceRoot } = use(TimelineRowCtx);
+  const images = useMemo(() => feedImages(row.entries), [row.entries]);
+  return (
+    <div
+      className="min-w-0 px-1"
+      data-feed-update={row.partId}
+      data-feed-update-of={row.under === "note" ? undefined : row.updateId}
+    >
+      <FeedUpdate
+        noteText={row.note?.text ?? null}
+        entries={row.entries}
+        workspaceRoot={workspaceRoot}
+        durationMs={row.durationMs}
+        open={row.open}
+        under={row.under}
+        thumbnails={
+          !row.open && images.length > 0
+            ? images
+                .slice(0, 2)
+                .map((image) => (
+                  <TimelineImagePreviewTile
+                    key={image.id}
+                    image={image}
+                    images={images}
+                    thumbnailClassName="h-[38px] w-[52px]"
+                  />
+                ))
+            : null
+        }
+        onToggle={() => onToggleFeed(row.partId, !row.open)}
+      >
+        <FeedPictures images={images} />
+        <FeedSteps entries={row.entries} />
+      </FeedUpdate>
+    </div>
+  );
+}
+
+/** The newest steps of the update an agent is on, under what they showed. */
+function FeedTail({ row }: { row: Extract<TimelineRow, { kind: "work" }> }) {
+  const images = useMemo(() => feedImages(row.groupedEntries), [row.groupedEntries]);
+  const entries = useMemo(
+    () => (row.feedTail ? feedTailEntries(row.groupedEntries, row.feedTail) : []),
+    [row.feedTail, row.groupedEntries],
+  );
+  if (entries.length === 0) return null;
+  return (
+    <div className="min-w-0 px-1 pt-0.5" data-work-group="true" data-feed-tail="true">
+      <FeedPictures images={images} />
+      <FeedSteps entries={entries} />
+    </div>
+  );
+}
+
+/** Every step on a line of its own, which opens into the exact call. An edit
+ *  whose agent counted no lines takes them from the turn's diff, unless the
+ *  same file is edited again here: each line would then claim them all. */
+function FeedSteps({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
+  const {
+    activeThreadEnvironmentId,
+    activeThreadId,
+    workspaceRoot,
+    roomAgentNames,
+    turnDiffSummaryByTurnId,
+  } = use(TimelineRowCtx);
+  const steps = useMemo(() => {
+    const listed = entries
+      .filter((entry) => !isCheckpointFileList(entry) && !isRecordedCall(entry))
+      .map((entry) => withInferredFileChangePaths(entry, turnDiffSummaryByTurnId));
+    const editsByPath = new Map<string, number>();
+    for (const entry of listed) {
+      if (!isFileChangeWorkEntry(entry)) continue;
+      for (const path of dedupeChangedFilePaths(entry.changedFiles)) {
+        const key = normalizeDiffMatchPath(path);
+        editsByPath.set(key, (editsByPath.get(key) ?? 0) + 1);
+      }
+    }
+    return listed.flatMap((entry) => {
+      const editedOnce = (entry.changedFiles ?? []).every(
+        (path) => editsByPath.get(normalizeDiffMatchPath(path)) === 1,
+      );
+      const step = activityStepFromWorkLogEntry(entry, {
+        threadRef: activeThreadId
+          ? { environmentId: activeThreadEnvironmentId, threadId: activeThreadId }
+          : null,
+        workspaceRoot,
+        roomAgentNames,
+        ...(isFileChangeWorkEntry(entry) && editedOnce
+          ? { diff: summarizeWorkEntryDiffStat(entry, turnDiffSummaryByTurnId) }
+          : {}),
+      });
+      return step ? [step] : [];
+    });
+  }, [
+    activeThreadEnvironmentId,
+    activeThreadId,
+    entries,
+    roomAgentNames,
+    turnDiffSummaryByTurnId,
+    workspaceRoot,
+  ]);
+  return <ActivityGroup steps={steps} listed />;
+}
+
+function FeedPictures({ images }: { images: ReadonlyArray<TimelineImagePreviewItem> }) {
+  return images.length === 0 ? null : (
+    <div className="flex gap-1.5 overflow-x-auto pb-[7px] [scrollbar-width:none]">
+      {images.map((image) => (
+        <TimelineImagePreviewTile
+          key={image.id}
+          image={image}
+          images={images}
+          thumbnailClassName="h-[52px] max-w-[132px] min-w-9"
+        />
+      ))}
+    </div>
+  );
+}
+
+function feedImages(
+  entries: ReadonlyArray<TimelineWorkEntry>,
+): ReadonlyArray<TimelineImagePreviewItem> {
+  return [
+    ...new Map(
+      entries.flatMap((entry) => (entry.images ?? []).map((image) => [image.id, image] as const)),
+    ).values(),
+  ];
 }
 
 /** A finished `schedule_create` or `schedule_update` call: the steps leave it to its own record. */
@@ -7882,7 +8230,9 @@ function AgentAuthorLine({
   agent,
   turnId,
   asWritten,
+  named = true,
   children,
+  end,
 }: {
   /** A room agent, or null for the thread's own. */
   agent: ThreadParticipantId | null;
@@ -7890,10 +8240,39 @@ function AgentAuthorLine({
   turnId: TurnId | null;
   /** How the agent was when it wrote here; null when nothing says. */
   asWritten: MessageAgentModel | null;
+  /** False where the rows above already name it, and only `end` shows. */
+  named?: boolean;
   /** More about the message after the name: who it went to, and why. */
   children?: ReactNode;
+  /** What stands at the far end of the line, which then never wraps. */
+  end?: ReactNode;
 }) {
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
+  if (end !== undefined) {
+    return (
+      <div className="relative mb-1 flex min-w-0 items-center gap-x-1.5 text-xs">
+        {named && label?.entry ? (
+          <RoomAgentIcon entry={label.entry} className="absolute top-px -left-6" />
+        ) : null}
+        {named && (label || agent !== null) ? (
+          <span className="min-w-0 truncate">
+            <span className="font-medium text-foreground">
+              {label?.name ?? "an agent that left"}
+            </span>
+            {label?.reasoning ? (
+              <>
+                <span className="mx-1.5 text-muted-foreground/50">·</span>
+                <span className="text-muted-foreground" data-room-agent-reasoning>
+                  {label.reasoning}
+                </span>
+              </>
+            ) : null}
+          </span>
+        ) : null}
+        {end}
+      </div>
+    );
+  }
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
     // ownAgentLabels absent) goes unnamed.

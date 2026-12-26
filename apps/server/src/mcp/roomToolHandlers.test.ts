@@ -17,6 +17,7 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { participantSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
@@ -141,6 +142,8 @@ const makeRoom = (options: {
     const dispatched: OrchestrationCommand[] = [];
     const pubsub = yield* PubSub.unbounded<OrchestrationEvent>();
     const scope = yield* Effect.scope;
+    const reads = { detail: 0, sessions: 0 };
+    const diffCheckouts: string[] = [];
     const handlers = makeRoomToolHandlers({
       engine: {
         dispatch: (command) =>
@@ -180,10 +183,23 @@ const makeRoom = (options: {
           }),
         subscribeDomainEvents: Effect.map(PubSub.subscribe(pubsub), Stream.fromSubscription),
       },
-      readThread: () => Effect.sync(() => thread),
+      readThread: () =>
+        Effect.sync(() => {
+          reads.detail++;
+          return thread;
+        }),
+      readThreadShell: () => Effect.sync(() => thread),
       readProjectRoot: () => Effect.succeed("/project"),
       // The Cursor agent runs where the room tools cannot reach it.
-      roomToolsOf: (sessionKey) => Effect.succeed(!sessionKey.endsWith(CURSOR_AGENT)),
+      listSessions: () =>
+        Effect.sync(() => {
+          reads.sessions++;
+          return [
+            { threadId: THREAD, roomTools: true },
+            { threadId: participantSessionKey(THREAD, REVIEWER), roomTools: true },
+            { threadId: participantSessionKey(THREAD, CURSOR_AGENT), roomTools: false },
+          ];
+        }),
       driverKindOf: (instanceId) =>
         Effect.succeed(
           DRIVERS[instanceId] !== undefined
@@ -205,11 +221,16 @@ const makeRoom = (options: {
             stdoutTruncated: false,
             stderrTruncated: false,
           }),
-        workingTreeDiff: () =>
+        workingTreeDiff: ({ cwd }) =>
           (options.captureGate !== undefined
             ? Deferred.await(options.captureGate)
             : Effect.void
           ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                diffCheckouts.push(cwd);
+              }),
+            ),
             Effect.as({
               diff: "diff --git a/a.ts b/a.ts\n+one\ndiff --git a/b.ts b/b.ts\n+two\n",
             }),
@@ -219,6 +240,8 @@ const makeRoom = (options: {
     });
     return {
       handlers,
+      reads,
+      diffCheckouts,
       dispatched,
       publish: (event: OrchestrationEvent) => PubSub.publish(pubsub, event),
       setThread: (next: OrchestrationThread) => {
@@ -1007,7 +1030,19 @@ describe("room_hand_off", () => {
   );
 });
 
-describe("room_agents and room_history", () => {
+describe("room_diff, room_agents and room_history", () => {
+  it.effect("follows the working agent to a new checkout without reading the conversation", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({});
+      const diff = () => room.handlers.room_diff(sideCaller("review"), { view: "diff" });
+      expect((yield* diff()).outcome).toBe("ok");
+      room.setThread(makeThread({ effectiveCwd: "/other" }));
+      expect((yield* diff()).outcome).toBe("ok");
+      expect(room.diffCheckouts).toEqual(["/checkout", "/other"]);
+      expect(room.reads.detail).toBe(0);
+    }),
+  );
+
   it.effect("names every agent, who is working, and which one is the caller", () =>
     Effect.gen(function* () {
       const room = yield* makeRoom({});
@@ -1015,6 +1050,7 @@ describe("room_agents and room_history", () => {
       // A side runtime is not listed room_agents; the main runtime is.
       expect(result.outcome).toBe("refused");
       const listed = yield* room.handlers.room_agents(mainCaller());
+      expect(room.reads).toEqual({ detail: 0, sessions: 1 });
       expect(listed.agents).toEqual([
         {
           key: "primary",
@@ -1184,6 +1220,7 @@ describe("room_available_agents and room_invite", () => {
     Effect.gen(function* () {
       const room = yield* makeRoom({ thread: plain, providers: PROVIDERS });
       const available = yield* room.handlers.room_available_agents(mainCaller());
+      expect(room.reads.detail).toBe(0);
       expect(available).toMatchObject({
         outcome: "ok",
         invites: "ask",

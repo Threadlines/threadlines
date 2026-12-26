@@ -10,6 +10,7 @@ import type { ScopedThreadRef } from "@threadlines/contracts";
 import type { InlineSkill } from "../../lib/inlineMarkdownTokens";
 import { cn } from "../../lib/utils";
 import {
+  askingSentence,
   foldedQuestion,
   questionAnswerText,
   type QuestionReply,
@@ -77,12 +78,11 @@ function QuestionAnswer({
   const shown = item.choices.flatMap((choice, index) =>
     opened || choice.picked ? [{ choice, index }] : [],
   );
-  const pickedGlyph = <CheckIcon aria-hidden className="size-3.5 text-primary-readable" />;
   if (shown.length === 0 && item.answer === "chat") return null;
   return (
     <div className="mt-1 space-y-1">
       {shown.map(({ choice, index }) => (
-        <AnswerLine key={index} glyph={choice.picked ? pickedGlyph : null}>
+        <AnswerLine key={index} glyph={choice.picked ? <AnswerGlyph answer="picked" /> : null}>
           <p className="flex flex-wrap items-baseline gap-x-2">
             <span className={choice.picked ? "text-foreground" : "text-muted-foreground"}>
               {opened ? (
@@ -104,21 +104,69 @@ function QuestionAnswer({
         </AnswerLine>
       ))}
       {item.answer === "typed" ? (
-        <AnswerLine
-          glyph={<PencilLineIcon aria-hidden className="size-3.5 text-muted-foreground" />}
-        >
+        <AnswerLine glyph={<AnswerGlyph answer="typed" />}>
           <p className="whitespace-pre-wrap text-foreground">
             <SkillInlineText text={item.typed ?? ""} {...text} />
           </p>
         </AnswerLine>
       ) : item.answer === "skipped" || item.answer === "closed" ? (
-        <AnswerLine glyph={<MinusIcon aria-hidden className="size-3.5 text-muted-foreground" />}>
+        <AnswerLine glyph={<AnswerGlyph answer={item.answer} />}>
           <p className="text-muted-foreground" data-chat-find-ignore="">
             {questionAnswerText(item)}
           </p>
         </AnswerLine>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The reply on one line, for a list: every answer first, then what was asked,
+ * so a narrow screen cuts the question and not the answer.
+ */
+export function QuestionReplyLine({ reply }: { readonly reply: QuestionReply }) {
+  return (
+    <>
+      {reply.items.map((item) =>
+        item.answer === "chat" ? null : (
+          <span
+            key={item.id}
+            className="me-1 text-foreground"
+            data-question-reply-item={item.answer}
+          >
+            <AnswerGlyph answer={item.answer} className="me-1 inline size-3 align-[-2px]" />
+            {item.answer === "picked"
+              ? item.choices.flatMap(({ label, picked }) => (picked ? [label] : [])).join(", ")
+              : questionAnswerText(item)}{" "}
+          </span>
+        ),
+      )}
+      {reply.chatReply !== null ? (
+        <span className="me-1 text-foreground">{reply.chatReply} </span>
+      ) : null}
+      <span className="text-muted-foreground">
+        {reply.items.map((item) => askingSentence(item.question)).join(" ")}
+      </span>
+    </>
+  );
+}
+
+function AnswerGlyph({
+  answer,
+  className = "size-3.5",
+}: {
+  readonly answer: Exclude<QuestionReplyItem["answer"], "chat">;
+  readonly className?: string;
+}) {
+  const Glyph = answer === "picked" ? CheckIcon : answer === "typed" ? PencilLineIcon : MinusIcon;
+  return (
+    <Glyph
+      aria-hidden
+      className={cn(
+        className,
+        answer === "picked" ? "text-primary-readable" : "text-muted-foreground",
+      )}
+    />
   );
 }
 

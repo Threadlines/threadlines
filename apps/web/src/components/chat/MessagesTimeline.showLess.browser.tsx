@@ -342,6 +342,12 @@ describe("opening something long in the chat", () => {
       chat([...BEFORE, opened, ...AFTER], { turnDiffSummaryByAssistantMessageId: FOLDER_CHANGES }),
     );
     await settle();
+    // A step is in its Feed's list.
+    if (find(toggle) === null && opened.kind === "work") {
+      await scrollTo(() => find("[data-feed-toggle]"), 200);
+      await userEvent.click(find("[data-feed-toggle]")!);
+      await settle();
+    }
     await scrollTo(() => find(toggle), 200);
     const rowId = find(toggle)!
       .closest("[data-timeline-row-id]")!
@@ -393,27 +399,27 @@ describe("opening something long in the chat", () => {
     ).toBeLessThanOrEqual(4);
   });
 
-  it("goes back up to a Progress row far above its notes", async () => {
+  it("goes back up to a Feed's list button far above its updates", async () => {
     const turn = Array.from({ length: 60 }, (_, index) => [
       step(`step-${index}`, 100 + index, { file: `file-${index}.ts` }),
       entry(message(`note-${index}`, "assistant", `Note ${index}. ${SENTENCE}`, 100 + index)),
     ]).flat();
     await render(chat([entry(message("asked", "user", "Fix the timer.", 90)), ...turn]));
     await settle();
-    const progress = () => document.querySelector<HTMLElement>("[data-progress-notes]");
-    await userEvent.click(progress()!);
+    const updates = () => find("[data-feed-toggle]");
+    await userEvent.click(updates()!);
     await settle();
     await scrollBy(3_000);
 
     await userEvent.click(showLess()!);
     await settle();
-    expect(progress()!.getAttribute("aria-expanded")).toBe("false");
-    await vi.waitFor(() => expect(document.activeElement).toBe(progress()), { timeout: 5_000 });
-    expect(top(progress())).toBeGreaterThanOrEqual(0);
+    expect(updates()!.getAttribute("aria-expanded")).toBe("false");
+    await vi.waitFor(() => expect(document.activeElement).toBe(updates()), { timeout: 5_000 });
+    expect(top(updates())).toBeGreaterThanOrEqual(0);
     expect(document.querySelector('[data-message-id="note-1"]')).toBeNull();
   });
 
-  it("closes the Progress around a short review the reader is in", async () => {
+  it("closes the Feed around a short review the reader is in", async () => {
     const turn = Array.from({ length: 60 }, (_, index) => [
       step(`step-${index}`, 100 + index, { file: `file-${index}.ts` }),
       entry(message(`note-${index}`, "assistant", `Note ${index}. ${SENTENCE}`, 100 + index)),
@@ -424,8 +430,8 @@ describe("opening something long in the chat", () => {
       }),
     );
     await settle();
-    const progress = () => find("[data-progress-notes]");
-    await userEvent.click(progress()!);
+    const updates = () => find("[data-feed-toggle]");
+    await userEvent.click(updates()!);
     await settle();
     for (let part = 0; part < 20 && reviewRow() === null; part += 1) await scrollBy(400);
     await scrollBy(top(reviewRow()) - 200);
@@ -436,7 +442,7 @@ describe("opening something long in the chat", () => {
 
     await userEvent.click(showLess()!);
     await settle();
-    expect(progress()!.getAttribute("aria-expanded")).toBe("false");
+    expect(updates()!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it.each([

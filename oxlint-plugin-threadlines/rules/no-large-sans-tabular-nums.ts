@@ -66,7 +66,6 @@ export default defineRule({
     },
   },
   createOnce(context) {
-    let active = false;
     const stack: Array<{ readonly tabular: boolean; readonly mono: boolean }> = [];
     const reportedNodes = new WeakSet<object>();
 
@@ -77,7 +76,6 @@ export default defineRule({
     };
 
     const checkStandaloneText = (node: unknown, text: string) => {
-      if (!active) return;
       if (
         LARGE_TEXT.test(text) &&
         TABULAR_NUMS.test(text) &&
@@ -90,11 +88,10 @@ export default defineRule({
 
     return {
       before() {
-        active = isWebSource(context.filename);
         stack.length = 0;
+        return isWebSource(context.filename);
       },
       JSXElement(rawNode) {
-        if (!active) return;
         const node = rawNode as unknown as AstNode;
         const parent = stack.at(-1) ?? { tabular: false, mono: false };
         const classAttr = node.openingElement?.attributes?.find(
@@ -124,7 +121,6 @@ export default defineRule({
         }
       },
       "JSXElement:exit"() {
-        if (!active) return;
         stack.pop();
       },
       Literal(node) {

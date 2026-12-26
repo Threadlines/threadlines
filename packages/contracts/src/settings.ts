@@ -274,8 +274,9 @@ export const ClientSettingsSchema = Schema.Struct({
   chatChangedFilesDefaultExpanded: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
-  // Whether an agent's older notes fold into Progress once it writes again.
-  // Off, every note stays in the chat.
+  // Whether an agent's work reads as a Feed: a bar per step, the latest updates
+  // in short, and all of it folded once the user writes back. Off, every note
+  // and group of steps stays in the chat.
   foldProgressNotes: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Whether Shift+Enter on a numbered line in the composer starts the next number.
   composerContinueNumberedLists: Schema.Boolean.pipe(
