@@ -987,6 +987,7 @@ function UnifiedSwitchRow({
     | "chatChangedFilesDefaultExpanded"
     | "autoOpenAgentsPanel"
     | "foldProgressNotes"
+    | "composerContinueNumberedLists"
     | "diffWordWrap"
     | "diffIgnoreWhitespace";
   readonly resetLabel: string;
@@ -1055,6 +1056,15 @@ export function FollowUpDeliveryRow() {
     />
   );
 }
+
+export const NumberedListsRow = () => (
+  <UnifiedSwitchRow
+    place="general.numberedLists"
+    setting="composerContinueNumberedLists"
+    resetLabel="continue numbered lists"
+    ariaLabel="Continue numbered lists"
+  />
+);
 
 export function TimeFormatRow() {
   const timestampFormat = useSettings((settings) => settings.timestampFormat);
@@ -1401,6 +1411,9 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}
           <FoldProgressNotesRow />
           <FollowUpDeliveryRow />
+          <ShownPlace place="general.numberedLists">
+            <NumberedListsRow />
+          </ShownPlace>
           <TimeFormatRow />
           <ChangedFilesInChatRow />
           <ShownPlace place="general.agentsPanel">

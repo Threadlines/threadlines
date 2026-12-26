@@ -157,6 +157,34 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("continues a numbered list on Shift+Enter until the setting is turned off", async () => {
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "1. one");
+    const prompt = () => useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt;
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-numbered-list" as MessageId,
+        targetText: "numbered list",
+      }),
+    });
+
+    try {
+      await waitForComposerText("1. one");
+      await setComposerSelectionByTextOffsets({ start: 6, end: 6 });
+
+      await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+      await expect.poll(prompt).toBe("1. one\n2. ");
+
+      await updateClientSettingsAndPersist({ composerContinueNumberedLists: false });
+      await userEvent.keyboard("two");
+      await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+      await expect.poll(prompt).toBe("1. one\n2. two\n");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("brings back the user's earlier messages with Up and Down, and leaves typed words alone", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

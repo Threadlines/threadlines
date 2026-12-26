@@ -23,6 +23,7 @@ describe("settings places on the phone", () => {
     expect(placeShown(phone, "settings.alerts" as SettingsPlaceSearchId)).toBe(true);
     expect(placeShown(phone, "settings.diagnostics" as SettingsPlaceSearchId)).toBe(false);
     expect(placeShown(phone, "settings.keybindings" as SettingsPlaceSearchId)).toBe(false);
+    expect(placeShown(phone, "general.numberedLists")).toBe(false);
   });
 });
 

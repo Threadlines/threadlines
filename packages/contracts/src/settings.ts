@@ -277,6 +277,10 @@ export const ClientSettingsSchema = Schema.Struct({
   // Whether an agent's older notes fold into Progress once it writes again.
   // Off, every note stays in the chat.
   foldProgressNotes: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // Whether Shift+Enter on a numbered line in the composer starts the next number.
+  composerContinueNumberedLists: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
   confirmThreadArchive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   confirmThreadDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** File a thread under Wrapped once its pull request merges or closes. */
@@ -1892,6 +1896,7 @@ export const ClientSettingsPatch = Schema.Struct({
   alertSound: Schema.optionalKey(Schema.Boolean),
   chatChangedFilesDefaultExpanded: Schema.optionalKey(Schema.Boolean),
   foldProgressNotes: Schema.optionalKey(Schema.Boolean),
+  composerContinueNumberedLists: Schema.optionalKey(Schema.Boolean),
   confirmThreadArchive: Schema.optionalKey(Schema.Boolean),
   confirmThreadDelete: Schema.optionalKey(Schema.Boolean),
   wrapUpThreadsOnPullRequestSettled: Schema.optionalKey(Schema.Boolean),

@@ -25,6 +25,7 @@ const clientSettings: ClientSettings = {
   alertSound: false,
   chatChangedFilesDefaultExpanded: false,
   foldProgressNotes: true,
+  composerContinueNumberedLists: false,
   confirmThreadArchive: true,
   confirmThreadDelete: false,
   wrapUpThreadsOnPullRequestSettled: true,

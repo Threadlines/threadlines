@@ -78,6 +78,7 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
   plain("general.streamReplies", "enableAssistantStreaming", "Stream replies"),
   plain("general.progressNotes", "foldProgressNotes"),
   plain("general.followUpDelivery", "followUpDelivery"),
+  plain("general.numberedLists", "composerContinueNumberedLists", "Continue numbered lists"),
   plain("general.timeFormat", "timestampFormat", "Time format"),
   plain("general.changedFilesInChat", "chatChangedFilesDefaultExpanded", "Changed files in chat"),
   plain("general.agentsPanel", "autoOpenAgentsPanel", "Agents panel"),

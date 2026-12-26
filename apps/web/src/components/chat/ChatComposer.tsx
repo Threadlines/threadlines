@@ -2282,6 +2282,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const collapsedComposerPrimaryActionDisabled =
     isSendBusy || isConnecting || !composerSendState.hasSendableContent;
   const defaultFollowUpDelivery = useSettings((settings) => settings.followUpDelivery);
+  const continueNumberedLists = useSettings((settings) => settings.composerContinueNumberedLists);
   const followUpDelivery = useFollowUpDeliveryStore((state) =>
     resolveFollowUpDelivery(state.overridesByThreadKey, routeThreadRef, defaultFollowUpDelivery),
   );
@@ -4814,6 +4815,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
                         onChange={onPromptChange}
                         onCommandKeyDown={onComposerCommandKey}
+                        // An open menu keeps Shift+Enter as it was.
+                        continueNumberedLists={continueNumberedLists && !composerMenuOpen}
                         onPaste={onComposerPaste}
                         suggestion={promptSuggestionDisplay}
                         placeholder={

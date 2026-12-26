@@ -1606,6 +1606,17 @@ const ROWS = [
     },
   },
   {
+    id: "general.numberedLists",
+    kind: "row",
+    parent: "general.chatAndDiffs",
+    title: "Continue numbered lists",
+    about:
+      "Shift+Enter on a numbered line starts the next number. On an empty item, it ends the list.",
+    keywords: ["composer", "shift+enter", "new line", "auto number"],
+    scope: "device",
+    edit: editableDeviceSwitch("composerContinueNumberedLists"),
+  },
+  {
     id: "general.timeFormat",
     kind: "row",
     parent: "general.chatAndDiffs",

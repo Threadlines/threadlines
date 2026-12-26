@@ -9,6 +9,7 @@ import {
   parseComposerGoalCommand,
   parseStandaloneComposerSlashCommand,
   replaceTextRange,
+  resolveNumberedListBreak,
 } from "./composer-logic";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
 
@@ -337,5 +338,32 @@ describe("parseComposerGoalCommand", () => {
     expect(parseComposerGoalCommand("goal without slash")).toBeNull();
     expect(parseComposerGoalCommand("/goals are great")).toBeNull();
     expect(parseComposerGoalCommand("tell me about /goal")).toBeNull();
+  });
+});
+
+describe("resolveNumberedListBreak", () => {
+  it("starts the next number, keeping the indent, wherever the text is split", () => {
+    expect(resolveNumberedListBreak("  7. some ", "text")).toEqual({
+      type: "continue",
+      marker: "  8. ",
+    });
+    expect(resolveNumberedListBreak("1. ", "text")).toEqual({ type: "continue", marker: "2. " });
+  });
+
+  it("ends the list on an item with nothing after its marker", () => {
+    expect(resolveNumberedListBreak("  3. ", "")).toEqual({ type: "end", markerLength: 5 });
+  });
+
+  it("leaves other lines, and a caret before or inside the marker, alone", () => {
+    for (const [before, after] of [
+      ["1.5 litres", ""],
+      ["1.", ""],
+      ["step 1. go", ""],
+      ["1) one", ""],
+      ["", "1. one"],
+      ["1.", " one"],
+    ] as const) {
+      expect(resolveNumberedListBreak(before, after)).toBeNull();
+    }
   });
 });

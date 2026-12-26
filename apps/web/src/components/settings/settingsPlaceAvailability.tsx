@@ -128,6 +128,8 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.alertsQuietAtComputer": (s) => s.alertKindsShown,
   // On a phone the panel covers the conversation, so it never opens itself.
   "general.agentsPanel": (s) => !s.phone,
+  // A phone's keyboard has no Shift+Enter.
+  "general.numberedLists": (s) => !s.phone,
   "sourceControl.panel": (s) => !s.phone,
   "sourceControl.openPanelByDefault": (s) => !s.phone,
   "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,

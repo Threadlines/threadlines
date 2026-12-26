@@ -19,6 +19,7 @@ function EditorHarness(props: {
   skillAvailability?: ComposerSkillAvailability;
   highlightWorkflowKeyword?: boolean;
   disabled?: boolean;
+  continueNumberedLists?: boolean;
 }) {
   const [value, setValue] = useState(props.initialValue ?? "");
   const [cursor, setCursor] = useState(0);
@@ -41,6 +42,7 @@ function EditorHarness(props: {
         }}
         onPaste={vi.fn()}
         editorRef={editorRef}
+        {...(props.continueNumberedLists ? { continueNumberedLists: true } : {})}
         {...(props.skillAvailability ? { skillAvailability: props.skillAvailability } : {})}
         {...(props.highlightWorkflowKeyword ? { highlightWorkflowKeyword: true } : {})}
       />
@@ -110,6 +112,69 @@ describe("ComposerPromptEditor command token", () => {
     await expect
       .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
       .toBe("/posthog:signals check the inbox");
+    await screen.unmount();
+  });
+});
+
+describe("ComposerPromptEditor numbered lists", () => {
+  afterEach(async () => {
+    await resetTestPage();
+  });
+
+  const promptValue = () => page.getByTestId("composer-prompt-value").query()?.textContent;
+  const shiftEnter = () => userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+  const undo = () => {
+    const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+    return userEvent.keyboard(`{${modifier}>}z{/${modifier}}`);
+  };
+
+  it("continues the list on Shift+Enter, then ends it on an empty item", async () => {
+    const screen = await render(
+      <EditorHarness recognizedSlashCommands={[]} continueNumberedLists />,
+    );
+    await typeIntoEditor("1. one");
+    await shiftEnter();
+    await userEvent.keyboard("two");
+    await expect.poll(promptValue).toBe("1. one\n2. two");
+
+    await shiftEnter();
+    await expect.poll(promptValue).toBe("1. one\n2. two\n3. ");
+    await shiftEnter();
+    await expect.poll(promptValue).toBe("1. one\n2. two\n");
+
+    // One undo brings the marker back, and nothing else.
+    await undo();
+    await expect.poll(promptValue).toBe("1. one\n2. two\n3. ");
+    await shiftEnter();
+    await shiftEnter();
+    await expect.poll(promptValue).toBe("1. one\n2. two\n\n");
+    await screen.unmount();
+  });
+
+  it("moves the text after the caret to the next item and keeps its chips", async () => {
+    const screen = await render(
+      <EditorHarness
+        recognizedSlashCommands={[]}
+        initialValue="1. read @src/a.ts now"
+        continueNumberedLists
+      />,
+    );
+    // Walk from the start to just before the chip.
+    document.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.focus();
+    await userEvent.keyboard("{ArrowRight}".repeat("1. read ".length));
+    await shiftEnter();
+    await expect.poll(promptValue).toBe("1. read \n2. @src/a.ts now");
+
+    await undo();
+    await expect.poll(promptValue).toBe("1. read @src/a.ts now");
+    await screen.unmount();
+  });
+
+  it("leaves Shift+Enter alone when the setting is off", async () => {
+    const screen = await render(<EditorHarness recognizedSlashCommands={[]} />);
+    await typeIntoEditor("1. one");
+    await shiftEnter();
+    await expect.poll(promptValue).toBe("1. one\n");
     await screen.unmount();
   });
 });
