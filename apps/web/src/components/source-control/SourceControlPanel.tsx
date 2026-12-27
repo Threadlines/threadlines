@@ -2,6 +2,8 @@ import {
   type ContextMenuItem,
   type EnvironmentId,
   type GitActionProgressEvent,
+  type GitCommitIdentity,
+  type GitCommitIdentityMissing,
   type GitForceWithLeaseInput,
   type GitPushNonFastForwardFailure,
   type GitStackedAction,
@@ -25,6 +27,7 @@ import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import {
   formatGitErrorMessage,
   gitCommitHookFailureFromError,
+  gitCommitIdentityMissingFromError,
   gitPushNonFastForwardFailureFromError,
 } from "@threadlines/shared/git";
 import {
@@ -177,6 +180,7 @@ import {
   type CreatePullRequestSubmitPayload,
 } from "./CreatePullRequestDialog";
 import { PublishRepositoryDialog } from "../GitActionsControl";
+import { GitIdentityDialog } from "./GitIdentityDialog";
 import { GitPullDialogs, type GitPullTarget, refreshGitCheckout, useGitPull } from "./GitPullFlow";
 import { useParentRepositoryApproval } from "./parentRepositoryApproval";
 import { ProviderReviewDialog } from "./ProviderReviewDialog";
@@ -373,6 +377,35 @@ interface PendingCommitHookRecovery {
   readonly expectedTreeSha: string | undefined;
   readonly commitMessage: string | undefined;
   readonly detail: string;
+}
+
+interface RunActionOptions {
+  readonly skipDefaultBranchPrompt?: boolean;
+  readonly featureBranch?: boolean;
+  readonly commitMessageOverride?: string;
+  readonly noVerify?: boolean;
+  readonly expectedTreeSha?: string;
+  readonly forceWithLease?: GitForceWithLeaseInput;
+  readonly commitIdentity?: GitCommitIdentity;
+  readonly prTitle?: string;
+  readonly prBody?: string;
+  readonly prDraft?: boolean;
+  readonly prBaseBranch?: string;
+  readonly expectedBranch?: string | null;
+  readonly expectedHeadSha?: string | null;
+  readonly suppressFailureToast?: boolean;
+  readonly originatingCreatePr?: boolean;
+}
+
+/** A commit Git stopped for want of a name and email, to run again with them. */
+interface PendingCommitIdentity {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly missing: GitCommitIdentityMissing;
+  readonly action: GitStackedAction;
+  readonly options: RunActionOptions;
+  /** What was staged then; empty when the commit was for every file. */
+  readonly stagedPaths: ReadonlyArray<string>;
 }
 
 interface PendingForcePushRecovery {
@@ -2548,6 +2581,9 @@ export function SourceControlPanel({
   );
   const [pendingCommitHookRecovery, setPendingCommitHookRecovery] =
     useState<PendingCommitHookRecovery | null>(null);
+  const [pendingCommitIdentity, setPendingCommitIdentity] = useState<PendingCommitIdentity | null>(
+    null,
+  );
   const [pendingForcePushRecovery, setPendingForcePushRecovery] =
     useState<PendingForcePushRecovery | null>(null);
   const [createTagName, setCreateTagName] = useState("");
@@ -2650,6 +2686,7 @@ export function SourceControlPanel({
     setCreatePrDialogState(null);
     setPendingProviderReview(null);
     setPendingCommitHookRecovery(null);
+    setPendingCommitIdentity(null);
     setPendingForcePushRecovery(null);
   }, [cwd, environmentId]);
   const activePanelThread = useStore(
@@ -3355,22 +3392,7 @@ export function SourceControlPanel({
   const runAction = useCallback(
     async (
       action: GitStackedAction,
-      options?: {
-        readonly skipDefaultBranchPrompt?: boolean;
-        readonly featureBranch?: boolean;
-        readonly commitMessageOverride?: string;
-        readonly noVerify?: boolean;
-        readonly expectedTreeSha?: string;
-        readonly forceWithLease?: GitForceWithLeaseInput;
-        readonly prTitle?: string;
-        readonly prBody?: string;
-        readonly prDraft?: boolean;
-        readonly prBaseBranch?: string;
-        readonly expectedBranch?: string | null;
-        readonly expectedHeadSha?: string | null;
-        readonly suppressFailureToast?: boolean;
-        readonly originatingCreatePr?: boolean;
-      },
+      options?: RunActionOptions,
     ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
       if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
         return { ok: false, error: "Source control is not ready for this checkout." };
@@ -3453,6 +3475,9 @@ export function SourceControlPanel({
             : {}),
           ...(options?.forceWithLease !== undefined
             ? { forceWithLease: options.forceWithLease }
+            : {}),
+          ...(options?.commitIdentity !== undefined
+            ? { commitIdentity: options.commitIdentity }
             : {}),
           ...(options?.prTitle !== undefined ? { prTitle: options.prTitle } : {}),
           ...(options?.prBody !== undefined ? { prBody: options.prBody } : {}),
@@ -3587,7 +3612,29 @@ export function SourceControlPanel({
           latestTargetRef.current.cwd === originCwd;
         let openedRecoveryDialog = false;
 
+        const identityMissing = isCurrentTarget ? gitCommitIdentityMissingFromError(error) : null;
+        if (identityMissing !== null) {
+          setPendingCommitIdentity({
+            environmentId: originEnvironmentId,
+            cwd: originCwd,
+            missing: identityMissing,
+            action,
+            options: {
+              ...options,
+              // What the default branch needs was settled before this attempt.
+              skipDefaultBranchPrompt: true,
+              featureBranch: createFeatureBranch,
+              commitMessageOverride: trimmedMessage,
+              // The dialog can stay open while an agent switches the branch.
+              ...(status?.refName !== undefined ? { expectedBranch: status.refName } : {}),
+            },
+            stagedPaths: stagedChangeFiles.map((entry) => entry.path),
+          });
+          openedRecoveryDialog = true;
+        }
+
         if (
+          !openedRecoveryDialog &&
           supportsGitCommitNoVerify &&
           isCurrentTarget &&
           !options?.noVerify &&
@@ -3664,6 +3711,7 @@ export function SourceControlPanel({
       queryClient,
       selectPanelThreadCheckout,
       sourceControlPresentation.terminology,
+      stagedChangeFiles,
       status?.aheadCount,
       status?.hasUpstream,
       status?.hasWorkingTreeChanges,
@@ -3758,6 +3806,35 @@ export function SourceControlPanel({
         : {}),
     });
   }, [pendingCommitHookRecovery, runAction]);
+
+  const commitWithIdentity = useCallback(
+    (identity: GitCommitIdentity) => {
+      const pending = pendingCommitIdentity;
+      if (!pending) return;
+      setPendingCommitIdentity(null);
+      if (
+        latestTargetRef.current.environmentId !== pending.environmentId ||
+        latestTargetRef.current.cwd !== pending.cwd
+      ) {
+        return;
+      }
+      // With nothing staged any more, the same commit would take every file.
+      if (
+        pending.stagedPaths.length > 0 &&
+        pending.stagedPaths.join("\0") !== stagedChangeFiles.map((entry) => entry.path).join("\0")
+      ) {
+        toastManager.add({
+          type: "warning",
+          title: "Your staged files changed",
+          description: "Nothing was committed. Check your changes, then commit again.",
+          ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+        });
+        return;
+      }
+      void runAction(pending.action, { ...pending.options, commitIdentity: identity });
+    },
+    [pendingCommitIdentity, runAction, stagedChangeFiles, threadToastData],
+  );
 
   const confirmForcePushWithLease = useCallback(async () => {
     const pending = pendingForcePushRecovery;
@@ -6610,6 +6687,18 @@ export function SourceControlPanel({
           run: () => setStashDialogMode("manage"),
         }}
         onOpenDiff={onOpenDiff}
+      />
+      <GitIdentityDialog
+        missing={pendingCommitIdentity?.missing ?? null}
+        submitLabel={
+          pendingCommitIdentity?.action === "commit_push"
+            ? "Save, commit & push"
+            : pendingCommitIdentity?.action === "commit_push_pr"
+              ? `Save, commit & open ${changeRequestLabel}`
+              : "Save & commit"
+        }
+        onCancel={() => setPendingCommitIdentity(null)}
+        onSubmit={commitWithIdentity}
       />
       <AlertDialog
         open={pendingCommitHookRecovery !== null}

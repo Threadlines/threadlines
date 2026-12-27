@@ -117,6 +117,23 @@ export function selectSourceControlToolPackageManager(input: {
   return null;
 }
 
+const LINUX_GIT_INSTALL_COMMANDS = [
+  ["apt-get", "sudo apt install git"],
+  ["dnf", "sudo dnf install git"],
+  ["pacman", "sudo pacman -S git"],
+  ["zypper", "sudo zypper install git"],
+] as const;
+
+/**
+ * What installs Git with the package manager Linux came with. It asks for the
+ * user's password, so it is shown to run in a terminal and never run here.
+ */
+export function linuxGitInstallCommand(
+  commandAvailable: (command: string) => boolean,
+): string | null {
+  return LINUX_GIT_INSTALL_COMMANDS.find(([manager]) => commandAvailable(manager))?.[1] ?? null;
+}
+
 function shellQuote(value: string): string {
   if (/^[A-Za-z0-9_./:=@+-]+$/u.test(value)) return value;
   return `'${value.replace(/'/gu, `'"'"'`)}'`;

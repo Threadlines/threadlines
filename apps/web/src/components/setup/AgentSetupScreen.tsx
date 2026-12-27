@@ -574,6 +574,7 @@ export function AgentSetupScreen() {
           )}
           {phase === "work" && agent && modelSelection && runtimeMode ? (
             <StartWork
+              environmentId={environmentId}
               projects={projects}
               choice={choice}
               onChoose={setChosenProject}

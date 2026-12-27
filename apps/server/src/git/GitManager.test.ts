@@ -4963,6 +4963,84 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
   );
 
   it.effect(
+    "asks for a missing Git name and email before anything is written, then saves them and commits",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-identity-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["config", "--remove-section", "user"]);
+        const globalConfig = path.join(
+          yield* makeTempDir("threadlines-git-manager-identity-home-"),
+          "gitconfig",
+        );
+        // A new computer that can't guess an email either, as on Windows and Ubuntu.
+        fs.writeFileSync(globalConfig, "[user]\n\tuseConfigOnly = true\n\tname = Sam\n");
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const saved = {
+              GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+              GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+            };
+            process.env.GIT_CONFIG_GLOBAL = globalConfig;
+            process.env.GIT_CONFIG_NOSYSTEM = "1";
+            return saved;
+          }),
+          (saved) =>
+            Effect.sync(() => {
+              for (const [key, value] of Object.entries(saved)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+              }
+            }),
+        );
+        fs.writeFileSync(path.join(repoDir, "README.md"), "hello\nworld\n");
+
+        let messagesWritten = 0;
+        const { manager } = yield* makeManager({
+          providerKind: "bitbucket",
+          textGeneration: {
+            generateCommitMessage: () => {
+              messagesWritten += 1;
+              return Effect.succeed({
+                subject: "Greet the world",
+                body: "",
+                branch: "feature/greet-the-world",
+              });
+            },
+          },
+        });
+
+        const failed = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          featureBranch: true,
+        }).pipe(Effect.flip);
+        expect(failed._tag).toBe("GitCommandError");
+        if (failed._tag === "GitCommandError") {
+          expect(failed.commitIdentityMissing).toEqual({ name: "Sam", email: null });
+        }
+        expect(messagesWritten).toBe(0);
+        const branches = yield* runGit(repoDir, ["branch", "--format=%(refname:short)"]);
+        expect(branches.stdout.trim()).toBe("main");
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          featureBranch: true,
+          commitIdentity: { name: "Sam Rivera", email: "sam@example.com" },
+        });
+        expect(result.commit.status).toBe("created");
+        expect(result.branch.status).toBe("created");
+        const author = yield* runGit(repoDir, ["log", "-1", "--format=%an <%ae>"]);
+        expect(author.stdout.trim()).toBe("Sam Rivera <sam@example.com>");
+        // For the next project too.
+        const saved = yield* runGit(repoDir, ["config", "--global", "user.email"]);
+        expect(saved.stdout.trim()).toBe("sam@example.com");
+      }),
+    20_000,
+  );
+
+  it.effect(
     "attaches commitHookFailed on silent failing pre-commit hooks and allows one-off noVerify retry on regular and selected-file commits",
     () =>
       Effect.gen(function* () {

@@ -462,7 +462,7 @@ function itemSummary({
   readonly azureDevOpsHostAuthSupported: boolean;
 }) {
   if (item.status !== "available") {
-    return <span>Not available on this server: {item.installHint}</span>;
+    return <span>{item.installHint}</span>;
   }
 
   if (auth) {

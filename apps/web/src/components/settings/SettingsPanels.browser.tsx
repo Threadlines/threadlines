@@ -6011,7 +6011,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
             latestVersion: null,
             recommendedVersion: null,
             checkedAt: "2026-08-14T00:00:00.000Z",
-            message: "Install GitHub CLI to enable this source control integration.",
+            message: "Install GitHub CLI so Threadlines can use it.",
             notificationKey: null,
             actions: [
               {

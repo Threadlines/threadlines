@@ -101,6 +101,35 @@ describe("installPopupPickGuard", () => {
     expect(onUnderneath).not.toHaveBeenCalled();
   });
 
+  it("keeps it off the next approval when the message box swaps its buttons", async () => {
+    const answered: string[] = [];
+    function Approvals() {
+      const [request, setRequest] = useState("first");
+      return (
+        <div data-slot="approval-actions">
+          <button
+            key={request}
+            type="button"
+            onClick={() => {
+              answered.push(request);
+              setRequest("second");
+            }}
+          >
+            Approve once
+          </button>
+        </div>
+      );
+    }
+    await render(<Approvals />);
+
+    await userEvent.dblClick(page.getByRole("button", { name: "Approve once" }));
+    expect(answered).toEqual(["first"]);
+
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    await page.getByRole("button", { name: "Approve once" }).click();
+    expect(answered).toEqual(["first", "second"]);
+  });
+
   it("leaves repeat clicks alone in a popup that stays open", async () => {
     await render(<MenuOverAButton onPick={vi.fn()} onUnderneath={vi.fn()} />);
 

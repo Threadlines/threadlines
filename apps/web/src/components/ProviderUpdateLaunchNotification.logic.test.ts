@@ -278,6 +278,23 @@ describe("provider update runs", () => {
     });
   });
 
+  it("says to sign in after installing an agent that isn't signed in", () => {
+    const missing = provider({ driver: driver("codex"), installed: false });
+    const run = joinProviderUpdateRun(null, environmentId, [missing], ["codex"]);
+    const installed = provider({
+      driver: driver("codex"),
+      updateState: state("succeeded"),
+    });
+    const detailOf = (agent: ServerProvider) =>
+      describeProviderUpdateRun(advanceProviderUpdateRun(run, environmentId, [agent])!, [agent])
+        .detail;
+
+    expect(detailOf(installed)).toBe("It's ready to use.");
+    expect(detailOf({ ...installed, auth: { status: "unauthenticated" } })).toBe(
+      "Sign in to start using it.",
+    );
+  });
+
   it("fails an agent the server refused to update, and only says so for the request that failed", () => {
     const providers = [provider({ driver: driver("codex") })];
     const run = joinProviderUpdateRun(null, environmentId, providers, ["codex"]);

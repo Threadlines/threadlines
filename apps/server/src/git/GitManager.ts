@@ -22,6 +22,7 @@ import {
   GitActionProgressEvent,
   GitActionProgressPhase,
   GitCommandError,
+  type GitCommitIdentity,
   GitGenerateCommitMessageInput,
   GitGenerateCommitMessageResult,
   GitGeneratePullRequestDraftInput,
@@ -2306,6 +2307,57 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     return baseBranch;
   });
 
+  const COMMIT_IDENTITY_OPERATION = "GitManager.commitIdentity";
+  const runIdentityGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit = false) =>
+    gitCore.execute({
+      operation: COMMIT_IDENTITY_OPERATION,
+      cwd,
+      args,
+      allowNonZeroExit,
+      timeoutMs: 5_000,
+    });
+
+  /**
+   * Stops a commit Git would refuse for want of a name and email, as on a new
+   * computer, before a message is written or a branch is made for it. An
+   * identity the user just gave is saved for the whole computer first.
+   */
+  const ensureCommitIdentity = Effect.fn("ensureCommitIdentity")(function* (
+    cwd: string,
+    identity: GitCommitIdentity | undefined,
+  ) {
+    if (identity !== undefined) {
+      for (const [key, value] of [
+        ["user.name", identity.name],
+        ["user.email", identity.email],
+      ] as const) {
+        yield* runIdentityGit(cwd, ["config", "--global", "--replace-all", key, value]);
+      }
+    }
+    // Git's own answer, so every place an identity can come from counts.
+    const checks = yield* Effect.all(
+      ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].map((variable) =>
+        runIdentityGit(cwd, ["var", variable], true),
+      ),
+      { concurrency: "unbounded" },
+    );
+    if (checks.every((check) => check.exitCode === 0)) return;
+    const [name, email] = yield* Effect.all([
+      gitCore.readConfigValue(cwd, "user.name"),
+      gitCore.readConfigValue(cwd, "user.email"),
+    ]);
+    return yield* new GitCommandError({
+      operation: COMMIT_IDENTITY_OPERATION,
+      command: "git commit",
+      cwd,
+      detail:
+        identity === undefined
+          ? "Git needs your name and email before it can commit."
+          : "Git still can't use your name and email. This project's Git settings may override them.",
+      ...(identity === undefined ? { commitIdentityMissing: { name, email } } : {}),
+    });
+  });
+
   const resolveCommitAndBranchSuggestion = Effect.fn("resolveCommitAndBranchSuggestion")(
     function* (input: {
       cwd: string;
@@ -2315,14 +2367,19 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       includeBranch?: boolean;
       filePaths?: readonly string[];
       preview?: boolean;
+      /** Set when the suggestion is for a commit made right after it. */
+      forCommit?: { readonly identity: GitCommitIdentity | undefined };
       textGenerationSelections: TextGenerationSelections;
     }) {
-      const { core } = yield* resolveVcsCore(input.cwd);
+      const { core, kind } = yield* resolveVcsCore(input.cwd);
       const context = yield* input.preview || (input.filePaths && input.filePaths.length > 0)
         ? core.previewCommitContext(input.cwd, input.filePaths)
         : core.prepareCommitContext(input.cwd, input.filePaths);
       if (!context) {
         return null;
+      }
+      if (input.forCommit !== undefined && kind === "git") {
+        yield* ensureCommitIdentity(input.cwd, input.forCommit.identity);
       }
 
       const customCommit = parseCustomCommitMessage(input.commitMessage ?? "");
@@ -2418,6 +2475,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       readonly headSha?: string | null;
       readonly treeSha?: string;
     },
+    commitIdentity?: GitCommitIdentity,
   ) {
     const emit = (event: GitActionProgressPayload) =>
       progressReporter && actionId
@@ -2445,6 +2503,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         ...(commitMessage ? { commitMessage } : {}),
         ...(filePaths ? { filePaths } : {}),
         preview: true,
+        forCommit: { identity: commitIdentity },
         textGenerationSelections,
       });
     }
@@ -3432,6 +3491,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       readonly wantsCommit: boolean;
       readonly commitMessage?: string;
       readonly filePaths?: readonly string[];
+      readonly commitIdentity?: GitCommitIdentity;
     },
   ) {
     const suggestion = options.wantsCommit
@@ -3442,6 +3502,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           ...(options.filePaths ? { filePaths: options.filePaths } : {}),
           includeBranch: true,
           preview: true,
+          forCommit: { identity: options.commitIdentity },
           textGenerationSelections,
         })
       : null;
@@ -3651,6 +3712,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
               wantsCommit,
               ...(input.commitMessage !== undefined ? { commitMessage: input.commitMessage } : {}),
               ...(input.filePaths !== undefined ? { filePaths: input.filePaths } : {}),
+              ...(input.commitIdentity !== undefined
+                ? { commitIdentity: input.commitIdentity }
+                : {}),
             },
           );
           branchStep = result.branchStep;
@@ -3698,6 +3762,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                   progress.actionId,
                   input.noVerify,
                   commitExpectedCheckout,
+                  input.commitIdentity,
                 ),
               ),
             )

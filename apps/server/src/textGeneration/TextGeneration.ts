@@ -1,8 +1,15 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { ChatAttachment, ModelSelection, ProviderInstanceId } from "@threadlines/contracts";
-import { TextGenerationError } from "@threadlines/contracts";
+import type { ChatAttachment, ModelSelection } from "@threadlines/contracts";
+import {
+  DEFAULT_GIT_TEXT_GENERATION_MODEL,
+  DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  DEFAULT_GIT_TEXT_GENERATION_OPTIONS,
+  ProviderInstanceId,
+  TextGenerationError,
+} from "@threadlines/contracts";
+import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import type { TextGenerationPolicy } from "./TextGenerationPolicy.ts";
 
 import {
@@ -10,6 +17,7 @@ import {
   type ProviderInstanceRegistryShape,
 } from "../provider/Services/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "../provider/ProviderDriver.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 
 export type TextGenerationProvider =
   | "codex"
@@ -175,6 +183,54 @@ const resolveInstance = (
     ),
   );
 
+const sameSelection = (left: ModelSelection, right: ModelSelection): boolean =>
+  left.instanceId === right.instanceId &&
+  left.model === right.model &&
+  sameProviderOptionSelections(left.options, right.options);
+
+const BUILT_IN_SELECTION = {
+  instanceId: ProviderInstanceId.make("codex"),
+  model: DEFAULT_GIT_TEXT_GENERATION_MODEL,
+  options: DEFAULT_GIT_TEXT_GENERATION_OPTIONS,
+} satisfies ModelSelection;
+
+/**
+ * Nobody chose the built-in writing model, so an agent that can't write must
+ * not keep it: installing Codex as a second agent, without signing in, would
+ * end the commit messages and thread titles that worked until then. The first
+ * signed-in agent writes instead. A model the user chose stays, and fails with
+ * its own reason.
+ */
+const resolveWritingSelection = (
+  registry: ProviderInstanceRegistryShape,
+  automaticSelection: Effect.Effect<ModelSelection | null>,
+  input: TextGenerationInput,
+): Effect.Effect<ModelSelection> =>
+  Effect.gen(function* () {
+    const selection = input.modelSelection;
+    // A backup is the user's own answer to a writer that fails.
+    if (input.backupModelSelection) return selection;
+    const automatic = yield* automaticSelection;
+    if (automatic === null || !sameSelection(selection, automatic)) return selection;
+    const picked = yield* registry.getInstance(selection.instanceId);
+    if (picked !== undefined) {
+      const { auth, installed, statusReason } = yield* picked.snapshot.getSnapshot;
+      // An agent still being checked is not one that can't write.
+      if (statusReason !== undefined || (installed && auth.status !== "unauthenticated")) {
+        return selection;
+      }
+    }
+    for (const instance of yield* registry.listInstances) {
+      const model = DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER[instance.driverKind];
+      if (!instance.enabled || model === undefined) continue;
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      if (snapshot.status === "ready" && snapshot.auth.status === "authenticated") {
+        return { instanceId: instance.instanceId, model };
+      }
+    }
+    return selection;
+  });
+
 type TextGenerationInput =
   | CommitMessageGenerationInput
   | PrContentGenerationInput
@@ -189,6 +245,7 @@ type TextGenerationResult =
 
 const withBackupFallback = <Input extends TextGenerationInput, Output extends TextGenerationResult>(
   registry: ProviderInstanceRegistryShape,
+  automaticSelection: Effect.Effect<ModelSelection | null>,
   operation: TextGenerationOp,
   input: Input,
   run: (
@@ -197,11 +254,15 @@ const withBackupFallback = <Input extends TextGenerationInput, Output extends Te
   ) => Effect.Effect<Output, TextGenerationError>,
 ): Effect.Effect<Output, TextGenerationError> => {
   let primaryDriverKind: ProviderInstance["driverKind"] | undefined;
-  return resolveInstance(registry, operation, input.modelSelection.instanceId).pipe(
-    Effect.flatMap((primaryInstance) => {
-      primaryDriverKind = primaryInstance.driverKind;
-      return run(primaryInstance.textGeneration, input);
-    }),
+  return resolveWritingSelection(registry, automaticSelection, input).pipe(
+    Effect.flatMap((modelSelection) =>
+      resolveInstance(registry, operation, modelSelection.instanceId).pipe(
+        Effect.flatMap((primaryInstance) => {
+          primaryDriverKind = primaryInstance.driverKind;
+          return run(primaryInstance.textGeneration, { ...input, modelSelection });
+        }),
+      ),
+    ),
     Effect.catch((primaryError: TextGenerationError) => {
       const backupSelection = input.backupModelSelection;
       if (!backupSelection) {
@@ -249,22 +310,40 @@ const withBackupFallback = <Input extends TextGenerationInput, Output extends Te
 
 export const makeTextGenerationFromRegistry = (
   registry: ProviderInstanceRegistryShape,
+  /** The writing model settings hand out while nobody has chosen one, or null once somebody has. */
+  automaticSelection: Effect.Effect<ModelSelection | null>,
 ): TextGenerationShape => ({
   generateCommitMessage: (input) =>
-    withBackupFallback(registry, "generateCommitMessage", input, (textGeneration, nextInput) =>
-      textGeneration.generateCommitMessage(nextInput),
+    withBackupFallback(
+      registry,
+      automaticSelection,
+      "generateCommitMessage",
+      input,
+      (textGeneration, nextInput) => textGeneration.generateCommitMessage(nextInput),
     ),
   generatePrContent: (input) =>
-    withBackupFallback(registry, "generatePrContent", input, (textGeneration, nextInput) =>
-      textGeneration.generatePrContent(nextInput),
+    withBackupFallback(
+      registry,
+      automaticSelection,
+      "generatePrContent",
+      input,
+      (textGeneration, nextInput) => textGeneration.generatePrContent(nextInput),
     ),
   generateBranchName: (input) =>
-    withBackupFallback(registry, "generateBranchName", input, (textGeneration, nextInput) =>
-      textGeneration.generateBranchName(nextInput),
+    withBackupFallback(
+      registry,
+      automaticSelection,
+      "generateBranchName",
+      input,
+      (textGeneration, nextInput) => textGeneration.generateBranchName(nextInput),
     ),
   generateThreadTitle: (input) =>
-    withBackupFallback(registry, "generateThreadTitle", input, (textGeneration, nextInput) =>
-      textGeneration.generateThreadTitle(nextInput),
+    withBackupFallback(
+      registry,
+      automaticSelection,
+      "generateThreadTitle",
+      input,
+      (textGeneration, nextInput) => textGeneration.generateThreadTitle(nextInput),
     ),
 });
 
@@ -272,6 +351,23 @@ export const layer = Layer.effect(
   TextGeneration,
   Effect.gen(function* () {
     const registry = yield* ProviderInstanceRegistry;
-    return makeTextGenerationFromRegistry(registry);
+    const settings = yield* ServerSettingsService;
+    // With the built-in agent turned off, settings hand out another one's model.
+    const automaticSelection = Effect.gen(function* () {
+      const stored = yield* settings.readStored;
+      if (!sameSelection(stored.textGenerationModelSelection, BUILT_IN_SELECTION)) return null;
+      const automatic = (yield* settings.getSettings).textGenerationModelSelection;
+      // The same model picked for commits, here or for a project, is a choice.
+      const writers = [
+        stored.sourceControlWriterModelSelection,
+        ...Object.values(stored.sourceControlProjectOverrides).map(
+          (override) => override.writerModelSelection,
+        ),
+      ];
+      return writers.some((writer) => writer && sameSelection(writer, automatic))
+        ? null
+        : automatic;
+    }).pipe(Effect.orElseSucceed(() => null));
+    return makeTextGenerationFromRegistry(registry, automaticSelection);
   }),
 );

@@ -680,7 +680,9 @@ export function describeProviderUpdateRun(
         : "Updates finished",
     detail: single
       ? single.member.installing
-        ? "It's ready to use."
+        ? single.provider?.auth.status === "unauthenticated"
+          ? "Sign in to start using it."
+          : "It's ready to use."
         : changed
           ? "New chats use the new version."
           : singleVersion

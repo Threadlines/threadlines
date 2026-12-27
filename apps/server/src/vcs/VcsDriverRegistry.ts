@@ -46,6 +46,8 @@ interface VcsDetectionCheck {
 interface CachedDetectionEntry {
   readonly handle: VcsDriverHandle | null;
   readonly check: VcsDetectionCheck | null;
+  /** What the folder held when no repository was found there. */
+  readonly markers: string;
   verifiedAtMs: number;
 }
 
@@ -192,6 +194,11 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
 
   const hasEntry = (directory: string, name: ".git" | ".jj" | "HEAD") =>
     fileSystem.exists(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
+
+  const readMarkers = (directory: string) =>
+    Effect.all([hasEntry(directory, ".git"), hasEntry(directory, ".jj")], {
+      concurrency: "unbounded",
+    }).pipe(Effect.map((found) => found.join()));
 
   /** Matches `findNearestVcsMarkerSync`: `.jj` must be a directory with `.jj/repo` file or directory. */
   const hasValidJjMarker = (directory: string): Effect.Effect<boolean | null> =>
@@ -375,6 +382,7 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     readonly cwd: string;
     readonly requestedKind: VcsDriverKind | "auto";
   }) {
+    const markers = yield* readMarkers(input.cwd);
     // Short-circuit confirmed-missing directories before walking parent
     // configs or spawning `git rev-parse` / `jj`, preserving negative TTL so
     // recreated directories are picked up promptly.
@@ -386,6 +394,7 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
       return {
         handle: null,
         check: null,
+        markers,
         verifiedAtMs: yield* Clock.currentTimeMillis,
       } satisfies CachedDetectionEntry;
     }
@@ -449,6 +458,7 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     return {
       handle,
       check,
+      markers,
       verifiedAtMs,
     } satisfies CachedDetectionEntry;
   });
@@ -472,7 +482,13 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
       const key = detectionCacheKey({ cwd: input.cwd, requestedKind });
       const remembered = yield* Cache.get(detectionCache, key);
       if (remembered.check === null) {
-        return remembered.handle;
+        // "No repository here" stops being true the moment one is made, and the
+        // status read right after "Initialize Git" has to see that.
+        if (remembered.handle !== null || (yield* readMarkers(input.cwd)) === remembered.markers) {
+          return remembered.handle;
+        }
+        yield* Cache.invalidateWhen(detectionCache, key, (current) => current === remembered);
+        return (yield* Cache.get(detectionCache, key)).handle;
       }
       const nowMs = yield* Clock.currentTimeMillis;
       if (nowMs - remembered.verifiedAtMs < Duration.toMillis(DETECTION_CACHE_TTL)) {

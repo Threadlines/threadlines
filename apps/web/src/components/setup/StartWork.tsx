@@ -6,7 +6,7 @@
  * @module StartWork
  */
 import { Radio } from "@base-ui/react/radio";
-import type { FirstChatSuggestion, RecentAgentFolder } from "@threadlines/contracts";
+import type { EnvironmentId, FirstChatSuggestion, RecentAgentFolder } from "@threadlines/contracts";
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -177,6 +177,7 @@ function projectDetail(
 }
 
 export function StartWork({
+  environmentId,
   projects,
   choice,
   onChoose,
@@ -189,6 +190,7 @@ export function StartWork({
   starting,
   onStart,
 }: {
+  readonly environmentId: EnvironmentId | null;
   readonly projects: ReadonlyArray<StartProject<Project>>;
   /** A project's key, {@link WITHOUT_PROJECT}, or null with nothing to choose from yet. */
   readonly choice: string | null;
@@ -206,13 +208,19 @@ export function StartWork({
   const projectLabelId = useId();
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const isBusy = starting !== null;
-  // Only a folder that is a project already: one that isn't is never read before it is started.
-  const chosenProject = projects.find((project) => project.key === choice)?.project ?? null;
+  // A folder that only comes from an agent's history is never read before it is
+  // started. A project already, or one picked on this screen, may be.
+  const chosen = projects.find((project) => project.key === choice) ?? null;
+  const readableCwd =
+    chosen !== null && (chosen.project !== null || chosen.from === "picked")
+      ? (chosen.project?.cwd ?? chosen.path)
+      : null;
   const gitStatus = useGitStatus({
-    environmentId: chosenProject?.environmentId ?? null,
-    cwd: chosenProject?.cwd ?? null,
+    environmentId: chosen?.project?.environmentId ?? environmentId,
+    cwd: readableCwd,
     localOnly: true,
   });
+  const mayHaveRepository = readableCwd === null || gitStatus.data?.isRepo === true;
 
   if (choice === null) {
     return (
@@ -303,26 +311,24 @@ export function StartWork({
       <section className="mt-7">
         <SectionLabel className="mb-2">First message</SectionLabel>
         <div className="flex flex-wrap gap-2" data-testid="start-suggestions">
-          {starterPrompts(choice === WITHOUT_PROJECT, gitStatus.data?.isRepo !== false).map(
-            ({ id, text }) => (
-              <Button
-                key={id}
-                size="sm"
-                variant="outline"
-                className="max-w-full"
-                // Someone who began to write is not asking for a suggestion.
-                disabled={!canStart || hasWords}
-                onClick={() => onStart({ kind: "suggestion", id, text })}
-              >
-                <span className="truncate">{text}</span>
-                {starting?.kind === "suggestion" && starting.id === id ? (
-                  <LoaderIcon className="animate-spin" aria-hidden />
-                ) : (
-                  <ArrowUpIcon aria-hidden />
-                )}
-              </Button>
-            ),
-          )}
+          {starterPrompts(choice === WITHOUT_PROJECT, mayHaveRepository).map(({ id, text }) => (
+            <Button
+              key={id}
+              size="sm"
+              variant="outline"
+              className="max-w-full"
+              // Someone who began to write is not asking for a suggestion.
+              disabled={!canStart || hasWords}
+              onClick={() => onStart({ kind: "suggestion", id, text })}
+            >
+              <span className="truncate">{text}</span>
+              {starting?.kind === "suggestion" && starting.id === id ? (
+                <LoaderIcon className="animate-spin" aria-hidden />
+              ) : (
+                <ArrowUpIcon aria-hidden />
+              )}
+            </Button>
+          ))}
         </div>
         <div className={cn(COMPOSER_SURFACE_CLASS_NAME, "mt-2.5 border-border")}>
           {/* The chat composer's text, edges and row, so the words look the same once sent. */}

@@ -4428,7 +4428,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 approval={activePendingApproval}
                 pendingCount={pendingApprovals.length}
               />
-              <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3 sm:px-4">
+              <div
+                data-slot="approval-actions"
+                className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3 select-none sm:px-4"
+              >
                 <ComposerPendingApprovalActions
                   // A new request gets new buttons: focus left on one answer
                   // must not let Enter give it to the next request.
@@ -4860,7 +4863,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
               {/* Bottom toolbar */}
               {isComposerCollapsedMobile ? null : activePendingApproval ? (
-                <div className="flex flex-wrap items-center justify-end gap-2 px-2.5 pb-2.5 sm:px-3 sm:pb-3">
+                <div
+                  data-slot="approval-actions"
+                  className="flex flex-wrap items-center justify-end gap-2 px-2.5 pb-2.5 select-none sm:px-3 sm:pb-3"
+                >
                   <ComposerPendingApprovalActions
                     // A new request gets new buttons: focus left on one answer
                     // must not let Enter give it to the next request.

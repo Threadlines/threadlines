@@ -69,6 +69,7 @@ import { OutsideAgentsHost } from "../components/outsideAgents/OutsideAgentsHost
 import { preloadOutsideAgentDialog } from "../components/outsideAgents/outsideAgentDialog";
 import { ProviderUpdateProgress } from "../components/ProviderUpdateProgress";
 import { AppReloadingState, AppReloadNeededState } from "../components/ConnectionStatusStates";
+import { FirstRunCover } from "../components/setup/FirstRunCover";
 import {
   WebSocketConnectionCoordinator,
   WebSocketConnectionSurface,
@@ -315,9 +316,12 @@ function RootRouteView() {
       {shownRouteId === "/setup" ? (
         <Outlet />
       ) : (
-        <AppSidebarLayout>
-          <Outlet />
-        </AppSidebarLayout>
+        <>
+          <AppSidebarLayout>
+            <Outlet />
+          </AppSidebarLayout>
+          <FirstRunCover />
+        </>
       )}
     </CommandPalette>
   );

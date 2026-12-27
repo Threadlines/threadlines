@@ -45,6 +45,8 @@ import {
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
 import { composerDraftActiveModelSelection, useComposerDraftStore } from "../../composerDraftStore";
+import { watchGitStatus } from "../../lib/gitStatusState";
+import { LAST_VISITED_THREAD_ROUTE_STORAGE_KEY } from "../../lastVisitedThreadRoute";
 import { lastUsedSelection } from "../../newThreadDefaults";
 import { useStore } from "../../store";
 import { ToastProvider } from "../ui/toast";
@@ -53,6 +55,7 @@ import {
   buildProviderEnablementPatch,
   deriveMaintainedProviderRows,
 } from "../settings/providerEnablement";
+import { FirstRunCover } from "./FirstRunCover";
 import { useFirstRunSetupDismissalStore } from "./firstRunGate";
 import { AgentSetupScreen } from "./AgentSetupScreen";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
@@ -158,7 +161,12 @@ function renderSetup(initialEntry = "/setup") {
   const indexRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/",
-    component: () => <h1>Home</h1>,
+    component: () => (
+      <>
+        <h1>Home</h1>
+        <FirstRunCover />
+      </>
+    ),
   });
   const router = createRouter({
     routeTree: rootRoute.addChildren([setupRoute, indexRoute]),
@@ -473,6 +481,80 @@ describe("AgentSetupScreen", () => {
       ).not.toBeNull(),
     );
     expect(dispatchCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers to review changes only where there can be some", async () => {
+    setCapabilities({ recentAgentFolders: true });
+    stubServer({
+      listRecentAgentFolders: async () => ({
+        folders: [{ path: "/code/api", agent: "codex", lastUsedAt: new Date().toISOString() }],
+      }),
+    });
+    // What Git says of the two projects, as the server would report it.
+    const watches = [
+      { cwd: "/code/notes", isRepo: false },
+      { cwd: "/code/site", isRepo: true },
+    ].map(({ cwd, isRepo }) =>
+      watchGitStatus({ environmentId: ENVIRONMENT_ID, cwd, localOnly: true }, {
+        onStatus: (_input: unknown, onStatus: (status: object) => void) => {
+          onStatus({ isRepo });
+          return () => {};
+        },
+      } as never),
+    );
+    showProjects(
+      { id: "project-notes", name: "notes", cwd: "/code/notes" },
+      { id: "project-site", name: "site", cwd: "/code/site" },
+    );
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    mounted = await renderSetup().mounted;
+    const review = page.getByRole("button", { name: "Review recent changes" });
+
+    await page.getByRole("radio", { name: /notes/ }).click();
+    await expect.element(page.getByRole("button", { name: "Explain this project" })).toBeVisible();
+    await expect.element(review).not.toBeInTheDocument();
+    await page.getByRole("radio", { name: /site/ }).click();
+    await expect.element(review).toBeVisible();
+    // Only known from an agent's history: never read to find out, so still offered.
+    await page.getByRole("radio", { name: /api/ }).click();
+    await expect.element(review).toBeVisible();
+    for (const stop of watches) stop();
+  });
+
+  it("keeps the splash screen up until setup is known to come first or not", async () => {
+    const setLoaded = (bootstrapComplete: boolean) =>
+      useStore.setState(
+        (state) =>
+          ({
+            environmentStateById: {
+              [ENVIRONMENT_ID]: {
+                ...state.environmentStateById[ENVIRONMENT_ID]!,
+                bootstrapComplete,
+              },
+            },
+          }) as never,
+      );
+    setLoaded(false);
+    // Another spec file may have had a thread open in this browser.
+    localStorage.removeItem(LAST_VISITED_THREAD_ROUTE_STORAGE_KEY);
+    setServerConfigSnapshot(serverConfig([]));
+    const { router, mounted: rendering } = renderSetup("/");
+    mounted = await rendering;
+    const cover = page.getByTestId("first-run-cover");
+    await expect.element(cover).toBeVisible();
+
+    // A first run: it stays until setup itself is on screen.
+    setLoaded(true);
+    await expect.element(cover).toBeVisible();
+    await router.navigate({ to: "/setup" });
+    await expect.element(cover).not.toBeInTheDocument();
+
+    // Setup finished or skipped here before: the app shows at once.
+    useFirstRunSetupDismissalStore.setState({ dismissedKeys: new Set([ENVIRONMENT_ID]) });
+    setLoaded(false);
+    await router.navigate({ to: "/" });
+    await expect.element(page.getByRole("heading", { name: "Home" })).toBeVisible();
+    await expect.element(cover).not.toBeInTheDocument();
   });
 
   it("asks an agent's data question before anything is sent to it", async () => {

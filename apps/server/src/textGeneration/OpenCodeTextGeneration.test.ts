@@ -89,6 +89,110 @@ describe("OpenCodeTextGeneration", () => {
         location: { directory: cwd },
         model: { providerID: "openai", id: "gpt-5" },
       });
+
+      // Free OpenCode has no OpenAI models: the built-in pick gives way to the
+      // model a new chat starts with, and a model the user chose never does.
+      const freeTextGen = yield* makeOpenCodeTextGeneration(manager, {
+        offeredModels: Effect.succeed([
+          { slug: "opencode/other", name: "Other", isCustom: false, capabilities: null },
+          {
+            slug: "opencode/big-pickle",
+            name: "Big Pickle",
+            isCustom: false,
+            isDefault: true,
+            capabilities: null,
+          },
+        ]),
+      });
+      const modelUsedFor = (model: string) =>
+        Effect.gen(function* () {
+          calls.length = 0;
+          yield* freeTextGen.generateThreadTitle({
+            cwd,
+            message: "Audit our OpenCode integration",
+            modelSelection: { instanceId: INSTANCE_ID, model },
+          });
+          return (calls[0]!.input as { readonly model: unknown }).model;
+        });
+      expect(yield* modelUsedFor("openai/gpt-5")).toEqual({
+        providerID: "opencode",
+        id: "big-pickle",
+      });
+      expect(yield* modelUsedFor("anthropic/claude-haiku")).toEqual({
+        providerID: "anthropic",
+        id: "claude-haiku",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("asks a free model in a session, and again when its answer can't be read", () =>
+    Effect.gen(function* () {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "opencode-textgen-free-")));
+      const replies = ["I'll check the staged diff first.", JSON.stringify({ title: "Add notes" })];
+      const prompts: Array<string> = [];
+      let removed = 0;
+      const client = {
+        experimental: {
+          generate: {
+            // Its answer for a free model once a project is loaded.
+            text: async () =>
+              Promise.reject({ _tag: "ProviderRequestError", reason: "rate_limit", status: 429 }),
+          },
+        },
+        session: {
+          create: async () => ({ id: "ses_free" }),
+          generate: async (input: { readonly prompt: string }) => {
+            prompts.push(input.prompt);
+            return { text: replies.shift() };
+          },
+          remove: async () => {
+            removed += 1;
+          },
+        },
+      } as unknown as OpenCodeClient;
+      const active = {
+        generation: 1,
+        server: {
+          url: "http://127.0.0.1:1",
+          client,
+          version: "2.6.4",
+          external: false,
+          exited: Effect.never,
+          pid: null,
+        },
+        streamReady: Effect.void,
+      };
+      const manager: OpenCodeServerManagerShape = {
+        server: Effect.succeed(active),
+        lease: Effect.void,
+        retire: Effect.void,
+        withServer: (use) => Effect.scoped(use(active)),
+        signals: Stream.empty,
+        running: Effect.succeed(active.server),
+      };
+
+      const textGen = yield* makeOpenCodeTextGeneration(manager, {
+        offeredModels: Effect.succeed([
+          {
+            slug: "opencode/big-pickle",
+            name: "Big Pickle",
+            isCustom: false,
+            isDefault: true,
+            promoLabel: "Free",
+            capabilities: null,
+          },
+        ]),
+      });
+      const result = yield* textGen.generateThreadTitle({
+        cwd,
+        message: "Write down what we decided",
+        modelSelection: { instanceId: INSTANCE_ID, model: "opencode/big-pickle" },
+      });
+
+      expect(result.title).toBe("Add notes");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("Do not use any tools");
+      expect(removed).toBe(2);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

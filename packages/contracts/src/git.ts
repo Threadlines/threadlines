@@ -339,6 +339,26 @@ export const GitCommitHookFailure = Schema.Struct({
 });
 export type GitCommitHookFailure = typeof GitCommitHookFailure.Type;
 
+const GitIdentityField = TrimmedNonEmptyStringSchema.check(
+  Schema.isMaxLength(200),
+  // Git drops these from a commit's author line.
+  Schema.isPattern(/^[^<>\r\n]*$/u),
+);
+
+/** The name and email Git puts on a commit. */
+export const GitCommitIdentity = Schema.Struct({
+  name: GitIdentityField,
+  email: GitIdentityField,
+});
+export type GitCommitIdentity = typeof GitCommitIdentity.Type;
+
+/** Git has no name or email to commit with, as on a new computer. Holds the part it does have. */
+export const GitCommitIdentityMissing = Schema.Struct({
+  name: Schema.NullOr(Schema.String),
+  email: Schema.NullOr(Schema.String),
+});
+export type GitCommitIdentityMissing = typeof GitCommitIdentityMissing.Type;
+
 export const GitPushNonFastForwardFailure = Schema.Struct({
   /** Checked-out local branch being pushed. */
   branch: TrimmedNonEmptyStringSchema,
@@ -418,6 +438,8 @@ export const GitRunStackedActionInput = Schema.Struct({
   expectedTreeSha: Schema.optional(GitFullCommitSha),
   /** Confirmed `--force-with-lease` target for non-default branch push recovery. */
   forceWithLease: Schema.optional(GitForceWithLeaseInput),
+  /** Saved to the computer's Git settings before the commit; answers `commitIdentityMissing`. */
+  commitIdentity: Schema.optional(GitCommitIdentity),
 });
 export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
@@ -1246,6 +1268,7 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   detail: Schema.String,
   remoteAuth: Schema.optional(GitRemoteAuthFailure),
   commitHookFailed: Schema.optional(GitCommitHookFailure),
+  commitIdentityMissing: Schema.optional(GitCommitIdentityMissing),
   pushRejected: Schema.optional(GitPushNonFastForwardFailure),
   cleanupScriptFailed: Schema.optional(WorktreeCleanupScriptFailure),
   cause: Schema.optional(Schema.Defect()),

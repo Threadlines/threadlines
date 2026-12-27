@@ -1326,16 +1326,22 @@ describe("ChatView (full app): first sends and worktree setup", () => {
 
       emitProviderAuthEvent({ type: "command", flow: "login", command: "codex login" });
       emitProviderAuthEvent({ type: "status", status: "running", exitCode: null, detail: null });
-      emitProviderAuthEvent({ type: "output", data: "Opening browser to complete sign-in\r\n" });
+      emitProviderAuthEvent({ type: "output", data: "Paste code here if prompted > \r\n" });
 
-      await vi.waitFor(
-        () => {
-          expect(document.body.textContent).toContain(
-            "Signing in… Opening browser to complete sign-in",
-          );
-        },
-        { timeout: 8_000, interval: 16 },
-      );
+      // In plain words: the agent's own output is written for a terminal.
+      await expect.element(page.getByText("Check your browser to sign in.")).toBeVisible();
+      expect(document.body.textContent).not.toContain("Paste code here");
+
+      // A page closed by mistake: cancel, and start over from the same place.
+      await page.getByRole("button", { name: "Cancel signing in" }).click();
+      expect(wsRequests.some((request) => request._tag === WS_METHODS.providerAuthStop)).toBe(true);
+      (await waitForButtonByText("Sign in")).click();
+      await vi.waitFor(() => expect(providerAuthStartRequests()).toHaveLength(2), {
+        timeout: 8_000,
+        interval: 16,
+      });
+      emitProviderAuthEvent({ type: "command", flow: "login", command: "codex login" });
+      emitProviderAuthEvent({ type: "status", status: "running", exitCode: null, detail: null });
 
       emitProviderAuthEvent({ type: "status", status: "succeeded", exitCode: 0, detail: null });
 

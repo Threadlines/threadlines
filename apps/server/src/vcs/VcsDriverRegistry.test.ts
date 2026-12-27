@@ -156,6 +156,42 @@ describe("VcsDriverRegistry", () => {
     },
   );
 
+  it.effect("finds a repository the moment one is made in a folder that had none", () => {
+    let isRepository = false;
+    let detections = 0;
+    const layer = Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make()).pipe(
+      Layer.provide(NodeServices.layer),
+      Layer.provide(
+        Layer.mock(VcsProjectConfig.VcsProjectConfig)({
+          resolveKind: () => Effect.succeed("auto"),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(VcsProcess.VcsProcess)({
+          run: () =>
+            Effect.sync(() => {
+              detections += 1;
+              return processOutput(isRepository ? "true\n/repo\n/repo/.git\n" : "");
+            }),
+        }),
+      ),
+    );
+
+    // No time passes on the test clock, so nothing here is remembered for too long.
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "vcs-registry-init-" });
+      const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+      assert.isNull(yield* registry.detect({ cwd: folder }));
+      assert.isNull(yield* registry.detect({ cwd: folder }));
+      assert.equal(detections, 1);
+
+      yield* fileSystem.makeDirectory(`${folder}/.git`);
+      isRepository = true;
+      assert.equal((yield* registry.detect({ cwd: folder }))?.kind, "git");
+    }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
+  });
+
   it.effect("short-circuits missing directories without spawning git or jj", () => {
     const commands: string[] = [];
     const layer = Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make()).pipe(

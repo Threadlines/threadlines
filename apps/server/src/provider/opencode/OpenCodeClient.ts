@@ -10,6 +10,7 @@
  * @module provider/opencode/OpenCodeClient
  */
 import { OpenCode, type OpenCodeClient as RawOpenCodeClient } from "@opencode/client";
+import type { ServerProviderModel } from "@threadlines/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as P from "effect/Predicate";
@@ -152,6 +153,13 @@ export function parseOpenCodeModelSlug(
   const slash = trimmed.indexOf("/");
   if (slash <= 0 || slash === trimmed.length - 1) return undefined;
   return { providerID: trimmed.slice(0, slash), id: trimmed.slice(slash + 1) };
+}
+
+/** One of OpenCode's own models that need no account or payment. */
+export function isFreeOpenCodeModel(
+  model: Pick<ServerProviderModel, "promoLabel"> & { readonly slug: string | undefined },
+): boolean {
+  return model.slug?.startsWith("opencode/") === true && model.promoLabel === "Free";
 }
 
 export function openCodeModelSlug(ref: { readonly providerID: string; readonly id: string }) {

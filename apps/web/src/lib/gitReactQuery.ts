@@ -2,6 +2,7 @@ import {
   type EnvironmentId,
   type GitActionProgressEvent,
   type GitAuthRemediationActionId,
+  type GitCommitIdentity,
   type GitForceWithLeaseInput,
   type GitStackedAction,
   type ModelSelection,
@@ -558,6 +559,7 @@ export function gitRunStackedActionMutationOptions(input: {
       noVerify,
       expectedTreeSha,
       forceWithLease,
+      commitIdentity,
       onProgress,
     }: {
       actionId: string;
@@ -574,6 +576,7 @@ export function gitRunStackedActionMutationOptions(input: {
       noVerify?: boolean;
       expectedTreeSha?: string;
       forceWithLease?: GitForceWithLeaseInput;
+      commitIdentity?: GitCommitIdentity;
       onProgress?: (event: GitActionProgressEvent) => void;
     }) => {
       if (!input.cwd || !input.environmentId) throw new Error("Git action is unavailable.");
@@ -595,6 +598,7 @@ export function gitRunStackedActionMutationOptions(input: {
           ...(noVerify ? { noVerify: true } : {}),
           ...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
           ...(forceWithLease !== undefined ? { forceWithLease } : {}),
+          ...(commitIdentity !== undefined ? { commitIdentity } : {}),
         },
         ...(onProgress ? [{ onProgress }] : []),
       );

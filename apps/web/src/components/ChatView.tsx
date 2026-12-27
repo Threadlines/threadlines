@@ -11828,6 +11828,7 @@ export default function ChatView(props: ChatViewProps) {
                 <BranchToolbar
                   environmentId={activeThread.environmentId}
                   threadId={activeThread.id}
+                  hasBranches={gitStatusQuery.data?.gitMissing !== true}
                   {...(routeKind === "draft" && draftId ? { draftId } : {})}
                   onEnvModeChange={onEnvModeChange}
                   {...(isPreparingWorktree
