@@ -2290,6 +2290,90 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("finds a turn's last reply", () =>
+    Effect.gen(function* () {
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`DELETE FROM projection_thread_messages`;
+      // By event number. The last reply has the oldest clock and sorts first by
+      // id, so only the number finds it. A message without one is older still.
+      const rows = [
+        [1, "earlier-reply", "thread-one", "turn-a", "assistant", "2026-04-01T00:00:03.000Z"],
+        [2, "closing-reply", "thread-one", "turn-a", "assistant", "2026-04-01T00:00:01.000Z"],
+        [3, "question", "thread-one", "turn-a", "user", "2026-04-01T00:00:04.000Z"],
+        [4, "next-reply", "thread-one", "turn-b", "assistant", "2026-04-01T00:00:05.000Z"],
+        [5, "other-reply", "thread-other", "turn-a", "assistant", "2026-04-01T00:00:06.000Z"],
+        [6, "unanswered", "thread-one", "turn-c", "user", "2026-04-01T00:00:07.000Z"],
+        [null, "unnumbered", "thread-one", "turn-a", "assistant", "2026-04-01T00:00:08.000Z"],
+      ] as const;
+      for (const [sequence, messageId, threadId, turnId, role, createdAt] of rows) {
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, is_streaming, event_sequence,
+            created_at, updated_at
+          ) VALUES (
+            ${messageId}, ${threadId}, ${turnId}, ${role}, ${messageId}, 0, ${sequence},
+            ${createdAt}, ${createdAt}
+          )
+        `;
+      }
+      const lastReply = (turnId: string) =>
+        snapshotQuery.getLastAssistantMessageId!({
+          threadId: ThreadId.make("thread-one"),
+          turnId: asTurnId(turnId),
+        }).pipe(Effect.map(Option.getOrNull));
+
+      assert.equal(yield* lastReply("turn-a"), "closing-reply");
+      assert.equal(yield* lastReply("turn-c"), null);
+
+      // Only the newest messages are searched, so a turn without a reply
+      // doesn't read the whole chat. Three of the chat's came after the reply.
+      const addLater = (first: number, last: number) => sql`
+        WITH RECURSIVE later(n) AS (
+          SELECT ${first} UNION ALL SELECT n + 1 FROM later WHERE n < ${last}
+        )
+        INSERT INTO projection_thread_messages (
+          message_id, thread_id, turn_id, role, text, is_streaming, event_sequence,
+          created_at, updated_at
+        )
+        SELECT 'later-' || n, 'thread-one', 'turn-later', 'user', 'Later', 0, 100 + n,
+          '2026-04-01T00:01:00.000Z', '2026-04-01T00:01:00.000Z'
+        FROM later
+      `;
+      const untilFull = MAX_THREAD_MESSAGES - 4;
+      yield* addLater(1, untilFull);
+      assert.equal(yield* lastReply("turn-a"), "closing-reply");
+      yield* addLater(untilFull + 1, untilFull + 1);
+      assert.equal(yield* lastReply("turn-a"), null);
+    }),
+  );
+
+  it.effect("walks back to a turn's last reply without sorting the chat", () =>
+    Effect.gen(function* () {
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+
+      // Explain the actual query. A sort would read every row before the first.
+      const reads: Statement.Statement<unknown>[] = [];
+      yield* snapshotQuery.getLastAssistantMessageId!({
+        threadId: ThreadId.make("thread-one"),
+        turnId: asTurnId("turn-a"),
+      }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads.push(statement);
+          return Effect.succeed(statement);
+        }),
+      );
+      const [read] = reads;
+      assert.isDefined(read);
+      const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${read}`;
+      const details = plan.map((row) => row.detail).join("\n");
+      assert.include(details, "idx_projection_thread_messages_event_order");
+      assert.notInclude(details, "TEMP B-TREE");
+    }),
+  );
+
   it.effect("reads one message of a thread and whether a turn has a reply", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;

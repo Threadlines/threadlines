@@ -644,6 +644,16 @@ export interface ProjectionSnapshotQueryShape {
     readonly participantId: ThreadParticipantId | null;
   }) => Effect.Effect<Option.Option<CheckpointRef>, ProjectionRepositoryError>;
 
+  /**
+   * The newest message from the thread's agent in one turn, looked for among
+   * the newest `MAX_THREAD_MESSAGES`. None when the turn has no reply there.
+   * Call it through `readLastAssistantMessageId`.
+   */
+  readonly getLastAssistantMessageId?: (input: {
+    readonly threadId: ThreadId;
+    readonly turnId: TurnId;
+  }) => Effect.Effect<Option.Option<MessageId>, ProjectionRepositoryError>;
+
   /** Whether a turn has any message from the thread's agent yet. */
   readonly hasAssistantMessageForTurn: (input: {
     readonly threadId: ThreadId;

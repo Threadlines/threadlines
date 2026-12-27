@@ -544,6 +544,7 @@ describe("CheckpointReactor", () => {
 
     return {
       engine,
+      snapshotQuery,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
       provider,
       cwd,
@@ -673,6 +674,55 @@ describe("CheckpointReactor", () => {
     ).toBe("v2\n");
   });
 
+  it("ties a turn's snapshot to its last reply without reading the chat's history", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const fullRead = vi.spyOn(harness.snapshotQuery, "getThreadDetailById");
+
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("evt-turn-started-last-reply"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId,
+    });
+    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 0));
+    // The last one sorts first by id, so only the order they came in finds it.
+    for (const messageId of ["earlier-reply", "closing-reply"]) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make(`cmd-${messageId}`),
+          threadId,
+          messageId: MessageId.make(messageId),
+          delta: messageId,
+          turnId,
+          createdAt,
+        }),
+      );
+    }
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "v2\n", "utf8");
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("evt-turn-completed-last-reply"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId,
+      payload: { state: "completed" },
+    });
+
+    await waitForThread(harness.readModel, (entry) => entry.checkpoints.length === 1);
+    await harness.drain();
+    const snapshot = await harness.readModel();
+    const thread = snapshot.threads.find((entry) => entry.id === threadId);
+    expect(thread?.checkpoints[0]?.assistantMessageId).toBe("closing-reply");
+    expect(fullRead).not.toHaveBeenCalled();
+  });
+
   it("captures but does not finalize non-terminal provider diff placeholders", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const threadId = ThreadId.make("thread-1");
@@ -697,6 +747,7 @@ describe("CheckpointReactor", () => {
       }),
     );
     fs.writeFileSync(path.join(harness.cwd, "README.md"), "v2\n", "utf8");
+    const fullRead = vi.spyOn(harness.snapshotQuery, "getThreadDetailById");
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -730,8 +781,10 @@ describe("CheckpointReactor", () => {
         checkpointRef: checkpointRefForThreadTurn(threadId, 1),
         status: "ready",
         files: [{ path: "README.md", kind: "modified", additions: 1, deletions: 1 }],
+        assistantMessageId: "assistant:mid-diff-placeholder",
       }),
     ]);
+    expect(fullRead).not.toHaveBeenCalled();
   });
 
   it("skips changed-file summaries from a shared checkout while another session is active", async () => {
