@@ -15,21 +15,31 @@ import { Worker } from "node:worker_threads";
 
 import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import * as Effect from "effect/Effect";
-import { ChildProcessSpawner } from "effect/process";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import { type ChildProcess, ChildProcessSpawner } from "effect/process";
 
-/** A launch this slow is logged. */
-const SLOW_LAUNCH_MS = 1_000;
-/** Far longer than the slowest launch seen, 8 seconds. */
-const SILENCE_MS = 30_000;
+/** Ending a command is logged when it takes this long. */
+const SLOW_END_MS = 1_000;
+/**
+ * On an overloaded computer `taskkill` can take well over 10 seconds, so a
+ * worker that says nothing is given this long. Giving up on it means launching
+ * `taskkill` again on the server's thread.
+ */
+const SILENCE_MS = 120_000;
 /** How long an ended command may take to be reported as exited. */
-const EXIT_REPORT_MS = 5_000;
+const EXIT_REPORT_MS = 60_000;
 
 export interface TreeKill {
   /** The process is gone. False when it couldn't be ended this way. */
   readonly gone: boolean;
   /** How long launching `taskkill` took, off the server's thread. */
   readonly launchMs: number;
+  /** Why there was no worker to end it, when that is the reason. */
+  readonly workerLost?: WorkerLost;
 }
+
+type WorkerLost = "it failed to start" | "it stopped" | "it went silent";
 
 /**
  * Ends the process and all its descendants. `stillRunning` is asked right
@@ -72,7 +82,7 @@ parentPort.on("message", ({ id, pids }) => {
   execFile(
     workerData.taskkill,
     [...pids.flatMap((pid) => ["/PID", String(pid)]), "/T", "/F"],
-    { windowsHide: true, timeout: 10_000 },
+    { windowsHide: true },
     (error) => {
       // It fails as a whole when one process had already exited, so each is
       // checked. An ended process can take a moment to go.
@@ -120,7 +130,7 @@ export function makeKillTree(
   let silence: NodeJS.Timeout | undefined;
 
   /** Without a worker nothing here can end them: their callers do it another way. */
-  const giveUp = () => {
+  const giveUp = (workerLost: WorkerLost) => {
     const requests = [...[...sent.values()].flatMap((batch) => batch.requests), ...waiting];
     clearTimeout(silence);
     worker = null;
@@ -128,7 +138,7 @@ export function makeKillTree(
     sent.clear();
     waiting = [];
     for (const { resolve, stillRunning } of requests) {
-      resolve({ gone: !stillRunning(), launchMs: 0 });
+      resolve({ gone: !stillRunning(), launchMs: 0, workerLost });
     }
   };
 
@@ -139,15 +149,16 @@ export function makeKillTree(
       return;
     }
     silence = setTimeout(() => {
-      void worker?.terminate();
-      giveUp();
+      const silent = worker;
+      giveUp("it went silent");
+      void silent?.terminate();
     }, silenceMs);
   };
 
   const start = (): KillWorker => {
     const started = createWorker();
     const onLost = () => {
-      if (worker === started) giveUp();
+      if (worker === started) giveUp("it stopped");
     };
     started.on("error", onLost);
     started.on("exit", onLost);
@@ -192,7 +203,7 @@ export function makeKillTree(
         waiting = [];
       }
     } catch {
-      giveUp();
+      giveUp("it failed to start");
       return;
     }
     expectReply();
@@ -213,55 +224,98 @@ export const killWindowsTree: KillTree = makeKillTree();
  * Has the spawner end a running command through {@link killWindowsTree},
  * before Effect's own cleanup would launch `taskkill` on the server's thread.
  * That cleanup still follows: it finds the command gone, or ends one this
- * couldn't.
+ * couldn't, which is logged.
  */
 export const withWindowsTreeKill = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  killTree: KillTree = killWindowsTree,
 ): ChildProcessSpawner.ChildProcessSpawner["Service"] =>
   ChildProcessSpawner.make((command) =>
     // A pipeline's handle names only its last program.
     command._tag === "PipedCommand"
       ? spawner.spawn(command)
-      : Effect.gen(function* () {
-          const handle = yield* spawner.spawn(command);
-          let letGo = false;
-
-          const endTree = Effect.gen(function* () {
-            if (!(yield* handle.isRunning)) return;
-            const { gone, launchMs } = yield* Effect.promise(() =>
-              killWindowsTree(handle.pid, () => Effect.runSync(handle.isRunning)),
-            );
-            if (launchMs >= SLOW_LAUNCH_MS) {
-              yield* Effect.logInfo("ending a command waited for a slow taskkill launch", {
-                pid: handle.pid,
-                launchMs: Math.round(launchMs),
-              });
-            }
-            if (!gone) return;
-            const deadline = Date.now() + EXIT_REPORT_MS;
-            while (Date.now() < deadline && (yield* handle.isRunning)) {
-              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
-            }
-          }).pipe(Effect.ignore);
-
-          yield* Effect.addFinalizer(() => (letGo ? Effect.void : endTree));
-
-          return ChildProcessSpawner.makeHandle({
-            ...handle,
-            // Effect's own kill can fail for a command that has already exited.
-            kill: (options) =>
-              Effect.gen(function* () {
-                yield* endTree;
-                if (yield* handle.isRunning) yield* handle.kill(options);
-              }),
-            unref: Effect.map(handle.unref, (reref) => {
-              letGo = true;
-              return Effect.tap(reref, () =>
-                Effect.sync(() => {
-                  letGo = false;
-                }),
-              );
-            }),
-          });
-        }),
+      : Effect.acquireRelease(
+          startCommand(spawner, killTree, command),
+          // The command's time can run out while it is still starting. Its own
+          // scope, closed only here, keeps Effect's cleanup second even then.
+          (started, exit) => Effect.andThen(started.end, Scope.close(started.scope, exit)),
+        ).pipe(Effect.map((started) => started.handle)),
   );
+
+const startCommand = Effect.fnUntraced(function* (
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  killTree: KillTree,
+  command: ChildProcess.Command,
+) {
+  const scope = yield* Scope.make();
+  const handle = yield* spawner.spawn(command).pipe(
+    Scope.provide(scope),
+    Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+  );
+  let letGo = false;
+
+  const stillRunning = () => Effect.runSync(handle.isRunning);
+  /** Ends the command alone, with no launch. Its id is its own while it runs. */
+  const endAlone = () => {
+    try {
+      if (stillRunning()) process.kill(handle.pid, "SIGKILL");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const endTree = Effect.gen(function* () {
+    if (!stillRunning()) return;
+    const startedAt = Date.now();
+    const { gone, launchMs, workerLost } = yield* Effect.promise(() =>
+      killTree(handle.pid, stillRunning),
+    );
+    const tookMs = Date.now() - startedAt;
+    if (tookMs >= SLOW_END_MS) {
+      yield* Effect.logInfo("ending a command was slow", {
+        pid: handle.pid,
+        launchMs: Math.round(launchMs),
+        tookMs,
+      });
+    }
+    // Where `taskkill` itself failed, launching it again wouldn't help.
+    if (gone || (workerLost === undefined && endAlone())) {
+      const deadline = Date.now() + EXIT_REPORT_MS;
+      while (Date.now() < deadline && stillRunning()) {
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+      }
+    }
+    if (stillRunning()) {
+      yield* Effect.logWarning("ending a command on the server's own thread", {
+        pid: handle.pid,
+        reason:
+          workerLost === undefined
+            ? "the command kept running"
+            : `the worker can't end it: ${workerLost}`,
+      });
+    }
+  }).pipe(Effect.ignore);
+
+  return {
+    scope,
+    end: Effect.suspend(() => (letGo ? Effect.void : endTree)),
+    handle: ChildProcessSpawner.makeHandle({
+      ...handle,
+      // Effect's own kill can fail for a command that has already exited.
+      kill: (options) =>
+        Effect.gen(function* () {
+          yield* endTree;
+          if (yield* handle.isRunning) yield* handle.kill(options);
+        }),
+      unref: Effect.map(handle.unref, (reref) => {
+        letGo = true;
+        return Effect.tap(reref, () =>
+          Effect.sync(() => {
+            letGo = false;
+          }),
+        );
+      }),
+    }),
+  };
+});

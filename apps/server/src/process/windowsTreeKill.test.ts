@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { isProcessAlive, signalProcessSilently } from "@threadlines/shared/processTree";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -12,7 +13,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { timeTaskkillLaunches } from "../observability/taskkillLaunchTime.ts";
 import * as ChildEnvironment from "./childEnvironment.ts";
-import { makeKillTree } from "./windowsTreeKill.ts";
+import { type KillTree, makeKillTree, withWindowsTreeKill } from "./windowsTreeKill.ts";
 
 class FakeWorker extends EventEmitter {
   readonly sent: Array<{ readonly id: number; readonly pids: ReadonlyArray<number> }> = [];
@@ -77,14 +78,14 @@ describe("makeKillTree", () => {
     workers[0]!.emit("message", { type: "ready" });
     const waiting = killTree(2, running);
     workers[0]!.emit("exit", 1);
-    expect((await sent).gone).toBe(false);
+    expect(await sent).toEqual({ gone: false, launchMs: 0, workerLost: "it stopped" });
     expect((await waiting).gone).toBe(false);
 
     const unanswered = killTree(3, running);
     await nextTurn();
     workers[1]!.emit("message", { type: "ready" });
     expect(workers[1]!.sent.map((batch) => batch.pids)).toEqual([[3]]);
-    expect((await unanswered).gone).toBe(false);
+    expect((await unanswered).workerLost).toBe("it went silent");
 
     void killTree(4, running);
     await nextTurn();
@@ -110,55 +111,102 @@ const untilGone = (pid: number) =>
     return !isProcessAlive(pid);
   });
 
-it.layer(ChildEnvironment.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
-  "a command the server started",
-  (it) => {
-    it.effect("is ended with what it started, with no taskkill launch on this thread", () =>
-      Effect.gen(function* () {
-        const launches: number[] = [];
-        yield* timeTaskkillLaunches((startedAt) => launches.push(startedAt));
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+it.layer(ChildEnvironment.layer.pipe(Layer.provideMerge(NodeServices.layer)), {
+  excludeTestServices: true,
+})("a command the server started", (it) => {
+  it.effect("is ended with what it started, with no taskkill launch on this thread", () =>
+    Effect.gen(function* () {
+      const launches: number[] = [];
+      yield* timeTaskkillLaunches((startedAt) => launches.push(startedAt));
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-        const pids = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const handle = yield* spawner.spawn(
-              ChildProcess.make(process.execPath, ["-e", STARTS_ANOTHER]),
-            );
-            const line = yield* handle.stdout.pipe(
-              Stream.decodeText,
-              Stream.splitLines,
-              Stream.runHead,
-            );
-            return [handle.pid, Number(Option.getOrThrow(line))];
-          }),
-        );
+      const pids = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* spawner.spawn(
+            ChildProcess.make(process.execPath, ["-e", STARTS_ANOTHER]),
+          );
+          const line = yield* handle.stdout.pipe(
+            Stream.decodeText,
+            Stream.splitLines,
+            Stream.runHead,
+          );
+          return [handle.pid, Number(Option.getOrThrow(line))];
+        }),
+      );
 
-        for (const pid of pids) assert.isTrue(yield* untilGone(pid));
-        expect(launches).toEqual([]);
-      }),
-    );
+      for (const pid of pids) assert.isTrue(yield* untilGone(pid));
+      expect(launches).toEqual([]);
+    }),
+  );
 
-    // An editor opened from the app outlives the command that opened it.
-    it.effect("keeps running once it is let go", () =>
-      Effect.gen(function* () {
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const pid = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const handle = yield* spawner.spawn(
-              ChildProcess.make(process.execPath, ["-e", IDLE], {
-                stdin: "ignore",
-                stdout: "ignore",
-                stderr: "ignore",
-              }),
-            );
-            yield* Effect.asVoid(handle.unref);
-            return handle.pid;
-          }),
-        );
-        const alive = isProcessAlive(pid);
-        signalProcessSilently(pid, "SIGKILL");
-        assert.isTrue(alive);
-      }),
-    );
-  },
-);
+  it.effect("is ended the same way when its time runs out while it starts", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const steps: string[] = [];
+      let running = true;
+      const slowToStart = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          yield* Effect.acquireRelease(Effect.sleep(Duration.millis(100)), () =>
+            Effect.sync(() => steps.push(`Effect's cleanup, running: ${running}`)),
+          );
+          const handle = yield* spawner.spawn(command);
+          return ChildProcessSpawner.makeHandle({
+            ...handle,
+            isRunning: Effect.sync(() => running),
+          });
+        }),
+      );
+      const killTree: KillTree = async () => {
+        steps.push("tree ended");
+        running = false;
+        return { gone: true, launchMs: 0 };
+      };
+
+      yield* withWindowsTreeKill(slowToStart, killTree)
+        .spawn(ChildProcess.make(process.execPath, ["-e", IDLE]))
+        .pipe(Effect.andThen(Effect.never), Effect.scoped, Effect.timeoutOption("20 millis"));
+      expect(steps).toEqual(["tree ended", "Effect's cleanup, running: false"]);
+    }),
+  );
+
+  it.effect("is ended alone, with no second launch, when taskkill fails", () =>
+    Effect.gen(function* () {
+      const launches: number[] = [];
+      yield* timeTaskkillLaunches((startedAt) => launches.push(startedAt));
+      const spawner = withWindowsTreeKill(
+        yield* ChildProcessSpawner.ChildProcessSpawner,
+        async () => ({ gone: false, launchMs: 0 }),
+      );
+      const pid = yield* Effect.scoped(
+        spawner
+          .spawn(ChildProcess.make(process.execPath, ["-e", IDLE]))
+          .pipe(Effect.map((handle) => handle.pid)),
+      );
+      assert.isTrue(yield* untilGone(pid));
+      expect(launches).toEqual([]);
+    }),
+  );
+
+  // An editor opened from the app outlives the command that opened it.
+  it.effect("keeps running once it is let go", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const pid = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* spawner.spawn(
+            ChildProcess.make(process.execPath, ["-e", IDLE], {
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore",
+            }),
+          );
+          yield* Effect.asVoid(handle.unref);
+          return handle.pid;
+        }),
+      );
+      const alive = isProcessAlive(pid);
+      signalProcessSilently(pid, "SIGKILL");
+      assert.isTrue(alive);
+    }),
+  );
+});
