@@ -80,10 +80,10 @@ export const AGENTS: readonly Agent[] = [
     maker: "OpenAI",
     title: "Open-Source Codex GUI for Linux, Windows and Mac | Threadlines",
     description:
-      "Download a free, open-source desktop GUI for OpenAI Codex on Linux, Windows and Mac. Uses your ChatGPT sign-in, with subagents, diffs and Claude Code.",
-    headline: "A desktop GUI for Codex",
+      "A free, MIT-licensed desktop GUI for OpenAI Codex on Linux (x64 AppImage), Windows and Mac. Uses your ChatGPT sign-in, with diffs, subagents and Claude Code.",
+    headline: "A Codex GUI for Linux, Windows and Mac",
     intro:
-      "Threadlines runs OpenAI's Codex with your ChatGPT sign-in on macOS, Windows and Linux. Each thread keeps your plan, subagents, diffs and pull request in view, and you can add Claude Code to the same thread for a second opinion.",
+      "Threadlines is a free, open-source desktop app that runs OpenAI's Codex with your ChatGPT sign-in. Each thread keeps your plan, subagents, diffs and pull request in view, and you can add Claude Code to the same thread for a second opinion.",
     summary: "Goals, subagents you can message, and your ChatGPT limits on screen.",
     screenshot: {
       file: "codex-checks-claude",
@@ -145,9 +145,14 @@ export const AGENTS: readonly Agent[] = [
           "No. OpenAI's own Codex app is now part of the ChatGPT desktop app. Threadlines is a separate, free and open-source app that runs the Codex CLI with your ChatGPT sign-in, and can put Claude Code or another agent in the same thread.",
       },
       {
-        question: "Which platforms does Threadlines support for Codex?",
+        question: "Does OpenAI have a Codex app for Linux?",
         answer:
-          "macOS 13 or later with Apple Silicon and Intel .dmg installers, Windows x64 .exe, and a Linux x64 AppImage for systems with glibc 2.34 or newer such as Ubuntu 22.04, Debian 12 and RHEL 9. Every build runs the Codex CLI locally with your ChatGPT sign-in or API key.",
+          "Yes, in preview. It's OpenAI's ChatGPT desktop app, with x64 and ARM64 packages for Ubuntu 24.04 and 26.04, Debian 13, Fedora 43 and 44, and Arch. Threadlines is open source, runs on older systems such as Ubuntu 22.04 and Debian 12 too, and can put Claude Code in the same thread. Threadlines has no ARM64 build for Linux yet.",
+      },
+      {
+        question: "The Linux AppImage doesn't open. What can I check?",
+        answer:
+          "First, allow the file to run with chmod +x in a terminal. Next, check that your computer is x64 (uname -m prints x86_64) and has glibc 2.34 or newer (run ldd --version). Versions up to 0.15.2 also need FUSE 2. Install libfuse2t64 on Ubuntu 24.04+ or Debian 13+, libfuse2 on Ubuntu 22.04 or Debian 12, or fuse and fuse-libs on Fedora or RHEL.",
       },
       {
         question: "Can I run Codex on my other computers?",

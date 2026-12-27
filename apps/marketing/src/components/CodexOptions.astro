@@ -1,0 +1,108 @@
+---
+/**
+ * Threadlines beside OpenAI's own ways to run Codex. OpenAI's facts come from the pages linked
+ * under the table: re-check them and bump `CHECKED_ON` before editing a row, and keep them in step
+ * with the codex-app entry in lib/comparisons.ts.
+ */
+const CHECKED_ON = "December 27, 2026";
+const COLUMNS = ["Threadlines", "OpenAI's app", "Codex CLI"] as const;
+const ROWS: { label: string; cells: readonly [string, string, string] }[] = [
+  {
+    label: "What it is",
+    cells: [
+      "A desktop app that runs the Codex CLI",
+      "Codex inside the ChatGPT desktop app",
+      "Codex in your terminal",
+    ],
+  },
+  { label: "Open source", cells: ["Yes, MIT", "No", "Yes, Apache 2.0"] },
+  {
+    label: "Linux",
+    cells: [
+      "x64 AppImage for glibc 2.34+ (Ubuntu 22.04+, Debian\u00a012+, RHEL\u00a09+)",
+      "Preview for x64 and ARM64 (Ubuntu 24.04 and 26.04, Debian\u00a013, Fedora\u00a043 and 44, Arch)",
+      "x64 and ARM64",
+    ],
+  },
+  { label: "Mac and Windows", cells: ["Yes", "Yes", "Yes"] },
+  {
+    label: "Other agents in the same thread",
+    cells: ["Claude Code, Grok Build and more", "No", "No"],
+  },
+  {
+    label: "Codex Cloud",
+    cells: ["No, agents run on your computers", "Yes", "Experimental"],
+  },
+];
+---
+
+<div class="k-table-wrap k-table-wrap-compare">
+  <table class="k-table k-table-compare options">
+    <thead>
+      <tr>
+        <th scope="col">Feature</th>
+        {COLUMNS.map((column) => <th scope="col">{column}</th>)}
+      </tr>
+    </thead>
+    <tbody>
+      {
+        ROWS.map((row) => (
+          <tr>
+            <th scope="row">{row.label}</th>
+            {row.cells.map((text, index) => (
+              <td>
+                <span class="cell-brand" aria-hidden="true">
+                  {COLUMNS[index]}
+                </span>
+                <span>{text}</span>
+              </td>
+            ))}
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</div>
+<p class="k-small checked">
+  Checked {CHECKED_ON}, against OpenAI's docs for <a
+    href="https://learn.chatgpt.com/docs/linux/linux-app"
+    target="_blank"
+    rel="noopener noreferrer">Linux</a
+  >, <a href="https://learn.chatgpt.com/docs/app" target="_blank" rel="noopener noreferrer"
+    >the desktop app</a
+  > and <a
+    href="https://learn.chatgpt.com/docs/codex/cli"
+    target="_blank"
+    rel="noopener noreferrer">the CLI</a
+  >. For the full comparison, see <a href="/compare/codex-app">Threadlines vs Codex app</a>.
+</p>
+
+<style>
+  .cell-brand {
+    display: none;
+  }
+
+  .checked {
+    max-width: 72ch;
+    margin-top: 20px;
+  }
+
+  @media (width > 640px) {
+    .options tbody th {
+      width: 19%;
+    }
+
+    .options td {
+      width: 27%;
+    }
+  }
+
+  @media (width <= 640px) {
+    .cell-brand {
+      display: block;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.62;
+    }
+  }
+</style>
