@@ -7941,6 +7941,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           failure,
         }),
       ),
+      // Git's own words ("invalid reference: master") for the branch a
+      // repository without commits is on don't say what to do about it.
+      Effect.catchIf(
+        (error) => resolvedStartCommit === null && /invalid reference/iu.test(error.detail),
+        (error) =>
+          runGitStdout(
+            "GitVcsDriver.createWorktree.startBranch",
+            input.cwd,
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            true,
+          ).pipe(
+            Effect.orElseSucceed(() => ""),
+            Effect.flatMap((stdout) =>
+              Effect.fail(
+                stdout.trim() === input.refName
+                  ? createGitCommandError(
+                      "GitVcsDriver.createWorktree",
+                      input.cwd,
+                      args,
+                      `${input.refName} has no commits yet, so a new worktree has nothing to start from. Make a first commit, or work in the project's folder.`,
+                      error,
+                    )
+                  : error,
+              ),
+            ),
+          ),
+      ),
     );
 
     const expectedRef = `refs/heads/${targetBranch}`;

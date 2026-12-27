@@ -12,6 +12,7 @@ import {
   type ServerSettings,
   ThreadParticipantId,
   TurnId,
+  type VcsStatusResult,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
@@ -71,12 +72,14 @@ import {
   registerChatViewSuiteHooks,
 } from "./ChatView.browser-harness";
 
+const gitStatusMock = vi.hoisted(() => ({ data: null as VcsStatusResult | null }));
+
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
   // to be missing; these suites never exercise a deleted checkout.
   getGitStatusSnapshot: () => ({ data: null, error: null, cause: null, isPending: false }),
   GIT_STATUS_STALE_MESSAGE: "Source control status isn't updating.",
-  useGitStatus: () => ({ data: null, error: null, cause: null, isPending: false }),
+  useGitStatus: () => ({ data: gitStatusMock.data, error: null, cause: null, isPending: false }),
   useGitStatuses: () => new Map(),
   rebuildGitStatusSubscription: () => undefined,
   refreshGitStatus: () => Promise.resolve(null),
@@ -2300,6 +2303,91 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       ).toBe(false);
     } finally {
       releaseRefs();
+      await mounted.cleanup();
+    }
+  });
+
+  it("starts in the project's folder while the repository has no commits", async () => {
+    // What a project just made with Git opens on when "Start in" is New worktree.
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {
+        [THREAD_KEY]: {
+          threadId: THREAD_ID,
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          projectId: PROJECT_ID,
+          logicalProjectKey: PROJECT_DRAFT_KEY,
+          createdAt: NOW_ISO,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "master",
+          branchFromSetting: true,
+          worktreePath: null,
+          envMode: "worktree",
+        },
+      },
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {
+        [PROJECT_DRAFT_KEY]: THREAD_KEY,
+      },
+    });
+    gitStatusMock.data = {
+      isRepo: true,
+      hasPrimaryRemote: false,
+      isDefaultRef: true,
+      refName: "master",
+      headSha: null,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+      hasUpstream: false,
+      aheadCount: 0,
+      behindCount: 0,
+      pr: null,
+    };
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createDraftOnlySnapshot(),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.vcsListRefs) {
+          return {
+            isRepo: true,
+            hasPrimaryRemote: false,
+            nextCursor: null,
+            totalCount: 0,
+            refs: [],
+          };
+        }
+        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return { sequence: fixture.snapshot.snapshotSequence + 1 };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      const workspace = page.getByTestId("branch-toolbar-sentence").getByLabelText("Workspace");
+      await expect.element(workspace).toHaveTextContent("the current checkout");
+      await workspace.click();
+      const newWorktree = page.getByRole("option", { name: "New worktree" });
+      await expect.element(newWorktree.getByText("Needs a first commit")).toBeVisible();
+      await expect.element(newWorktree).toHaveAttribute("aria-disabled", "true");
+      await userEvent.keyboard("{Escape}");
+
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Make me a game");
+      await waitForLayout();
+      (await waitForSendButton()).click();
+      await vi.waitFor(
+        () => {
+          const turnStart = wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          ) as { bootstrap?: Record<string, unknown> } | undefined;
+          expect(turnStart?.bootstrap).toMatchObject({ createThread: { worktreePath: null } });
+          expect(turnStart?.bootstrap).not.toHaveProperty("prepareWorktree");
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      gitStatusMock.data = null;
       await mounted.cleanup();
     }
   });

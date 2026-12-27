@@ -32,6 +32,7 @@ import {
   resolveEffectiveEnvMode,
   resolveLockedWorkspaceLabel,
   resolveRunSentence,
+  WORKTREE_NEEDS_COMMIT_DESCRIPTION,
 } from "./BranchToolbar.logic";
 import { BranchToolbarBranchSelector } from "./BranchToolbarBranchSelector";
 import { BranchToolbarCheckoutSwitchChip } from "./BranchToolbarCheckoutSwitchChip";
@@ -56,6 +57,8 @@ interface BranchToolbarProps {
   threadId: ThreadId;
   draftId?: DraftId;
   onEnvModeChange: (mode: EnvMode) => void;
+  /** The repository has no commits yet, so a new worktree can't be picked. */
+  worktreeNeedsCommit?: boolean;
   effectiveEnvModeOverride?: EnvMode;
   activeThreadBranchOverride?: string | null;
   /** The override is the base the "New worktrees from" setting gave, not a pick. */
@@ -97,6 +100,7 @@ interface MobileRunContextSelectorProps {
   /** See BranchToolbarEnvModeSelector's `sharedWorktreeOwner`. */
   sharedWorktreeOwner: string | null | undefined;
   onEnvModeChange: (mode: EnvMode) => void;
+  worktreeNeedsCommit: boolean;
   /** See BranchToolbarEnvModeSelector's `existingWorktrees`. */
   existingWorktrees: ReadonlyArray<VcsWorktreeStatus>;
   projectCwd: string;
@@ -115,6 +119,7 @@ const MobileRunContextSelector = memo(function MobileRunContextSelector({
   activeWorktreePath,
   sharedWorktreeOwner,
   onEnvModeChange,
+  worktreeNeedsCommit,
   existingWorktrees,
   projectCwd,
   onExistingWorktreeSelect,
@@ -227,10 +232,17 @@ const MobileRunContextSelector = memo(function MobileRunContextSelector({
                 </span>
               </span>
             </MenuRadioItem>
-            <MenuRadioItem disabled={envModeLocked} value="worktree">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <FolderGit2Icon className="size-3" />
-                <span className="min-w-0 truncate">{resolveEnvModeLabel("worktree")}</span>
+            <MenuRadioItem disabled={envModeLocked || worktreeNeedsCommit} value="worktree">
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <FolderGit2Icon className="size-3" />
+                  <span className="min-w-0 truncate">{resolveEnvModeLabel("worktree")}</span>
+                </span>
+                {worktreeNeedsCommit ? (
+                  <span className="min-w-0 truncate ps-[1.125rem] text-xs text-muted-foreground">
+                    {WORKTREE_NEEDS_COMMIT_DESCRIPTION}
+                  </span>
+                ) : null}
               </span>
             </MenuRadioItem>
           </MenuRadioGroup>
@@ -266,6 +278,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   threadId,
   draftId,
   onEnvModeChange,
+  worktreeNeedsCommit = false,
   effectiveEnvModeOverride,
   activeThreadBranchOverride,
   activeThreadBranchOverrideFromSetting,
@@ -445,6 +458,7 @@ export const BranchToolbar = memo(function BranchToolbar({
           effectiveEnvMode={effectiveEnvMode}
           activeWorktreePath={displayWorktreePath}
           onEnvModeChange={onEnvModeChange}
+          worktreeNeedsCommit={worktreeNeedsCommit}
           existingWorktrees={existingWorktrees}
           projectCwd={activeProject.cwd}
           onExistingWorktreeSelect={onExistingWorktreeSelect}
@@ -486,6 +500,7 @@ export const BranchToolbar = memo(function BranchToolbar({
           activeWorktreePath={displayWorktreePath}
           sharedWorktreeOwner={sharedWorktreeOwner}
           onEnvModeChange={onEnvModeChange}
+          worktreeNeedsCommit={worktreeNeedsCommit}
           existingWorktrees={existingWorktrees}
           projectCwd={activeProject.cwd}
           onExistingWorktreeSelect={onExistingWorktreeSelect}
@@ -510,6 +525,7 @@ export const BranchToolbar = memo(function BranchToolbar({
             activeWorktreePath={displayWorktreePath}
             sharedWorktreeOwner={sharedWorktreeOwner}
             onEnvModeChange={onEnvModeChange}
+            worktreeNeedsCommit={worktreeNeedsCommit}
             existingWorktrees={existingWorktrees}
             projectCwd={activeProject.cwd}
             onExistingWorktreeSelect={onExistingWorktreeSelect}

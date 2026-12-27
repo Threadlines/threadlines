@@ -113,7 +113,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useGitStatus } from "~/lib/gitStatusState";
 import { shouldShowCheckoutPicker } from "~/lib/checkoutRecovery";
 import { useCheckoutRecovery } from "../hooks/useCheckoutRecovery";
-import { fetchNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
+import { fetchNewWorktreeBaseBranch, useHasNoCommits } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
 import { openAddProject } from "./addProject/addProjectStore";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
@@ -5866,9 +5866,15 @@ export default function ChatView(props: ChatViewProps) {
     canOverrideServerThreadEnvMode && pendingServerThreadBase !== undefined
       ? pendingServerThreadBase.branch
       : (activeThread?.branch ?? null);
+  const hasNoCommits = useHasNoCommits({
+    environmentId,
+    cwd: activeProject?.cwd ?? null,
+    status: projectRootStatusQuery.data,
+  });
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: envMode,
     isGitRepo,
+    hasNoCommits,
   });
   useNewThreadSend({
     draftId,
@@ -11824,9 +11830,12 @@ export default function ChatView(props: ChatViewProps) {
                   threadId={activeThread.id}
                   {...(routeKind === "draft" && draftId ? { draftId } : {})}
                   onEnvModeChange={onEnvModeChange}
-                  {...(canOverrideServerThreadEnvMode || isPreparingWorktree
+                  {...(isPreparingWorktree
                     ? { effectiveEnvModeOverride: envMode }
-                    : {})}
+                    : canOverrideServerThreadEnvMode || hasNoCommits
+                      ? { effectiveEnvModeOverride: sendEnvMode }
+                      : {})}
+                  worktreeNeedsCommit={hasNoCommits}
                   {...(canOverrideServerThreadEnvMode
                     ? {
                         activeThreadBranchOverride: activeThreadBranch,
