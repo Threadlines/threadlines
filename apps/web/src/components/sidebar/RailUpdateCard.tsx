@@ -249,17 +249,17 @@ export function RailUpdateCard({
   note = null,
 }: {
   readonly card: RailUpdateCardModel;
-  /** A line about what the waiting update brings, between the title and the status. */
+  /** What the waiting update brings, between the title and the status. */
   readonly note?: ReactNode;
 }) {
-  const contentRef = useRef<HTMLSpanElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number | null>(null);
 
   useLayoutEffect(() => {
     if (contentRef.current) growToFit(contentRef.current, setWidth);
   });
-  // A line that arrives on its own (the waiting update's note, once fetched)
-  // changes the content without rendering the card again.
+  // A line that rolls keeps its own words, so the content can also change
+  // without rendering the card again.
   useEffect(() => {
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === "undefined") return;
@@ -270,13 +270,13 @@ export function RailUpdateCard({
 
   const versionTone = card.changed.triple ? "text-primary-readable" : undefined;
   return (
-    <span
+    <div
       // Width can't glide from auto, so the first fit is instant.
-      className="block transition-[width] duration-300 ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none"
+      className="transition-[width] duration-300 ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none"
       style={width === null ? undefined : { width }}
       data-testid="rail-update-card"
     >
-      <span ref={contentRef} className="flex w-max flex-col gap-0.5">
+      <div ref={contentRef} className="flex w-max flex-col gap-0.5">
         <span className="flex items-center whitespace-nowrap" data-testid="rail-update-card-title">
           <RollingText text={card.lead} className="me-1" />
           <span
@@ -311,7 +311,7 @@ export function RailUpdateCard({
             card.lineTone === "error" ? "text-destructive" : "text-muted-foreground",
           )}
         />
-      </span>
-    </span>
+      </div>
+    </div>
   );
 }

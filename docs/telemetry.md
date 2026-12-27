@@ -65,7 +65,7 @@ Threadlines sends product and reliability events such as:
 - What's new: when the notice after an update is shown
   (`whats_new.notice_shown`), when the What's new window opens
   (`whats_new.opened`) and from where (`notice`, `settings`,
-  `command_palette` or `menu`), and when "Show me" is clicked on a feature
+  `command_palette`, `menu` or `update_card`), and when "Show me" is clicked on a feature
   (`whats_new.show_me_clicked`), with the release and the name of the page,
   command or demo it opens, from the app's own list;
 - when a community agent (one from the open ACP registry) is installed or

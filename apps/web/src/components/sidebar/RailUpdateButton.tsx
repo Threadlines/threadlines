@@ -1,9 +1,10 @@
 import { CircleArrowUpIcon } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { APP_BUILD_CHANNEL_LABEL, APP_VERSION } from "../../branding";
 import { useDesktopUpdateAction } from "../../hooks/useDesktopUpdateAction";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { useWaitingUpdateNote } from "../../lib/whatsNew";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
 import {
   describeRailUpdateCard,
@@ -12,16 +13,17 @@ import {
   type SidebarDesktopUpdateTagTone,
 } from "../desktopUpdate.logic";
 import { restartsWhen, useWaitingRestart } from "../desktop/waitingRestart";
+import type { TooltipActions } from "../ui/tooltip";
+import { openWhatsNewDialog } from "../WhatsNewDialog";
 import { ChromeIconButton } from "./ChromeIconButton";
 import { RailUpdateCard } from "./RailUpdateCard";
+import { RailUpdateNote } from "./RailUpdateNote";
 import { UPDATE_STATUS_DOT_STYLES, type UpdateStatusTone } from "./updateStatusVisuals";
 import { cn } from "~/lib/utils";
 
 // The ring sits 3px inside the 34px button: a 28-unit box, radius 13.
 const RING_RADIUS = 13;
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
-
-const RailUpdateNote = lazy(() => import("./RailUpdateNote"));
 
 const DOT_TONE: Record<SidebarDesktopUpdateTagTone, UpdateStatusTone | null> = {
   idle: null,
@@ -49,6 +51,11 @@ export function RailUpdateButton() {
   const waiting = useWaitingRestart();
   const nowMs = useRelativeTimeTick(30_000);
   const checking = state?.status === "checking";
+  const waitingVersion = state?.downloadedVersion ?? state?.availableVersion ?? null;
+  // Read as soon as there is an update, so the card opens with its note
+  // instead of growing under the pointer.
+  const waitingNote = useWaitingUpdateNote(waitingVersion);
+  const tooltipActions = useRef<TooltipActions>(null);
   // One full turn each time a check starts.
   const [turns, setTurns] = useState(0);
   const wasChecking = useRef(checking);
@@ -90,10 +97,14 @@ export function RailUpdateButton() {
         <RailUpdateCard
           card={card}
           note={
-            card.lead === "Update to" && state ? (
-              <Suspense fallback={null}>
-                <RailUpdateNote state={state} />
-              </Suspense>
+            card.lead === "Update to" && waitingNote ? (
+              <RailUpdateNote
+                note={waitingNote}
+                onAction={() => {
+                  tooltipActions.current?.close();
+                  openWhatsNewDialog("update_card");
+                }}
+              />
             ) : null
           }
         />
@@ -103,6 +114,7 @@ export function RailUpdateButton() {
       // its confirmation instead.
       keepTooltipOnClick={kind !== "install"}
       tooltipFollowsContent
+      tooltipActionsRef={tooltipActions}
       // Mid-check and mid-download the click does nothing, but the button
       // keeps full color: the ring and the turning icon are the point then.
       onClick={() => {

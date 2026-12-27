@@ -5,7 +5,8 @@
  * with its features to try (WhatsNewFeatures.tsx), or shows its reviewed notes
  * (title, summary, video, highlights) when none are marked; a nightly build shows the changes merged since the build you had before, build by
  * build, then the earlier nightlies back to the last stable release, read
- * from GitHub.
+ * from GitHub. An update that waits for a restart is in the menu too, with its
+ * notes from GitHub.
  */
 import {
   parseNightlyVersion,
@@ -14,12 +15,13 @@ import {
   type ReleaseNotesEntry,
 } from "@threadlines/shared/releaseNotes";
 import { ChevronRightIcon, PlayIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import releaseNotes from "virtual:release-notes";
 
 import { APP_VERSION } from "../branding";
+import { useDesktopUpdateState } from "../lib/desktopUpdateReactQuery";
 import { openExternalUrl } from "../lib/externalLinks";
-import { readPreviousAppVersion, useNightlyBuilds } from "../lib/whatsNew";
+import { readPreviousAppVersion, useNightlyBuilds, usePublishedRelease } from "../lib/whatsNew";
 import {
   describeBuild,
   describeEarlierBuildsSummary,
@@ -30,6 +32,7 @@ import {
   pickReleaseFeatures,
   planNightlyList,
   planReleaseUpdate,
+  readPublishedReleaseNotes,
   releaseChangeTag,
   releaseNotesUpTo,
   splitNightlyBuilds,
@@ -44,6 +47,8 @@ import { WhatsNewFeatures } from "./WhatsNewFeatures";
 const NIGHTLY_CHOICE = "nightly";
 /** Every release since the version this device had before. */
 const UPDATE_CHOICE = "update";
+/** The version an update would bring, before the restart. */
+const WAITING_CHOICE = "waiting";
 
 /** "Oct 28" for a day this year, "Oct 28, 2025" for an older one. */
 function formatReleaseDay(day: string, withYear = false): string {
@@ -58,11 +63,18 @@ function formatReleaseDay(day: string, withYear = false): string {
   }).format(date);
 }
 
+/** "Nightly 512", or "v0.15.2" for anything else. */
+function nameVersion(version: string): string {
+  const nightly = parseNightlyVersion(version);
+  return nightly ? `Nightly ${nightly.build}` : `v${version}`;
+}
+
 function releasePageUrl(version: string): string {
   return `https://github.com/${RELEASE_NOTES_REPOSITORY}/releases/tag/v${version}`;
 }
 
-export function WhatsNewDialogContent() {
+export function WhatsNewDialogContent({ startOnWaiting }: { readonly startOnWaiting: boolean }) {
+  const doneRef = useRef<HTMLButtonElement>(null);
   const nightly = parseNightlyVersion(APP_VERSION);
   const entries = releaseNotesUpTo(releaseNotes, APP_VERSION);
   const update = nightly
@@ -72,19 +84,32 @@ export function WhatsNewDialogContent() {
         appVersion: APP_VERSION,
         previousVersion: readPreviousAppVersion(),
       });
+  const updateState = useDesktopUpdateState().data;
+  // As it was on opening, so a newer update doesn't swap the list being read.
+  const [waitingVersion] = useState(
+    updateState?.downloadedVersion ?? updateState?.availableVersion ?? null,
+  );
   const [choice, setChoice] = useState<string | null>(
-    nightly ? NIGHTLY_CHOICE : update ? UPDATE_CHOICE : (entries[0]?.version ?? null),
+    startOnWaiting && waitingVersion !== null
+      ? WAITING_CHOICE
+      : nightly
+        ? NIGHTLY_CHOICE
+        : update
+          ? UPDATE_CHOICE
+          : (entries[0]?.version ?? null),
   );
   const entry = entries.find((candidate) => candidate.version === choice) ?? null;
   const choiceLabel = (value: string) =>
-    value === NIGHTLY_CHOICE && nightly
-      ? `Nightly ${nightly.build}`
-      : value === UPDATE_CHOICE && update
-        ? `Since ${describeBuild(update.since)}`
-        : `v${value}${(() => {
-            const day = entries.find((candidate) => candidate.version === value)?.date;
-            return day ? ` · ${formatReleaseDay(day)}` : "";
-          })()}`;
+    value === WAITING_CHOICE && waitingVersion !== null
+      ? `${nameVersion(waitingVersion)} · update`
+      : value === NIGHTLY_CHOICE && nightly
+        ? `Nightly ${nightly.build}`
+        : value === UPDATE_CHOICE && update
+          ? `Since ${describeBuild(update.since)}`
+          : `v${value}${(() => {
+              const day = entries.find((candidate) => candidate.version === value)?.date;
+              return day ? ` · ${formatReleaseDay(day)}` : "";
+            })()}`;
   const releases =
     choice === UPDATE_CHOICE && update
       ? update.releases
@@ -92,12 +117,15 @@ export function WhatsNewDialogContent() {
         ? [entry]
         : null;
   const githubUrl =
-    choice === UPDATE_CHOICE
-      ? `https://github.com/${RELEASE_NOTES_REPOSITORY}/releases`
-      : (entry?.githubRelease ?? releasePageUrl(APP_VERSION));
+    choice === WAITING_CHOICE && waitingVersion !== null
+      ? releasePageUrl(waitingVersion)
+      : choice === UPDATE_CHOICE
+        ? `https://github.com/${RELEASE_NOTES_REPOSITORY}/releases`
+        : (entry?.githubRelease ?? releasePageUrl(APP_VERSION));
 
   return (
-    <DialogPopup className="max-w-xl" data-testid="whats-new-dialog">
+    // Done rather than the menu, which would open with a focus ring.
+    <DialogPopup className="max-w-xl" data-testid="whats-new-dialog" initialFocus={doneRef}>
       <DialogHeader className="flex-row items-center gap-3 pe-12">
         <DialogTitle className="flex-1">What's new</DialogTitle>
         {choice !== null ? (
@@ -116,6 +144,9 @@ export function WhatsNewDialogContent() {
               <SelectValue>{choiceLabel(choice)}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
+              {waitingVersion !== null ? (
+                <SelectItem value={WAITING_CHOICE}>{choiceLabel(WAITING_CHOICE)}</SelectItem>
+              ) : null}
               {nightly ? (
                 <SelectItem value={NIGHTLY_CHOICE}>{choiceLabel(NIGHTLY_CHOICE)}</SelectItem>
               ) : null}
@@ -138,7 +169,24 @@ export function WhatsNewDialogContent() {
         ) : entry ? (
           <ReleaseNotesView entry={entry} />
         ) : choice === NIGHTLY_CHOICE ? (
-          <NightlyChangesView lastStableVersion={entries[0]?.version ?? null} />
+          <NightlyChangesView
+            key={NIGHTLY_CHOICE}
+            version={APP_VERSION}
+            previousVersion={readPreviousAppVersion()}
+            lastStableVersion={entries[0]?.version ?? null}
+          />
+        ) : choice === WAITING_CHOICE && waitingVersion !== null ? (
+          parseNightlyVersion(waitingVersion) ? (
+            <NightlyChangesView
+              key={WAITING_CHOICE}
+              version={waitingVersion}
+              previousVersion={APP_VERSION}
+              lastStableVersion={null}
+              waiting
+            />
+          ) : (
+            <WaitingReleaseView version={waitingVersion} />
+          )
         ) : (
           <p className="text-sm text-muted-foreground">This build has no release notes.</p>
         )}
@@ -147,7 +195,9 @@ export function WhatsNewDialogContent() {
         <Button variant="link" className="px-0" onClick={() => openExternalUrl(githubUrl)}>
           Every change on GitHub
         </Button>
-        <Button onClick={closeWhatsNewDialog}>Done</Button>
+        <Button ref={doneRef} onClick={closeWhatsNewDialog}>
+          Done
+        </Button>
       </DialogFooter>
     </DialogPopup>
   );
@@ -231,31 +281,59 @@ function ReleaseVideo({ video }: { readonly video: NonNullable<ReleaseNotesEntry
   );
 }
 
+function ReadingFromGitHub() {
+  return <p className="text-sm text-muted-foreground">Reading the changes from GitHub…</p>;
+}
+
+function GitHubDidNotAnswer() {
+  return (
+    <p className="text-sm text-muted-foreground" data-testid="whats-new-github-error">
+      GitHub didn't answer, so the changes can't show here. They're on GitHub.
+    </p>
+  );
+}
+
+/** A stable release that waits for a restart: its reviewed notes, read from GitHub. */
+function WaitingReleaseView({ version }: { readonly version: string }) {
+  const { data, isError } = usePublishedRelease(version);
+  // Notes already read stay when a later refresh fails.
+  if (data === undefined) return isError ? <GitHubDidNotAnswer /> : <ReadingFromGitHub />;
+  const entry = data ? readPublishedReleaseNotes(data) : null;
+  return entry ? (
+    <ReleaseNotesView entry={entry} />
+  ) : (
+    <p className="text-sm text-muted-foreground">GitHub doesn't have this version's notes yet.</p>
+  );
+}
+
 /**
- * A nightly's list: the changes since the build this device ran before,
- * grouped by type across builds, then the earlier nightlies back to the last
- * stable release (closed until opened), read from GitHub.
+ * A nightly's list: the changes since the build this device ran before (or
+ * runs, for one that is `waiting` for a restart), grouped by type across
+ * builds, then the earlier nightlies back to the last stable release (closed
+ * until opened), read from GitHub.
  */
-function NightlyChangesView({ lastStableVersion }: { readonly lastStableVersion: string | null }) {
+function NightlyChangesView({
+  version,
+  previousVersion,
+  lastStableVersion,
+  waiting = false,
+}: {
+  readonly version: string;
+  readonly previousVersion: string | null;
+  readonly lastStableVersion: string | null;
+  readonly waiting?: boolean;
+}) {
   const { since, range } = planNightlyList({
-    appVersion: APP_VERSION,
-    previousVersion: readPreviousAppVersion(),
+    appVersion: version,
+    previousVersion,
     lastStableVersion,
   });
-  const query = useNightlyBuilds(range);
+  const { data, isError } = useNightlyBuilds(range);
 
-  if (query.isPending) {
-    return <p className="text-sm text-muted-foreground">Reading the changes from GitHub…</p>;
-  }
-  if (query.isError) {
-    return (
-      <p className="text-sm text-muted-foreground" data-testid="whats-new-nightly-error">
-        GitHub didn't answer, so the changes can't show here. They're on GitHub.
-      </p>
-    );
-  }
-  const { builds, complete } = query.data;
-  const { fresh, earlier } = splitNightlyBuilds(builds, since, APP_VERSION);
+  // Changes already read stay when a later refresh fails.
+  if (data === undefined) return isError ? <GitHubDidNotAnswer /> : <ReadingFromGitHub />;
+  const { builds, complete } = data;
+  const { fresh, earlier } = splitNightlyBuilds(builds, since, version);
   // Any earlier build means the list reached back past the one you had.
   const freshComplete = complete || since === null || earlier.length > 0;
   const freshGroups = groupNightlyChanges(fresh);
@@ -264,7 +342,7 @@ function NightlyChangesView({ lastStableVersion }: { readonly lastStableVersion:
   return (
     <div className="grid gap-4" data-testid="whats-new-nightly">
       <p className="text-[13px] text-muted-foreground">
-        {describeNightlyLead({ fresh, since, freshComplete, appVersion: APP_VERSION })}
+        {describeNightlyLead({ fresh, since, freshComplete, appVersion: version, waiting })}
       </p>
       {freshGroups.length > 0 ? <NightlyChangeGroups groups={freshGroups} /> : null}
       {earlierWithChanges.length > 0 ? (
@@ -321,7 +399,7 @@ function NightlyChangeGroups({
 }) {
   const Heading = compact ? "h5" : "h3";
   return (
-    <div className={compact ? "grid gap-2.5" : "grid gap-3.5"}>
+    <div className={compact ? "grid gap-2.5" : "grid gap-5"}>
       {groups.map((group) => (
         <section
           key={group.kind}
@@ -342,16 +420,52 @@ function NightlyChangeGroups({
               {group.items.length}
             </span>
           </Heading>
-          <ul className="grid list-disc gap-1 ps-4 text-[13px] leading-[19px] marker:text-muted-foreground">
-            {group.items.map(({ build, change }, index) => (
-              <li key={`${build}:${change.pullRequest ?? ""}:${index}:${change.text}`}>
-                {change.text}
-              </li>
-            ))}
-          </ul>
+          <NightlyChangeList group={group} folds={!compact && group.kind !== "new"} />
         </section>
       ))}
     </div>
+  );
+}
+
+/** How many changes a folded list shows; the ones after it wait behind a button. */
+const FOLDED_CHANGES = 5;
+
+/** One kind's changes. A long list that `folds` starts with its newest few. */
+function NightlyChangeList({
+  group: { items },
+  folds,
+}: {
+  readonly group: NightlyChangeGroup;
+  readonly folds: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  // One change left over takes the button's own line.
+  const foldable = folds && items.length > FOLDED_CHANGES + 1;
+  const shown = foldable && !open ? items.slice(0, FOLDED_CHANGES) : items;
+  return (
+    <>
+      <ul className="grid list-disc gap-1 ps-4 text-[13px] leading-5 marker:text-muted-foreground">
+        {shown.map(({ build, change }, index) => (
+          <li key={`${build}:${change.pullRequest ?? ""}:${index}:${change.text}`}>
+            {change.text}
+          </li>
+        ))}
+      </ul>
+      {foldable ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          className="group -mx-2 flex cursor-pointer select-none items-center gap-1.5 justify-self-start rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-ring"
+          onClick={() => setOpen(!open)}
+        >
+          <ChevronRightIcon
+            aria-hidden="true"
+            className="size-3.5 shrink-0 transition-transform duration-150 group-aria-expanded:-rotate-90"
+          />
+          {open ? "Show fewer" : `Show ${items.length - FOLDED_CHANGES} more`}
+        </button>
+      ) : null}
+    </>
   );
 }
 

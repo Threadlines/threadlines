@@ -6,6 +6,7 @@ export const WhatsNewOpenedFrom = Schema.Literals([
   "settings",
   "command_palette",
   "menu",
+  "update_card",
 ]);
 export type WhatsNewOpenedFrom = typeof WhatsNewOpenedFrom.Type;
 

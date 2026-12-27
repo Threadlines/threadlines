@@ -14,11 +14,9 @@
  *   announce an update once.
  */
 import { useQuery } from "@tanstack/react-query";
-import type { DesktopUpdateState } from "@threadlines/contracts";
 import {
   advanceVersionHistory,
   parseNightlyVersion,
-  parseReleaseNotesBlock,
   RELEASE_NOTES_REPOSITORY,
   VersionHistoryRecord,
 } from "@threadlines/shared/releaseNotes";
@@ -28,12 +26,13 @@ import * as Schema from "effect/Schema";
 import { APP_BUILD_CHANNEL_LABEL, APP_VERSION } from "../branding";
 import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
 import {
-  countChanges,
-  describeWaitingUpdate,
+  describeWaitingNightly,
+  describeWaitingRelease,
   nightlyReleasesPageSize,
   type NightlyRange,
   type PublishedRelease,
   selectNightlyBuilds,
+  type WaitingUpdateNote,
 } from "./whatsNew.logic";
 
 /** The stable notes, newest first; a chunk of their own, fetched on first use. */
@@ -131,6 +130,9 @@ const RELEASE_QUERY_OPTIONS = {
   gcTime: 60 * 60_000,
   retry: 1,
   refetchOnWindowFocus: false,
+  // After a failure, a new try now and then.
+  refetchInterval: ({ state }: { readonly state: { readonly status: string } }) =>
+    state.status === "error" ? 10 * 60_000 : false,
 } as const;
 
 export function useNightlyBuilds(range: NightlyRange | null) {
@@ -142,31 +144,34 @@ export function useNightlyBuilds(range: NightlyRange | null) {
   });
 }
 
-/**
- * The rail update card's line about the waiting update: its title for a
- * stable release, its count of changes for a nightly. Fetched only while the
- * card shows; null until known, or when GitHub can't say.
- */
-export function useWaitingUpdateLine(state: DesktopUpdateState | null): string | null {
-  const target = state?.downloadedVersion ?? state?.availableVersion ?? null;
-  const nightlyTarget = target !== null && parseNightlyVersion(target) !== null;
-  const stable = useQuery({
-    queryKey: ["whats-new", "release", target],
-    queryFn: () => fetchRelease(target!),
-    enabled: target !== null && !nightlyTarget,
+/** One release from GitHub, for a version whose notes the app doesn't ship; its data is null when there is none. */
+export function usePublishedRelease(version: string | null) {
+  return useQuery({
+    queryKey: ["whats-new", "release", version],
+    queryFn: () => fetchRelease(version!),
+    enabled: version !== null,
     ...RELEASE_QUERY_OPTIONS,
   });
-  const nightly = useNightlyBuilds(
-    target !== null && nightlyTarget ? { after: APP_VERSION, upTo: target } : null,
-  );
-  if (target === null) return null;
-  return describeWaitingUpdate({
-    targetVersion: target,
-    stableTitle: stable.data ? (parseReleaseNotesBlock(stable.data.body)?.title ?? null) : null,
-    nightly: nightly.data
-      ? { count: countChanges(nightly.data.builds), complete: nightly.data.complete }
-      : null,
-  });
+}
+
+/** The nightly builds a waiting nightly brings: every one after the running version. */
+export function waitingNightlyRange(version: string): NightlyRange {
+  return { after: APP_VERSION, upTo: version };
+}
+
+/**
+ * What a waiting update brings, for the rail's update card. Null until known,
+ * when GitHub can't say, and without a version. Held by the button rather than
+ * the card, so hovering never asks GitHub again, and "What's new" opens on
+ * what is already here.
+ */
+export function useWaitingUpdateNote(version: string | null): WaitingUpdateNote | null {
+  const nightly = version !== null && parseNightlyVersion(version) !== null;
+  const builds = useNightlyBuilds(nightly ? waitingNightlyRange(version) : null);
+  const release = usePublishedRelease(nightly ? null : version);
+  if (version === null) return null;
+  if (nightly) return builds.data ? describeWaitingNightly({ ...builds.data, version }) : null;
+  return release.data ? describeWaitingRelease(release.data) : null;
 }
 
 const VERSION_HISTORY_STORAGE_KEY = "threadlines:whats-new:v1";
