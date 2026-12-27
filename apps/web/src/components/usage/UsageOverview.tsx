@@ -4,7 +4,7 @@ import { useMemo, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { Skeleton } from "../ui/skeleton";
 import { UsageYearSummary } from "./UsageCalendar";
 import { UsageMiniChart } from "./UsageChart";
@@ -190,10 +190,11 @@ function LimitsPanelAccount({
   return (
     <div className="flex min-w-0 flex-col gap-1.5" data-testid="usage-plan-limit-row">
       <div className="flex min-w-0 items-center gap-2 text-[13px]">
-        <ProviderGlyph
+        <ProviderInstanceIconById
           instanceId={account.instanceId}
           driverKind={account.driver}
-          className="size-3.5 shrink-0"
+          environmentId={null}
+          className="size-3.5"
         />
         <span className="min-w-0 truncate">{account.label}</span>
         {headline ? (

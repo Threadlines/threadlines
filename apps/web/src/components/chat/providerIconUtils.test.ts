@@ -6,7 +6,11 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { providerIconMaskImage, resolveProviderGlyph } from "./providerIconUtils";
+import {
+  providerIconMaskImage,
+  resolveProviderGlyph,
+  resolveSessionProviderRef,
+} from "./providerIconUtils";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const ICON_SVG = `<svg xmlns="${SVG_NAMESPACE}" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg>`;
@@ -122,5 +126,14 @@ describe("resolveProviderGlyph", () => {
     // A label off the wire that happens to name something every object has.
     expect(resolveProviderGlyph({ driver: "constructor", providers: [] })).toEqual(generic);
     expect(resolveProviderGlyph({ providers: [] })).toEqual(generic);
+  });
+});
+
+describe("resolveSessionProviderRef", () => {
+  it("takes a session saved without an instance id to run on its driver's own", () => {
+    expect(resolveSessionProviderRef({ provider: CODEX })).toEqual({
+      instanceId: ProviderInstanceId.make("codex"),
+      driverKind: CODEX,
+    });
   });
 });

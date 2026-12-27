@@ -4,7 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { cn } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import type { SidebarThreadSummary } from "../../types";
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { ThreadStatusText } from "../sidebar/InboxRows";
 import type { FleetThreadInput } from "./fleet.logic";
 
@@ -59,7 +59,7 @@ function FleetThreadRow({
         </span>
         {thread.provider ? (
           <span className="hidden max-w-44 min-w-0 shrink-0 items-center gap-1.5 text-[12.5px] text-muted-foreground sm:flex">
-            <ProviderGlyph
+            <ProviderInstanceIconById
               instanceId={thread.provider.instanceId}
               driverKind={thread.provider.driverKind}
               environmentId={thread.environmentId}

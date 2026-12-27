@@ -24,7 +24,7 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useTouchHoldMenu } from "../../hooks/useTouchHoldMenu";
 import { usePageAttended } from "../../lib/pageAttention";
 import { cn } from "../../lib/utils";
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import {
   describeComputerLocation,
   type FleetComputer,
@@ -354,7 +354,7 @@ function ProviderNode({
           RING_CLASS[provider.work],
         )}
       >
-        <ProviderGlyph
+        <ProviderInstanceIconById
           instanceId={provider.instanceId}
           driverKind={provider.driverKind}
           environmentId={provider.environmentId}

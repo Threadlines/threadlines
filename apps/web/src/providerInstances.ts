@@ -164,18 +164,18 @@ export function normalizeProviderAccentColor(value: string | undefined): string 
  *      canonical brand label from contracts (falling back to a generic
  *      title-case of the kind slug).
  */
-function resolveInstanceDisplayName(
-  snapshot: ServerProvider,
+export function resolveInstanceDisplayName(
+  name: string | undefined,
   instanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   isDefault: boolean,
 ): string {
-  const trimmedSnapshotName = snapshot.displayName?.trim();
+  const trimmedName = name?.trim();
   const kindLabel = driverKindLabel(driverKind);
-  if (trimmedSnapshotName && trimmedSnapshotName !== kindLabel) {
+  if (trimmedName && trimmedName !== kindLabel) {
     return formatProviderInstanceName({
       agentName: kindLabel,
-      displayName: trimmedSnapshotName,
+      displayName: trimmedName,
       isDefault,
       ownsName: driverKind === ACP_REGISTRY_DRIVER_KIND,
     });
@@ -184,7 +184,7 @@ function resolveInstanceDisplayName(
     const humanized = humanizeInstanceId(instanceId);
     if (humanized.length > 0) return humanized;
   }
-  return trimmedSnapshotName || kindLabel;
+  return trimmedName || kindLabel;
 }
 
 /**
@@ -197,27 +197,34 @@ function resolveInstanceDisplayName(
 export function deriveProviderInstanceEntries(
   providers: ReadonlyArray<ServerProvider>,
 ): ReadonlyArray<ProviderInstanceEntry> {
-  return providers.map((snapshot) => {
-    const instanceId = snapshot.instanceId;
-    const driverKind = snapshot.driver;
-    const defaultId = defaultInstanceIdForDriver(driverKind);
-    const isDefault = instanceId === defaultId;
-    const displayName = resolveInstanceDisplayName(snapshot, instanceId, driverKind, isDefault);
-    return {
-      instanceId,
-      driverKind,
-      displayName,
-      accentColor: normalizeProviderAccentColor(snapshot.accentColor),
-      continuationGroupKey: snapshot.continuation?.groupKey,
-      enabled: snapshot.enabled,
-      installed: snapshot.installed,
-      status: snapshot.status,
-      isDefault,
-      isAvailable: snapshot.availability !== "unavailable",
-      snapshot,
-      models: snapshot.models,
-    } satisfies ProviderInstanceEntry;
-  });
+  return providers.map(deriveProviderInstanceEntry);
+}
+
+function deriveProviderInstanceEntry(snapshot: ServerProvider): ProviderInstanceEntry {
+  const instanceId = snapshot.instanceId;
+  const driverKind = snapshot.driver;
+  const defaultId = defaultInstanceIdForDriver(driverKind);
+  const isDefault = instanceId === defaultId;
+  const displayName = resolveInstanceDisplayName(
+    snapshot.displayName,
+    instanceId,
+    driverKind,
+    isDefault,
+  );
+  return {
+    instanceId,
+    driverKind,
+    displayName,
+    accentColor: normalizeProviderAccentColor(snapshot.accentColor),
+    continuationGroupKey: snapshot.continuation?.groupKey,
+    enabled: snapshot.enabled,
+    installed: snapshot.installed,
+    status: snapshot.status,
+    isDefault,
+    isAvailable: snapshot.availability !== "unavailable",
+    snapshot,
+    models: snapshot.models,
+  };
 }
 
 /**
@@ -280,7 +287,8 @@ export function getProviderInstanceEntry(
   providers: ReadonlyArray<ServerProvider>,
   instanceId: ProviderInstanceId,
 ): ProviderInstanceEntry | undefined {
-  return deriveProviderInstanceEntries(providers).find((entry) => entry.instanceId === instanceId);
+  const snapshot = providers.find((candidate) => candidate.instanceId === instanceId);
+  return snapshot && deriveProviderInstanceEntry(snapshot);
 }
 
 /**
@@ -358,15 +366,60 @@ export function resolveComposerProviderSelection(input: {
 }
 
 /**
- * Whether an instance's icon carries the small letter badge that tells it
- * from the other instances of its driver ("Claude · Work" beside "Claude").
- * A community agent has an icon of its own, so it gets one only for a color
- * the user picked.
+ * The agent alone, for an account that is on another computer: ids are per
+ * computer, so the entry found here is some other account of the same agent.
  */
-export function providerInstanceShowsBadge(
-  entry: Pick<ProviderInstanceEntry, "isDefault" | "driverKind" | "accentColor">,
-): boolean {
-  return entry.driverKind === ACP_REGISTRY_DRIVER_KIND
-    ? Boolean(entry.accentColor)
-    : !entry.isDefault;
+export function entryWithoutAccount(entry: ProviderInstanceEntry): ProviderInstanceEntry {
+  return {
+    ...entry,
+    displayName: driverKindLabel(entry.driverKind),
+    accentColor: undefined,
+    isDefault: true,
+  };
+}
+
+/** What an icon has to know about an account to mark it (`providerAccountMark`). */
+export type ProviderAccountIdentity = Pick<
+  ProviderInstanceEntry,
+  "driverKind" | "displayName" | "accentColor" | "isDefault"
+>;
+
+/** The small letter badge on an account's icon. */
+export interface ProviderAccountMark {
+  readonly letters: string;
+  /** The color the user picked; without one the badge is grey. */
+  readonly color: string | undefined;
+}
+
+/**
+ * The mark that tells an account from the others of its agent, or null where
+ * the agent's logo is enough. It depends on the account alone, never on the
+ * screen, so an account looks the same everywhere: only `ProviderInstanceIcon`
+ * should ask.
+ */
+export function providerAccountMark(account: ProviderAccountIdentity): ProviderAccountMark | null {
+  // An extra account always has the agent's own row to be told from. A
+  // community agent isn't an account of another agent: its logo is its own.
+  const isExtraAccount = !account.isDefault && account.driverKind !== ACP_REGISTRY_DRIVER_KIND;
+  // A picked color asks for the mark on any account, the agent's own included.
+  if (!account.accentColor && !isExtraAccount) return null;
+  return { letters: accountMarkLetters(account.displayName), color: account.accentColor };
+}
+
+/**
+ * An account is named "Claude · Work" and its logo already says Claude, so
+ * the mark spells the account: "W" ("Side Project" gives "SP").
+ */
+function accountMarkLetters(displayName: string): string {
+  const separator = displayName.lastIndexOf(" · ");
+  const name = separator === -1 ? displayName : displayName.slice(separator + 3);
+  return (
+    name
+      .replace(/[_-]+/g, " ")
+      .split(/\s+/u)
+      // Its first letter or digit, past an emoji or a bracket before it.
+      .flatMap((word) => word.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() ?? [])
+      .slice(0, 2)
+      .join("")
+  );
 }

@@ -109,6 +109,16 @@ export interface ChatFileAttachment {
 
 export type ChatAttachment = ChatImageAttachment | ChatFileAttachment;
 
+/** How an agent was when it wrote a message. */
+export interface MessageAgentStamp extends MessageAgentModel {
+  /**
+   * It came with a chat moved from another computer (ChatMessage.imported).
+   * Instance ids are per computer, so the account this one knows by that id
+   * can be another.
+   */
+  readonly elsewhere?: true | undefined;
+}
+
 export interface ChatMessage {
   id: MessageId;
   eventSequence?: number | undefined;
@@ -143,7 +153,7 @@ export interface ChatMessage {
    */
   fromOutside?: OutsideAgentRef | undefined;
   /** See OrchestrationMessage.agentModels: the agents it names, as they were. */
-  agentModels?: Readonly<Record<string, MessageAgentModel>> | undefined;
+  agentModels?: Readonly<Record<string, MessageAgentStamp>> | undefined;
   /** See OrchestrationMessage.sentFrom: the device the user sent it from. */
   sentFrom?: MessageSentFrom | undefined;
   /** See OrchestrationMessage.pastedRanges: the parts of `text` its sender brought in. */

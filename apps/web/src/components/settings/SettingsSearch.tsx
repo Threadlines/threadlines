@@ -6,7 +6,7 @@ import { createContext, type ReactNode, useCallback, useContext, useMemo } from 
 import { placeScope } from "../../appPlaceLinks";
 import { PLACE_COPIES_ATTRIBUTE } from "../../hooks/usePlaceArrival";
 import { formatShortcutLabel } from "../../keybindings";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { commandLabel } from "./KeybindingsSettings.logic";
@@ -214,13 +214,12 @@ function ResultRow({
           <SettingsRow
             title={
               <span className="inline-flex items-center gap-2">
-                <ProviderInstanceIcon
+                <ProviderInstanceIconById
                   instanceId={provider.instanceId}
                   driverKind={provider.driver}
-                  displayName={name}
-                  accentColor={provider.accentColor}
+                  environmentId={null}
                   className="size-4"
-                  iconClassName="size-4 text-foreground/80"
+                  iconClassName="text-foreground/80"
                 />
                 <SearchHighlight text={name} query={query} />
               </span>

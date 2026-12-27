@@ -1,4 +1,5 @@
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -6,6 +7,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import {
   deriveProviderInstanceEntries,
+  providerAccountMark,
   resolveComposerProviderSelection,
 } from "./providerInstances";
 
@@ -15,11 +17,13 @@ function provider(input: {
   enabled?: boolean;
   availability?: ServerProvider["availability"];
   displayName?: string;
+  accentColor?: string;
 }): ServerProvider {
   return {
     instanceId: ProviderInstanceId.make(input.instanceId),
     driver: input.provider,
     ...(input.displayName ? { displayName: input.displayName } : {}),
+    ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     enabled: input.enabled ?? true,
     installed: true,
     version: null,
@@ -86,5 +90,57 @@ describe("resolveComposerProviderSelection", () => {
       instanceId: "codex",
       driverKind: "codex",
     });
+  });
+});
+
+describe("providerAccountMark", () => {
+  const NAVY = "#00347D";
+  const codex = ProviderDriverKind.make("codex");
+  const markOf = (input: Parameters<typeof provider>[0]) =>
+    deriveProviderInstanceEntries([provider(input)]).map(providerAccountMark)[0];
+
+  it.each([
+    {
+      account: "the agent's own, in the color the user picked",
+      input: {
+        provider: codex,
+        instanceId: "codex",
+        displayName: "Codex · Work",
+        accentColor: NAVY,
+      },
+      mark: { letters: "W", color: NAVY },
+    },
+    {
+      account: "the agent's own, with no color",
+      input: { provider: codex, instanceId: "codex", displayName: "Codex · Work" },
+      mark: null,
+    },
+    {
+      account: "an extra one, with no color",
+      input: { provider: codex, instanceId: "codex_side", displayName: "Side Project" },
+      mark: { letters: "SP", color: undefined },
+    },
+    {
+      account: "one whose name's words start with an emoji and a bracket",
+      input: { provider: codex, instanceId: "codex_side", displayName: "🔵Side (Project)" },
+      mark: { letters: "SP", color: undefined },
+    },
+    {
+      account: "a community agent, whose logo is its own",
+      input: { provider: ACP_REGISTRY_DRIVER_KIND, instanceId: "acp_quill", displayName: "Quill" },
+      mark: null,
+    },
+    {
+      account: "a community agent the user gave a color",
+      input: {
+        provider: ACP_REGISTRY_DRIVER_KIND,
+        instanceId: "acp_quill",
+        displayName: "Quill",
+        accentColor: NAVY,
+      },
+      mark: { letters: "Q", color: NAVY },
+    },
+  ])("$account", ({ input, mark }) => {
+    expect(markOf(input)).toEqual(mark);
   });
 });

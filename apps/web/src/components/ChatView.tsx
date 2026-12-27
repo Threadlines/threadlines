@@ -2511,17 +2511,28 @@ export default function ChatView(props: ChatViewProps) {
   // turn was sent with.
   const activeModelSelection = activeThread?.modelSelection;
   const activeAgentRole = activeThread?.agentRole;
+  const activeMovedHere = activeThread?.movedFrom != null;
   const ownAgentLabels = useMemo(
     () =>
       activeModelSelection
         ? buildOwnAgentLabels(
-            { modelSelection: activeModelSelection, agentRole: activeAgentRole },
+            {
+              modelSelection: activeModelSelection,
+              agentRole: activeAgentRole,
+              movedHere: activeMovedHere,
+            },
             deriveTurnDispatchedModelSelections(threadActivities),
             providerInstanceEntries,
             (model, entry) => getPickerModelName(model, entry.driverKind),
           )
         : null,
-    [activeAgentRole, activeModelSelection, providerInstanceEntries, threadActivities],
+    [
+      activeAgentRole,
+      activeModelSelection,
+      activeMovedHere,
+      providerInstanceEntries,
+      threadActivities,
+    ],
   );
   const activeTurnId = activeThread?.session?.activeTurnId ?? null;
   const workLogEntries = useMemo(
