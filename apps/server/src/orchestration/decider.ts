@@ -109,6 +109,7 @@ import { canStartWatchTurn } from "./pullRequestWatchGuard.ts";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
+import { nextEventIdSync } from "../eventIds.ts";
 import {
   checkGoalStart,
   isRoomAccountSwitch,
@@ -317,7 +318,7 @@ function withEventBase(
   },
 ): Omit<OrchestrationEvent, "sequence" | "type" | "payload"> {
   return {
-    eventId: crypto.randomUUID() as OrchestrationEvent["eventId"],
+    eventId: nextEventIdSync(),
     aggregateKind: input.aggregateKind,
     aggregateId: input.aggregateId,
     occurredAt: input.occurredAt,

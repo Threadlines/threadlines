@@ -28,7 +28,6 @@ import {
   type OrchestrationBackgroundTaskKind,
   ApprovalRequestId,
   type ChatAttachment,
-  EventId,
   type MuseSettings,
   type ProviderApprovalDecision,
   ProviderDriverKind,
@@ -84,6 +83,7 @@ import * as NodePath from "node:path";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
+import { nextEventId } from "../../eventIds.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
@@ -595,7 +595,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const stamp = Effect.all({
-      eventId: Effect.map(randomUUIDv4, (id) => EventId.make(id)),
+      eventId: nextEventId,
       createdAt: nowIso,
     });
     const emit = (event: ProviderRuntimeEvent) =>

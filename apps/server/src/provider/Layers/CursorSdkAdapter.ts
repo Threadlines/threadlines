@@ -30,7 +30,6 @@ import {
   type RequestOpenedPayload,
   RuntimeRequestId,
   type CursorSettings,
-  EventId,
   ProviderDriverKind,
   type ProviderFailureCategory,
   type ProviderInstanceId,
@@ -77,6 +76,7 @@ import {
   stagedAttachmentPathKey,
 } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
+import { nextEventId } from "../../eventIds.ts";
 import { TokenUsageTelemetry } from "../../telemetry/TokenUsageTelemetry.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
@@ -678,7 +678,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
   const eventBase = (ctx: SessionState, turnId: TurnId | undefined) =>
     Effect.gen(function* () {
-      const id = EventId.make(yield* randomUUIDv4);
+      const id = yield* nextEventId;
       const createdAt = yield* nowIso;
       return {
         eventId: id,

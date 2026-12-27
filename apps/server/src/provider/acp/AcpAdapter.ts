@@ -31,6 +31,7 @@ import {
   type ServerProviderSlashCommand,
 } from "@threadlines/contracts";
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
+import { nextEventId } from "../../eventIds.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
@@ -1474,7 +1475,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-    const nextEventId = Effect.map(randomUUIDv4, (id) => EventId.make(id));
     const makeEventStamp = () => Effect.all({ eventId: nextEventId, createdAt: nowIso });
 
     const offerRuntimeEvent = (event: ProviderRuntimeEvent) =>
