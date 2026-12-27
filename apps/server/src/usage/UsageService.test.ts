@@ -45,6 +45,10 @@ import { UsageCarriedSessions, UsageCarriedSessionsLive } from "./UsageCarriedSe
 import { UsageService, UsageServiceLive } from "./UsageService.ts";
 import { appendUsageLedgerEntry } from "./usageLedger.ts";
 import { UsageProjects, type UsageProjectsShape } from "./UsageProjects.ts";
+import { readTranscript } from "./usageTranscriptReader.ts";
+
+// Real reads, counted.
+vi.mock("./usageTranscriptReader.ts", { spy: true });
 
 const CLAUDE_MODEL = "claude-fable-5";
 const CODEX_MODEL = "gpt-5.6-sol";
@@ -434,6 +438,7 @@ const moveChat = Effect.fn("moveChat")(function* (input: {
 describe("UsageService.readSummary", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.mocked(readTranscript).mockReset();
   });
 
   // it.live throughout: the service walks real directories and reads the real
@@ -513,6 +518,97 @@ describe("UsageService.readSummary", () => {
       expect(claudeBuckets[1]?.totals.outputTokens).toBe(7);
 
       yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("reads each transcript once for requests that overlap", () =>
+    Effect.gen(function* () {
+      const { layer } = yield* makeFixture();
+      const reads = vi.mocked(readTranscript).mockClear();
+
+      const [today, page] = yield* Effect.flatMap(UsageService, (usage) =>
+        Effect.all(
+          [
+            usage.readSummary({ ...window, sinceDay: UsageDay.make("2026-08-07") }),
+            usage.readSummary({ ...window, readBudgetMs: 60_000 }),
+          ],
+          { concurrency: "unbounded" },
+        ),
+      ).pipe(Effect.provide(layer));
+
+      expect(reads.mock.calls.map(([file]) => NodePath.basename(file)).toSorted()).toEqual([
+        "rollout-fork.jsonl",
+        "rollout-parent.jsonl",
+        "session-a.jsonl",
+        "session-b.jsonl",
+      ]);
+      expect(page.buckets).toHaveLength(2);
+      expect(page.buckets).toEqual(today.buckets);
+    }),
+  );
+
+  it.live("goes on from the last read when a transcript grows during another request", () =>
+    Effect.gen(function* () {
+      const { claudeProjects, layer, root } = yield* makeFixture();
+      const growing = NodePath.join(claudeProjects, "session-a.jsonl");
+      const setTime = (file: string, at: string) =>
+        NodeFSP.utimes(file, new Date(at), new Date(at));
+      yield* Effect.promise(async () => {
+        for (const entry of await NodeFSP.readdir(root, { recursive: true })) {
+          if (!entry.endsWith(".jsonl")) continue;
+          await setTime(NodePath.join(root, entry), "2026-08-07T14:00:00.000Z");
+        }
+        await setTime(growing, "2026-08-31T10:00:00.000Z");
+      });
+
+      // The page has read the growing transcript and is held at the next one.
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const { readTranscript: readFile } = yield* Effect.promise(() =>
+        vi.importActual<typeof import("./usageTranscriptReader.ts")>("./usageTranscriptReader.ts"),
+      );
+      const reads = vi.mocked(readTranscript).mockClear();
+      reads.mockImplementation(async (...args) => {
+        if (args[0] !== growing) {
+          await Effect.runPromise(
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          );
+        }
+        return readFile(...args);
+      });
+      const outputTokens = (summary: UsageSummary) =>
+        summary.buckets
+          .filter((bucket) => bucket.provider === "claude")
+          .reduce((total, bucket) => total + bucket.totals.outputTokens, 0);
+
+      yield* Effect.gen(function* () {
+        const usage = yield* UsageService;
+        const page = yield* Effect.forkChild(usage.readSummary(window));
+        yield* Deferred.await(held);
+        yield* Effect.promise(async () => {
+          await NodeFSP.appendFile(
+            growing,
+            `${claudeAssistantLine({
+              messageId: "msg_2",
+              requestId: "req_2",
+              timestamp: "2026-08-31T11:00:00.000Z",
+              sessionId: "claude-session",
+              outputTokens: 7,
+            })}\n`,
+          );
+          await setTime(growing, "2026-08-31T11:00:00.000Z");
+        });
+        const lastDay = UsageDay.make("2026-08-31");
+        const today = yield* usage.readSummary({ ...window, sinceDay: lastDay });
+        expect(outputTokens(today)).toBe(7);
+        yield* Deferred.succeed(release, undefined);
+
+        expect(outputTokens(yield* Fiber.join(page))).toBe(40);
+        const readFrom = reads.mock.calls.flatMap(([file, , , , previous]) =>
+          file === growing ? [previous === undefined ? "the start" : "the last read"] : [],
+        );
+        expect(readFrom).toEqual(["the start", "the last read"]);
+      }).pipe(Effect.provide(layer));
     }),
   );
 
