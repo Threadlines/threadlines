@@ -55,13 +55,14 @@ export interface ComputerStallNotice {
 /**
  * The notice for a freeze, once the computer answers again. `name` is the
  * computer as the app names it; `thisComputer` is the one the app itself runs
- * on.
+ * on. `startedAt` is when it froze, in the user's clock style ("3:14 PM"): the
+ * notice may be read minutes later.
  */
 export function describeComputerStall(
   stall: ServerStall,
-  computer: { readonly name: string; readonly thisComputer: boolean },
+  computer: { readonly name: string; readonly thisComputer: boolean; readonly startedAt: string },
 ): ComputerStallNotice {
-  const duration = formatStallDuration(stall.durationMs);
+  const when = `for ${formatStallDuration(stall.durationMs)} at ${computer.startedAt}`;
   const threadlines = computer.thisComputer ? "Threadlines" : `Threadlines on ${computer.name}`;
   const loadDetail = stall.load
     ? ` (load ${formatLoad(stall.load.average1m)} on ${stall.load.cpuCount} cores)`
@@ -71,7 +72,7 @@ export function describeComputerStall(
   switch (stall.cause) {
     case "busy":
       return {
-        title: `${threadlines} froze for ${duration}`,
+        title: `${threadlines} froze ${when}`,
         description:
           stall.databaseMs === undefined
             ? "It was busy with its own work, so it couldn't answer."
@@ -81,12 +82,12 @@ export function describeComputerStall(
       };
     case "overloaded":
       return {
-        title: `${computer.thisComputer ? "This computer" : computer.name} froze for ${duration}`,
+        title: `${computer.thisComputer ? "This computer" : computer.name} froze ${when}`,
         description: `Its CPU was overloaded${loadDetail}.`,
       };
     case "unknown":
       return {
-        title: `${threadlines} stopped answering for ${duration}`,
+        title: `${threadlines} stopped answering ${when}`,
         description: "It's answering again.",
       };
   }
