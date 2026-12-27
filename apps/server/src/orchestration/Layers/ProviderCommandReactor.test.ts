@@ -49,8 +49,9 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
 import { MAX_RETAINED_ANSWERED_QUESTIONS } from "@threadlines/shared/threadActivityRetention";
-import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
+import { MAX_THREAD_ACTIVITIES, MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import * as Deferred from "effect/Deferred";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Fiber from "effect/Fiber";
@@ -4701,6 +4702,54 @@ describe("ProviderCommandReactor", () => {
       await startTurn(unenrolled, "ordinary");
       await unenrolled.drain();
       expect(unenrolled.sendTurn.mock.calls[0]?.[0]).not.toHaveProperty("requireSharedHistory");
+    });
+
+    it("retries a refused choice answer once another account has room", async () => {
+      const providers = [reading(primary, 95), reading(alternate.instanceId, 95)];
+      const harness = await enrolled(providers);
+      const threadId = ThreadId.make("thread-1");
+      const createdAt = "2026-01-01T00:00:03.000Z";
+      const card = choiceCard(asTurnId("turn-1"), createdAt);
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("post-choice"),
+        threadId,
+        activity: card,
+        createdAt,
+      });
+      const submit = (id: string, answer: string) =>
+        dispatch({
+          type: "thread.user-input.respond",
+          commandId: CommandId.make(id),
+          threadId,
+          requestId: asApprovalRequestId(card.payload.requestId),
+          answers: { "choice-1": answer },
+          sentFrom: { kind: "phone", os: "Android" },
+          createdAt,
+        });
+      await submit("first", "Portrait");
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await harness.readModel()).threads[0]?.activities).toContainEqual(
+        expect.objectContaining({
+          kind: "provider.user-input.respond.failed",
+          payload: expect.objectContaining({ detail: expect.stringContaining("usage cap") }),
+        }),
+      );
+
+      providers[1] = reading(alternate.instanceId);
+      await submit("retry", "Landscape");
+      await submit("duplicate", "Portrait");
+      await harness.drain();
+
+      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ input: "Which layout?\nLandscape", modelSelection: alternate }),
+      );
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.messages.filter((message) => message.role === "user")).toHaveLength(1);
+      expect(thread?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
     });
 
     it.each(["live", "stopped"])("requires a native resume for a %s session", async (state) => {
@@ -20478,6 +20527,66 @@ describe("ProviderCommandReactor", () => {
           },
         }),
       ]);
+    });
+
+    it("closes a still-open question without resending an answer beyond recent history", async () => {
+      const harness = await prepareQuestion("ready");
+      const messageId = questionAnswerMessageId(requestId);
+      // The server saved the answer but stopped before resolving its card.
+      await Effect.runPromise(harness.sql`
+        WITH RECURSIVE messages(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM messages WHERE n < ${MAX_THREAD_MESSAGES})
+        INSERT INTO projection_thread_messages
+          (message_id, thread_id, event_sequence, role, text, is_streaming, created_at, updated_at)
+        SELECT CASE WHEN n = 0 THEN ${messageId} ELSE 'later-' || n END,
+          'thread-1', n, CASE WHEN n = 0 THEN 'user' ELSE 'assistant' END,
+          CASE WHEN n = 0 THEN ${answerText} ELSE 'Later' END, 0, ${now}, ${now}
+        FROM messages
+      `);
+      await answerQuestion(harness);
+
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
+    });
+
+    it("can queue an answer again after a pending move is cancelled", async () => {
+      const harness = await prepareQuestion("running", "unsupported");
+      const move = {
+        threadId: ThreadId.make("thread-1"),
+        requestId: ThreadMoveRequestId.make("move"),
+        createdAt: now,
+      };
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...move,
+          type: "thread.move.queue",
+          commandId: CommandId.make("queue-move"),
+          target: { environmentId: EnvironmentId.make("env-mac"), label: "Mac mini" },
+          mode: "when-done",
+          requestedBy: { kind: "user" },
+          targetTakes: { threadState: true },
+        }),
+      );
+      await answerQuestion(harness);
+      const refused = (await harness.readModel()).threads[0];
+      expect(refused?.activities.map((a) => a.kind)).toContain(
+        "provider.user-input.respond.failed",
+      );
+      expect(refused?.queuedFollowUps ?? []).toEqual([]);
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...move,
+          type: "thread.move.unqueue",
+          commandId: CommandId.make("cancel-move"),
+        }),
+      );
+      await answerQuestion(harness, "retry");
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.queuedFollowUps).toMatchObject([
+        { messageId: questionAnswerMessageId(requestId) },
+      ]);
+      expect(thread?.activities.filter((a) => a.kind === "user-input.resolved")).toHaveLength(1);
     });
 
     it("delivers only the first Choice answer when two devices submit during one steer", async () => {

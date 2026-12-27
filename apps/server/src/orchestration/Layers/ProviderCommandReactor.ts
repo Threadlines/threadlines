@@ -8388,12 +8388,17 @@ const make = Effect.gen(function* () {
         const pastedRanges = findPastedRanges(input, pastes);
         const pastedFields = pastedRanges.length > 0 ? { pastedRanges } : {};
 
-        // A stable message id lets a replay finish projection without sending
-        // the same answer twice after it has reached the transcript or queue.
+        // A stable message id prevents a duplicate even if the answer has left the
+        // recent window. A new submission can retry a refused start or queue,
+        // while replaying the same event still uses its original receipt.
         const messageId = questionAnswerMessageId(event.payload.requestId);
         yield* Effect.gen(function* () {
+          const recorded = yield* projectionSnapshotQuery.getThreadMessage({
+            threadId: thread.id,
+            messageId,
+          });
           if (
-            !thread.messages.some((message) => message.id === messageId) &&
+            Option.isNone(recorded) &&
             !thread.queuedFollowUps?.some((queued) => queued.messageId === messageId)
           ) {
             const activeTurnId =
@@ -8503,7 +8508,7 @@ const make = Effect.gen(function* () {
               // Keep the turn running. Only the agent that asked gets the follow-up.
               yield* orchestrationEngine.dispatch({
                 type: "thread.follow-up.submit",
-                commandId: CommandId.make(`question-answer-queued:${event.payload.requestId}`),
+                commandId: CommandId.make(`question-answer-queued:${event.eventId}`),
                 threadId: thread.id,
                 turnId: activeTurnId,
                 message: { messageId, role: "user", text: input, attachments: [] },
@@ -8522,7 +8527,7 @@ const make = Effect.gen(function* () {
               // question. An outside agent's ceiling is checked again at launch.
               yield* orchestrationEngine.dispatch({
                 type: "thread.turn.start",
-                commandId: CommandId.make(`question-answer-start:${event.payload.requestId}`),
+                commandId: CommandId.make(`question-answer-start:${event.eventId}`),
                 threadId: thread.id,
                 message: { messageId, role: "user", text: input, attachments: [] },
                 ...pastedFields,
