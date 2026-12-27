@@ -6,6 +6,7 @@ import {
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@threadlines/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 import { deriveProviderInstanceEntries } from "./providerInstances";
+import { getDefaultServerModel } from "./providerModels";
 import {
   getAppModelOptionsForInstance,
   getKeptModelOptionForPick,
@@ -199,6 +200,30 @@ describe("instance-scoped model selection", () => {
         "claude-opus-4-6",
       ),
     ).toBe("claude-sonnet-4-6");
+  });
+
+  // Without a backup it lists, an older Claude Code would start on a Fable.
+  it("picks the best backup Claude Code can run when it hasn't said its default", () => {
+    const claude = ProviderDriverKind.make("claudeAgent");
+    const picked = (...models: ReadonlyArray<string>) => {
+      const providers = [provider({ provider: claude, instanceId: "claudeAgent", models })];
+      const forInstance = resolveAppModelSelectionForInstance(
+        ProviderInstanceId.make("claudeAgent"),
+        settingsWithProviderInstances(),
+        providers,
+        null,
+      );
+      expect(getDefaultServerModel(providers, claude)).toBe(forInstance);
+      return forInstance;
+    };
+
+    expect(
+      picked("claude-fable-5-2", "claude-sonnet-5-5", "claude-sonnet-5", "claude-opus-5-5"),
+    ).toBe("claude-opus-5-5");
+    expect(picked("claude-fable-5-2", "claude-sonnet-5", "claude-sonnet-5-5")).toBe(
+      "claude-sonnet-5-5",
+    );
+    expect(picked("claude-fable-5", "claude-sonnet-5")).toBe("claude-sonnet-5");
   });
 
   it("falls back instead of resolving a custom slug against the wrong instance", () => {

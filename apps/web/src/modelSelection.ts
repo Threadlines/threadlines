@@ -2,7 +2,6 @@ import {
   ACP_REGISTRY_DRIVER_KIND,
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
   DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
-  DEFAULT_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
   type ModelSelection,
   ProviderDriverKind,
@@ -18,6 +17,7 @@ import { getComposerProviderState } from "./components/chat/composerProviderStat
 import { modelMetaLabel } from "./modelRetirement";
 import { UnifiedSettings } from "@threadlines/contracts/settings";
 import {
+  getBackupModels,
   getDefaultServerModel,
   getProviderModels,
   resolveSelectableProvider,
@@ -318,15 +318,13 @@ export function resolveAppModelSelectionForInstance(
   const options = getAppModelOptionsForInstance(settings, entry, selectedModel);
   const visibleBuiltInOptions = options.filter((option) => !option.isCustom);
   const liveDefault = visibleBuiltInOptions.find((option) => option.isDefault === true)?.slug;
-  const configuredDefault = resolveSelectableModel(
-    entry.driverKind,
-    DEFAULT_MODEL_BY_PROVIDER[entry.driverKind],
-    visibleBuiltInOptions,
-  );
+  const backup = getBackupModels(entry.driverKind)
+    .map((slug) => resolveSelectableModel(entry.driverKind, slug, visibleBuiltInOptions))
+    .find((slug) => slug !== null);
   return (
     resolveSelectableModel(entry.driverKind, selectedModel, options) ??
     liveDefault ??
-    configuredDefault ??
+    backup ??
     options[0]?.slug ??
     entry.models[0]?.slug ??
     null
