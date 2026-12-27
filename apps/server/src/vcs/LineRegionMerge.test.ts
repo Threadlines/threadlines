@@ -203,4 +203,15 @@ describe("mergeRegionEditsIntoCurrent", () => {
     expect(merged).toHaveLength(900_000);
     expect(merged?.[300_000]).toBe("added");
   });
+
+  it("gives a line put back the ending of the line it replaces or follows", () => {
+    expect(
+      mergeRegionEditsIntoCurrent({
+        editRegions: [region(1, ["agent"], ["one", "two"]), region(3, [], ["gone"])],
+        driftRegions: [],
+        currentLines: ["agent\r", "kept", "kept too\r"],
+        windowsEndings: "some",
+      }),
+    ).toEqual(["one\r", "two\r", "kept", "gone", "kept too\r"]);
+  });
 });

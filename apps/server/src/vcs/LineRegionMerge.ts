@@ -126,6 +126,9 @@ function regionsOverlap(left: LineEditRegion, right: LineEditRegion): boolean {
   return leftStart < rightStart + rightCount && rightStart < leftStart + leftCount;
 }
 
+/** A line without the carriage return of a Windows line ending. */
+const withoutCr = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
+
 export interface MergeRegionEditsInput {
   /** The change to apply, expressed against the base (e.g. base -> target). */
   readonly editRegions: ReadonlyArray<LineEditRegion>;
@@ -133,6 +136,12 @@ export interface MergeRegionEditsInput {
   readonly driftRegions: ReadonlyArray<LineEditRegion>;
   /** Current content lines (without a trailing empty element). */
   readonly currentLines: ReadonlyArray<string>;
+  /**
+   * For an edit without Windows line endings, when all or some of the current
+   * lines have them. They don't count then, and stay. A line put back gets one
+   * if all have it, and otherwise ends like the line it replaces or follows.
+   */
+  readonly windowsEndings?: "all" | "some";
 }
 
 /**
@@ -174,15 +183,29 @@ export function mergeRegionEditsIntoCurrent(input: MergeRegionEditsInput): strin
       return null;
     }
     // The lines being replaced must still be exactly the base lines.
-    for (let index = 0; index < edit.baseLines.length; index += 1) {
-      if (input.currentLines[currentStart + index] !== edit.baseLines[index]) {
+    const replacedCount = edit.baseLines.length;
+    for (let index = 0; index < replacedCount; index += 1) {
+      const line = input.currentLines[currentStart + index] ?? "";
+      if ((input.windowsEndings ? withoutCr(line) : line) !== edit.baseLines[index]) {
         return null;
       }
     }
 
     append(input.currentLines.slice(currentCursor, currentStart));
-    append(edit.newLines);
-    currentCursor = currentStart + edit.baseLines.length;
+    append(
+      input.windowsEndings
+        ? edit.newLines.map((line, index) => {
+            const like =
+              replacedCount > 0
+                ? currentStart + Math.min(index, replacedCount - 1)
+                : Math.max(currentStart - 1, 0);
+            const hasCr =
+              input.windowsEndings === "all" || input.currentLines[like]?.endsWith("\r");
+            return hasCr ? `${line}\r` : line;
+          })
+        : edit.newLines,
+    );
+    currentCursor = currentStart + replacedCount;
   }
   append(input.currentLines.slice(currentCursor));
 

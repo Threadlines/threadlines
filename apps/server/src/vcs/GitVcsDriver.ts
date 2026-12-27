@@ -88,7 +88,6 @@ import type { GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { GIT_NOT_SET_UP_ON_MAC, GIT_SETUP_OPENED_ON_MAC } from "./gitLaunch.ts";
 import * as GitVcsDriverCore from "./GitVcsDriverCore.ts";
-import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import {
   checkpointRenameArgs,
   lookAtWorktreePaths,
@@ -96,6 +95,7 @@ import {
   removeRevertedFile,
 } from "./revertedFiles.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
+import { undoFileEdits } from "./undoFileEdits.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -2738,17 +2738,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     ),
 
     // Undoes one or more of a file's snapshot transitions on the current
-    // worktree file via exact coordinate merges. Each step's change
-    // (fromCommit -> toCommit) and the drift between that step's base and
-    // the evolving content are expressed against the same base, so disjoint
-    // regions merge deterministically — including edits that merely touch,
-    // like two sessions appending consecutive blocks at the end of a file,
-    // which `git apply` and 3-way merges reject. Multi-step inputs roll a
-    // thread's turns back one at a time so foreign edits made between turns
-    // survive. All steps compose in memory and are written once; on any
-    // overlap, verification mismatch, or content the parser cannot interpret
-    // exactly (binary, missing-newline markers) the file is left untouched
-    // and false is returned.
+    // worktree file. All steps compose in memory (see `undoFileEdits`) and are
+    // written once; when they can't be taken out exactly, the file is left
+    // untouched and false is returned.
     restoreCheckpointFileEdits: Effect.fn("GitVcsDriver.checkpoints.restoreCheckpointFileEdits")(
       function* (input) {
         const operation = "GitVcsDriver.checkpoints.restoreCheckpointFileEdits";
@@ -2757,21 +2749,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }
         const toplevel = yield* resolveWorktreeToplevel(input.cwd);
 
-        // -U0 keeps regions minimal so nearby-but-separate edits stay
-        // mergeable instead of fusing into one conflicting hunk.
-        const diffArgs = (fromRevision: string, toRevision: string, pathspecs: string[]) => [
-          "diff",
-          "-U0",
-          "--no-color",
-          "--no-ext-diff",
-          "--no-textconv",
-          fromRevision,
-          toRevision,
-          ...pathspecs,
-        ];
-
-        // The merged result is written back as UTF-8 text; refuse anything
-        // that does not round-trip so untouched bytes can never be mangled.
         const absolutePath = path.join(toplevel, input.path);
         let contentBytes: Uint8Array | null;
         if (input.startFrom === undefined) {
@@ -2798,126 +2775,19 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         if (contentBytes === null) {
           return false;
         }
-        let content: string;
-        try {
-          content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(contentBytes);
-        } catch {
-          return false;
-        }
-        // Preserve Windows CRLF line endings when Git's blobs are LF
-        // (`core.autocrlf=true` / `.gitattributes text=auto`) without mangling
-        // repos where CRLF is stored verbatim in Git (`core.autocrlf=false`).
-        const diskIsPureCrlf = content.includes("\r\n") && !/(?:^|[^\r])\n/u.test(content);
-        const endsWithNewline = content.endsWith("\n");
-
-        let currentLines = content.split("\n");
-        if (endsWithNewline) {
-          currentLines.pop();
-        }
-        let normalizedCrlfToLf = false;
-        let appliedStepCount = 0;
-
-        for (const step of input.steps) {
-          const inversePatch = yield* execute({
-            operation,
-            cwd: toplevel,
-            args: diffArgs(step.fromCommit, step.toCommit, ["--", literalPathspec(input.path)]),
-            maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
-          });
-          if (inversePatch.stdoutTruncated) {
-            return false;
-          }
-          const editRegions = parseUnifiedDiffRegions(inversePatch.stdout);
-          if (editRegions === null) {
-            return false;
-          }
-          if (editRegions.length === 0) {
-            // The snapshots are identical for this path; nothing to undo.
-            continue;
-          }
-
-          if (diskIsPureCrlf && !normalizedCrlfToLf) {
-            const blobUsesCrlf = editRegions.some(
-              (region) =>
-                region.baseLines.some((line) => line.endsWith("\r")) ||
-                region.newLines.some((line) => line.endsWith("\r")),
-            );
-            if (!blobUsesCrlf) {
-              currentLines = currentLines.map((line) =>
-                line.endsWith("\r") ? line.slice(0, -1) : line,
-              );
-              normalizedCrlfToLf = true;
-            }
-          }
-
-          // Drift is diffed blob-to-blob: comparing the snapshot commit
-          // against the worktree would consult the index and misreport files
-          // that are not tracked there (e.g. created by an agent and never
-          // staged) as deleted.
-          const baseBlobResult = yield* execute({
-            operation,
-            cwd: toplevel,
-            args: ["rev-parse", "--verify", "--quiet", `${step.fromCommit}:${input.path}`],
-            allowNonZeroExit: true,
-          });
-          const baseBlobOid = baseBlobResult.exitCode === 0 ? baseBlobResult.stdout.trim() : "";
-          if (baseBlobOid.length === 0) {
-            return false;
-          }
-          const evolvingContent =
-            currentLines.length === 0
-              ? ""
-              : currentLines.join("\n") + (endsWithNewline ? "\n" : "");
-          const currentBlobResult = yield* execute({
-            operation,
-            cwd: toplevel,
-            args: ["hash-object", "-w", "--stdin"],
-            stdin: evolvingContent,
-          });
-          const currentBlobOid = currentBlobResult.stdout.trim();
-          if (currentBlobOid.length === 0) {
-            return false;
-          }
-
-          let driftRegions: ReturnType<typeof parseUnifiedDiffRegions> = [];
-          if (currentBlobOid !== baseBlobOid) {
-            const driftPatch = yield* execute({
-              operation,
-              cwd: toplevel,
-              args: diffArgs(baseBlobOid, currentBlobOid, []),
-              maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
-            });
-            if (driftPatch.stdoutTruncated) {
-              return false;
-            }
-            driftRegions = parseUnifiedDiffRegions(driftPatch.stdout);
-          }
-          if (driftRegions === null) {
-            return false;
-          }
-
-          const mergedLines = mergeRegionEditsIntoCurrent({
-            editRegions,
-            driftRegions,
-            currentLines,
-          });
-          if (mergedLines === null) {
-            return false;
-          }
-          currentLines = mergedLines;
-          appliedStepCount += 1;
-        }
-
-        if (appliedStepCount === 0) {
+        const nextContent = yield* undoFileEdits({
+          content: contentBytes,
+          path: input.path,
+          steps: input.steps,
+          git: (args, options) => execute({ operation, cwd: toplevel, args, ...options }),
+        });
+        if (nextContent === null) {
           return false;
         }
         if (input.dryRun === true) {
           return true;
         }
 
-        const eol = normalizedCrlfToLf ? "\r\n" : "\n";
-        const nextContent =
-          currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
         const mode = yield* fileSystem.stat(absolutePath).pipe(
           Effect.map((info) => info.mode & 0o777),
           Effect.orElseSucceed(() => undefined),
