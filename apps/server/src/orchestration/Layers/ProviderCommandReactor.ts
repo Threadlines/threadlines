@@ -230,7 +230,12 @@ import {
   triggerHere,
   workStoppedByShutdown,
 } from "../continueTurns.ts";
-import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
+import {
+  picksFastMode,
+  roomAgentName,
+  sentAgentModel,
+  turnFastModeOff,
+} from "../messageAgentModels.ts";
 import {
   attemptedLogins,
   awaitingUsageProbe,
@@ -7094,6 +7099,17 @@ const make = Effect.gen(function* () {
         participantId: event.payload.participantId,
         thread,
       });
+    const pick = event.payload.modelSelection;
+    const fastModeOff = pick !== undefined && !picksFastMode(pick);
+    // A later turn without a pick of its own runs on the last one sent, with Fast Mode off now.
+    // Saving that for the chat cleared it here, and the running turn's model or effort can differ
+    // from the saved ones. An added agent's saved options always count, so its entry stays cleared.
+    const lastSent =
+      threadModelSelections.get(steerSessionKey) ??
+      (steeredAgentId === null ? thread.sentModels?.[roomAgentKey(null)] : undefined);
+    if (fastModeOff && lastSent !== undefined) {
+      threadModelSelections.set(steerSessionKey, turnFastModeOff(lastSent) ?? lastSent);
+    }
     const delivered = yield* providerService
       .steerTurn({
         threadId: steerSessionKey,
@@ -7110,12 +7126,7 @@ const make = Effect.gen(function* () {
         ...withAgentTexts([authoredText(thread, followUpMessage, event.payload.text)]),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
-        ...(event.payload.modelSelection !== undefined &&
-        !event.payload.modelSelection.options?.some(
-          ({ id, value }) => id === "fastMode" && value === true,
-        )
-          ? { fastModeOff: true as const }
-          : {}),
+        ...(fastModeOff ? { fastModeOff: true as const } : {}),
         ...(steerSuggestsNextMessage
           ? {
               suggestNextMessage: true,

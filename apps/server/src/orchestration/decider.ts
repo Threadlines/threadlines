@@ -65,7 +65,9 @@ import {
   currentAgentModel,
   automaticSwitchSource,
   messageAgentModels,
+  picksFastMode,
   sentAgentModel,
+  turnFastModeOff,
 } from "./messageAgentModels.ts";
 
 import { isStaleAgentPagePublication, threadHasTurn } from "@threadlines/shared/agentPages";
@@ -1443,6 +1445,51 @@ function closeMessageQuestions(
 }
 
 /**
+ * A steer the user sent with Fast Mode off turns it off in the running turn, so the chat keeps it
+ * off too. A turn the user doesn't start, like another agent's report, would bring it back and
+ * spend usage credits. The rest of the pick waits for a normal send.
+ */
+function keepFastModeOff(
+  thread: OrchestrationThread,
+  participantId: ThreadParticipantId | null,
+  steeredWith: ModelSelection | undefined,
+  base: () => ReturnType<typeof withEventBase>,
+  createdAt: string,
+): PlannedOrchestrationEvent[] {
+  if (steeredWith === undefined || picksFastMode(steeredWith)) return [];
+  const threadId = thread.id;
+  const agentKey = roomAgentKey(participantId);
+  const saved = turnFastModeOff(currentAgentModel(thread, participantId));
+  const sent = turnFastModeOff(thread.sentModels?.[agentKey]);
+  return [
+    ...(saved === undefined
+      ? []
+      : [
+          participantId === null
+            ? {
+                ...base(),
+                type: "thread.meta-updated" as const,
+                payload: { threadId, modelSelection: saved, updatedAt: createdAt },
+              }
+            : {
+                ...base(),
+                type: "thread.participant-updated" as const,
+                payload: { threadId, participantId, modelSelection: saved, updatedAt: createdAt },
+              },
+        ]),
+    ...(sent === undefined
+      ? []
+      : [
+          {
+            ...base(),
+            type: "thread.sent-model-recorded" as const,
+            payload: { threadId, agentKey, modelSelection: sent, createdAt },
+          },
+        ]),
+  ];
+}
+
+/**
  * A message for the agent at work: steers into its turn when it can, else waits
  * in the queue for its agent, like a message the user typed while it worked.
  */
@@ -1553,6 +1600,13 @@ function decideFollowUpSubmit(
           keepsPassBlock: !personWrote(command),
         }),
         ...closedQuestions,
+        ...keepFastModeOff(
+          targetThread,
+          addressedAgentId,
+          command.modelSelection,
+          steerBase,
+          command.createdAt,
+        ),
       ],
       {
         ...steerBase(),
@@ -1996,6 +2050,10 @@ function undoHandoff(
   ];
 }
 
+/** The pick the chat has once `move` ends. An account picked since the move, as for a goal, stays. */
+const pickAfterMove = (thread: OrchestrationThread, move: UnsentHandoff): ModelSelection =>
+  thread.modelSelection.instanceId === move.backup.instanceId ? move.leaves : thread.modelSelection;
+
 /** Ends a move the backup hasn't taken, for work that can't go on with it. */
 function endUntakenMove(
   thread: OrchestrationThread,
@@ -2005,11 +2063,7 @@ function endUntakenMove(
 ): PlannedOrchestrationEvent[] {
   const move = standingHandoff(thread);
   if (!move) return [];
-  // An account picked since the move, as for a goal, stays.
-  const pick =
-    thread.modelSelection.instanceId === move.backup.instanceId
-      ? move.leaves
-      : thread.modelSelection;
+  const pick = pickAfterMove(thread, move);
   return returnToPick(thread, pick, move.backup, base, createdAt, sending);
 }
 
@@ -5272,12 +5326,30 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.modelSelection.instanceId !== targetThread.modelSelection.instanceId
           ? command.modelSelection
           : undefined;
+      const untakenMove = standingHandoff(targetThread);
+      // A turn elsewhere, or a scheduled run on its task's own account, leaves the backup for good.
+      const endedMove =
+        command.scheduledTaskId !== undefined ||
+        messageModel.instanceId !== untakenMove?.backup.instanceId
+          ? untakenMove
+          : undefined;
+      // The user's message waited for this turn with Fast Mode off: see keepFastModeOff.
+      const leavesFastMode =
+        participantId === null &&
+        drained !== undefined &&
+        isUserQueuedFollowUp(drained) &&
+        command.modelSelection !== undefined &&
+        !picksFastMode(command.modelSelection);
       // While this message waited behind a move to a backup, its pick was not saved, or was undone.
       const savedModelSelection =
         routedModelSelection ??
         (participantId === null && leftForBackup(targetThread, drained?.overtakes)
           ? command.modelSelection
-          : undefined);
+          : leavesFastMode
+            ? turnFastModeOff(
+                endedMove ? pickAfterMove(targetThread, endedMove) : targetThread.modelSelection,
+              )
+            : undefined);
       const titleSeedEvent: Omit<OrchestrationEvent, "sequence"> | null =
         nextTitle !== undefined || savedModelSelection !== undefined
           ? {
@@ -5606,9 +5678,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               childEventBase(command, command.createdAt),
               command.createdAt,
             )),
-        // A turn elsewhere, or a scheduled run on its task's own account, leaves the backup for good.
-        ...(command.scheduledTaskId !== undefined ||
-        messageModel.instanceId !== standingHandoff(targetThread)?.backup.instanceId
+        ...(endedMove !== undefined
           ? endUntakenMove(targetThread, turnBase, command.createdAt, command.message.messageId)
           : []),
         ...redirectWaiting(
@@ -6210,6 +6280,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               createdAt: command.createdAt,
             },
           },
+          ...keepFastModeOff(
+            targetThread,
+            queued.participantId ?? null,
+            picked,
+            sendBase,
+            command.createdAt,
+          ),
           {
             ...sendBase(),
             type: "thread.follow-up-submitted",
@@ -6413,6 +6490,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         const picked = yield* waitingPick(targetThread, queued);
         return [
           unqueuedEvent,
+          ...keepFastModeOff(
+            targetThread,
+            queued.participantId ?? null,
+            picked,
+            sendBase,
+            command.createdAt,
+          ),
           {
             ...sendBase(),
             type: "thread.follow-up-submitted",
