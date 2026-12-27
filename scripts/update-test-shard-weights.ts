@@ -6,6 +6,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+// @ts-expect-error The CI precheck also runs directly under Node without dependencies.
+import { unchangedTestApps } from "./ci-precheck.mjs";
+
 /**
  * Rewrites a sharded suite's weights (see scripts/lib/test-shards.ts) from the
  * per-file timings its CI shards uploaded. Reads the newest three green CI runs
@@ -99,6 +102,20 @@ const getRemoteTreeSha = (sha: string): string | null => {
     return null;
   }
 };
+
+async function matchesSuite(mergeSha: string, landedTree: string): Promise<boolean> {
+  const testedTree = getRemoteTreeSha(mergeSha);
+  if (!testedTree) return false;
+  if (testedTree === landedTree) return true;
+  try {
+    const api = { get: (path: string) => JSON.parse(gh(["api", path])) as unknown };
+    const apps: string[] = await unchangedTestApps(api, ":owner/:repo", testedTree, landedTree);
+    return apps.includes(suiteName === "browser" ? "web" : "server");
+  } catch {
+    // If GitHub cannot verify the checkout, try the next sample.
+    return false;
+  }
+}
 
 const listRuns = (extraArgs: ReadonlyArray<string>, limit = CANDIDATE_RUNS_PER_EVENT) =>
   JSON.parse(
@@ -211,10 +228,8 @@ try {
         if (timings) break;
       }
       if (!timings) {
-        // When merge_group reused a pull_request verdict (and push skipped),
-        // look up the merged PR for this landed main commit and verify the PR
-        // run's refs/pull/<N>/merge tree matches the landed main commit tree so
-        // unrelated open PRs or release-branch PRs sharing head SHA are ignored.
+        // The queue can reuse all checks or just this suite. Read the merged
+        // PR's timings only if its tested merge had the same suite inputs.
         const landedTreeSha = getLocalTreeSha(commit.sampleKey);
         const commitPulls = JSON.parse(
           gh(["api", `repos/:owner/:repo/commits/${commit.sampleKey}/pulls`]),
@@ -234,14 +249,13 @@ try {
             ]),
           ) as { readonly workflow_runs?: ReadonlyArray<WorkflowRunApiItem> };
           const expectedRef = `refs/pull/${pr.number}/merge`;
-          const matchingRuns = (payload.workflow_runs ?? [])
-            .filter((run) => {
-              const mergeSha = run.referenced_workflows?.find((w) => w.ref === expectedRef)?.sha;
-              if (!mergeSha || !landedTreeSha) return false;
-              return getRemoteTreeSha(mergeSha) === landedTreeSha;
-            })
-            .toSorted((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-          for (const run of matchingRuns) {
+          const newestFirst = (payload.workflow_runs ?? []).toSorted(
+            (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+          );
+          for (const run of newestFirst) {
+            const mergeSha = run.referenced_workflows?.find((w) => w.ref === expectedRef)?.sha;
+            if (!mergeSha || !landedTreeSha || !(await matchesSuite(mergeSha, landedTreeSha)))
+              continue;
             timings = tryReadTimingsFromRun(downloadDir, String(run.id), false);
             if (timings) break;
           }

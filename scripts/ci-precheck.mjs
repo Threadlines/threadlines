@@ -194,6 +194,56 @@ async function areFilesIdenticalAtRefs({ api, repository, paths, baseRef, headRe
   return checks.every(Boolean);
 }
 
+export const TEST_APPS = ["web", "server", "desktop"];
+
+// Compare complete, non-recursive Git trees. A changed file, mode, name or
+// entry count at this level rules out reuse. Descend only into allowed trees.
+async function changedDirectories(api, repository, [before, after], allowed) {
+  const read = async (sha) => {
+    const result = await api.get(`repos/${repository}/git/trees/${sha}`);
+    if (
+      result?.sha !== sha ||
+      result.truncated !== false ||
+      !Array.isArray(result.tree) ||
+      result.tree.some(
+        (entry) => !entry?.path || !entry.type || !entry.mode || !HEX_SHA_RE.test(entry.sha),
+      ) ||
+      new Set(result.tree.map((entry) => entry.path)).size !== result.tree.length
+    ) {
+      throw new Error(`Incomplete Git tree ${sha}`);
+    }
+    return result.tree;
+  };
+  const [left, right] = await Promise.all([read(before), read(after)]);
+  if (left.length !== right.length) return null;
+
+  const changes = new Map();
+  for (const [i, a] of left.entries()) {
+    const b = right[i];
+    if (a.path !== b.path || a.mode !== b.mode || a.type !== b.type) return null;
+    if (a.sha === b.sha) continue;
+    if (a.type !== "tree" || a.mode !== "040000" || !allowed.includes(a.path)) {
+      return null;
+    }
+    changes.set(a.path, [a.sha, b.sha]);
+  }
+  return changes.size > 0 ? changes : null;
+}
+
+// The app test checkouts in ci.yml omit the other two apps' src directories.
+// Compare the actual merge trees, including shared code, manifests and CI.
+// A merge-base diff or a capped list of changed files cannot prove equality.
+export async function unchangedTestApps(api, repository, testedTree, queuedTree) {
+  const root = await changedDirectories(api, repository, [testedTree, queuedTree], ["apps"]);
+  if (!root) return [];
+  const apps = await changedDirectories(api, repository, root.get("apps"), TEST_APPS);
+  if (!apps || apps.size === TEST_APPS.length) return [];
+  for (const trees of apps.values()) {
+    if (!(await changedDirectories(api, repository, trees, ["src"]))) return [];
+  }
+  return TEST_APPS.filter((app) => !apps.has(app));
+}
+
 async function evaluatePush({
   api,
   repository,
@@ -405,9 +455,8 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 2. Read the queued commit's tree. Step 7 requires the PR run to have tested
-  //    exactly this tree. The PR branch itself may be behind main: pull_request
-  //    CI tests the branch merged into main, not the branch alone.
+  // 2. Compare with the PR's tested merge tree. The branch alone may lack
+  //    changes that were already on main when the PR ran.
   const queuedCommit = await api.get(
     `repos/${repository}/git/commits/${encodeURIComponent(githubSha)}`,
   );
@@ -480,10 +529,8 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 7. Verify GitHub-authenticated provenance of the PR run's merge commit:
-  //    referenced_workflows binds the run to refs/pull/<N>/merge at an exact
-  //    commit SHA, and GitHub's commit API proves its parents are
-  //    (mergeGroupBaseSha, prHeadSha) and its git tree equals queuedTree.
+  // 7. Bind the PR run to its GitHub-provided refs/pull/<N>/merge commit.
+  //    Only an exact match of both parents and the tree can reuse all jobs.
   const testedMergeSha = extractVerifiedPrMergeSha(newestRun, repository, prNumber);
   if (!testedMergeSha) {
     return failOpen(
@@ -495,15 +542,35 @@ async function evaluateMergeGroup({
   );
   const testedMergeTree = testedMergeCommit?.tree?.sha;
   const testedParents = Array.isArray(testedMergeCommit?.parents) ? testedMergeCommit.parents : [];
-  const mergeMatches =
-    testedMergeTree === queuedTree &&
-    testedParents.length === 2 &&
-    testedParents[0]?.sha === mergeGroupBaseSha &&
-    testedParents[1]?.sha === prHeadSha;
-  if (!mergeMatches) {
+  const testedBase = testedParents[0]?.sha;
+  if (
+    testedParents.length !== 2 ||
+    !HEX_SHA_RE.test(testedBase) ||
+    !HEX_SHA_RE.test(testedMergeTree) ||
+    testedParents[1]?.sha !== prHeadSha
+  ) {
     return failOpen(
-      `PR #${prNumber} run ${newestRun.id} merge commit ${testedMergeSha} does not match base ${mergeGroupBaseSha}, head ${prHeadSha}, and tree ${queuedTree}; running full CI.`,
+      `PR #${prNumber} run ${newestRun.id} has an invalid merge commit. Running full CI.`,
     );
+  }
+  const mergeMatches = testedBase === mergeGroupBaseSha && testedMergeTree === queuedTree;
+  let reusedApps = [];
+  if (!mergeMatches) {
+    if (testedBase !== mergeGroupBaseSha && testedMergeTree !== queuedTree) {
+      reusedApps = await unchangedTestApps(api, repository, testedMergeTree, queuedTree);
+    }
+    if (reusedApps.length === 0) {
+      return failOpen(
+        `PR #${prNumber} run ${newestRun.id} merge commit ${testedMergeSha} does not match base ${mergeGroupBaseSha}, head ${prHeadSha}, and tree ${queuedTree}; running full CI.`,
+      );
+    }
+    // Only accept advancement of main. Use compare for ancestry alone.
+    const comparison = await api.get(
+      `repos/${repository}/compare/${testedBase}...${mergeGroupBaseSha}?per_page=1`,
+    );
+    if (comparison.status !== "ahead" || comparison.merge_base_commit?.sha !== testedBase) {
+      return failOpen(`PR #${prNumber} tested a different base history. Running full CI.`);
+    }
   }
 
   // 8. Verify every required check job completed with conclusion=success in the latest attempt.
@@ -517,12 +584,19 @@ async function evaluateMergeGroup({
     );
   }
 
+  const reusedRunUrl = sanitizeRunUrl(newestRun.html_url, repository);
+  if (!reusedRunUrl) {
+    return failOpen(`PR #${prNumber} run ${newestRun.id} has no valid run URL. Running full CI.`);
+  }
   return {
     skipPushCi: false,
-    reusePrVerdict: true,
+    reusePrVerdict: mergeMatches,
+    reusedApps,
     warmCache: false,
-    reusedRunUrl: sanitizeRunUrl(newestRun.html_url, repository),
-    reason: `Reusing passing pull_request run ${newestRun.id} for PR #${prNumber} (verified merge ${testedMergeSha}, tree ${queuedTree} on base ${mergeGroupBaseSha}).`,
+    reusedRunUrl,
+    reason: mergeMatches
+      ? `Reusing passing pull_request run ${newestRun.id} for PR #${prNumber} (verified merge ${testedMergeSha}, tree ${queuedTree} on base ${mergeGroupBaseSha}).`
+      : `Reusing only ${reusedApps.join(", ")} tests from PR #${prNumber} run ${newestRun.id}. Merge ${testedMergeSha} and queue ${githubSha} have identical inputs for these tests.`,
   };
 }
 
@@ -606,6 +680,9 @@ function writeOutputs(result) {
   const lines = [
     `skip_push_ci=${result.skipPushCi ? "true" : "false"}`,
     `reuse_pr_verdict=${result.reusePrVerdict ? "true" : "false"}`,
+    ...TEST_APPS.map(
+      (app) => `reuse_${app}_tests=${result.reusedApps?.includes(app) ? "true" : "false"}`,
+    ),
     `warm_cache=${result.warmCache ? "true" : "false"}`,
     `warm_windows_native_cache=${result.warmWindowsNativeCache ? "true" : "false"}`,
     `warm_web_caches=${result.warmWebCaches ? "true" : "false"}`,
