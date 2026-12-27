@@ -10,7 +10,9 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  type ModelSelection,
   type OrchestrationCommand,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationReadModel,
   type OrchestrationThreadActivity,
   EMPTY_AGENT_REQUEST_STATE,
@@ -225,6 +227,133 @@ describe("decider follow-up flows", () => {
         }),
       ),
     ).rejects.toThrow(/not queued/);
+  });
+
+  describe("a message sent with Fast Mode off in a chat that has it on", () => {
+    const [base] = readModelAfterProviderDelivery.threads;
+    const threadId = ThreadId.make("thread-follow-up");
+    const reviewerId = ThreadParticipantId.make("agent-reviewer");
+    const turnId = TurnId.make("turn-running");
+    const createdAt = "2026-01-01T00:00:05.000Z";
+    const messageId = MessageId.make("message-fast");
+    const pick = (fastMode: boolean, effort = "high"): ModelSelection => ({
+      instanceId: ProviderInstanceId.make("claude"),
+      model: "claude-opus",
+      options: [
+        { id: "effort", value: effort },
+        { id: "fastMode", value: fastMode },
+      ],
+    });
+    const chat = (
+      patch: Partial<NonNullable<typeof base>>,
+      agent: ThreadParticipantId | null = null,
+    ): OrchestrationReadModel => ({
+      ...readModelAfterProviderDelivery,
+      threads: [
+        {
+          ...base!,
+          modelSelection: pick(true),
+          sentModels: { [agent ?? "primary"]: pick(true) },
+          session: {
+            ...base!.session!,
+            status: "running",
+            activeTurnId: turnId,
+            participantId: agent,
+          },
+          ...patch,
+        },
+      ],
+    });
+    const queued = (patch: Partial<OrchestrationQueuedFollowUp> = {}) => ({
+      messageId,
+      text: "keep going",
+      attachments: [],
+      composer: "typed" as const,
+      modelSelection: pick(false, "low"),
+      runtimeMode: "approval-required" as const,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt,
+      ...patch,
+    });
+    const steer = (modelSelection?: ModelSelection): OrchestrationCommand => ({
+      type: "thread.follow-up.submit",
+      commandId: CommandId.make("cmd-fast-steer"),
+      threadId,
+      turnId,
+      message: { messageId, role: "user", text: "keep going", attachments: [] },
+      composer: "typed",
+      ...(modelSelection ? { modelSelection } : {}),
+      createdAt,
+    });
+    const fromQueue = (type: "thread.follow-up.send-now" | "thread.follow-up.send-queued") =>
+      ({
+        type,
+        commandId: CommandId.make("cmd-fast-queued"),
+        threadId,
+        messageId,
+        createdAt,
+      }) satisfies OrchestrationCommand;
+    /** The settings the command saves: the chat's, a room agent's, and what its work runs with. */
+    const saves = async (command: OrchestrationCommand, readModel: OrchestrationReadModel) => {
+      const decided = await Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
+      return (Array.isArray(decided) ? decided : [decided]).flatMap((event) =>
+        event.type === "thread.meta-updated" ||
+        event.type === "thread.participant-updated" ||
+        event.type === "thread.sent-model-recorded"
+          ? [[event.type, (event.payload as { modelSelection?: unknown }).modelSelection]]
+          : [],
+      );
+    };
+    const idle = { session: { ...base!.session!, status: "ready" as const, activeTurnId: null } };
+
+    // Another agent's report runs on what the chat saved, so Fast Mode would come back
+    // and spend usage credits. Only Fast Mode changes: the rest waits for a normal send.
+    it("saves it off for the turns that come after a steer", async () => {
+      const both = [
+        ["thread.meta-updated", pick(false)],
+        ["thread.sent-model-recorded", pick(false)],
+      ];
+      expect(await saves(steer(pick(false, "low")), chat({}))).toEqual(both);
+      expect(
+        await saves(fromQueue("thread.follow-up.send-now"), chat({ queuedFollowUps: [queued()] })),
+      ).toEqual(both);
+      const reviewer = {
+        id: reviewerId,
+        handle: "reviewer",
+        modelSelection: pick(true),
+        joinedAt: now,
+        leftAt: null,
+      };
+      expect(
+        await saves(steer(pick(false)), chat({ participants: [reviewer] }, reviewerId)),
+      ).toEqual([
+        ["thread.participant-updated", pick(false)],
+        ["thread.sent-model-recorded", pick(false)],
+      ]);
+    });
+
+    it("saves it off when the message waited for a turn of its own", async () => {
+      expect(
+        await saves(
+          fromQueue("thread.follow-up.send-queued"),
+          chat({ ...idle, queuedFollowUps: [queued()] }),
+        ),
+      ).toEqual([["thread.meta-updated", pick(false)]]);
+    });
+
+    it("leaves the setting alone when the user didn't turn it off", async () => {
+      expect(await saves(steer(pick(true)), chat({}))).toEqual([]);
+      // Command output, for one, goes in without a pick.
+      expect(await saves(steer(), chat({}))).toEqual([]);
+      // A scheduled task runs on its own model, not the chat's.
+      const scheduled = queued({ scheduledTaskId: ScheduledTaskId.make("task-fast") });
+      expect(
+        await saves(
+          fromQueue("thread.follow-up.send-queued"),
+          chat({ ...idle, queuedFollowUps: [scheduled] }),
+        ),
+      ).toEqual([]);
+    });
   });
 
   describe("thread.follow-up.send-now", () => {

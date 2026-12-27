@@ -3684,6 +3684,46 @@ describe("decider continue at reset", () => {
         expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, opencode]);
       });
 
+      it.each([
+        { fast: "the account it left", left: true, onBackup: false },
+        { fast: "the backup", left: false, onBackup: true },
+      ])(
+        "gives the chat back its account without Fast Mode, when $fast had it on",
+        async ({ left, onBackup }) => {
+          const withFast = (selection: ModelSelection, value: boolean) => ({
+            ...selection,
+            options: [{ id: "fastMode", value }],
+          });
+          const failed = started(await sendMoves(), refusedStart, {
+            modelSelection: withFast(backup, onBackup),
+            queuedFollowUps: [waiting("own-pick", withFast(opencode, false))],
+          });
+          const thread = failed.threads[0]!;
+          const chat = makeReadModel({
+            ...thread,
+            messages: thread.messages.map((message) => {
+              const primaryStamp = message.agentModels?.primary;
+              return primaryStamp?.automaticSwitchFromModel === undefined
+                ? message
+                : {
+                    ...message,
+                    agentModels: {
+                      primary: {
+                        ...primaryStamp,
+                        automaticSwitchFromModel: withFast(original, left),
+                      },
+                    },
+                  };
+            }),
+          });
+          const sendNow = { ...sendOvertaking, messageId: MessageId.make("own-pick") };
+
+          const { readModel } = await run(chat, sendNow, withBackup());
+
+          expect(readModel.threads[0]?.modelSelection).toEqual(withFast(original, false));
+        },
+      );
+
       it("sends a message that waited for the backup only once when it goes elsewhere", async () => {
         const moved = await sendMoves({ queuedFollowUps: [waiting("next", original)] });
         // A goal ran on a third account, so the message goes back to its own pick.

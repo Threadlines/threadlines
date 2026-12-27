@@ -13244,6 +13244,100 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it.each([
+    { saved: "on", fast: true },
+    { saved: "off", fast: false },
+  ])(
+    "keeps Fast Mode off after a steer turned it off, in a chat saved with it $saved",
+    async ({ fast }) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-fast");
+      const pick = (fastMode: boolean, effort: string): ModelSelection => ({
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+        options: [
+          { id: "effort", value: effort },
+          { id: "fastMode", value: fastMode },
+        ],
+      });
+      const start = (id: string, createdAt: string, modelSelection?: ModelSelection) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(`cmd-${id}`),
+            threadId,
+            message: { messageId: asMessageId(id), role: "user", text: id, attachments: [] },
+            ...(modelSelection ? { modelSelection } : {}),
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt,
+          }),
+        );
+      const session = (status: "running" | "ready", updatedAt: string) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-fast-session-${status}`),
+            threadId,
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: status === "running" ? turnId : null,
+              lastError: null,
+              updatedAt,
+            },
+            createdAt: updatedAt,
+          }),
+        );
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("cmd-fast-saved"),
+          threadId,
+          modelSelection: pick(fast, "high"),
+        }),
+      );
+      // A message that waited in the queue runs on its own pick, which the chat doesn't save.
+      await start("fast-turn", "2026-01-01T00:00:01.000Z", pick(true, "low"));
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await session("running", "2026-01-01T00:00:02.000Z");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-fast-steer"),
+          threadId,
+          turnId,
+          message: {
+            messageId: asMessageId("fast-steer"),
+            role: "user",
+            text: "go on",
+            attachments: [],
+          },
+          modelSelection: pick(false, "medium"),
+          createdAt: "2026-01-01T00:00:03.000Z",
+        }),
+      );
+      await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+      await harness.drain();
+      await session("ready", "2026-01-01T00:00:04.000Z");
+
+      // Not the user's message, so it brings no pick of its own.
+      await start("later-turn", "2026-01-01T00:00:05.000Z");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: pick(false, "low"),
+      });
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.modelSelection).toEqual(pick(false, "high"));
+      expect(thread?.sentModels?.primary).toEqual(pick(false, "low"));
+    },
+  );
+
   it("steers a queued follow-up immediately on thread.follow-up.send-now and leaves others queued", async () => {
     const harness = await createHarness();
     const turnId = asTurnId("turn-send-now");
