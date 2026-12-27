@@ -13168,6 +13168,11 @@ describe("ProviderCommandReactor", () => {
       return thread?.latestTurn?.state === "completed" && thread.session?.activeTurnId === turnId;
     });
 
+    const steerPick = (fastMode: boolean): ModelSelection => ({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5-codex",
+      options: [{ id: "fastMode", value: fastMode }],
+    });
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.follow-up.submit",
@@ -13180,6 +13185,7 @@ describe("ProviderCommandReactor", () => {
           text: "adjust the running command",
           attachments: [],
         },
+        modelSelection: steerPick(false),
         createdAt: "2026-01-01T00:00:04.000Z",
       }),
     );
@@ -13191,10 +13197,32 @@ describe("ProviderCommandReactor", () => {
       expectedTurnId: turnId,
       messageId: asMessageId("user-message-follow-up"),
       input: "adjust the running command",
+      // Sent without Fast Mode, so a turn running on it leaves it.
+      fastModeOff: true,
     });
 
     // The reactor accepts the follow-up message only after steerTurn resolves.
     await waitFor(async () => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-follow-up-fast"),
+          threadId: ThreadId.make("thread-1"),
+          turnId,
+          message: {
+            messageId: asMessageId("user-message-follow-up-fast"),
+            role: "user",
+            text: "and keep it fast",
+            attachments: [],
+          },
+          modelSelection: steerPick(true),
+          createdAt: "2026-01-01T00:00:05.000Z",
+        }),
+      );
+      await waitFor(() => harness.steerTurn.mock.calls.length === 2);
+      expect(harness.steerTurn.mock.calls[1]?.[0]).not.toHaveProperty("fastModeOff");
+      await harness.drain();
+
       const readModel = await harness.readModel();
       const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
       return (
@@ -15394,10 +15422,15 @@ describe("ProviderCommandReactor", () => {
     ).toBe(false);
   });
 
-  it("sends a steer that missed its turn as the next turn", async () => {
+  it("sends a steer that missed its turn as the next turn, on what the message box showed", async () => {
     const harness = await createHarness();
     const turnId = asTurnId("turn-stale");
     const messageId = asMessageId("user-message-stale-follow-up");
+    const pick: ModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5-codex",
+      options: [{ id: "fastMode", value: false }],
+    };
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -15440,6 +15473,9 @@ describe("ProviderCommandReactor", () => {
           text: "continue after the stale turn",
           attachments: [],
         },
+        modelSelection: pick,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
         createdAt: "2026-01-01T00:00:02.000Z",
       }),
     );
@@ -15451,6 +15487,8 @@ describe("ProviderCommandReactor", () => {
       threadId: ThreadId.make("thread-1"),
       messageId,
       input: "continue after the stale turn",
+      modelSelection: pick,
+      interactionMode: "plan",
     });
 
     const readModel = await harness.readModel();
@@ -15459,6 +15497,7 @@ describe("ProviderCommandReactor", () => {
       role: "user",
       text: "continue after the stale turn",
     });
+    expect(thread?.runtimeMode).toBe("full-access");
     expect(thread?.queuedFollowUps ?? []).toEqual([]);
     expect(thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed")).toBe(
       false,

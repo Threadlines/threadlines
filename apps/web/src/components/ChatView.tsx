@@ -7319,14 +7319,12 @@ export default function ChatView(props: ChatViewProps) {
             delivery: followUpDelivery,
             composer,
             ...pastedFields,
-            // What a queued message runs with, like a normal send would.
-            ...(followUpDelivery === "queue"
-              ? {
-                  modelSelection: sendModelSelection,
-                  runtimeMode,
-                  interactionMode,
-                }
-              : {}),
+            // What a queued message runs with, like a normal send would. So does a
+            // steer that misses its turn; one that makes it turns Fast Mode off in
+            // the running reply when it is off here.
+            modelSelection: sendModelSelection,
+            runtimeMode,
+            interactionMode,
             ...(roomsActive ? { participantId: roomRecipientId } : {}),
             createdAt: messageCreatedAt,
           },

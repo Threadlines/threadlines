@@ -3038,7 +3038,13 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       expect(submitted().at(-1)).toMatchObject({ delivery: "queue" });
       expect(getClientSettings().followUpDelivery).toBe("steer");
       await sendWith("steer this one", "{Enter}");
-      expect(submitted().at(-1)).toMatchObject({ delivery: "steer" });
+      // With its options, so a steer can turn Fast Mode off in the running reply.
+      expect(submitted().at(-1)).toMatchObject({
+        delivery: "steer",
+        modelSelection: { model: expect.any(String) },
+        runtimeMode: expect.any(String),
+        interactionMode: expect.any(String),
+      });
 
       // The global default is "Send when done", and untouched threads follow it.
       updateSettings({ followUpDelivery: "queue" });
