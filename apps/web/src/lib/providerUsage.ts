@@ -233,6 +233,11 @@ export interface ProviderAccountUsagePresentation {
   readonly tokenUsage?: ProviderAccountTokenUsagePresentation;
   readonly windows: ReadonlyArray<ProviderAccountUsageWindowPresentation>;
   readonly reachedLimit: boolean;
+  /**
+   * The account is refused though its 5-hour, weekly and spending limits have room. They show as
+   * reached all the same, and no reset of theirs ends it.
+   */
+  readonly refusedWithRoom?: true;
 }
 
 type ProviderAccountUsagePresentationProvider = Pick<
@@ -1264,6 +1269,7 @@ export function deriveProviderAccountUsagePresentation(
       spendControlReachedLimit ||
       Boolean(spendControl?.reachedLimit) ||
       windows.some((window) => window.reachedLimit),
+    ...(useProviderLevelLimitFallback ? { refusedWithRoom: true as const } : {}),
   };
 }
 
@@ -1483,7 +1489,7 @@ export function modelOwnUsageLimit(
 
 /**
  * What a model's row says about usage. While the account is out for this model, that comes first,
- * whichever limit it is. Otherwise it is the model's own limit, when it has one.
+ * whichever limit it is. Otherwise it is the model's own limit, when that has room.
  */
 export function modelRowUsageLimit(
   provider: Pick<ServerProvider, "accountUsage" | "auth">,
@@ -1497,15 +1503,29 @@ export function modelRowUsageLimit(
   if (!usage || model.subProvider !== undefined) return ownLabel;
   // A full limit that doesn't stop the model has reset since, or is another account's.
   const room = own?.reachedLimit ? null : ownLabel;
-  if (!usageStillSpent(provider, model, nowMs)) return room;
+  // Claude's extra usage carries chats on past the plan's limits until it is spent too.
+  const isPaidFor =
+    provider.accountUsage?.source === "claude-oauth-usage" &&
+    usage.extraUsage !== undefined &&
+    !usage.extraUsage.reachedLimit;
+  if (isPaidFor || !usageStillSpent(provider, model, nowMs)) return room;
 
   const { applicableWindows } = composerUsageRings(usage, [model.name, model.slug]);
-  const spent = [...(usage.spendControl ? [usage.spendControl] : []), ...applicableWindows].filter(
+  // Of an account refused with room, only a scoped window tells whether it is spent itself.
+  const limits = usage.refusedWithRoom
+    ? applicableWindows.filter((window) => window.scope !== undefined)
+    : [...(usage.spendControl ? [usage.spendControl] : []), ...applicableWindows];
+  const spent = limits.filter(
     (limit) => limit.reachedLimit && (limit.resetsAtMs ?? Infinity) > nowMs,
   );
   if (spent.length === 0) {
-    // Codex can refuse with no windows at all. With room on every one, a separate pool is spent.
-    return usage.reachedLimit && usage.windows.length === 0 ? limitReachedLabel(null) : room;
+    // A refusal can name no limit, or a budget whose reset has passed. Otherwise only a separate
+    // pool is spent.
+    const isRefused =
+      usage.refusedWithRoom === true ||
+      usage.spendControl?.reachedLimit === true ||
+      provider.accountUsage?.ordinaryUsageAllowed === false;
+    return isRefused ? limitReachedLabel(null) : room;
   }
   // The model runs again once the last of them resets, so one with no known reset leaves it open.
   const resetsAtMs = Math.max(...spent.map((limit) => limit.resetsAtMs ?? Infinity));

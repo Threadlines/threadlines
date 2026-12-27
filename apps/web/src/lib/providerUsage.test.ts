@@ -1153,7 +1153,12 @@ describe("a model's own usage limit", () => {
       {
         auth = {},
         others = [],
-      }: { auth?: Partial<ServerProvider["auth"]>; others?: ReadonlyArray<Limit> } = {},
+        said = {},
+      }: {
+        auth?: Partial<ServerProvider["auth"]>;
+        others?: ReadonlyArray<Limit>;
+        said?: Partial<Pick<ServerProviderAccountUsage, "ordinaryUsageAllowed" | "source">>;
+      } = {},
     ) => {
       const provider = {
         driver: ProviderDriverKind.make("claudeAgent"),
@@ -1163,6 +1168,7 @@ describe("a model's own usage limit", () => {
           checkedAt: new Date(NOW).toISOString(),
           primaryLimitId: "plan",
           limits: [{ limitId: "plan", ...plan }, ...others],
+          ...said,
         },
       };
       const usage = deriveProviderAccountUsagePresentationForProvider(provider, NOW);
@@ -1226,6 +1232,48 @@ describe("a model's own usage limit", () => {
         },
         "Limit \u00b7 resets in 2h",
       ],
+      [
+        "the reset of a budget reported spent beside an older balance",
+        OPUS,
+        {
+          individualLimit: {
+            limit: "$10",
+            used: "$9.80",
+            remainingPercent: 2,
+            reached: true,
+            resetsAt: NOW + 7_200_000,
+          },
+        },
+        "Limit \u00b7 resets in 2h",
+      ],
+      [
+        "that spending is refused after the budget's last reset",
+        OPUS,
+        {
+          spendControlReached: true,
+          spendControlCheckedAt: new Date(NOW).toISOString(),
+          individualLimit: {
+            limit: "$10",
+            used: "$10",
+            remainingPercent: 0,
+            reached: true,
+            resetsAt: NOW - 60_000,
+            checkedAt: new Date(NOW - 600_000).toISOString(),
+          },
+        },
+        "Limit reached",
+      ],
+      [
+        "the reset of a spent month beside a week with room",
+        OPUS,
+        {
+          primary: session(42, 2),
+          secondary: window(99, 24),
+          scoped: [{ scopeLabel: "Monthly", ...window(100, 88, 43_200) }],
+          rateLimitReachedType: "monthly",
+        },
+        "Limit \u00b7 resets in 3d 16h",
+      ],
       ["a refusal that names no limit", OPUS, { rateLimitReachedType: "weekly" }, "Limit reached"],
       [
         "only a model's own limit for an agent that lists other providers' models",
@@ -1235,6 +1283,73 @@ describe("a model's own usage limit", () => {
       ],
     ])("says %s", (_, model, plan, text) => {
       expect(row(model, plan)?.text).toBe(text);
+    });
+
+    const refusal = { rateLimitReachedType: "workspace_member_usage_limit_reached" };
+    const budget = { limit: "$10", used: "$2", remainingPercent: 80, resetsAt: NOW + 7_200_000 };
+    it.each<
+      [string, Omit<Limit, "limitId">, Pick<ServerProviderAccountUsage, "ordinaryUsageAllowed">]
+    >([
+      ["its windows", { primary: session(12, 2), secondary: window(89, 24), ...refusal }, {}],
+      ["its budget", { individualLimit: budget, ...refusal }, {}],
+      [
+        "a budget without a cap",
+        { individualLimit: { ...budget, limit: "unlimited", unlimited: true }, ...refusal },
+        {},
+      ],
+      [
+        "its week, by Codex's word alone",
+        { secondary: window(60, 30) },
+        { ordinaryUsageAllowed: false },
+      ],
+    ])("names no reset for a refused account with room on %s", (_, plan, said) => {
+      const label = row(OPUS, plan, { said });
+      expect(label).toMatchObject({ text: "Limit reached", title: "Limit reached" });
+    });
+
+    it.each<[string, Model, Limit["extraUsage"], string | undefined]>([
+      [
+        "nothing while extra usage has room",
+        OPUS,
+        { limit: "$50", used: "$5", remainingPercent: 90 },
+        undefined,
+      ],
+      [
+        "nothing for a model whose own limit is spent too",
+        FABLE,
+        { limit: "$50", used: "$5", remainingPercent: 90 },
+        undefined,
+      ],
+      [
+        "nothing while extra usage has no cap",
+        OPUS,
+        { limit: "unlimited", used: "$5", remainingPercent: 100, unlimited: true },
+        undefined,
+      ],
+      [
+        "the limit once extra usage is spent",
+        OPUS,
+        { limit: "$50", used: "$50", remainingPercent: 0 },
+        "Limit \u00b7 resets in 1d 6h",
+      ],
+      [
+        "the limit once Claude refuses extra usage",
+        OPUS,
+        { limit: "$50", used: "$5", remainingPercent: 90, reached: true },
+        "Limit \u00b7 resets in 1d 6h",
+      ],
+    ])("says %s, with the plan's week used up", (_, model, extraUsage, text) => {
+      const plan = { secondary: window(100, 30), scoped: fable(100, 30), extraUsage };
+      expect(row(model, plan)?.text).toBe(text);
+    });
+
+    it("says that fx's budget is spent beside its spending of the month", () => {
+      const plan = {
+        rateLimitReachedType: "budget",
+        individualLimit: { limit: "$50", used: "$50", remainingPercent: 0, reached: true },
+        extraUsage: { limit: "unlimited", used: "$80", remainingPercent: 100, unlimited: true },
+      };
+      expect(row(OPUS, plan, { said: { source: "grok-billing" } })?.text).toBe("Limit reached");
     });
 
     it("lists on hover each limit that stops the model", () => {
