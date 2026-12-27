@@ -438,13 +438,14 @@ export function checkoutOwnerBusy(
  * about it ("... is busy"), or null. It moves only between its turns, and
  * only with nothing of its still running: a session with background work
  * left (a dev server, say) stays in the folder it is in until that ends, so
- * its next turn would read the message there, not where it was sent.
+ * its next turn would read the message there, not where it was sent. In a
+ * room that goes for each agent's session.
  */
 export function checkoutMoveRefusal(thread: OrchestrationThread): string | null {
   if (childHasLiveWork(thread)) {
     return "is busy, and a thread only moves to another checkout between its turns.";
   }
-  if ((thread.session?.pendingBackgroundTaskCount ?? 0) > 0) {
+  if (hasBackgroundWork(thread.session, "room")) {
     return "still has background work running where it is (a dev server, say), and it can't move while that runs. Stop it first.";
   }
   return null;

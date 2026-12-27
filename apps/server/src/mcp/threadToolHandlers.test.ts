@@ -917,16 +917,30 @@ describe("an existing checkout", () => {
         checkout: CHILD,
       });
       expect(again.outcome).toBe("refused");
+      // A dev server left on there is no reason to refuse it.
       const there = yield* makeTools({
-        others: [coder(), coder({ id: STRANGER, title: "Architect" })],
+        others: [
+          coder(),
+          coder({
+            id: STRANGER,
+            title: "Architect",
+            session: {
+              status: "ready",
+              activeTurnId: null,
+              pendingBackgroundTaskCount: 1,
+              awaitedBackgroundTaskCount: 0,
+            } as never,
+          }),
+        ],
         shareWorktrees: true,
         branches,
       });
-      yield* there.handlers.thread_send(mainCaller(), {
+      const stayed = yield* there.handlers.thread_send(mainCaller(), {
         threadId: STRANGER,
         message: "One more thing.",
         checkout: CHILD,
       });
+      expect(stayed.outcome).toBe("sent");
       expect(ofType(there.dispatched, "thread.child.send")[0]?.checkout).toBeUndefined();
 
       // A busy thread only moves between its turns.
