@@ -263,6 +263,10 @@ type RuntimeIngestionInput =
       holdId: number;
     }
   | {
+      source: "background-discard";
+      threadId: ThreadId;
+    }
+  | {
       source: "flush";
       threadId: ThreadId;
     }
@@ -3854,7 +3858,11 @@ const make = Effect.gen(function* () {
     if (
       input.next.pendingBackgroundTaskCount === stored.pendingBackgroundTaskCount &&
       input.next.awaitedBackgroundTaskCount === stored.awaitedBackgroundTaskCount &&
-      sameAwaitedBackgroundTasks(input.next.awaitedBackgroundTasks, stored.awaitedBackgroundTasks)
+      sameAwaitedBackgroundTasks(
+        input.next.awaitedBackgroundTasks,
+        stored.awaitedBackgroundTasks,
+      ) &&
+      sameAwaitedBackgroundTasks(input.next.leftRunningTasks, stored.leftRunningTasks)
     ) {
       return Effect.void;
     }
@@ -5126,6 +5134,9 @@ const make = Effect.gen(function* () {
             pendingBackgroundTaskCount: pendingTasks.size,
             awaitedBackgroundTaskCount: nextAwaitedTasks.length,
             awaitedBackgroundTasks: nextAwaitedTasks,
+            leftRunningTasks: [...pendingTasks.values()]
+              .filter((task) => task.awaited === false)
+              .map(toAwaitedBackgroundTask),
           },
           at: now,
         });
@@ -5168,6 +5179,7 @@ const make = Effect.gen(function* () {
               // with nothing describing them, the wait stays unspecific.
               awaitedBackgroundTaskCount: nextPendingCount,
               awaitedBackgroundTasks: [],
+              leftRunningTasks: [],
             },
             at: now,
           });
@@ -5907,6 +5919,8 @@ const make = Effect.gen(function* () {
         return settleHeldBackgroundTasks(input.threadId);
       case "background-settle":
         return settleHeldBackgroundTasks(input.threadId, input.holdId);
+      case "background-discard":
+        return Effect.sync(() => heldBackgroundTasks.delete(input.threadId)).pipe(Effect.asVoid);
       case "flush":
         return flushPendingStreamingAssistantMessages(input.threadId).pipe(Effect.asVoid);
       case "subagent-result-flush":
@@ -6025,6 +6039,12 @@ const make = Effect.gen(function* () {
           if (event.type === "thread.turn-interrupt-requested") {
             const { threadId } = event.payload;
             return worker.enqueue(threadId, { source: "background-stop", threadId });
+          }
+          // Archiving stops the agent and its commands. A hold settled after
+          // the thread is reopened would show those commands as running again.
+          if (event.type === "thread.archived") {
+            const { threadId } = event.payload;
+            return worker.enqueue(threadId, { source: "background-discard", threadId });
           }
           if (event.type !== "thread.turn-start-requested") {
             return Effect.void;

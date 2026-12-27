@@ -602,6 +602,39 @@ describe("child thread families in the inbox", () => {
     expect(onToggleFamily).toHaveBeenCalledWith(`${ENVIRONMENT_ID}:${THREAD_ID}`);
   });
 
+  it("marks a command a child's agent left running in the child's own row", async () => {
+    render(
+      <ThreadHoverCardProvider>
+        <ul>
+          <InboxChildRow
+            {...rowCallbacks}
+            place={ONLY_CHILD_PLACE}
+            thread={{
+              ...THREAD,
+              session: {
+                provider: ProviderDriverKind.make("claudeAgent"),
+                status: "ready",
+                orchestrationStatus: "ready",
+                pendingBackgroundTaskCount: 1,
+                awaitedBackgroundTaskCount: 0,
+                createdAt: "2026-09-01T09:00:00.000Z",
+                updatedAt: "2026-09-01T09:05:00.000Z",
+              },
+            }}
+            status={null}
+            isDone={false}
+            doneAt={null}
+            isActive={false}
+            jumpLabel={null}
+            canMarkDone={false}
+            reopenThread={() => undefined}
+          />
+        </ul>
+      </ThreadHoverCardProvider>,
+    );
+    await expect.element(page.getByRole("img", { name: "1 command still running" })).toBeVisible();
+  });
+
   it("names a wrapped parent in a live child's row, and gives child rows jump labels and reopen", async () => {
     const reopenThread = vi.fn();
     const child: SidebarThreadSummary = {
@@ -1201,6 +1234,42 @@ describe("InboxThreadRow background wait", () => {
     await expect.element(card).toMatchTextContent(/Waiting on 2\sagents and 1\scommand/);
     await expect.element(card).toMatchTextContent(/Watch CI run until completion/);
   });
+
+  it.each([
+    {
+      agentIs: "idle",
+      awaited: [],
+      says: /Idle, 1\scommand still running.*Start the dev server/,
+    },
+    {
+      agentIs: "waiting on another one",
+      awaited: [{ kind: "command" as const, description: "Run the tests" }],
+      says: /Waiting on 1\scommand.*Run the tests1 command still runningStart the dev server/,
+    },
+  ])(
+    "marks a command the agent left running while it is $agentIs, and names it on hover",
+    async ({ awaited, says }) => {
+      renderRow(null, [], {
+        ...waitingThread,
+        lastSeenAt: "2026-09-01T09:06:00.000Z",
+        session: {
+          ...waitingThread.session!,
+          pendingBackgroundTaskCount: awaited.length + 1,
+          awaitedBackgroundTaskCount: awaited.length,
+          awaitedBackgroundTasks: awaited,
+          leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
+        },
+      });
+
+      // A pulse would say the user's own terminal is busy.
+      const mark = page.getByRole("img", { name: "1 command still running" });
+      await expect.element(mark).toBeVisible();
+      expect(mark.element().querySelector(".animate-status-pulse")).toBeNull();
+
+      await page.getByTestId(`thread-title-${THREAD_ID}`).hover();
+      await expect.element(page.getByTestId("thread-hover-card")).toMatchTextContent(says);
+    },
+  );
 
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
   const wroteLongAgo = { ...THREAD, latestUserMessageAt: minutesAgo(3_000) };

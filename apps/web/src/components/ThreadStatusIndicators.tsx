@@ -24,6 +24,7 @@ import {
   type ThreadPullRequest,
 } from "./pull-requests/pullRequests.logic";
 import { resolveThreadStatusPill, type ThreadStatusPill } from "./Sidebar.logic";
+import { formatLeftRunningCommands, leftRunningCommands } from "../sessionShellLogic";
 import type { SidebarThreadSummary } from "../types";
 import { LiveNode } from "./ui/threadline";
 import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "./ui/tooltip";
@@ -39,7 +40,7 @@ export interface PrStatusIndicator {
 }
 
 export interface TerminalStatusIndicator {
-  label: "Terminal process running";
+  label: string;
   colorClass: string;
   pulse: boolean;
 }
@@ -66,16 +67,26 @@ export function prStatusIndicator(
   };
 }
 
-export function terminalStatusFromRunningIds(
-  runningTerminalIds: string[],
+/**
+ * A row's one terminal icon. It pulses for the user's own busy terminals and
+ * stays still for a command the agent left running, like a dev server.
+ */
+export function resolveTerminalStatus(
+  runningTerminalIds: ReadonlyArray<string>,
+  session: SidebarThreadSummary["session"],
 ): TerminalStatusIndicator | null {
-  if (runningTerminalIds.length === 0) {
+  const terminalBusy = runningTerminalIds.length > 0;
+  const leftRunningCount = leftRunningCommands(session).count;
+  if (!terminalBusy && leftRunningCount === 0) {
     return null;
   }
   return {
-    label: "Terminal process running",
+    label: [
+      ...(terminalBusy ? ["Terminal process running"] : []),
+      ...(leftRunningCount > 0 ? [formatLeftRunningCommands(leftRunningCount)] : []),
+    ].join(", "),
     colorClass: "text-teal-600 dark:text-teal-300/90",
-    pulse: true,
+    pulse: terminalBusy,
   };
 }
 
@@ -239,7 +250,7 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? remoteEnvSavedLabel ?? "Remote")
     : null;
-  const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds);
+  const terminalStatus = resolveTerminalStatus(runningTerminalIds, thread.session);
 
   if (!terminalStatus && !isRemoteThread) {
     return null;

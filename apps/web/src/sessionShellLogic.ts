@@ -233,6 +233,33 @@ export function formatAwaitedTasks(
 }
 
 /**
+ * The commands an agent left running on purpose, like a dev server. Nothing
+ * waits for them, so a thread with one can still be idle. `tasks` names them,
+ * and is empty when the server sent only the counts.
+ */
+export function leftRunningCommands(
+  session: Partial<
+    Pick<
+      ThreadSession,
+      "pendingBackgroundTaskCount" | "awaitedBackgroundTaskCount" | "leftRunningTasks"
+    >
+  > | null,
+): {
+  readonly count: number;
+  readonly tasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>;
+} {
+  const pending = session?.pendingBackgroundTaskCount ?? 0;
+  const count = Math.max(0, pending - (session?.awaitedBackgroundTaskCount ?? pending));
+  const tasks = session?.leftRunningTasks ?? [];
+  return { count, tasks: tasks.length === count ? tasks : [] };
+}
+
+/** "1 command still running" */
+export function formatLeftRunningCommands(count: number): string {
+  return `${formatTaskCount("command", count)} still running`;
+}
+
+/**
  * The one word a waiting thread's row spends on its wait. Agents name
  * themselves ("2 agents"), because a thread whose agents are still at work is
  * not idle; a workflow is a script of agents, so it is next, and a lone one

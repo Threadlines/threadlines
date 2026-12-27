@@ -355,6 +355,7 @@ function mapSession(session: OrchestrationSession): ThreadSession {
     ...(session.awaitedBackgroundTasks?.length
       ? { awaitedBackgroundTasks: session.awaitedBackgroundTasks }
       : {}),
+    ...(session.leftRunningTasks?.length ? { leftRunningTasks: session.leftRunningTasks } : {}),
     ...(session.startup?.phase === "launching"
       ? { launchingInstanceId: session.startup.providerInstanceId }
       : {}),
@@ -1403,7 +1404,8 @@ function threadSessionsEqual(
     left.continueAtReset?.at === right.continueAtReset?.at &&
     left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
     left.awaitedBackgroundTaskCount === right.awaitedBackgroundTaskCount &&
-    sameAwaitedBackgroundTasks(left.awaitedBackgroundTasks, right.awaitedBackgroundTasks)
+    sameAwaitedBackgroundTasks(left.awaitedBackgroundTasks, right.awaitedBackgroundTasks) &&
+    sameAwaitedBackgroundTasks(left.leftRunningTasks, right.leftRunningTasks)
   );
 }
 

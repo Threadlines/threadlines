@@ -63,7 +63,7 @@ import { getPickerModelName, resolveSessionProviderRef } from "../chat/providerI
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
 import { isRoom, roomAgentDisplayName } from "../../rooms";
 import { useServerProviders } from "../../rpc/serverState";
-import { prStatusIndicator, terminalStatusFromRunningIds } from "../ThreadStatusIndicators";
+import { prStatusIndicator, resolveTerminalStatus } from "../ThreadStatusIndicators";
 import {
   leadThreadPullRequest,
   projectProviderKind,
@@ -552,6 +552,31 @@ function RoomSlotAgentName({
   return (
     <span title={roomAgentDisplayName(name, role)} className="min-w-0 truncate font-sans">
       {role || name}
+    </span>
+  );
+}
+
+/**
+ * The terminal icon of a row, in every kind of row: the user's own busy
+ * terminals and what the agent left running (see resolveTerminalStatus).
+ */
+function RowTerminalMark({ thread }: { thread: SidebarThreadSummary }) {
+  const runningTerminalIds = useTerminalStateStore(
+    (state) =>
+      selectThreadTerminalState(
+        state.terminalStateByThreadKey,
+        scopeThreadRef(thread.environmentId, thread.id),
+      ).runningTerminalIds,
+  );
+  const status = resolveTerminalStatus(runningTerminalIds, thread.session);
+  if (status === null) return null;
+  return (
+    <span
+      role="img"
+      aria-label={status.label}
+      className={cn("inline-flex shrink-0 items-center justify-center", status.colorClass)}
+    >
+      <TerminalIcon className={cn("size-3", status.pulse && "animate-status-pulse")} />
     </span>
   );
 }
@@ -1136,10 +1161,6 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   const threadKey = scopedThreadKey(threadRef);
   const dragState = useInboxRowDrag(threadKey);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
-  const runningTerminalIds = useTerminalStateStore(
-    (state) =>
-      selectThreadTerminalState(state.terminalStateByThreadKey, threadRef).runningTerminalIds,
-  );
   const threadProject = useThreadProject(thread);
   const scheduledRunLabel = useScheduledRunLabel(thread.environmentId, thread.scheduledRun);
   const gitCwd = resolveThreadWorkingCwd({
@@ -1221,7 +1242,6 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
               ],
         ),
   );
-  const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds);
   const isPinned = thread.pinnedAt !== null;
   const isRenaming = renamingThreadKey === threadKey;
   const {
@@ -1407,15 +1427,6 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         origin={thread.outsideOrigin}
         className="size-3 text-muted-foreground/70"
       />
-    </span>
-  ) : null;
-  const terminalMark = terminalStatus ? (
-    <span
-      role="img"
-      aria-label={terminalStatus.label}
-      className={cn("inline-flex items-center justify-center", terminalStatus.colorClass)}
-    >
-      <TerminalIcon className={cn("size-3", terminalStatus.pulse && "animate-status-pulse")} />
     </span>
   ) : null;
   const pullRequestBadge = (
@@ -1625,7 +1636,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
           </>
         )}
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
-          {terminalMark}
+          <RowTerminalMark thread={thread} />
           <ThreadEnvironmentBadge thread={thread} />
           {pullRequestBadge}
           {diffLabel}
@@ -1692,7 +1703,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
         // and never over the pull request's button.
         <span className={ROW_META_SLOT_CLASS_NAME}>
           <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground/60 empty:hidden">
-            {terminalMark}
+            <RowTerminalMark thread={thread} />
             {showComputerMark ? <ThreadEnvironmentBadge thread={thread} /> : null}
             {scheduledRunLabel === null ? null : (
               <span role="img" aria-label={scheduledRunLabel} className="inline-flex">
@@ -2236,6 +2247,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
                 </RowFloatingActions>
               ) : null}
             </span>
+            <RowTerminalMark thread={thread} />
             {computerLabel !== null ? (
               <span
                 role="img"
@@ -2891,13 +2903,6 @@ export const InboxDoneRow = memo(function InboxDoneRow(props: InboxDoneRowProps)
   const threadKey = scopedThreadKey(threadRef);
   const threadProject = useThreadProject(thread);
   const scheduledRunLabel = useScheduledRunLabel(thread.environmentId, thread.scheduledRun);
-  // Wrapping a thread settles the conversation, not its terminals: a dev
-  // server started there keeps running, and this is the icon that finds it.
-  const runningTerminalIds = useTerminalStateStore(
-    (state) =>
-      selectThreadTerminalState(state.terminalStateByThreadKey, threadRef).runningTerminalIds,
-  );
-  const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds);
   // Wrapped while an agent is still coming back: the row says when, since
   // that is when the thread returns to the list by itself.
   const checkBackAt = nextCheckBack(thread.checkBacks)?.scheduledFor ?? null;
@@ -3126,20 +3131,9 @@ export const InboxDoneRow = memo(function InboxDoneRow(props: InboxDoneRowProps)
                 threadRef={threadRef}
                 openPrLink={openPrLink}
               />
-              {terminalStatus ? (
-                <span
-                  role="img"
-                  aria-label={terminalStatus.label}
-                  className={cn(
-                    "inline-flex items-center justify-center",
-                    terminalStatus.colorClass,
-                  )}
-                >
-                  <TerminalIcon
-                    className={cn("size-3", terminalStatus.pulse && "animate-status-pulse")}
-                  />
-                </span>
-              ) : null}
+              {/* Wrapping a thread settles the conversation, not its terminals: a
+                dev server started there keeps running, and this finds it. */}
+              <RowTerminalMark thread={thread} />
               {/* A thread that moved away says so instead of when it wrapped,
                 and one an agent comes back to says when. */}
               <span

@@ -27,7 +27,12 @@ import { activeParticipants } from "@threadlines/shared/threadParticipants";
 
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
 import { getPickerModelName, resolveSessionProviderDetails } from "../chat/providerIconUtils";
-import { describedAwaitedTasks, formatAwaitedTasks } from "../../sessionShellLogic";
+import {
+  describedAwaitedTasks,
+  formatAwaitedTasks,
+  formatLeftRunningCommands,
+  leftRunningCommands,
+} from "../../sessionShellLogic";
 import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
@@ -169,8 +174,12 @@ function describeAwaitedWorkflow(
 /** The card has room for a few tasks; past that, a count says the rest. */
 const AWAITED_TASK_LINE_LIMIT = 4;
 
-/** One line per task a waiting thread waits on, in the agent's own words. */
-function AwaitedTaskLines({ tasks }: { tasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask> }) {
+/** One line per background task, in the agent's own words. */
+function BackgroundTaskLines({
+  tasks,
+}: {
+  tasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>;
+}) {
   const shown = tasks.slice(0, AWAITED_TASK_LINE_LIMIT);
   const hiddenCount = tasks.length - shown.length;
   // Descriptions repeat (two runs of the same suite), so a line's key counts
@@ -328,24 +337,35 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
   const waitingOnThreads = status?.childThreadCount;
   const awaitedTasks =
     isWaiting && waitingOnThreads === undefined ? describedAwaitedTasks(thread.session) : null;
-  // A wrapped label breaks between the counts, never inside one ("1 command").
   const waitLabel = isWaiting
     ? `Waiting on ${
         waitingOnThreads !== undefined
           ? formatChildThreadCount(waitingOnThreads)
           : ((awaitedTasks && formatAwaitedTasks(awaitedTasks)) ?? "background tasks")
-      }`.replace(/(\d) /g, "$1\u00a0")
+      }`
     : undefined;
+  // Commands left running join the status ("Idle, 1 command still running").
+  // A wait already fills that line, so there they get their own under it.
+  const leftRunning = leftRunningCommands(thread.session);
+  const leftRunningLabel =
+    leftRunning.count > 0 ? formatLeftRunningCommands(leftRunning.count) : undefined;
+  const statusLabel =
+    waitLabel ?? (leftRunningLabel ? `${status?.label ?? "Idle"}, ${leftRunningLabel}` : undefined);
 
   return (
     <>
       <HoverCardTitle>{thread.title}</HoverCardTitle>
       <HoverCardStatusLine
         status={status}
-        label={waitLabel}
+        // A wrapped label breaks between the counts, never inside one ("1 command").
+        label={statusLabel?.replace(/(\d) /g, "$1\u00a0")}
         timestamp={formatRelativeTimeLabel(activityAt, nowMs)}
       >
-        {awaitedTasks ? <AwaitedTaskLines tasks={awaitedTasks} /> : null}
+        {awaitedTasks ? <BackgroundTaskLines tasks={awaitedTasks} /> : null}
+        {waitLabel && leftRunningLabel ? (
+          <span className="text-foreground/80">{leftRunningLabel}</span>
+        ) : null}
+        {leftRunning.tasks.length > 0 ? <BackgroundTaskLines tasks={leftRunning.tasks} /> : null}
       </HoverCardStatusLine>
       <HoverCardDetails>
         {isLead ? (

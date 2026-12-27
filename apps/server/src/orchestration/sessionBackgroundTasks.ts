@@ -17,6 +17,7 @@ export interface SessionBackgroundTasks {
   readonly pendingBackgroundTaskCount: number;
   readonly awaitedBackgroundTaskCount: number;
   readonly awaitedBackgroundTasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>;
+  readonly leftRunningTasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>;
 }
 
 /** The runtime that held the tasks is gone, or never had any. */
@@ -24,6 +25,7 @@ export const NO_BACKGROUND_TASKS: SessionBackgroundTasks = {
   pendingBackgroundTaskCount: 0,
   awaitedBackgroundTaskCount: 0,
   awaitedBackgroundTasks: [],
+  leftRunningTasks: [],
 };
 
 /**
@@ -34,7 +36,10 @@ export function carriedBackgroundTasks(
   session:
     | Pick<
         OrchestrationSession,
-        "pendingBackgroundTaskCount" | "awaitedBackgroundTaskCount" | "awaitedBackgroundTasks"
+        | "pendingBackgroundTaskCount"
+        | "awaitedBackgroundTaskCount"
+        | "awaitedBackgroundTasks"
+        | "leftRunningTasks"
       >
     | null
     | undefined,
@@ -44,6 +49,7 @@ export function carriedBackgroundTasks(
     awaitedBackgroundTaskCount:
       session?.awaitedBackgroundTaskCount ?? session?.pendingBackgroundTaskCount ?? 0,
     awaitedBackgroundTasks: session?.awaitedBackgroundTasks ?? [],
+    leftRunningTasks: session?.leftRunningTasks ?? [],
   };
 }
 
@@ -103,7 +109,7 @@ export function endsAwaitedWork(
  *  (Claude: 1000 characters), and the sidebar shows one line of it. */
 const AWAITED_TASK_DESCRIPTION_MAX_LENGTH = 120;
 
-/** One awaited task as the session carries it: its kind, a clipped
+/** One task as the session carries it: its kind, a clipped
  *  description, how to stop it on its own when its driver can, and a
  *  workflow's progress. */
 export function toAwaitedBackgroundTask(task: {

@@ -46,6 +46,7 @@ export const ProjectionThreadSession = Schema.Struct({
   pendingBackgroundTaskCount: NonNegativeInt,
   awaitedBackgroundTaskCount: NonNegativeInt,
   awaitedBackgroundTasks: Schema.Array(OrchestrationAwaitedBackgroundTask),
+  leftRunningTasks: Schema.Array(OrchestrationAwaitedBackgroundTask),
   /**
    * The startup phase; see OrchestrationSession.startup. Absent on write
    * keeps the stored phase.
