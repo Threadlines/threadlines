@@ -6201,20 +6201,34 @@ export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
         );
       });
 
-    /** Validate the same snapshot for a subscriber and for a reactor about to act on a message. */
-    const getThreadDetailSnapshot = (threadId: ThreadId, messages?: "recent") =>
+    /** A subscriber can catch up from its cursor. A reactor acts on the rows it reads. */
+    const readSnapshot = (
+      threadId: ThreadId,
+      consumer: "subscriber" | "reactor",
+      messages?: "recent",
+    ) =>
       Effect.gen(function* () {
-        // The list can already show a rename or Stop that the detail feed never
-        // sends. Replaying older events over just the latest row is unsafe too.
-        // Retry once on the worker, then let a continuously active chat through.
-        for (let attempt = 0; attempt < 2; attempt++) {
+        // A one-off change such as marking an unread chat seen can race its
+        // opening read. Give it one more chance to stay off the main thread.
+        // A reactor needs the latest state and cannot catch up from a feed.
+        const attempts = consumer === "subscriber" ? 2 : 1;
+        for (let attempt = 0; attempt < attempts; attempt++) {
           const result = yield* askWorker(
             "getThreadDetailSnapshot",
             snapshotOn(worker.sql, onWorker, threadId, messages),
           );
           if (Option.isNone(result) || Option.isNone(result.value)) break;
           const snapshot = result.value;
-          // A single indexed probe for this thread. Activity elsewhere costs no retry.
+          // subscribeThread buffers text, steps, workflow progress and file summaries.
+          // Keep the original cursor so it sends each delta exactly once. Check
+          // the whole gap for changes the feed can miss, such as a rename or Stop.
+          const filter =
+            consumer === "subscriber"
+              ? main`AND event_type NOT IN (
+                  'thread.message-sent', 'thread.activity-appended',
+                  'thread.workflow-run-recorded', 'thread.turn-diff-summary-updated'
+                )`
+              : main``;
           const current = yield* main`
               SELECT 1 FROM projection_threads
               WHERE thread_id = ${threadId} AND deleted_at IS NULL AND archived_at IS NULL
@@ -6222,6 +6236,7 @@ export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
                   SELECT 1 FROM orchestration_events
                   WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
                     AND sequence > ${snapshot.value.snapshotSequence}
+                    ${filter}
                 )
             `.pipe(
             Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.validateSnapshot")),
@@ -6232,10 +6247,10 @@ export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
       });
     return {
       ...onMain,
-      getThreadDetailSnapshot,
+      getThreadDetailSnapshot: (threadId) => readSnapshot(threadId, "subscriber"),
       getThreadDetailById: (threadId, options) =>
         options?.offThread && !options.includeArchived && !options.requireGoal
-          ? getThreadDetailSnapshot(threadId, options.messages).pipe(
+          ? readSnapshot(threadId, "reactor", options.messages).pipe(
               Effect.map(Option.map((snapshot) => snapshot.thread)),
             )
           : onMain.getThreadDetailById(threadId, options),

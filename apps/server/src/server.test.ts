@@ -6211,17 +6211,46 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     () =>
       Effect.gen(function* () {
         let sequenceReads = 0;
+        const events = yield* PubSub.unbounded<OrchestrationEvent>();
+        const makeStreamingMessageEvent = (sequence: number) => {
+          const event = makeThreadMessageEvent(sequence);
+          return {
+            ...event,
+            payload: { ...event.payload, messageId: MessageId.make("reply"), streaming: true },
+          };
+        };
+        const first = makeStreamingMessageEvent(12);
+        const duringRead = [
+          makeThreadMessageEvent(11),
+          first,
+          makeStreamingMessageEvent(13),
+          makeThreadActivityEvent(14),
+          makeStreamingMessageEvent(15),
+          {
+            ...makeThreadActivityEvent(16),
+            type: "thread.workflow-run-recorded" as const,
+            payload: {
+              threadId: defaultThreadId,
+              patch: { taskId: "task-1", status: "running" as const },
+              createdAt: first.occurredAt,
+            },
+          },
+          {
+            ...makeThreadActivityEvent(17),
+            type: "thread.turn-diff-summary-updated" as const,
+            payload: {
+              threadId: defaultThreadId,
+              turnId: TurnId.make("turn-1"),
+              files: [],
+              updatedAt: first.occurredAt,
+            },
+          },
+        ];
         yield* buildAppUnderTest({
           layers: {
             orchestrationEngine: {
-              // 11 and 12 arrived while the snapshot was loading. Its
-              // transaction already includes them.
-              subscribeDomainEvents: Effect.succeed(
-                Stream.make(
-                  makeThreadMessageEvent(11),
-                  makeThreadMessageEvent(12),
-                  makeThreadMessageEvent(13),
-                ),
+              subscribeDomainEvents: Effect.map(PubSub.subscribe(events), (subscription) =>
+                Stream.fromSubscription(subscription).pipe(Stream.take(duringRead.length)),
               ),
             },
             projectionSnapshotQuery: {
@@ -6231,12 +6260,18 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                   return { snapshotSequence: 10 };
                 }),
               getThreadDetailSnapshot: () =>
-                Effect.succeed(
-                  Option.some({
-                    snapshotSequence: 12,
-                    thread: makeDefaultOrchestrationReadModel().threads[0]!,
-                  }),
-                ),
+                Effect.gen(function* () {
+                  // The subscription must already be listening. Only the first
+                  // part of this reply is visible to the snapshot transaction.
+                  yield* PubSub.publishAll(events, duringRead);
+                  return Option.some({
+                    snapshotSequence: first.sequence,
+                    thread: {
+                      ...makeDefaultOrchestrationReadModel().threads[0]!,
+                      messages: [{ ...first.payload, id: first.payload.messageId }],
+                    },
+                  });
+                }),
             },
           },
         });
@@ -6244,7 +6279,6 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         const items = yield* Effect.scoped(
           withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
             client[ORCHESTRATION_WS_METHODS.subscribeThread]({ threadId: defaultThreadId }).pipe(
-              Stream.take(2),
               Stream.runCollect,
             ),
           ),
@@ -6252,9 +6286,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.deepEqual(
           Array.from(items, (item) =>
-            item.kind === "snapshot" ? item.snapshot.snapshotSequence : item.event.sequence,
+            item.kind === "snapshot"
+              ? [item.snapshot.snapshotSequence, item.snapshot.thread.messages[0]?.text]
+              : item.event.sequence,
           ),
-          [12, 13],
+          [[12, "message 12"], 13, 14, 15, 16, 17],
         );
         assert.equal(sequenceReads, 0, "opening without a cursor needs no separate sequence read");
       }).pipe(Effect.provide(loopbackHttpServerLayerTest)),

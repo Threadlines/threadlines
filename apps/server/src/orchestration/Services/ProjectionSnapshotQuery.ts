@@ -596,9 +596,11 @@ export interface ProjectionSnapshotQueryShape {
    * data only: never call it inside a transaction. Call it through
    * `readThreadDetailSnapshot`, which covers services without it.
    *
-   * All fields and the replay cursor come from one read transaction. A
-   * thread that changes during both worker attempts is read on the main
-   * connection so a busy chat cannot keep the subscription waiting.
+   * Subscribe before reading. All fields and the cursor come from one
+   * transaction. The live stream supplies later messages, activities,
+   * workflow progress and file summaries. For other changes, retry once before
+   * falling back to the main connection. Callers without a live stream use
+   * getThreadDetailById and skip that retry.
    */
   readonly getThreadDetailSnapshot?: (
     threadId: ThreadId,

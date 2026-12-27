@@ -159,6 +159,42 @@ const beforeSecondStatement =
     );
   };
 
+/** Commit a reply and tool step after the worker has fixed its read transaction. */
+const streamingChat = Effect.gen(function* () {
+  const { dbPath, persistence } = yield* fileDatabase;
+  const worker = Context.get(yield* Layer.build(realWorker({ dbPath })), SqliteReadWorker);
+  let attempts = 0;
+  const reader = Layer.succeed(SqliteReadWorker, {
+    ...worker,
+    isUsable: worker.isUsable.pipe(Effect.tap(() => Effect.sync(() => attempts++))),
+  });
+  const context = yield* Layer.build(queries(persistence, reader));
+  const main = Context.get(context, SqlClient.SqlClient);
+  yield* seedChat(main, "before", 1);
+  const write = main.withTransaction(
+    Effect.all([
+      main`UPDATE projection_state SET last_applied_sequence = 5`,
+      main`UPDATE projection_thread_messages SET text = 'before more', is_streaming = 1`,
+      main`UPDATE projection_thread_activities SET summary = 'done' WHERE activity_id = 'step-1'`,
+      main`
+        INSERT INTO orchestration_events (
+          sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json
+        ) VALUES
+          (2, 'delta', 'thread', ${THREAD}, 2, 'thread.message-sent', ${AT}, 'provider', '{}', '{}'),
+          (3, 'step', 'thread', ${THREAD}, 3, 'thread.activity-appended', ${AT}, 'provider', '{}', '{}'),
+          (4, 'run', 'thread', ${THREAD}, 4, 'thread.workflow-run-recorded', ${AT}, 'provider', '{}', '{}'),
+          (5, 'files', 'thread', ${THREAD}, 5, 'thread.turn-diff-summary-updated', ${AT}, 'provider', '{}', '{}')
+      `,
+    ]),
+  );
+  return {
+    query: Context.get(context, ProjectionSnapshotQuery),
+    duringStream: beforeSecondStatement(write),
+    workerAttempts: () => attempts,
+  };
+});
+
 /**
  * The install's read worker, then the connection that must answer a read that
  * may run off the server's thread, and the sequence that connection's
@@ -327,7 +363,40 @@ describe("off-thread chat reads", () => {
   );
 
   it.live(
-    "advances history, title and replay cursor together when the chat changes during a read",
+    "keeps the first snapshot and cursor for a subscriber buffering reply text and steps",
+    () =>
+      Effect.gen(function* () {
+        const { query, duringStream } = yield* streamingChat;
+
+        const snapshot = yield* readThreadDetailSnapshot(query, THREAD).pipe(duringStream);
+
+        const { snapshotSequence, thread } = Option.getOrThrow(snapshot);
+        assert.deepEqual(
+          [snapshotSequence, thread.messages[0]?.text, thread.activities[0]?.summary],
+          [1, "before", "before"],
+        );
+      }),
+  );
+
+  it.live("gives a reactor without a subscription the latest reply text and steps", () =>
+    Effect.gen(function* () {
+      const { query, duringStream, workerAttempts } = yield* streamingChat;
+
+      const result = yield* query
+        .getThreadDetailById(THREAD, { offThread: true })
+        .pipe(duringStream);
+
+      const thread = Option.getOrThrow(result);
+      assert.equal(workerAttempts(), 1);
+      assert.deepEqual(
+        [thread.messages[0]?.text, thread.activities[0]?.summary],
+        ["before more", "done"],
+      );
+    }),
+  );
+
+  it.live(
+    "advances history, title and replay cursor together for a rename between streamed messages",
     () =>
       Effect.gen(function* () {
         const { dbPath, persistence } = yield* fileDatabase;
@@ -335,18 +404,20 @@ describe("off-thread chat reads", () => {
           const query = yield* ProjectionSnapshotQuery;
           const main = yield* SqlClient.SqlClient;
           yield* seedChat(main, "before", 1);
-          // The next event as the engine commits it: its rows and the sequence together.
+          // Checking only the first or last new event would miss the rename.
           const commitNextEvent = main.withTransaction(
             Effect.all([
-              main`UPDATE projection_state SET last_applied_sequence = 2`,
+              main`UPDATE projection_state SET last_applied_sequence = 4`,
               main`UPDATE projection_threads SET title = 'after' WHERE thread_id = ${THREAD}`,
               main`UPDATE projection_thread_messages SET text = 'after' WHERE thread_id = ${THREAD}`,
               main`
                 INSERT INTO orchestration_events (
                   sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
                   occurred_at, actor_kind, payload_json, metadata_json
-                ) VALUES (2, 'event-2', 'thread', ${THREAD}, 2, 'thread.meta-updated',
-                  ${AT}, 'user', '{}', '{}')
+                ) VALUES
+                  (2, 'first', 'thread', ${THREAD}, 2, 'thread.message-sent', ${AT}, 'provider', '{}', '{}'),
+                  (3, 'rename', 'thread', ${THREAD}, 3, 'thread.meta-updated', ${AT}, 'user', '{}', '{}'),
+                  (4, 'last', 'thread', ${THREAD}, 4, 'thread.message-sent', ${AT}, 'provider', '{}', '{}')
               `,
             ]),
           );
@@ -358,7 +429,7 @@ describe("off-thread chat reads", () => {
           const { snapshotSequence, thread } = Option.getOrThrow(snapshot);
           assert.deepEqual(
             { snapshotSequence, message: thread.messages[0]?.text, title: thread.title },
-            { snapshotSequence: 2, message: "after", title: "after" },
+            { snapshotSequence: 4, message: "after", title: "after" },
           );
         }).pipe(Effect.provide(queries(persistence, realWorker({ dbPath }))));
       }),
