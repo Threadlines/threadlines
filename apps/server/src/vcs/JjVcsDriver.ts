@@ -23,7 +23,6 @@ import {
 } from "@threadlines/contracts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { withoutChangesOutside } from "./checkpointAsOf.ts";
-import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import {
   isPathStrictlyWithin,
   type JjWorkspaceLayout,
@@ -47,6 +46,7 @@ import {
   parseCheckpointRenames,
   removeRevertedFile,
 } from "./revertedFiles.ts";
+import { undoFileEdits } from "./undoFileEdits.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -1215,11 +1215,15 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       const hashablePaths = input.paths.filter((_, index) => found[index]?.kind === "file");
 
       const oids = new Map<string, string>();
-      for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
+      const hash = Effect.fn("hash")(function* (
+        chunk: ReadonlyArray<string>,
+        ...options: ReadonlyArray<string>
+      ) {
+        if (chunk.length === 0) return;
         const result = yield* backingGitCommand(
           operation,
           layout,
-          ["hash-object", "--no-filters", "--stdin-paths"],
+          ["hash-object", ...options, "--stdin-paths"],
           {
             stdin: `${chunk.join("\n")}\n`,
             maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
@@ -1242,6 +1246,30 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         chunk.forEach((relativePath, index) => {
           oids.set(relativePath, lines[index] ?? "");
         });
+      });
+      for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
+        // Snapshots have line endings as `.gitattributes` says, so they are hashed
+        // that way. A filter program can leave out more than that. A file with one
+        // counts as changed unless it is the same to the byte.
+        const attributes = yield* backingGitCommand(
+          operation,
+          layout,
+          ["check-attr", "-z", "--stdin", "filter"],
+          {
+            stdin: `${chunk.join("\0")}\0`,
+            maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
+            includeWorkTree: true,
+          },
+        );
+        // Three to a file: its path, "filter" and the value.
+        const values = attributes.stdout.split("\0").filter((_, index) => index % 3 === 2);
+        const isFiltered = (index: number) =>
+          !["unspecified", "unset"].includes(values[index] ?? "");
+        yield* hash(chunk.filter((_, index) => !isFiltered(index)));
+        yield* hash(
+          chunk.filter((_, index) => isFiltered(index)),
+          "--no-filters",
+        );
       }
 
       return input.paths.map((relativePath, index) => ({
@@ -1368,17 +1396,6 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
         const toplevel = layout.realWorkspaceRoot;
 
-        const diffArgs = (fromRevision: string, toRevision: string, pathspecs: string[]) => [
-          "diff",
-          "-U0",
-          "--no-color",
-          "--no-ext-diff",
-          "--no-textconv",
-          fromRevision,
-          toRevision,
-          ...pathspecs,
-        ];
-
         const absolutePath = NodePath.resolve(toplevel, input.path);
         if (!isInsideToplevel(toplevel, absolutePath)) {
           return false;
@@ -1407,103 +1424,19 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         if (contentBytes === null) {
           return false;
         }
-        let content: string;
-        try {
-          content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(contentBytes);
-        } catch {
-          return false;
-        }
-        const useCrlf = content.includes("\r\n");
-        const normalizedContent = useCrlf ? content.replaceAll("\r\n", "\n") : content;
-        const endsWithNewline = normalizedContent.endsWith("\n");
-        let currentLines = normalizedContent.split("\n");
-        if (endsWithNewline) {
-          currentLines.pop();
-        }
-        let appliedStepCount = 0;
-
-        for (const step of input.steps) {
-          const inversePatch = yield* backingGitCommand(
-            operation,
-            layout,
-            diffArgs(step.fromCommit, step.toCommit, ["--", literalPathspec(input.path)]),
-            { maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES },
-          );
-          if (inversePatch.stdoutTruncated) {
-            return false;
-          }
-          const editRegions = parseUnifiedDiffRegions(inversePatch.stdout);
-          if (editRegions === null) {
-            return false;
-          }
-          if (editRegions.length === 0) {
-            continue;
-          }
-
-          const baseBlobResult = yield* backingGitCommand(
-            operation,
-            layout,
-            ["rev-parse", "--verify", "--quiet", `${step.fromCommit}:${input.path}`],
-            { allowNonZeroExit: true },
-          );
-          const baseBlobOid = baseBlobResult.exitCode === 0 ? baseBlobResult.stdout.trim() : "";
-          if (baseBlobOid.length === 0) {
-            return false;
-          }
-          const evolvingContent =
-            currentLines.length === 0
-              ? ""
-              : currentLines.join("\n") + (endsWithNewline ? "\n" : "");
-          const currentBlobResult = yield* backingGitCommand(
-            operation,
-            layout,
-            ["hash-object", "-w", "--stdin"],
-            { stdin: evolvingContent },
-          );
-          const currentBlobOid = currentBlobResult.stdout.trim();
-          if (currentBlobOid.length === 0) {
-            return false;
-          }
-
-          let driftRegions: ReturnType<typeof parseUnifiedDiffRegions> = [];
-          if (currentBlobOid !== baseBlobOid) {
-            const driftPatch = yield* backingGitCommand(
-              operation,
-              layout,
-              diffArgs(baseBlobOid, currentBlobOid, []),
-              { maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES },
-            );
-            if (driftPatch.stdoutTruncated) {
-              return false;
-            }
-            driftRegions = parseUnifiedDiffRegions(driftPatch.stdout);
-          }
-          if (driftRegions === null) {
-            return false;
-          }
-
-          const mergedLines = mergeRegionEditsIntoCurrent({
-            editRegions,
-            driftRegions,
-            currentLines,
-          });
-          if (mergedLines === null) {
-            return false;
-          }
-          currentLines = mergedLines;
-          appliedStepCount += 1;
-        }
-
-        if (appliedStepCount === 0) {
+        const nextContent = yield* undoFileEdits({
+          content: contentBytes,
+          path: input.path,
+          steps: input.steps,
+          git: (args, options) => backingGitCommand(operation, layout, args, options),
+        });
+        if (nextContent === null) {
           return false;
         }
         if (input.dryRun === true) {
           return true;
         }
 
-        const eol = useCrlf ? "\r\n" : "\n";
-        const nextContent =
-          currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
         const mode = yield* fileSystem.stat(absolutePath).pipe(
           Effect.map((info) => info.mode & 0o777),
           Effect.orElseSucceed(() => undefined),

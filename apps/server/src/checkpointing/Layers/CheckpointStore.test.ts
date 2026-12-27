@@ -755,6 +755,20 @@ it.layer(TestLayer)("CheckpointStoreLive", (it) => {
           expect(yield* fileSystem.readFileString(filePath)).toBe(
             crlfLines("line1", "line10-other"),
           );
+
+          // The same when that edit has the other line ending. It keeps it.
+          const withUnixLine = (text: string) => text.replace("line10\r\n", "line10-other\n");
+          yield* writeTextFile(filePath, withUnixLine(crlfLines("line1-thread", "line10")));
+          expect(
+            yield* checkpointStore.restoreCheckpointFileEdits({
+              cwd: tmp,
+              path: "crlf-lines.txt",
+              steps: [{ fromCommit: latestCommit ?? "", toCommit: targetCommit ?? "" }],
+            }),
+          ).toBe(true);
+          expect(yield* fileSystem.readFileString(filePath)).toBe(
+            withUnixLine(crlfLines("line1", "line10")),
+          );
         }),
     );
 
