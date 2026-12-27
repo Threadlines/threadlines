@@ -846,6 +846,51 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("lists pull request candidates in active projects without decoding idle threads", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const at = new Date(0).toISOString();
+      const later = new Date(1_000).toISOString();
+      const model = '{"provider":"codex","model":"gpt-5-codex"}';
+      const link = '[{"number":42,"url":"https://example.com/pull/42","autoFix":true}]';
+      yield* sql`DELETE FROM projection_threads`;
+      yield* sql`DELETE FROM projection_projects`;
+      yield* sql`
+        INSERT INTO projection_projects (
+          project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+        ) VALUES
+          ('p', 'Project', '/tmp/p', '[]', ${at}, ${at}, NULL),
+          ('gone', 'Gone', '/tmp/gone', '[]', ${at}, ${at}, ${at})
+      `;
+      // The idle thread's invalid model would fail a whole-sidebar read.
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at,
+          pull_request_auto_fix, pull_request_auto_merge, linked_pull_requests,
+          archived_at, deleted_at
+        ) VALUES
+          ('fix', 'p', 'Fix', ${model}, ${later}, ${later}, 1, NULL, '[]', NULL, NULL),
+          ('merge', 'p', 'Merge', ${model}, ${at}, ${at}, 0, 'squash', '[]', NULL, NULL),
+          ('linked', 'p', 'Link', ${model}, ${at}, ${at}, 0, NULL, ${link}, NULL, NULL),
+          ('idle', 'p', 'Idle', 'invalid', ${at}, ${at}, 0, NULL, '[]', NULL, NULL),
+          ('archived', 'p', 'Archived', ${model}, ${at}, ${at}, 1, NULL, '[]', ${at}, NULL),
+          ('deleted', 'p', 'Deleted', ${model}, ${at}, ${at}, 0, NULL, ${link}, NULL, ${at}),
+          ('orphan', 'gone', 'Orphan', ${model}, ${at}, ${at}, 1, NULL, '[]', NULL, NULL)
+      `;
+
+      const candidates = yield* query.listThreadShells({
+        with: "pullRequestCandidates",
+        order: "snapshot",
+      });
+
+      assert.deepEqual(
+        candidates.map((thread) => thread.id),
+        ["linked", "merge", "fix"],
+      );
+    }),
+  );
+
   it.effect("skips history only for goal checks on threads without a stored goal", () =>
     Effect.gen(function* () {
       const query = yield* ProjectionSnapshotQuery;

@@ -491,7 +491,8 @@ export interface ProjectionSnapshotQueryShape {
     readonly parentThreadId?: ThreadId;
     readonly outsideConnectionId?: OutsideAgentConnectionId;
     readonly includeArchived?: boolean;
-    readonly with?: "openChildRequests" | "queuedFollowUps" | "goal";
+    /** Pull request candidates include every linked thread in an active project. */
+    readonly with?: "openChildRequests" | "queuedFollowUps" | "goal" | "pullRequestCandidates";
     readonly order?: "snapshot" | "activity";
   }) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
