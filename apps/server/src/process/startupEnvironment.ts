@@ -5,6 +5,8 @@
  */
 import { stopWorkingFolderCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 
+import { keepFetchOnHttp1 } from "./nodeFetch.ts";
+
 /**
  * - On Windows, stops command lookups in the working folder: a project's own
  *   `git.exe` must never stand in for git. The Claude SDK sets the same
@@ -25,3 +27,4 @@ export function prepareStartupEnvironment(
 }
 
 prepareStartupEnvironment();
+keepFetchOnHttp1();
