@@ -70,6 +70,11 @@ export interface VcsCheckpointEntry {
   readonly hasUnsupportedMode: boolean;
 }
 
+export interface VcsCheckpointRename {
+  readonly path: string;
+  readonly previousPath: string;
+}
+
 export interface VcsHashWorktreePathsInput {
   readonly cwd: string;
   /** Repository-root-relative paths. */
@@ -83,6 +88,8 @@ export interface VcsWorktreePathState {
   readonly kind: VcsWorktreePathKind;
   /** Blob oid of the current worktree content; null unless kind is "file". */
   readonly oid: string | null;
+  /** Which file is there, when kind is "file": the same for two names of one file. */
+  readonly fileId?: string;
 }
 
 export interface VcsRestoreCheckpointPathsInput {
@@ -228,6 +235,10 @@ export interface VcsCheckpointOps {
   readonly diffCheckpointEntries: (
     input: VcsDiffCheckpointEntriesInput,
   ) => Effect.Effect<ReadonlyArray<VcsCheckpointEntry>, VcsError>;
+  /** Files git takes for renamed between two commits, going by their content. */
+  readonly listCheckpointRenames: (
+    input: VcsDiffCheckpointEntriesInput,
+  ) => Effect.Effect<ReadonlyArray<VcsCheckpointRename>, VcsError>;
   readonly hashWorktreePaths: (
     input: VcsHashWorktreePathsInput,
   ) => Effect.Effect<ReadonlyArray<VcsWorktreePathState>, VcsError>;

@@ -574,6 +574,57 @@ it.layer(TestLayer)("CheckpointStoreLive", (it) => {
       }),
     );
 
+    it.effect("keeps the restored file when only the case of its name had changed", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const checkpointStore = yield* CheckpointStore;
+        const checkpointRef = checkpointRefForThreadTurn(ThreadId.make("thread-case"), 1);
+        yield* writeTextFile(path.join(tmp, "Notes.txt"), "notes\n");
+        yield* checkpointStore.captureCheckpoint({ cwd: tmp, checkpointRef });
+        yield* fileSystem.rename(path.join(tmp, "Notes.txt"), path.join(tmp, "notes.txt"));
+
+        yield* checkpointStore.restoreCheckpointPaths({
+          cwd: tmp,
+          checkpointCommit:
+            (yield* checkpointStore.resolveCheckpointCommit({ cwd: tmp, checkpointRef })) ?? "",
+          restorePaths: ["Notes.txt"],
+          deletePaths: ["notes.txt"],
+        });
+
+        const files = yield* fileSystem.readDirectory(tmp);
+        expect(files.filter((name) => name !== ".git").toSorted()).toEqual([
+          "Notes.txt",
+          "README.md",
+        ]);
+        expect(yield* fileSystem.readFileString(path.join(tmp, "Notes.txt"))).toBe("notes\n");
+      }),
+    );
+
+    it.effect("reports a path as something else when putting it back would replace that", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const checkpointStore = yield* CheckpointStore;
+        const kindOf = (relativePath: string) =>
+          checkpointStore
+            .hashWorktreePaths({ cwd: tmp, paths: [relativePath] })
+            .pipe(Effect.map(([state]) => state?.kind));
+
+        yield* writeTextFile(path.join(tmp, "tool"), "a file where a folder was\n");
+        expect(yield* kindOf("tool")).toBe("file");
+        expect(yield* kindOf("tool/main")).toBe("other");
+        expect(yield* kindOf("gone/main")).toBe("missing");
+        if (process.platform !== "win32") {
+          // The link reads like the file it leads to, which may be the only copy.
+          yield* fileSystem.symlink("tool", path.join(tmp, "link"));
+          expect(yield* kindOf("link")).toBe("other");
+        }
+      }),
+    );
+
     it.effect("applies inverse hunks around non-overlapping later edits and rejects overlaps", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

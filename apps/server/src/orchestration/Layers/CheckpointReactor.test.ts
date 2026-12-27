@@ -3032,13 +3032,12 @@ describe("CheckpointReactor", () => {
       }),
     );
 
-    const undo = () =>
-      harness.undoTurnPaths(threadId, asTurnId("turn-1"), [
-        "a.test.ts",
-        "gone.test.ts",
-        "old.ts",
-        "old.test.ts",
-      ]);
+    const undo = (paths = ["a.test.ts", "gone.test.ts", "old.ts", "old.test.ts"]) =>
+      harness.undoTurnPaths(threadId, asTurnId("turn-1"), paths);
+
+    // Without its old name, taking the renamed file away would lose it.
+    expect(await undo(["old.ts"])).toBe("This file changed since that turn: old.ts");
+    expect(read("old.ts")).toBe("one\ntwo\nthree\n");
 
     write("a.test.ts", "loose\nand worked on since\n");
     expect(await undo()).toBe("This file changed since that turn: a.test.ts");
@@ -3061,6 +3060,77 @@ describe("CheckpointReactor", () => {
     write("a.test.ts", "loose\n");
     expect(await undo()).toBe("The snapshot from before that turn is missing.");
     expect(read("a.test.ts")).toBe("loose\n");
+  });
+
+  it("leaves a renamed file alone when the turn's record does not say it moved", async () => {
+    const harness = await createHarness({
+      seedFilesystemCheckpoints: false,
+      includeConcurrentSession: true,
+    });
+    const threadId = ThreadId.make("thread-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const inProject = (name: string) => path.join(harness.cwd, name);
+
+    fs.writeFileSync(inProject("README.md"), "one\ntwo\nthree\n", "utf8");
+    fs.writeFileSync(inProject("theirs.keep"), "", "utf8");
+    await harness.checkpointStore.captureCheckpoint({
+      cwd: harness.cwd,
+      checkpointRef: checkpointRefForThreadTurn(threadId, 0),
+    });
+    fs.renameSync(inProject("README.md"), inProject("GUIDE.md"));
+    fs.appendFileSync(inProject("GUIDE.md"), "four\n");
+    fs.writeFileSync(inProject("new.txt"), "nothing like the readme\n", "utf8");
+    // Two empty files are not a rename: another thread removed theirs.keep.
+    fs.rmSync(inProject("theirs.keep"));
+    fs.writeFileSync(inProject("mine.keep"), "", "utf8");
+    await harness.checkpointStore.captureCheckpoint({
+      cwd: harness.cwd,
+      checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+    });
+    // Beside another thread's work, a turn lists the files its agent reported.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-unrecorded-rename-diff"),
+        threadId,
+        turnId: asTurnId("turn-1"),
+        completedAt: createdAt,
+        checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+        status: "ready",
+        files: [
+          { path: "GUIDE.md", kind: "modified", additions: 1, deletions: 0 },
+          { path: "mine.keep", kind: "add", additions: 0, deletions: 0 },
+          { path: "new.txt", kind: "add", additions: 1, deletions: 0 },
+        ],
+        checkpointTurnCount: 1,
+        completesTurn: true,
+        createdAt,
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.checkpoint.revert",
+        commandId: CommandId.make("cmd-unrecorded-rename-revert"),
+        threadId,
+        turnCount: 0,
+        createdAt,
+      }),
+    );
+    await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+    const thread = await waitForThread(
+      harness.readModel,
+      (entry) => entry.checkpoints.length === 0,
+    );
+
+    expect(fs.readFileSync(inProject("GUIDE.md"), "utf8")).toBe("one\ntwo\nthree\nfour\n");
+    expect(fs.existsSync(inProject("new.txt"))).toBe(false);
+    expect(
+      thread.activities.find((activity) => activity.kind === "checkpoint.reverted")?.payload,
+    ).toMatchObject({
+      revertedPaths: ["mine.keep", "new.txt"],
+      conflicts: [{ path: "GUIDE.md" }],
+    });
   });
 
   it("keeps overlapping foreign edits as conflicts instead of overwriting them", async () => {

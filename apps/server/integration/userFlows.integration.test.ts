@@ -164,9 +164,18 @@ const isRunning = (pid: number) => {
 /** The terminal flow runs `/bin/sh`. */
 const itLiveSkipOnWindows = process.platform === "win32" ? it.live.skip : it.live;
 
-/** Opens the app for one test, and closes it however the test ends. */
+let appsOpened = 0;
+
+/**
+ * Opens the app for one test, and closes it however the test ends. Each app names
+ * its turns its own way: the server remembers in memory which turns still owe a
+ * snapshot, and one closed before its turn's was taken leaves that behind.
+ */
 const openApp = (options?: Parameters<typeof makeOrchestrationIntegrationHarness>[0]) =>
-  Effect.acquireRelease(makeOrchestrationIntegrationHarness(options), (harness) => harness.dispose);
+  Effect.acquireRelease(
+    makeOrchestrationIntegrationHarness({ turnIdPrefix: `app-${++appsOpened}-turn`, ...options }),
+    (harness) => harness.dispose,
+  );
 
 describe("user flows", () => {
   it.live("a thread in a new worktree leaves the project folder as the user left it", () =>
@@ -231,9 +240,86 @@ describe("user flows", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("undoing renames brings the old names back and loses nothing changed since", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ realGit: true });
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      const inProject = (file: string) => path.join(app.workspaceDir, file);
+      const files = () =>
+        Object.fromEntries(
+          fs
+            .readdirSync(app.workspaceDir)
+            .filter((file) => file !== ".git")
+            .map((file) => [file, fs.readFileSync(inProject(file), "utf8")]),
+        );
+      fs.writeFileSync(inProject("README.md"), "one\ntwo\nthree\n");
+      fs.writeFileSync(inProject("Notes.txt"), "not in git yet\n");
+      fs.writeFileSync(inProject("todo.txt"), "water the beans\n");
+      fs.writeFileSync(inProject("plan.txt"), "sow the kale\n");
+      const before = files();
+
+      yield* app.adapterHarness!.queueTurnResponseForNextSession(
+        agentReply("Renamed.", ({ cwd }) =>
+          Effect.sync(() => {
+            fs.renameSync(path.join(cwd, "README.md"), path.join(cwd, "GUIDE.md"));
+            fs.appendFileSync(path.join(cwd, "GUIDE.md"), "four\n");
+            // One and the same file to macOS and Windows.
+            fs.renameSync(path.join(cwd, "Notes.txt"), path.join(cwd, "notes.txt"));
+            fs.renameSync(path.join(cwd, "todo.txt"), path.join(cwd, "done.txt"));
+            fs.renameSync(path.join(cwd, "plan.txt"), path.join(cwd, "plan-2.txt"));
+          }),
+        ),
+      );
+      yield* app.engine.dispatch(userMessage(THREAD, "Rename the files"));
+      const waitForTurns = (count: number) =>
+        app.waitForThread(
+          THREAD,
+          (thread) => thread.checkpoints.length === count && thread.session?.status === "ready",
+          10_000,
+        );
+      yield* waitForTurns(1);
+      fs.appendFileSync(inProject("plan-2.txt"), "a line from the user\n");
+      yield* app.adapterHarness!.queueTurnResponse(
+        THREAD,
+        agentReply("Renamed again.", ({ cwd }) =>
+          Effect.sync(() => {
+            fs.renameSync(path.join(cwd, "done.txt"), path.join(cwd, "archive.txt"));
+            fs.renameSync(path.join(cwd, "plan-2.txt"), path.join(cwd, "plan-3.txt"));
+          }),
+        ),
+      );
+      yield* app.engine.dispatch(userMessage(THREAD, "Archive it"));
+      yield* waitForTurns(2);
+      assert.deepEqual(Object.keys(files()).toSorted(), [
+        "GUIDE.md",
+        "archive.txt",
+        "notes.txt",
+        "plan-3.txt",
+      ]);
+      // The user has since given another file one of the old names.
+      fs.writeFileSync(inProject("todo.txt"), "pick the tomatoes\n");
+
+      yield* app.engine.dispatch({
+        type: "thread.checkpoint.revert",
+        commandId: CommandId.make("undo"),
+        threadId: THREAD,
+        turnCount: 0,
+        createdAt: AT,
+      });
+      yield* app.waitForThread(THREAD, (thread) => thread.checkpoints.length === 0, 10_000);
+      assert.deepEqual(files(), {
+        ...before,
+        "todo.txt": "pick the tomatoes\n",
+        "archive.txt": "water the beans\n",
+        "plan-3.txt": "sow the kale\na line from the user\n",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("quitting mid-turn keeps the agent's edits apart from the user's since", () =>
     Effect.gen(function* () {
-      const app = yield* openApp({ turnIdPrefix: "cut" });
+      const app = yield* openApp();
       const inProject = (file: string) => path.join(app.workspaceDir, file);
       const write = (file: string, text: string) =>
         Effect.sync(() => fs.writeFileSync(inProject(file), text));
@@ -262,7 +348,6 @@ describe("user flows", () => {
 
       const reopened = yield* openApp({
         rootDir: app.rootDir,
-        turnIdPrefix: "since",
         serverSettings: { continueAfterRestart: false },
       });
       yield* reopened.adapterHarness!.queueTurnResponseForNextSession(

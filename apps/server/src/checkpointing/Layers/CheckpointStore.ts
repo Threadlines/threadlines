@@ -185,6 +185,16 @@ const makeCheckpointStore = Effect.gen(function* () {
     return yield* checkpoints.diffCheckpointEntries(input);
   });
 
+  const listCheckpointRenames: CheckpointStoreShape["listCheckpointRenames"] = Effect.fn(
+    "listCheckpointRenames",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints(
+      "CheckpointStore.listCheckpointRenames",
+      input.cwd,
+    );
+    return yield* checkpoints.listCheckpointRenames(input);
+  });
+
   const hashWorktreePaths: CheckpointStoreShape["hashWorktreePaths"] = Effect.fn(
     "hashWorktreePaths",
   )(function* (input) {
@@ -245,6 +255,7 @@ const makeCheckpointStore = Effect.gen(function* () {
     listHeadMovementPaths,
     diffCheckpointAgainstHead,
     diffCheckpointEntries,
+    listCheckpointRenames,
     hashWorktreePaths,
     restoreCheckpointPaths,
     restoreCheckpointFileEdits,

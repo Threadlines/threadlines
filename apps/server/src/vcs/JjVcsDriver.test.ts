@@ -322,6 +322,35 @@ describe("JjVcsDriver", () => {
     expect(NodeFS.existsSync(NodePath.join(root, " app.ts"))).toBe(false);
     expect(NodeFS.existsSync(NodePath.join(root, ".jj", "repo", "store", "git_target"))).toBe(true);
 
+    // A rename shows as one between two snapshots.
+    const ref2 = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/9");
+    const commitOf = async (checkpointRef: CheckpointRef) =>
+      (await Effect.runPromise(cp.resolveCheckpointCommit({ cwd: root, checkpointRef })))!;
+    NodeFS.renameSync(NodePath.join(root, "app.ts"), NodePath.join(root, "moved.ts"));
+    await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: ref2 }));
+    expect(
+      await Effect.runPromise(
+        cp.listCheckpointRenames({
+          cwd: root,
+          fromCommit: await commitOf(ref0),
+          toCommit: await commitOf(ref2),
+        }),
+      ),
+    ).toEqual([{ path: "moved.ts", previousPath: "app.ts" }]);
+    NodeFS.renameSync(NodePath.join(root, "moved.ts"), NodePath.join(root, "app.ts"));
+
+    // To macOS and Windows, a name that only changed case still leads to the restored file.
+    NodeFS.renameSync(NodePath.join(root, "app.ts"), NodePath.join(root, "App.ts"));
+    await Effect.runPromise(
+      cp.restoreCheckpointPaths({
+        cwd: root,
+        checkpointCommit: await commitOf(ref0),
+        restorePaths: ["app.ts"],
+        deletePaths: ["App.ts"],
+      }),
+    );
+    expect(NodeFS.readdirSync(root).filter((name) => /^app\.ts$/iu.test(name))).toEqual(["app.ts"]);
+
     // Previously-tracked gitignored file was captured in ref1.
     const ignoredTrackedInRef1 = await Effect.runPromise(
       cp.readRevisionFile({

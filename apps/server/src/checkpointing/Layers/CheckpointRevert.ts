@@ -28,7 +28,9 @@ import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import {
   attributedPathsForTurnRange,
   buildSelectiveRevertPlan,
+  isAttributedEntry,
   normalizeCheckpointFilePath,
+  renamesInUndoneTurns,
   type SelectiveRevertConflict,
 } from "../SelectiveRevert.ts";
 import {
@@ -452,8 +454,34 @@ const make = Effect.gen(function* () {
       currentTurnCount: context.currentTurnCount,
     });
 
+    const undone = thread.checkpoints.filter(
+      ({ checkpointTurnCount }) =>
+        checkpointTurnCount > context.turnCount && checkpointTurnCount <= context.currentTurnCount,
+    );
+    const attribution = {
+      attributedPaths,
+      renamedAwayPaths: new Set(
+        undone
+          .flatMap(({ files }) => files.map((file) => file.previousPath))
+          .filter((path) => path !== undefined)
+          .map(normalizeCheckpointFilePath),
+      ),
+    };
+    const renamedFrom = renamesInUndoneTurns({
+      entries,
+      contestedPaths,
+      likely: entries.some((entry) => entry.toOid === null)
+        ? yield* checkpointStore.listCheckpointRenames({
+            cwd: context.cwd,
+            fromCommit: targetCommit,
+            toCommit: currentCommit,
+          })
+        : [],
+      undone,
+    });
+
     const candidatePaths = entries
-      .filter((entry) => attributedPaths.has(normalizeCheckpointFilePath(entry.path)))
+      .filter((entry) => isAttributedEntry(attribution, entry))
       .map((entry) => entry.path);
     const worktreeStates = new Map<string, WorktreePathState>();
     if (candidatePaths.length > 0) {
@@ -468,9 +496,10 @@ const make = Effect.gen(function* () {
 
     const plan = buildSelectiveRevertPlan({
       entries,
-      attributedPaths,
+      ...attribution,
       contestedPaths,
       worktreeStates,
+      renamedFrom,
     });
 
     const revertedPaths: string[] = [...plan.restorePaths, ...plan.deletePaths];
@@ -676,11 +705,18 @@ const make = Effect.gen(function* () {
           cwd,
           paths: entries.map((entry) => entry.path),
         });
+        // Refuses a renamed file whose old name isn't among the paths.
+        const renames = yield* checkpointStore.listCheckpointRenames({
+          cwd,
+          fromCommit: before,
+          toCommit: after,
+        });
         const plan = buildSelectiveRevertPlan({
           entries,
           attributedPaths: new Set(paths.map(normalizeCheckpointFilePath)),
           contestedPaths: new Set(),
           worktreeStates: new Map(states.map((state) => [state.path, state])),
+          renamedFrom: new Map(renames.map(({ path, previousPath }) => [path, previousPath])),
         });
         changedSince.push(
           ...plan.hunkCandidatePaths,
