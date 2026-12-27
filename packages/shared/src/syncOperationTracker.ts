@@ -28,11 +28,13 @@ type SyncOperation =
   | "fs.access"
   | "fs.readdir"
   | "fs.readShim"
+  | "os.cpus"
   | "process.registry"
   | "process.environment"
   | "process.spawnPowerShell"
   | "process.spawnPs"
   | "process.ps"
+  | "process.taskkill"
   | "process.xcodeSelect";
 
 interface SlowSyncOperation {

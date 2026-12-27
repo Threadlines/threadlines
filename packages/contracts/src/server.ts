@@ -1054,8 +1054,8 @@ export const ServerStall = Schema.Struct({
   databaseMs: Schema.optionalKey(NonNegativeInt),
   /**
    * The computer's 1-minute load and core count, when it was at or above its
-   * cores: the reason for `overloaded`, and noted beside `databaseMs` (not on
-   * Windows).
+   * cores: the reason for `overloaded`, and noted beside `databaseMs`. Windows
+   * has no load average and sends `cpuBusyPercent` instead.
    */
   load: Schema.optionalKey(
     Schema.Struct({
@@ -1063,6 +1063,8 @@ export const ServerStall = Schema.Struct({
       cpuCount: PositiveInt,
     }),
   ),
+  /** How busy the computer's CPU was around the freeze, when that was overloaded (Windows). */
+  cpuBusyPercent: Schema.optionalKey(NonNegativeInt),
 });
 export type ServerStall = typeof ServerStall.Type;
 
