@@ -6206,6 +6206,94 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
+  it.effect(
+    "follows a chat's snapshot with only the events after the sequence it was read at",
+    () =>
+      Effect.gen(function* () {
+        let sequenceReads = 0;
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              // 11 and 12 arrived while the snapshot was loading. Its
+              // transaction already includes them.
+              subscribeDomainEvents: Effect.succeed(
+                Stream.make(
+                  makeThreadMessageEvent(11),
+                  makeThreadMessageEvent(12),
+                  makeThreadMessageEvent(13),
+                ),
+              ),
+            },
+            projectionSnapshotQuery: {
+              getSnapshotSequence: () =>
+                Effect.sync(() => {
+                  sequenceReads += 1;
+                  return { snapshotSequence: 10 };
+                }),
+              getThreadDetailSnapshot: () =>
+                Effect.succeed(
+                  Option.some({
+                    snapshotSequence: 12,
+                    thread: makeDefaultOrchestrationReadModel().threads[0]!,
+                  }),
+                ),
+            },
+          },
+        });
+
+        const items = yield* Effect.scoped(
+          withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeThread]({ threadId: defaultThreadId }).pipe(
+              Stream.take(2),
+              Stream.runCollect,
+            ),
+          ),
+        );
+
+        assert.deepEqual(
+          Array.from(items, (item) =>
+            item.kind === "snapshot" ? item.snapshot.snapshotSequence : item.event.sequence,
+          ),
+          [12, 13],
+        );
+        assert.equal(sequenceReads, 0, "opening without a cursor needs no separate sequence read");
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
+  it.effect("answers a turn's steps with the read that may leave the server's thread", () =>
+    Effect.gen(function* () {
+      const { activity } = makeThreadActivityEvent(1).payload;
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            // The step it answers with says which read the handler asked for.
+            getTurnActivities: (_input, options) =>
+              Effect.succeed([
+                {
+                  ...activity,
+                  summary: options?.offThread === true ? "off the thread" : "on the thread",
+                },
+              ]),
+          },
+        },
+      });
+
+      const reply = yield* Effect.scoped(
+        withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+          client[ORCHESTRATION_WS_METHODS.getTurnActivities]({
+            threadId: defaultThreadId,
+            turnId: TurnId.make("turn-1"),
+          }),
+        ),
+      );
+
+      assert.deepEqual(
+        reply.activities.map((step) => step.summary),
+        ["off the thread"],
+      );
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
   it.effect("enriches replayed project events with repository identity metadata", () =>
     Effect.gen(function* () {
       const repositoryIdentity = {

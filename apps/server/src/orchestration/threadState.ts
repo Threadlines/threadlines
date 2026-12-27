@@ -16,7 +16,8 @@ import type {
   ProjectionThreadState,
 } from "./Services/ProjectionSnapshotQuery.ts";
 
-const withFullRead = <A>(
+/** Answers with `narrow` where the service has that read, and with `full` where it does not. */
+export const withFullRead = <A>(
   narrow: Effect.Effect<A, ProjectionRepositoryError> | undefined,
   full: Effect.Effect<A, ProjectionRepositoryError>,
 ): Effect.Effect<A, ProjectionRepositoryError> =>

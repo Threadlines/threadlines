@@ -1028,6 +1028,7 @@ describe("ProviderCommandReactor", () => {
     const serverSettings = await managedRuntime.runPromise(Effect.service(ServerSettingsService));
     return {
       engine,
+      snapshotQuery,
       cutTurns,
       sql: await managedRuntime.runPromise(Effect.service(SqlClient.SqlClient)),
       updateServerSettings: (patch: ServerSettingsPatch) =>
@@ -9535,6 +9536,49 @@ describe("ProviderCommandReactor", () => {
     ).toEqual([]);
   });
 
+  /** Commit Stop after the queue was read but before the reactor receives the old snapshot. */
+  function stopDuringReplyRead(
+    room: Awaited<ReturnType<typeof startRoomWithMessageQueuedForAstra>>,
+  ) {
+    const { harness, threadId, dispatch, now } = room;
+    const read = harness.snapshotQuery.getThreadDetailById;
+    return vi
+      .spyOn(harness.snapshotQuery, "getThreadDetailById")
+      .mockImplementation((...args: Parameters<typeof read>) =>
+        read(...args).pipe(
+          Effect.tap((result) => {
+            // The review itself also reads history before its answer is queued.
+            const queue = Option.getOrUndefined(result)?.queuedFollowUps;
+            if (!queue?.some((entry) => entry.fromAgent !== undefined)) return Effect.void;
+            return Effect.promise(() =>
+              dispatch({
+                type: "thread.turn.interrupt",
+                commandId: CommandId.make("cmd-stop-during-reply-read"),
+                threadId,
+                createdAt: now,
+              }),
+            );
+          }),
+        ),
+      );
+  }
+
+  it("skips a queued reply when Stop lands during the off-thread history read", async () => {
+    const room = await startRoomWithMessageQueuedForAstra();
+    const { harness, threadId } = room;
+    const reads = stopDuringReplyRead(room);
+
+    await answerLateReviewWhileAskerWorks(room);
+    await waitFor(() => harness.interruptTurn.mock.calls.length === 1);
+    await harness.drain();
+
+    // The original request can be older than the recent message window.
+    expect(reads).toHaveBeenCalledWith(threadId, { offThread: true });
+    expect(harness.steerTurn).not.toHaveBeenCalled();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.queuedFollowUps?.map((entry) => entry.messageId)).toEqual(["queue-for-astra"]);
+  });
+
   it("keeps an answer queued when its asking turn ended before it could go in", async () => {
     const room = await startRoomWithMessageQueuedForAstra();
     const { harness, threadId } = room;
@@ -16428,7 +16472,7 @@ describe("ProviderCommandReactor", () => {
       });
     });
 
-    it("takes back command output its agent refused, so the card offers the send again", async () => {
+    it("reads recent history off-thread to send command output and take it back on refusal", async () => {
       const harness = await createHarness();
       const runId = CommandRunId.make("run-refused");
       const requestId = CommandRequestId.make("request-refused");
@@ -16484,6 +16528,8 @@ describe("ProviderCommandReactor", () => {
           }),
         ),
       );
+      await harness.drain();
+      const reads = vi.spyOn(harness.snapshotQuery, "getThreadDetailById");
       await dispatch({
         type: "thread.command-run.deliver-output",
         commandId: CommandId.make("cmd-run-refused-deliver"),
@@ -16497,6 +16543,11 @@ describe("ProviderCommandReactor", () => {
       await waitFor(
         async () => (await readThread(harness))?.commandRuns?.[0]?.heldReason === "undelivered",
       );
+      // Submission reads the turn, then rejection rechecks which output is still marked sent.
+      expect(reads.mock.calls).toEqual([
+        [threadId, { messages: "recent", offThread: true }],
+        [threadId, { messages: "recent", offThread: true }],
+      ]);
       // The user ran it, so the reply waits for them and can suggest what to say next.
       expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({ suggestNextMessage: true });
       expect((await readThread(harness))?.commandRuns?.[0]).toMatchObject({

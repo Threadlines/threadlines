@@ -145,6 +145,7 @@ import {
 } from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
+import { readThreadDetailSnapshot } from "./orchestration/threadDetailSnapshot.ts";
 import { makeChoiceDrafts, type ChoiceDrafts } from "./orchestration/choiceDrafts.ts";
 import { ComputerLinkClient } from "./links/ComputerLinkClient.ts";
 import { makeLinkedThreadRead } from "./links/linkedThreadRead.ts";
@@ -2923,7 +2924,7 @@ const makeCoreRpcLayer = (
         [ORCHESTRATION_WS_METHODS.getTurnActivities]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getTurnActivities,
-            projectionSnapshotQuery.getTurnActivities(input).pipe(
+            projectionSnapshotQuery.getTurnActivities(input, { offThread: true }).pipe(
               Effect.flatMap((activities) =>
                 input.acceptsStoredPictures
                   ? Effect.succeed(activities)
@@ -3036,12 +3037,9 @@ const makeCoreRpcLayer = (
             Effect.succeed(
               Stream.unwrap(
                 Effect.gen(function* () {
-                  // Subscribe before reading, and read the sequence before the
-                  // thread row: every event newer than snapshotSequence is then
-                  // guaranteed to reach the live stream. An event committed
-                  // between the two reads may be both in the snapshot and
-                  // re-delivered, which the client's id-keyed upsert reducers
-                  // absorb — losing it instead would leave the thread stale.
+                  // Subscribe before reading: every event newer than the
+                  // sequence a read returns is then guaranteed to reach the
+                  // live stream, which drops the ones up to that sequence.
                   const upstreamScope = yield* Scope.make();
                   yield* Effect.addFinalizer(() => Scope.close(upstreamScope, Exit.void));
                   const domainEvents = yield* Scope.provide(
@@ -3096,22 +3094,12 @@ const makeCoreRpcLayer = (
                     Effect.forkScoped,
                   );
 
-                  const snapshotSequence = yield* projectionSnapshotQuery
-                    .getSnapshotSequence()
-                    .pipe(
-                      Effect.map(({ snapshotSequence }) => snapshotSequence),
-                      Effect.mapError(
-                        (cause) =>
-                          new OrchestrationGetSnapshotError({
-                            message: "Failed to load orchestration snapshot sequence",
-                            cause,
-                          }),
-                      ),
+                  // The buffered and coming events after `sequence`.
+                  const liveAfter = (sequence: number) =>
+                    Stream.fromQueue(liveQueue).pipe(
+                      Stream.filter((event) => event.sequence > sequence),
+                      sentEvents,
                     );
-                  const liveStream = Stream.fromQueue(liveQueue).pipe(
-                    Stream.filter((event) => event.sequence > snapshotSequence),
-                    sentEvents,
-                  );
 
                   // Resume from the client's cursor when this thread missed few
                   // events. The gap is counted in this thread's own events: a
@@ -3119,65 +3107,88 @@ const makeCoreRpcLayer = (
                   // a handful of events after a reconnect, instead of
                   // downloading its whole snapshot again.
                   const resumeSequence = input.fromSequenceExclusive;
-                  if (resumeSequence !== undefined && resumeSequence <= snapshotSequence) {
-                    // Read past snapshotSequence too: the completeness check
-                    // must count every stored event after the cursor (see
-                    // isCompleteThreadReplay), even ones committed since.
-                    const eventsAfterCursor = yield* orchestrationEngine
-                      .readThreadEvents({
-                        threadId: input.threadId,
-                        fromSequenceExclusive: resumeSequence,
-                        toSequenceInclusive: Number.MAX_SAFE_INTEGER,
-                        limit: ORCHESTRATION_THREAD_RESUME_MAX_EVENTS + 1,
-                      })
+                  if (resumeSequence !== undefined) {
+                    const snapshotSequence = yield* projectionSnapshotQuery
+                      .getSnapshotSequence()
                       .pipe(
+                        Effect.map(({ snapshotSequence }) => snapshotSequence),
                         Effect.mapError(
                           (cause) =>
                             new OrchestrationGetSnapshotError({
-                              message: `Failed to resume thread ${input.threadId}`,
+                              message: "Failed to load orchestration snapshot sequence",
                               cause,
                             }),
                         ),
                       );
-                    if (isCompleteThreadReplay(eventsAfterCursor)) {
-                      // The hot subscription already buffers everything after
-                      // snapshotSequence, so the replay stops there.
-                      return Stream.concat(
-                        sentEvents(
-                          Stream.fromIterable(
-                            eventsAfterCursor.filter(
-                              (event) => event.sequence <= snapshotSequence && isThreadEvent(event),
+                    if (resumeSequence <= snapshotSequence) {
+                      // Read past snapshotSequence too: the completeness check
+                      // must count every stored event after the cursor (see
+                      // isCompleteThreadReplay), even ones committed since.
+                      const eventsAfterCursor = yield* orchestrationEngine
+                        .readThreadEvents({
+                          threadId: input.threadId,
+                          fromSequenceExclusive: resumeSequence,
+                          toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+                          limit: ORCHESTRATION_THREAD_RESUME_MAX_EVENTS + 1,
+                        })
+                        .pipe(
+                          Effect.mapError(
+                            (cause) =>
+                              new OrchestrationGetSnapshotError({
+                                message: `Failed to resume thread ${input.threadId}`,
+                                cause,
+                              }),
+                          ),
+                        );
+                      if (isCompleteThreadReplay(eventsAfterCursor)) {
+                        // The hot subscription already buffers everything after
+                        // snapshotSequence, so the replay stops there.
+                        return Stream.concat(
+                          sentEvents(
+                            Stream.fromIterable(
+                              eventsAfterCursor.filter(
+                                (event) =>
+                                  event.sequence <= snapshotSequence && isThreadEvent(event),
+                              ),
                             ),
                           ),
-                        ),
-                        liveStream,
-                      );
+                          liveAfter(snapshotSequence),
+                        );
+                      }
                     }
                   }
 
-                  const threadDetail = yield* projectionSnapshotQuery
-                    .getThreadDetailById(input.threadId)
-                    .pipe(
-                      Effect.mapError(
-                        (cause) =>
-                          new OrchestrationGetSnapshotError({
-                            message: `Failed to load thread ${input.threadId}`,
-                            cause,
-                          }),
-                      ),
-                    );
+                  // The thread with the sequence its history was read at, which
+                  // can advance during a reconnect. With a read worker the history
+                  // is read as of that one commit and off the server's thread:
+                  // on a long chat this read can wait seconds for the drive.
+                  // The main connection uses the same transaction boundary.
+                  // Older services without this method read the sequence first.
+                  const snapshot = yield* readThreadDetailSnapshot(
+                    projectionSnapshotQuery,
+                    input.threadId,
+                  ).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestrationGetSnapshotError({
+                          message: `Failed to load thread ${input.threadId}`,
+                          cause,
+                        }),
+                    ),
+                  );
 
-                  if (Option.isNone(threadDetail)) {
+                  if (Option.isNone(snapshot)) {
                     return yield* new OrchestrationGetSnapshotError({
                       message: `Thread ${input.threadId} was not found`,
                       cause: input.threadId,
                     });
                   }
+                  const { snapshotSequence: readAtSequence, thread: threadDetail } = snapshot.value;
 
                   // Screenshots and outputs ride on a tool call's progress
                   // and completion rows alike; a client that restores shared
                   // values gets each one once.
-                  const activities = threadDetail.value.activities;
+                  const activities = threadDetail.activities;
                   const wholeActivities = input.acceptsStoredPictures
                     ? activities
                     : yield* pictureStore.withBytes(activities);
@@ -3190,14 +3201,14 @@ const makeCoreRpcLayer = (
                       kind: "snapshot" as const,
                       snapshot:
                         sentActivities === activities
-                          ? { snapshotSequence, thread: threadDetail.value }
+                          ? { snapshotSequence: readAtSequence, thread: threadDetail }
                           : {
-                              snapshotSequence,
-                              thread: { ...threadDetail.value, activities: sentActivities },
+                              snapshotSequence: readAtSequence,
+                              thread: { ...threadDetail, activities: sentActivities },
                               ...(sharesValues ? { sharedPayloadValues: true as const } : {}),
                             },
                     }),
-                    liveStream,
+                    liveAfter(readAtSequence),
                   );
                 }),
               ),

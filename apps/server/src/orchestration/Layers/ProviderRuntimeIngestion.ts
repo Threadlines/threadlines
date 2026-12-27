@@ -1282,7 +1282,7 @@ const make = Effect.gen(function* () {
 
   const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId, { messages: "recent" })
+      .getThreadDetailById(threadId, { messages: "recent", offThread: true })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
@@ -4855,7 +4855,30 @@ const make = Effect.gen(function* () {
         activeTurnId !== null && eventTurnId !== undefined && !sameId(activeTurnId, eventTurnId);
       const missingTurnForActiveTurn = activeTurnId !== null && eventTurnId === undefined;
 
+      // Publishing ready can release a queued turn. Read the history needed
+      // to finish the previous reply first, but report a read failure only
+      // after updating the session, as when the read ran after that update.
+      const endingTurn = event.type === "turn.completed" || event.type === "turn.aborted";
+      const historyError = endingTurn
+        ? yield* getLoadedThreadDetail().pipe(
+            Effect.match({ onFailure: (error) => error, onSuccess: () => undefined }),
+          )
+        : undefined;
+      // A rejected steer can release the queue while the worker reads. The
+      // previous turn must not mark a replacement turn ready.
+      const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
+      const currentTurnId = current?.session?.activeTurnId ?? null;
       const shouldApplyThreadLifecycle = (() => {
+        // Stop and rejected steering can clear the turn without replacing it.
+        // Still settle its subagents, activities and failure in that case.
+        if (
+          endingTurn &&
+          (current === undefined ||
+            (currentTurnId !== null && !sameId(currentTurnId, eventTurnId)) ||
+            (current.session?.status === "starting" && thread.session?.status !== "starting"))
+        ) {
+          return false;
+        }
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
           return true;
         }
@@ -5486,6 +5509,7 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "turn.completed" || event.type === "turn.aborted") {
+        if (historyError !== undefined) yield* Effect.fail(historyError);
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
         const proposedPlans = detailedThread?.proposedPlans ?? [];

@@ -131,6 +131,7 @@ import {
   toPersistenceSqlError,
   type ProjectionRepositoryError,
 } from "../../persistence/Errors.ts";
+import { SqliteReadWorker } from "../../persistence/readWorker.ts";
 import { ProjectionCheckpoint } from "../../persistence/Services/ProjectionCheckpoints.ts";
 import { ProjectionProject } from "../../persistence/Services/ProjectionProjects.ts";
 import { ProjectionState } from "../../persistence/Services/ProjectionState.ts";
@@ -172,6 +173,7 @@ import {
 
 import { isAutomaticContinue } from "../continueTurns.ts";
 import { previousMessageSentFrom } from "../messageSentFrom.ts";
+import { readSequenceThenThread } from "../threadDetailSnapshot.ts";
 
 const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
 const decodeProjectCatalog = Schema.decodeUnknownEffect(OrchestrationProjectCatalogSnapshot);
@@ -6143,7 +6145,111 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   } satisfies ProjectionSnapshotQueryShape;
 });
 
+/**
+ * The queries on the main connection. Where the install has a read worker, a
+ * thread's detail snapshot and the reads asked for with `offThread` run on its
+ * connection while it can answer.
+ */
 export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
   ProjectionSnapshotQuery,
-  makeProjectionSnapshotQuery,
+  Effect.gen(function* () {
+    const main = yield* SqlClient.SqlClient;
+    const onMain = yield* makeProjectionSnapshotQuery;
+    // The cursor must name the same commit as every field, including on fallback.
+    const snapshotOn = (
+      sql: SqlClient.SqlClient,
+      queries: typeof onMain,
+      threadId: ThreadId,
+      messages?: "recent",
+    ) =>
+      sql
+        .withTransaction(readSequenceThenThread(queries, threadId, messages))
+        .pipe(
+          Effect.mapError((error) =>
+            isPersistenceError(error)
+              ? error
+              : toPersistenceSqlError("ProjectionSnapshotQuery.getThreadDetailSnapshot")(error),
+          ),
+        );
+    const snapshotOnMain = (threadId: ThreadId, messages?: "recent") =>
+      snapshotOn(main, onMain, threadId, messages);
+    const readWorker = yield* Effect.serviceOption(SqliteReadWorker);
+    if (Option.isNone(readWorker)) return { ...onMain, getThreadDetailSnapshot: snapshotOnMain };
+    const worker = readWorker.value;
+    // The same queries over the worker's connection. Only the reads below use
+    // them: the services a query takes besides `sql` still read on the main one.
+    const onWorker = yield* makeProjectionSnapshotQuery.pipe(
+      Effect.provideService(SqlClient.SqlClient, worker.sql),
+    );
+
+    /** The worker's answer, or none when it cannot give one and the main connection has to. */
+    const askWorker = <A>(
+      read: string,
+      onWorkerRead: Effect.Effect<A, ProjectionRepositoryError>,
+    ) =>
+      Effect.gen(function* () {
+        if (!(yield* worker.isUsable)) return Option.none<A>();
+        return yield* onWorkerRead.pipe(
+          Effect.map(Option.some),
+          // A row that does not decode would not decode on the main connection either.
+          Effect.catchTag("PersistenceSqlError", (error) =>
+            Effect.logWarning("Off-thread read failed; reading on the main connection", {
+              read,
+              error,
+            }).pipe(Effect.as(Option.none<A>())),
+          ),
+        );
+      });
+
+    /** Validate the same snapshot for a subscriber and for a reactor about to act on a message. */
+    const getThreadDetailSnapshot = (threadId: ThreadId, messages?: "recent") =>
+      Effect.gen(function* () {
+        // The list can already show a rename or Stop that the detail feed never
+        // sends. Replaying older events over just the latest row is unsafe too.
+        // Retry once on the worker, then let a continuously active chat through.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = yield* askWorker(
+            "getThreadDetailSnapshot",
+            snapshotOn(worker.sql, onWorker, threadId, messages),
+          );
+          if (Option.isNone(result) || Option.isNone(result.value)) break;
+          const snapshot = result.value;
+          // A single indexed probe for this thread. Activity elsewhere costs no retry.
+          const current = yield* main`
+              SELECT 1 FROM projection_threads
+              WHERE thread_id = ${threadId} AND deleted_at IS NULL AND archived_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_events
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+                    AND sequence > ${snapshot.value.snapshotSequence}
+                )
+            `.pipe(
+            Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.validateSnapshot")),
+          );
+          if (current.length > 0) return snapshot;
+        }
+        return yield* snapshotOnMain(threadId, messages);
+      });
+    return {
+      ...onMain,
+      getThreadDetailSnapshot,
+      getThreadDetailById: (threadId, options) =>
+        options?.offThread && !options.includeArchived && !options.requireGoal
+          ? getThreadDetailSnapshot(threadId, options.messages).pipe(
+              Effect.map(Option.map((snapshot) => snapshot.thread)),
+            )
+          : onMain.getThreadDetailById(threadId, options),
+      getTurnActivities: (input, options) =>
+        options?.offThread === true
+          ? askWorker("getTurnActivities", onWorker.getTurnActivities(input)).pipe(
+              Effect.flatMap(
+                Option.match({
+                  onNone: () => onMain.getTurnActivities(input),
+                  onSome: (steps) => Effect.succeed(steps),
+                }),
+              ),
+            )
+          : onMain.getTurnActivities(input),
+    } satisfies ProjectionSnapshotQueryShape;
+  }),
 ).pipe(Layer.provide(ProjectionThreadActivityRepositoryLive));
