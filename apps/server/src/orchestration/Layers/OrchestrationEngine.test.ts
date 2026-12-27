@@ -1,5 +1,7 @@
 import {
   CheckpointRef,
+  ChildRequestBatchId,
+  ChildRequestId,
   CommandId,
   EnvironmentId,
   EventId,
@@ -2543,6 +2545,183 @@ describe("OrchestrationEngine", () => {
         }),
       );
       expect(heavyReadsFrom(probed.queries)).toEqual([]);
+    });
+
+    /** Restart with an accepted child request so the parent has only its shell in memory. */
+    async function restartWithRemoteChild() {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-remote-child-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+      const parentId = ThreadId.make("thread-remote-parent");
+      const remoteChildId = ThreadId.make("thread-on-mac-mini");
+      const parentTurnId = asTurnId("turn-remote-parent-1");
+      const requestId = ChildRequestId.make("request-remote-1");
+      const macMini = { environmentId: EnvironmentId.make("env-mac-mini"), label: "Mac mini" };
+
+      // A parent with a message, mid-turn, whose child on a linked computer was accepted there.
+      const seedCommands: ReadonlyArray<OrchestrationCommand> = [
+        {
+          type: "project.create",
+          commandId: CommandId.make("cmd-remote-proj"),
+          projectId: asProjectId("proj-remote"),
+          title: "Remote Child Project",
+          workspaceRoot: "/tmp/proj-remote",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        },
+        {
+          type: "thread.create",
+          commandId: CommandId.make("cmd-remote-parent"),
+          threadId: parentId,
+          projectId: asProjectId("proj-remote"),
+          title: "Parent",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "auto-accept-edits",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        },
+        {
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-remote-parent-turn"),
+          threadId: parentId,
+          message: {
+            messageId: asMessageId("msg-remote-parent-1"),
+            role: "user",
+            text: "hello parent",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "auto-accept-edits",
+          createdAt,
+        },
+        {
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-remote-parent-session"),
+          threadId: parentId,
+          session: {
+            threadId: parentId,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "auto-accept-edits",
+            activeTurnId: parentTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        },
+        {
+          type: "thread.child.start",
+          commandId: CommandId.make("cmd-remote-child-start"),
+          threadId: parentId,
+          batchId: ChildRequestBatchId.make("batch-remote-1"),
+          from: { participantId: null },
+          callerTurnId: parentTurnId,
+          mode: "auto",
+          children: [
+            {
+              requestId,
+              childThreadId: remoteChildId,
+              childMessageId: asMessageId("msg-remote-child-1"),
+              launch: {
+                title: "Write the changelog",
+                prompt: "Write the changelog from the merged PRs.",
+                modelSelection,
+                runtimeMode: "auto-accept-edits",
+                interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                reportBack: true,
+                runSetup: true,
+                workspace: { kind: "remote", projectKey: "github.com/x/y", checkout: "worktree" },
+                target: macMini,
+              },
+            },
+          ],
+          createdAt,
+        },
+        {
+          type: "thread.child-request.update",
+          commandId: CommandId.make("cmd-remote-child-accepted"),
+          threadId: parentId,
+          requestId,
+          status: "queued",
+          remote: { ...macMini, threadId: remoteChildId, status: "accepted" },
+          createdAt,
+        },
+      ];
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      try {
+        for (const command of seedCommands) {
+          await seed.run(seed.engine.dispatch(command));
+        }
+      } finally {
+        await seed.dispose();
+      }
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+      probed.clearQueries();
+      return { probed, restarted, parentId, remoteChildId, macMini, requestId, createdAt };
+    }
+
+    it("updates a child request without reading the parent's history", async () => {
+      const { probed, restarted, parentId, remoteChildId, macMini, requestId, createdAt } =
+        await restartWithRemoteChild();
+
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.child-request.update",
+          commandId: CommandId.make("cmd-remote-child-running"),
+          threadId: parentId,
+          requestId,
+          status: "running",
+          remote: { ...macMini, threadId: remoteChildId, status: "accepted" },
+          createdAt,
+        }),
+      );
+
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      expect(model.threads[0]?.childRequests.open).toMatchObject([
+        { requestId, status: "running" },
+      ]);
+    });
+
+    it("records a remote child without reading the parent's history", async () => {
+      const { probed, restarted, parentId, remoteChildId, macMini, createdAt } =
+        await restartWithRemoteChild();
+
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.remote-child.update",
+          commandId: CommandId.make("cmd-remote-child-status"),
+          threadId: parentId,
+          child: {
+            ...macMini,
+            threadId: remoteChildId,
+            handle: "Claude",
+            title: "Write the changelog",
+            attachmentEpoch: 0,
+            cachedStatus: "working",
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      expect(model.threads[0]?.childRequests.remoteChildren).toMatchObject([
+        { threadId: remoteChildId, cachedStatus: "working" },
+      ]);
     });
 
     it("hydrates threads with IDs longer than 128 characters on plan dismissal and fork", async () => {
