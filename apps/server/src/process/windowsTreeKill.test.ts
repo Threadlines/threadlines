@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { EventEmitter } from "node:events";
+import fsPromises from "node:fs/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it, vi } from "@effect/vitest";
 import { isProcessAlive, signalProcessSilently } from "@threadlines/shared/processTree";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -166,6 +167,29 @@ it.layer(ChildEnvironment.layer.pipe(Layer.provideMerge(NodeServices.layer)), {
         .spawn(ChildProcess.make(process.execPath, ["-e", IDLE]))
         .pipe(Effect.andThen(Effect.never), Effect.scoped, Effect.timeoutOption("20 millis"));
       expect(steps).toEqual(["tree ended", "Effect's cleanup, running: false"]);
+    }),
+  );
+
+  it.effect("never starts when its time runs out before its folder answers", () =>
+    Effect.gen(function* () {
+      let started = 0;
+      const spawner = withWindowsTreeKill(
+        ChildProcessSpawner.make(() => {
+          started += 1;
+          return Effect.die("the command started");
+        }),
+      );
+      let answer = () => {};
+      const access = vi
+        .spyOn(fsPromises, "access")
+        .mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      yield* spawner
+        .spawn(ChildProcess.make("git", ["clean", "-fd"], { cwd: "Z:\\repo" }))
+        .pipe(Effect.scoped, Effect.timeoutOption("20 millis"));
+      answer();
+      yield* Effect.sleep("20 millis");
+      access.mockRestore();
+      expect(started).toBe(0);
     }),
   );
 

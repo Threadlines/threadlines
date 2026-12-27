@@ -11,6 +11,7 @@
  * So a worker thread launches it, and the commands that come due during one
  * launch are ended together by the next.
  */
+import fsPromises from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 
 import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
@@ -21,12 +22,13 @@ import { type ChildProcess, ChildProcessSpawner } from "effect/process";
 
 /** Ending a command is logged when it takes this long. */
 const SLOW_END_MS = 1_000;
+/** On an overloaded computer `taskkill` can take well over 10 seconds. */
+const TASKKILL_LIMIT_MS = 120_000;
 /**
- * On an overloaded computer `taskkill` can take well over 10 seconds, so a
- * worker that says nothing is given this long. Giving up on it means launching
- * `taskkill` again on the server's thread.
+ * A worker that says nothing for longer than `taskkill` may take is stuck in a
+ * launch. Giving up on it means launching `taskkill` on the server's thread.
  */
-const SILENCE_MS = 120_000;
+const SILENCE_MS = 150_000;
 /** How long an ended command may take to be reported as exited. */
 const EXIT_REPORT_MS = 60_000;
 
@@ -82,7 +84,7 @@ parentPort.on("message", ({ id, pids }) => {
   execFile(
     workerData.taskkill,
     [...pids.flatMap((pid) => ["/PID", String(pid)]), "/T", "/F"],
-    { windowsHide: true },
+    { windowsHide: true, timeout: ${TASKKILL_LIMIT_MS} },
     (error) => {
       // It fails as a whole when one process had already exited, so each is
       // checked. An ended process can take a moment to go.
@@ -239,8 +241,19 @@ export const withWindowsTreeKill = (
           // The command's time can run out while it is still starting. Its own
           // scope, closed only here, keeps Effect's cleanup second even then.
           (started, exit) => Effect.andThen(started.end, Scope.close(started.scope, exit)),
-        ).pipe(Effect.map((started) => started.handle)),
+        ).pipe(
+          Effect.map((started) => started.handle),
+          (start) => Effect.andThen(folderAnswers(command.options.cwd), start),
+        ),
   );
+
+/**
+ * Waits for the working folder, which can stall on a network drive. Starting a
+ * command can't be interrupted, so without this one whose time ran out during
+ * the wait would still run. A folder that isn't there is Effect's to report.
+ */
+const folderAnswers = (cwd: string | undefined) =>
+  cwd === undefined ? Effect.void : Effect.ignore(Effect.tryPromise(() => fsPromises.access(cwd)));
 
 const startCommand = Effect.fnUntraced(function* (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
