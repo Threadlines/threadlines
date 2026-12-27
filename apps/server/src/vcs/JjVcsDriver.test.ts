@@ -24,7 +24,7 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function createPureJjFixture(): {
+function createPureJjFixture(objectFormat = "sha1"): {
   root: string;
   jjRepoDir: string;
   backingGitDir: string;
@@ -37,7 +37,9 @@ function createPureJjFixture(): {
   NodeFS.mkdirSync(NodePath.join(root, ".jj", "working_copy"), { recursive: true });
   NodeFS.mkdirSync(NodePath.join(jjRepoDir, "op_heads", "heads"), { recursive: true });
   NodeFS.mkdirSync(backingGitDir, { recursive: true });
-  execFileSync("git", ["init", "--bare", "--quiet"], { cwd: backingGitDir });
+  execFileSync("git", ["init", "--bare", "--quiet", `--object-format=${objectFormat}`], {
+    cwd: backingGitDir,
+  });
   NodeFS.writeFileSync(NodePath.join(storeDir, "git_target"), "git", "utf8");
 
   // Seed an initial parent commit in the backing git store.
@@ -465,10 +467,10 @@ describe("JjVcsDriver", () => {
     );
   });
 
-  const openCheckpoints = async () => {
-    const fixture = createPureJjFixture();
+  const openCheckpoints = async (objectFormat?: string) => {
+    const fixture = createPureJjFixture(objectFormat);
     const { root } = fixture;
-    const commitId = "c".repeat(40);
+    const commitId = "c".repeat(fixture.parentCommitSha.length);
     const layer = makeHybridVcsProcessLayer(({ args }) => {
       const [command, subcommand] = args.filter((arg) => !arg.startsWith("--"));
       if (command === "workspace" && subcommand === "list") {
@@ -528,6 +530,15 @@ describe("JjVcsDriver", () => {
       since: "one by the agent\r\ntwo\r\nthree by the user\n",
       undone: "one\r\ntwo\r\nthree by the user\n",
     },
+    {
+      // The two lines differ in nothing but their endings.
+      endings: "Unix, next to the user's own Windows",
+      gitattributes: "* text=auto\n",
+      before: "one\ntwo\n",
+      turn: "one\nthree\ntwo\n",
+      since: "one\nthree\r\nby the user\nthree\ntwo\n",
+      undone: "one\nthree\r\nby the user\ntwo\n",
+    },
   ])("undoes a turn's edit in a file with $endings line endings", async (file) => {
     const { cp, root, write, snapshot } = await openCheckpoints();
 
@@ -550,7 +561,119 @@ describe("JjVcsDriver", () => {
     expect(NodeFS.readFileSync(NodePath.join(root, "app.ts"), "utf8")).toBe(file.undone);
   });
 
-  it("sees a change that a clean filter leaves out of the snapshots", async () => {
+  it.each(["sha1", "sha256"])(
+    "puts files back byte for byte whatever .gitattributes says (%s)",
+    async (objectFormat) => {
+      const { backingGitDir, cp, root, write, snapshot } = await openCheckpoints(objectFormat);
+      const read = (name: string) => NodeFS.readFileSync(NodePath.join(root, name), "utf8");
+      const files = {
+        "windows.ts": windowsLines("one", "two"),
+        "mixed.ts": "one\ntwo\r\n",
+        "unix.bat": "one\ntwo\n",
+      };
+      write(".gitattributes", "* text=auto\n*.bat text eol=crlf\n");
+      for (const [name, text] of Object.entries(files)) write(name, text);
+      const before = await snapshot(0);
+
+      // Undo deletes a file the turn created only while its content is the snapshot's.
+      write("created.ts", windowsLines("by the agent"));
+      const deleted = ["windows.ts", "unix.bat"] as const;
+      for (const name of deleted) NodeFS.rmSync(NodePath.join(root, name));
+      const after = await snapshot(1);
+      const [created] = await Effect.runPromise(
+        cp.hashWorktreePaths({ cwd: root, paths: ["created.ts"] }),
+      );
+      expect(created?.oid).toBe(
+        execFileSync("git", ["rev-parse", `${after}:created.ts`], {
+          cwd: backingGitDir,
+          encoding: "utf8",
+        }).trim(),
+      );
+
+      await Effect.runPromise(
+        cp.restoreCheckpointPaths({
+          cwd: root,
+          checkpointCommit: before,
+          restorePaths: deleted,
+          deletePaths: ["created.ts"],
+        }),
+      );
+      expect(deleted.map(read)).toEqual(deleted.map((name) => files[name]));
+
+      for (const name of Object.keys(files)) write(name, "by the agent\n");
+      await Effect.runPromise(
+        cp.restoreCheckpoint({
+          cwd: root,
+          checkpointRef: CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/0"),
+        }),
+      );
+      expect(Object.keys(files).map(read)).toEqual(Object.values(files));
+    },
+  );
+
+  it.each([
+    ["from before they held exact bytes", "Threadlines checkpoint: "],
+    ["of a Git checkout", "threadlines checkpoint ref="],
+  ])("restores a snapshot %s the way Git took it", async (_, subject) => {
+    const { backingGitDir, cp, root, write } = await openCheckpoints();
+    write(".gitattributes", "*.bat text eol=crlf\n");
+    write("run.bat", windowsLines("one", "two"));
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_DIR: backingGitDir,
+          GIT_WORK_TREE: root,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    git("add", ".gitattributes", "run.bat");
+    const checkpointRef = CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/0");
+    const message = `${subject}${checkpointRef}\n\nthreadlines-checkout: here`;
+    const checkpointCommit = git("commit-tree", git("write-tree"), "-m", message);
+    git("update-ref", checkpointRef, checkpointCommit);
+    expect(git("cat-file", "blob", `${checkpointCommit}:run.bat`)).toBe("one\ntwo");
+
+    // A turn that began with it ends the same way, so only its own file differs.
+    write("created.bat", windowsLines("by the agent"));
+    const { commitOid } = await Effect.runPromise(
+      cp.stageCheckpoint!({
+        cwd: root,
+        checkpointRef: CheckpointRef.make("refs/threadlines/checkpoints/t1/turn/1"),
+        asOf: { sinceMs: 0, timeMs: Infinity, earlierCommit: checkpointCommit },
+      }),
+    );
+    expect(git("diff-tree", "-r", "--name-only", checkpointCommit, commitOid)).toBe(
+      "app.ts\ncreated.bat",
+    );
+
+    const restorePaths = (from: string) =>
+      cp.restoreCheckpointPaths({
+        cwd: root,
+        checkpointCommit: from,
+        restorePaths: ["run.bat"],
+        deletePaths: [],
+      });
+    const restores = [
+      cp.restoreCheckpoint({ cwd: root, checkpointRef }),
+      restorePaths(checkpointCommit),
+      restorePaths(commitOid),
+    ];
+    for (const restore of restores) {
+      write("run.bat", "by the agent\r\n");
+      await Effect.runPromise<unknown, unknown>(restore);
+      expect(NodeFS.readFileSync(NodePath.join(root, "run.bat"), "utf8")).toBe(
+        windowsLines("one", "two"),
+      );
+    }
+  });
+
+  it("keeps what a clean filter would take out in the snapshots", async () => {
     const { backingGitDir, cp, root, write, snapshot } = await openCheckpoints();
     execFileSync("git", ["config", "filter.private.clean", "sed '/^private/d'"], {
       cwd: backingGitDir,
@@ -564,10 +687,10 @@ describe("JjVcsDriver", () => {
       }).trim();
     const oid = await inSnapshot(0);
     write("app.ts", "one\nprivate note by the user\n");
-    expect(await inSnapshot(1)).toBe(oid);
 
     // Taken for unchanged, the file would be written over and the note lost.
     const [now] = await Effect.runPromise(cp.hashWorktreePaths({ cwd: root, paths: ["app.ts"] }));
     expect(now?.oid).not.toBe(oid);
+    expect(await inSnapshot(1)).toBe(now?.oid);
   });
 });

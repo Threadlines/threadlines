@@ -17,6 +17,8 @@ export interface ParsedWorktreeSnapshot extends VcsWorktreeSnapshot {
   readonly workingTreeSha: string | null;
   readonly indexTreeSha: string | null;
   readonly indexCommitSha: string | null;
+  /** Git took it without attributes, and has to put its files back that way. */
+  readonly exactBytes: boolean;
   /**
    * True only when this snapshot commit has matching local provenance in
    * `<gitCommonDir>/threadlines-snapshots-meta.json`. Unverified refs (such as
@@ -39,6 +41,8 @@ export interface WorktreeSnapshotCommitMetadata {
   readonly changedFileCount: number;
   readonly capturedAt: string;
   readonly copyWorktreeInclude: boolean;
+  /** Only in a Jujutsu workspace. */
+  readonly exactBytes?: boolean;
 }
 
 /**
@@ -108,6 +112,7 @@ export function buildWorktreeSnapshotCommitMessage(meta: WorktreeSnapshotCommitM
     `Threadlines-Changed-Files: ${Math.max(0, Math.floor(meta.changedFileCount))}`,
     `Threadlines-Captured-At: ${encodeSingleLineTrailerValue(meta.capturedAt)}`,
     `Threadlines-Copy-Worktree-Include: ${meta.copyWorktreeInclude ? "true" : "false"}`,
+    ...(meta.exactBytes === true ? ["Threadlines-Exact-Bytes: true"] : []),
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -200,6 +205,7 @@ export function parseWorktreeSnapshotCommit(input: {
     changedFileCount,
     capturedAt,
     copyWorktreeInclude,
+    exactBytes: trailers.get("Threadlines-Exact-Bytes") === "true",
     trustedLocalProvenance: false,
   };
 }

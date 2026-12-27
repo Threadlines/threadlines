@@ -46,8 +46,10 @@ export const undoFileEdits = Effect.fn("undoFileEdits")(function* <E>(input: {
       readonly maxOutputBytes?: number;
     },
   ) => Effect.Effect<VcsProcessOutput, E>;
+  /** Whether Git converted the files in a snapshot by their attributes. Left out, it did. */
+  readonly followsAttributes?: (commit: string) => Effect.Effect<boolean, E>;
 }) {
-  const { git, path } = input;
+  const { git, path, followsAttributes = () => Effect.succeed(true) } = input;
   // The merged result is written back as UTF-8 text; refuse anything
   // that does not round-trip so untouched bytes can never be mangled.
   let content: string;
@@ -128,7 +130,7 @@ export const undoFileEdits = Effect.fn("undoFileEdits")(function* <E>(input: {
     if (isWindowsText && !takesCrOut && !putsCrBack) {
       windowsEndings = "all";
       driftRegions = yield* driftTo(text, "--ignore-cr-at-eol");
-    } else if (isConverted && !putsCrBack) {
+    } else if (isConverted && !putsCrBack && (yield* followsAttributes(fromCommit))) {
       driftRegions = yield* driftTo(unixText(text));
       // Git leaves them on in a file that was committed with them. Then the bytes
       // decide, since lines can differ in nothing else.

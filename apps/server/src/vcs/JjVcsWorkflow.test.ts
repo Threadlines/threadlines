@@ -69,6 +69,22 @@ const errOut = (stderr: string, exitCode = 1): VcsProcess.VcsProcessOutput => ({
   stderrTruncated: false,
 });
 
+/** `jj workspace add`, which makes the workspace's folder but not the one around it. */
+function addWorkspaceLikeJj(target: string, jjRepoDir: string): VcsProcess.VcsProcessOutput {
+  if (!NodeFS.existsSync(NodePath.dirname(target))) {
+    return errOut(
+      `Error: Cannot access ${target}\nCaused by: No such file or directory (os error 2)\n`,
+    );
+  }
+  NodeFS.mkdirSync(NodePath.join(target, ".jj", "working_copy"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(target, ".jj", "repo"),
+    NodePath.relative(NodePath.join(target, ".jj"), jjRepoDir),
+    "utf8",
+  );
+  return okOut("");
+}
+
 function makeCommitRecord(opts: {
   commitId: string;
   changeId?: string;
@@ -383,9 +399,17 @@ describe("JjVcsWorkflow", () => {
   });
 
   it("refuses deleting the main workspace even with force and snapshots dirty secondary workspaces before removal", async () => {
-    const { root, jjRepoDir } = createPureJjFixture();
+    const { root, jjRepoDir, backingGitDir } = createPureJjFixture();
+    execFileSync("git", ["config", "core.autocrlf", "true"], { cwd: backingGitDir });
     const secondary = createSecondaryWorkspace(jjRepoDir);
-    NodeFS.writeFileSync(NodePath.join(secondary, "wip.ts"), "export const wip = true;\n", "utf8");
+    const wip = "export const wip = true;\r\n";
+    NodeFS.writeFileSync(NodePath.join(secondary, "wip.ts"), wip, "utf8");
+    NodeFS.writeFileSync(NodePath.join(secondary, "wip.bat"), "echo wip\n", "utf8");
+    NodeFS.writeFileSync(
+      NodePath.join(secondary, ".gitattributes"),
+      "*.ts text\n*.bat text eol=crlf\n",
+      "utf8",
+    );
     const jjCalls: string[][] = [];
 
     const layer = makeWorkflowLayer((input) => {
@@ -421,6 +445,10 @@ describe("JjVcsWorkflow", () => {
       if (sub[0] === "diff" && sub[1] === "--git") {
         return okOut("diff --git a/wip.ts b/wip.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+wip\n");
       }
+      if (sub[0] === "workspace" && sub[1] === "add") return addWorkspaceLikeJj(sub[2]!, jjRepoDir);
+      if (sub[0] === "bookmark" && sub[1] === "create" && sub[2] === "feat/ws") {
+        return errOut("Error: Bookmark already exists: feat/ws");
+      }
       return okOut("");
     });
 
@@ -455,6 +483,39 @@ describe("JjVcsWorkflow", () => {
     expect(snapshots.snapshots).toHaveLength(1);
     expect(snapshots.snapshots[0]?.branch).toBe("feat/ws");
     expect(snapshots.snapshots[0]?.hasWorkingTreeChanges).toBe(true);
+
+    // The snapshot brings its files back byte for byte, whatever .gitattributes says.
+    const { refName } = snapshots.snapshots[0]!;
+    const restoreFiles = async () => {
+      const path = NodePath.join(makeTempDir("jj-restored-"), "ws");
+      await Effect.runPromise(
+        workflow.restoreWorktreeSnapshot({
+          cwd: root,
+          refName,
+          branch: "feat/restored",
+          path,
+          deleteSnapshot: false,
+        }),
+      );
+      return ["wip.ts", "wip.bat"].map((name) =>
+        NodeFS.readFileSync(NodePath.join(path, name), "utf8"),
+      );
+    };
+    expect(await restoreFiles()).toEqual([wip, "echo wip\n"]);
+
+    // One from before that was so does not say it is, and goes back the way Git took it.
+    const git = (args: string[], input?: string) =>
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+        cwd: backingGitDir,
+        encoding: "utf8",
+        ...(input !== undefined ? { input } : {}),
+      });
+    const message = git(["show", "--no-patch", "--format=%B", refName]);
+    const older = message.replace(/^Threadlines-Exact-Bytes: true\n/mu, "");
+    expect(older).not.toBe(message);
+    const commit = git(["commit-tree", `${refName}^{tree}`, "-F", "-"], older).trim();
+    git(["update-ref", refName, commit]);
+    expect(await restoreFiles()).toEqual([wip, "echo wip\r\n"]);
   });
 
   it("fails closed on revset errors, rebases @ when fetch fast-forwards a tracked parent bookmark, and lists parent-bookmark workspaces", async () => {
@@ -878,14 +939,11 @@ describe("JjVcsWorkflow", () => {
       jjCalls.push(sub);
       if (sub[0] === "workspace" && sub[1] === "add") {
         const target = sub[2]!;
-        NodeFS.mkdirSync(NodePath.join(target, ".jj", "working_copy"), { recursive: true });
-        NodeFS.writeFileSync(
-          NodePath.join(target, ".jj", "repo"),
-          NodePath.relative(NodePath.join(target, ".jj"), jjRepoDir),
-          "utf8",
-        );
-        NodeFS.writeFileSync(NodePath.join(target, ".gitignore"), ".env.local\n", "utf8");
-        return okOut("");
+        const added = addWorkspaceLikeJj(target, jjRepoDir);
+        if (added.exitCode === 0) {
+          NodeFS.writeFileSync(NodePath.join(target, ".gitignore"), ".env.local\n", "utf8");
+        }
+        return added;
       }
       if (sub[0] === "bookmark" && sub[1] === "create") {
         return failBookmarkCreate ? errOut("Bookmark already exists") : okOut("");
@@ -930,9 +988,10 @@ describe("JjVcsWorkflow", () => {
     expect(jjCalls.some((c) => c[0] === "bookmark" && c[1] === "set")).toBe(false);
     expect(jjCalls.some((c) => c[0] === "workspace" && c[1] === "forget")).toBe(true);
 
-    // 2. Successful createWorktree copies .worktreeinclude gitignored files.
+    // 2. Successful createWorktree makes the folders around it and copies .worktreeinclude
+    // gitignored files.
     failBookmarkCreate = false;
-    const okPath = NodePath.join(makeTempDir("jj-ok-"), "ws-ok");
+    const okPath = NodePath.join(makeTempDir("jj-ok-"), "threadlines", "ws-ok");
     await Effect.runPromise(
       workflow.createWorktree({
         cwd: root,
