@@ -7,7 +7,7 @@ import type { OrchestrationThreadShell } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import { WorktreeBuildFiles } from "./WorktreeBuildFiles.ts";
+import { type ClearWorktreeResult, WorktreeBuildFiles } from "./WorktreeBuildFiles.ts";
 import {
   age,
   CARGO,
@@ -18,8 +18,29 @@ import {
   OLD,
   PACKAGES,
   put,
+  wait,
 } from "./WorktreeBuildFiles.test-helper.ts";
 import { readRealFolderIdentity } from "./clearableFolders.ts";
+
+/**
+ * Clears after the program in the folder ended. A busy Windows can refuse at
+ * first: something still has a file open, or the list of programs took too long,
+ * which is 30 seconds. Any other reason to skip fails at once.
+ */
+async function expectClearedOnceFree(clear: () => Promise<ClearWorktreeResult>) {
+  const giveUpAt = performance.now() + 40_000;
+  let result = await clear();
+  while (
+    result.status === "skipped" &&
+    /in use by|could not check for running programs/iu.test(result.reason) &&
+    performance.now() < giveUpAt
+  ) {
+    await wait(100);
+    result = await clear();
+  }
+  // Unlike `toMatchObject`, a failure here shows the reason.
+  expect(result).toEqual(expect.objectContaining({ status: "cleared" }));
+}
 
 describe("WorktreeBuildFiles", () => {
   it("clears an idle worktree and keeps its checkout, age and thread as they were", async () => {
@@ -155,10 +176,10 @@ describe("WorktreeBuildFiles", () => {
       program.kill();
       await new Promise((resolve) => program.once("exit", resolve));
     }
-    expect(await f.clear(target)).toMatchObject({ status: "cleared" });
+    await expectClearedOnceFree(() => f.clear(target));
     expect(await exists(NodePath.join(target, "README.md"))).toBe(true);
     expect(await f.leftovers(target)).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 
   // Windows lets a folder move while a program in it runs, and pnpm's files have
   // other names elsewhere, so neither a refused move nor a leftover file tells.
@@ -205,8 +226,8 @@ describe("WorktreeBuildFiles", () => {
           await new Promise((resolve) => program.once("exit", resolve));
         }
       }
-      expect(await f.clear(used)).toMatchObject({ status: "cleared" });
-      expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+      await expectClearedOnceFree(() => f.clear(used));
+      await expectClearedOnceFree(() => f.clearProject(f.repo));
     },
     120_000,
   );
