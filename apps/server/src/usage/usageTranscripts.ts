@@ -8,6 +8,7 @@
  */
 import type { UsageProviderKind, UsageTokenTotals } from "@threadlines/contracts";
 import { isWindowsAbsolutePath } from "@threadlines/shared/path";
+import * as Schema from "effect/Schema";
 
 export interface UsageRecord {
   readonly provider: UsageProviderKind;
@@ -279,15 +280,16 @@ export function parseClaudeLine(line: string): UsageRecord | null {
  * from the most recent `turn_context`. Sessions that switch models mid-run
  * attribute correctly from the switch onward.
  */
-export interface CodexScanState {
-  model: string;
-  sessionId: string;
-  lastUsageSignature: string | null;
-  sawSessionMeta: boolean;
+export const CodexScanState = Schema.Struct({
+  model: Schema.mutableKey(Schema.String),
+  sessionId: Schema.mutableKey(Schema.String),
+  lastUsageSignature: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  sawSessionMeta: Schema.mutableKey(Schema.Boolean),
   /** While true, leading usage events are re-stamped copies of parent history. */
-  suppressingForkCopies: boolean;
-  forkCopyAnchorMs: number;
-}
+  suppressingForkCopies: Schema.mutableKey(Schema.Boolean),
+  forkCopyAnchorMs: Schema.mutableKey(Schema.Number),
+});
+export type CodexScanState = typeof CodexScanState.Type;
 
 export function initialCodexScanState(): CodexScanState {
   return {

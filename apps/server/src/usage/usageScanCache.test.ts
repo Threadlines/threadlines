@@ -7,7 +7,7 @@ import {
   pruneScanCache,
   type ScanCache,
 } from "./usageScanCache.ts";
-import type { UsageRecord } from "./usageTranscripts.ts";
+import { initialCodexScanState, type UsageRecord } from "./usageTranscripts.ts";
 
 function record(overrides: Partial<UsageRecord> = {}): UsageRecord {
   return {
@@ -51,6 +51,19 @@ describe("scan cache round trip", () => {
       provider: "muse",
       records: [record({ provider: "muse", model: "muse-spark-1.3" })],
     });
+    // A transcript in use is read on from here after a restart.
+    original.set("/e.jsonl", {
+      size: 10,
+      mtimeMs: 300,
+      provider: "codex",
+      records: [record({ provider: "codex" })],
+      resume: {
+        nextOffset: 10,
+        tailSignature: "7b7d0a",
+        folder: null,
+        codex: { ...initialCodexScanState(), model: "gpt" },
+      },
+    });
 
     const restored = decodeScanCache(JSON.parse(JSON.stringify(encodeScanCache(original))));
 
@@ -58,6 +71,18 @@ describe("scan cache round trip", () => {
     expect(restored.get("/b.jsonl")).toEqual(original.get("/b.jsonl"));
     expect(restored.get("/c.jsonl")).toEqual(original.get("/c.jsonl"));
     expect(restored.get("/d.jsonl")).toEqual(original.get("/d.jsonl"));
+    expect(restored.get("/e.jsonl")).toEqual(original.get("/e.jsonl"));
+  });
+
+  it("reads a file whole again when where it ended makes no sense", () => {
+    const encoded = encodeScanCache(cacheWith([["/a.jsonl", 100, [record()]]]));
+    const poisoned = {
+      ...encoded,
+      files: { "/a.jsonl": { ...encoded.files["/a.jsonl"]!, g: { nextOffset: "10" } } },
+    };
+    const restored = decodeScanCache(JSON.parse(JSON.stringify(poisoned))).get("/a.jsonl");
+    expect(restored?.records).toHaveLength(1);
+    expect(restored?.resume).toBeUndefined();
   });
 
   it("interns repeated model and session strings", () => {

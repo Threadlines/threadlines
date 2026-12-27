@@ -56,6 +56,8 @@ import { orderPullRequestEnvironments } from "~/lib/pullRequestsReactQuery";
 import { type AppState, selectWorkspaceProjectsAcrossEnvironments, useStore } from "~/store";
 
 const ISSUE_LIST_STALE_TIME_MS = 30_000;
+/** Kept long enough that coming back to the page shows its rows at once. */
+const ISSUE_LIST_GC_TIME_MS = 30 * 60_000;
 const ISSUE_DETAIL_STALE_TIME_MS = 15_000;
 const ISSUE_DETAIL_GC_TIME_MS = 15 * 60_000;
 const WORKSPACE_ISSUE_ACTIVITY_STALE_TIME_MS = 60_000;
@@ -258,6 +260,7 @@ export function issueListFirstPageQueryOptions(input: {
     retry: false,
     queryFn: () => ensureEnvironmentApi(input.environmentId).issues.list(input.listInput),
     staleTime: input.staleTimeMs ?? ISSUE_LIST_STALE_TIME_MS,
+    gcTime: ISSUE_LIST_GC_TIME_MS,
     refetchOnWindowFocus: input.refetchOnWindowFocus ?? false,
     ...(input.refetchIntervalMs !== undefined
       ? {

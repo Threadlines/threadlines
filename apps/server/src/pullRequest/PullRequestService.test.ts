@@ -3202,26 +3202,36 @@ describe("PullRequestService viewed files", () => {
           unresolvedThreadCount: 2,
         };
 
+        const detailAsked = yield* Deferred.make<void>();
         const provider: PullRequestProviderApi = {
           ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
           getViewer: () => Effect.succeed("alice"),
+          // Answers only once the pull request was asked for too: neither waits for the other.
           getRepositoryAccess: () =>
-            Effect.succeed({
-              writeAccess: "denied" as const,
-              mergeMethods: ["squash" as const],
-              defaultBranch: "main",
-              autoMergeAllowed: true,
-            }),
+            Deferred.await(detailAsked).pipe(
+              Effect.as({
+                writeAccess: "denied" as const,
+                mergeMethods: ["squash" as const],
+                defaultBranch: "main",
+                autoMergeAllowed: true,
+              }),
+            ),
           getChangeRequest: () =>
-            failNextRead
-              ? Effect.fail({
-                  _tag: "PullRequestProviderError" as const,
-                  provider: "github" as const,
-                  operation: "detail",
-                  reason: "failed" as const,
-                  detail: "temporary read failure",
-                } as never)
-              : Effect.succeed(baseProviderDetail),
+            Deferred.succeed(detailAsked, undefined).pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  failNextRead
+                    ? Effect.fail({
+                        _tag: "PullRequestProviderError" as const,
+                        provider: "github" as const,
+                        operation: "detail",
+                        reason: "failed" as const,
+                        detail: "temporary read failure",
+                      } as never)
+                    : Effect.succeed(baseProviderDetail),
+                ),
+              ),
+            ),
           getDiff: () =>
             Effect.sync(() => {
               diffReads += 1;

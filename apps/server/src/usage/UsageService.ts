@@ -109,7 +109,7 @@ import {
   listCursorSdkRunFiles,
   listTranscriptFiles,
   readDirectoryVolumeId,
-  readTranscriptRecords,
+  readTranscript,
   type TranscriptFile,
   type UsageFileFormat,
 } from "./usageTranscriptReader.ts";
@@ -630,17 +630,32 @@ export const make = Effect.gen(function* () {
         return cached.records;
       }
 
+      const isGrown = cached?.provider === provider && size > cached.size;
       const parsed = yield* Effect.promise(() =>
-        readTranscriptRecords(filePath, provider, mtimeMs, format),
+        readTranscript(
+          filePath,
+          provider,
+          mtimeMs,
+          format,
+          isGrown && cached.resume !== undefined
+            ? { records: cached.records, resume: cached.resume }
+            : undefined,
+        ),
       );
       // A read failure is not an empty transcript: caching it under this
       // (size, mtime) would silently drop the file's usage until it changes.
       if (parsed === null) return [];
       // Stored already de-duplicated within the file, which is the bulk of all
       // duplicates. The aggregator still runs the cross-file dedupe pass.
-      const records = dedupeWithinFile(parsed);
+      const records = dedupeWithinFile(parsed.records);
 
-      fileCache.set(filePath, { size, mtimeMs, provider, records });
+      fileCache.set(filePath, {
+        size,
+        mtimeMs,
+        provider,
+        records,
+        ...(parsed.resume === null ? {} : { resume: parsed.resume }),
+      });
       markCacheDirty();
       return records;
     });

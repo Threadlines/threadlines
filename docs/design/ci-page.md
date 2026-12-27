@@ -204,9 +204,12 @@ The numbers below are GitHub's. Another host's are the same share of its own all
   interval stretches past 15 repositories, so turning one more on always works.
 
 - Insights read nothing until the tab is open. The first look at a busy repository takes about
-  30 requests in three parts (measured: 1,800 runs in 21 s, the first numbers after 5 s).
-  After that a look is 2 or 3 requests, at most every 5 minutes. The jobs of a workflow are
-  one request for each run looked into, 28 at most, and are read once.
+  40 requests in two parts: the month on show, then the one it is compared with. Ten go side by
+  side, because GitHub needs 1.5 to 2 s for each page of 100 runs however many it is asked for,
+  and answers twenty at once no sooner (measured: 2,600 runs in 10 to 12 s, the month on show
+  after 6 to 8 s). One answer stops at about 40 requests. After that a look is a page of each day
+  that may have changed, at most every 5 minutes. The jobs of a workflow are one request for each
+  run looked into, 28 at most, ten at once with the rest, and are read once.
 - Above 2,500 requests in the last hour Insights read no older runs. The page shows what is
   kept and says from which day.
 

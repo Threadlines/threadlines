@@ -35,9 +35,14 @@ const makeHarness = Effect.gen(function* () {
     jobs: new Map<string, ReadonlyArray<CiJob>>(),
     history: { byTime: true, attempts: "readable", hasJobs: true } as CiSource["history"],
     refused: false,
+    /** Pages after this one fail. */
+    lastPage: Infinity,
     holdingBack: false,
     lists: [] as CiRunsQuery[],
     jobReads: [] as string[],
+    /** How many questions it had to answer at the same time. */
+    underWay: 0,
+    mostUnderWay: 0,
   };
   const addRun = (daysAgo: number, overrides: Partial<CiRun> = {}) => {
     const at = START - daysAgo * DAY_MS;
@@ -68,14 +73,19 @@ const makeHarness = Effect.gen(function* () {
     );
     return id;
   };
-  const asked = <A>(answer: () => A) =>
-    Effect.suspend(() =>
-      host.refused
-        ? Effect.fail(
-            new CiServiceError({ operation: "test", reason: "not-found", detail: "Not found." }),
-          )
-        : Effect.succeed(answer()),
-    );
+  const asked = <A>(answer: () => A, fails = false) =>
+    Effect.gen(function* () {
+      host.underWay += 1;
+      host.mostUnderWay = Math.max(host.mostUnderWay, host.underWay);
+      yield* Effect.yieldNow;
+      host.underWay -= 1;
+      if (!host.refused && !fails) return answer();
+      return yield* new CiServiceError({
+        operation: "test",
+        reason: "not-found",
+        detail: "Not found.",
+      });
+    });
   const ci = Layer.mock(CiService)({
     source: () =>
       asked(() => ({ key: "github.com/owner/repo", host: "github.com", history: host.history })),
@@ -96,7 +106,7 @@ const makeHarness = Effect.gen(function* () {
           hasMore: found.length > end,
           ...(host.history.byTime ? { total: found.length } : {}),
         };
-      }),
+      }, query.page > host.lastPage),
     readJobs: (_ref, { runId, earlierAttempt }) =>
       asked(() => {
         const read = earlierAttempt === undefined ? runId : `${runId}/${earlierAttempt}`;
@@ -136,6 +146,46 @@ it.effect("reads the past once, and afterwards only the days that can change", (
       host.lists.map(({ createdSince }) => createdSince),
       ["2026-12-25T00:00:00Z"],
     );
+  }),
+);
+
+it.effect("has the month on show in its first answer, also after a very busy week", () =>
+  Effect.gen(function* () {
+    const { host, addRun, insights } = yield* makeHarness;
+    for (let index = 0; index < 2_400; index += 1) addRun((index / 2_400) * 7);
+    addRun(25);
+    addRun(40);
+    const { lines, reading, since } = yield* insights.insights(REPOSITORY);
+    assert.strictEqual(lines[0]?.month.runs, 2_401);
+    assert.strictEqual(since, "2026-11-26T00:00:00Z");
+    assert.strictEqual(reading, "more");
+    assert.strictEqual(host.mostUnderWay, 10);
+  }),
+);
+
+it.effect("keeps no older days when the newest could not be read", () =>
+  Effect.gen(function* () {
+    const { host, addRun, insights, readAll } = yield* makeHarness;
+    for (let index = 0; index < 250; index += 1) addRun(0.4 * (index / 250));
+    addRun(20);
+    host.lastPage = 1;
+    yield* Effect.flip(insights.insights(REPOSITORY));
+    // Otherwise the month would look whole without today's runs.
+    assert.isNull((yield* insights.insights({ ...REPOSITORY, storedOnly: true })).since);
+    host.lastPage = Infinity;
+    assert.strictEqual((yield* readAll).lines[0]?.month.runs, 251);
+  }),
+);
+
+it.effect("stays within its requests when older days are far busier than the last", () =>
+  Effect.gen(function* () {
+    const { host, addRun, insights, readAll } = yield* makeHarness;
+    for (let index = 0; index < 6_000; index += 1) addRun(31 + index / 200);
+    yield* insights.insights(REPOSITORY);
+    host.lists.length = 0;
+    assert.strictEqual((yield* insights.insights(REPOSITORY)).reading, "more");
+    assert.isAtMost(host.lists.length, 40);
+    assert.strictEqual((yield* readAll).reading, "done");
   }),
 );
 
