@@ -19,7 +19,8 @@
  * a stop would otherwise have the agent editing before that capture is taken.
  *
  * In memory: captures and provider turns do not outlive the process, so a
- * turn this process never saw has nothing in flight and is closed at once.
+ * turn this process never saw has nothing in flight and is closed at once. One
+ * that a restart cut off is registered again at startup, already due.
  */
 import type { ProviderTurnHandoffCheckpointFailKind } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
@@ -322,6 +323,10 @@ export const checkpointHandover = {
         gate.due.delete(turnId);
       }
     }),
+
+  /** Whether the next turn went ahead without this one's capture. */
+  isClosed: (threadId: string, turnId: string) =>
+    Effect.map(gateFor(threadId), (gate) => gate.closed.has(turnId)),
 
   /**
    * Run a capture of a turn under its thread's lock. A turn closed by a

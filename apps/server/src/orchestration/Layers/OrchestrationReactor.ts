@@ -30,11 +30,12 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     // Cancel in-flight verifications from a previous process before child recovery inspects them.
     yield* verificationReactor.start();
     // After the sessions the previous process left are settled.
+    const cutTurns = yield* providerCommandReactor.turnsCutByRestart;
     yield* childThreadReactor.start({
-      cutByRestart: yield* providerCommandReactor.threadsCutByRestart,
+      cutByRestart: new Set(cutTurns.map((turn) => turn.threadId)),
     });
     yield* goalWaitReactor.start();
-    yield* checkpointReactor.start();
+    yield* checkpointReactor.start({ cutTurns });
     yield* threadDeletionReactor.start();
     yield* threadDiffStatBaselineReactor.start();
   });

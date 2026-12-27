@@ -231,6 +231,80 @@ describe("user flows", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("quitting mid-turn keeps the agent's edits apart from the user's since", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ turnIdPrefix: "cut" });
+      const inProject = (file: string) => path.join(app.workspaceDir, file);
+      const write = (file: string, text: string) =>
+        Effect.sync(() => fs.writeFileSync(inProject(file), text));
+      const files = () =>
+        Object.fromEntries(
+          ["README.md", "agent.txt", "agent-2.txt", "user.txt"].map((file) => [
+            file,
+            fs.existsSync(inProject(file)) ? fs.readFileSync(inProject(file), "utf8") : null,
+          ]),
+        );
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      yield* app.adapterHarness!.queueTurnResponseForNextSession(
+        agentReply("Half done.", () =>
+          Effect.all([write("README.md", "agent\n"), write("agent.txt", "agent\n")]).pipe(
+            Effect.andThen(Effect.never),
+          ),
+        ),
+      );
+      yield* app.engine.dispatch(userMessage(THREAD, "Edit the readme"));
+      yield* app.waitForThread(THREAD, (thread) => thread.session?.activeTurnId != null);
+      yield* eventually("the agent has edited its files", () => files()["agent.txt"] !== null);
+      yield* app.dispose;
+      yield* write("README.md", "user\n");
+      yield* write("user.txt", "user\n");
+
+      const reopened = yield* openApp({
+        rootDir: app.rootDir,
+        turnIdPrefix: "since",
+        serverSettings: { continueAfterRestart: false },
+      });
+      yield* reopened.adapterHarness!.queueTurnResponseForNextSession(
+        agentReply("Done.", () =>
+          Effect.all([write("README.md", "user\nagent\n"), write("agent-2.txt", "agent\n")]),
+        ),
+      );
+      yield* reopened.engine.dispatch(userMessage(THREAD, "Go on"));
+      const thread = yield* reopened.waitForThread(
+        THREAD,
+        (entry) => entry.latestTurn?.state === "completed" && entry.checkpoints.length === 2,
+      );
+      assert.deepEqual(
+        thread.checkpoints.map((turn) => turn.files.map((file) => file.path)),
+        [["agent.txt"], ["agent-2.txt", "README.md"]],
+      );
+
+      // The scripted agent doesn't know its turn from before, so it can't forget it.
+      yield* reopened.engine.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("stop-before-undo"),
+        threadId: THREAD,
+        createdAt: AT,
+      });
+      yield* reopened.waitForThread(THREAD, (entry) => entry.session?.status === "stopped");
+      yield* reopened.engine.dispatch({
+        type: "thread.checkpoint.revert",
+        commandId: CommandId.make("undo-both"),
+        threadId: THREAD,
+        turnCount: 0,
+        createdAt: AT,
+      });
+      yield* reopened.waitForThread(THREAD, (entry) => entry.checkpoints.length === 0);
+      assert.deepEqual(files(), {
+        "README.md": "user\n",
+        "agent.txt": null,
+        "agent-2.txt": null,
+        "user.txt": "user\n",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("quitting and reopening the app keeps the conversation and the agent's session", () =>
     Effect.gen(function* () {
       const app = yield* openApp();

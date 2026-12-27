@@ -22,6 +22,7 @@ import {
   VcsUnsupportedOperationError,
 } from "@threadlines/contracts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
+import { withoutChangesOutside } from "./checkpointAsOf.ts";
 import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import {
   isPathStrictlyWithin,
@@ -744,6 +745,12 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       maxOutputBytes: 64 * 1024,
     }).pipe(Effect.asVoid, Effect.ignore);
 
+  const commitEnv: NodeJS.ProcessEnv = {
+    GIT_AUTHOR_NAME: "Threadlines",
+    GIT_AUTHOR_EMAIL: "threadlines@users.noreply.github.com",
+    GIT_COMMITTER_NAME: "Threadlines",
+    GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
+  };
   const stageCheckpointCommit = Effect.fn("JjVcsDriver.checkpoints.stageCheckpoint")(
     function* (input: { readonly cwd: string; readonly checkpointRef: CheckpointRef }) {
       const operation = "JjVcsDriver.checkpoints.stageCheckpoint";
@@ -752,13 +759,6 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       const checkoutId = resolveJjCheckpointCheckoutId(layout, workspaceName);
       // Snapshot `@` and inspect parent + conflict state in one jj call.
       const wc = yield* inspectWorkingCopyForCheckpoint(layout.realWorkspaceRoot, false);
-
-      const commitEnv: NodeJS.ProcessEnv = {
-        GIT_AUTHOR_NAME: "Threadlines",
-        GIT_AUTHOR_EMAIL: "threadlines@users.noreply.github.com",
-        GIT_COMMITTER_NAME: "Threadlines",
-        GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
-      };
 
       const treeOid = yield* withTempIndexFile((tempIndex) =>
         Effect.gen(function* () {
@@ -859,10 +859,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         });
       }
 
-      return {
-        commitOid,
-        headCommit: wc.headCommit,
-      } satisfies VcsDriver.VcsStagedCheckpoint;
+      return { commitOid, headCommit: wc.headCommit, conflicted: wc.jjConflict };
     },
   );
 
@@ -954,7 +951,37 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       });
     }),
 
-    stageCheckpoint: stageCheckpointCommit,
+    stageCheckpoint: ({ asOf, ...input }) =>
+      asOf === undefined
+        ? stageCheckpointCommit(input)
+        : Effect.gen(function* () {
+            const operation = "JjVcsDriver.checkpoints.stageCheckpointAsOf";
+            const staged = yield* stageCheckpointCommit(input);
+            const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
+            const asItWas = yield* withoutChangesOutside({
+              cwd: input.cwd,
+              toplevel: layout.realWorkspaceRoot,
+              staged,
+              asOf,
+              git: (args, options) =>
+                backingGitCommand(operation, layout, args, {
+                  ...options,
+                  env: { ...commitEnv, ...options?.env },
+                }),
+            });
+            // Undo restores a conflicted one from jj's own commit, which has it all.
+            if (staged.conflicted && asItWas.commitOid !== staged.commitOid) {
+              return yield* new VcsProcessExitError({
+                operation,
+                command: "jj status",
+                cwd: input.cwd,
+                exitCode: 0,
+                detail:
+                  "Files changed after the turn, and a conflicted Jujutsu working copy cannot be saved without those changes.",
+              });
+            }
+            return asItWas;
+          }),
 
     resolveHeadCommit,
 

@@ -483,6 +483,7 @@ const ProjectionThreadTurnOverlapDbRowSchema = Schema.Struct({
 const ThreadTurnOverlapLookupInput = Schema.Struct({
   excludeThreadId: ThreadId,
   sinceIso: Schema.String,
+  untilIso: Schema.optional(Schema.String),
 });
 const ProjectionLatestTurnDbRowSchema = Schema.Struct({
   threadId: ProjectionThread.fields.threadId,
@@ -1922,6 +1923,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             turns.started_at >= ${request.sinceIso}
             OR turns.completed_at >= ${request.sinceIso}
           )
+          ${request.untilIso === undefined ? sql`` : sql`AND turns.started_at <= ${request.untilIso}`}
       `,
   });
 

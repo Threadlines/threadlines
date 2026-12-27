@@ -4,6 +4,7 @@ import type {
   StoredWorktreeOwner,
 } from "./storedWorktrees.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
+import { withoutChangesOutside } from "./checkpointAsOf.ts";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
@@ -1996,18 +1997,18 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   // A previous dirty snapshot often still matches at the next turn boundary.
   // This only predicts which loose object to write. Scratch validates the tree.
   const recentDirtyTrees = new Map<string, { head: string; tree: string }>();
+  const commitEnv: NodeJS.ProcessEnv = {
+    GIT_AUTHOR_NAME: "Threadlines",
+    GIT_AUTHOR_EMAIL: "threadlines@users.noreply.github.com",
+    GIT_COMMITTER_NAME: "Threadlines",
+    GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
+    LC_ALL: "C",
+    LANGUAGE: "C",
+  };
   const stageCheckpointCommit = Effect.fn("GitVcsDriver.checkpoints.stageCheckpoint")(
     function* (input: { readonly cwd: string; readonly checkpointRef: CheckpointRef }) {
       const operation = "GitVcsDriver.checkpoints.stageCheckpoint";
       yield* ensureLegacyCheckpointRefsMigrated(input.cwd);
-      const commitEnv: NodeJS.ProcessEnv = {
-        GIT_AUTHOR_NAME: "Threadlines",
-        GIT_AUTHOR_EMAIL: "threadlines@users.noreply.github.com",
-        GIT_COMMITTER_NAME: "Threadlines",
-        GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
-        LC_ALL: "C",
-        LANGUAGE: "C",
-      };
       // Read HEAD commit + tree OID and checkout dirs in one `rev-parse` call
       // so scratchIndex skips its own `rev-parse` and caches `ls-tree` by tree OID.
       const { head, dirs } = yield* resolveHeadAndCheckoutDirs(input.cwd);
@@ -2302,7 +2303,26 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       });
     }),
 
-    stageCheckpoint: stageCheckpointCommit,
+    stageCheckpoint: ({ asOf, ...input }) =>
+      asOf === undefined
+        ? stageCheckpointCommit(input)
+        : Effect.gen(function* () {
+            const staged = yield* stageCheckpointCommit(input);
+            return yield* withoutChangesOutside({
+              cwd: input.cwd,
+              toplevel: yield* resolveWorktreeToplevel(input.cwd),
+              staged,
+              asOf,
+              git: (args, options) =>
+                execute({
+                  operation: "GitVcsDriver.checkpoints.stageCheckpointAsOf",
+                  cwd: input.cwd,
+                  args,
+                  ...options,
+                  env: { ...commitEnv, ...options?.env },
+                }),
+            });
+          }),
 
     resolveHeadCommit,
 

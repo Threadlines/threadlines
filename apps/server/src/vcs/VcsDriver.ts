@@ -170,12 +170,22 @@ export interface VcsStagedCheckpoint {
   readonly headCommit: string | null;
 }
 
+/** Asks for a snapshot of the checkout as a turn left it at `timeMs` (epoch ms). */
+export interface VcsCheckpointAsOf {
+  /** When the turn began (epoch ms). */
+  readonly sinceMs: number;
+  readonly timeMs: number;
+  /** An earlier snapshot's commit: a file not changed between the two stays as it has it. */
+  readonly earlierCommit: string;
+}
+
 export interface VcsCheckpointOps {
   readonly captureCheckpoint: (input: VcsCaptureCheckpointInput) => Effect.Effect<void, VcsError>;
   /** Builds a checkpoint commit object without updating refs yet, for two-phase publish. */
   readonly stageCheckpoint?: (input: {
     readonly cwd: string;
     readonly checkpointRef: CheckpointRef;
+    readonly asOf?: VcsCheckpointAsOf;
   }) => Effect.Effect<VcsStagedCheckpoint, VcsError>;
   /** Resolves the current HEAD commit oid, or null for an unborn repository. */
   readonly resolveHeadCommit?: (cwd: string) => Effect.Effect<string | null, VcsError>;

@@ -430,11 +430,13 @@ export interface ProjectionSnapshotQueryShape {
    * window starting at `sinceIso` (a turn that started or completed at/after
    * that stamp). Checkpoint capture uses this to decide whether a checkout was
    * shared at any point during a turn — a session that finished seconds before
-   * capture still contaminated the window's git diff.
+   * capture still contaminated the window's git diff. With `untilIso`, a turn
+   * that started after it is left out.
    */
   readonly listThreadTurnOverlapsSince: (input: {
     readonly excludeThreadId: ThreadId;
     readonly sinceIso: string;
+    readonly untilIso?: string;
   }) => Effect.Effect<ReadonlyArray<ProjectionThreadTurnOverlap>, ProjectionRepositoryError>;
 
   /**

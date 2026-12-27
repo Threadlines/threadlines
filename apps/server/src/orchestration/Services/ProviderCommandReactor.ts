@@ -11,12 +11,28 @@ import type {
   MessageId,
   OrchestrationWarmUpTurnInput,
   ThreadId,
+  TurnId,
 } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
 import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
+
+/** A turn a restart cut off. */
+export interface CutTurn {
+  readonly threadId: ThreadId;
+  /** Null: the provider had not taken it yet. */
+  readonly turnId: TurnId | null;
+  /** When startup found it. */
+  readonly cutAt: string;
+  /**
+   * When its agent stopped, or after a crash the last sign of it: what changed
+   * in the checkout since is not the turn's. Undefined when nothing says, and
+   * for a turn left over from an earlier startup: its thread may have moved on.
+   */
+  readonly stoppedAt?: string | undefined;
+}
 
 /** What became of a turn a restart cut off. */
 export interface CutTurnOutcome {
@@ -70,11 +86,10 @@ export interface ProviderCommandReactorShape {
   ) => Effect.Effect<void, GitCommandError | ProjectionRepositoryError>;
 
   /**
-   * The threads whose turn a restart cut off and that
-   * `continueTurnsCutByRestart` has not dealt with yet. Known once `start`
-   * returns.
+   * The turns a restart cut off that `continueTurnsCutByRestart` has not dealt
+   * with yet, at most one per thread. Known once `start` returns.
    */
-  readonly threadsCutByRestart: Effect.Effect<ReadonlySet<ThreadId>>;
+  readonly turnsCutByRestart: Effect.Effect<ReadonlyArray<CutTurn>>;
 
   /**
    * Continues, or notes as stopped, each turn a restart cut off

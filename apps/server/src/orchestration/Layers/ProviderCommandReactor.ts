@@ -11356,6 +11356,8 @@ const make = Effect.gen(function* () {
   // The ones not dealt with yet. Stop takes a thread out: it does not always
   // raise the chain epoch on a single-agent thread.
   const waitingRestarts = new Map<ThreadId, RestartContinueRecord>();
+  /** When the agent of each turn cut off just now stopped, as far as is known. */
+  const stoppedByRestartAt = new Map<ThreadId, string>();
   if (Option.isSome(scheduledTasks)) {
     yield* scheduledTasks.value.waitForThreads((threadId) => waitingRestarts.has(threadId));
   }
@@ -11366,21 +11368,23 @@ const make = Effect.gen(function* () {
   >();
 
   /**
-   * When the last shutdown began stopping agents, for a session it stopped
-   * itself. Undefined after a crash: nothing then says what was cut off.
+   * When the last shutdown began stopping agents and when it was done, for a
+   * session it stopped itself. Undefined after a crash: nothing then says what
+   * was cut off.
    */
   const cleanStopOf = (threadId: ThreadId, participantId: ThreadParticipantId | null) =>
     providerSessionRuntimes
       .getByThreadId({ threadId: participantSessionKey(threadId, participantId) })
       .pipe(
-        Effect.map((runtime) => {
-          const payload = Option.getOrUndefined(runtime)?.runtimePayload;
-          if (payload === null || typeof payload !== "object") return undefined;
+        Effect.map((found) => {
+          const runtime = Option.getOrUndefined(found);
+          const payload = runtime?.runtimePayload;
+          if (!runtime || payload === null || typeof payload !== "object") return undefined;
           const { lastRuntimeEvent, lastRuntimeEventAt } = payload as Readonly<
             Record<string, unknown>
           >;
           return lastRuntimeEvent === "provider.stopAll" && typeof lastRuntimeEventAt === "string"
-            ? lastRuntimeEventAt
+            ? { since: lastRuntimeEventAt, doneAt: runtime.lastSeenAt }
             : undefined;
         }),
         Effect.orElseSucceed(() => undefined),
@@ -11452,11 +11456,15 @@ const make = Effect.gen(function* () {
     };
   });
 
-  /** What startup needs to continue a session's cut turn, read before the session is settled. */
+  /**
+   * What startup needs to continue a session's cut turn, read before the session is settled.
+   * `startupAt`: startup itself writes on the thread from then on.
+   */
   const cutTurnRecord = Effect.fn("cutTurnRecord")(function* (
     threadId: ThreadId,
     session: OrchestrationSession,
     cutAt: string,
+    startupAt: string,
     continueAfterRestart: boolean,
   ) {
     const turnId = session.activeTurnId;
@@ -11507,11 +11515,31 @@ const make = Effect.gen(function* () {
             },
             continueAfterRestart,
           );
-    const stoppingSince = turnId === null ? undefined : yield* cleanStopOf(threadId, participantId);
+    const cleanStop = turnId === null ? undefined : yield* cleanStopOf(threadId, participantId);
     const stoppedWork =
-      stoppingSince === undefined || turnId === null
+      cleanStop === undefined || turnId === null
         ? []
-        : workStoppedByShutdown(activities, { stoppingSince, turnId, participantId });
+        : workStoppedByShutdown(activities, {
+            stoppingSince: cleanStop.since,
+            turnId,
+            participantId,
+          });
+    // After a crash, the last sign of it is all there is.
+    const stoppedAt =
+      cleanStop?.doneAt ??
+      activities
+        .filter(
+          (activity) =>
+            turnId !== null &&
+            activity.turnId === turnId &&
+            Date.parse(activity.createdAt) < Date.parse(startupAt),
+        )
+        .map((activity) => activity.createdAt)
+        .reduce<string | undefined>(
+          (last, at) => (last === undefined || Date.parse(at) > Date.parse(last) ? at : last),
+          turnRow?.startedAt ?? undefined,
+        );
+    if (stoppedAt !== undefined) stoppedByRestartAt.set(threadId, stoppedAt);
     return {
       threadId,
       turnId,
@@ -11607,7 +11635,7 @@ const make = Effect.gen(function* () {
   );
 
   const settleSessionsFromPreviousProcess = Effect.fn("settleSessionsFromPreviousProcess")(
-    function* () {
+    function* (startupAt: string) {
       const settlement = projectionSnapshotQuery.listStartupSessionSettlementState
         ? yield* projectionSnapshotQuery.listStartupSessionSettlementState()
         : yield* Effect.gen(function* () {
@@ -11768,7 +11796,7 @@ const make = Effect.gen(function* () {
         // this turn was cut off.
         const cut = reportPutBack
           ? null
-          : yield* cutTurnRecord(thread.id, session, createdAt, continueAfterRestart);
+          : yield* cutTurnRecord(thread.id, session, createdAt, startupAt, continueAfterRestart);
         if (cut !== null) {
           yield* restartContinues.put(cut).pipe(Effect.ignoreCause({ log: true }));
           turnsCutByRestart.push({ record: cut, leftOver: false });
@@ -12189,6 +12217,7 @@ const make = Effect.gen(function* () {
 
   const start: ProviderCommandReactorShape["start"] = Effect.fn("start")(function* () {
     reactorScope = yield* Effect.scope;
+    const startupAt = yield* nowIso;
     yield* settleSubagentsFromPreviousProcess().pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
@@ -12205,7 +12234,7 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-    yield* settleSessionsFromPreviousProcess().pipe(
+    yield* settleSessionsFromPreviousProcess(startupAt).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
           "provider command reactor failed to settle sessions left by the previous process",
@@ -13113,7 +13142,14 @@ const make = Effect.gen(function* () {
     warmUp,
     warmUpStandby,
     prepareWorktree,
-    threadsCutByRestart: Effect.sync(() => new Set(waitingRestarts.keys())),
+    turnsCutByRestart: Effect.sync(() =>
+      Array.from(waitingRestarts.values(), ({ threadId, turnId, cutAt }) => ({
+        threadId,
+        turnId,
+        cutAt,
+        stoppedAt: stoppedByRestartAt.get(threadId),
+      })),
+    ),
     continueTurnsCutByRestart,
   } satisfies ProviderCommandReactorShape;
 });
