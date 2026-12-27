@@ -1895,6 +1895,146 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
     }),
   );
 
+  it.effect("reads a chat's questions only when one changes or is still open", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project-question-counts");
+      const threadId = ThreadId.make("thread-question-counts");
+      const at = "2026-03-02T10:00:00.000Z";
+      let eventIndex = 0;
+      const project = (type: string, payload: Record<string, unknown>) =>
+        Effect.suspend(() => {
+          eventIndex += 1;
+          const id = `question-counts-${eventIndex}`;
+          return eventStore
+            .append({
+              type,
+              eventId: EventId.make(`evt-${id}`),
+              aggregateKind: type.startsWith("project.") ? "project" : "thread",
+              aggregateId: type.startsWith("project.") ? projectId : threadId,
+              occurredAt: at,
+              commandId: CommandId.make(`cmd-${id}`),
+              causationEventId: null,
+              correlationId: CorrelationId.make(`cmd-${id}`),
+              metadata: {},
+              payload,
+            } as Parameters<typeof eventStore.append>[0])
+            .pipe(Effect.flatMap((savedEvent) => projectionPipeline.projectEvent(savedEvent)));
+        });
+      const step = (kind: string, requestId: string, turnId: string) =>
+        project("thread.activity-appended", {
+          threadId,
+          activity: {
+            id: EventId.make(`${kind}-${requestId}`),
+            tone: "info",
+            kind,
+            summary: kind,
+            payload: { requestId },
+            turnId: TurnId.make(turnId),
+            createdAt: at,
+          },
+        });
+      const endTurn = (turnId: string, checkpointTurnCount: number) =>
+        project("thread.turn-diff-completed", {
+          threadId,
+          turnId: TurnId.make(turnId),
+          checkpointTurnCount,
+          checkpointRef: CheckpointRef.make(`refs/threadlines/question-counts/${turnId}`),
+          status: "ready",
+          files: [],
+          assistantMessageId: null,
+          completedAt: at,
+          completesTurn: true,
+        });
+      const startSession = project("thread.session-set", {
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: TurnId.make("turn-2"),
+          lastError: null,
+          updatedAt: at,
+        },
+      });
+      const openQuestions = sql<{ readonly pending: number; readonly blocking: number }>`
+        SELECT pending_user_input_count AS "pending", blocking_user_input_count AS "blocking"
+        FROM projection_threads WHERE thread_id = ${threadId}
+      `.pipe(Effect.map((rows) => rows[0]));
+      const none = { pending: 0, blocking: 0 };
+      const one = { pending: 1, blocking: 1 };
+      const storedQuestions = (payload: string) =>
+        sql`
+          UPDATE projection_thread_activities SET payload_json = ${payload}
+          WHERE thread_id = ${threadId} AND kind = 'user-input.requested'
+        `;
+
+      yield* project("project.created", {
+        projectId,
+        title: "Question counts",
+        workspaceRoot: "/tmp/project-question-counts",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* project("thread.created", {
+        threadId,
+        projectId,
+        title: "Question counts",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* step("user-input.requested", "answered", "turn-1");
+      assert.deepEqual(yield* openQuestions, one);
+      yield* step("user-input.resolved", "answered", "turn-1");
+      assert.deepEqual(yield* openQuestions, none);
+      yield* endTurn("turn-1", 1);
+
+      // Unreadable for now, so an event that reads the question fails.
+      yield* storedQuestions("not json");
+      yield* startSession;
+      yield* project("thread.message-sent", {
+        threadId,
+        messageId: MessageId.make("message-question-counts"),
+        role: "user",
+        text: "Carry on",
+        turnId: null,
+        streaming: false,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* step("approval.requested", "approval", "turn-2");
+      yield* endTurn("turn-2", 2);
+      assert.deepEqual(yield* openQuestions, none);
+      yield* storedQuestions(JSON.stringify({ requestId: "answered" }));
+
+      // Undoing the turn that answered opens the question again.
+      yield* step("user-input.requested", "reopened", "turn-1");
+      yield* step("user-input.resolved", "reopened", "turn-2");
+      assert.deepEqual(yield* openQuestions, none);
+      yield* project("thread.reverted", { threadId, turnCount: 1 });
+      assert.deepEqual(yield* openQuestions, one);
+
+      // A chat wrongly left waiting is put right when its row is next refreshed.
+      yield* step("user-input.resolved", "reopened", "turn-3");
+      yield* sql`
+        UPDATE projection_threads
+        SET pending_user_input_count = 1, blocking_user_input_count = 1
+        WHERE thread_id = ${threadId}
+      `;
+      yield* startSession;
+      assert.deepEqual(yield* openQuestions, none);
+    }),
+  );
+
   it.effect("ignores non-stale provider approval response failures", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
