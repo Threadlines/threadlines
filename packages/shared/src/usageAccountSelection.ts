@@ -89,7 +89,7 @@ function namesFable(label: string): boolean {
   return usageScopeHoldsModel({ name: "Fable", models: ["Fable"] }, label);
 }
 
-function isClaudeFable(provider: ServerProvider, selection: ModelSelection): boolean {
+export function isClaudeFable(provider: ServerProvider, selection: ModelSelection): boolean {
   return (
     provider.driver === "claudeAgent" &&
     (namesFable(selection.model) || namesFable(listedModel(provider, selection.model)?.name ?? ""))

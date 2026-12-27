@@ -943,11 +943,22 @@ describe("decider continue at reset", () => {
       ).rejects.toThrow("bill per use");
     });
 
-    it("refuses to take Claude Fast Mode to the picked account", async () => {
+    it.each([
+      { sentTo: primary, picked: alternate },
+      // This one never started, so the session is still on the account picked now.
+      { sentTo: alternate, picked: primary },
+    ])("refuses to take Fast Mode from $sentTo to $picked", async ({ sentTo, picked }) => {
       const options = [{ id: "fastMode", value: true }];
-      const fast = { ...thread, modelSelection: { ...thread.modelSelection, options } };
+      const fast = { ...thread.modelSelection, instanceId: sentTo, options };
+      const before = makeReadModel({
+        ...thread,
+        modelSelection: fast,
+        sentModels: { primary: fast },
+        session: { ...failedSession, providerInstanceId: primary, lastErrorAt },
+      });
+      const command = { ...retry, retryAccount: { ...retry.retryAccount, instanceId: picked } };
 
-      await expect(run(makeReadModel(fast), retry, routing())).rejects.toThrow("Fast Mode");
+      await expect(run(before, command, routing())).rejects.toThrow("Fast Mode");
     });
 
     it("refreshes stale usage before retrying a capped login", async () => {
@@ -1051,11 +1062,66 @@ describe("decider continue at reset", () => {
 
         expect(startOf(events)).toMatchObject({
           modelSelection: original,
-          usageBinding: { sourceInstanceId: bound, accountPick: "return" },
+          usageBinding: { sourceInstanceId: primary },
         });
         expect(readModel.threads[0]?.modelSelection).toEqual(original);
       },
     );
+
+    it("saves a third account when only that one has proof", async () => {
+      const third = ProviderInstanceId.make("third");
+      const snapshot = fable(false);
+      const proven = fable(true).providers[1]!;
+      const { events, readModel } = await run(
+        before(alternate),
+        retryCommand,
+        {
+          ...snapshot,
+          accounts: [...snapshot.accounts, { instanceId: third }],
+          providers: [
+            ...snapshot.providers,
+            {
+              ...proven,
+              instanceId: third,
+              auth: { status: "authenticated", email: "third@example.invalid" },
+            },
+          ],
+        },
+        last,
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { instanceId: third },
+        usageBinding: { sourceInstanceId: primary },
+      });
+      expect(readModel.threads[0]?.modelSelection.instanceId).toBe(third);
+    });
+
+    it("leaves a move on another model where it was when its usage is stale", async () => {
+      const opus = "claude-opus-4-8";
+      const snapshot = fable(false);
+      const model = before(alternate);
+      const thread = model.threads[0]!;
+      const onOpus = { ...moved, model: opus };
+      const { events } = await run(
+        {
+          ...model,
+          threads: [{ ...thread, modelSelection: onOpus, sentModels: { primary: onOpus } }],
+        },
+        retryCommand,
+        {
+          ...snapshot,
+          nowMs: snapshot.nowMs + 3_600_000,
+          providers: snapshot.providers.map((provider) => ({
+            ...provider,
+            models: [{ slug: opus, name: "Claude Opus 4.8", isCustom: false, capabilities: null }],
+          })),
+        },
+        last,
+      );
+
+      expect(startOf(events)).toMatchObject({ modelSelection: onOpus });
+    });
 
     it("refuses when the original account is out and the move has no proof", async () => {
       await expect(run(before(alternate), retryCommand, fable(false, 100), last)).rejects.toThrow(

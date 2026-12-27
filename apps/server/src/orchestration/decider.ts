@@ -5913,9 +5913,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           childEventBase(command, command.createdAt),
           command.createdAt,
         ),
-        // The message box follows the account the user picked, or the one the chat goes back to.
-        ...(retryRoute?.binding?.accountPick === "retry" ||
-        retryRoute?.binding?.accountPick === "return"
+        ...(retryRoute?.savesPick
           ? [
               {
                 ...childEventBase(command, command.createdAt)(command.threadId),

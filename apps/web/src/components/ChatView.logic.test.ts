@@ -790,6 +790,19 @@ describe("a move to a backup that Stop called off", () => {
     },
   };
   const firstsOther = { ...first, instanceId: ProviderInstanceId.make("first-other") };
+  /** A switch between accounts that share the chat, which records no pick to give back. */
+  const switchTo = (
+    message: ChatMessage,
+    modelSelection: ModelSelection,
+    from: ModelSelection,
+  ): ChatMessage => ({
+    ...message,
+    agentModels: {
+      primary: { nameIndex: 1, modelSelection, automaticSwitchFrom: from.instanceId },
+    },
+  });
+  const switched = switchTo(moved, backup, first);
+  const switchedBefore = switchTo(asked, first, firstsOther);
   const backupsOther = { ...backup, instanceId: ProviderInstanceId.make("backup-other") };
 
   it.each([
@@ -890,6 +903,20 @@ describe("a move to a backup that Stop called off", () => {
       draft: backup,
       latestId: moved.id,
       goesTo: backupsOther,
+    },
+    {
+      name: "back when Retry returns from a refused switch between accounts",
+      thread: chat([asked, switched]),
+      draft: backup,
+      latestId: moved.id,
+      goesTo: first,
+    },
+    {
+      name: "nowhere when it already holds the account picked for that Retry",
+      thread: chat([switchedBefore, switched], firstsOther),
+      draft: firstsOther,
+      latestId: moved.id,
+      goesTo: undefined,
     },
     {
       name: "nowhere when the user has picked another account since",
