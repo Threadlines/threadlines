@@ -2400,7 +2400,7 @@ export const OrchestrationBackgroundTaskKind = Schema.Literals([
 ]);
 export type OrchestrationBackgroundTaskKind = typeof OrchestrationBackgroundTaskKind.Type;
 
-/** One background task the agent is waiting on. */
+/** One background task the agent is waiting on, or left running. */
 export const OrchestrationAwaitedBackgroundTask = Schema.Struct({
   kind: OrchestrationBackgroundTaskKind,
   /** The agent's own short description of the task, clipped. */
@@ -2508,6 +2508,10 @@ export const OrchestrationSession = Schema.Struct({
   // on. Only a provider that reports its full task list fills this, so it
   // describes the wait only when it holds as many tasks as the count above.
   awaitedBackgroundTasks: Schema.optional(Schema.Array(OrchestrationAwaitedBackgroundTask)),
+  // The other pending tasks: commands left running on purpose, like a dev
+  // server. Filled by the same providers, so it can hold fewer tasks than the
+  // two counts leave.
+  leftRunningTasks: Schema.optional(Schema.Array(OrchestrationAwaitedBackgroundTask)),
   /**
    * Set while the agent's program starts; see OrchestrationSessionStartup.
    * Only the provider command reactor sets and clears it. A session update

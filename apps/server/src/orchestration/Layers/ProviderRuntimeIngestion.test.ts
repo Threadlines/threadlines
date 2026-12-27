@@ -3248,6 +3248,9 @@ describe("ProviderRuntimeIngestion", () => {
     expect(releasedThread.session?.awaitedBackgroundTasks).toEqual([
       { kind: "agent", description: "Review the diff", taskId: "background-task-snapshot-1" },
     ]);
+    expect(releasedThread.session?.leftRunningTasks).toEqual([
+      { kind: "command", description: "Watch CI", taskId: "background-task-snapshot-2" },
+    ]);
 
     harness.emit({
       type: "task.snapshot.updated",
@@ -3266,6 +3269,7 @@ describe("ProviderRuntimeIngestion", () => {
         thread.session.awaitedBackgroundTaskCount === 0,
     );
     expect(settledThread.session?.awaitedBackgroundTasks).toEqual([]);
+    expect(settledThread.session?.leftRunningTasks).toEqual([]);
 
     // A terminal edge arriving after the replace-all snapshot must not
     // decrement another task or hide its real completion status.
@@ -3438,6 +3442,39 @@ describe("ProviderRuntimeIngestion", () => {
         (thread) => thread.session?.pendingBackgroundTaskCount === 0,
         2_000,
       );
+    });
+
+    it("forgets what it held back when the thread is archived", async () => {
+      const harness = await waiting();
+      harness.emit(snapshot("evt-tests-ended", [{ taskId: "server", awaited: false }]));
+      await harness.drain();
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* harness.engine.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("cmd-archive-during-hold"),
+            threadId,
+          });
+          yield* harness.engine.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("cmd-reopen-during-hold"),
+            threadId,
+          });
+          // Stop shows whatever is still held at once, without the grace.
+          yield* harness.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make("cmd-stop-after-reopen"),
+            threadId,
+            createdAt: now,
+          });
+        }),
+      );
+      await harness.drain();
+      const reopened = await waitForThread(harness.readModel, () => true);
+      expect(reopened.session).toMatchObject({
+        pendingBackgroundTaskCount: 0,
+        leftRunningTasks: [],
+      });
     });
 
     it("shows a wait the agent gave up on at once", async () => {

@@ -30,6 +30,7 @@ import {
 const ProjectionThreadSessionDbRow = ProjectionThreadSession.mapFields(
   Struct.assign({
     awaitedBackgroundTasks: Schema.fromJsonString(Schema.Array(OrchestrationAwaitedBackgroundTask)),
+    leftRunningTasks: Schema.fromJsonString(Schema.Array(OrchestrationAwaitedBackgroundTask)),
     startup: Schema.optional(Schema.NullOr(Schema.fromJsonString(OrchestrationSessionStartup))),
     lastErrorUsageLimit: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(OrchestrationSessionUsageLimit)),
@@ -71,6 +72,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           pending_background_task_count,
           awaited_background_task_count,
           awaited_background_tasks,
+          left_running_tasks,
           startup,
           last_error,
           last_error_at,
@@ -101,6 +103,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           ${row.pendingBackgroundTaskCount},
           ${row.awaitedBackgroundTaskCount},
           ${JSON.stringify(row.awaitedBackgroundTasks)},
+          ${JSON.stringify(row.leftRunningTasks)},
           CASE
             WHEN ${row.startup === undefined ? 1 : 0} = 1 THEN (
               SELECT startup
@@ -131,6 +134,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           pending_background_task_count = excluded.pending_background_task_count,
           awaited_background_task_count = excluded.awaited_background_task_count,
           awaited_background_tasks = excluded.awaited_background_tasks,
+          left_running_tasks = excluded.left_running_tasks,
           startup = excluded.startup,
           last_error = excluded.last_error,
           last_error_at = excluded.last_error_at,
@@ -161,6 +165,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           pending_background_task_count AS "pendingBackgroundTaskCount",
           awaited_background_task_count AS "awaitedBackgroundTaskCount",
           awaited_background_tasks AS "awaitedBackgroundTasks",
+          left_running_tasks AS "leftRunningTasks",
           startup,
           last_error AS "lastError",
           last_error_at AS "lastErrorAt",

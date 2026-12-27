@@ -273,6 +273,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           pending_background_task_count,
           awaited_background_task_count,
           awaited_background_tasks,
+          left_running_tasks,
           last_error,
           updated_at
         )
@@ -284,9 +285,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           'provider-thread-1',
           'approval-required',
           'turn-1',
-          1,
+          2,
           1,
           '[{"kind":"agent","description":"Review the diff"}]',
+          '[{"kind":"command","description":"Start the dev server"}]',
           NULL,
           '2026-02-24T00:00:07.000Z'
         )
@@ -485,9 +487,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             runtimeMode: "approval-required",
             checkoutCwd: null,
             activeTurnId: asTurnId("turn-1"),
-            pendingBackgroundTaskCount: 1,
+            pendingBackgroundTaskCount: 2,
             awaitedBackgroundTaskCount: 1,
             awaitedBackgroundTasks: [{ kind: "agent", description: "Review the diff" }],
+            leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
             lastError: null,
             updatedAt: "2026-02-24T00:00:07.000Z",
           },
@@ -570,9 +573,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             runtimeMode: "approval-required",
             checkoutCwd: null,
             activeTurnId: asTurnId("turn-1"),
-            pendingBackgroundTaskCount: 1,
+            pendingBackgroundTaskCount: 2,
             awaitedBackgroundTaskCount: 1,
             awaitedBackgroundTasks: [{ kind: "agent", description: "Review the diff" }],
+            leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
             lastError: null,
             updatedAt: "2026-02-24T00:00:07.000Z",
           },
