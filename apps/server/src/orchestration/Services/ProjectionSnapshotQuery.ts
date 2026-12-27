@@ -415,15 +415,14 @@ export interface ProjectionSnapshotQueryShape {
   ) => Effect.Effect<Option.Option<ProjectionFullThreadDiffContext>, ProjectionRepositoryError>;
 
   /**
-   * Read every non-deleted thread's working directory and diff-rollup baseline.
+   * Read diff-rollup baselines for non-deleted threads in the given checkout.
    *
-   * Archived threads are included: their badge is derived the same way, so
-   * leaving them behind would make an unarchived thread report a stale total.
+   * Omitting the directory includes all checkouts. Archived threads still
+   * need their baselines updated so unarchiving shows the current total.
    */
-  readonly listThreadDiffStatBaselines: () => Effect.Effect<
-    ReadonlyArray<ProjectionThreadDiffStatBaseline>,
-    ProjectionRepositoryError
-  >;
+  readonly listThreadDiffStatBaselines: (
+    cwd?: string,
+  ) => Effect.Effect<ReadonlyArray<ProjectionThreadDiffStatBaseline>, ProjectionRepositoryError>;
 
   /**
    * Read the workspaces of every other thread that had a turn overlapping the

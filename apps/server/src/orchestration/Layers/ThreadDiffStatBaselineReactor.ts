@@ -2,8 +2,6 @@ import { randomUUID } from "node:crypto";
 
 import { CommandId } from "@threadlines/contracts";
 import { makeDrainableWorker } from "@threadlines/shared/DrainableWorker";
-import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
-import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -41,35 +39,21 @@ export const make = Effect.gen(function* () {
   const rebaseThreadsForCleanCheckout = Effect.fn("rebaseThreadsForCleanCheckout")(function* (
     observation: VcsLocalStatusObservation,
   ) {
-    const baselines = yield* projectionSnapshotQuery.listThreadDiffStatBaselines().pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("thread.diffstat.baseline-query-failed", {
-          cwd: observation.cwd,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(null)),
-      ),
-    );
+    const baselines = yield* projectionSnapshotQuery
+      .listThreadDiffStatBaselines(observation.cwd)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("thread.diffstat.baseline-query-failed", {
+            cwd: observation.cwd,
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as(null)),
+        ),
+      );
     if (baselines === null) {
       return;
     }
 
-    const observedCwd = normalizeFilesystemPathForComparison(observation.cwd);
     for (const candidate of baselines) {
-      // Same precedence the web uses to decide which checkout a thread's
-      // workspace surfaces act on, so the badge resets for exactly the threads
-      // a user would say were working in the checkout they just committed.
-      const threadCwd = resolveThreadWorkingCwd({
-        projectCwd: candidate.workspaceRoot,
-        worktreePath: candidate.worktreePath,
-        effectiveCwd: candidate.effectiveCwd,
-      });
-      if (threadCwd === null) {
-        continue;
-      }
-      if (normalizeFilesystemPathForComparison(threadCwd) !== observedCwd) {
-        continue;
-      }
-
       const nextBaseline = candidate.latestCompletedCheckpointTurnCount;
       // Nothing to reset (no completed turn), or already reset. The second case
       // is the dedupe that keeps a checkout which simply stays clean from

@@ -92,6 +92,8 @@ import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 import type * as Statement from "effect/sql/Statement";
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
 import { liveSideTurnFields } from "@threadlines/shared/sideTurns";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
@@ -472,7 +474,6 @@ const ProjectionThreadDiffStatBaselineDbRowSchema = Schema.Struct({
   worktreePath: Schema.NullOr(Schema.String),
   effectiveCwd: Schema.NullOr(Schema.String),
   baselineTurnCount: NonNegativeInt,
-  latestCompletedCheckpointTurnCount: Schema.NullOr(NonNegativeInt),
 });
 const ProjectionThreadTurnOverlapDbRowSchema = Schema.Struct({
   threadId: ThreadId,
@@ -1808,11 +1809,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     execute: (request) => threadDiffStatQuery(sql`WHERE turns.thread_id = ${request.threadId}`),
   });
 
-  // The clean-checkout observer's whole read: where each thread works, where
-  // its rollup starts now, and the newest turn it could start from instead.
-  // `completed_at IS NOT NULL` is what keeps an in-flight turn out of the
-  // baseline -- a commit landing mid-turn rebases to the last finished turn and
-  // the running one still counts in full when it lands.
+  // A clean status is frequent. Match the checkout before looking up any turns.
   const listThreadDiffStatBaselineRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadDiffStatBaselineDbRowSchema,
@@ -1824,14 +1821,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           projects.workspace_root AS "workspaceRoot",
           threads.worktree_path AS "worktreePath",
           threads.effective_cwd AS "effectiveCwd",
-          COALESCE(threads.diff_stat_baseline_turn_count, 0) AS "baselineTurnCount",
-          (
-            SELECT MAX(turns.checkpoint_turn_count)
-            FROM projection_turns turns
-            WHERE turns.thread_id = threads.thread_id
-              AND turns.checkpoint_turn_count IS NOT NULL
-              AND turns.completed_at IS NOT NULL
-          ) AS "latestCompletedCheckpointTurnCount"
+          COALESCE(threads.diff_stat_baseline_turn_count, 0) AS "baselineTurnCount"
         FROM projection_threads threads
         JOIN projection_projects projects
           ON projects.project_id = threads.project_id
@@ -1839,6 +1829,26 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           AND projects.deleted_at IS NULL
         ORDER BY threads.thread_id ASC
       `,
+  });
+
+  // One bound array avoids SQLite's variable limit for a busy checkout. Each
+  // matching thread can seek its last finished turn in the checkpoint index.
+  const listCompletedCheckpointCounts = SqlSchema.findAll({
+    Request: Schema.Array(ThreadId),
+    Result: Schema.Struct({
+      threadId: ThreadId,
+      latestCompletedCheckpointTurnCount: Schema.NullOr(NonNegativeInt),
+    }),
+    execute: (threadIds) => sql`
+      SELECT selected.value AS "threadId", (
+        SELECT MAX(turns.checkpoint_turn_count)
+        FROM projection_turns turns
+        WHERE turns.thread_id = selected.value
+          AND turns.checkpoint_turn_count IS NOT NULL
+          AND turns.completed_at IS NOT NULL
+      ) AS "latestCompletedCheckpointTurnCount"
+      FROM json_each(${JSON.stringify(threadIds)}) AS selected
+    `,
   });
 
   const listThreadAgentRequestRows = SqlSchema.findAll({
@@ -5028,16 +5038,43 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       });
     });
 
-  const listThreadDiffStatBaselines: ProjectionSnapshotQueryShape["listThreadDiffStatBaselines"] =
-    () =>
-      listThreadDiffStatBaselineRows(undefined).pipe(
-        Effect.mapError(
-          toPersistenceSqlOrDecodeError(
-            "ProjectionSnapshotQuery.listThreadDiffStatBaselines:query",
-            "ProjectionSnapshotQuery.listThreadDiffStatBaselines:decodeRows",
-          ),
-        ),
+  const listThreadDiffStatBaselines: ProjectionSnapshotQueryShape["listThreadDiffStatBaselines"] = (
+    cwd,
+  ) =>
+    Effect.gen(function* () {
+      const rows = yield* listThreadDiffStatBaselineRows(undefined);
+      const observed = cwd === undefined ? undefined : normalizeFilesystemPathForComparison(cwd);
+      // Use the same directory precedence and Windows path rules as the workspace UI.
+      const matching = rows.filter((row) => {
+        if (observed === undefined) return true;
+        const threadCwd = resolveThreadWorkingCwd({
+          projectCwd: row.workspaceRoot,
+          worktreePath: row.worktreePath,
+          effectiveCwd: row.effectiveCwd,
+        });
+        return normalizeFilesystemPathForComparison(threadCwd) === observed;
+      });
+      if (matching.length === 0) return [];
+
+      // A commit mid-turn advances only through the last completed checkpoint.
+      const counts = yield* listCompletedCheckpointCounts(matching.map((row) => row.threadId));
+      const latest = new Map(
+        counts.map((row) => [row.threadId, row.latestCompletedCheckpointTurnCount]),
       );
+      return matching.map((row) => ({
+        ...row,
+        latestCompletedCheckpointTurnCount: latest.get(row.threadId) ?? null,
+      }));
+    }).pipe(
+      // The checkout, current baseline and completed turns must share a snapshot.
+      sql.withTransaction,
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.listThreadDiffStatBaselines:query",
+          "ProjectionSnapshotQuery.listThreadDiffStatBaselines:decodeRows",
+        ),
+      ),
+    );
 
   const listThreadIdsWithOpenAgentRequests: ProjectionSnapshotQueryShape["listThreadIdsWithOpenAgentRequests"] =
     () =>
