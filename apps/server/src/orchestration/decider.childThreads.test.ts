@@ -2139,6 +2139,119 @@ describe("decider child threads on a linked computer", () => {
     expect(threadIn(confirmed.model, PARENT).childRequests.remoteCancels).toEqual([]);
   });
 
+  it.each([
+    { name: "Stop in the parent", type: "thread.turn.interrupt" as const },
+    { name: "Stop working threads", type: "thread.children.stop" as const },
+  ])(
+    "$name reaches a child there with only a dev server left, once, when its computer says so",
+    async ({ type }) => {
+      const { model: family } = await familyWithRemoteChild();
+      const answered = (await run(family, settleAnswered())).model;
+      const stop = (id: string): OrchestrationCommand => ({
+        type,
+        commandId: CommandId.make(id),
+        threadId: PARENT,
+        createdAt: at(12),
+      });
+      const said = async (running: boolean | undefined, model = answered) =>
+        (
+          await run(model, {
+            type: "thread.remote-child.update",
+            commandId: CommandId.make("child-state"),
+            threadId: PARENT,
+            child: {
+              ...threadIn(model, PARENT).childRequests.remoteChildren![0]!,
+              cachedStatus: "idle",
+              filing: {
+                handedBackAt: null,
+                pinned: false,
+                override: null,
+                lastActivityAt: at(10),
+                seenAt: null,
+                unseen: false,
+                waiting: false,
+                archived: false,
+                ...(running !== undefined ? { running } : {}),
+              },
+            },
+            createdAt: at(11),
+          })
+        ).model;
+      const owed = (model: OrchestrationReadModel) =>
+        threadIn(model, PARENT).childRequests.remoteCancels ?? [];
+      const saysRunning = (model: OrchestrationReadModel) =>
+        threadIn(model, PARENT).childRequests.remoteChildren?.[0]?.filing?.running;
+      const stopIfAny = async (model: OrchestrationReadModel, id: string) =>
+        type === "thread.children.stop" && (await refused(model, stop(id)))
+          ? model
+          : (await run(model, stop(id))).model;
+
+      const stopped = await stopIfAny(await said(true), "stop");
+      expect(owed(stopped)).toMatchObject([
+        {
+          environmentId: MAC_MINI,
+          threadId: REMOTE_CHILD,
+          cancelRequest: false,
+          stopThread: true,
+        },
+      ]);
+      // The count behind the Stop buttons drops at once.
+      expect(saysRunning(stopped)).toBe(false);
+      // Pressed again before that computer answered: it is already told, also
+      // when what it said before it was told arrives late.
+      expect(owed(await stopIfAny(stopped, "stop-again"))).toHaveLength(1);
+      const late = await said(true, stopped);
+      expect(saysRunning(late)).toBe(false);
+      expect(owed(await stopIfAny(late, "stop-late"))).toHaveLength(1);
+      // Asked for more meanwhile. A request that computer took stops the
+      // child with its cancel; one still on its way may be cancelled before it
+      // arrives, so the child is stopped by name too. Either way, once.
+      const SEND = ChildRequestId.make("send-1");
+      const asked = (
+        await run(await said(true), {
+          type: "thread.child.send",
+          commandId: CommandId.make("send"),
+          threadId: PARENT,
+          requestId: SEND,
+          from: PRIMARY,
+          callerTurnId: CALLER_TURN,
+          childThreadId: REMOTE_CHILD,
+          childMessageId: MessageId.make("send-message-1"),
+          text: "Add the security fixes too.",
+          createdAt: at(12),
+        })
+      ).model;
+      const taken = (
+        await run(asked, {
+          type: "thread.child-request.update",
+          commandId: CommandId.make("send-taken"),
+          threadId: PARENT,
+          requestId: SEND,
+          status: "queued",
+          remote: {
+            environmentId: MAC_MINI,
+            label: "Mac mini",
+            threadId: REMOTE_CHILD,
+            status: "accepted",
+          },
+          createdAt: at(12),
+        })
+      ).model;
+      for (const [model, cancelsRequest] of [
+        [asked, [true, false]],
+        [taken, [true]],
+      ] as const) {
+        const once = await stopIfAny(model, "stop-asked");
+        expect(owed(once).map((cancel) => cancel.cancelRequest)).toEqual(cancelsRequest);
+        expect(owed(await stopIfAny(once, "stop-asked-again"))).toHaveLength(cancelsRequest.length);
+      }
+      // Nothing running there, or an older computer that doesn't say.
+      for (const running of [false, undefined]) {
+        expect(owed(await stopIfAny(await said(running), "stop-quiet"))).toEqual([]);
+      }
+    },
+  );
+
   it("thread_stop on a child there cuts off its answers and owes that computer a stop", async () => {
     const { model: family } = await familyWithRemoteChild();
     const stopped = await run(family, {

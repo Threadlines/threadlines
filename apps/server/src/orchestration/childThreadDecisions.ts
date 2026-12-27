@@ -51,6 +51,7 @@ import {
   isStillGoing,
   narrowerModeCeiling,
   ownChildRefusal,
+  owesRemoteStop,
   remoteChildOf,
   leadPassRefusal,
   stopReachOf,
@@ -1223,7 +1224,9 @@ export function decideRemoteChildUpdate(
  * A child's record as written from what a reactor read: Stop's attachment
  * epoch never goes back, and the user's Wrap up or Reopen given here stays as
  * the record has it (only `thread.remote-child.done-override.set` sets it), so
- * a status that raced a click can't take the click back.
+ * a status that raced a click can't take the click back. Nor can one sent
+ * before that computer took a Stop: what it says still runs is what the Stop
+ * still owed there ends.
  */
 function keptOnRecord(
   parent: OrchestrationThread,
@@ -1235,7 +1238,14 @@ function keptOnRecord(
   return {
     ...reported,
     attachmentEpoch: Math.max(child.attachmentEpoch, existing?.attachmentEpoch ?? 0),
-    ...(filing !== undefined ? { filing } : {}),
+    ...(filing !== undefined
+      ? {
+          filing:
+            filing.running === true && owesRemoteStop(parent.childRequests, child.threadId)
+              ? { ...filing, running: false }
+              : filing,
+        }
+      : {}),
     ...(existing?.override !== undefined ? { override: existing.override } : {}),
   };
 }
@@ -1898,6 +1908,94 @@ export function stoppedTurnHandedBack(
 }
 
 /**
+ * The children on linked computers that still run something there (a dev
+ * server left on after the answer, say), and aren't owed a stop already.
+ */
+const remoteChildrenRunning = (parent: OrchestrationThread) =>
+  (parent.childRequests.remoteChildren ?? []).filter(
+    (child) =>
+      child.filing?.running === true && !owesRemoteStop(parent.childRequests, child.threadId),
+  );
+
+/**
+ * Whether a Stop has to name the child to reach it there. Cancelling a request
+ * that computer took stops its thread too. With none open there is nothing to
+ * cancel, and one still on its way may be cancelled before it arrives, which
+ * leaves what already ran there alone.
+ */
+const stoppedByName = (parent: OrchestrationThread, child: RemoteChildThread) => {
+  if (owesRemoteStop(parent.childRequests, child.threadId)) return false;
+  const asked = requestsFor(parent, child.threadId);
+  return (
+    asked.length === 0 ||
+    (child.filing?.running === true &&
+      !asked.some((request) => request.remote?.status === "accepted"))
+  );
+};
+
+/** A child on a linked computer as its parent records it once told to stop. */
+const stoppedRemoteChild = (
+  baseFor: ChildEventBase,
+  parent: OrchestrationThread,
+  child: RemoteChildThread,
+  createdAt: string,
+): PlannedEvent => ({
+  ...baseFor(parent.id),
+  type: "thread.remote-child-updated",
+  payload: {
+    threadId: parent.id,
+    child: {
+      ...child,
+      attachmentEpoch: child.attachmentEpoch + 1,
+      // Until that computer says otherwise, so one Stop is sent, not one a click.
+      ...(child.filing?.running === true ? { filing: { ...child.filing, running: false } } : {}),
+      updatedAt: createdAt,
+    },
+    updatedAt: createdAt,
+  },
+});
+
+/** The stop a linked computer is owed for a child itself, whatever was asked of it. */
+const remoteStopQueued = (
+  baseFor: ChildEventBase,
+  parent: OrchestrationThread,
+  child: RemoteChildThread,
+  createdAt: string,
+): PlannedEvent => ({
+  ...baseFor(parent.id),
+  type: "thread.remote-cancel-queued",
+  payload: {
+    threadId: parent.id,
+    cancel: {
+      requestId: ChildRequestId.make(`stop:${child.threadId}:${child.attachmentEpoch + 1}`),
+      environmentId: child.environmentId,
+      threadId: child.threadId,
+      cancelRequest: false,
+      stopThread: true,
+      createdAt,
+    },
+    createdAt,
+  },
+});
+
+/**
+ * The user's Stop in a parent, for the children that still run something on a
+ * linked computer. `decideChildDeliveriesStop` reaches one only through a
+ * request that computer took; the rest are stopped by name. Children here that
+ * are still going stop with their parent alike.
+ */
+export function remoteChildrenStopEvents(
+  parent: OrchestrationThread,
+  baseFor: ChildEventBase,
+  createdAt: string,
+): ReadonlyArray<PlannedEvent> {
+  return remoteChildrenRunning(parent).flatMap((child) => [
+    stoppedRemoteChild(baseFor, parent, child, createdAt),
+    ...(stoppedByName(parent, child) ? [remoteStopQueued(baseFor, parent, child, createdAt)] : []),
+  ]);
+}
+
+/**
  * Stop threads in a parent's family (`thread.children.stop`): the parent's
  * requests for them settle stopped, its agent hears of it at its next turn,
  * and each child's whole session is stopped (decided by the caller, which
@@ -1913,9 +2011,12 @@ export function decideChildrenStop(
   | { readonly refusal: string } {
   const remoteChildren = parent.childRequests.remoteChildren ?? [];
   const isRemote = (id: ThreadId) => remoteChildren.some((entry) => entry.threadId === id);
+  const running = remoteChildrenRunning(parent);
   const remoteTargets =
     command.childThreadIds === undefined
-      ? remoteChildren.filter((entry) => requestsFor(parent, entry.threadId).length > 0)
+      ? remoteChildren.filter(
+          (entry) => requestsFor(parent, entry.threadId).length > 0 || running.includes(entry),
+        )
       : remoteChildren.filter((entry) => command.childThreadIds!.includes(entry.threadId));
   // Children still being set up have no thread yet: stopping one settles
   // its request, so its setup never makes it.
@@ -2038,41 +2139,10 @@ export function decideChildrenStop(
       ...remoteCancelEvents(baseFor, parent, remoteRequests, command.createdAt, true),
       ...remoteTargets.flatMap((entry): ReadonlyArray<PlannedEvent> => [
         ...unqueueReportsFrom(baseFor, parent, entry.threadId, command.createdAt),
-        {
-          ...baseFor(parent.id),
-          type: "thread.remote-child-updated",
-          payload: {
-            threadId: parent.id,
-            child: {
-              ...entry,
-              attachmentEpoch: entry.attachmentEpoch + 1,
-              updatedAt: command.createdAt,
-            },
-            updatedAt: command.createdAt,
-          },
-        },
-        ...(remoteRequests.some((request) => request.childThreadId === entry.threadId)
-          ? []
-          : [
-              {
-                ...baseFor(parent.id),
-                type: "thread.remote-cancel-queued" as const,
-                payload: {
-                  threadId: parent.id,
-                  cancel: {
-                    requestId: ChildRequestId.make(
-                      `stop:${entry.threadId}:${entry.attachmentEpoch + 1}`,
-                    ),
-                    environmentId: entry.environmentId,
-                    threadId: entry.threadId,
-                    cancelRequest: false,
-                    stopThread: true,
-                    createdAt: command.createdAt,
-                  },
-                  createdAt: command.createdAt,
-                },
-              },
-            ]),
+        stoppedRemoteChild(baseFor, parent, entry, command.createdAt),
+        ...(stoppedByName(parent, entry)
+          ? [remoteStopQueued(baseFor, parent, entry, command.createdAt)]
+          : []),
       ]),
     ],
     childIds: children.map((child) => child.id),

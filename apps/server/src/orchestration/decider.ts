@@ -179,6 +179,7 @@ import {
   decideRemoteHandedBackRecord,
   decideRemoteRequestQueue,
   remoteCancelEvents,
+  remoteChildrenStopEvents,
   decideChildRequestSettle,
   decideChildRequestUpdate,
   decideChildRespond,
@@ -6853,6 +6854,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         }),
         ...(handoff ? undoHandoff(thread, handoff, base, command.createdAt) : []),
         ...childStopEvents(readModel, thread, command, command.createdAt),
+        // An outside agent's Stop stays within what it may touch, which can't
+        // be checked for a thread that isn't here.
+        ...(command.fromOutside === undefined
+          ? remoteChildrenStopEvents(thread, baseFor, command.createdAt)
+          : []),
         ...verificationCancelEvents(thread, base, command.createdAt),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
         ...endCheckBacksOnStop(thread, base, command.createdAt),

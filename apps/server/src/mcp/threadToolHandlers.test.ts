@@ -17,6 +17,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RemoteChildThread,
   type ServerProvider,
   SideTurnId,
   ThreadId,
@@ -1276,7 +1277,7 @@ const remoteChild = (threadId: string, cachedStatus: string) => ({
   cachedStatus,
   updatedAt: AT,
 });
-const withRemoteChildren = (...children: ReadonlyArray<ReturnType<typeof remoteChild>>) =>
+const withRemoteChildren = (...children: ReadonlyArray<RemoteChildThread>) =>
   makeThread({ childRequests: { ...EMPTY_CHILD_REQUEST_STATE, remoteChildren: children } });
 
 describe("thread tools across linked computers", () => {
@@ -1523,6 +1524,32 @@ describe("thread tools across linked computers", () => {
       const stopped = yield* tools.handlers.thread_stop(mainCaller(), { threadId: remoteChildId });
       expect(stopped.outcome).toBe("stopped");
       expect(stopped.detail).toContain("Stopped. Mac mini is told to stop it");
+    }),
+  );
+
+  it.effect("stops an idle child on a linked computer only while something still runs there", () =>
+    Effect.gen(function* () {
+      const stop = (running: boolean) =>
+        Effect.gen(function* () {
+          const filing = {
+            handedBackAt: null,
+            pinned: false,
+            override: null,
+            lastActivityAt: AT,
+            seenAt: null,
+            unseen: false,
+            waiting: false,
+            archived: false,
+            running,
+          };
+          const tools = yield* makeTools({
+            links: fakeLinks(),
+            caller: withRemoteChildren({ ...remoteChild(CHILD, "idle"), filing }),
+          });
+          return (yield* tools.handlers.thread_stop(mainCaller(), { threadId: CHILD })).outcome;
+        });
+      expect(yield* stop(true)).toBe("stopped");
+      expect(yield* stop(false)).toBe("not_running");
     }),
   );
 

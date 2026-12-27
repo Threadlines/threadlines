@@ -59,6 +59,7 @@ import {
   effectiveRequestCeiling,
   isWidestMode,
   olderPeerCeilingRefusal,
+  owesRemoteStop,
   remoteChildOf,
   sameRemoteThreadFiling,
 } from "@threadlines/shared/childThreads";
@@ -973,9 +974,20 @@ const make = Effect.gen(function* () {
               left.request.createdAt.localeCompare(right.request.createdAt) ||
               left.request.requestId.localeCompare(right.request.requestId),
           );
+        let stopsSent = false;
         for (const { parent, request } of owed) {
           // Read again: a cancel may have settled it while the one before went out.
-          const reread = yield* readParent(parent.id);
+          let reread = yield* readParent(parent.id);
+          // Asked after a Stop that computer hasn't heard yet: the Stop goes
+          // first, or it would cut this off. While it can't, this waits.
+          const owesStop = () =>
+            reread !== undefined && owesRemoteStop(reread.childRequests, request.childThreadId);
+          if (owesStop() && !stopsSent) {
+            stopsSent = true;
+            yield* pumpCancels(environmentId);
+            reread = yield* readParent(parent.id);
+          }
+          if (owesStop()) continue;
           const current =
             reread === undefined
               ? undefined

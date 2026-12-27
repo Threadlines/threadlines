@@ -548,7 +548,8 @@ export function sameRemoteThreadFiling(
     left.seenAt === right.seenAt &&
     left.unseen === right.unseen &&
     left.waiting === right.waiting &&
-    left.archived === right.archived
+    left.archived === right.archived &&
+    left.running === right.running
   );
 }
 
@@ -1011,6 +1012,15 @@ export function attachedDescendantsOf<T extends FamilyMember>(
 ): ReadonlyArray<FamilyMemberAt<T>> {
   return walkDown(threads, rootId, (thread) => thread.attachedToParent);
 }
+
+/** Whether the computer that runs `childThreadId` is still owed a stop for it. */
+export const owesRemoteStop = (
+  state: Pick<OrchestrationChildRequestState, "remoteCancels">,
+  childThreadId: ThreadId,
+): boolean =>
+  (state.remoteCancels ?? []).some(
+    (cancel) => cancel.stopThread && cancel.threadId === childThreadId,
+  );
 
 /**
  * Every thread a Stop on `rootId` reaches, in tree order: the attached ones,

@@ -169,6 +169,16 @@ describe("family tabs", () => {
     expect(tabsFor("second", members, threads)?.stop).toBeNull();
     // Nothing going: no button.
     expect(tabsFor("lead", family)?.stop).toBeNull();
+    // An answered child on a linked computer counts while something runs there.
+    const withLinked = (running: boolean) => {
+      const remoteChildren = [{ followed: false, filing: { running } }] as unknown as NonNullable<
+        SidebarThreadSummary["remoteChildren"]
+      >;
+      const lead = { ...family[0]!, thread: { ...family[0]!.thread, remoteChildren } };
+      return tabsFor("lead", [lead, ...family.slice(1)])?.stop?.count;
+    };
+    expect(withLinked(true)).toBe(1);
+    expect(withLinked(false)).toBeUndefined();
   });
 });
 

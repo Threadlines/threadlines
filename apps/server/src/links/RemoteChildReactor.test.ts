@@ -13,6 +13,7 @@ import {
   MessageId,
   type PeerDescriptor,
   type PeerStartResult,
+  type PeerThreadStopResult,
   type PeerWatchEvent,
   type RemoteThreadFiling,
   ProjectId,
@@ -106,6 +107,7 @@ const unreachable = new ComputerLinkUnavailableError({
 /** How the linked computer answers, for one test. */
 interface LinkedComputer {
   readonly start?: () => Effect.Effect<PeerStartResult, ComputerLinkUnavailableError>;
+  readonly stop?: () => Effect.Effect<PeerThreadStopResult, ComputerLinkUnavailableError>;
   /** Replayed every time a watch opens, which then stays open. */
   readonly watch?: ReadonlyArray<PeerWatchEvent>;
   /** It says how threads are filed and takes `peer.thread.wrap` (`PeerDescriptor.threadFiling`). */
@@ -263,8 +265,9 @@ const makeComputer = Effect.gen(function* () {
         "peer.request.cancel": answer("peer.request.cancel", () =>
           Effect.succeed({ status: "cancelled" as const }),
         ),
-        "peer.thread.stop": answer("peer.thread.stop", () =>
-          Effect.succeed({ status: "stopped" as const }),
+        "peer.thread.stop": answer(
+          "peer.thread.stop",
+          linked.stop ?? (() => Effect.succeed({ status: "stopped" as const })),
         ),
         "peer.request.start": answer(
           "peer.request.start",
@@ -422,6 +425,7 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
           unseen: false,
           waiting: false,
           archived: false,
+          running: true,
         };
         // The report ends the request; then the user picks the thread up again
         // there, and that computer says so.
@@ -483,6 +487,78 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
         reportId: `${REQUEST}:report`,
         delivered: false,
       });
+    }),
+  );
+
+  it.effect("a message to a child there waits for the Stop given before it", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      yield* computer.askForThread;
+      yield* computer.recordRemote("running", { status: "accepted", threadId: REMOTE_CHILD });
+      yield* computer.engine.dispatch({
+        type: "thread.remote-child.update",
+        commandId: CommandId.make("record-child"),
+        threadId: PARENT,
+        child: {
+          environmentId: MAC_MINI,
+          label: "Mac mini",
+          threadId: REMOTE_CHILD,
+          title: "Remote worker",
+          handle: "Codex",
+          attachmentEpoch: 0,
+          cachedStatus: "idle",
+          updatedAt: AT,
+        },
+        createdAt: AT,
+      });
+      yield* computer.engine.dispatch({
+        type: "thread.child-request.settle",
+        commandId: CommandId.make("answered"),
+        threadId: PARENT,
+        requestId: REQUEST,
+        outcome: "answered",
+        createdAt: AT,
+      });
+      yield* computer.engine.dispatch({
+        type: "thread.children.stop",
+        commandId: CommandId.make("stop-child"),
+        threadId: PARENT,
+        childThreadIds: [REMOTE_CHILD],
+        createdAt: AT,
+      });
+      yield* computer.engine.dispatch({
+        type: "thread.child.send",
+        commandId: CommandId.make("send-after-stop"),
+        threadId: PARENT,
+        requestId: ChildRequestId.make("send-1"),
+        from: { participantId: null },
+        callerTurnId: CALLER_TURN,
+        childThreadId: REMOTE_CHILD,
+        childMessageId: MessageId.make("send-message-1"),
+        text: "Check the build.",
+        createdAt: AT,
+      });
+      // Its link drops as the Stop goes out: sent now, the message would be
+      // cut off by the Stop when that is sent again.
+      let reachable = false;
+      yield* computer.boot({
+        enforcesRequestCeiling: true,
+        stop: () =>
+          reachable ? Effect.succeed({ status: "stopped" as const }) : Effect.fail(unreachable),
+      });
+      yield* eventually(
+        Effect.sync(() => computer.callsTo("peer.thread.stop").length >= 2),
+        "the stop is tried",
+      );
+      yield* wallClockSleep(100);
+      assert.lengthOf(computer.callsTo("peer.request.send"), 0);
+      reachable = true;
+      yield* computer.boot({ enforcesRequestCeiling: true });
+      yield* eventually(
+        Effect.sync(() => computer.callsTo("peer.request.send").length > 0),
+        "the message goes out",
+      );
+      assert.deepEqual((yield* computer.stored).childRequests?.remoteCancels, []);
     }),
   );
 
