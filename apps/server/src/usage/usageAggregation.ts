@@ -18,8 +18,9 @@ import type {
   UsageHourBucket,
   UsageTokenTotals,
 } from "@threadlines/contracts";
+import { CLAUDE_SYNTHETIC_MODEL } from "@threadlines/shared/claudeSubagentActivity";
 
-import { addTotals, EMPTY_TOTALS, type UsageRecord } from "./usageTranscripts.ts";
+import { addTotals, EMPTY_TOTALS, totalTokens, type UsageRecord } from "./usageTranscripts.ts";
 import { cacheSavingsUsd, priceUsage, type RateTable } from "./usagePricing.ts";
 
 /**
@@ -166,6 +167,15 @@ export class UsageAggregator {
     if (this.#options.byFolder === true && record.folder !== undefined && record.sessionId) {
       const session = sessionKey(record);
       if (!this.#sessionFolders.has(session)) this.#sessionFolders.set(session, record.folder);
+    }
+    // Claude Code writes these itself, without tokens. Counted as responses,
+    // they would look like ones whose model has no known price.
+    if (
+      record.model === CLAUDE_SYNTHETIC_MODEL &&
+      totalTokens(record.totals) === 0 &&
+      !record.reportedCostUsd
+    ) {
+      return false;
     }
     if (record.dedupeKey !== null) {
       if (this.#seen.has(record.dedupeKey)) {

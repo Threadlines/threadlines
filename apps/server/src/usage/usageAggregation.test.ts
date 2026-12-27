@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { foldFoldersIntoProjects, UsageAggregator } from "./usageAggregation.ts";
 import type { RateTable } from "./usagePricing.ts";
-import type { UsageRecord } from "./usageTranscripts.ts";
+import { EMPTY_TOTALS, type UsageRecord } from "./usageTranscripts.ts";
 
 const rates: RateTable = new Map([
   [
@@ -94,6 +94,12 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.costSource).toBe("unpriced");
     expect(result.buckets[0]?.unpricedRecords).toBe(1);
     expect(result.buckets[0]?.totals.outputTokens).toBe(50);
+  });
+
+  it("leaves out the entries Claude Code writes itself", () => {
+    const written = record({ model: "<synthetic>", totals: EMPTY_TOTALS });
+
+    expect(aggregate([record(), written])).toEqual(aggregate([record()]));
   });
 
   it("prefers a reported cost over the rate table", () => {

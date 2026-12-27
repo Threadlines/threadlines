@@ -633,7 +633,50 @@ export const make = Effect.gen(function* () {
       : null;
   };
 
-  /** Parses one transcript, reusing the cached result when it is unchanged. */
+  /** Parses one transcript into the cache, going on from the last read when it has grown. */
+  const readIntoCache = async (
+    filePath: string,
+    size: number,
+    mtimeMs: number,
+    provider: UsageProviderKind,
+    format?: UsageFileFormat,
+  ): Promise<readonly UsageRecord[]> => {
+    const cached = fileCache.get(filePath);
+    const isGrown = cached?.provider === provider && size > cached.size;
+    const parsed = await readTranscript(
+      filePath,
+      provider,
+      mtimeMs,
+      format,
+      isGrown && cached.resume !== undefined
+        ? { records: cached.records, resume: cached.resume }
+        : undefined,
+    );
+    // A read failure is not an empty transcript: caching it under this
+    // (size, mtime) would silently drop the file's usage until it changes.
+    if (parsed === null) return [];
+    // Stored already de-duplicated within the file, which is the bulk of all
+    // duplicates. The aggregator still runs the cross-file dedupe pass.
+    const records = dedupeWithinFile(parsed.records);
+
+    fileCache.set(filePath, {
+      size,
+      mtimeMs,
+      provider,
+      records,
+      ...(parsed.resume === null ? {} : { resume: parsed.resume }),
+    });
+    markCacheDirty();
+    return records;
+  };
+
+  const readsUnderWay = new Map<string, Promise<readonly UsageRecord[]>>();
+
+  /**
+   * One transcript's records, from the cache when it is unchanged. Requests
+   * that overlap go through the same files in the same order, so a file another
+   * one is reading is waited for instead of read twice.
+   */
   const readFileRecords = (
     filePath: string,
     size: number,
@@ -642,38 +685,18 @@ export const make = Effect.gen(function* () {
     format?: UsageFileFormat,
   ): Effect.Effect<readonly UsageRecord[]> =>
     Effect.gen(function* () {
-      const unchanged = cachedRecords(filePath, size, mtimeMs, provider);
-      if (unchanged !== null) return unchanged;
-
-      const cached = fileCache.get(filePath);
-      const isGrown = cached?.provider === provider && size > cached.size;
-      const parsed = yield* Effect.promise(() =>
-        readTranscript(
-          filePath,
-          provider,
-          mtimeMs,
-          format,
-          isGrown && cached.resume !== undefined
-            ? { records: cached.records, resume: cached.resume }
-            : undefined,
-        ),
+      for (;;) {
+        const unchanged = cachedRecords(filePath, size, mtimeMs, provider);
+        if (unchanged !== null) return unchanged;
+        const underWay = readsUnderWay.get(filePath);
+        if (underWay === undefined) break;
+        yield* Effect.promise(() => underWay);
+      }
+      const read = readIntoCache(filePath, size, mtimeMs, provider, format).finally(() =>
+        readsUnderWay.delete(filePath),
       );
-      // A read failure is not an empty transcript: caching it under this
-      // (size, mtime) would silently drop the file's usage until it changes.
-      if (parsed === null) return [];
-      // Stored already de-duplicated within the file, which is the bulk of all
-      // duplicates. The aggregator still runs the cross-file dedupe pass.
-      const records = dedupeWithinFile(parsed.records);
-
-      fileCache.set(filePath, {
-        size,
-        mtimeMs,
-        provider,
-        records,
-        ...(parsed.resume === null ? {} : { resume: parsed.resume }),
-      });
-      markCacheDirty();
-      return records;
+      readsUnderWay.set(filePath, read);
+      return yield* Effect.promise(() => read);
     });
 
   const listSourceFiles = (
@@ -687,8 +710,8 @@ export const make = Effect.gen(function* () {
     );
 
   /**
-   * Reads the window's files into the cache, newest first, and stops once
-   * `budgetMs` is up. Returns each source's files and the start of the first
+   * Reads the window's files, newest first, and stops once `budgetMs` is up.
+   * Returns each source's files, what they held, and the start of the first
    * day whose files are all read: the window's own when none is left. The last
    * day is always read, however long it takes.
    */
@@ -698,28 +721,38 @@ export const make = Effect.gen(function* () {
     budgetMs: number,
   ) {
     const listedFiles = new Map<UsageScanSource, readonly TranscriptFile[]>();
-    const newestFirst: (TranscriptFile & Pick<UsageFileSource, "provider" | "format">)[] = [];
+    const newestFirst: { readonly file: TranscriptFile; readonly source: UsageFileSource }[] = [];
     for (const source of scanSources) {
       if (source.kind !== "files") continue;
-      const { provider, format } = source;
       const files = yield* listSourceFiles(source, window.sinceMs - MTIME_SLACK_MS);
       listedFiles.set(source, files);
-      for (const file of files) newestFirst.push({ ...file, provider, format });
+      for (const file of files) newestFirst.push({ file, source });
     }
-    newestFirst.sort((left, right) => right.mtimeMs - left.mtimeMs);
+    newestFirst.sort((left, right) => right.file.mtimeMs - left.file.mtimeMs);
 
+    // Kept for the whole request: another one can put a newer version of a file
+    // in the cache meanwhile, and asking again would read this one from the start.
+    const recordsOf = new Map<TranscriptFile, readonly UsageRecord[]>();
     const startedAtMs = yield* Clock.currentTimeMillis;
-    for (const { path: filePath, size, mtimeMs, provider, format } of newestFirst) {
-      if (cachedRecords(filePath, size, mtimeMs, provider) !== null) continue;
+    for (const { file, source } of newestFirst) {
+      const { path: filePath, size, mtimeMs } = file;
+      const { provider, format } = source;
+      const unchanged = cachedRecords(filePath, size, mtimeMs, provider);
+      if (unchanged !== null) {
+        recordsOf.set(file, unchanged);
+        continue;
+      }
       if ((yield* Clock.currentTimeMillis) - startedAtMs >= budgetMs) {
         // The first day whose window leaves this file out, and with it every
         // older one: a shorter request for that day would not list them.
         const completeSinceMs = (Math.floor((mtimeMs + MTIME_SLACK_MS) / DAY_MS) + 1) * DAY_MS;
-        if (completeSinceMs <= window.untilMs) return { listedFiles, sinceMs: completeSinceMs };
+        if (completeSinceMs <= window.untilMs) {
+          return { listedFiles, recordsOf, sinceMs: completeSinceMs };
+        }
       }
-      yield* readFileRecords(filePath, size, mtimeMs, provider, format);
+      recordsOf.set(file, yield* readFileRecords(filePath, size, mtimeMs, provider, format));
     }
-    return { listedFiles, sinceMs: window.sinceMs };
+    return { listedFiles, recordsOf, sinceMs: window.sinceMs };
   });
 
   interface InFlightSummaryRead {
@@ -772,7 +805,7 @@ export const make = Effect.gen(function* () {
     const scanSources = (yield* resolveSources().pipe(
       Effect.provideService(Path.Path, path),
     )).filter((source) => shownProviders.has(source.provider));
-    const [{ listedFiles, sinceMs }] = yield* Effect.all(
+    const [{ listedFiles, recordsOf, sinceMs }] = yield* Effect.all(
       [
         readNewestFirst(scanSources, window, input.readBudgetMs ?? Number.POSITIVE_INFINITY),
         ensureRates(),
@@ -817,14 +850,7 @@ export const make = Effect.gen(function* () {
       const { provider } = source;
       if (source.kind !== "files" || !carriedProviders.has(provider)) continue;
       for (const file of filesOf(source)) {
-        const records = yield* readFileRecords(
-          file.path,
-          file.size,
-          file.mtimeMs,
-          provider,
-          source.format,
-        );
-        filesOfCarried.push({ ...file, provider, records });
+        filesOfCarried.push({ ...file, provider, records: recordsOf.get(file) ?? [] });
       }
     }
     const isCarried = findCarriedUsage(filesOfCarried, carried);
@@ -893,13 +919,7 @@ export const make = Effect.gen(function* () {
 
       for (const file of filesOf(source)) {
         livePaths.add(file.path);
-        const records = yield* readFileRecords(
-          file.path,
-          file.size,
-          file.mtimeMs,
-          provider,
-          fileFormat,
-        );
+        const records = recordsOf.get(file) ?? [];
         if (records.length === 0) {
           skippedFiles += 1;
           continue;
