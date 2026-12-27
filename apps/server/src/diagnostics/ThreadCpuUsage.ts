@@ -298,25 +298,43 @@ export function summarizeGroupedReads(
 }
 
 /**
- * Busy time across all cores since the last read, in percent of one core.
- * Null for the first read, and after a gap (the sampler stopped), whose
- * average would say little about now.
+ * Measures how busy the whole machine is. Reading the cores' times holds up
+ * the whole server, for 80 to 560 ms on a Windows computer under full load, so
+ * each `measure` reads them once and the core count comes from that read.
  */
-function makeMachineCpuMeter() {
+export function makeMachineCpuMeter(
+  readCores: () => ReadonlyArray<Pick<OS.CpuInfo, "times">> = OS.cpus,
+) {
   let previous: { busy: number; total: number; atMs: number } | null = null;
-  return (atMs: number) => {
-    let busy = 0;
-    let total = 0;
-    for (const cpu of OS.cpus()) {
-      const { user, nice, sys, idle, irq } = cpu.times;
-      busy += user + nice + sys + irq;
-      total += user + nice + sys + idle + irq;
-    }
-    const last = previous;
-    previous = { busy, total, atMs };
-    if (!last || atMs - last.atMs > MACHINE_CPU_MAX_GAP_MS || total <= last.total) return null;
-    const cores = Math.max(1, OS.cpus().length);
-    return ((busy - last.busy) / (total - last.total)) * cores * 100;
+  let coreCount: number | null = null;
+  return {
+    /**
+     * Busy time across all cores since the last read, in percent of one core.
+     * Null for the first read, and after a gap (the sampler stopped), whose
+     * average would say little about now.
+     */
+    measure: (atMs: number): number | null => {
+      const cores = readCores();
+      const last = previous;
+      if (cores.length === 0) {
+        // The read failed: nothing to compare the next one with either.
+        previous = null;
+        return null;
+      }
+      coreCount = cores.length;
+      let busy = 0;
+      let total = 0;
+      for (const cpu of cores) {
+        const { user, nice, sys, idle, irq } = cpu.times;
+        busy += user + nice + sys + irq;
+        total += user + nice + sys + idle + irq;
+      }
+      previous = { busy, total, atMs };
+      if (!last || atMs - last.atMs > MACHINE_CPU_MAX_GAP_MS || total <= last.total) return null;
+      return ((busy - last.busy) / (total - last.total)) * cores.length * 100;
+    },
+    /** The cores `measure` counts. */
+    coreCount: (): number => coreCount ?? OS.availableParallelism(),
   };
 }
 
@@ -368,7 +386,7 @@ export const make = Effect.fn("makeThreadCpuUsage")(function* () {
         owners,
         includeAppProcesses,
       });
-      machineCpuPercent = machineCpu(read.sampledAtMs);
+      machineCpuPercent = machineCpu.measure(read.sampledAtMs);
       reads = [
         ...reads.filter((kept) => kept.sampledAtMs > read.sampledAtMs - THREAD_CPU_WINDOW_MS),
         { sampledAtMs: read.sampledAtMs, groups },
@@ -389,8 +407,7 @@ export const make = Effect.fn("makeThreadCpuUsage")(function* () {
     return {
       readAt,
       windowMs: THREAD_CPU_WINDOW_MS,
-      // The same cores the machine figure counts.
-      coreCount: Math.max(1, OS.cpus().length),
+      coreCount: machineCpu.coreCount(),
       machineCpuPercent: recent.length > 0 ? machineCpuPercent : null,
       groups: summarizeGroupedReads(recent),
       error,

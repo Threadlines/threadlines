@@ -4,6 +4,7 @@ import type { ProcessRow } from "./ProcessDiagnostics.ts";
 import {
   groupProcessRead,
   makeIntervalCpu,
+  makeMachineCpuMeter,
   summarizeGroupedReads,
   type ProcessGroupRead,
   type ProcessOwners,
@@ -224,5 +225,38 @@ describe("makeIntervalCpu", () => {
     ).toEqual([30, 100, 7, 60]);
     // The sampler stopped and started again: the old totals say nothing about now.
     expect(cpu(intervalCpu([timed(2, 9, 999_000)], 500_000))).toEqual([9]);
+  });
+});
+
+describe("makeMachineCpuMeter", () => {
+  it("measures the machine and counts its cores with one read each time", () => {
+    let reads = 0;
+    let cores = [
+      { busy: 1_000, idle: 9_000 },
+      { busy: 4_000, idle: 6_000 },
+    ];
+    const meter = makeMachineCpuMeter(() => {
+      reads += 1;
+      return cores.map(({ busy, idle }) => ({
+        times: { user: busy, nice: 0, sys: 0, idle, irq: 0 },
+      }));
+    });
+    expect(meter.measure(0)).toBeNull();
+    cores = [
+      { busy: 6_000, idle: 9_000 },
+      { busy: 6_500, idle: 8_500 },
+    ];
+    // One core full and the other half busy, over five seconds.
+    expect(meter.measure(5_000)).toBeCloseTo(150);
+    expect(meter.coreCount()).toBe(2);
+    expect(reads).toBe(2);
+
+    // A failed read gives an empty list. The next one has nothing to compare with.
+    const working = cores;
+    cores = [];
+    expect(meter.measure(10_000)).toBeNull();
+    cores = working;
+    expect(meter.measure(15_000)).toBeNull();
+    expect(meter.coreCount()).toBe(2);
   });
 });
