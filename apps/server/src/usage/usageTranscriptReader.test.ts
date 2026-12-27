@@ -7,9 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   readClaudeTranscriptRecordsFromOffset as read,
-  readTranscriptRecords,
+  readTranscript,
 } from "./usageTranscriptReader.ts";
 import { parseClaudeLine } from "./usageTranscripts.ts";
+
+const readTranscriptRecords = async (...input: Parameters<typeof readTranscript>) =>
+  (await readTranscript(...input))?.records ?? null;
 
 const chunk = 64 * 1024;
 const timestamp = "2026-04-01T12:00:00Z";
@@ -149,6 +152,56 @@ describe("streaming JSONL reads", () => {
     expect(await readTranscriptRecords(file, "codex", 0)).toMatchObject([
       { model: "model", sessionId: "a", totals: { uncachedInputTokens: 7 } },
     ]);
+  });
+
+  it("reads only what was added to a transcript, with what the lines before it said", async () => {
+    const line = (type: string, payload: object, second: number) =>
+      JSON.stringify({ type, timestamp: `2026-04-01T12:00:0${second}Z`, payload }) + "\n";
+    const usage = (tokens: number, second: number) =>
+      line(
+        "event_msg",
+        { type: "token_count", info: { last_token_usage: { input_tokens: tokens } } },
+        second,
+      );
+    const opening =
+      line("session_meta", { id: "session", cwd: "/work/shop" }, 0) +
+      line("turn_context", { model: "gpt" }, 1) +
+      usage(5, 2);
+    await fs.writeFile(file, opening + usage(7, 3).slice(0, 40));
+    const first = await readTranscript(file, "codex", 0);
+    expect(first?.records).toHaveLength(1);
+    // The line that was half written, one Codex repeats, and a new one.
+    await fs.writeFile(file, opening + usage(7, 3) + usage(7, 4) + usage(9, 5));
+    const whole = await readTranscript(file, "codex", 0);
+    expect(whole?.records).toMatchObject(
+      [5, 7, 9].map((uncachedInputTokens) => ({
+        model: "gpt",
+        sessionId: "session",
+        folder: "/work/shop",
+        totals: { uncachedInputTokens },
+      })),
+    );
+    expect(await readTranscript(file, "codex", 0, undefined, first!)).toEqual(whole);
+    expect(
+      (await readTranscript(file, "codex", 0, undefined, { ...first!, records: [] }))?.records,
+    ).toEqual(whole?.records.slice(1));
+
+    // Damaged in the cache: from the start with records already, and Codex without its state.
+    for (const damage of [{ nextOffset: 0, tailSignature: "" }, { codex: null }]) {
+      const resume = { ...first!.resume!, ...damage };
+      expect(await readTranscript(file, "codex", 0, undefined, { ...first!, resume })).toEqual(
+        whole,
+      );
+    }
+
+    // Rewritten, and longer than it was.
+    await fs.writeFile(
+      file,
+      opening.replace('"gpt"', '"new"') + usage(8, 3) + usage(9, 4) + usage(6, 5) + usage(4, 6),
+    );
+    expect(await readTranscript(file, "codex", 0, undefined, whole!)).toEqual(
+      await readTranscript(file, "codex", 0),
+    );
   });
 
   it("gives every record the folder its conversation started in", async () => {

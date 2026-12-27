@@ -15,9 +15,11 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { UsageProviderKind } from "@threadlines/contracts";
+import * as Schema from "effect/Schema";
 
 import { isUsageLedgerProvider, parseUsageLedgerLine } from "./usageLedger.ts";
 import {
+  CodexScanState,
   grokSessionFolder,
   initialCodexScanState,
   initialMuseScanState,
@@ -199,6 +201,22 @@ export async function readDirectoryVolumeId(path: string): Promise<string> {
   }
 }
 
+/** Where the last read of a transcript that is only ever added to ended. */
+export const TranscriptResume = Schema.Struct({
+  nextOffset: Schema.Number,
+  tailSignature: Schema.String,
+  folder: Schema.NullOr(Schema.String),
+  /** What the lines so far mean for the ones to come. Null for Claude, whose lines stand alone. */
+  codex: Schema.NullOr(CodexScanState),
+});
+export type TranscriptResume = typeof TranscriptResume.Type;
+
+export interface TranscriptRead {
+  readonly records: readonly UsageRecord[];
+  /** Null for the agents whose files are always read whole. */
+  readonly resume: TranscriptResume | null;
+}
+
 /**
  * Streams one transcript and returns the usage records it contains, or `null`
  * when the file could not be read.
@@ -217,64 +235,109 @@ export async function readDirectoryVolumeId(path: string): Promise<string> {
  * Every record carries the folder its conversation started in, where the agent
  * keeps one. Ledger lines each name their own, since one file holds many
  * conversations.
+ *
+ * With `previous`, a file that was only added to since is read from where that
+ * read ended. A transcript in use can hold a gigabyte, so reading it whole for
+ * every new line is most of what a refresh costs. One that was rewritten is
+ * read whole.
  */
-export async function readTranscriptRecords(
+export async function readTranscript(
   filePath: string,
   provider: UsageProviderKind,
   mtimeMs: number,
   format?: UsageFileFormat,
-): Promise<readonly UsageRecord[] | null> {
+  previous?: TranscriptRead,
+): Promise<TranscriptRead | null> {
   if (format === "cursorRuns") {
     try {
       const raw = await NodeFSP.readFile(filePath, "utf8");
-      return withFolder(parseCursorSdkRunsDocument(raw), await readCursorAgentFolder(filePath));
+      return {
+        records: withFolder(parseCursorSdkRunsDocument(raw), await readCursorAgentFolder(filePath)),
+        resume: null,
+      };
     } catch {
       return null;
     }
   }
 
+  const readAsLedger = format === "ledger";
+  const canResume = !readAsLedger && (provider === "claude" || provider === "codex");
+  const start =
+    canResume && previous?.resume && isUsable(previous.resume, provider) ? previous.resume : null;
   const records: UsageRecord[] = [];
-  const codexState = initialCodexScanState();
+  const codexState = start?.codex ? { ...start.codex } : initialCodexScanState();
   const museState = initialMuseScanState();
   const piSessionId = provider === "pi" ? piSessionIdFromFileName(NodePath.basename(filePath)) : "";
-  const readAsLedger = format === "ledger";
-  let folder: string | undefined;
+  let folder = start?.folder ?? undefined;
 
   const markers = readAsLedger
     ? [""]
     : provider === "codex"
       ? [...usageMarkers(provider), '"turn_context"', '"session_meta"']
       : usageMarkers(provider);
-  const result = await scanLines(filePath, markers, (line) => {
-    if (readAsLedger) {
-      if (isUsageLedgerProvider(provider)) {
-        const record = parseUsageLedgerLine(line, provider);
-        if (record !== null) records.push(record);
+  const result = await scanLines(
+    filePath,
+    markers,
+    (line) => {
+      if (readAsLedger) {
+        if (isUsageLedgerProvider(provider)) {
+          const record = parseUsageLedgerLine(line, provider);
+          if (record !== null) records.push(record);
+        }
+        return;
       }
-      return;
-    }
-    folder ??= parseSessionFolder(line, provider);
-    if (provider === "grok") {
-      records.push(...parseGrokLine(line));
-      return;
-    }
-    let record: UsageRecord | null;
-    if (provider === "codex") record = parseCodexLine(line, codexState);
-    else if (provider === "pi") record = parsePiLine(line, piSessionId);
-    else if (provider === "muse") record = parseMuseLine(line, museState, mtimeMs);
-    else if (isUsageLedgerProvider(provider)) record = parseUsageLedgerLine(line, provider);
-    else record = parseClaudeLine(line);
-    if (record !== null) records.push(record);
-  });
-  if (result === null) return null;
-  if (records.length === 0 || readAsLedger) return records;
+      folder ??= parseSessionFolder(line, provider);
+      if (provider === "grok") {
+        records.push(...parseGrokLine(line));
+        return;
+      }
+      let record: UsageRecord | null;
+      if (provider === "codex") record = parseCodexLine(line, codexState);
+      else if (provider === "pi") record = parsePiLine(line, piSessionId);
+      else if (provider === "muse") record = parseMuseLine(line, museState, mtimeMs);
+      else if (isUsageLedgerProvider(provider)) record = parseUsageLedgerLine(line, provider);
+      else record = parseClaudeLine(line);
+      if (record !== null) records.push(record);
+    },
+    canResume
+      ? {
+          startOffset: start?.nextOffset ?? 0,
+          expectedTail: start?.tailSignature,
+          metrics: undefined,
+          splitsAtCr: true,
+        }
+      : undefined,
+  );
+  if (result === null) {
+    return start === null ? null : readTranscript(filePath, provider, mtimeMs, format);
+  }
+  if (canResume) {
+    const before = start === null ? [] : previous!.records;
+    return {
+      // Records from before the folder was known get it now.
+      records: [
+        ...(start?.folder === null ? withFolder(before, folder) : before),
+        ...withFolder(records, folder),
+      ],
+      resume: {
+        ...result,
+        folder: folder ?? null,
+        codex: provider === "codex" ? codexState : null,
+      },
+    };
+  }
+  if (records.length === 0 || readAsLedger) return { records, resume: null };
   if (provider === "grok") {
     folder = grokSessionFolder(NodePath.basename(NodePath.dirname(NodePath.dirname(filePath))));
   } else if (provider === "muse") {
     folder ??= await readMuseParentFolder(filePath);
   }
-  return withFolder(records, folder);
+  return { records: withFolder(records, folder), resume: null };
 }
+
+/** One that was damaged in the cache would count lines twice, or Codex's without their model. */
+const isUsable = ({ nextOffset, codex }: TranscriptResume, provider: UsageProviderKind) =>
+  nextOffset > 0 && (provider !== "codex" || codex !== null);
 
 function withFolder(
   records: readonly UsageRecord[],
@@ -377,6 +440,8 @@ async function scanLines(
     startOffset: number;
     expectedTail: string | undefined;
     metrics: TranscriptReadMetrics | undefined;
+    /** Takes a lone CR as the end of a line too, as a full read does. */
+    splitsAtCr?: boolean;
   },
 ): Promise<{ nextOffset: number; tailSignature: string } | null> {
   let handle: NodeFSP.FileHandle | undefined;
@@ -449,8 +514,8 @@ async function scanLines(
       if (bytesRead === 0) return null;
       const chunk = buffer.subarray(0, prefix + bytesRead);
       let from = prefix;
-      // Full reads also accept lone CR like readline. Offset reads use LF only.
-      let cr = incremental ? -1 : chunk.indexOf(0x0d, from);
+      // Full reads also accept lone CR like readline. Offset reads use LF only, unless told to.
+      let cr = incremental && incremental.splitsAtCr !== true ? -1 : chunk.indexOf(0x0d, from);
       let lf = chunk.indexOf(0x0a, from);
       while (from < chunk.length) {
         const end = Math.min(cr < 0 ? chunk.length : cr, lf < 0 ? chunk.length : lf);

@@ -114,6 +114,8 @@ const RUNS_PER_PAGE = 100;
 /** The narrower lists are several reads each, so half a page of each is enough. */
 const NARROW_RUNS_PER_PAGE = 50;
 const RUNS_KEEP_MS = 8_000;
+/** How many runs' jobs one list reads side by side. */
+const DETAILS_AT_ONCE = 8;
 const RUN_KEEP_MS = 4_000;
 const WORKFLOWS_KEEP_MS = 60_000;
 /** Short, so a branch pushed just now is there when someone looks for it. */
@@ -497,7 +499,7 @@ export const make = Effect.fn("makeCiService")(function* () {
               Effect.orElseSucceed(() => run),
             )
           : Effect.succeed(run),
-      { concurrency: 4 },
+      { concurrency: DETAILS_AT_ONCE },
     );
   });
 

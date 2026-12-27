@@ -16,6 +16,7 @@
 import { UsageProviderKind } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 
+import { TranscriptResume } from "./usageTranscriptReader.ts";
 import type { UsageRecord } from "./usageTranscripts.ts";
 
 /**
@@ -30,6 +31,8 @@ export interface CachedFile {
   readonly mtimeMs: number;
   readonly provider: UsageProviderKind;
   readonly records: readonly UsageRecord[];
+  /** Where to go on once the file has grown. Without it the file is read whole. */
+  readonly resume?: TranscriptResume;
 }
 
 export type ScanCache = Map<string, CachedFile>;
@@ -59,6 +62,8 @@ interface SerializedFile {
   readonly m: number;
   readonly p: UsageProviderKind;
   readonly r: readonly SerializedRecord[];
+  /** Caches from before it was kept don't have it, and older versions leave it unread. */
+  readonly g?: TranscriptResume;
 }
 
 export interface SerializedCache {
@@ -107,6 +112,7 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
         record.reportedCostUsd,
         record.folder === undefined ? null : intern(folders, folderIndex, record.folder),
       ]),
+      ...(entry.resume === undefined ? {} : { g: entry.resume }),
     };
   }
 
@@ -118,6 +124,7 @@ function isArray(value: unknown): value is readonly unknown[] {
 }
 
 const isUsageProviderKind = Schema.is(UsageProviderKind);
+const isTranscriptResume = Schema.is(TranscriptResume);
 
 /**
  * Rebuilds the cache from a parsed document.
@@ -216,7 +223,13 @@ export function decodeScanCache(document: unknown): ScanCache {
     }
 
     if (corrupt) continue;
-    cache.set(path, { size: entry.s, mtimeMs: entry.m, provider, records });
+    cache.set(path, {
+      size: entry.s,
+      mtimeMs: entry.m,
+      provider,
+      records,
+      ...(isTranscriptResume(entry.g) ? { resume: entry.g } : {}),
+    });
   }
 
   return cache;

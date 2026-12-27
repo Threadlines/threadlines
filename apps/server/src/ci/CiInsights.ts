@@ -17,17 +17,20 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 
 import * as CiHistoryStore from "./CiHistoryStore.ts";
+import type { CiRunsPage } from "./CiProvider.ts";
 import {
   DAY_MS,
   type HistoryJob,
+  type HistoryStretch,
   insightJobs,
   insightLines,
-  KEEP_DAYS,
   type HistoryPlan,
+  nextStretches,
   planHistory,
   type SampledRun,
   sampleRuns,
@@ -54,12 +57,10 @@ const PAGE_SIZE = 100;
 const MAX_LISTED = 1_000;
 /** A window this short is not split further. */
 const MIN_WINDOW_MS = 60_000;
-const READS_AT_ONCE = 5;
-/** One answer reads on until it has made this many requests. The first is wanted soon. */
-const FIRST_LOOK_REQUESTS = 5;
-const LOOK_REQUESTS = 12;
-/** About how many runs to read at once: a few pages side by side. */
-const WINDOW_RUNS = 600;
+/** Of all Insights together. GitHub answers twice as many no sooner. */
+const READS_AT_ONCE = 10;
+/** About as many requests as one answer waits for, and no more than a client does. */
+const LOOK_REQUESTS = 40;
 /** A day with more takes longer to read than a client waits for an answer. */
 const MAX_DAY_RUNS = 5_000;
 /** On a host that only lists the newest first, one after another. */
@@ -81,6 +82,8 @@ const make = Effect.gen(function* () {
     return lock;
   };
 
+  const reads = Semaphore.makeUnsafe(READS_AT_ONCE);
+
   const kept =
     (operation: string) =>
     <A>(effect: Effect.Effect<A, CiHistoryStore.CiHistoryStoreError>) =>
@@ -98,57 +101,49 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  /**
-   * Every run created from `from` until `until`, and how many requests that took.
-   * Null for the runs when there are more than `atMost`: then it stops after the first page.
-   */
-  const readBetween = (
+  const readPage = (ref: CiRepositoryRef, from: number, until: number, page: number) =>
+    ci
+      .scanRuns(ref, {
+        createdSince: iso(from),
+        createdUntil: iso(until),
+        page,
+        perPage: PAGE_SIZE,
+      })
+      .pipe(reads.withPermits(1));
+
+  const totalOf = (first: CiRunsPage) => first.total ?? first.runs.length;
+
+  /** Every run created from `from` until `until`. `first` is the first page of them. */
+  const readRest = (
     ref: CiRepositoryRef,
     from: number,
     until: number,
-    atMost = Infinity,
-  ): Effect.Effect<
-    {
-      readonly runs: ReadonlyArray<CiRun> | null;
-      readonly total: number;
-      readonly requests: number;
-    },
-    CiServiceError
-  > =>
+    first: CiRunsPage,
+  ): Effect.Effect<ReadonlyArray<CiRun>, CiServiceError> =>
     Effect.gen(function* () {
-      const read = (page: number) =>
-        ci.scanRuns(ref, {
-          createdSince: iso(from),
-          createdUntil: iso(until),
-          page,
-          perPage: PAGE_SIZE,
-        });
-      const first = yield* read(1);
-      const total = first.total ?? first.runs.length;
-      if (total > atMost) return { runs: null, total, requests: 1 };
+      const total = totalOf(first);
       if (total > MAX_LISTED && until - from > MIN_WINDOW_MS) {
         const middle = Math.floor((from + until) / 2 / 1_000) * 1_000;
-        const [newer, older] = yield* Effect.all([
-          readBetween(ref, middle + 1_000, until),
-          readBetween(ref, from, middle),
-        ]);
-        return {
-          runs: [...(newer.runs ?? []), ...(older.runs ?? [])],
-          total,
-          requests: 1 + newer.requests + older.requests,
-        };
+        const halves = yield* Effect.forEach(
+          [
+            { from: middle + 1_000, until },
+            { from, until: middle },
+          ],
+          (half) =>
+            readPage(ref, half.from, half.until, 1).pipe(
+              Effect.flatMap((page) => readRest(ref, half.from, half.until, page)),
+            ),
+          { concurrency: "unbounded" },
+        );
+        return halves.flat();
       }
       const pages = Math.ceil(Math.min(total, MAX_LISTED) / PAGE_SIZE);
       const rest = yield* Effect.forEach(
         Array.from({ length: Math.max(0, pages - 1) }, (_, index) => index + 2),
-        read,
-        { concurrency: READS_AT_ONCE },
+        (page) => readPage(ref, from, until, page),
+        { concurrency: "unbounded" },
       );
-      return {
-        runs: [first, ...rest].flatMap((page) => page.runs),
-        total,
-        requests: Math.max(1, pages),
-      };
+      return [first, ...rest].flatMap((page) => page.runs);
     });
 
   const planOf = (key: string) =>
@@ -157,56 +152,82 @@ const make = Effect.gen(function* () {
       kept("insights"),
     );
 
-  /** Reads the days that are due, the newest first, as many at once as make a few pages. */
+  /**
+   * Reads days that are due side by side. The first page of each stretch says how
+   * many runs it has, and from the newest on as many are read as fit one answer.
+   */
   const lookByTime = (ref: CiRepositoryRef, source: CiSource) =>
     Effect.gen(function* () {
-      let requests = 0;
-      let length = 2;
-      let { days, plan } = yield* planOf(source.key);
-      const enough = days.length === 0 ? FIRST_LOOK_REQUESTS : LOOK_REQUESTS;
-      while (requests < enough && plan.toRead.length > 0) {
-        if (requests > 0 && (yield* ci.holdingBack(source.host))) return;
-        const to = plan.toRead[0]!;
-        // As many of the days before it as are due too.
-        const inRow = plan.toRead.findIndex((day, index) => day !== to - index);
-        const from = to - Math.min(length, inRow === -1 ? plan.toRead.length : inRow) + 1;
-        const now = yield* Clock.currentTimeMillis;
-        const read = yield* readBetween(
-          ref,
-          from * DAY_MS,
-          Math.min((to + 1) * DAY_MS - 1_000, now),
-          from === to ? MAX_DAY_RUNS : MAX_LISTED,
+      const { days, now, plan } = yield* planOf(source.key);
+      const open = (stretches: ReadonlyArray<HistoryStretch>) =>
+        Effect.forEach(
+          stretches,
+          (stretch) => {
+            const from = stretch.from * DAY_MS;
+            const until = Math.min((stretch.to + 1) * DAY_MS - 1_000, now);
+            return readPage(ref, from, until, 1).pipe(
+              Effect.map((first) => ({ stretch, from, until, first, total: totalOf(first) })),
+            );
+          },
+          { concurrency: "unbounded" },
         );
-        requests += read.requests;
-        if (read.runs === null) {
-          if (from === to) {
-            return yield* new CiServiceError({
-              operation: "insights",
-              reason: "unsupported",
-              detail: "This repository has more runs in a day than Insights can count.",
-            });
-          }
-          // Busier than the days after it: fewer of them at once.
-          length = Math.max(1, Math.floor(((to - from + 1) * WINDOW_RUNS) / read.total));
+      const opened = yield* open(nextStretches(days, plan.toRead, now, READS_AT_ONCE));
+      const taken: typeof opened = [];
+      let requests = opened.length;
+      while (opened.length > 0) {
+        const next = opened.shift()!;
+        const { from, to } = next.stretch;
+        if (next.total > MAX_LISTED && from < to) {
+          // Busier than expected: the newest of the same days again, one by one.
+          const count = Math.min(READS_AT_ONCE, to - from + 1);
+          requests += count;
+          if (taken.length > 0 && requests > LOOK_REQUESTS) break;
+          // With days left over, those before them wait for the next look as well.
+          if (to - from + 1 > count) opened.length = 0;
+          const alone = Array.from({ length: count }, (_, index) => ({
+            from: to - index,
+            to: to - index,
+          }));
+          opened.unshift(...(yield* open(alone)));
           continue;
         }
+        if (next.total > MAX_DAY_RUNS) {
+          if (taken.length > 0) break;
+          return yield* new CiServiceError({
+            operation: "insights",
+            reason: "unsupported",
+            detail: "This repository has more runs in a day than Insights can count.",
+          });
+        }
+        // Its first page is counted already.
+        requests += Math.max(0, Math.ceil(next.total / PAGE_SIZE) - 1);
+        if (taken.length > 0 && requests > LOOK_REQUESTS) break;
+        taken.push(next);
+      }
+      const parts = yield* Effect.forEach(taken, ({ stretch, from, until, first }) =>
+        readRest(ref, from, until, first).pipe(
+          Effect.map((runs) => ({ ...stretch, runs })),
+          Effect.forkScoped,
+        ),
+      );
+      // Read side by side, but kept from the newest on. With older days kept and
+      // newer ones missing, the numbers would look whole without the last days.
+      for (const part of parts) {
+        const { from, to, runs } = yield* Fiber.join(part);
         yield* store
           .saveDays({
             repositoryKey: source.key,
             from,
             to,
             // One that was made while it was read counts the next time.
-            runs: read.runs
+            runs: runs
               .map(toHistoryRun)
               .filter(({ createdAt }) => utcDay(createdAt) >= from && utcDay(createdAt) <= to),
             readAt: now,
           })
           .pipe(kept("insights"));
-        const perDay = read.runs.length / (to - from + 1);
-        length = Math.min(KEEP_DAYS, Math.max(1, Math.floor(WINDOW_RUNS / Math.max(1, perDay))));
-        ({ plan } = yield* planOf(source.key));
       }
-    });
+    }).pipe(Effect.scoped);
 
   /** For a host that lists the newest first and nothing else: back to the oldest day that is due. */
   const lookThrough = (ref: CiRepositoryRef, source: CiSource) =>
@@ -311,10 +332,12 @@ const make = Effect.gen(function* () {
           const known = yield* store.jobs(source.key, sampled).pipe(kept("insightJobs"));
           if (known !== null) return [{ runId: sampled.run.id, jobs: known }];
           const { run, attempt } = sampled;
-          const read = yield* ci.readJobs(input, {
-            runId: run.id,
-            ...(attempt === run.attempt ? {} : { earlierAttempt: attempt }),
-          });
+          const read = yield* ci
+            .readJobs(input, {
+              runId: run.id,
+              ...(attempt === run.attempt ? {} : { earlierAttempt: attempt }),
+            })
+            .pipe(reads.withPermits(1));
           const jobs: ReadonlyArray<HistoryJob> = read.map(toHistoryJob);
           yield* store.saveJobs(source.key, sampled, jobs).pipe(kept("insightJobs"));
           return [{ runId: run.id, jobs }];
@@ -326,11 +349,12 @@ const make = Effect.gen(function* () {
           }),
         );
       const read = (sampled: ReadonlyArray<SampledRun>) =>
-        Effect.forEach(sampled, jobsOf, { concurrency: READS_AT_ONCE }).pipe(
+        Effect.forEach(sampled, jobsOf, { concurrency: "unbounded" }).pipe(
           Effect.map((found) => found.flat()),
         );
-      const passed = yield* read(sample.passed);
-      const failed = yield* read(sample.failed);
+      const [passed, failed] = yield* Effect.all([read(sample.passed), read(sample.failed)], {
+        concurrency: "unbounded",
+      });
       if (passed.length + failed.length === 0 && refusals[0] !== undefined)
         return yield* refusals[0];
       yield* ci.source(input);

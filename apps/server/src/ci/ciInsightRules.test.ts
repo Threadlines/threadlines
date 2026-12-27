@@ -6,6 +6,7 @@ import {
   type HistoryRun,
   insightJobs,
   insightLines,
+  nextStretches,
   planHistory,
   utcDay,
 } from "./ciInsightRules.ts";
@@ -155,6 +156,47 @@ describe("planHistory", () => {
   it("leaves older days alone once there are plenty of runs", () => {
     const busy = { ...day(1, 1), runs: 10_000 };
     assert.deepEqual(planHistory([day(0, 1), busy], NOW).toRead, []);
+  });
+});
+
+describe("nextStretches", () => {
+  const today = utcDay(NOW);
+  const kept = (daysAgo: number, runs: number) => ({
+    day: today - daysAgo,
+    readAt: 0,
+    unfinished: 0,
+    runs,
+  });
+  /** How many days ago each stretch begins and ends. */
+  const stretches = (days: ReturnType<typeof kept>[], due: ReadonlyArray<number>) =>
+    nextStretches(
+      days,
+      due.map((daysAgo) => today - daysAgo),
+      NOW,
+      10,
+    ).map(({ from, to }) => [today - from, today - to]);
+  const upTo = (count: number) => Array.from({ length: count }, (_, daysAgo) => daysAgo);
+
+  it("covers the month on show at once when nothing is known yet", () => {
+    assert.deepEqual(stretches([], upTo(62)), [
+      ...upTo(7).map((daysAgo) => [daysAgo, daysAgo]),
+      [14, 7],
+      [22, 15],
+      [30, 23],
+    ]);
+  });
+
+  it("reads more days at once where fewer runs are expected", () => {
+    const days = [kept(0, 100), kept(1, 450), kept(2, 200)];
+    assert.deepEqual(stretches(days, [0, 1, 2]), [
+      [1, 0],
+      [2, 2],
+    ]);
+    // Older days are taken for about as busy as those that are known: 250 runs each.
+    assert.deepEqual(stretches(days, [40, 41, 42]), [
+      [41, 40],
+      [42, 42],
+    ]);
   });
 });
 

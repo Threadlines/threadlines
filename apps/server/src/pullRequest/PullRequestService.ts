@@ -1907,21 +1907,27 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       return [true, rest];
     });
     const target = yield* requireTarget("detail", key.projectId, key.repository, key.host);
-    const viewer = yield* readViewer(target.project);
-    const repository = yield* readRepositoryAccess(target);
     const generation = listGeneration;
-    const { result: row, observedAt } = yield* observations
-      .observe(
-        target.provider.getChangeRequest({
-          ...repositoryRef(target),
-          number: key.number,
-          ...(fresh ? { fresh: true } : {}),
-        }),
-        (detail) => [
-          detailRead(target.project.provider, target.project.host, target.repository, detail),
-        ],
-      )
-      .pipe(Effect.mapError(asServiceError("detail")));
+    // None of the three needs what another one says.
+    const [viewer, repository, { result: row, observedAt }] = yield* Effect.all(
+      [
+        readViewer(target.project),
+        readRepositoryAccess(target),
+        observations
+          .observe(
+            target.provider.getChangeRequest({
+              ...repositoryRef(target),
+              number: key.number,
+              ...(fresh ? { fresh: true } : {}),
+            }),
+            (detail) => [
+              detailRead(target.project.provider, target.project.host, target.repository, detail),
+            ],
+          )
+          .pipe(Effect.mapError(asServiceError("detail"))),
+      ],
+      { concurrency: "unbounded" },
+    );
     yield* rememberObservedPullRequests(
       { ...target.project, repository: target.repository },
       [row],

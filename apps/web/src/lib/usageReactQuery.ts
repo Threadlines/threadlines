@@ -64,6 +64,8 @@ export interface UsageAcrossEnvironments {
 
 /** A few minutes: a transcript scan is disk work, and usage is not live data. */
 const USAGE_STALE_TIME_MS = 5 * 60_000;
+/** Kept long enough that coming back to the page shows its numbers at once. */
+const USAGE_GC_TIME_MS = 30 * 60_000;
 
 function normalizeTargets(
   targets: ReadonlyArray<UsageEnvironmentTarget>,
@@ -160,6 +162,7 @@ export function usageSummaryQueryOptions(input: {
       }),
     enabled: targets.length > 0,
     staleTime: USAGE_STALE_TIME_MS,
+    gcTime: USAGE_GC_TIME_MS,
     // The page says "to now" and "this hour so far", so it rescans while it is
     // open and visible rather than letting those labels describe an old scan.
     // Warm scans only reparse transcripts that changed.

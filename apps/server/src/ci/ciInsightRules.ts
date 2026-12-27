@@ -116,6 +116,54 @@ export function planHistory(days: ReadonlyArray<HistoryDay>, now: number): Histo
   return { toRead, keptSince };
 }
 
+/** Days read together, both ends included. */
+export interface HistoryStretch {
+  readonly from: number;
+  readonly to: number;
+}
+
+/** The longest span the page shows, and a day more for a viewer whose day starts before the UTC one. */
+const SHOWN_DAYS = 31;
+/** Room for days busier than expected, under the 1,000 runs a host lists for one question. */
+const STRETCH_RUNS = 600;
+/** Before anything is known: the last days one by one, and those before them eight at a time. */
+const LAST_DAYS = 7;
+const EARLIER_DAY_RUNS = STRETCH_RUNS / 8;
+
+/**
+ * The next days to read, newest first, in at most `atMost` stretches of about as
+ * many runs as can be listed at once. The time on show comes before the time it
+ * is compared with.
+ */
+export function nextStretches(
+  days: ReadonlyArray<HistoryDay>,
+  toRead: ReadonlyArray<number>,
+  now: number,
+  atMost: number,
+): ReadonlyArray<HistoryStretch> {
+  const today = utcDay(now);
+  const known = new Map(days.map(({ day, runs }) => [day, runs]));
+  const average =
+    days.length === 0 ? null : days.reduce((sum, { runs }) => sum + runs, 0) / days.length;
+  const expected = (day: number) =>
+    known.get(day) ?? average ?? (day > today - LAST_DAYS ? STRETCH_RUNS : EARLIER_DAY_RUNS);
+  const shown = toRead.filter((day) => day > today - SHOWN_DAYS);
+  const stretches: HistoryStretch[] = [];
+  let runs = 0;
+  for (const day of shown.length > 0 ? shown : toRead) {
+    const last = stretches.at(-1);
+    if (last !== undefined && last.from === day + 1 && runs + expected(day) <= STRETCH_RUNS) {
+      stretches[stretches.length - 1] = { from: day, to: last.to };
+      runs += expected(day);
+    } else {
+      if (stretches.length === atMost) break;
+      stretches.push({ from: day, to: day });
+      runs = expected(day);
+    }
+  }
+  return stretches;
+}
+
 // ----- the numbers ----------------------------------------------------------------
 
 /** With fewer runs than this the slowest tenth is one run. */

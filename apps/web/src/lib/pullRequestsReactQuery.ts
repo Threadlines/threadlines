@@ -75,6 +75,9 @@ import {
 /** Matches the server's own listing cache, so a remount does not re-run `gh`. */
 const PULL_REQUEST_STALE_TIME_MS = 30_000;
 
+/** Kept long enough that coming back to a tab shows its rows at once. */
+const PULL_REQUEST_LIST_GC_TIME_MS = 30 * 60_000;
+
 /** The longest a surface holds the open listing before a mount or focus re-reads it. */
 const PULL_REQUEST_OPEN_LIST_STALE_TIME_MS = 60_000;
 
@@ -1145,6 +1148,7 @@ export function pullRequestListQueryOptions(input: {
       }
     },
     staleTime: PULL_REQUEST_STALE_TIME_MS,
+    gcTime: PULL_REQUEST_LIST_GC_TIME_MS,
     refetchOnWindowFocus: input.state === "open",
     refetchOnReconnect: input.state === "open",
     // A refresh keeps the rows on screen: the list updates, it does not blink.
