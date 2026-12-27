@@ -6160,9 +6160,18 @@ const make = Effect.gen(function* () {
                   )
                 : Effect.succeed({ ok: true as const, value: { kind: "skip" as const } });
 
+              // A turn that just ended, such as one stopped a moment ago, gets its
+              // final snapshot before this one takes its own or can edit.
+              const previousTurnRecorded = checkpointHandover.waitForDueCaptures(
+                event.payload.threadId,
+                handoverCaptureWait,
+              );
               const [[buildDuration, sendTurnRequest], [stageDuration, stagedCheckpoint]] =
                 yield* Effect.all(
-                  [Effect.timed(buildRequestEffect), Effect.timed(stageCheckpointEffect)],
+                  [
+                    Effect.timed(buildRequestEffect),
+                    Effect.andThen(previousTurnRecorded, Effect.timed(stageCheckpointEffect)),
+                  ],
                   { concurrency: 2 },
                 );
 
@@ -7221,6 +7230,12 @@ const make = Effect.gen(function* () {
         turnId: event.payload.turnId ?? session.activeTurnId ?? null,
         createdAt: event.payload.createdAt,
       });
+    }
+
+    // The turn is over, and its final snapshot comes with the provider's
+    // completion. A message sent before then waits for it.
+    if (session.activeTurnId !== null) {
+      yield* checkpointHandover.finalCaptureDue(event.payload.threadId, session.activeTurnId);
     }
 
     // The provider has acknowledged cancellation. Settle the session and

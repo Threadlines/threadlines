@@ -836,22 +836,23 @@ const make = Effect.gen(function* () {
   // Captures a real git checkpoint when a turn completes via a runtime event.
   /**
    * Every capture runs under its thread's handover lock and is skipped for a
-   * turn a handover closed; see checkpointHandover.
+   * turn that was closed; see checkpointHandover. False when it was skipped.
    */
   const captureAndDispatchCheckpoint = (
     input: Parameters<typeof captureAndDispatchCheckpointUnguarded>[0],
   ) =>
     checkpointHandover
       .capture(input.threadId, input.turnId, captureAndDispatchCheckpointUnguarded(input))
-      .pipe(Effect.asVoid);
+      .pipe(Effect.map(Option.isSome));
 
   /**
    * Ends a turn whose final capture did not happen after all. A turn ends with
    * its final capture (the capture's turn-diff event carries `completesTurn`),
    * and ingestion ends the turns of a checkout without git; this covers the
-   * rest: a capture that failed, and a session running outside its thread's
-   * git checkout. Without it the turn stays "running" for good. The
-   * projections settle only the turn still running, so a late end is a no-op.
+   * rest: a capture that failed or came too late, and a session running
+   * outside its thread's git checkout. Without it the turn stays "running" for
+   * good. The projections settle only the turn still running, so a late end is
+   * a no-op.
    */
   const settleTurnWithoutCheckpoint = (input: {
     readonly threadId: ThreadId;
@@ -931,7 +932,7 @@ const make = Effect.gen(function* () {
         : currentTurnCount + 1;
       const providerSummaryFiles = existingCheckpoint?.files;
 
-      yield* captureAndDispatchCheckpoint({
+      const captured = yield* captureAndDispatchCheckpoint({
         threadId: thread.id,
         turnId,
         thread,
@@ -944,6 +945,14 @@ const make = Effect.gen(function* () {
         turnWindowStartIso: turnWindowStartIsoForThread(thread, turnId),
         createdAt: event.createdAt,
       });
+      if (!captured) {
+        yield* settleTurnWithoutCheckpoint({
+          threadId: thread.id,
+          turnId,
+          runtimeState: event.payload.state,
+          createdAt: event.createdAt,
+        });
+      }
     },
   );
 
@@ -1227,6 +1236,13 @@ const make = Effect.gen(function* () {
         let currentTurnCount: number;
         let turnInFlight: boolean;
         let retakesSnapshot: boolean;
+        // Until the previous turn's final capture is taken, its own baseline can
+        // sit under the number this turn would use, and the checkout can still
+        // change. The message's send takes this snapshot then, after waiting.
+        const previousNotCaptured = (latestTurn: OrchestrationLatestTurn | null) =>
+          latestTurn === null
+            ? Effect.succeed(false)
+            : checkpointHandover.owesFinalCapture(threadId, latestTurn.turnId);
         if (event.type === "thread.message-sent") {
           const [shellOption, checkpointContextOption] = yield* Effect.all(
             [
@@ -1237,7 +1253,7 @@ const make = Effect.gen(function* () {
           );
           const shell = Option.getOrUndefined(shellOption);
           const checkpointContext = Option.getOrUndefined(checkpointContextOption);
-          if (!shell || !checkpointContext) {
+          if (!shell || !checkpointContext || (yield* previousNotCaptured(shell.latestTurn))) {
             return;
           }
           checkpointCwd = yield* resolveCheckpointCwd({
@@ -1275,7 +1291,7 @@ const make = Effect.gen(function* () {
           );
           const shell = Option.getOrUndefined(shellOption);
           const checkpointContext = Option.getOrUndefined(checkpointContextOption);
-          if (!shell || !checkpointContext) {
+          if (!shell || !checkpointContext || (yield* previousNotCaptured(shell.latestTurn))) {
             return;
           }
 
@@ -1705,6 +1721,9 @@ const make = Effect.gen(function* () {
           (event.participantId ?? null) === room.holderId ? "main" : "rejected",
         )) !== "main"
       ) {
+        if (event.type === "turn.completed") {
+          yield* checkpointHandover.finalCaptureFinished(event.threadId, event.turnId);
+        }
         return;
       }
     }
@@ -1818,7 +1837,14 @@ const make = Effect.gen(function* () {
         if (event.sideTurnId !== undefined) {
           return Effect.void;
         }
-        return worker.enqueue({ source: "runtime", event });
+        const enqueued = worker.enqueue({ source: "runtime", event });
+        // Noted before the turn waits its turn here, so a message sent
+        // meanwhile knows to wait for the capture.
+        return event.type === "turn.completed" && event.turnId
+          ? checkpointHandover
+              .finalCaptureDue(event.threadId, event.turnId)
+              .pipe(Effect.andThen(enqueued))
+          : enqueued;
       }),
     );
   });

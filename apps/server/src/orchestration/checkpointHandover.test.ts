@@ -91,6 +91,30 @@ describe("checkpointHandover", () => {
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 
+  it("holds the next message for a turn that ended, but never for long", async () => {
+    const thread = "thread-barrier-5";
+    const timedWait = (wait: Duration.Input) =>
+      run(Effect.timed(checkpointHandover.waitForDueCaptures(thread, wait))).then(([took]) =>
+        Duration.toMillis(took),
+      );
+    await run(checkpointHandover.turnStarted(thread, "turn-a"));
+    // Still working: not a turn this wait is for.
+    expect(await timedWait(Duration.seconds(10))).toBeLessThan(1_000);
+
+    // Its agent never reports the end. The wait counts from the stop.
+    await run(checkpointHandover.finalCaptureDue(thread, "turn-a"));
+    await run(Effect.sleep(Duration.millis(60)));
+    expect(await timedWait(Duration.millis(50))).toBeLessThan(40);
+
+    // The end comes after all, with the next turn already editing: no capture,
+    // and no second message waits for it.
+    await run(checkpointHandover.turnStarted(thread, "turn-a"));
+    await run(checkpointHandover.finalCaptureDue(thread, "turn-a"));
+    expect(await timedWait(Duration.seconds(10))).toBeLessThan(1_000);
+    const late = await run(checkpointHandover.capture(thread, "turn-a", Effect.succeed("late")));
+    expect(Option.isNone(late)).toBe(true);
+  });
+
   it("serializes pre-turn capture coordination per thread and clears it on reset", async () => {
     const thread = "thread-preturn-1";
     const events: string[] = [];

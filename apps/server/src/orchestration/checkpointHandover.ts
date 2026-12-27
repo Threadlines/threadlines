@@ -14,11 +14,16 @@
  * while the previous turn is being captured, and no capture of it can start
  * afterwards, not even a repeated one.
  *
+ * The same agent's next turn waits too, but only for a turn that is over with
+ * its capture still to come (`waitForDueCaptures`): a message sent right after
+ * a stop would otherwise have the agent editing before that capture is taken.
+ *
  * In memory: captures and provider turns do not outlive the process, so a
  * turn this process never saw has nothing in flight and is closed at once.
  */
 import type { ProviderTurnHandoffCheckpointFailKind } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -28,9 +33,9 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 /**
- * How long a turn for another agent waits for the previous turn's checkpoint
- * before closing that turn anyway. A test without the checkpoint reactor sets
- * it to zero.
+ * How long the next turn waits for the previous turn's checkpoint. Another
+ * agent's turn then closes the previous one anyway. A test without the
+ * checkpoint reactor sets it to zero.
  */
 export const HandoverCaptureWait = Context.Reference<Duration.Duration>(
   "threadlines/HandoverCaptureWait",
@@ -199,6 +204,8 @@ interface ThreadGate {
   readonly failedPreTurn: Map<string, ProviderTurnHandoffCheckpointFailKind>;
   /** Turns owing their final capture, each with what finishing it resolves. */
   readonly pending: Map<string, Deferred.Deferred<void>>;
+  /** Pending turns that are over, each with when that was noted (epoch ms). */
+  readonly due: Map<string, number>;
   /** Turns whose final capture is done, so a late registration owes nothing. */
   readonly finished: Set<string>;
   readonly closed: Set<string>;
@@ -220,6 +227,7 @@ const getOrCreateGate = (threadId: string): ThreadGate => {
     inFlightPreTurn: new Map(),
     failedPreTurn: new Map(),
     pending: new Map(),
+    due: new Map(),
     finished: new Set(),
     closed: new Set(),
   };
@@ -258,12 +266,61 @@ export const checkpointHandover = {
       const gate = yield* gateFor(threadId);
       gate.finished.add(turnId);
       remember(gate.finished);
+      gate.due.delete(turnId);
       const owed = gate.pending.get(turnId);
       if (owed === undefined) {
         return;
       }
       gate.pending.delete(turnId);
       yield* Deferred.succeed(owed, undefined);
+    }),
+
+  /** Whether the turn still owes its final capture. */
+  owesFinalCapture: (threadId: string, turnId: string) =>
+    Effect.map(gateFor(threadId), (gate) => gate.pending.has(turnId)),
+
+  /**
+   * The turn is over, so its final capture is about to happen. Counts from the
+   * first call; does nothing for a turn that is finished or closed.
+   */
+  finalCaptureDue: (threadId: string, turnId: string) =>
+    Effect.gen(function* () {
+      // It can end before the checkpoint reactor has seen it start.
+      yield* checkpointHandover.turnStarted(threadId, turnId);
+      const gate = yield* gateFor(threadId);
+      if (gate.pending.has(turnId) && !gate.due.has(turnId)) {
+        gate.due.set(turnId, yield* Clock.currentTimeMillis);
+      }
+    }),
+
+  /**
+   * Waits for the final captures of turns that are over, each for at most
+   * `wait` from when it ended. A turn that takes longer is closed: the next
+   * one is about to edit, so a capture started later would hold its edits too.
+   */
+  waitForDueCaptures: (threadId: string, wait: Duration.Input) =>
+    Effect.gen(function* () {
+      const gate = yield* gateFor(threadId);
+      // Only those over by now: one that ends meanwhile must not stretch this.
+      for (const [turnId, since] of Array.from(gate.due)) {
+        const owed = gate.pending.get(turnId);
+        if (owed !== undefined) {
+          const left = since + Duration.toMillis(wait) - (yield* Clock.currentTimeMillis);
+          const recorded = yield* Deferred.await(owed).pipe(
+            Effect.timeoutOption(Math.max(0, left)),
+          );
+          if (Option.isNone(recorded)) {
+            yield* Effect.logWarning(
+              "the next turn did not wait any longer for the previous turn's checkpoint",
+              { threadId, turnId },
+            );
+            gate.closed.add(turnId);
+            remember(gate.closed);
+            gate.pending.delete(turnId);
+          }
+        }
+        gate.due.delete(turnId);
+      }
     }),
 
   /**
@@ -273,13 +330,16 @@ export const checkpointHandover = {
   capture: <A, E, R>(threadId: string, turnId: string, run: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       const gate = yield* gateFor(threadId);
+      // Asked once the lock is held: the turn can be closed while this waits.
       return yield* gate.lock.withPermits(1)(
-        gate.closed.has(turnId)
-          ? Effect.logInfo("checkpoint capture skipped: the thread was handed to another agent", {
-              threadId,
-              turnId,
-            }).pipe(Effect.as(Option.none<A>()))
-          : run.pipe(Effect.map(Option.some)),
+        Effect.suspend(() =>
+          gate.closed.has(turnId)
+            ? Effect.logInfo("checkpoint capture skipped: the next turn has the checkout", {
+                threadId,
+                turnId,
+              }).pipe(Effect.as(Option.none<A>()))
+            : run.pipe(Effect.map(Option.some)),
+        ),
       );
     }),
 
@@ -306,6 +366,7 @@ export const checkpointHandover = {
           remember(gate.closed);
           const stillOwed = gate.pending.get(turnId);
           gate.pending.delete(turnId);
+          gate.due.delete(turnId);
           if (stillOwed !== undefined) {
             yield* Deferred.succeed(stillOwed, undefined);
           }

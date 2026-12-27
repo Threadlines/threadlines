@@ -2186,6 +2186,51 @@ describe("CheckpointReactor", () => {
     await stop(midway, ["first.md", "second.md"]);
   });
 
+  it("ends a failed turn whose snapshot the next message stopped waiting for", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-failed-too-late");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-failed-too-late"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      checkpointHandover
+        .finalCaptureDue(threadId, turnId)
+        .pipe(Effect.andThen(checkpointHandover.waitForDueCaptures(threadId, 0))),
+    );
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("evt-failed-too-late"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId,
+      payload: { state: "failed" },
+    });
+    await vi.waitFor(
+      async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        expect(thread).toMatchObject({ latestTurn: { turnId, state: "error" }, checkpoints: [] });
+      },
+      { timeout: 15_000 },
+    );
+  });
+
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = fs.mkdtempSync(
       path.join(os.tmpdir(), "t3-checkpoint-runtime-non-repo-"),
