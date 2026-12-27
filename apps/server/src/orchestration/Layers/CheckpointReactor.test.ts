@@ -3062,7 +3062,10 @@ describe("CheckpointReactor", () => {
     expect(read("a.test.ts")).toBe("loose\n");
   });
 
-  it("leaves a renamed file alone when the turn's record does not say it moved", async () => {
+  it.each([
+    ["", false],
+    [", though an earlier turn had deleted the user's file of that name", true],
+  ])("keeps a renamed file when the turn's record does not say it moved%s", async (_, tookName) => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
       includeConcurrentSession: true,
@@ -3077,6 +3080,38 @@ describe("CheckpointReactor", () => {
       cwd: harness.cwd,
       checkpointRef: checkpointRefForThreadTurn(threadId, 0),
     });
+    if (tookName) {
+      fs.writeFileSync(inProject("GUIDE.md"), "the user's own guide\n", "utf8");
+      await harness.checkpointStore.captureCheckpoint({
+        cwd: harness.cwd,
+        checkpointRef: checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-0")),
+      });
+      fs.rmSync(inProject("GUIDE.md"));
+      await harness.checkpointStore.captureCheckpoint({
+        cwd: harness.cwd,
+        checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+      });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("cmd-deleted-guide-diff"),
+          threadId,
+          turnId: asTurnId("turn-0"),
+          completedAt: createdAt,
+          checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+          status: "ready",
+          files: [{ path: "GUIDE.md", kind: "delete", additions: 0, deletions: 1 }],
+          checkpointTurnCount: 1,
+          completesTurn: true,
+          createdAt,
+        }),
+      );
+      await harness.checkpointStore.captureCheckpoint({
+        cwd: harness.cwd,
+        checkpointRef: checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-1")),
+      });
+    }
+    const turnCount = tookName ? 2 : 1;
     fs.renameSync(inProject("README.md"), inProject("GUIDE.md"));
     fs.appendFileSync(inProject("GUIDE.md"), "four\n");
     fs.writeFileSync(inProject("new.txt"), "nothing like the readme\n", "utf8");
@@ -3085,7 +3120,7 @@ describe("CheckpointReactor", () => {
     fs.writeFileSync(inProject("mine.keep"), "", "utf8");
     await harness.checkpointStore.captureCheckpoint({
       cwd: harness.cwd,
-      checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+      checkpointRef: checkpointRefForThreadTurn(threadId, turnCount),
     });
     // Beside another thread's work, a turn lists the files its agent reported.
     await Effect.runPromise(
@@ -3095,14 +3130,14 @@ describe("CheckpointReactor", () => {
         threadId,
         turnId: asTurnId("turn-1"),
         completedAt: createdAt,
-        checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+        checkpointRef: checkpointRefForThreadTurn(threadId, turnCount),
         status: "ready",
         files: [
           { path: "GUIDE.md", kind: "modified", additions: 1, deletions: 0 },
           { path: "mine.keep", kind: "add", additions: 0, deletions: 0 },
           { path: "new.txt", kind: "add", additions: 1, deletions: 0 },
         ],
-        checkpointTurnCount: 1,
+        checkpointTurnCount: turnCount,
         completesTurn: true,
         createdAt,
       }),

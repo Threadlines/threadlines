@@ -192,4 +192,15 @@ describe("mergeRegionEditsIntoCurrent", () => {
 
     expect(merged).toBeNull();
   });
+
+  it("merges files of hundreds of thousands of lines", () => {
+    const [kept, added] = [Array(300_000).fill("kept"), Array(300_000).fill("added")];
+    const merged = mergeRegionEditsIntoCurrent({
+      editRegions: [region(300_001, ["old"], added)],
+      driftRegions: [],
+      currentLines: [...kept, "old", ...kept],
+    });
+    expect(merged).toHaveLength(900_000);
+    expect(merged?.[300_000]).toBe("added");
+  });
 });

@@ -91,6 +91,8 @@ export interface BuildSelectiveRevertPlanInput {
    * only place the file still exists.
    */
   readonly renamedFrom?: ReadonlyMap<string, string>;
+  /** Paths put back from between the undone turns; see `versionBeforeTurns`. */
+  readonly broughtBack?: ReadonlySet<string>;
 }
 
 /** Whether the undone turns are known to have changed the entry's path. */
@@ -156,6 +158,9 @@ export function buildSelectiveRevertPlan(
       unattributedPaths.push(entry.path);
       continue;
     }
+    if (input.broughtBack?.has(entry.path)) {
+      continue;
+    }
 
     const worktreeState = worktreeStates.get(entry.path);
     if (entry.hasUnsupportedMode || worktreeState === undefined) {
@@ -215,11 +220,12 @@ export function buildSelectiveRevertPlan(
     ...hunkCandidatePaths,
     ...contestedCandidatePaths,
   ];
-  const back = new Set(
-    [...restorePaths, ...noopPaths].filter(
+  const back = new Set([
+    ...[...restorePaths, ...noopPaths].filter(
       (path) => !input.contestedPaths.has(normalizeCheckpointFilePath(path)),
     ),
-  );
+    ...(input.broughtBack ?? []),
+  ]);
   const reasons = new Map(conflicts.map(({ path, reason }) => [path, reason]));
   const stays = new Set<string>();
   let settled: boolean;
@@ -273,6 +279,46 @@ export function attributedPathsForTurnRange(input: {
     }
   }
   return paths;
+}
+
+/** What one turn did to a path, with the snapshots from right before and after it. */
+export interface TurnFileEdit {
+  readonly entry: CheckpointEntry;
+  readonly before: string;
+  readonly after: string;
+}
+
+/**
+ * Steps back through turns that left a path exactly as it is now, to the file as
+ * it was before them. That finds what someone else had put in a file a turn then
+ * deleted: the snapshots at either end of the undone turns don't have it.
+ *
+ * `edits` has the newest turn first, with null for one whose snapshots are gone.
+ * What is left of it, `earlierEdits`, is still in the file that comes back. A null
+ * `oid` means there was no file; null when the last turn left something else.
+ */
+export function versionBeforeTurns(
+  currentOid: string | null,
+  edits: ReadonlyArray<TurnFileEdit | null>,
+): {
+  readonly commit: string;
+  readonly oid: string | null;
+  readonly earlierEdits: ReadonlyArray<TurnFileEdit | null>;
+} | null {
+  let oid = currentOid;
+  let mode: string | undefined;
+  let commit: string | null = null;
+  let steps = 0;
+  for (const edit of edits) {
+    if (edit === null || edit.entry.hasUnsupportedMode || edit.entry.toOid !== oid) break;
+    // Someone else made it executable, or no longer so, between these turns.
+    if (mode !== undefined && edit.entry.toMode !== mode) break;
+    oid = edit.entry.fromOid;
+    mode = edit.entry.fromMode;
+    commit = edit.before;
+    steps += 1;
+  }
+  return commit === null ? null : { commit, oid, earlierEdits: edits.slice(steps) };
 }
 
 /**

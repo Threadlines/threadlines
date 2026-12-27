@@ -6,6 +6,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -130,6 +131,55 @@ const waitForAnswer = (
     10_000,
   );
 
+/** Waits until the thread's turns are over and the snapshot after each is taken. */
+const waitForTurns = (harness: OrchestrationIntegrationHarness, count: number) =>
+  harness.waitForThread(
+    THREAD,
+    ({ checkpoints, session, latestTurn }) =>
+      checkpoints.length === count &&
+      checkpoints.every(({ status }) => status === "ready") &&
+      latestTurn?.state === "completed" &&
+      session?.status === "ready",
+    10_000,
+  );
+
+/** Has the agent take one more turn that changes files. */
+const changeFilesInTurn = (
+  harness: OrchestrationIntegrationHarness,
+  count: number,
+  changeFiles: () => void,
+) =>
+  Effect.gen(function* () {
+    const reply = agentReply(`Done ${count}.`, () => Effect.sync(changeFiles));
+    yield* count === 1
+      ? harness.adapterHarness!.queueTurnResponseForNextSession(reply)
+      : harness.adapterHarness!.queueTurnResponse(THREAD, reply);
+    yield* harness.engine.dispatch(userMessage(THREAD, `Message ${count}`));
+    yield* waitForTurns(harness, count);
+  });
+
+/** Undoes every turn, and says what the thread then shows about it. */
+const undoAllTurns = (harness: OrchestrationIntegrationHarness) =>
+  Effect.gen(function* () {
+    yield* harness.engine.dispatch({
+      type: "thread.checkpoint.revert",
+      commandId: CommandId.make("undo"),
+      threadId: THREAD,
+      turnCount: 0,
+      createdAt: AT,
+    });
+    const { activities } = yield* harness.waitForThread(
+      THREAD,
+      ({ checkpoints }) => checkpoints.length === 0,
+      10_000,
+    );
+    const undo = activities.find(({ kind }) => kind === "checkpoint.reverted");
+    return undo?.payload as {
+      readonly revertedPaths: ReadonlyArray<string>;
+      readonly conflictPaths: ReadonlyArray<string>;
+    };
+  });
+
 /** Sends a message to an agent not running yet, and waits for its answer. */
 const ask = (
   harness: OrchestrationIntegrationHarness,
@@ -163,6 +213,9 @@ const isRunning = (pid: number) => {
 
 /** The terminal flow runs `/bin/sh`. */
 const itLiveSkipOnWindows = process.platform === "win32" ? it.live.skip : it.live;
+
+/** To macOS and Windows, names that differ only in letter case are mostly one name. */
+const itLiveWhereCaseMatters = fs.existsSync(os.tmpdir().toUpperCase()) ? it.live.skip : it.live;
 
 let appsOpened = 0;
 
@@ -314,6 +367,335 @@ describe("user flows", () => {
         "archive.txt": "water the beans\n",
         "plan-3.txt": "sow the kale\na line from the user\n",
       });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  for (const [undone, turnCount] of [
+    ["the last turn", 1],
+    ["both turns", 0],
+  ] as const) {
+    it.live(`undoing ${undone} brings back the user's edits to files the agent deleted`, () =>
+      Effect.gen(function* () {
+        const app = yield* openApp({ realGit: true });
+        yield* createProject(app);
+        yield* createThread(app, THREAD);
+        const inProject = (file: string) => path.join(app.workspaceDir, file);
+        const files = () =>
+          Object.fromEntries(
+            fs
+              .readdirSync(app.workspaceDir)
+              .filter((file) => file !== ".git")
+              .map((file) => [file, fs.readFileSync(inProject(file), "utf8")]),
+          );
+        const write = (cwd: string, contents: Record<string, string>) => {
+          for (const [file, text] of Object.entries(contents)) {
+            fs.writeFileSync(path.join(cwd, file), text);
+          }
+        };
+        const list = (first: string, last: string) => `${first}\n2\n3\n4\n5\n${last}\n`;
+        write(app.workspaceDir, {
+          "README.md": "read me\n",
+          "plan.txt": "sow\n",
+          "list.txt": list("1", "6"),
+          "clash.txt": "1\n",
+          "stuck.txt": "1\n2\n3\n",
+          "todo.txt": "water\n",
+          "setup.txt": "default\n",
+        });
+
+        yield* app.adapterHarness!.queueTurnResponseForNextSession(
+          agentReply("Edited.", ({ cwd }) =>
+            Effect.sync(() =>
+              write(cwd, {
+                "list.txt": list("1 agent", "6"),
+                "clash.txt": "1 agent\n",
+                "stuck.txt": "1 agent\n2\n3\n",
+              }),
+            ),
+          ),
+        );
+        yield* app.engine.dispatch(userMessage(THREAD, "Edit the lists"));
+        yield* waitForTurns(app, 1);
+        const user = {
+          "plan.txt": "sow\nharvest\n",
+          "list.txt": list("1 agent", "6 user"),
+          "clash.txt": "1 agent and user\n",
+          "stuck.txt": "1 agent and user\n2\n3\n",
+          "todo.txt": "water\nweed\n",
+          "setup.txt": "the user's own\n",
+          "new.txt": "made by the user\n",
+          "draft.txt": "also made by the user\n",
+        };
+        const memo = "one more made by the user\n";
+        write(app.workspaceDir, { ...user, "Memo.txt": memo });
+        fs.chmodSync(inProject("list.txt"), 0o755);
+        yield* app.adapterHarness!.queueTurnResponse(
+          THREAD,
+          agentReply("Cleaned up.", ({ cwd }) =>
+            Effect.sync(() => {
+              for (const file of ["plan.txt", "list.txt", "clash.txt", "new.txt"]) {
+                fs.rmSync(path.join(cwd, file));
+              }
+              fs.renameSync(path.join(cwd, "todo.txt"), path.join(cwd, "done.txt"));
+              fs.renameSync(path.join(cwd, "draft.txt"), path.join(cwd, "final.txt"));
+              fs.renameSync(path.join(cwd, "Memo.txt"), path.join(cwd, "memo.txt"));
+              // As `git checkout setup.txt` would.
+              write(cwd, {
+                "setup.txt": "default\n",
+                "stuck.txt": "1 agent and user\n2\n3 agent\n",
+              });
+            }),
+          ),
+        );
+        yield* app.engine.dispatch(userMessage(THREAD, "Clean up"));
+        yield* waitForTurns(app, 2);
+        assert.deepEqual(files(), {
+          "README.md": "read me\n",
+          "done.txt": user["todo.txt"],
+          "final.txt": user["draft.txt"],
+          "memo.txt": memo,
+          "setup.txt": "default\n",
+          "stuck.txt": "1 agent and user\n2\n3 agent\n",
+        });
+
+        yield* app.engine.dispatch({
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.make("undo"),
+          threadId: THREAD,
+          turnCount,
+          createdAt: AT,
+        });
+        const thread = yield* app.waitForThread(
+          THREAD,
+          ({ checkpoints }) => checkpoints.length === turnCount,
+          10_000,
+        );
+        const undo = thread.activities.find(({ kind }) => kind === "checkpoint.reverted");
+        // One file to macOS and Windows, which keep the new spelling.
+        const left = Object.entries(files());
+        const isMemo = ([file]: [string, string]) => file.toLowerCase() === "memo.txt";
+        assert.deepEqual([...new Set(left.filter(isMemo).map(([, text]) => text))], [memo]);
+        assert.deepEqual(Object.fromEntries(left.filter((entry) => !isMemo(entry))), {
+          "README.md": "read me\n",
+          ...user,
+          // The first turn's edit goes too, where the user's own can be told apart.
+          // A file that is still there is otherwise left as it is.
+          ...(turnCount === 0
+            ? { "list.txt": list("1", "6 user"), "stuck.txt": "1 agent and user\n2\n3 agent\n" }
+            : {}),
+        });
+        if (process.platform !== "win32") {
+          assert.equal(fs.statSync(inProject("list.txt")).mode & 0o777, 0o755);
+        }
+        const { conflictPaths } = undo?.payload as { conflictPaths: ReadonlyArray<string> };
+        assert.sameMembers(
+          [...conflictPaths],
+          turnCount === 0 ? ["clash.txt", "memo.txt", "stuck.txt"] : ["memo.txt"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  }
+
+  it.live("undo brings back a user's file when nothing else changed over the turns", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ realGit: true });
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      const notes = path.join(app.workspaceDir, "notes");
+      const today = path.join(notes, "today.txt");
+      const turn = (count: number) =>
+        changeFilesInTurn(app, count, () => fs.rmSync(notes, { recursive: true, force: true }));
+
+      yield* turn(1);
+      fs.writeFileSync(notes, "a file\n");
+      yield* turn(2);
+      fs.mkdirSync(notes);
+      fs.writeFileSync(today, "in a folder\n");
+      yield* turn(3);
+      const undo = yield* undoAllTurns(app);
+      // Only one of the two can be there: the newer one, and Undo says so.
+      assert.equal(fs.readFileSync(today, "utf8"), "in a folder\n");
+      assert.deepInclude(undo, { revertedPaths: ["notes/today.txt"], conflictPaths: ["notes"] });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("undo keeps the only copy of a renamed file, and what the user did last", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ realGit: true });
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      const at = (file: string) => path.join(app.workspaceDir, file);
+      const write = (file: string, text: string) => fs.writeFileSync(at(file), text);
+
+      write("essay.txt", "an essay\non trees\n");
+      write("poem.txt", "a poem\nabout rain\n");
+      write("letter.txt", "dear all\n");
+      write("same.txt", "before\n");
+      write("gone.txt", "before\n");
+      write("run.sh", "one\ntwo\nthree\n");
+      yield* changeFilesInTurn(app, 1, () => {
+        write("letter.txt", "dear agent\n");
+        write("same.txt", "agent\n");
+        fs.rmSync(at("gone.txt"));
+        write("run.sh", "agent\ntwo\nthree\n");
+      });
+      write("essay-2.txt", "the user's essay\n");
+      write("poem-2.txt", "the user's poem\n");
+      write("letter.txt", "dear agent and user\n");
+      write("letter-2.txt", "the user's letter\n");
+      write("same.txt", "before\n");
+      write("gone.txt", "the user's\n");
+      fs.chmodSync(at("run.sh"), 0o755);
+      yield* changeFilesInTurn(app, 2, () => {
+        fs.rmSync(at("essay-2.txt"));
+        fs.rmSync(at("poem-2.txt"));
+        fs.rmSync(at("letter-2.txt"));
+        fs.renameSync(at("run.sh"), at("start.sh"));
+      });
+      yield* changeFilesInTurn(app, 3, () => {
+        fs.renameSync(at("essay.txt"), at("essay-2.txt"));
+        fs.renameSync(at("poem.txt"), at("poem-2.txt"));
+        fs.renameSync(at("letter.txt"), at("letter-2.txt"));
+      });
+      write("essay.txt", "another essay\n");
+      write("same.txt", "agent\n");
+      fs.rmSync(at("gone.txt"), { force: true });
+      const { conflictPaths } = yield* undoAllTurns(app);
+
+      const files = fs.readdirSync(app.workspaceDir).filter((file) => /\.(txt|sh)$/.test(file));
+      assert.deepEqual(
+        Object.fromEntries(files.map((file) => [file, fs.readFileSync(at(file), "utf8")])),
+        {
+          // The old name is taken, so the first essay stays where the agent moved it.
+          "essay.txt": "another essay\n",
+          "essay-2.txt": "an essay\non trees\n",
+          "poem.txt": "a poem\nabout rain\n",
+          "poem-2.txt": "the user's poem\n",
+          // The first turn's edit can't be told apart from the user's.
+          "letter-2.txt": "dear agent and user\n",
+          "same.txt": "agent\n",
+          "run.sh": "one\ntwo\nthree\n",
+        },
+      );
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(at("run.sh")).mode & 0o777, 0o755);
+      }
+      assert.sameMembers(
+        [...conflictPaths],
+        ["essay.txt", "essay-2.txt", "gone.txt", "letter.txt", "letter-2.txt"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("undo puts a user's file back over a renamed one only where that one is back too", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ realGit: true });
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      const at = (file: string) => path.join(app.workspaceDir, file);
+      const read = (file: string) => fs.readFileSync(at(file), "utf8");
+      const write = (file: string, text: string) => fs.writeFileSync(at(file), text);
+
+      write("tale.txt", "a tale\n");
+      write("swap.txt", "the first\n");
+      write("song.txt", "a song\nabout snow\n");
+      fs.mkdirSync(at("box"));
+      write("box/poem.txt", "a poem\nabout rain\n");
+      fs.mkdirSync(at("kit"));
+      write("kit/saw.txt", "a saw\n");
+      yield* changeFilesInTurn(app, 1, () => {
+        fs.renameSync(at("song.txt"), at("song-1.txt"));
+        write("made-1.txt", "made by the agent\n");
+        write("draft.txt", "the agent's draft\n");
+      });
+      write("draft.txt", "the user's draft\n");
+      fs.renameSync(at("swap.txt"), at("swap-1.txt"));
+      write("swap.txt", "the user's\n");
+      write("note.txt", "the user's first note\n");
+      write("tale.txt", "a tale, with the user's edit\n");
+      const users = ["tale-2.txt", "song-2.txt", "made-2.txt", "poem-2.txt"];
+      for (const file of users) write(file, `the user's ${file}\n`);
+      write("shelf", "the user's shelf\n");
+      write("kit/saw.txt", "the user's saw\n");
+      write("Label.txt", "one\ntwo\n");
+      yield* changeFilesInTurn(app, 2, () => {
+        for (const file of [...users, "shelf", "swap.txt", "note.txt"]) fs.rmSync(at(file));
+        fs.renameSync(at("draft.txt"), at("final.txt"));
+        fs.mkdirSync(at("shelf"));
+        write("shelf/agent.txt", "in a folder now\n");
+        fs.rmSync(at("kit"), { recursive: true });
+        write("kit", "a file now\n");
+        fs.renameSync(at("Label.txt"), at("label.txt"));
+      });
+      yield* changeFilesInTurn(app, 3, () => {
+        write("final.txt", "the agent's draft\n");
+        fs.renameSync(at("swap-1.txt"), at("swap.txt"));
+        fs.renameSync(at("tale.txt"), at("tale-2.txt"));
+        fs.renameSync(at("song-1.txt"), at("song-2.txt"));
+        fs.renameSync(at("made-1.txt"), at("made-2.txt"));
+        fs.renameSync(at("box/poem.txt"), at("poem-2.txt"));
+        fs.rmSync(at("box"), { recursive: true, force: true });
+      });
+      write("box", "the user's box\n");
+      yield* changeFilesInTurn(app, 4, () => fs.rmSync(at("box")));
+      fs.appendFileSync(at("label.txt"), "three\n");
+      write("swap-1.txt", "newer\n");
+      write("note.txt", "the user's second note\n");
+      const { conflictPaths } = yield* undoAllTurns(app);
+
+      assert.equal(read("tale.txt"), "a tale, with the user's edit\n");
+      assert.equal(read("tale-2.txt"), "the user's tale-2.txt\n");
+      assert.equal(read("song.txt"), "a song\nabout snow\n");
+      assert.equal(read("song-2.txt"), "the user's song-2.txt\n");
+      assert.equal(read("made-2.txt"), "the user's made-2.txt\n");
+      assert.isFalse(fs.existsSync(at("made-1.txt")));
+      assert.equal(read("kit/saw.txt"), "the user's saw\n");
+      assert.equal(read("draft.txt"), "the user's draft\n");
+      assert.isFalse(fs.existsSync(at("final.txt")));
+      // A turn gave this one its old name back, so no change shows over all of them.
+      assert.equal(read("swap.txt"), "the first\n");
+      assert.equal(read("swap-1.txt"), "newer\n");
+      assert.equal(read("note.txt"), "the user's second note\n");
+      // The user's newer box is in the poem's way, so the poem stays where it is.
+      assert.equal(read("box"), "the user's box\n");
+      assert.equal(read("poem-2.txt"), "a poem\nabout rain\n");
+      // Undoing the change of case would take the first two lines out.
+      assert.equal(read("label.txt"), "one\ntwo\nthree\n");
+      assert.sameMembers(
+        [...conflictPaths],
+        [
+          "box/poem.txt",
+          "draft.txt",
+          "label.txt",
+          "note.txt",
+          "poem-2.txt",
+          "shelf",
+          "swap.txt",
+          "swap-1.txt",
+        ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  itLiveWhereCaseMatters("undo tells two files apart that differ only in letter case", () =>
+    Effect.gen(function* () {
+      const app = yield* openApp({ realGit: true });
+      yield* createProject(app);
+      yield* createThread(app, THREAD);
+      const at = (file: string) => path.join(app.workspaceDir, file);
+      fs.writeFileSync(at("report.txt"), "before\n");
+      yield* changeFilesInTurn(app, 1, () => {});
+      fs.writeFileSync(at("report.txt"), "lower\n");
+      fs.writeFileSync(at("Report.txt"), "upper\n");
+      yield* changeFilesInTurn(app, 2, () => {
+        fs.rmSync(at("report.txt"));
+        fs.renameSync(at("Report.txt"), at("final.txt"));
+      });
+      fs.writeFileSync(at("Report.txt"), "newer\n");
+      yield* undoAllTurns(app);
+      assert.equal(fs.readFileSync(at("report.txt"), "utf8"), "lower\n");
+      assert.equal(fs.readFileSync(at("Report.txt"), "utf8"), "newer\n");
+      assert.equal(fs.readFileSync(at("final.txt"), "utf8"), "upper\n");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

@@ -791,6 +791,8 @@ interface RawCheckpointEntry {
   readonly fromOid: string | null;
   readonly toOid: string | null;
   readonly hasUnsupportedMode: boolean;
+  readonly fromMode: string;
+  readonly toMode: string;
 }
 
 // Parses `git diff-tree -r -z --no-renames` output: NUL-separated pairs of
@@ -816,6 +818,8 @@ function parseDiffTreeEntries(stdout: string): RawCheckpointEntry[] {
       hasUnsupportedMode:
         !SUPPORTED_CHECKPOINT_ENTRY_MODES.has(srcMode) ||
         !SUPPORTED_CHECKPOINT_ENTRY_MODES.has(dstMode),
+      fromMode: srcMode,
+      toMode: dstMode,
     });
   }
 
@@ -2769,9 +2773,28 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         // The merged result is written back as UTF-8 text; refuse anything
         // that does not round-trip so untouched bytes can never be mangled.
         const absolutePath = path.join(toplevel, input.path);
-        const contentBytes = yield* fileSystem
-          .readFile(absolutePath)
-          .pipe(Effect.catch(() => Effect.succeed(null)));
+        let contentBytes: Uint8Array | null;
+        if (input.startFrom === undefined) {
+          contentBytes = yield* fileSystem
+            .readFile(absolutePath)
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+        } else {
+          const blob = yield* gitCommand(
+            vcsProcess,
+            operation,
+            toplevel,
+            ["cat-file", "blob", `${input.startFrom}:${input.path}`],
+            {
+              allowNonZeroExit: true,
+              maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+              stdoutEncoding: "base64",
+            },
+          );
+          contentBytes =
+            blob.exitCode === 0 && !blob.stdoutTruncated
+              ? Buffer.from(blob.stdout, "base64")
+              : null;
+        }
         if (contentBytes === null) {
           return false;
         }
@@ -2895,7 +2918,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const eol = normalizedCrlfToLf ? "\r\n" : "\n";
         const nextContent =
           currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
-        yield* writeFileStringAtomically({ filePath: absolutePath, contents: nextContent }).pipe(
+        const mode = yield* fileSystem.stat(absolutePath).pipe(
+          Effect.map((info) => info.mode & 0o777),
+          Effect.orElseSucceed(() => undefined),
+        );
+        yield* writeFileStringAtomically({
+          filePath: absolutePath,
+          contents: nextContent,
+          ...(mode !== undefined ? { mode } : {}),
+        }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
           Effect.mapError(

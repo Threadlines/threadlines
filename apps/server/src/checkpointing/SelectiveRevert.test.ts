@@ -5,6 +5,7 @@ import {
   buildSelectiveRevertPlan,
   normalizeCheckpointFilePath,
   renamesInUndoneTurns,
+  versionBeforeTurns,
 } from "./SelectiveRevert.ts";
 import type { CheckpointEntry, WorktreePathState } from "./Services/CheckpointStore.ts";
 
@@ -427,5 +428,56 @@ describe("renamesInUndoneTurns", () => {
         likely: { "c.ts": "b.ts", "d.ts": "b.ts" },
       }),
     ).toEqual({ "c.ts": "a.ts", "d.ts": "b.ts" });
+  });
+});
+
+describe("versionBeforeTurns", () => {
+  const turn = (count: number, fromOid: string | null, toOid: string | null) => ({
+    entry: entry({ path: "a.ts", fromOid, toOid }),
+    before: `before-${count}`,
+    after: `after-${count}`,
+  });
+
+  it("finds what someone else had put in a file before a turn deleted it", () => {
+    const [first, second] = [turn(1, "old", "agent"), turn(2, "agent and user", null)];
+    expect(versionBeforeTurns(null, [second, first])).toEqual({
+      commit: "before-2",
+      oid: "agent and user",
+      earlierEdits: [first],
+    });
+    // Two turns in a row, with nothing in between: before both.
+    expect(versionBeforeTurns(null, [turn(3, "b", null), turn(2, "a", "b"), first])).toEqual({
+      commit: "before-2",
+      oid: "a",
+      earlierEdits: [first],
+    });
+    // An earlier turn whose snapshots are gone can't be taken out of it.
+    expect(versionBeforeTurns(null, [second, null])).toMatchObject({ earlierEdits: [null] });
+  });
+
+  it("goes only by turns that left the file as it is now", () => {
+    expect(versionBeforeTurns("changed since", [turn(2, "user", null)])).toBeNull();
+    expect(versionBeforeTurns(null, [turn(1, "old", "agent")])).toBeNull();
+    expect(versionBeforeTurns(null, [null, turn(1, "old", null)])).toBeNull();
+    const link = { ...turn(1, "old", null), entry: { ...turn(1, "old", null).entry } };
+    expect(
+      versionBeforeTurns(null, [{ ...link, entry: { ...link.entry, hasUnsupportedMode: true } }]),
+    ).toBeNull();
+  });
+
+  it("stops where someone made the file executable between two turns", () => {
+    const first = turn(1, "old", "agent");
+    const second = turn(2, "agent", null);
+    const plain = { ...first, entry: { ...first.entry, fromMode: "100644", toMode: "100644" } };
+    const deleted = { ...second, entry: { ...second.entry, fromMode: "100755", toMode: "000000" } };
+    expect(versionBeforeTurns(null, [deleted, plain])).toEqual({
+      commit: "before-2",
+      oid: "agent",
+      earlierEdits: [plain],
+    });
+  });
+
+  it("says when there was no file before", () => {
+    expect(versionBeforeTurns("agent", [turn(2, null, "agent")])).toMatchObject({ oid: null });
   });
 });

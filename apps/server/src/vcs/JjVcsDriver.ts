@@ -157,6 +157,8 @@ function parseDiffTreeEntries(stdout: string): ReadonlyArray<VcsDriver.VcsCheckp
       fromOid: /^0+$/u.test(fromOidRaw) || fromOidRaw.length === 0 ? null : fromOidRaw,
       toOid: /^0+$/u.test(toOidRaw) || toOidRaw.length === 0 ? null : toOidRaw,
       hasUnsupportedMode: !isRegularOrMissing(fromMode) || !isRegularOrMissing(toMode),
+      fromMode,
+      toMode,
     });
   }
   return entries;
@@ -1381,9 +1383,27 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         if (!isInsideToplevel(toplevel, absolutePath)) {
           return false;
         }
-        const contentBytes = yield* fileSystem
-          .readFile(absolutePath)
-          .pipe(Effect.catch(() => Effect.succeed(null)));
+        let contentBytes: Uint8Array | null;
+        if (input.startFrom === undefined) {
+          contentBytes = yield* fileSystem
+            .readFile(absolutePath)
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+        } else {
+          const blob = yield* backingGitCommand(
+            operation,
+            layout,
+            ["cat-file", "blob", `${input.startFrom}:${input.path}`],
+            {
+              allowNonZeroExit: true,
+              maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+              stdoutEncoding: "base64",
+            },
+          );
+          contentBytes =
+            blob.exitCode === 0 && !blob.stdoutTruncated
+              ? Buffer.from(blob.stdout, "base64")
+              : null;
+        }
         if (contentBytes === null) {
           return false;
         }
@@ -1484,7 +1504,15 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         const eol = useCrlf ? "\r\n" : "\n";
         const nextContent =
           currentLines.length === 0 ? "" : currentLines.join(eol) + (endsWithNewline ? eol : "");
-        yield* writeFileStringAtomically({ filePath: absolutePath, contents: nextContent }).pipe(
+        const mode = yield* fileSystem.stat(absolutePath).pipe(
+          Effect.map((info) => info.mode & 0o777),
+          Effect.orElseSucceed(() => undefined),
+        );
+        yield* writeFileStringAtomically({
+          filePath: absolutePath,
+          contents: nextContent,
+          ...(mode !== undefined ? { mode } : {}),
+        }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
           Effect.mapError(

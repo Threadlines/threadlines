@@ -32,6 +32,8 @@ import {
   normalizeCheckpointFilePath,
   renamesInUndoneTurns,
   type SelectiveRevertConflict,
+  type TurnFileEdit,
+  versionBeforeTurns,
 } from "../SelectiveRevert.ts";
 import {
   CheckpointRevert,
@@ -41,6 +43,8 @@ import {
 } from "../Services/CheckpointRevert.ts";
 import { CheckpointStore } from "../Services/CheckpointStore.ts";
 import type {
+  CheckpointEntry,
+  RestoreCheckpointFileEditsInput,
   RestoreCheckpointPathsInput,
   WorktreePathState,
 } from "../Services/CheckpointStore.ts";
@@ -392,6 +396,264 @@ const make = Effect.gen(function* () {
     return contested;
   });
 
+  /** Finds the snapshots from right before and after a turn, once for each; null when one is gone. */
+  const snapshotsAroundTurns = ({ cwd, threadId }: CheckpointRevertContext) => {
+    const known = new Map<string, { readonly before: string; readonly after: string } | null>();
+    const commitOf = (checkpointRef: CheckpointRef) =>
+      checkpointStore.resolveCheckpointCommit({ cwd, checkpointRef });
+    return Effect.fn("snapshotsAroundTurn")(function* ({
+      checkpointRef,
+      checkpointTurnCount,
+      turnId,
+    }: RevertCheckpointContext) {
+      const found = known.get(turnId);
+      if (found !== undefined) return found;
+      const after = yield* commitOf(checkpointRef);
+      const before =
+        (yield* commitOf(checkpointPreTurnRefForThreadTurn(threadId, turnId))) ??
+        (yield* commitOf(checkpointPreTurnRefForThreadTurnCount(threadId, checkpointTurnCount)));
+      const snapshots = after && before ? { before, after } : null;
+      known.set(turnId, snapshots);
+      return snapshots;
+    });
+  };
+
+  /** What each undone turn did to the files that someone else changed between those turns. */
+  const editsBetweenChanges = Effect.fn("editsBetweenChanges")(function* (input: {
+    readonly cwd: string;
+    readonly undone: ReadonlyArray<RevertCheckpointContext>;
+    readonly contestedPaths: ReadonlySet<string>;
+    /** The thread's last snapshot. */
+    readonly currentCommit: string;
+    readonly snapshotsAroundTurn: ReturnType<typeof snapshotsAroundTurns>;
+  }) {
+    const { cwd, currentCommit } = input;
+    const turns: Array<{
+      readonly paths: ReadonlySet<string>;
+      readonly edits: ReadonlyMap<string, TurnFileEdit> | null;
+    }> = [];
+    for (const checkpoint of input.undone.toSorted(
+      (left, right) => right.checkpointTurnCount - left.checkpointTurnCount,
+    )) {
+      const paths = new Set(
+        checkpoint.files
+          .flatMap(({ path, previousPath }) => (previousPath ? [path, previousPath] : [path]))
+          .map(normalizeCheckpointFilePath)
+          .filter((path) => input.contestedPaths.has(path)),
+      );
+      if (paths.size === 0) continue;
+      const snapshots = yield* input.snapshotsAroundTurn(checkpoint);
+      const entries = snapshots
+        ? yield* checkpointStore.diffCheckpointEntries({
+            cwd,
+            fromCommit: snapshots.before,
+            toCommit: snapshots.after,
+          })
+        : [];
+      turns.push({
+        paths,
+        edits:
+          snapshots &&
+          new Map(
+            entries
+              .filter((entry) => paths.has(normalizeCheckpointFilePath(entry.path)))
+              .map((entry) => [entry.path, { entry, ...snapshots }]),
+          ),
+      });
+    }
+
+    const changedAfter = new Map<string, ReadonlySet<string>>();
+    return {
+      paths: [...new Set(turns.flatMap(({ edits }) => [...(edits?.keys() ?? [])]))],
+      /** Newest first, with null for a turn whose snapshots are gone. */
+      editsOf: (path: string) =>
+        turns.flatMap((turn) => {
+          if (!turn.paths.has(normalizeCheckpointFilePath(path))) return [];
+          const edit = turn.edits === null ? null : turn.edits.get(path);
+          return edit === undefined ? [] : [edit];
+        }),
+      /** Whether the thread's last snapshot no longer has the path as its last turn left it. */
+      changedSince: Effect.fn("changedSince")(function* (path: string) {
+        const after = turns.find(({ edits }) => edits?.has(path))?.edits?.get(path)?.after;
+        if (after === undefined || after === currentCommit) return false;
+        let changed = changedAfter.get(after);
+        if (changed === undefined) {
+          const entries = yield* checkpointStore.diffCheckpointEntries({
+            cwd,
+            fromCommit: after,
+            toCommit: currentCommit,
+          });
+          changed = new Set(entries.map((entry) => entry.path));
+          changedAfter.set(after, changed);
+        }
+        return changed.has(path);
+      }),
+      /** Files that a turn renamed only between upper and lower case, by their lower-case name. */
+      respelled: new Set(
+        turns.flatMap(({ edits }) => {
+          const all = [...(edits?.values() ?? [])].map(({ entry }) => entry);
+          const removed = new Set(
+            all
+              .filter(({ toOid }) => toOid === null)
+              .map(({ path }) => normalizeCheckpointFilePath(path)),
+          );
+          return all
+            .filter(({ fromOid }) => fromOid === null)
+            .map(({ path }) => normalizeCheckpointFilePath(path))
+            .filter((name) => removed.has(name));
+        }),
+      ),
+    };
+  });
+
+  /**
+   * Puts back files that someone else changed between the undone turns, and that
+   * a turn then deleted or set back to what they were. Only the snapshot from
+   * before that turn has the change. The two ends of the range don't, and when
+   * the file is the same in both, nothing else here would notice it.
+   *
+   * What earlier undone turns did to the file is taken out too. If that can't be
+   * told apart from the other change, the file still comes back, and is in
+   * `keptEdits`: this Undo removes the last snapshot that has it.
+   *
+   * `madeByTurns` are files that weren't there before the turns that made them,
+   * though someone else had changed something under that name. `waiting` are files
+   * whose place is taken, and may be free once the rest is undone: call this again
+   * for them then, with `back`. `blocked` are those it still can't put back.
+   */
+  const bringBackChangedBetweenTurns = Effect.fn("bringBackChangedBetweenTurns")(function* (input: {
+    readonly cwd: string;
+    readonly paths: ReadonlyArray<string>;
+    readonly changes: Effect.Success<ReturnType<typeof editsBetweenChanges>>;
+    readonly entries: ReadonlyArray<CheckpointEntry>;
+    readonly renamedFrom: ReadonlyMap<string, string>;
+    /** Everything this Undo has put back, once it is known. */
+    readonly back?: ReadonlySet<string>;
+    readonly apply: boolean;
+  }) {
+    const { cwd, changes, renamedFrom, back } = input;
+    const broughtBack = new Set<string>();
+    const keptEdits = new Set<string>();
+    const madeByTurns = new Set<string>();
+    const waiting: string[] = [];
+    const blocked = new Set<string>();
+
+    const inRange = new Map(input.entries.map((entry) => [entry.path, entry]));
+    const look = (paths: ReadonlyArray<string>) =>
+      paths.length === 0 ? Effect.succeed([]) : checkpointStore.hashWorktreePaths({ cwd, paths });
+
+    const found = new Map((yield* look(input.paths)).map((state) => [state.path, state]));
+    const stepsOf = new Map<string, RestoreCheckpointFileEditsInput["steps"]>();
+    const byCommit = new Map<string, string[]>();
+    for (const [path, { kind, oid }] of found) {
+      const edits = changes.editsOf(path);
+      const version = versionBeforeTurns(oid, edits);
+      if (version === null || (yield* changes.changedSince(path))) {
+        // Someone has since made another file in place of the one a turn deleted.
+        if (
+          kind === "file" &&
+          edits[0]?.entry.toOid === null &&
+          versionBeforeTurns(null, edits)?.oid &&
+          !changes.respelled.has(normalizeCheckpointFilePath(path))
+        ) {
+          blocked.add(path);
+        }
+        continue;
+      }
+      if (version.oid === null) {
+        if (kind !== "other") madeByTurns.add(path);
+        continue;
+      }
+      // A file that differs between the ends of the range and that no turn deleted
+      // is undone in place, around the other changes to it.
+      const entry = inRange.get(path);
+      if (
+        entry !== undefined &&
+        (entry.hasUnsupportedMode || !edits.some((edit) => edit?.entry.toOid === null))
+      ) {
+        continue;
+      }
+      // What is there now can be the only copy of a file that a turn renamed.
+      const oldName = kind === "file" ? renamedFrom.get(path) : undefined;
+      if (back === undefined && (kind === "other" || oldName !== undefined)) {
+        waiting.push(path);
+        continue;
+      }
+      if (kind === "other") {
+        blocked.add(path);
+        continue;
+      }
+      if (oldName !== undefined && !back?.has(oldName)) {
+        blocked.add(path);
+        continue;
+      }
+
+      const earlierEdits = version.earlierEdits.filter(
+        (edit) => edit === null || edit.entry.fromOid !== edit.entry.toOid,
+      );
+      const steps = earlierEdits.flatMap((edit) =>
+        edit !== null && edit.entry.fromOid !== null && edit.entry.toOid !== null
+          ? [{ fromCommit: edit.after, toCommit: edit.before }]
+          : [],
+      );
+      const undoesAll =
+        steps.length === earlierEdits.length &&
+        (steps.length === 0 ||
+          (yield* checkpointStore.restoreCheckpointFileEdits({
+            cwd,
+            path,
+            steps,
+            startFrom: version.commit,
+            dryRun: true,
+          })));
+      if (!undoesAll) {
+        // It can stay under its new name, if the other change is still in there.
+        const newNames = [...renamedFrom].filter(([, from]) => from === path).map(([to]) => to);
+        if ((yield* look(newNames)).some((state) => state.oid === version.oid)) continue;
+      }
+      const fromCommit = byCommit.get(version.commit);
+      if (fromCommit) fromCommit.push(path);
+      else byCommit.set(version.commit, [path]);
+      if (!undoesAll) keptEdits.add(path);
+      else if (steps.length > 0) stepsOf.set(path, steps);
+    }
+
+    for (const [checkpointCommit, versionPaths] of byCommit) {
+      let restorePaths = versionPaths;
+      if (input.apply) {
+        // Files put back from another snapshot can be in the way of these.
+        restorePaths = (yield* look(versionPaths))
+          .filter(({ path, kind, oid }) => {
+            const before = found.get(path);
+            return kind === before?.kind && oid === before.oid;
+          })
+          .map(({ path }) => path);
+        const free = new Set(restorePaths);
+        for (const path of versionPaths) {
+          if (!free.has(path)) blocked.add(path);
+        }
+        yield* checkpointStore.restoreCheckpointPaths({
+          cwd,
+          checkpointCommit,
+          restorePaths,
+          deletePaths: [],
+        });
+      }
+      for (const path of restorePaths) {
+        broughtBack.add(path);
+        const steps = stepsOf.get(path);
+        if (
+          input.apply &&
+          steps !== undefined &&
+          !(yield* checkpointStore.restoreCheckpointFileEdits({ cwd, path, steps }))
+        ) {
+          keptEdits.add(path);
+        }
+      }
+    }
+    return { broughtBack, keptEdits, madeByTurns, waiting, blocked };
+  });
+
   // Shared selective core for both dry-run planning and execution. Hunk and
   // turn-level candidates are verified with real merges either way; `apply`
   // only controls whether results are written to the worktree.
@@ -427,18 +689,11 @@ const make = Effect.gen(function* () {
       });
       return emptySelectiveOutcome("missing-latest-checkpoint");
     }
-    if (currentCommit === targetCommit) {
-      return emptySelectiveOutcome();
-    }
-
     const entries = yield* checkpointStore.diffCheckpointEntries({
       cwd: context.cwd,
       fromCommit: targetCommit,
       toCommit: currentCommit,
     });
-    if (entries.length === 0) {
-      return emptySelectiveOutcome();
-    }
 
     const attributedPaths = attributedPathsForTurnRange({
       checkpoints: thread.checkpoints,
@@ -467,8 +722,21 @@ const make = Effect.gen(function* () {
           .map(normalizeCheckpointFilePath),
       ),
     };
+    const snapshotsAroundTurn = snapshotsAroundTurns(context);
+    const changes = yield* editsBetweenChanges({
+      cwd: context.cwd,
+      undone,
+      contestedPaths,
+      currentCommit,
+      snapshotsAroundTurn,
+    });
+    const inRange = new Set(entries.map((entry) => entry.path));
     const renamedFrom = renamesInUndoneTurns({
-      entries,
+      // A rename onto a name that had the same file to begin with isn't in the range.
+      entries: [
+        ...entries,
+        ...changes.paths.filter((path) => !inRange.has(path)).map((path) => ({ path })),
+      ],
       contestedPaths,
       likely: entries.some((entry) => entry.toOid === null)
         ? yield* checkpointStore.listCheckpointRenames({
@@ -479,6 +747,15 @@ const make = Effect.gen(function* () {
         : [],
       undone,
     });
+
+    const bringBack = {
+      cwd: context.cwd,
+      changes,
+      entries,
+      renamedFrom,
+      apply: options.apply,
+    };
+    const first = yield* bringBackChangedBetweenTurns({ ...bringBack, paths: changes.paths });
 
     const candidatePaths = entries
       .filter((entry) => isAttributedEntry(attribution, entry))
@@ -500,6 +777,7 @@ const make = Effect.gen(function* () {
       contestedPaths,
       worktreeStates,
       renamedFrom,
+      broughtBack: first.broughtBack,
     });
 
     const revertedPaths: string[] = [...plan.restorePaths, ...plan.deletePaths];
@@ -512,10 +790,20 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const second = yield* bringBackChangedBetweenTurns({
+      ...bringBack,
+      paths: first.waiting,
+      back: new Set([...plan.restorePaths, ...first.broughtBack]),
+    });
+    const broughtBack = new Set([...first.broughtBack, ...second.broughtBack]);
+    const keptEdits = new Set([...first.keptEdits, ...second.keptEdits]);
+
     // Files another actor edited after the thread's last checkpoint: undo
     // just the thread's hunks when they apply cleanly against the current
     // content; overlapping edits stay conflicts.
-    const conflicts: SelectiveRevertConflict[] = [...plan.conflicts];
+    const conflicts: SelectiveRevertConflict[] = plan.conflicts.filter(
+      ({ path }) => !broughtBack.has(path),
+    );
     let hunkRevertedFileCount = 0;
     for (const candidatePath of plan.hunkCandidatePaths) {
       const applied = yield* checkpointStore.restoreCheckpointFileEdits({
@@ -537,18 +825,28 @@ const make = Effect.gen(function* () {
     // thread's own turns back one at a time instead. Any turn window that
     // cannot be resolved or merged cleanly leaves the file untouched.
     let interleavedRevertedFileCount = 0;
-    const commitByRef = new Map<CheckpointRef, string | null>();
-    const resolveCommitCached = (checkpointRef: CheckpointRef) =>
-      commitByRef.has(checkpointRef)
-        ? Effect.succeed(commitByRef.get(checkpointRef) ?? null)
-        : checkpointStore.resolveCheckpointCommit({ cwd: context.cwd, checkpointRef }).pipe(
-            Effect.map((commit) => {
-              commitByRef.set(checkpointRef, commit);
-              return commit;
-            }),
-          );
+    for (const path of [...first.blocked, ...second.blocked]) {
+      conflicts.push({ path, reason: "changed-after-thread" });
+    }
+    for (const path of broughtBack) {
+      if (keptEdits.has(path)) {
+        conflicts.push({ path, reason: "interleaved" });
+      } else {
+        interleavedRevertedFileCount += 1;
+        revertedPaths.push(path);
+      }
+    }
     for (const candidatePath of plan.contestedCandidatePaths) {
+      if (broughtBack.has(candidatePath)) {
+        continue;
+      }
+      // Rolling back the turn that made a file takes all it had then out of it. That
+      // can be the user's file, under a name that turn only changed the case of.
       const normalizedPath = normalizeCheckpointFilePath(candidatePath);
+      if (first.madeByTurns.has(candidatePath) || changes.respelled.has(normalizedPath)) {
+        conflicts.push({ path: candidatePath, reason: "interleaved" });
+        continue;
+      }
       const touchingCheckpoints = thread.checkpoints
         .filter(
           (checkpoint) =>
@@ -566,23 +864,13 @@ const make = Effect.gen(function* () {
         if (steps === null) {
           break;
         }
-        const postCommit = yield* resolveCommitCached(checkpoint.checkpointRef);
-        const preCommit =
-          (yield* resolveCommitCached(
-            checkpointPreTurnRefForThreadTurn(context.threadId, checkpoint.turnId),
-          )) ??
-          (yield* resolveCommitCached(
-            checkpointPreTurnRefForThreadTurnCount(
-              context.threadId,
-              checkpoint.checkpointTurnCount,
-            ),
-          ));
-        if (!postCommit || !preCommit) {
+        const snapshots = yield* snapshotsAroundTurn(checkpoint);
+        if (snapshots === null) {
           steps = null;
           break;
         }
-        if (postCommit !== preCommit) {
-          steps.push({ fromCommit: postCommit, toCommit: preCommit });
+        if (snapshots.after !== snapshots.before) {
+          steps.push({ fromCommit: snapshots.after, toCommit: snapshots.before });
         }
       }
 
@@ -609,7 +897,8 @@ const make = Effect.gen(function* () {
       revertedFileCount: revertedPaths.length,
       hunkRevertedFileCount,
       interleavedRevertedFileCount,
-      conflicts,
+      // A path can turn up both in the plan and among the files brought back.
+      conflicts: [...new Map(conflicts.map((conflict) => [conflict.path, conflict])).values()],
       unattributedPathCount: plan.unattributedPaths.length,
       noopPathCount: plan.noopPaths.length,
     };
