@@ -42,6 +42,7 @@ const TURN = TurnId.make("turn-1");
 const CODEX = ProviderInstanceId.make("codex");
 const CLAUDE = ProviderInstanceId.make("claudeAgent");
 const CURSOR = ProviderInstanceId.make("cursor");
+const ANTIGRAVITY = ProviderInstanceId.make("antigravity");
 const AT = "2026-09-27T10:00:00.000Z";
 const HEAD = "a".repeat(40);
 
@@ -49,6 +50,7 @@ const DRIVERS: Record<string, string> = {
   codex: "codex",
   claudeAgent: "claudeAgent",
   cursor: "cursor",
+  antigravity: "antigravity",
 };
 
 /** A room: the thread's own agent (Codex) working, with two added agents. */
@@ -460,6 +462,24 @@ describe("room_ask", () => {
             c.type === "thread.side-turn.interrupt" || c.type === "thread.agent-request.settle",
         ),
       ).toBe(false);
+    }),
+  );
+
+  it.effect("tells an agent on Google's CLI before the CLI gives up on the call", () =>
+    Effect.gen(function* () {
+      const room = yield* makeRoom({
+        thread: makeThread({ modelSelection: { instanceId: ANTIGRAVITY, model: "gemini-4-neon" } }),
+        onSubmit: () => ({}),
+      });
+      const waiter = yield* Effect.forkChild(
+        room.handlers.room_ask(mainCaller(), { agent: "Opus 5.5", question: "Why?" }),
+      );
+      yield* until(() => submits(room.dispatched).length > 0);
+      // It drops a tool call after 3 minutes.
+      yield* TestClock.adjust(Duration.seconds(179));
+
+      expect(waiter.pollUnsafe()).toBeDefined();
+      expect((yield* Fiber.join(waiter)).outcome).toBe("continuing");
     }),
   );
 

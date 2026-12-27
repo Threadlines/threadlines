@@ -3,8 +3,8 @@
  * one folder that is easy to edit. `exportSetup` writes today's; a run given
  * a setup swaps in whatever its files say.
  *
- *   prompt/<claude|codex>/<section>.md   Threadlines' part of the system prompt; empty drops it
- *   prompt/<claude|codex>/extra.md       text added after it (optional)
+ *   prompt/<provider>/<section>.md       Threadlines' part of the system prompt; empty drops it
+ *   prompt/<provider>/extra.md           text added after it (optional)
  *   tools/<server>.<tool>.md             a tool's description, then "# <parameter>" headings
  *   user/CLAUDE.md, user/AGENTS.md, ...  the user's own instructions
  *   user/skills/<name>/                  the user's skills
@@ -29,18 +29,18 @@ import { COMPUTER_TOOLS } from "../../src/mcp/computerTools.ts";
 import { RoomEndpointToolkit } from "../../src/mcp/McpRoomServer.ts";
 import { PreviewPageTool, ShowPageTool } from "../../src/mcp/pageTools.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../../src/mcp/themeTools.ts";
+import { EVAL_ANTIGRAVITY_USER_HOME } from "../toolUse/antigravity.ts";
 import {
   EVAL_CLAUDE_CONFIG_DIR,
   EVAL_CODEX_HOME,
   EVAL_HOME,
   EvalSetupError,
 } from "../toolUse/isolation.ts";
+import type { EvalProvider } from "../toolUse/runCase.ts";
 import type { ListedTool } from "../toolUse/toolServer.ts";
 
 export const SETUPS_DIR = nodePath.join(EVAL_HOME, "setups");
 const REPO_ROOT = nodePath.resolve(import.meta.dirname, "../../../..");
-
-export type SetupProvider = "claude" | "codex";
 
 export interface Setup {
   readonly name: string;
@@ -62,14 +62,14 @@ const readIf = (file: string): string | undefined =>
 // ---------------------------------------------------------------------------
 // Threadlines' part of the system prompt
 
-/** Claude gets one text made of these sections; Codex gets named entries. */
+/** Claude and Antigravity get one text made of these sections; Codex gets named entries. */
 const SECTION = /<(threadlines_[a-z_]+)>\n?([\s\S]*?)\n?<\/\1>/g;
 
 /** Each thread's own folder, so a setup's files hold a placeholder for it. */
 const PAGE_ASSETS_DIR = /\/[^\s`"]*threadlines-page-assets\/[\w-]+/;
 const PAGE_ASSETS_PLACEHOLDER = "{{pageAssetsDir}}";
 
-const promptFile = (setup: Setup, provider: SetupProvider, name: string) => {
+const promptFile = (setup: Setup, provider: EvalProvider, name: string) => {
   const text = readIf(nodePath.join(setup.dir, "prompt", provider, `${name}.md`));
   return text?.trim();
 };
@@ -80,14 +80,18 @@ const withAssetsDir = (edited: string, original: string) =>
     () => PAGE_ASSETS_DIR.exec(original)?.[0] ?? PAGE_ASSETS_PLACEHOLDER,
   );
 
-/** Claude's text with each section as the setup has it, and the setup's extra at the end. */
-export function editClaudePrompt(setup: Setup, text: string): string {
+/** The text with each section as the setup has it, and the setup's extra at the end. */
+export function editPromptSections(
+  setup: Setup,
+  provider: "claude" | "antigravity",
+  text: string,
+): string {
   const edited = text.replace(SECTION, (whole, tag: string) => {
-    const body = promptFile(setup, "claude", tag);
+    const body = promptFile(setup, provider, tag);
     if (body === undefined) return whole;
     return body.length === 0 ? "" : `<${tag}>\n${withAssetsDir(body, whole)}\n</${tag}>`;
   });
-  const extra = promptFile(setup, "claude", "extra") ?? "";
+  const extra = promptFile(setup, provider, "extra") ?? "";
   return extra.length === 0 ? edited : `${edited}\n\n${extra}`;
 }
 
@@ -102,6 +106,8 @@ export function editCodexContext(setup: Setup, key: string, text: string): strin
 export interface CapturedPrompts {
   readonly claude: string;
   readonly codex: Readonly<Record<string, string>>;
+  /** Absent when the eval has no Antigravity sign-in. */
+  readonly antigravity?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,14 +190,31 @@ export function applyToolText(setup: Setup, tool: ListedTool): ListedTool {
 // ---------------------------------------------------------------------------
 // The user's and the project's files
 
+/** Which of the user's files each provider reads, and from where in its folder. */
+const USER_FILES: Readonly<
+  Record<
+    EvalProvider,
+    { readonly home: string; readonly files: ReadonlyArray<string>; readonly skills: string }
+  >
+> = {
+  claude: { home: EVAL_CLAUDE_CONFIG_DIR, files: ["CLAUDE.md", "common.md"], skills: "skills" },
+  codex: { home: EVAL_CODEX_HOME, files: ["AGENTS.md"], skills: "skills" },
+  antigravity: {
+    home: nodePath.join(EVAL_ANTIGRAVITY_USER_HOME, ".gemini"),
+    files: ["AGENTS.md"],
+    skills: "config/skills",
+  },
+};
+
 /**
  * Puts the setup's user files in the eval sign-in folder; the result takes
  * them out again. The folder must stay the same one (Claude's sign-in is tied
  * to it), so one eval per provider uses it at a time, and a record of what
  * was placed lets the next run clean up after one that crashed.
  */
-export function installUserFiles(setup: Setup, provider: SetupProvider): () => void {
-  const home = provider === "claude" ? EVAL_CLAUDE_CONFIG_DIR : EVAL_CODEX_HOME;
+export function installUserFiles(setup: Setup, provider: EvalProvider): () => void {
+  const { home, files, skills: skillsDir } = USER_FILES[provider];
+  fs.mkdirSync(home, { recursive: true });
   const recordFile = nodePath.join(home, "eval-setup.json");
   const record = JSON.parse(readIf(recordFile) ?? "null") as {
     readonly pid: number;
@@ -212,10 +235,15 @@ export function installUserFiles(setup: Setup, provider: SetupProvider): () => v
 
   const user = nodePath.join(setup.dir, "user");
   const skills = nodePath.join(user, "skills");
-  const names = [
-    ...(provider === "claude" ? ["CLAUDE.md", "common.md"] : ["AGENTS.md"]),
-    ...(fs.existsSync(skills) ? fs.readdirSync(skills).map((name) => `skills/${name}`) : []),
-  ].filter((name) => fs.existsSync(nodePath.join(user, name)));
+  const sources = new Map([
+    ...files
+      .filter((name) => fs.existsSync(nodePath.join(user, name)))
+      .map((name) => [name, nodePath.join(user, name)] as const),
+    ...(fs.existsSync(skills) ? fs.readdirSync(skills) : []).map(
+      (name) => [`${skillsDir}/${name}`, nodePath.join(skills, name)] as const,
+    ),
+  ]);
+  const names = [...sources.keys()];
   const taken = names.filter((name) => fs.existsSync(nodePath.join(home, name)));
   if (taken.length > 0) {
     throw new EvalSetupError(
@@ -223,10 +251,10 @@ export function installUserFiles(setup: Setup, provider: SetupProvider): () => v
     );
   }
   fs.writeFileSync(recordFile, JSON.stringify({ pid: process.pid, placed: names }));
-  for (const name of names) {
+  for (const [name, source] of sources) {
     const target = nodePath.join(home, name);
     fs.mkdirSync(nodePath.dirname(target), { recursive: true });
-    fs.cpSync(nodePath.join(user, name), target, { recursive: true });
+    fs.cpSync(source, target, { recursive: true });
   }
   return () => clear(names);
 }
@@ -284,8 +312,10 @@ export function exportSetup(input: {
     fs.writeFileSync(target, text);
   };
   const portable = (text: string) => text.replace(PAGE_ASSETS_DIR, PAGE_ASSETS_PLACEHOLDER);
-  for (const [, tag, body] of input.prompts.claude.matchAll(SECTION)) {
-    put(`prompt/claude/${tag}.md`, `${portable(body!)}\n`);
+  for (const provider of ["claude", "antigravity"] as const) {
+    for (const [, tag, body] of (input.prompts[provider] ?? "").matchAll(SECTION)) {
+      put(`prompt/${provider}/${tag}.md`, `${portable(body!)}\n`);
+    }
   }
   for (const [key, text] of Object.entries(input.prompts.codex)) {
     put(`prompt/codex/${key}.md`, `${portable(text)}\n`);

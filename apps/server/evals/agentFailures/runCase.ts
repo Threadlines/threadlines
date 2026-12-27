@@ -14,12 +14,12 @@ import { runConversation, type EvalProvider } from "../toolUse/runCase.ts";
 import type { RenderPage } from "../toolUse/cannedTools.ts";
 import type { FailureCase, FailureRun, InspectPage } from "./case.ts";
 import { makeBrowserPanel } from "./panel.ts";
-import { makeSandbox } from "./sandbox.ts";
+import { makeSandbox, sandboxProgram } from "./sandbox.ts";
 import { workspaceIn } from "./scenes.ts";
 import {
   applyToolText,
-  editClaudePrompt,
   editCodexContext,
+  editPromptSections,
   imageMagickSettings,
   projectFiles,
   type Setup,
@@ -43,6 +43,13 @@ export interface FailureResult {
 }
 
 export const EFFORT = "high";
+
+/** What each provider calls its reasoning level. */
+const EFFORT_OPTION: Readonly<Record<EvalProvider, string>> = {
+  claude: "effort",
+  codex: "reasoningEffort",
+  antigravity: "thought_level",
+};
 
 const leftChanged = (cwd: string) => {
   const git = (...args: ReadonlyArray<string>) =>
@@ -78,9 +85,10 @@ export function runFailureCase(input: {
     run,
   });
   return Effect.acquireUseRelease(
-    Effect.sync(() =>
+    Effect.map(sandboxProgram(provider), (program) =>
       makeSandbox({
         provider,
+        program,
         programs: testCase.programs ?? {},
         imageMagick: imageMagickSettings(setup),
         ...(testCase.connector ? { connector: testCase.connector } : {}),
@@ -90,7 +98,7 @@ export function runFailureCase(input: {
       runConversation({
         provider,
         model: input.model,
-        modelOptions: [{ id: provider === "claude" ? "effort" : "reasoningEffort", value: EFFORT }],
+        modelOptions: [{ id: EFFORT_OPTION[provider], value: EFFORT }],
         title: testCase.title,
         enableAgentPages: true,
         rootDir: sandbox.rootDir,
@@ -101,7 +109,8 @@ export function runFailureCase(input: {
         toolText: (tool) => applyToolText(setup, tool),
         session: {
           readInstructionFiles: true,
-          editClaudePrompt: (text) => editClaudePrompt(setup, text),
+          editClaudePrompt: (text) => editPromptSections(setup, "claude", text),
+          editAntigravityPrompt: (text) => editPromptSections(setup, "antigravity", text),
           editCodexContext: (key, text) => editCodexContext(setup, key, text),
           ...(testCase.connector ? { standInServer: testCase.connector.name } : {}),
         },

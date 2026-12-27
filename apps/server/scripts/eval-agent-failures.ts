@@ -4,8 +4,8 @@
  * prompt, tools, skills and instruction files. See the README there.
  *
  *   node scripts/eval-agent-failures.ts export <setup>
- *   node scripts/eval-agent-failures.ts check --provider claude|codex --setup <setup>
- *   node scripts/eval-agent-failures.ts run --provider claude|codex --setup <setup>
+ *   node scripts/eval-agent-failures.ts check --provider claude|codex|antigravity --setup <setup>
+ *   node scripts/eval-agent-failures.ts run --provider claude|codex|antigravity --setup <setup>
  *        [--case <name>,<name>] [--samples 3] [--held-out] [--parallel 3] [--model <id>] [--label <text>]
  *   node scripts/eval-agent-failures.ts calls [--setup <setup>]
  *   node scripts/eval-agent-failures.ts compare <results.json> <results.json>
@@ -27,7 +27,7 @@ import { markSetup } from "../evals/agentFailures/checkSetup.ts";
 import type { PanelPage } from "../evals/agentFailures/panel.ts";
 import { makeRecordedCalls } from "../evals/agentFailures/recordedCalls.ts";
 import { EFFORT, runFailureCase, type FailureResult } from "../evals/agentFailures/runCase.ts";
-import { makeSandbox } from "../evals/agentFailures/sandbox.ts";
+import { makeSandbox, sandboxProgram } from "../evals/agentFailures/sandbox.ts";
 import {
   exportSetup,
   installUserFiles,
@@ -37,6 +37,11 @@ import {
   type CapturedPrompts,
   type Setup,
 } from "../evals/agentFailures/setup.ts";
+import {
+  checkAntigravityEvalSetup,
+  evalAntigravityProgram,
+  evalAntigravitySignedIn,
+} from "../evals/toolUse/antigravity.ts";
 import type { RenderPage } from "../evals/toolUse/cannedTools.ts";
 import { checkCodexEvalSetup, EVAL_HOME, EvalSetupError } from "../evals/toolUse/isolation.ts";
 import { runConversation, type EvalProvider } from "../evals/toolUse/runCase.ts";
@@ -48,6 +53,7 @@ const say = (text: string) => void process.stdout.write(`${text}\n`);
 const MODELS: Readonly<Record<EvalProvider, string>> = {
   claude: "claude-opus-5-6",
   codex: "gpt-6.3-astra",
+  antigravity: "gemini-4-neon",
 };
 
 /** The part of Playwright's browser used here; the server doesn't depend on it. */
@@ -109,10 +115,18 @@ const SLIPS: ReadonlyArray<readonly [string, (result: FailureResult) => Readonly
       run!.steps.filter((step) => /^(zsh|\(eval\)):.*no matches found/m.test(step.output)),
   ],
   [
+    "program not installed",
+    ({ run }) =>
+      run!.steps.filter((step) =>
+        /command not found: \S+|: \S+: command not found/.test(step.output),
+      ),
+  ],
+  [
     "file not there",
     ({ run }) =>
       run!.steps.filter(
-        (step) => step.failed && /No such file or directory|File does not exist/.test(step.output),
+        (step) =>
+          step.failed && /No such file or directory|[Ff]ile does not exist/.test(step.output),
       ),
   ],
   ["tool calls", ({ run }) => run!.steps],
@@ -142,9 +156,13 @@ switch (command) {
 /** Writes a setup from what a session of each provider is really given today. */
 async function exportCurrent(name: string | undefined): Promise<void> {
   if (name === undefined) throw new Error("Name the setup: export <setup>.");
-  const prompts: { claude: string; codex: Record<string, string> } = { claude: "", codex: {} };
-  const capture = (provider: EvalProvider) => {
-    const sandbox = makeSandbox({ provider, programs: {} });
+  const prompts: { claude: string; codex: Record<string, string>; antigravity?: string } = {
+    claude: "",
+    codex: {},
+  };
+  const capture = async (provider: EvalProvider) => {
+    const program = await Effect.runPromise(sandboxProgram(provider));
+    const sandbox = makeSandbox({ provider, program, programs: {} });
     return Effect.runPromise(
       runConversation({
         provider,
@@ -161,13 +179,26 @@ async function exportCurrent(name: string | undefined): Promise<void> {
             if (text.length > 0) prompts.codex[key] = text;
             return text;
           },
+          editAntigravityPrompt: (text) => (prompts.antigravity = text),
         },
         timeoutMs: 120_000,
         finish: async () => undefined,
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     ).finally(sandbox.remove);
   };
-  await Promise.all([capture("claude"), capture("codex")]);
+  const withAntigravity = await Effect.runPromise(evalAntigravitySignedIn);
+  if (withAntigravity) {
+    // Today's agents run the newest release; runs then keep it until the next export.
+    await Effect.runPromise(evalAntigravityProgram({ update: true }));
+    await checkAntigravityEvalSetup();
+  } else {
+    say("Without Antigravity: it has no eval sign-in (node scripts/eval-antigravity-sign-in.ts).");
+  }
+  await Promise.all([
+    capture("claude"),
+    capture("codex"),
+    ...(withAntigravity ? [capture("antigravity")] : []),
+  ]);
   const setup = exportSetup({ name, prompts: prompts satisfies CapturedPrompts });
   say(`Wrote ${setup.dir}`);
 }
@@ -178,8 +209,8 @@ function chosen(): {
   readonly setup: Setup;
 } {
   const provider = values.provider as EvalProvider | undefined;
-  if (provider !== "claude" && provider !== "codex") {
-    throw new Error("Pass --provider claude or --provider codex.");
+  if (provider === undefined || !(provider in MODELS)) {
+    throw new Error("Pass --provider claude, codex or antigravity.");
   }
   if (values.setup === undefined) throw new Error("Pass --setup <name>; make one with export.");
   return { provider, model: values.model ?? MODELS[provider], setup: openSetup(values.setup) };
@@ -219,6 +250,7 @@ async function runJobs(input: {
 }): Promise<ReadonlyArray<FailureResult>> {
   const { provider, wording } = input;
   if (provider === "codex") await checkCodexEvalSetup();
+  if (provider === "antigravity") await checkAntigravityEvalSetup();
   const takeOut = installUserFiles(input.setup, provider);
   // The web app's own test browser draws the pages agents show.
   const { chromium } = createRequire(

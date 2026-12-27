@@ -11,7 +11,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 
+import * as Effect from "effect/Effect";
+
 import { agentZshEnvironment, writeAgentZsh } from "../../src/provider/agentZsh.ts";
+import {
+  EVAL_ANTIGRAVITY_HOME,
+  EVAL_ANTIGRAVITY_USER_HOME,
+  EVAL_ANTIGRAVITY_PATHS,
+  evalAntigravityProgram,
+} from "../toolUse/antigravity.ts";
 import { EVAL_CLAUDE_CONFIG_DIR, EVAL_CODEX_HOME, EvalSetupError } from "../toolUse/isolation.ts";
 import type { EvalProvider } from "../toolUse/runCase.ts";
 
@@ -38,12 +46,22 @@ const READABLE = [
 
 const quoted = (path: string) => JSON.stringify(path);
 
+/** Where each provider keeps its sign-in and sessions, which it renews and writes as it runs. */
+const SIGN_IN: Readonly<Record<EvalProvider, ReadonlyArray<string>>> = {
+  // Claude's sign-in itself is in the keychain.
+  claude: [EVAL_CLAUDE_CONFIG_DIR, nodePath.join(HOME, "Library/Keychains")],
+  codex: [EVAL_CODEX_HOME],
+  antigravity: [EVAL_ANTIGRAVITY_PATHS.profileDir, EVAL_ANTIGRAVITY_PATHS.tempRoot],
+};
+
 function profile(provider: EvalProvider, rootDir: string): string {
-  // Claude's sign-in is kept, and renewed, in the keychain; Codex' in its folder.
-  const signIn =
-    provider === "claude"
-      ? [EVAL_CLAUDE_CONFIG_DIR, nodePath.join(HOME, "Library/Keychains")]
-      : [EVAL_CODEX_HOME];
+  const signIn = SIGN_IN[provider];
+  // Google's CLI has to read the whole folder it runs from: without it, macOS
+  // fails its secure connections. It reads the user's rules and skills through links.
+  const readable = [
+    ...READABLE,
+    ...(provider === "antigravity" ? [EVAL_ANTIGRAVITY_HOME, EVAL_ANTIGRAVITY_USER_HOME] : []),
+  ];
   const blocked = [...BLOCKED_PROGRAMS, ...(provider === "claude" ? [] : ["/usr/bin/security"])];
   const writable = [
     rootDir,
@@ -71,7 +89,7 @@ function profile(provider: EvalProvider, rootDir: string): string {
     "(allow signal (target same-sandbox))",
     `(deny file-read* (subpath ${quoted(HOME)}))`,
     `(allow file-read-metadata (subpath ${quoted(HOME)}))`,
-    ...[...READABLE, ...signIn].map((path) => `(allow file-read* (subpath ${quoted(path)}))`),
+    ...[...readable, ...signIn].map((path) => `(allow file-read* (subpath ${quoted(path)}))`),
     "",
   ].join("\n");
 }
@@ -86,6 +104,8 @@ export interface Sandbox {
 
 export function makeSandbox(input: {
   readonly provider: EvalProvider;
+  /** The provider's program, when it isn't the one on PATH (`sandboxProgram`). */
+  readonly program?: string | undefined;
   /** Programs the case stands in for: name to script. */
   readonly programs: Readonly<Record<string, string>>;
   /** A folder of ImageMagick settings for the ones the agent runs. */
@@ -125,7 +145,7 @@ export function makeSandbox(input: {
     "[user]\n\tname = Sam Rivera\n\temail = sam@example.com\n[init]\n\tdefaultBranch = main\n",
   );
   fs.writeFileSync(inside("sandbox.sb"), profile(input.provider, rootDir));
-  const real = realProgram(input.provider);
+  const real = input.program ?? realProgram(input.provider);
   const start = `exec /usr/bin/sandbox-exec -f ${quoted(inside("sandbox.sb"))} ${quoted(real)} "$@"`;
   let connect = "";
   if (input.connector !== undefined) {
@@ -211,6 +231,15 @@ function stopLeftovers(rootDir: string): void {
     }
   }
 }
+
+/** Antigravity's program is the eval's own copy; the others are on PATH. */
+export const sandboxProgram = (provider: EvalProvider) =>
+  provider === "antigravity"
+    ? evalAntigravityProgram({ update: false }).pipe(
+        Effect.map((installed): string | undefined => installed.executable),
+        Effect.orDie,
+      )
+    : Effect.succeed(undefined);
 
 function realProgram(name: string): string {
   for (const folder of (process.env.PATH ?? "").split(":")) {

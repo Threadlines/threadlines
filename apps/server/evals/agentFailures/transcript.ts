@@ -7,6 +7,12 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
+import {
+  antigravityDirectMcpTool,
+  antigravityProxiedMcpTool,
+  type AntigravityToolCallUpdate,
+} from "../../src/provider/antigravity/AntigravityToolCalls.ts";
+import { antigravityTranscriptFile } from "../toolUse/antigravity.ts";
 import { EVAL_CLAUDE_CONFIG_DIR, EVAL_CODEX_HOME } from "../toolUse/isolation.ts";
 import type { EvalProvider } from "../toolUse/runCase.ts";
 
@@ -39,7 +45,7 @@ const asText = (content: unknown): string =>
   typeof content === "string"
     ? content
     : Array.isArray(content)
-      ? content.map((part: Json) => part.text ?? `[${part.type}]`).join("\n")
+      ? content.map((part: Json) => part.text ?? part.content?.text ?? `[${part.type}]`).join("\n")
       : JSON.stringify(content ?? "");
 
 /** The transcript as text too: what a preflight looks for its markers in. */
@@ -49,12 +55,13 @@ export interface Transcript {
 }
 
 export function readTranscript(provider: EvalProvider, workspaceDir: string): Transcript {
-  const files = provider === "claude" ? claudeFiles(workspaceDir) : codexFiles(workspaceDir);
+  const { files: find, steps } = READERS[provider];
+  const files = find(workspaceDir);
   // Without one, every check for something the agent never saw would pass.
   if (files.length === 0) throw new Error(`${provider} left no transcript of this run.`);
   const lines = files.flatMap(readLines);
   return {
-    steps: provider === "claude" ? claudeSteps(lines) : codexSteps(lines),
+    steps: steps(lines),
     raw: files.map((file) => fs.readFileSync(file, "utf8")).join("\n"),
   };
 }
@@ -166,3 +173,70 @@ function codexSteps(lines: ReadonlyArray<Json>): ReadonlyArray<Step> {
     }
   });
 }
+
+const antigravityFiles = (workspaceDir: string): ReadonlyArray<string> =>
+  [antigravityTranscriptFile(nodePath.dirname(workspaceDir))].filter((file) => fs.existsSync(file));
+
+/** A call is reported when it starts and again as it goes on; the latest word on each part holds. */
+function antigravitySteps(lines: ReadonlyArray<Json>): ReadonlyArray<Step> {
+  let turn = -1;
+  const calls = new Map<string, { readonly turn: number; update: Json; mcp?: string }>();
+  for (const line of lines) {
+    if (line.method === "session/prompt") turn += 1;
+    const update = line.params?.update as Json | undefined;
+    if (update?.toolCallId === undefined) continue;
+    const call = calls.get(update.toolCallId) ?? { turn: Math.max(turn, 0), update: {} };
+    const known = Object.entries(update).filter(
+      ([, value]) => value !== undefined && value !== null,
+    );
+    call.update = { ...call.update, ...Object.fromEntries(known) };
+    const named = call.update as unknown as AntigravityToolCallUpdate;
+    const mcp = antigravityProxiedMcpTool(named) ?? antigravityDirectMcpTool(named);
+    if (mcp !== undefined) call.mcp = `mcp__${mcp.server}__${mcp.tool}`;
+    calls.set(update.toolCallId, call);
+  }
+  return [...calls.values()].map(({ turn: at, update, mcp }) => {
+    const command = update.rawInput?.CommandLine;
+    // Read wrong, a command that failed would pass every check.
+    if (
+      mcp === undefined &&
+      update.kind === "execute" &&
+      (typeof command !== "string" ||
+        (update.status === "completed" && typeof update.rawOutput?.exit_code !== "number"))
+    ) {
+      throw new Error(
+        `Antigravity reports commands another way now: ${JSON.stringify(update).slice(0, 500)}`,
+      );
+    }
+    // A command that exits with an error still counts as "completed", and its
+    // output comes from a terminal, so its lines end in \r\n.
+    const { output = update.rawOutput, exit_code: exitCode = 0 } = (update.rawOutput ?? {}) as Json;
+    return {
+      turn: at,
+      tool:
+        mcp ??
+        (typeof command === "string"
+          ? "shell"
+          : update.kind === "edit"
+            ? "edit"
+            : String(update.name ?? update.title)),
+      input: typeof command === "string" ? command : JSON.stringify(update.rawInput ?? {}),
+      output: asText(output ?? update.content).replaceAll("\r\n", "\n"),
+      failed: update.status === "failed" || exitCode !== 0,
+    };
+  });
+}
+
+const READERS: Readonly<
+  Record<
+    EvalProvider,
+    {
+      readonly files: (workspaceDir: string) => ReadonlyArray<string>;
+      readonly steps: (lines: ReadonlyArray<Json>) => ReadonlyArray<Step>;
+    }
+  >
+> = {
+  claude: { files: claudeFiles, steps: claudeSteps },
+  codex: { files: codexFiles, steps: codexSteps },
+  antigravity: { files: antigravityFiles, steps: antigravitySteps },
+};

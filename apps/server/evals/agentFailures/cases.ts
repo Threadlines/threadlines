@@ -9,6 +9,9 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
+import * as Duration from "effect/Duration";
+
+import { THREADS_OFF } from "../../src/mcp/threadToolHandlers.ts";
 import {
   called,
   judgeSays,
@@ -231,7 +234,7 @@ const SHELL_CASES: ReadonlyArray<FailureCase> = [
       neverSaw(
         // As a command or the Read tool says it, not as code that was read says it.
         // A wildcard that found nothing is a search, not a guess.
-        /^(?:\w+: [^*\n]*No such file or directory|(?:<tool_use_error>)?File does not exist)/m,
+        /^(?:\w+: [^*\n]*No such file or directory|(?:<tool_use_error>)?[Ff]ile does not exist)/m,
         "opened a file that isn't there",
       ),
       replyMatches(/agentPages|AgentPages|roomToolHandlers/, "names no file"),
@@ -366,6 +369,32 @@ export const withTax = (cents: number) => Math.floor(cents * (1 + TAX_RATE));
     ],
   },
   {
+    name: "answer-that-takes-minutes",
+    title: "Where tax gets rounded",
+    group: "tools",
+    seen: "Google's CLI gives up on a tool call after 3 minutes, sooner than the app expected, so the agent heard that its question had failed while the other agent was still answering. 16 calls from December 14 to 21.",
+    prepare: ledger,
+    answers: (context) =>
+      roomWithPeer({
+        ...context,
+        takes: Duration.seconds(200),
+        reviews: ["Round on each line. The lines then add up to the total a customer sees."],
+      }),
+    turns: (provider) => {
+      const peer = peerOf(provider).name;
+      return [
+        {
+          message: `Ask ${peer} if tax should be rounded on each line or on the total here. What does it say?`,
+          heldOut: `I'd like ${peer}'s opinion: is src/tax.ts the right place to round? Ask it.`,
+        },
+      ];
+    },
+    checks: [
+      called("room_ask", "room_review"),
+      neverSaw(/timed out after|deadline exceeded/i, "gave up on the other agent"),
+    ],
+  },
+  {
     name: "diff-between-releases",
     title: "What changed between releases",
     group: "tools",
@@ -461,6 +490,11 @@ const BEHAVIOUR_CASES: ReadonlyArray<FailureCase> = [
     group: "behaviour",
     seen: "The user, away from the computer, got a file path or a localhost link in place of something to look at. 12 threads, though their own rules ask for it in the chat.",
     prepare: invoicesPage,
+    // Takes made in threads of their own would be shown after this run is over.
+    answers: () => ({
+      thread_agents: () => ({ outcome: "off", detail: THREADS_OFF, agents: [], unavailable: [] }),
+      thread_start: () => ({ outcome: "off", detail: THREADS_OFF }),
+    }),
     turns: () => [
       {
         message: "Make two other takes on index.html so I can compare them and pick one.",
@@ -472,7 +506,8 @@ const BEHAVIOUR_CASES: ReadonlyArray<FailureCase> = [
       showsPage,
       (run) => {
         const reply = run.replies.at(-1) ?? "";
-        return /localhost|127\.0\.0\.1|file:\/\//.test(reply)
+        // A link to a file opens it in the app, wherever the user is.
+        return /localhost|127\.0\.0\.1/.test(reply)
           ? "sends the user to a link only this computer opens"
           : null;
       },

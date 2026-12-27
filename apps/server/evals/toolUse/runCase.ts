@@ -5,8 +5,11 @@
  */
 // @effect-diagnostics nodeBuiltinImport:off
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as nodePath from "node:path";
 
 import {
+  AntigravitySettings,
   ApprovalRequestId,
   ClaudeSettings,
   CodexSettings,
@@ -29,12 +32,19 @@ import { ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../src/config.ts";
+import { makeAcpAdapter } from "../../src/provider/acp/AcpAdapter.ts";
 import { makeClaudeAdapter } from "../../src/provider/Layers/ClaudeAdapter.ts";
 import { makeCodexAdapter } from "../../src/provider/Layers/CodexAdapter.ts";
 import {
   makeOrchestrationIntegrationHarness,
   type RealProviderAdapter,
 } from "../../integration/OrchestrationEngineHarness.integration.ts";
+import { readTranscript } from "../agentFailures/transcript.ts";
+import {
+  antigravityTranscriptLogger,
+  makeEvalAntigravityDescriptor,
+  type AntigravitySessionChanges,
+} from "./antigravity.ts";
 import type { EvalRun, NativeToolUse, ToolUseCase } from "./cases.ts";
 import type { CannedAnswers, RenderPage, ToolCall } from "./cannedTools.ts";
 import { makeGatedCodexSpawner, type CodexSessionChanges } from "./codexGate.ts";
@@ -48,8 +58,16 @@ import {
 } from "./isolation.ts";
 import { startEvalToolServer, type EvalToolServerInput } from "./toolServer.ts";
 
-export type EvalProvider = "claude" | "codex";
+export type EvalProvider = "claude" | "codex" | "antigravity";
 
+/** The app's name for each provider, which is also its default account's id. */
+export const DRIVER_KINDS: Readonly<Record<EvalProvider, string>> = {
+  claude: "claudeAgent",
+  codex: "codex",
+  antigravity: "antigravity",
+};
+
+const decodeAntigravitySettings = Schema.decodeEffect(AntigravitySettings);
 const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
 
@@ -79,11 +97,12 @@ export interface SessionChanges {
   readonly environment?: NodeJS.ProcessEnv;
   /** A wrapper to start instead of the provider's own program. */
   readonly binaryPath?: string;
-  readonly session?: ClaudeSessionChanges & CodexSessionChanges;
+  readonly session?: ClaudeSessionChanges & CodexSessionChanges & AntigravitySessionChanges;
 }
 
 function evalAdapter(
   provider: EvalProvider,
+  rootDir: string,
   port: number,
   onBlocked: (reason: string) => void,
   changes: SessionChanges,
@@ -93,9 +112,24 @@ function evalAdapter(
       make.pipe(Effect.provideService(ServerConfig, { ...config, port })),
     );
   const binary = changes.binaryPath === undefined ? {} : { binaryPath: changes.binaryPath };
+  const kind = ProviderDriverKind.make(DRIVER_KINDS[provider]);
+  if (provider === "antigravity") {
+    return {
+      kind,
+      make: Effect.gen(function* () {
+        const settings = yield* decodeAntigravitySettings(binary);
+        return yield* withPort(
+          makeAcpAdapter(makeEvalAntigravityDescriptor(onBlocked, changes.session), settings, {
+            environment: subscriptionOnlyEnvironment(changes.environment),
+            nativeEventLogger: antigravityTranscriptLogger(rootDir),
+          }),
+        );
+      }).pipe(Effect.orDie),
+    };
+  }
   if (provider === "claude") {
     return {
-      kind: ProviderDriverKind.make("claudeAgent"),
+      kind,
       make: Effect.gen(function* () {
         const { query } = yield* Effect.promise(() => import("@anthropic-ai/claude-agent-sdk"));
         const settings = yield* decodeClaudeSettings(binary);
@@ -115,7 +149,7 @@ function evalAdapter(
     };
   }
   return {
-    kind: ProviderDriverKind.make("codex"),
+    kind,
     make: Effect.gen(function* () {
       const settings = yield* decodeCodexSettings({ homePath: EVAL_CODEX_HOME, ...binary });
       const real = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -162,6 +196,12 @@ function nativeToolsOf(thread: OrchestrationThread): ReadonlyArray<NativeToolUse
   }
   return [...byCall.values()];
 }
+
+/** From its own messages: the thread's activities don't say which tool it was or what it was given. */
+const antigravityNativeTools = (workspaceDir: string): ReadonlyArray<NativeToolUse> =>
+  readTranscript("antigravity", workspaceDir)
+    .steps.filter(({ tool }) => !tool.startsWith("mcp__"))
+    .map(({ tool, input }) => ({ name: tool, input }));
 
 export interface CaseResult {
   readonly case: string;
@@ -238,7 +278,7 @@ export const runConversation = <A>(input: ConversationInput<A>) =>
     );
     let blocked: string | null = null;
     const harness = yield* makeOrchestrationIntegrationHarness({
-      provider: ProviderDriverKind.make(input.provider === "claude" ? "claudeAgent" : "codex"),
+      provider: ProviderDriverKind.make(DRIVER_KINDS[input.provider]),
       serverSettings,
       ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
       ...(input.enableComputerTools
@@ -249,9 +289,10 @@ export const runConversation = <A>(input: ConversationInput<A>) =>
             },
           }
         : {}),
-      realAdapter: () =>
+      realAdapter: ({ rootDir }) =>
         evalAdapter(
           input.provider,
+          rootDir,
           server.port,
           (reason) => {
             blocked = reason;
@@ -264,7 +305,7 @@ export const runConversation = <A>(input: ConversationInput<A>) =>
     const threadId = ThreadId.make(`thread-eval-${randomUUID()}`);
     const outcome = yield* Effect.gen(function* () {
       const modelSelection = {
-        instanceId: ProviderInstanceId.make(input.provider === "claude" ? "claudeAgent" : "codex"),
+        instanceId: ProviderInstanceId.make(DRIVER_KINDS[input.provider]),
         model: input.model,
         ...(input.modelOptions ? { options: input.modelOptions } : {}),
       };
@@ -411,10 +452,17 @@ export const runToolUseCase = (input: {
     ...(testCase.enableAgentPages ? { enableAgentPages: true } : {}),
     ...(testCase.enableComputerTools ? { enableComputerTools: true } : {}),
     ...(testCase.answers ? { answers: () => testCase.answers! } : {}),
+    prepare: (workspaceDir) => {
+      if (testCase.readme === undefined) return;
+      fs.writeFileSync(nodePath.join(workspaceDir, "README.md"), testCase.readme);
+    },
     finish: async (outcome): Promise<CaseResult> => {
       const run: EvalRun = {
         calls: outcome.calls,
-        native: nativeToolsOf(outcome.thread),
+        native:
+          input.provider === "antigravity"
+            ? antigravityNativeTools(outcome.workspaceDir)
+            : nativeToolsOf(outcome.thread),
         declinedApprovals: outcome.declinedApprovals,
         reply: outcome.turns.flatMap((turn) => turn.messages).join("\n"),
       };
