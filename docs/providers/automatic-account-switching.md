@@ -20,7 +20,9 @@ Custom models, fallback listings, unverified Codex gateways, and Claude Fast Mod
 the account you choose. When an automatic switch changes accounts, the composer updates to
 match and the transcript marks the switched turn. If a thread is too busy to switch accounts
 (for example, background work or an open approval), Threadlines stays on its current account
-when eligible rather than blocking your send.
+when eligible rather than blocking your send. A Claude message with Fast Mode on isn't sent
+there, because Fast Mode spends usage credits. Finish the pending work first, or turn Fast Mode
+off.
 
 For Claude Fable, a model listing alone doesn't show whether a subscription covers it.
 Before switching to another account or a backup for Fable, Threadlines looks for a fresh

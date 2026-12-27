@@ -4647,6 +4647,86 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection).toEqual(picked);
     });
 
+    describe("with Fast Mode", () => {
+      const fastOn = [{ id: "fastMode", value: true }];
+      /** Two Claude logins that offer Fast Mode. */
+      const logins = (slug: string) =>
+        [claude(primary, 30), claude(alternate.instanceId, 40)].map((login) => ({
+          ...login,
+          models: [
+            {
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  { id: "fastMode", label: "Fast Mode", type: "boolean" as const },
+                ],
+              },
+            },
+          ],
+        }));
+
+      it.each([
+        { model: "claude-opus-5-5", by: "a typed message", composer: "typed" as const },
+        { model: "claude-fable-5-2", by: "a typed message", composer: "typed" as const },
+        { model: "claude-opus-5-5", by: "a button", composer: undefined },
+        { model: "claude-fable-5-2", by: "a button", composer: undefined },
+      ])("sends $model to the account picked with $by", async ({ model, composer }) => {
+        const harness = await enrolled(logins(model));
+        await startTurn(harness, "first", {
+          composer: "typed",
+          modelSelection: createModelSelection(primary, model),
+        });
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        await endTurn(harness);
+        const picked = createModelSelection(alternate.instanceId, model, fastOn);
+        nextStart(harness, { resumed: true });
+
+        await startTurn(harness, "second", {
+          ...(composer ? { composer } : {}),
+          modelSelection: picked,
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+
+        expect((await projectedSession(harness))?.lastError ?? null).toBeNull();
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          input: "second",
+          modelSelection: picked,
+        });
+      });
+
+      it("retries on the picked account while switching is off", async () => {
+        const model = "claude-opus-5-5";
+        const harness = await enrolled(logins(model), undefined, [], []);
+        await startTurn(harness, "first", {
+          composer: "typed",
+          modelSelection: createModelSelection(primary, model, fastOn),
+        });
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        await endTurn(harness);
+        const picked = createModelSelection(alternate.instanceId, model, fastOn);
+        failNextStart(harness);
+        await startTurn(harness, "second", {
+          composer: "typed",
+          modelSelection: picked,
+          createdAt: new Date().toISOString(),
+        });
+        await harness.drain();
+        nextStart(harness, { resumed: true });
+
+        await repeat(harness, "thread.turn.retry");
+
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          input: "second",
+          modelSelection: picked,
+        });
+      });
+    });
+
     it("stays on the user's failed pick through each Retry once switching is off", async () => {
       const picked = { ...fable, instanceId: alternate.instanceId };
       const providers = [claude(primary, 5), claude(picked.instanceId, 60)];

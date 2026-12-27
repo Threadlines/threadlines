@@ -386,15 +386,19 @@ export const waitingPick = Effect.fn("waitingPick")(function* (
   const ownSession = thread.session?.participantId == null && !unusedBackup(thread);
   const current = (ownSession ? thread.session?.providerInstanceId : undefined) ?? sent;
   const snapshot = yield* yield* UsageRouting;
+  const providers = snapshot !== null && "providers" in snapshot ? snapshot.providers : [];
   // The chat may have changed accounts since, and still be with the same provider.
   const withChat = ({ instanceId }: ModelSelection) =>
-    instanceId === current ||
-    (snapshot !== null &&
-      "providers" in snapshot &&
-      sharedHistoryBetween(snapshot.providers, current, instanceId));
-  return !withChat(own) && withChat(modelSelection)
-    ? { ...modelSelection, instanceId: current }
-    : own;
+    instanceId === current || sharedHistoryBetween(providers, current, instanceId);
+  if (withChat(own) || !withChat(modelSelection)) return own;
+  if (modelSelection.instanceId === current) return modelSelection;
+  // Fast Mode was set for the backup, and would spend the other account's usage credits.
+  const listed = providers.find(({ instanceId }) => instanceId === modelSelection.instanceId);
+  const options =
+    listed && usesPaidFastMode(listed, modelSelection)
+      ? modelSelection.options?.filter(({ id }) => id !== "fastMode")
+      : modelSelection.options;
+  return { ...modelSelection, instanceId: current, ...(options ? { options } : {}) };
 });
 
 /** A move to a backup that is still being prepared, so Stop can call it off. */
@@ -973,7 +977,10 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // A refused Fable move still owes proof of its plan, so it is decided again from where it began.
   const reached = lists.providers.find((entry) => entry.instanceId === selection.instanceId);
   const fable = reached !== undefined && isClaudeFable(reached, selection);
-  const move = fable ? unfinished : undefined;
+  // Fast Mode spends usage credits. Switching never moves it, so its account is the user's pick.
+  const fast = reached !== undefined && usesPaidFastMode(reached, selection);
+  const move =
+    fable && (!fast || unfinished?.from === selection.instanceId) ? unfinished : undefined;
   // From the user's pick, switching never chooses a login that is only a backup.
   const pool =
     returning || (move && !move.picked)
@@ -995,8 +1002,20 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   }
   // A manual switch changes sentModels while the saved selection can
   // still point at a capped account. Never fall back to that draft.
+  const session = thread?.session ?? null;
+  // A Retry names the account the user sent the message to. The chat can still be on another one,
+  // or be saved with it. An account that switching chose isn't theirs to go back to.
+  const namesPick =
+    commandType === "thread.turn.retry" &&
+    thread?.sentModels?.[roomAgentKey(null)] !== undefined &&
+    (last === undefined || last.accountPick === "send") &&
+    session?.providerInstanceId != null &&
+    [session.providerInstanceId, thread.modelSelection.instanceId].some(
+      (id) => id !== selection.instanceId,
+    );
   const manual = (draftInPool: boolean) =>
     restoring ||
+    namesPick ||
     (thread &&
       !start?.modelSelection &&
       selection.instanceId !== thread.modelSelection.instanceId &&
@@ -1030,7 +1049,6 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         snapshot.accounts.some(({ instanceId }) => instanceId === thread.modelSelection.instanceId),
     );
   }
-  const session = thread?.session ?? null;
   // A draft can still name A after this conversation moved to B. Staying on
   // the currently bound account is not a switch and must not hit the busy gate.
   const bound =
@@ -1040,6 +1058,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
   const canStay = () =>
     boundEnrolled &&
+    (!fast || bound === selection.instanceId) &&
     selectUsageAccount({
       ...snapshot,
       selection: { ...selection, instanceId: bound },
@@ -1229,13 +1248,15 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // Only a direct pick may use a login without proof of included Fable usage.
   const repeating = commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
   const stamp = repeating ? steeringMessages(thread).at(-1)?.agentModels?.primary : undefined;
-  const direct = repeating
-    ? thread.modelSelection.instanceId === selection.instanceId &&
-      !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
-    : // Implement sends the user's pick too, but its words aren't the user's own.
-      (start?.composer !== undefined || start?.sourceProposedPlan !== undefined) &&
-      !start.trigger &&
-      start.modelSelection?.instanceId === selection.instanceId;
+  const direct =
+    fast ||
+    (repeating
+      ? thread.modelSelection.instanceId === selection.instanceId &&
+        !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
+      : // Implement sends the user's pick too, but its words aren't the user's own.
+        (start?.composer !== undefined || start?.sourceProposedPlan !== undefined) &&
+        !start.trigger &&
+        start.modelSelection?.instanceId === selection.instanceId);
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
     switched: true,

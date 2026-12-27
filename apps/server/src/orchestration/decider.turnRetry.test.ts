@@ -733,6 +733,19 @@ const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
   };
 };
 
+const offersFast = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+  ...snapshot,
+  providers: snapshot.providers.map((provider) => ({
+    ...provider,
+    models: provider.models.map((entry) => ({
+      ...entry,
+      capabilities: {
+        optionDescriptors: [{ id: "fastMode", label: "Fast Mode", type: "boolean" }],
+      },
+    })),
+  })),
+});
+
 /** `routing` with an included Codex login at 40% of its week, which is also the listed backup. */
 const pooled = (capPercent: number): UsageRoutingSnapshot => {
   const snapshot = routing();
@@ -1335,18 +1348,6 @@ describe("decider continue at reset", () => {
 
     const failedPick = { ...last, accountPick: "send", pickedInstanceId: alternate } as const;
     const fast = { ...moved, options: [{ id: "fastMode", value: true }] };
-    const offersFast = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
-      ...snapshot,
-      providers: snapshot.providers.map((provider) => ({
-        ...provider,
-        models: provider.models.map((entry) => ({
-          ...entry,
-          capabilities: {
-            optionDescriptors: [{ id: "fastMode", label: "Fast Mode", type: "boolean" }],
-          },
-        })),
-      })),
-    });
 
     it.each([
       { up: "the chat's own account up", session: primary, selection: moved },
@@ -1375,6 +1376,37 @@ describe("decider continue at reset", () => {
       },
     );
 
+    describe("with switching off", () => {
+      it.each([
+        { chat: "is still on another account", session: primary, saved: moved },
+        { chat: "is saved with another account", session: alternate, saved: original },
+      ])("names the account the user sent to when the chat $chat", async ({ session, saved }) => {
+        const { events } = await run(before(session, moved, saved), retryCommand);
+
+        expect(startOf(events)).toMatchObject({ modelSelection: moved });
+      });
+
+      it("doesn't go back to an account that switching chose", async () => {
+        const { events } = await run(before(primary), retryCommand, null, last);
+
+        expect(startOf(events)).not.toHaveProperty("modelSelection");
+      });
+    });
+
+    it("never takes Fast Mode back to the account a send without a known pick left", async () => {
+      const { events } = await run(
+        before(primary, fast),
+        retryCommand,
+        offersFast(fable(true)),
+        last,
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: fast,
+        usageBinding: { accountPick: "send" },
+      });
+    });
+
     it("leaves a pick the user took off the list alone while its session is up", async () => {
       const { events } = await run(
         before(alternate),
@@ -1396,7 +1428,6 @@ describe("decider continue at reset", () => {
 
       it.each([
         { failed: "the user's pick", sent: moved, attempt: failedPick, saved: moved },
-        { failed: "the user's Fast Mode pick", sent: fast, attempt: failedPick, saved: fast },
         {
           failed: "an account that switching chose",
           sent: { ...original, instanceId: third },
@@ -1407,7 +1438,7 @@ describe("decider continue at reset", () => {
         const { events, readModel } = await run(
           working(primary, row.sent),
           retryCommand,
-          offersFast(withThird(fable(true))),
+          withThird(fable(true)),
           row.attempt,
         );
 
@@ -1423,8 +1454,15 @@ describe("decider continue at reset", () => {
       it.each([
         { where: "an account that switching chose", bound: third, attempt: failedPick },
         { where: "its own account without a known pick", bound: primary, attempt: last },
-      ])("won't stay on $where", async ({ bound, attempt }) => {
-        const result = run(working(bound), retryCommand, withThird(fable(true)), attempt);
+        {
+          where: "its own account with the failed pick's Fast Mode",
+          bound: primary,
+          attempt: failedPick,
+          sent: fast,
+        },
+      ])("won't stay on $where", async ({ bound, attempt, sent }) => {
+        const snapshot = offersFast(withThird(fable(true)));
+        const result = run(working(bound, sent), retryCommand, snapshot, attempt);
 
         await expect(result).rejects.toThrow("finish any pending work");
       });
@@ -3349,6 +3387,45 @@ describe("decider continue at reset", () => {
           expect(startOf(events)).toMatchObject({ modelSelection: goesTo });
         });
 
+        it("doesn't take the backup's Fast Mode along to another account", async () => {
+          const chat = (await onBackup()).threads[0]!;
+          const fastMode = { id: "fastMode", value: true };
+          const effort = { id: "effort", value: "high" };
+          const queued = chat.queuedFollowUps!.map((entry) => ({
+            ...entry,
+            modelSelection: { ...backup, options: [effort, fastMode] },
+          }));
+          const onSister = started(
+            { readModel: makeReadModel({ ...chat, queuedFollowUps: queued }) },
+            { status: "ready", providerInstanceId: sister.instanceId },
+            { latestTurn: { ...taken, turnId: TurnId.make("turn-on-sister") } },
+          );
+          const driver = ProviderDriverKind.make("claudeAgent");
+          const capabilities = {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select" as const,
+                options: [{ id: "high", label: "High" }],
+              },
+              { id: "fastMode", label: "Fast Mode", type: "boolean" as const },
+            ],
+          };
+          const providers = withSister.providers.map((login) => ({
+            ...login,
+            driver,
+            models: login.models.map((model) => ({ ...model, capabilities })),
+          }));
+
+          const { events } = await run(onSister, sendWaiting, { ...withSister, providers });
+
+          expect(startOf(events)).toHaveProperty("modelSelection", {
+            ...sister,
+            options: [effort],
+          });
+        });
+
         it("checks the backup before it goes on with the failed move", async () => {
           const failed = started(await moveTakes(original), refusedStart);
 
@@ -3958,6 +4035,27 @@ describe("decider continue at reset", () => {
       "No compatible account",
     );
     expect((await run(before, send)).session?.status).toBe("starting");
+  });
+
+  it("holds a Fast Mode send to another account while the thread is busy", async () => {
+    const session = { ...failedSession, providerInstanceId: primary };
+    const picked = {
+      ...makeThread().modelSelection,
+      instanceId: alternate,
+      options: [{ id: "fastMode", value: true }],
+    };
+    const command = { ...send, modelSelection: picked };
+    const snapshot = offersFast(routing(20));
+    const busy = makeReadModel(
+      makeThread({ session: { ...session, pendingBackgroundTaskCount: 1 } }),
+    );
+
+    // Fast Mode spends credits, so it never goes to the account the user moved away from.
+    await expect(run(busy, command, snapshot)).rejects.toThrow("cannot change accounts yet");
+    const { events } = await run(makeReadModel(makeThread({ session })), command, snapshot);
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({ modelSelection: picked });
   });
 
   it("stays on the bound account instead of switching when a stale draft matches a busy thread", async () => {
