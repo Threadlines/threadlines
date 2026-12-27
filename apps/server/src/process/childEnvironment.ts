@@ -5,6 +5,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { resolveCommandOutsideWorkingFolder } from "@threadlines/shared/shell";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 
+import { withWindowsTreeKill } from "./windowsTreeKill.ts";
+
 /**
  * The command as the server should start it (@threadlines/shared/windowsCommandLookup):
  * the program gets the user's own command lookup back, so its scripts find
@@ -81,12 +83,17 @@ export function withChildEnvironment(
 
 /**
  * Wraps the spawner so every command the server starts through it goes
- * through {@link withChildEnvironment}.
+ * through {@link withChildEnvironment}, and on Windows is ended through
+ * {@link withWindowsTreeKill}.
  */
 export const layer = Layer.effect(
   ChildProcessSpawner.ChildProcessSpawner,
   Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const platformSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const spawner =
+      process.platform === "win32" && process.versions.bun === undefined
+        ? withWindowsTreeKill(platformSpawner)
+        : platformSpawner;
     return ChildProcessSpawner.make((command) => {
       const prepared = withChildEnvironment(command);
       return prepared === null
