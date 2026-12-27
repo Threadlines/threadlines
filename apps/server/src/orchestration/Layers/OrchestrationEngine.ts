@@ -143,6 +143,8 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.diffstat.rebase",
   "thread.turn.diff.summary.update",
   "thread.sent-model.record",
+  "thread.child-request.update",
+  "thread.remote-child.update",
 ]);
 
 function isShellOnlyCommand(
