@@ -5174,6 +5174,14 @@ const ThreadTurnRetryCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.retry"),
   commandId: CommandId,
   threadId: ThreadId,
+  /** A same-model account pick made for this failure. The server keeps the sent options. */
+  retryAccount: Schema.optionalKey(
+    Schema.Struct({
+      instanceId: ProviderInstanceId,
+      model: TrimmedNonEmptyString,
+      lastErrorAt: IsoDateTime,
+    }),
+  ),
   createdAt: IsoDateTime,
 });
 
@@ -8197,6 +8205,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
     Schema.Struct({
       sourceInstanceId: ProviderInstanceId,
       fingerprint: TrimmedNonEmptyString,
+      /** A change to the bound account can also be the user's choice or a return after reset. */
+      accountPick: Schema.optionalKey(Schema.Literals(["send", "retry", "return"])),
       /** The target is a listed backup, which starts from a recap instead of the history. */
       handoff: Schema.optionalKey(Schema.Literal(true)),
     }),

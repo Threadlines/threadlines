@@ -84,6 +84,18 @@ function listedModel(provider: ServerProvider, slug: string) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** Match the family as a whole word in either a display label or a versioned slug. */
+function namesFable(label: string): boolean {
+  return usageScopeHoldsModel({ name: "Fable", models: ["Fable"] }, label);
+}
+
+export function isClaudeFable(provider: ServerProvider, selection: ModelSelection): boolean {
+  return (
+    provider.driver === "claudeAgent" &&
+    (namesFable(selection.model) || namesFable(listedModel(provider, selection.model)?.name ?? ""))
+  );
+}
+
 /** A custom name or a CLI fallback cannot establish that two picks mean the same model. */
 function advertised(provider: ServerProvider, model: ServerProviderModel | undefined): boolean {
   return (
@@ -354,7 +366,7 @@ type EligibilityResult =
       readonly capPercent: number;
       readonly liftsAtMs?: number;
     }
-  | { readonly ok: false; readonly reason: "usage_stale" };
+  | { readonly ok: false; readonly reason: "usage_stale" | "unconfirmed_fable" };
 
 /** The earliest applicable weekly reset, only after every applicable limit has room. */
 function evaluateEligibility(
@@ -362,6 +374,7 @@ function evaluateEligibility(
   model: ServerProviderModel,
   account: UsageSwitchAccount,
   nowMs: number,
+  requireFableWeek = false,
 ): EligibilityResult {
   // Keep the version a single word. "Opus 5" must not catch "claude-opus-5-5".
   const slugWords = model.slug.replace(/(\d)-(?=\d)/gu, "$1.").replace(/[-_/]/gu, " ");
@@ -370,14 +383,14 @@ function evaluateEligibility(
   if (!windows) return { ok: false, reason: "usage_stale" };
 
   const weekly = new Map<string | undefined, number | undefined>();
-  let hasClaudeModelWeek = false;
+  let claudeModelWeek: string | undefined;
   for (const window of windows) {
     if (window.period !== "weekly") continue;
     if (weekly.has(window.scope)) return { ok: false, reason: "usage_stale" };
     // "Fable" and "Claude Fable" both describe this model. Neither can win by order.
     if (provider.driver === "claudeAgent" && window.scope && window.scope !== "claude") {
-      if (hasClaudeModelWeek) return { ok: false, reason: "usage_stale" };
-      hasClaudeModelWeek = true;
+      if (claudeModelWeek) return { ok: false, reason: "usage_stale" };
+      claudeModelWeek = window.scope;
     }
     weekly.set(window.scope, window.reset);
   }
@@ -439,6 +452,10 @@ function evaluateEligibility(
       };
     }
   }
+  // Only report missing Fable access when the login otherwise has room under its caps.
+  if (requireFableWeek && !namesFable(claudeModelWeek ?? "")) {
+    return { ok: false, reason: "unconfirmed_fable" };
+  }
   const activeResets = [...weekly.values()].filter((value): value is number => value !== undefined);
   return { ok: true, reset: activeResets.length > 0 ? Math.min(...activeResets) : Infinity };
 }
@@ -497,17 +514,39 @@ export function usageStillSpent(
   return !resetSince && fresh(usage.checkedAt, nowMs) && usageSpent(provider, model, nowMs);
 }
 
+/** Claude Fast Mode spends additional usage credits instead of the plan's allowance. */
+export function usesPaidFastMode(provider: ServerProvider, selection: ModelSelection): boolean {
+  return (
+    provider.driver === "claudeAgent" &&
+    selection.options?.some(({ id, value }) => id === "fastMode" && value === true) === true
+  );
+}
+
 /** A pick another account can take over unchanged: an advertised model on the plan's allowance. */
 function canChangeAccount(source: ServerProvider, selection: ModelSelection): boolean {
   return (
     source.auth.modelProvider === undefined &&
     source.auth.modelProviderUnknown !== true &&
     advertised(source, listedModel(source, selection.model)) &&
-    // Claude Fast Mode spends additional usage credits.
-    !(
-      source.driver === "claudeAgent" &&
-      selection.options?.some(({ id, value }) => id === "fastMode" && value === true)
-    )
+    !usesPaidFastMode(source, selection)
+  );
+}
+
+/** Backup-only logins need a confirmed sign-in, and Fable also needs its own weekly reading. */
+export function backupModelHasRoom(
+  provider: ServerProvider,
+  selection: ModelSelection,
+  mode: RuntimeMode,
+  nowMs: number,
+): boolean {
+  const fable = isClaudeFable(provider, selection);
+  const model = availableModel(provider, selection, mode, { requireUsageVerified: fable });
+  if (!model) return false;
+  // Other backups can run without a usage probe unless this login is known to be out.
+  if (!fable) return !usageStillSpent(provider, model, nowMs);
+  return (
+    canChangeAccount(provider, selection) &&
+    evaluateEligibility(provider, model, { instanceId: provider.instanceId }, nowMs, true).ok
   );
 }
 
@@ -534,6 +573,7 @@ export function usageExhausted(input: {
     if (!model) continue;
     // Room on an account the pool never moves this chat to is no use to it.
     if (!isCurrent && (!movable || !advertised(provider, model))) continue;
+    // Missing Fable usage rules out a move, but doesn't prove exhaustion for a handoff.
     const verdict = evaluateEligibility(provider, model, account, nowMs);
     const out =
       !verdict.ok && (verdict.reason === "cap_reached" || usageStillSpent(provider, model, nowMs));
@@ -558,6 +598,8 @@ export type UsageAccountSelectionResult =
       readonly capPercent?: number;
       readonly liftsAtMs?: number;
       readonly hasStaleUsage?: true;
+      /** A candidate had plan room, but no matching Fable week to confirm access. */
+      readonly hasUnconfirmedFable?: true;
     }
   | {
       readonly kind: "selected";
@@ -573,10 +615,12 @@ export function selectUsageAccount(input: {
   readonly selection: ModelSelection;
   readonly nowMs: number;
   readonly excluded?: readonly ProviderInstanceId[];
-  /** The user chose one specific account in the usage-limit notice. */
+  /** Restrict the check to the user's explicit choice or an already prepared login. */
   readonly onlyCurrent?: boolean;
   /** The original account when rechecking an already prepared switch. */
   readonly sourceInstanceId?: ProviderInstanceId;
+  /** A listed backup is automatic even with no source. A fresh pick can change the source manually. */
+  readonly automaticDestination?: boolean;
   readonly runtimeMode: RuntimeMode;
 }): UsageAccountSelectionResult {
   const { accounts, providers, selection, excluded, runtimeMode, nowMs } = input;
@@ -595,11 +639,13 @@ export function selectUsageAccount(input: {
   const from = input.sourceInstanceId ?? current;
   const original = from === current ? source : pool.find((entry) => entry.instanceId === from);
   const canSwitch = original !== undefined && canChangeAccount(original, selection);
+  const automaticFable = input.automaticDestination === true && isClaudeFable(source, selection);
 
   let best: { instanceId: ProviderInstanceId; reset: number } | undefined;
   let duplicateLogin = false;
   let capHit: { readonly capPercent: number; readonly liftsAtMs?: number } | undefined;
   let staleHit = false;
+  let unconfirmedFable = false;
 
   for (const account of accounts) {
     const id = account.instanceId;
@@ -629,8 +675,10 @@ export function selectUsageAccount(input: {
       }
       continue;
     }
-    if (id !== from && (!canSwitch || !advertised(candidate, model))) continue;
-    const verdict = evaluateEligibility(candidate, model, account, nowMs);
+    if ((id !== from || automaticFable) && (!canSwitch || !advertised(candidate, model))) continue;
+    const requireFableWeek =
+      (input.automaticDestination ?? id !== from) && isClaudeFable(candidate, selection);
+    const verdict = evaluateEligibility(candidate, model, account, nowMs, requireFableWeek);
     if (!verdict.ok) {
       if (verdict.reason === "cap_reached") {
         if (!capHit || id === current) {
@@ -641,6 +689,7 @@ export function selectUsageAccount(input: {
         }
       } else {
         staleHit = true;
+        if (verdict.reason === "unconfirmed_fable") unconfirmedFable = true;
       }
       continue;
     }
@@ -659,6 +708,7 @@ export function selectUsageAccount(input: {
   });
   const currentAllowed =
     current === from &&
+    !automaticFable &&
     !excluded?.includes(current) &&
     !hasConfiguredUsageCaps(currentAccount) &&
     sourceModel !== undefined &&
@@ -680,5 +730,6 @@ export function selectUsageAccount(input: {
     kind: "unavailable",
     reason: staleHit ? "usage_stale" : "unavailable",
     ...(staleHit ? { hasStaleUsage: true as const } : {}),
+    ...(unconfirmedFable ? { hasUnconfirmedFable: true as const } : {}),
   };
 }

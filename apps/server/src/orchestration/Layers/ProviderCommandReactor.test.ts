@@ -4291,6 +4291,256 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    /** Fail a typed message on the earlier-resetting account and retry the same message. */
+    async function failedTypedTurn(pool = accounts) {
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 40)];
+      const harness = await enrolled(providers, undefined, [], pool);
+      const threadId = ThreadId.make("thread-1");
+      await startTurn(harness, "retry this message", { composer: "typed" });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const session = await projectedSession(harness);
+      if (!session) throw new Error("Expected the original session.");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("retry-failure"),
+          threadId,
+          session: {
+            ...session,
+            status: "error",
+            activeTurnId: null,
+            lastError: "Credits required",
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      const retryPicked = async (id = "retry-picked") => {
+        const lastErrorAt = (await projectedSession(harness))?.lastErrorAt;
+        if (!lastErrorAt) throw new Error("Expected a failed turn.");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.retry",
+            commandId: CommandId.make(id),
+            threadId,
+            retryAccount: { ...alternate, lastErrorAt },
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        await harness.drain();
+      };
+      return { harness, providers, retryPicked };
+    }
+
+    it.each([
+      { scenario: "the original resets sooner", pool: accounts },
+      { scenario: "automatic switching is off", pool: [] },
+    ])("resumes the picked account when $scenario", async ({ pool }) => {
+      const { harness, retryPicked } = await failedTypedTurn(pool);
+      nextStart(harness, { resumed: true });
+
+      await retryPicked();
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("withholds a picked retry when the account reaches its cap during startup", async () => {
+      const { harness, providers, retryPicked } = await failedTypedTurn();
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = reading(alternate.instanceId, 90, 40);
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+
+      await retryPicked();
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    /** The picked account's session never starts, so the chat stays on the original one. */
+    const failNextStart = (harness: Awaited<ReturnType<typeof createHarness>>) =>
+      harness.startSession.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "thread.turn.start",
+            detail: "Could not start the picked account",
+          }),
+        ),
+      );
+    const repeat = async (
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      type: "thread.turn.retry" | "thread.turn.resend",
+    ) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type,
+          commandId: CommandId.make("repeat-attempt"),
+          threadId: ThreadId.make("thread-1"),
+          messageId: asMessageId("user-message-retry this message"),
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+    };
+
+    it.each([
+      { scenario: "the original resets sooner", pool: accounts },
+      { scenario: "automatic switching is off", pool: [] },
+    ])("keeps the pick for a plain Retry when $scenario", async ({ pool }) => {
+      const { harness, retryPicked } = await failedTypedTurn(pool);
+      failNextStart(harness);
+      await retryPicked();
+      expect((await projectedSession(harness))?.providerInstanceId).toBe(primary);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.startSession.mock.calls[2]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("checks a picked account's history again on a plain Retry with switching off", async () => {
+      const { harness, providers, retryPicked } = await failedTypedTurn([]);
+      failNextStart(harness);
+      await retryPicked();
+      providers[1] = {
+        ...reading(alternate.instanceId),
+        continuation: { groupKey: "codex:home:/different" },
+      };
+
+      await expect(repeat(harness, "thread.turn.retry")).rejects.toThrow("retry on that account");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("resends a picked message on the picked account after its sign-in is renewed", async () => {
+      const { harness, retryPicked } = await failedTypedTurn();
+      nextStart(harness, { resumed: true });
+      await retryPicked();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      const session = await projectedSession(harness);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("sign-in-renewed"),
+          threadId: ThreadId.make("thread-1"),
+          session: { ...session!, status: "stopped", activeTurnId: null },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+
+      await repeat(harness, "thread.turn.resend");
+
+      expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("asks for Fable proof again when a refused move is retried", async () => {
+      const fable = createModelSelection(primary, "claude-fable-5");
+      const claude = (instanceId: ProviderInstanceId, hours: number, week = true) => {
+        const login = reading(instanceId, 25, hours);
+        const { secondary } = login.accountUsage!.limits[0]!;
+        return {
+          ...login,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          accountUsage: {
+            ...login.accountUsage!,
+            source: "claude-oauth-usage" as const,
+            primaryLimitId: "claude",
+            limits: [
+              {
+                limitId: "claude",
+                secondary: secondary!,
+                ...(week ? { scoped: [{ ...secondary!, scopeLabel: "Fable" }] } : {}),
+              },
+            ],
+          },
+          models: [
+            { slug: fable.model, name: "Claude Fable 5", isCustom: false, capabilities: null },
+          ],
+        } satisfies ServerProvider;
+      };
+      const providers = [claude(primary, 40), claude(alternate.instanceId, 13)];
+      const harness = await enrolled(providers);
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              providers[1] = claude(alternate.instanceId, 13, false);
+            }),
+          ),
+        ),
+      );
+      await startTurn(harness, "retry this message", { composer: "typed", modelSelection: fable });
+      await waitFor(async () =>
+        Boolean((await projectedSession(harness))?.lastError?.includes("Check Usage")),
+      );
+      await harness.drain();
+      expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: fable });
+      const thread = (await harness.readModel()).threads.find(({ id }) => id === "thread-1");
+      expect(thread?.modelSelection.instanceId).toBe(primary);
+    });
+
+    it("retries the same pick after its failed start leaves the original session", async () => {
+      const { harness, retryPicked } = await failedTypedTurn();
+      failNextStart(harness);
+      await retryPicked();
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(await projectedSession(harness)).toMatchObject({
+        providerInstanceId: primary,
+        lastError: expect.stringContaining("Could not start the picked account"),
+      });
+      nextStart(harness, { resumed: true });
+
+      await retryPicked("retry-picked-again");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(harness.startSession.mock.calls[2]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
     const pendingSwitch = async (
       retry = true,
       beforeThreadRead?: () => Effect.Effect<void>,

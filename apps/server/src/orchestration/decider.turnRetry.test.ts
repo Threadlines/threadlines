@@ -37,6 +37,7 @@ import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
 import { turnMessageOrigin } from "./turnOrigin.ts";
 import {
+  type LastAttempt,
   unusedBackup,
   UsageRouting,
   type UsageRoutingSnapshot,
@@ -765,9 +766,10 @@ const decideWithUsage = (
   readModel: OrchestrationReadModel,
   command: OrchestrationCommand,
   snapshot: UsageRoutingState,
+  lastAttempt?: LastAttempt,
 ) =>
   Effect.runPromise(
-    decideOrchestrationCommand({ command, readModel }).pipe(
+    decideOrchestrationCommand({ command, readModel, lastAttempt }).pipe(
       Effect.provideService(UsageRouting, Effect.succeed(snapshot)),
     ),
   );
@@ -777,8 +779,9 @@ describe("decider continue at reset", () => {
     readModel: OrchestrationReadModel,
     command: OrchestrationCommand,
     snapshot: UsageRoutingState = null,
+    lastAttempt?: LastAttempt,
   ) => {
-    const decided = await decideWithUsage(readModel, command, snapshot);
+    const decided = await decideWithUsage(readModel, command, snapshot, lastAttempt);
     const events = Array.isArray(decided) ? decided : [decided];
     let projected = readModel;
     for (const event of events) {
@@ -833,6 +836,308 @@ describe("decider continue at reset", () => {
     interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
     createdAt: now,
   } as const;
+
+  it("remembers when a fresh send picked the new login directly", async () => {
+    const thread = typed(makeThread());
+    const selection = { ...thread.modelSelection, instanceId: alternate };
+    const { events } = await run(
+      makeReadModel(thread),
+      { ...send, modelSelection: selection },
+      routing(),
+    );
+
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: selection,
+      usageBinding: { sourceInstanceId: primary, accountPick: "send" },
+    });
+  });
+
+  describe("retry on an account chosen after a failure", () => {
+    const lastErrorAt = failedSession.updatedAt;
+    const thread = makeThread({ session: { ...failedSession, lastErrorAt } });
+    const retry = {
+      ...retryCommand,
+      retryAccount: { instanceId: alternate, lastErrorAt, model: thread.modelSelection.model },
+    };
+
+    it.each([
+      ["both accounts included", routing(20, 150)],
+      ["automatic switching off", { ...routing(), accounts: [] }],
+    ] as const)("keeps the message and uses the chosen account with %s", async (_, snapshot) => {
+      const { events, readModel } = await run(makeReadModel(thread), retry, snapshot);
+
+      const selection = { ...thread.modelSelection, instanceId: alternate };
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({
+        messageId: thread.messages.at(-1)!.id,
+        modelSelection: selection,
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary, accountPick: "retry" },
+      });
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(selection);
+      expect(readModel.threads[0]?.modelSelection).toEqual(selection);
+    });
+
+    it("can pick the bound login again after the other account failed to start", async () => {
+      const attempted = { ...thread.modelSelection, instanceId: alternate };
+      const before = makeReadModel({
+        ...thread,
+        modelSelection: attempted,
+        sentModels: { primary: attempted },
+        session: { ...failedSession, providerInstanceId: primary, lastErrorAt },
+      });
+      const { readModel } = await run(
+        before,
+        {
+          ...retry,
+          retryAccount: { ...retry.retryAccount, instanceId: primary },
+        },
+        routing(),
+      );
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(thread.modelSelection);
+    });
+
+    it("honors a pick of the bound account after an automatic retry changed the session", async () => {
+      const picked = { ...thread.modelSelection, instanceId: alternate };
+      const before = makeReadModel({
+        ...thread,
+        sentModels: { primary: picked },
+        session: { ...failedSession, providerInstanceId: alternate, lastErrorAt },
+      });
+      const { readModel } = await run(before, retry, routing(15, 155));
+      expect(readModel.threads[0]?.modelSelection).toEqual(picked);
+    });
+
+    it("allows another pick after a backup and its peer both took the message", async () => {
+      const left = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+      const before = makeReadModel({
+        ...thread,
+        sentModels: { primary: thread.modelSelection },
+        messages: [
+          {
+            ...thread.messages.at(-1)!,
+            agentModels: {
+              primary: {
+                nameIndex: 1,
+                modelSelection: { ...thread.modelSelection, instanceId: alternate },
+                automaticSwitchFrom: left.instanceId,
+                automaticSwitchFromModel: left,
+              },
+            },
+          },
+        ],
+      });
+      const { readModel } = await run(before, retry, routing());
+      expect(readModel.threads[0]?.sentModels?.primary?.instanceId).toBe(alternate);
+    });
+
+    it("refuses a cloud billing login even outside automatic switching", async () => {
+      const providers = routing().providers.map((provider) => ({
+        ...provider,
+        driver: ProviderDriverKind.make("codex"),
+        auth: { ...provider.auth, type: provider.instanceId === alternate ? "gcp" : "chatgpt" },
+      }));
+      await expect(
+        run(makeReadModel(thread), retry, { ...routing(), accounts: [], providers }),
+      ).rejects.toThrow("bill per use");
+    });
+
+    it.each([
+      { sentTo: primary, picked: alternate },
+      // This one never started, so the session is still on the account picked now.
+      { sentTo: alternate, picked: primary },
+    ])("refuses to take Fast Mode from $sentTo to $picked", async ({ sentTo, picked }) => {
+      const options = [{ id: "fastMode", value: true }];
+      const fast = { ...thread.modelSelection, instanceId: sentTo, options };
+      const before = makeReadModel({
+        ...thread,
+        modelSelection: fast,
+        sentModels: { primary: fast },
+        session: { ...failedSession, providerInstanceId: primary, lastErrorAt },
+      });
+      const command = { ...retry, retryAccount: { ...retry.retryAccount, instanceId: picked } };
+
+      await expect(run(before, command, routing())).rejects.toThrow("Fast Mode");
+    });
+
+    it("refreshes stale usage before retrying a capped login", async () => {
+      const asked: string[] = [];
+      const snapshot = {
+        ...routing(),
+        nowMs: Date.parse(now) + 3_600_000,
+        onStaleUsage: Effect.sync(() => void asked.push("reading")),
+      };
+
+      await expect(run(makeReadModel(thread), retry, snapshot)).rejects.toThrow(
+        "fresh usage reading",
+      );
+      expect(asked).toEqual(["reading"]);
+    });
+
+    it.each([
+      ["a stale failure", { ...failedSession, lastErrorAt: now }, routing()],
+      [
+        "a busy thread",
+        { ...failedSession, lastErrorAt, pendingBackgroundTaskCount: 1 },
+        routing(),
+      ],
+      ["a capped target", thread.session, routing(90)],
+      [
+        "a separate history",
+        thread.session,
+        {
+          ...routing(),
+          providers: routing().providers.map((provider) => ({
+            ...provider,
+            continuation: { groupKey: provider.instanceId },
+          })),
+        },
+      ],
+    ] as const)("refuses %s instead of retrying elsewhere", async (_, session, snapshot) => {
+      const result = run(makeReadModel({ ...thread, session }), retry, snapshot);
+
+      await expect(result).rejects.toThrow("retry on that account");
+    });
+  });
+
+  describe("retry of an automatic Fable move that never got a turn", () => {
+    const original = makeThread().modelSelection;
+    const moved = { ...original, instanceId: alternate };
+    const before = (bound: ProviderInstanceId) =>
+      makeReadModel(
+        makeThread({
+          modelSelection: moved,
+          sentModels: { primary: moved },
+          session: { ...failedSession, providerInstanceId: bound },
+        }),
+      );
+    const last: LastAttempt = {
+      instanceId: alternate,
+      sourceInstanceId: primary,
+      accountPick: null,
+      ran: false,
+    };
+    /** The alternate resets first, with or without its weekly Fable reading. */
+    const fable = (week: boolean, primaryUsed = 40): UsageRoutingSnapshot => {
+      const snapshot = routing(20);
+      return {
+        ...snapshot,
+        // Without a cap of its own, a missing reading only rules out an automatic move.
+        accounts: [{ instanceId: primary }, { instanceId: alternate }],
+        providers: snapshot.providers.map((provider) => {
+          const [limit] = provider.accountUsage!.limits;
+          const { scoped, secondary, ...rest } = limit!;
+          const used = provider.instanceId === primary ? primaryUsed : secondary!.usedPercent!;
+          const weekly = { ...secondary!, usedPercent: used, remainingPercent: 100 - used };
+          return {
+            ...provider,
+            accountUsage: {
+              ...provider.accountUsage!,
+              limits: [{ ...rest, secondary: weekly, ...(week ? { scoped: scoped! } : {}) }],
+            },
+          };
+        }),
+      };
+    };
+    const startOf = (events: Awaited<ReturnType<typeof run>>["events"]) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+
+    it.each([primary, alternate])("stays a move while the session is on %s", async (bound) => {
+      const { events } = await run(before(bound), retryCommand, fable(true), last);
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        modelSelection: moved,
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary },
+      });
+      expect(start).not.toHaveProperty("usageBinding.accountPick");
+    });
+
+    it.each([primary, alternate])(
+      "goes back without proof of its own while the session is on %s",
+      async (bound) => {
+        const { events, readModel } = await run(before(bound), retryCommand, fable(false), last);
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: original,
+          usageBinding: { sourceInstanceId: primary },
+        });
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      },
+    );
+
+    it("saves a third account when only that one has proof", async () => {
+      const third = ProviderInstanceId.make("third");
+      const snapshot = fable(false);
+      const proven = fable(true).providers[1]!;
+      const { events, readModel } = await run(
+        before(alternate),
+        retryCommand,
+        {
+          ...snapshot,
+          accounts: [...snapshot.accounts, { instanceId: third }],
+          providers: [
+            ...snapshot.providers,
+            {
+              ...proven,
+              instanceId: third,
+              auth: { status: "authenticated", email: "third@example.invalid" },
+            },
+          ],
+        },
+        last,
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { instanceId: third },
+        usageBinding: { sourceInstanceId: primary },
+      });
+      expect(readModel.threads[0]?.modelSelection.instanceId).toBe(third);
+    });
+
+    it("leaves a move on another model where it was when its usage is stale", async () => {
+      const opus = "claude-opus-4-8";
+      const snapshot = fable(false);
+      const model = before(alternate);
+      const thread = model.threads[0]!;
+      const onOpus = { ...moved, model: opus };
+      const { events } = await run(
+        {
+          ...model,
+          threads: [{ ...thread, modelSelection: onOpus, sentModels: { primary: onOpus } }],
+        },
+        retryCommand,
+        {
+          ...snapshot,
+          nowMs: snapshot.nowMs + 3_600_000,
+          providers: snapshot.providers.map((provider) => ({
+            ...provider,
+            models: [{ slug: opus, name: "Claude Opus 4.8", isCustom: false, capabilities: null }],
+          })),
+        },
+        last,
+      );
+
+      expect(startOf(events)).toMatchObject({ modelSelection: onOpus });
+    });
+
+    it("refuses when the original account is out and the move has no proof", async () => {
+      await expect(run(before(alternate), retryCommand, fable(false, 100), last)).rejects.toThrow(
+        "weekly Fable allowance",
+      );
+    });
+
+    it("keeps the account once a turn ran on it", async () => {
+      const ran = { ...last, ran: true };
+      const { events } = await run(before(alternate), retryCommand, fable(false), ran);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: moved });
+    });
+  });
 
   describe("manual room account switch", () => {
     const participantId = ThreadParticipantId.make("11111111-2222-4333-8444-555555555555");
@@ -4479,7 +4784,7 @@ describe("decider continue at reset", () => {
     ).toMatchObject({
       modelSelection: makeThread().modelSelection,
       requireSharedHistory: true,
-      usageBinding: { sourceInstanceId: alternate },
+      usageBinding: { sourceInstanceId: alternate, accountPick: "return" },
     });
   });
 

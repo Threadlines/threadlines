@@ -41,7 +41,7 @@ import {
 } from "../../pictures/PictureStore.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
-import { isRoomAccountSwitch, UsageRouting } from "../usageRouting.ts";
+import { isRoomAccountSwitch, type LastAttempt, UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -370,13 +370,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const engineScope = yield* Effect.scope;
   let lastStaleRefreshAtMs = Number.NEGATIVE_INFINITY;
   const STALE_USAGE_REFRESH_COOLDOWN_MS = 30_000;
-  const readUsageRouting = Effect.fnUntraced(function* (command: OrchestrationCommand) {
+  const readUsageRouting = Effect.fnUntraced(function* (
+    command: OrchestrationCommand,
+    lastAttempt: LastAttempt | undefined,
+  ) {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
     const { accounts, backups } = config;
-    // A room backup still needs its shared history checked before we save the choice.
-    if (accounts.length === 0 && backups.length === 0 && !isRoomAccountSwitch(command)) return null;
+    // Explicit switches still need a shared history check when automatic switching is off.
+    const pickedRetry =
+      (command.type === "thread.turn.retry" && command.retryAccount !== undefined) ||
+      lastAttempt?.accountPick === "retry";
+    if (
+      accounts.length === 0 &&
+      backups.length === 0 &&
+      !isRoomAccountSwitch(command) &&
+      !pickedRetry
+    )
+      return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;
@@ -391,6 +403,44 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     });
     return { accounts, backups, providers, nowMs, onStaleUsage };
   });
+
+  /** How a message was last sent. Its account can come from a pick or a move that never got a turn. */
+  const readLastAttempt = (threadId: ThreadId, messageId: MessageId) =>
+    sql<Omit<LastAttempt, "ran"> & { readonly handoff: number | null; readonly ran: number }>`
+      SELECT
+        json_extract(start.payload_json, '$.modelSelection.instanceId') AS "instanceId",
+        json_extract(start.payload_json, '$.usageBinding.sourceInstanceId') AS "sourceInstanceId",
+        json_extract(start.payload_json, '$.usageBinding.accountPick') AS "accountPick",
+        json_extract(start.payload_json, '$.usageBinding.handoff') AS "handoff",
+        EXISTS (
+          SELECT 1
+          FROM orchestration_events AS later
+          WHERE later.aggregate_kind = 'thread'
+            AND later.event_type = 'thread.session-set'
+            AND later.stream_id = start.stream_id
+            AND later.sequence > start.sequence
+            AND json_extract(later.payload_json, '$.session.activeTurnId') IS NOT NULL
+        ) AS "ran"
+      FROM orchestration_events AS start
+      WHERE start.aggregate_kind = 'thread'
+        AND start.event_type = 'thread.turn-start-requested'
+        AND start.stream_id = ${threadId}
+        AND json_extract(start.payload_json, '$.messageId') = ${messageId}
+      ORDER BY start.sequence DESC
+      LIMIT 1
+    `.pipe(
+      Effect.mapError(toPersistenceSqlError("OrchestrationEngine.readLastAttempt:query")),
+      Effect.map(([row]): LastAttempt | undefined =>
+        row?.sourceInstanceId && row.instanceId && row.handoff === null
+          ? {
+              instanceId: row.instanceId,
+              sourceInstanceId: row.sourceInstanceId,
+              accountPick: row.accountPick,
+              ran: row.ran === 1,
+            }
+          : undefined,
+      ),
+    );
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   let commandReadModel = createEmptyReadModel(yield* nowIso);
@@ -806,13 +856,24 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             : undefined;
         });
 
+        const lastAttempt = yield* Effect.gen(function* () {
+          const command = envelope.command;
+          if (command.type !== "thread.turn.retry" && command.type !== "thread.turn.resend") {
+            return undefined;
+          }
+          const thread = commandReadModel.threads.find((entry) => entry.id === command.threadId);
+          const message = thread && findRetryTargetMessage(thread, command);
+          return message && (yield* readLastAttempt(command.threadId, message.id));
+        });
+
         // A limit continuation chooses and stamps the account in the same decision.
         // Use one lazy snapshot for both. Dispatch reads it again after startup.
-        const routing = yield* Effect.cached(readUsageRouting(envelope.command));
+        const routing = yield* Effect.cached(readUsageRouting(envelope.command, lastAttempt));
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
           ...(retrySourceProposedPlan !== undefined ? { retrySourceProposedPlan } : {}),
+          ...(lastAttempt !== undefined ? { lastAttempt } : {}),
         }).pipe(Effect.provideService(UsageRouting, routing));
         if (
           envelope.command.type === "thread.action.respond" &&

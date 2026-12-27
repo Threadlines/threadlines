@@ -113,15 +113,19 @@ import { nextEventIdSync } from "../eventIds.ts";
 import {
   checkGoalStart,
   isRoomAccountSwitch,
+  keepsPickedAccount,
+  type LastAttempt,
   nextUsageAccount,
   pickBehindBackup,
   preparingHandoff,
   returnWaiting,
   routeHandoffRetry,
+  routePickedRetry,
   routeUsageSelection,
   routeUsageSend,
   standingHandoff,
   turnBeforeBackup,
+  unfinishedMoveFrom,
   type UnsentHandoff,
   unsentHandoff,
   waitingPick,
@@ -2143,6 +2147,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   drained,
   retrySourceProposedPlan,
+  lastAttempt,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -2157,6 +2162,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
    * the message being retried or resent.
    */
   readonly retrySourceProposedPlan?: SourceProposedPlanReference | undefined;
+  /** Internal: how the message being retried or resent was last sent, from the event log. */
+  readonly lastAttempt?: LastAttempt | undefined;
 }): Effect.fn.Return<DecideOrchestrationCommandResult, OrchestrationCommandInvariantError> {
   // Route here so the first message of a draft and an attached child's
   // first request go through the same gate as a later composer send.
@@ -5704,6 +5711,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         putBack !== undefined &&
         !triedSincePutBack
       ) {
+        if (command.retryAccount) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "A queued report is waiting. Check the latest message before retrying.",
+          });
+        }
         return yield* decideCommandSequence({
           commands: [
             {
@@ -5837,17 +5850,31 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         unsent !== undefined &&
         (unsent.message.id === lastUserMessage.id || isAgentOrigin(lastUserMessage)) &&
         sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
-      const retryRoute = retriesMove
-        ? yield* routeHandoffRetry(targetThread, unsent, command.type)
-        : retryParticipantId === null
-          ? yield* routeUsageSelection(
+      const pick = command.type === "thread.turn.retry" ? command.retryAccount : undefined;
+      const retryRoute =
+        pick || (retryParticipantId === null && keepsPickedAccount(targetThread, lastAttempt))
+          ? yield* routePickedRetry(
               targetThread,
-              sentAgentModel(targetThread, null),
               command.type,
-              undefined,
+              lastUserMessage,
+              pick,
               retrySourceProposedPlan,
             )
-          : undefined;
+          : retriesMove
+            ? yield* routeHandoffRetry(targetThread, unsent, command.type)
+            : retryParticipantId === null
+              ? yield* routeUsageSelection(
+                  targetThread,
+                  sentAgentModel(targetThread, null),
+                  command.type,
+                  undefined,
+                  retrySourceProposedPlan,
+                  // The provider already had a message it asks to send again.
+                  command.type === "thread.turn.retry"
+                    ? unfinishedMoveFrom(targetThread, lastAttempt)
+                    : undefined,
+                )
+              : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user
       // message instead of appending a new one: the transcript keeps a single
       // bubble and attachments are reused as stored. A projected lastError is
@@ -5952,6 +5979,19 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           childEventBase(command, command.createdAt),
           command.createdAt,
         ),
+        ...(retryRoute?.savesPick
+          ? [
+              {
+                ...childEventBase(command, command.createdAt)(command.threadId),
+                type: "thread.meta-updated" as const,
+                payload: {
+                  threadId: command.threadId,
+                  modelSelection: retryRoute.modelSelection,
+                  updatedAt: command.createdAt,
+                },
+              },
+            ]
+          : []),
         retrySessionEvent,
         retryTurnStartRequestedEvent,
         // A lead chat's pass, run again: still held to its ceiling.

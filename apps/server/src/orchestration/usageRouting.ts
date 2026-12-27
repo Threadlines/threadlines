@@ -23,13 +23,18 @@ import {
 } from "@threadlines/shared/pendingRequests";
 import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import {
+  availableModel,
   compatibleUsageModel,
+  isClaudeFable,
   selectUsageAccount,
   sharesUsageHistory,
   usageExhausted,
+  usesPaidFastMode,
 } from "@threadlines/shared/usageAccountSelection";
 import {
   listedBackup,
+  mayBill,
+  mayShareCap,
   selectUsageBackup,
   turnSinceSwitch,
   usageBackupReady,
@@ -77,13 +82,20 @@ export type UsageRoutingState =
 export interface UsageRoute {
   readonly modelSelection: ModelSelection;
   readonly switched: boolean;
-  readonly binding: (ReturnType<typeof usageBinding> & { readonly handoff?: true }) | undefined;
+  readonly binding:
+    | (ReturnType<typeof usageBinding> & {
+        readonly handoff?: true;
+        readonly accountPick?: "send" | "retry" | "return";
+      })
+    | undefined;
   /** The pick a handoff to a backup leaves. */
   readonly leaves?: ModelSelection;
   /** The chat's session is an unused backup's, so this account starts from a recap. */
   readonly fromRecap?: true;
   /** Messages waiting for what a handoff leaves, now for the backup. */
   readonly redirected?: readonly OrchestrationQueuedFollowUp[];
+  /** A Retry that changes the chat's saved account, so the message box shows it. */
+  readonly savesPick?: true;
 }
 
 /** Give startup probes three sweep intervals, without delaying unenrolled accounts. */
@@ -599,6 +611,152 @@ function busy(
   );
 }
 
+type RetryAccount = NonNullable<
+  Extract<OrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
+>;
+
+/** How the last attempt at a message chose its account, from the event that asked for it. */
+export interface LastAttempt {
+  readonly instanceId: ProviderInstanceId;
+  readonly sourceInstanceId: ProviderInstanceId;
+  readonly accountPick: "send" | "retry" | "return" | null;
+  /** A turn started after it. */
+  readonly ran: boolean;
+}
+
+/** Whether the user picked the account this message was last sent to, so a repeat stays on it. */
+export function keepsPickedAccount(
+  thread: OrchestrationThread,
+  last: LastAttempt | undefined,
+): boolean {
+  return (
+    last?.accountPick === "retry" &&
+    last.instanceId === sentAgentModel(thread, null).instanceId &&
+    !thread.latestTurn?.providerInitiated &&
+    // A room or goal keeps the account its session is on.
+    (ownsSlot(thread, thread.session) || thread.session?.providerInstanceId !== last.instanceId)
+  );
+}
+
+/** The account an automatic move left, when no turn has started since. */
+export function unfinishedMoveFrom(
+  thread: OrchestrationThread,
+  last: LastAttempt | undefined,
+): ProviderInstanceId | undefined {
+  return last &&
+    last.accountPick === null &&
+    !last.ran &&
+    last.sourceInstanceId !== last.instanceId &&
+    last.instanceId === sentAgentModel(thread, null).instanceId
+    ? last.sourceInstanceId
+    : undefined;
+}
+
+/** Check the exact retry target twice, at selection and just before sending. */
+export function checkRetryAccount(
+  snapshot: Pick<UsageRoutingSnapshot, "accounts" | "providers" | "nowMs">,
+  source: ProviderInstanceId,
+  selection: ModelSelection,
+  runtimeMode: OrchestrationThread["runtimeMode"],
+): ReturnType<typeof selectUsageAccount> | { kind: "unavailable"; reason: "billing" } {
+  const target = snapshot.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (target && mayBill(target, selection.model)) return { kind: "unavailable", reason: "billing" };
+  if (
+    !target ||
+    !sharedHistoryBetween(snapshot.providers, source, selection.instanceId) ||
+    !availableModel(target, selection, runtimeMode, { requireUsageVerified: false })
+  )
+    return { kind: "unavailable", reason: "unavailable" };
+  // An included account keeps its caps. A manual one needs no opt-in.
+  const checked = selectUsageAccount({ ...snapshot, selection, runtimeMode, onlyCurrent: true });
+  if (checked.kind === "manual" && mayShareCap(target, snapshot.accounts, snapshot.providers)) {
+    return { kind: "unavailable", reason: "duplicate_login" };
+  }
+  return checked;
+}
+
+/**
+ * A different account picked after a failure may run the same message, never a recap.
+ * Without a `pick`, the message goes again to the account last picked for it.
+ */
+export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
+  thread: OrchestrationThread,
+  commandType: "thread.turn.retry" | "thread.turn.resend",
+  message: OrchestrationMessage,
+  pick?: RetryAccount,
+  plan?: SourceProposedPlanReference,
+): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
+  const session = thread.session;
+  const sent = sentAgentModel(thread, null);
+  // A failed launch can record the attempted pick before the new session ever binds.
+  // Resume the actual session, including when the user picks that same destination again.
+  const source = session?.providerInstanceId ?? sent.instanceId;
+  const move = unsentHandoff(thread);
+  const selection = pick ? { ...sent, instanceId: pick.instanceId } : sent;
+  const snapshot = yield* yield* UsageRouting;
+  if (
+    (pick &&
+      (!session?.lastError ||
+        session.lastErrorAt !== pick.lastErrorAt ||
+        sent.model !== pick.model)) ||
+    !ownsSlot(thread, session) ||
+    isAgentOrigin(message) ||
+    message.trigger !== undefined ||
+    (thread.scheduledRun != null &&
+      thread.messages.find((entry) => entry.role === "user")?.id === message.id) ||
+    thread.latestTurn?.providerInitiated ||
+    (move && !move.wentElsewhere) ||
+    // Only a change of account has to wait for work the session still holds.
+    ((pick || source !== selection.instanceId) && busy(thread, session, undefined, plan)) ||
+    !snapshot ||
+    "blocked" in snapshot ||
+    (source !== sent.instanceId &&
+      !sharedHistoryBetween(snapshot.providers, source, sent.instanceId))
+  ) {
+    return yield* new OrchestrationCommandInvariantError({
+      commandType,
+      detail:
+        "Can't retry on that account. Check the failed turn, account limits and any pending work.",
+    });
+  }
+  // The user turned it on for the account the message was sent to, which may never have started.
+  const target = snapshot.providers.find((entry) => entry.instanceId === selection.instanceId);
+  if (target && selection.instanceId !== sent.instanceId && usesPaidFastMode(target, selection)) {
+    return yield* new OrchestrationCommandInvariantError({
+      commandType,
+      detail:
+        "This message used Fast Mode, which spends usage credits. Send it as a new message to use another account.",
+    });
+  }
+  const checked = checkRetryAccount(snapshot, source, selection, thread.runtimeMode);
+  if (checked.kind === "unavailable") {
+    if (checked.reason === "billing") {
+      return yield* new OrchestrationCommandInvariantError({
+        commandType,
+        detail: "This account may bill per use. Choose a subscription account to retry.",
+      });
+    }
+    const stale = checked.reason === "usage_stale" || checked.hasStaleUsage;
+    if (stale && snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
+    return yield* new OrchestrationCommandInvariantError({
+      commandType,
+      detail: stale
+        ? "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account."
+        : "Can't retry on that account. Check the account and its limits.",
+    });
+  }
+  return {
+    modelSelection: selection,
+    // The pick never allowed a recap, so a repeat of it doesn't either.
+    switched: !pick || source !== selection.instanceId,
+    binding: {
+      ...usageBinding(snapshot.providers, source, selection.instanceId),
+      accountPick: "retry",
+    },
+    savesPick: true,
+  };
+});
+
 /** Respect the source of server-created turns. Implement can send without a composer stamp. */
 export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   thread: OrchestrationThread,
@@ -680,7 +838,10 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
     return {
       modelSelection: command.modelSelection,
       switched,
-      binding: usageBinding(providers, source, command.modelSelection.instanceId),
+      binding: {
+        ...usageBinding(providers, source, command.modelSelection.instanceId),
+        ...(!switched && source !== previous ? { accountPick: "return" as const } : {}),
+      },
       ...(fromRecap ? { fromRecap } : {}),
     };
   }
@@ -711,6 +872,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
+  /** The account an automatic move to `selection` left, when a retry finds that move unfinished. */
+  unfinishedFrom?: ProviderInstanceId,
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
@@ -777,7 +940,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const stillLeaving =
     !!thread && leavesUnusedBackup(lists.providers, thread, selection.instanceId);
   // A chat that left a login which is only a backup can also go back to it.
-  const pool = returning ? usagePool(lists, selection.instanceId) : lists.accounts;
+  // A refused Fable move still owes proof of its plan, so it is decided again from where it began.
+  const reached = lists.providers.find((entry) => entry.instanceId === selection.instanceId);
+  const from =
+    unfinishedFrom && reached && isClaudeFable(reached, selection) ? unfinishedFrom : undefined;
+  const pool =
+    returning || from
+      ? usagePool(lists, selection.instanceId, ...(from ? [from] : []))
+      : lists.accounts;
+  // Once the user takes that account out of the pool, the one the chat moved to is their choice.
+  const left = pool.some(({ instanceId }) => instanceId === from) ? from : undefined;
   // An unused backup holds no conversation to come back from, so it needn't be on a list.
   if (
     returning &&
@@ -816,7 +988,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const selected = selectUsageAccount({
     ...snapshot,
     accounts: pool,
-    selection,
+    selection: left ? { ...selection, instanceId: left } : selection,
     runtimeMode: subject.runtimeMode,
     onlyCurrent: manualChoice || !thread || prior === null,
     ...(excluded ? { excluded } : {}),
@@ -899,6 +1071,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;
     }
+    if (selected.hasUnconfirmedFable) {
+      return yield* refuse(
+        "Couldn't confirm a weekly Fable allowance on another account. Check Usage or choose an account or model.",
+      );
+    }
     if (selected.reason === "usage_stale") {
       return yield* refuse(
         "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account.",
@@ -919,6 +1096,20 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     return yield* refuse(
       "No compatible account is available below its limits. Check Usage or choose another account.",
     );
+  }
+  if (thread && left) {
+    const changesSession = bound !== selected.instanceId;
+    if (changesSession && busy(thread, session, start, sourceProposedPlan)) {
+      return yield* refuse(cannotSwitchYet);
+    }
+    return {
+      modelSelection: { ...selection, instanceId: selected.instanceId },
+      switched: changesSession || selected.instanceId !== left,
+      // Naming the account it left has the check before sending ask for that proof again, even
+      // when the move's own session is up. Going back needs none.
+      binding: usageBinding(snapshot.providers, left, selected.instanceId),
+      savesPick: true,
+    };
   }
   const unchangedFor = (instanceId: ProviderInstanceId) => ({
     modelSelection: { ...selection, instanceId },
@@ -993,14 +1184,29 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     }
     return yield* refuse(cannotSwitchYet);
   }
+  // A retry can repeat a direct pick or an automatic move that never finished starting.
+  // Only a direct pick may use a login without proof of included Fable usage.
+  const repeating = commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
+  const stamp = repeating ? steeringMessages(thread).at(-1)?.agentModels?.primary : undefined;
+  const direct = repeating
+    ? thread.modelSelection.instanceId === selection.instanceId &&
+      !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
+    : start?.composer !== undefined &&
+      !start.trigger &&
+      start.modelSelection?.instanceId === selection.instanceId;
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
     switched: true,
-    binding: usageBinding(
-      snapshot.providers,
-      changedBinding ? bound : selection.instanceId,
-      selected.instanceId,
-    ),
+    binding: {
+      ...usageBinding(
+        snapshot.providers,
+        changedBinding ? bound : selection.instanceId,
+        selected.instanceId,
+      ),
+      ...(direct && selected.instanceId === selection.instanceId
+        ? { accountPick: "send" as const }
+        : {}),
+    },
   };
 });
 
