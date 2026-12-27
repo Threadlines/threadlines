@@ -12,7 +12,8 @@ import {
   type AppState,
   type EnvironmentState,
 } from "./store";
-import { deriveLogicalProjectKey } from "./logicalProject";
+import { deriveLogicalProjectKey, type ProjectGroupingMode } from "./logicalProject";
+import { buildSidebarProjectSnapshots } from "./sidebarProjectGrouping";
 import type { Project } from "./types";
 
 // ── Fixture Identifiers ──────────────────────────────────────────────
@@ -164,6 +165,166 @@ describe("environment grouping", () => {
           groupingMode: "repository_path",
         }),
       );
+    });
+  });
+
+  describe("buildSidebarProjectSnapshots names", () => {
+    /** One computer's copy of a repository, or of one folder in it. */
+    function makeCopy(input: {
+      environmentId: EnvironmentId;
+      name: string;
+      repository: string;
+      folder?: string;
+      createdAt?: string;
+      rootPath?: string;
+      /** The link the project was opened through, which git resolves to the root. */
+      linkPath?: string;
+    }): Project {
+      const rootPath = input.rootPath ?? `/${input.environmentId}/${input.repository}`;
+      const openedPath = input.linkPath ?? rootPath;
+      const cwd = input.folder ? `${openedPath}/${input.folder}` : openedPath;
+      return makeProject({
+        id: ProjectId.make(cwd),
+        environmentId: input.environmentId,
+        name: input.name,
+        cwd,
+        repositoryIdentity: {
+          canonicalKey: `git.example.com/${input.repository}`,
+          rootPath,
+          displayName: input.repository,
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `ssh://git.example.com/${input.repository}.git`,
+          },
+        },
+        ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+      });
+    }
+
+    function onBothComputers(copy: { name: string; repository: string; folder?: string }) {
+      return [primaryEnvId, remoteEnvId].map((environmentId) =>
+        makeCopy({ ...copy, environmentId }),
+      );
+    }
+
+    function rowNames(
+      projects: ReadonlyArray<Project>,
+      options?: { primaryEnvironmentId?: EnvironmentId | null; groupingMode?: ProjectGroupingMode },
+    ): string[] {
+      return buildSidebarProjectSnapshots({
+        projects,
+        settings: {
+          sidebarProjectGroupingMode: options?.groupingMode ?? "repository_path",
+          sidebarProjectGroupingOverrides: {},
+        },
+        primaryEnvironmentId:
+          options?.primaryEnvironmentId === undefined ? primaryEnvId : options.primaryEnvironmentId,
+        resolveEnvironmentLabel: () => null,
+      }).map((row) => row.displayName);
+    }
+
+    it("goes by the name of this computer's copy, linked or not", () => {
+      const here = makeCopy({
+        environmentId: primaryEnvId,
+        name: "Recipe Box",
+        repository: "projects/recipe-box",
+        createdAt: "2026-02-01T00:00:00.000Z",
+      });
+      const linked = makeCopy({
+        environmentId: remoteEnvId,
+        name: "Recipes",
+        repository: "projects/recipe-box",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+
+      expect(rowNames([here])).toEqual(["Recipe Box"]);
+      expect(rowNames([linked, here])).toEqual(["Recipe Box"]);
+      expect(rowNames([linked, here], { primaryEnvironmentId: remoteEnvId })).toEqual(["Recipes"]);
+    });
+
+    it("goes by the copy added first when this device has none, whichever computer connects first", () => {
+      const first = makeCopy({
+        environmentId: remoteEnvId,
+        name: "Recipe Box",
+        repository: "projects/recipe-box",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      const second = makeCopy({
+        environmentId: primaryEnvId,
+        name: "Recipes",
+        repository: "projects/recipe-box",
+        createdAt: "2026-02-01T00:00:00.000Z",
+      });
+
+      expect(rowNames([first, second], { primaryEnvironmentId: null })).toEqual(["Recipe Box"]);
+      expect(rowNames([second, first], { primaryEnvironmentId: null })).toEqual(["Recipe Box"]);
+    });
+
+    it("adds the repository only where projects of different repositories share a name", () => {
+      const projects = [
+        ...onBothComputers({ name: "app", repository: "acme/app" }),
+        makeCopy({ environmentId: primaryEnvId, name: "App", repository: "you/app" }),
+        makeProject({ id: localOnlyProjectId, environmentId: primaryEnvId, name: "app" }),
+        ...onBothComputers({ name: "docs", repository: "acme/docs" }),
+      ];
+
+      expect(rowNames(projects)).toEqual(["app (acme/app)", "App (you/app)", "app", "docs"]);
+      // Each computer's General Chats, one of them inside a repository of the home folder.
+      const generalChats = [
+        makeCopy({
+          environmentId: primaryEnvId,
+          name: "General Chats",
+          repository: "you/dotfiles",
+        }),
+        makeProject({
+          id: GENERAL_CHATS_PROJECT_ID,
+          environmentId: remoteEnvId,
+          name: "General Chats",
+        }),
+      ].map((project): Project => ({ ...project, kind: "general-chat" }));
+      expect(rowNames(generalChats)).toEqual(["General Chats", "General Chats"]);
+      // The same repository in two rows: its path would not tell them apart.
+      expect(
+        rowNames(onBothComputers({ name: "app", repository: "acme/app" }), {
+          groupingMode: "separate",
+        }),
+      ).toEqual(["app", "app"]);
+    });
+
+    it("names a row that mixes folders of a repository after the repository", () => {
+      const web = onBothComputers({ name: "web", repository: "acme/app", folder: "apps/web" });
+      const server = onBothComputers({
+        name: "server",
+        repository: "acme/app",
+        folder: "apps/server",
+      });
+
+      expect(rowNames([...web, ...server])).toEqual(["web", "server"]);
+      expect(rowNames([...web, ...server], { groupingMode: "repository" })).toEqual(["acme/app"]);
+      // A folder opened through a link joins the root's row, since it can't be placed.
+      const linked = [
+        makeCopy({ environmentId: primaryEnvId, name: "app", repository: "acme/app" }),
+        makeCopy({
+          environmentId: primaryEnvId,
+          name: "web",
+          repository: "acme/app",
+          folder: "apps/web",
+          linkPath: "/link/app",
+        }),
+      ];
+      expect(rowNames(linked)).toEqual(["acme/app"]);
+    });
+
+    it("takes a folder on Windows and Linux for one project whatever its capitals", () => {
+      const copies = [
+        { environmentId: primaryEnvId, rootPath: "C:\\Code\\app" },
+        { environmentId: remoteEnvId, rootPath: "/code/app" },
+      ].map((place) =>
+        makeCopy({ ...place, name: "Web", repository: "acme/app", folder: "apps/Web" }),
+      );
+
+      expect(rowNames(copies, { groupingMode: "repository" })).toEqual(["Web"]);
     });
   });
 
