@@ -34,6 +34,8 @@ import {
   buildUsageBarChart,
   buildUsageModelRows,
   buildUsageProjectRows,
+  formatEmptyRange,
+  formatReadSince,
   formatUsageComparison,
   formatUsageCost,
   formatUsageShare,
@@ -266,12 +268,13 @@ function WindowPanels({
     [projects, view],
   );
   const { breakdown } = view;
+  const readSince = formatReadSince(view);
 
   return (
     <>
       <UsagePanel
         title={windowTitle}
-        aside={formatUsageComparison(view, "tokens")}
+        aside={readSince ?? formatUsageComparison(view, "tokens")}
         onOpen={() => onOpenTab("activity")}
       >
         <p className="text-[28px] leading-tight font-semibold tracking-tight">
@@ -292,18 +295,28 @@ function WindowPanels({
           <UsageMiniChart chart={chart} />
         </div>
       </UsagePanel>
-      <UsagePanel title="Models" aside={windowTitle} onOpen={() => onOpenTab("models")}>
+      <UsagePanel
+        title="Models"
+        aside={readSince ?? windowTitle}
+        onOpen={() => onOpenTab("models")}
+      >
         <PanelRows
-          empty="No models used in this time range."
+          empty={`No models used ${formatEmptyRange(view)}.`}
           rows={models.slice(0, PANEL_ROWS).map((row) => {
             const ProviderIcon = USAGE_PROVIDER_ICONS[row.provider];
             return { ...row, icon: <ProviderIcon aria-hidden className="size-3.5 shrink-0" /> };
           })}
         />
       </UsagePanel>
-      <UsagePanel title="Projects" aside={windowTitle} onOpen={() => onOpenTab("projects")}>
+      <UsagePanel
+        title="Projects"
+        aside={readSince ?? windowTitle}
+        onOpen={() => onOpenTab("projects")}
+      >
         <PanelRows
-          empty={projects ? "No project usage in this time range." : USAGE_PROJECTS_UNAVAILABLE}
+          empty={
+            projects ? `No project usage ${formatEmptyRange(view)}.` : USAGE_PROJECTS_UNAVAILABLE
+          }
           rows={projectRows.slice(0, PANEL_ROWS).map((row) => ({
             ...row,
             // The model colors above belong to the chart; the same ones here

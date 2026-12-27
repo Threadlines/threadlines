@@ -20,25 +20,42 @@ import type {
   UsageSummary,
 } from "@threadlines/contracts";
 
+import { usageDayFormatter } from "./usageFormat.ts";
+
 /**
  * Narrows a scanned summary to a shorter day range.
  *
  * The page scans once for the longest window it offers and derives the 7- and
  * 30-day views from that result, so switching windows is arithmetic rather than
  * another disk walk. Sources, pricing and freshness describe the scan itself and
- * pass through untouched: they do not become less true for a shorter window.
+ * pass through untouched: they do not become less true for a shorter window. An
+ * hour goes with the day it starts on.
  */
 export function filterSummaryWindow(
   summary: UsageSummary,
   sinceDay: UsageDay,
   untilDay: UsageDay,
 ): UsageSummary {
+  // `YYYY-MM-DD` days with fixed width compare correctly as strings.
+  const isInWindow = (day: string) => day >= sinceDay && day <= untilDay;
+  const hasDay = (bucket: { readonly day: string }) => isInWindow(bucket.day);
+  const dayOf = usageDayFormatter(summary.timeZone);
+  const hasHour = (bucket: { readonly hourStartMs: number }) =>
+    isInWindow(dayOf(bucket.hourStartMs));
   return {
     ...summary,
-    sinceDay,
+    // Narrowing can't add days the summary never had.
+    sinceDay: summary.sinceDay > sinceDay ? summary.sinceDay : sinceDay,
     untilDay,
-    // `YYYY-MM-DD` days with fixed width compare correctly as strings.
-    buckets: summary.buckets.filter((bucket) => bucket.day >= sinceDay && bucket.day <= untilDay),
+    buckets: summary.buckets.filter(hasDay),
+    ...(summary.hourlyBuckets && { hourlyBuckets: summary.hourlyBuckets.filter(hasHour) }),
+    ...(summary.projects && {
+      projects: {
+        ...summary.projects,
+        buckets: summary.projects.buckets.filter(hasDay),
+        hourlyBuckets: summary.projects.hourlyBuckets.filter(hasHour),
+      },
+    }),
   };
 }
 
@@ -163,8 +180,9 @@ function fingerprintKey(fingerprint: UsageSourceFingerprint): string {
  * Several environments on one machine (worktree servers, for instance) resolve
  * the same provider home and would otherwise double count every token. The
  * first environment in a stable order claims a fingerprint; the rest have that
- * provider's buckets dropped. Environments are sorted by id so the winner does
- * not change between renders.
+ * provider's buckets dropped. The one that read the most days goes first, so a
+ * read that was cut short never hides the days another has. Then they are
+ * sorted by id so the winner does not change between renders.
  */
 function claimSources(environments: readonly EnvironmentUsage[]): {
   readonly ownerByFingerprint: ReadonlyMap<string, EnvironmentId>;
@@ -173,7 +191,11 @@ function claimSources(environments: readonly EnvironmentUsage[]): {
   const ownerByFingerprint = new Map<string, EnvironmentId>();
   const duplicates: string[] = [];
 
-  const ordered = [...environments].sort((a, b) => a.environmentId.localeCompare(b.environmentId));
+  const ordered = [...environments].sort(
+    (a, b) =>
+      a.summary.sinceDay.localeCompare(b.summary.sinceDay) ||
+      a.environmentId.localeCompare(b.environmentId),
+  );
 
   for (const environment of ordered) {
     for (const source of environment.summary.sources) {

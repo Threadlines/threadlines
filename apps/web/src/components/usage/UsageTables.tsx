@@ -21,6 +21,7 @@ import {
 import {
   buildUsageModelRows,
   buildUsageProjectRows,
+  formatEmptyRange,
   formatUsageCost,
   formatUsageMetric,
   formatUsageShare,
@@ -206,7 +207,8 @@ export function UsageModels({
     () => buildUsageModelRows({ view, metric, modelSlots }),
     [metric, modelSlots, view],
   );
-  if (rows.length === 0) return <UsageTabEmpty>No models used in this time range.</UsageTabEmpty>;
+  if (rows.length === 0)
+    return <UsageTabEmpty>No models used {formatEmptyRange(view)}.</UsageTabEmpty>;
   return (
     <section>
       <UsageMetricPicker metric={metric} onMetricChange={onMetricChange} />
@@ -293,7 +295,7 @@ export function UsageProjectsTab({
   return (
     <section>
       {rows.length === 0 ? (
-        <UsageTabEmpty>No project usage in this time range.</UsageTabEmpty>
+        <UsageTabEmpty>No project usage {formatEmptyRange(view)}.</UsageTabEmpty>
       ) : (
         <>
           <UsageMetricPicker metric={metric} onMetricChange={onMetricChange} />

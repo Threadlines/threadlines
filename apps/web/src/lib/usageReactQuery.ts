@@ -41,7 +41,8 @@ export interface UsageEnvironmentTarget {
  *
  * A machine that could not be reached keeps its row with `summary: null` rather
  * than disappearing: a total that quietly omits a computer is worse than one
- * that says which computer is missing.
+ * that says which computer is missing. One that went away while its older days
+ * were being read has both a summary, of the days it got to, and an error.
  */
 export interface UsageEnvironmentReport {
   readonly environmentId: EnvironmentId;
@@ -52,6 +53,15 @@ export interface UsageEnvironmentReport {
 
 export interface UsageAcrossEnvironments {
   readonly window: UsageSummaryInput;
+  /** Whether older days are still being read, and will replace this when they are. */
+  readonly isReading: boolean;
+  /**
+   * The first day with figures. Later than the window's own while older days
+   * are being read, or when no computer could read them.
+   */
+  readonly readSinceDay: UsageDay;
+  /** The first day every reporting computer has read, so days can be compared from here on. */
+  readonly comparableSinceDay: UsageDay;
   /**
    * When the answers arrived, by this client's clock. The last-24-hours view
    * ends on this hour, so a page left open shows the hours it has data for
@@ -73,39 +83,106 @@ function normalizeTargets(
   return [...targets].sort((left, right) => left.environmentId.localeCompare(right.environmentId));
 }
 
+/** Asks one environment. A failure is part of the report, never thrown. */
+async function readUsageReport(
+  { environmentId, label }: UsageEnvironmentTarget,
+  window: UsageSummaryInput,
+): Promise<UsageEnvironmentReport> {
+  try {
+    const api = readEnvironmentApi(environmentId);
+    if (!api?.usage) {
+      throw new Error(`Environment ${environmentId} is unavailable.`);
+    }
+    // Names every provider this build can show, so a newer server leaves
+    // out the ones it would fail to decode.
+    const summary = await api.usage.summary({ ...window, providers: UsageProviderKind.literals });
+    return { environmentId, label, summary, error: null };
+  } catch (reason) {
+    return { environmentId, label, summary: null, error: describeUsageReadFailure(reason) };
+  }
+}
+
 async function readUsageAcrossEnvironments(
   targets: ReadonlyArray<UsageEnvironmentTarget>,
   window: UsageSummaryInput,
 ): Promise<UsageAcrossEnvironments> {
-  const reads = await Promise.allSettled(
-    targets.map(async (target) => {
-      const api = readEnvironmentApi(target.environmentId);
-      if (!api?.usage) {
-        throw new Error(`Environment ${target.environmentId} is unavailable.`);
-      }
-      // Names every provider this build can show, so a newer server leaves
-      // out the ones it would fail to decode.
-      return api.usage.summary({ ...window, providers: UsageProviderKind.literals });
-    }),
-  );
+  const reports = await Promise.all(targets.map((target) => readUsageReport(target, window)));
+  return combineUsageReports(window, reports);
+}
 
-  const environments: UsageEnvironmentReport[] = targets.map((target, index) => {
-    const read = reads[index];
-    if (read?.status === "fulfilled") {
-      return {
-        environmentId: target.environmentId,
-        label: target.label,
-        summary: read.value,
-        error: null,
-      };
-    }
-    return {
-      environmentId: target.environmentId,
-      label: target.label,
-      summary: null,
-      error: read?.status === "rejected" ? describeUsageReadFailure(read.reason) : "Unavailable",
-    };
-  });
+/** A few busy days' worth. Most computers answer in full within it once they have read before. */
+const FIRST_READ_BUDGET_MS = 2_000;
+/** Well under what a request may take, with room for a file that takes long itself. */
+const MAX_READ_BUDGET_MS = 30_000;
+
+/**
+ * Reads the window from its newest days back, and hands over what there is
+ * each time more days are in: the first read of a computer's transcripts can
+ * take tens of seconds.
+ *
+ * Every round reads for twice as long as the one before: each has to add
+ * everything up again, which would otherwise come to most of the wait.
+ */
+async function readUsageNewestFirst(
+  targets: ReadonlyArray<UsageEnvironmentTarget>,
+  window: UsageSummaryInput,
+  onMoreDays: (usage: UsageAcrossEnvironments) => void,
+): Promise<UsageAcrossEnvironments> {
+  let readBudgetMs = FIRST_READ_BUDGET_MS;
+  let reports = await Promise.all(
+    targets.map((target) => readUsageReport(target, { ...window, readBudgetMs })),
+  );
+  while (reports.some((report) => isStillReading(report, window))) {
+    onMoreDays(combineUsageReports(window, reports));
+    readBudgetMs = Math.min(readBudgetMs * 2, MAX_READ_BUDGET_MS);
+    const round = { ...window, readBudgetMs };
+    reports = await Promise.all(
+      reports.map(async (report) => {
+        if (!isStillReading(report, window)) return report;
+        const next = await readUsageReport(report, round);
+        return next.summary === null ? { ...report, error: next.error } : next;
+      }),
+    );
+  }
+  return combineUsageReports(window, reports);
+}
+
+/** The merge leaves out a server on another contract, so its days don't matter either. */
+function isCounted({ summary }: UsageEnvironmentReport): boolean {
+  return summary?.contractVersion === USAGE_CONTRACT_VERSION;
+}
+
+/** Whether asking this computer again gets more of the window. */
+function isStillReading(report: UsageEnvironmentReport, window: UsageSummaryInput): boolean {
+  const { error, summary } = report;
+  return (
+    isCounted(report) && error === null && summary !== null && summary.sinceDay > window.sinceDay
+  );
+}
+
+/** The first day each of these computers has read, earliest first. */
+function firstDaysRead(reports: readonly UsageEnvironmentReport[]): readonly UsageDay[] {
+  return reports.flatMap(({ summary }) => (summary ? [summary.sinceDay] : [])).toSorted();
+}
+
+function combineUsageReports(
+  window: UsageSummaryInput,
+  reports: readonly UsageEnvironmentReport[],
+): UsageAcrossEnvironments {
+  const counted = firstDaysRead(reports.filter(isCounted));
+  const comparableSinceDay = counted.at(-1) ?? window.sinceDay;
+  // While more is coming, a day counts once every computer still reading has
+  // it: one that showed some of them would look like a quieter day than it was.
+  const stillReading = firstDaysRead(reports.filter((report) => isStillReading(report, window)));
+  const isReading = stillReading.length > 0;
+  const readSinceDay = stillReading.at(-1) ?? counted[0] ?? window.sinceDay;
+  const environments = reports.map((report) =>
+    // Also when it starts on that very day: in a zone offset by half an hour, its
+    // first hour starts the day before, and that hour isn't all there.
+    report.summary && readSinceDay > window.sinceDay
+      ? { ...report, summary: filterSummaryWindow(report.summary, readSinceDay, window.untilDay) }
+      : report,
+  );
 
   const contributions: EnvironmentUsage[] = environments.flatMap((environment) =>
     environment.summary
@@ -121,6 +198,9 @@ async function readUsageAcrossEnvironments(
 
   return {
     window,
+    isReading,
+    readSinceDay,
+    comparableSinceDay,
     readAtMs: Date.now(),
     merged: mergeUsage(contributions, USAGE_CONTRACT_VERSION),
     environments,
@@ -141,6 +221,9 @@ function describeUsageReadFailure(reason: unknown): string {
  * Always the longest window the page offers, whatever the selector says. A scan
  * is disk work measured in seconds, and every shorter selection is a subset of
  * this one, so the 7- and 30-day views are derived rather than fetched.
+ *
+ * With nothing to show yet, the newest days arrive first and the rest replace
+ * them as they are read. Once there are numbers, a refresh replaces them whole.
  */
 export function usageSummaryQueryOptions(input: {
   readonly targets: ReadonlyArray<UsageEnvironmentTarget>;
@@ -155,11 +238,22 @@ export function usageSummaryQueryOptions(input: {
     ] as const,
     // The window is built inside the fetch rather than in the key so a session
     // left open past midnight rolls onto the new day at the next refetch.
-    queryFn: () =>
-      readUsageAcrossEnvironments(targets, {
-        ...makeUsageWindow(USAGE_MAX_WINDOW_DAYS),
-        includeProjects: true,
-      }),
+    queryFn: ({ client, queryKey }) => {
+      const window = { ...makeUsageWindow(USAGE_MAX_WINDOW_DAYS), includeProjects: true };
+      // Another set of computers counts: its numbers stay up while this one is read.
+      const isShown = client
+        .getQueriesData<UsageAcrossEnvironments>({ queryKey: queryKey.slice(0, 3) })
+        .some(([, usage]) => usage?.environments.some(({ summary }) => summary !== null));
+      if (isShown) return readUsageAcrossEnvironments(targets, window);
+      return readUsageNewestFirst(targets, window, (usage) => {
+        // A read that was called off must not leave a page that waits for more.
+        if (client.isFetching({ queryKey, exact: true }) === 0) return;
+        // Undefined leaves what is there alone: it never replaces complete numbers.
+        client.setQueryData<UsageAcrossEnvironments>(queryKey, (shown) =>
+          shown === undefined || shown.isReading ? usage : undefined,
+        );
+      });
+    },
     enabled: targets.length > 0,
     staleTime: USAGE_STALE_TIME_MS,
     gcTime: USAGE_GC_TIME_MS,

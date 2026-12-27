@@ -314,6 +314,14 @@ export const UsageSummaryInput = Schema.Struct({
   providers: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   /** Ask for the split by project too. Only the Usage page needs it. */
   includeProjects: Schema.optional(Schema.Boolean),
+  /**
+   * How long to read new transcripts for before answering. The newest are read
+   * first, and the answer holds the days that are complete by then: its own
+   * `sinceDay` is the first of them, and the last day is always one. What was
+   * read is kept, so asking again gets further back. Absent, and on servers
+   * that predate it, the answer waits for the whole window.
+   */
+  readBudgetMs: Schema.optional(NonNegativeInt),
 });
 export type UsageSummaryInput = typeof UsageSummaryInput.Type;
 

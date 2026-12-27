@@ -17,6 +17,7 @@ import { readLocalApi } from "~/localApi";
 import { useServerProviders } from "~/rpc/serverState";
 import { glassPage } from "~/theme/glassPage";
 
+import { AnimatedHeight } from "../AnimatedHeight";
 import { PageTitlebar } from "../PageTitlebar";
 import { useProviderRateLimitResetCredit } from "../ProviderRateLimitResetCredit";
 import { Button } from "../ui/button";
@@ -40,6 +41,7 @@ import {
   formatHourlyMissingNote,
   formatNotCountedNote,
   formatProjectsMissingNote,
+  formatStillReadingNote,
   formatUnpricedNote,
   formatUsagePageWindow,
   USAGE_COST_FOOTNOTE,
@@ -62,13 +64,19 @@ const TABS_WITH_COST: ReadonlySet<UsageTab> = new Set(["activity", "models", "pr
 /** The selected window of a scan. Day windows narrow it; the 24h one reads the scan's own hours. */
 function buildWindowView(scan: UsageAcrossEnvironments, window: UsagePageWindow): UsageWindowView {
   if (window === "24h") {
-    return buildHourWindowView({ hourly: scan.merged.hourly, anchorMs: scan.readAtMs });
+    return buildHourWindowView({
+      hourly: scan.merged.hourly,
+      anchorMs: scan.readAtMs,
+      reach: scan,
+      timeZone: scan.window.timeZone,
+    });
   }
   const narrowed = deriveUsageWindow(scan, window);
   return buildDayWindowView({
     merged: narrowed.merged,
     scanDaily: scan.merged.daily,
     scanSinceDay: scan.window.sinceDay,
+    reach: scan,
     sinceDay: narrowed.window.sinceDay,
     untilDay: narrowed.window.untilDay,
   });
@@ -82,7 +90,7 @@ function buildWindowView(scan: UsageAcrossEnvironments, window: UsagePageWindow)
  *
  * One scan covers the longest window on offer and the selector narrows it here,
  * so switching between 24 hours and 7, 30 or 90 days is a recompute rather
- * than a wait.
+ * than a wait. The first scan of all shows its newest days while it reads on.
  */
 export function UsageView({
   onTabChange,
@@ -190,6 +198,8 @@ export function UsageView({
     (projects?.merged.missingEnvironments ?? []).map((id) => computerLabels.get(id) ?? id),
   );
   const notCountedNote = tab === "computers" ? null : formatNotCountedNote(computers);
+  const stillReadingNote =
+    tab !== "limits" && scan && view ? formatStillReadingNote(view, scan) : null;
 
   const controls = (
     <div className="ms-auto flex shrink-0 items-center gap-1.5">
@@ -372,6 +382,16 @@ export function UsageView({
             aria-labelledby={activeTabId}
             className="flex flex-1 flex-col pt-5"
           >
+            {/* It leaves by itself, so what is below glides up instead of jumping. */}
+            <AnimatedHeight>
+              <div role="status">
+                {stillReadingNote ? (
+                  <UsageNote className="pb-4" testId="usage-still-reading">
+                    {stillReadingNote}
+                  </UsageNote>
+                ) : null}
+              </div>
+            </AnimatedHeight>
             {tab !== "limits" && (notCountedNote || hourlyMissingNote) ? (
               <div className="mb-4 flex flex-col gap-1">
                 {notCountedNote ? (

@@ -11,6 +11,7 @@ import {
   formatPercent,
   formatTokensCompact,
   formatUsd,
+  usageDayFormatter,
   windowStartDay,
 } from "@threadlines/shared/usageFormat";
 import {
@@ -28,7 +29,7 @@ import {
   type UsageTally,
 } from "@threadlines/shared/usageMerge";
 
-import type { UsageEnvironmentReport } from "~/lib/usageReactQuery";
+import type { UsageAcrossEnvironments, UsageEnvironmentReport } from "~/lib/usageReactQuery";
 
 /** Product names, as the providers write them. */
 export const USAGE_PROVIDER_LABELS: Record<UsageProviderKind, string> = {
@@ -273,6 +274,8 @@ export interface UsagePeriod {
   readonly tickLabel: string;
   /** Today, or this hour: still filling up. */
   readonly isCurrent: boolean;
+  /** From before the days that are read, so its usage isn't known rather than none. */
+  readonly isUnread: boolean;
   readonly totals: PeriodTotals | null;
 }
 
@@ -286,6 +289,8 @@ export interface UsageWindowView {
   /** Oldest first, one per calendar day or hour, idle ones included. */
   readonly periods: readonly UsagePeriod[];
   readonly breakdown: UsageBreakdown;
+  /** The first day the figures cover, when the window starts before it; else null. */
+  readonly readSinceDay: string | null;
   readonly rangeLabel: string;
   readonly previous:
     | { readonly totals: UsageTally; readonly rangeLabel: string }
@@ -296,6 +301,11 @@ export interface UsageWindowView {
   readonly unpricedShare: number | null;
 }
 
+/** How far back a scan got, which is less than its window while older days are being read. */
+type UsageScanReach = Pick<UsageAcrossEnvironments, "comparableSinceDay" | "readSinceDay">;
+
+const OLDER_DAYS_UNREAD = "Older days haven't been read";
+
 /** A day window, narrowed from the scan by {@link deriveUsageWindow}. */
 export function buildDayWindowView(input: {
   /** The window's merge. */
@@ -303,6 +313,7 @@ export function buildDayWindowView(input: {
   /** The whole scan's days, which reach back before the window. */
   readonly scanDaily: readonly DailyTotals[];
   readonly scanSinceDay: string;
+  readonly reach: UsageScanReach;
   readonly sinceDay: string;
   readonly untilDay: string;
 }): UsageWindowView {
@@ -321,21 +332,25 @@ export function buildDayWindowView(input: {
       label: formatDayWithWeekday(day),
       tickLabel: formatDayShort(day),
       isCurrent: day === input.untilDay,
+      isUnread: day < input.reach.readSinceDay,
       totals: byDay.get(day) ?? null,
     })),
     breakdown: input.merged,
+    readSinceDay: input.sinceDay < input.reach.readSinceDay ? input.reach.readSinceDay : null,
     rangeLabel: formatUsageDateRange(input.sinceDay, input.untilDay),
     // The scan reaches back USAGE_MAX_WINDOW_DAYS, so the longest window has
     // nothing to compare against and says so rather than using a partial one.
     previous:
       previousSince < input.scanSinceDay
         ? { unavailable: `Activity scans go back ${USAGE_MAX_WINDOW_DAYS} days` }
-        : previous.records === 0
-          ? { unavailable: `No activity in the ${days.length} days before` }
-          : {
-              totals: previous,
-              rangeLabel: formatUsageDateRange(previousSince, previousUntil),
-            },
+        : previousSince < input.reach.comparableSinceDay
+          ? { unavailable: OLDER_DAYS_UNREAD }
+          : previous.records === 0
+            ? { unavailable: `No activity in the ${days.length} days before` }
+            : {
+                totals: previous,
+                rangeLabel: formatUsageDateRange(previousSince, previousUntil),
+              },
     cacheSavingsUsd: input.merged.costQuality.cacheSavingsUsd,
     unpricedShare: input.merged.costQuality.unpricedShare,
   };
@@ -370,9 +385,14 @@ export function buildHourWindowView(input: {
   readonly hourly: readonly HourlyTotals[];
   /** When the scan was read. The window ends on that hour, not on "now". */
   readonly anchorMs: number;
+  readonly reach: UsageScanReach;
+  /** The zone the scan's days are in. */
+  readonly timeZone: string;
 }): UsageWindowView {
   const lastHour = hourStartOf(input.anchorMs);
   const firstHour = lastHour - (USAGE_WINDOW_HOURS - 1) * HOUR_MS;
+  const previousFirstHour = firstHour - USAGE_WINDOW_HOURS * HOUR_MS;
+  const dayOf = usageDayFormatter(input.timeZone);
   const byHour = new Map(input.hourly.map((entry) => [entry.hourStartMs, entry]));
   const hours = Array.from({ length: USAGE_WINDOW_HOURS }, (_unused, index) => {
     return firstHour + index * HOUR_MS;
@@ -383,9 +403,7 @@ export function buildHourWindowView(input: {
   });
   const previous = sumUsagePeriods(
     input.hourly.filter(
-      (entry) =>
-        entry.hourStartMs < firstHour &&
-        entry.hourStartMs >= firstHour - USAGE_WINDOW_HOURS * HOUR_MS,
+      (entry) => entry.hourStartMs < firstHour && entry.hourStartMs >= previousFirstHour,
     ),
   );
 
@@ -396,17 +414,43 @@ export function buildHourWindowView(input: {
       label: formatHourLabel(hour),
       tickLabel: formatHourTick(hour),
       isCurrent: hour === lastHour,
+      isUnread: dayOf(hour) < input.reach.readSinceDay,
       totals: byHour.get(hour) ?? null,
     })),
     breakdown: sumUsagePeriods(inWindow),
+    readSinceDay: dayOf(firstHour) < input.reach.readSinceDay ? input.reach.readSinceDay : null,
     rangeLabel: `${formatHourRangeStart(firstHour)} to now`,
     previous:
-      previous.records === 0
-        ? { unavailable: `No activity in the ${USAGE_WINDOW_HOURS} hours before` }
-        : { totals: previous, rangeLabel: `the ${USAGE_WINDOW_HOURS} hours before` },
+      dayOf(previousFirstHour) < input.reach.comparableSinceDay
+        ? { unavailable: OLDER_DAYS_UNREAD }
+        : previous.records === 0
+          ? { unavailable: `No activity in the ${USAGE_WINDOW_HOURS} hours before` }
+          : { totals: previous, rangeLabel: `the ${USAGE_WINDOW_HOURS} hours before` },
     cacheSavingsUsd: null,
     unpricedShare: null,
   };
+}
+
+/** "Since Dec 21" for a window whose first days aren't read, or null when they all are. */
+export function formatReadSince(view: UsageWindowView): string | null {
+  return view.readSinceDay === null ? null : `Since ${formatDayShort(view.readSinceDay)}`;
+}
+
+/** The end of "No models used …", which can only speak for the days that are read. */
+export function formatEmptyRange(view: UsageWindowView): string {
+  return view.readSinceDay === null
+    ? "in this time range"
+    : `since ${formatDayShort(view.readSinceDay)}`;
+}
+
+/** Says what the figures leave out while older days of the window are still being read. */
+export function formatStillReadingNote(
+  view: UsageWindowView,
+  { isReading }: Pick<UsageAcrossEnvironments, "isReading">,
+): string | null {
+  return isReading && view.readSinceDay !== null
+    ? `Still reading the days before ${formatDayShort(view.readSinceDay)}.`
+    : null;
 }
 
 /**
@@ -525,6 +569,7 @@ export interface UsageChartColumn {
   readonly label: string;
   /** For the list under the chart: "Today" or "This hour" when current. */
   readonly listLabel: string;
+  readonly isUnread: boolean;
   readonly value: number;
   /** Bar height as a share of the plot. */
   readonly heightPercent: number;
@@ -694,6 +739,7 @@ export function buildUsageBarChart(input: {
         key: period.key,
         label: period.isCurrent ? `${period.label}, ${words.currentSoFar}` : period.label,
         listLabel: period.isCurrent ? words.current : period.label,
+        isUnread: period.isUnread,
         value: total,
         heightPercent: axisMax === 0 ? 0 : (total / axisMax) * 100,
         segments: active.map(({ spec, value }) => ({
@@ -717,7 +763,7 @@ export function buildUsageBarChart(input: {
             : null,
       };
     }),
-    isEmpty: activeTotals.length === 0,
+    isEmpty: activeTotals.length === 0 && view.readSinceDay === null,
   };
 }
 
@@ -853,7 +899,9 @@ export function buildUsageStats(view: UsageWindowView, metric: UsageMetric): rea
     {
       label: averageLabel,
       value: formatUsageMetric(active.length === 0 ? 0 : total / active.length, metric),
-      context: `${active.length} of ${view.periods.length} ${words.plural} active`,
+      context: `${active.length} of ${
+        view.periods.filter((period) => !period.isUnread).length
+      } ${words.plural} active`,
     },
     {
       label: busiestLabel,
@@ -888,8 +936,14 @@ export function buildUsageStats(view: UsageWindowView, metric: UsageMetric): rea
 /* Models and projects                                                        */
 /* -------------------------------------------------------------------------- */
 
-/** Up to 30 bars across the window, keyed by the first period each covers, 0 to 1 high. */
-export type UsageTrend = readonly { readonly key: string; readonly height: number }[];
+/** Up to 30 bars across the window, keyed by the first period each covers. */
+export type UsageTrend = readonly {
+  readonly key: string;
+  /** 0 to 1. */
+  readonly height: number;
+  /** Covers a period that isn't read, so its height isn't known. */
+  readonly isUnread: boolean;
+}[];
 
 const TREND_MAX_BINS = 30;
 
@@ -903,11 +957,16 @@ function buildTrend(
     const covered = periods.slice(Math.floor(bin * perBin), Math.floor((bin + 1) * perBin));
     return {
       key: covered[0]?.key ?? String(bin),
+      isUnread: covered.some((period) => period.isUnread),
       value: covered.reduce((sum, period) => sum + value(period), 0),
     };
   });
   const peak = Math.max(0, ...bins.map((bin) => bin.value));
-  return bins.map((bin) => ({ key: bin.key, height: peak === 0 ? 0 : bin.value / peak }));
+  return bins.map(({ key, isUnread, value: total }) => ({
+    key,
+    isUnread,
+    height: peak === 0 ? 0 : total / peak,
+  }));
 }
 
 /** What a row says in the chosen measure, whatever the row is about. */
@@ -1012,6 +1071,8 @@ export interface UsageComputerRow {
   readonly environmentId: string;
   readonly label: string;
   readonly state: UsageComputerState;
+  /** The first day it counts from, when its older days couldn't be read; else null. */
+  readonly countedSinceDay: string | null;
   readonly detail: string | null;
   readonly sources: readonly UsageSource[];
   /** When the oldest of its folders was read. */
@@ -1040,6 +1101,8 @@ export function buildUsageComputerRows(input: {
   return input.environments
     .map(({ environmentId, error, label, summary }) => {
       const isStale = stale.has(environmentId);
+      const countedSinceDay =
+        summary !== null && error !== null && !isStale ? summary.sinceDay : null;
       const value = usageMetricValue(tallies.get(environmentId), input.metric);
       return {
         environmentId,
@@ -1050,12 +1113,15 @@ export function buildUsageComputerRows(input: {
             : isStale
               ? ("stale" as const)
               : ("reporting" as const),
+        countedSinceDay,
         detail:
           summary === null
             ? error
             : isStale
               ? "Threadlines on this computer uses an older format, so its usage isn't counted here."
-              : null,
+              : countedSinceDay !== null
+                ? `Couldn't read its usage from before ${formatDayShort(countedSinceDay)}. ${error}`
+                : null,
         sources: summary?.sources ?? [],
         // ISO instants with the same precision sort lexicographically.
         checkedAt: summary?.sources.map((source) => source.lastScannedAt).toSorted()[0] ?? null,
@@ -1075,10 +1141,19 @@ export const USAGE_COMPUTER_STATE_LABELS: Record<UsageComputerState, string> = {
 /** One line naming the computers the totals leave out, or null when they are complete. */
 export function formatNotCountedNote(computers: readonly UsageComputerRow[]): string | null {
   const missing = computers.filter((computer) => computer.state !== "reporting");
-  if (missing.length === 0) return null;
-  return `${formatNames(missing.map((computer) => computer.label))} ${
-    missing.length === 1 ? "isn't" : "aren't"
-  } counted in these totals.`;
+  const sentences = computers.flatMap(({ countedSinceDay, label }) =>
+    countedSinceDay === null
+      ? []
+      : [`${label} is only counted from ${formatDayShort(countedSinceDay)}.`],
+  );
+  if (missing.length > 0) {
+    sentences.unshift(
+      `${formatNames(missing.map((computer) => computer.label))} ${
+        missing.length === 1 ? "isn't" : "aren't"
+      } counted in these totals.`,
+    );
+  }
+  return sentences.length === 0 ? null : sentences.join(" ");
 }
 
 /** "Studio", "Studio and Laptop", "Studio, Laptop and Desktop". */

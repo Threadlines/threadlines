@@ -135,15 +135,20 @@ export function makeTodayUsageWindow(now = new Date()): UsageSummaryInput {
   return buildUsageWindow(1, now);
 }
 
-function buildUsageWindow(windowDays: number, now: Date): UsageSummaryInput {
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+/** Names the calendar day an instant falls on in `timeZone`, as `YYYY-MM-DD`. */
+export function usageDayFormatter(timeZone: string): (instant: number | Date) => string {
   const format = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   });
-  const untilDay = format.format(now);
+  return (instant) => format.format(instant);
+}
+
+function buildUsageWindow(windowDays: number, now: Date): UsageSummaryInput {
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const untilDay = usageDayFormatter(timeZone)(now);
   // Subtracting fixed milliseconds from `now` lands on the wrong calendar day
   // around a DST transition. Only "today" needs the zone; the window start is
   // pure calendar arithmetic on that day, done in UTC where days are uniform.

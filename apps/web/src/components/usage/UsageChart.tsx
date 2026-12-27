@@ -29,6 +29,7 @@ function UsageBar({
       data-testid="usage-chart-day"
       onMouseEnter={onMouseEnter}
     >
+      {column.isUnread ? <div className="h-full bg-muted/60" /> : null}
       {/* The DOM's first segment sits on the baseline. The border no color
           paints under is the gap between stacked segments. */}
       <div
@@ -138,7 +139,9 @@ function UsageBarDetail({ column }: { readonly column: UsageChartColumn }) {
   return (
     <>
       <p className="text-xs text-muted-foreground">{column.label}</p>
-      {column.entries.length > 0 ? (
+      {column.isUnread ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">Not read</p>
+      ) : column.entries.length > 0 ? (
         <div className="mt-1.5 flex flex-col gap-1">
           {column.entries.map((entry) => (
             <span key={entry.key} className="flex items-center gap-1.5 text-xs">
@@ -158,10 +161,12 @@ function UsageBarDetail({ column }: { readonly column: UsageChartColumn }) {
       ) : (
         <p className="mt-1.5 text-xs text-muted-foreground">No activity</p>
       )}
-      <div className="mt-1.5 flex items-center gap-1.5 border-t border-border/60 pt-1.5 text-xs">
-        <span className="flex-1 text-muted-foreground">Total</span>
-        <span className={cn(USAGE_NUMBER_CLASS, "text-foreground")}>{column.totalLabel}</span>
-      </div>
+      {column.isUnread ? null : (
+        <div className="mt-1.5 flex items-center gap-1.5 border-t border-border/60 pt-1.5 text-xs">
+          <span className="flex-1 text-muted-foreground">Total</span>
+          <span className={cn(USAGE_NUMBER_CLASS, "text-foreground")}>{column.totalLabel}</span>
+        </div>
+      )}
       {column.comparisonLabel ? (
         <p className="mt-1 text-[11px] text-muted-foreground">{column.comparisonLabel}</p>
       ) : null}
