@@ -83,12 +83,16 @@ import {
 import { WorktreePorts } from "../../worktreePorts/WorktreePorts.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
-import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import {
+  ProjectionSnapshotQuery,
+  type ProjectionThreadState,
+} from "../Services/ProjectionSnapshotQuery.ts";
 import {
   VerificationReactor,
   type VerificationReactorShape,
 } from "../Services/VerificationReactor.ts";
 import { triggerHere } from "../continueTurns.ts";
+import { readThreadState } from "../threadState.ts";
 import { checkoutEndsTurnsWithCheckpoints } from "../turnEnd.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -167,32 +171,32 @@ function isCommandExecutionActivity(activity: OrchestrationThreadActivity): bool
   return !READ_ONLY_COMMAND_PREFIX.test(command);
 }
 
-function hasOpenRoomHandOff(thread: OrchestrationThread): boolean {
+function hasOpenRoomHandOff(thread: ProjectionThreadState): boolean {
   return thread.agentRequests.open.some(
     (request) => request.kind === "hand_off" && request.status !== "awaiting_user",
   );
 }
 
-function threadWaitsOnUserOrSideWork(thread: OrchestrationThread, turnId: TurnId): boolean {
+/** Whether a card, a side answer or another agent is still open. The thread's own fields tell. */
+function threadHasOpenCardOrSideWork(thread: ProjectionThreadState): boolean {
+  if (hasPendingSettingsChange(thread.settingsRequests ?? [])) return true;
+  if (hasPendingSecretRequest(thread.secretRequests ?? [])) return true;
+  if ((thread.peerMessages?.pending.length ?? 0) > 0) return true;
+  if (hasLiveSideTurn(thread)) return true;
+  return hasOpenRoomHandOff(thread);
+}
+
+/** Whether an approval, a question or the turn's plan waits on the user. Only the history tells. */
+function historyWaitsOnUser(thread: OrchestrationThread, turnId: TurnId): boolean {
   if (collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0) {
     return true;
   }
   if (countPendingUserInputs(thread.activities).pendingUserInputCount > 0) {
     return true;
   }
-  if (
-    thread.proposedPlans.some(
-      (plan) => plan.turnId === turnId && plan.implementedAt === null && plan.dismissedAt === null,
-    )
-  ) {
-    return true;
-  }
-  if (hasPendingSettingsChange(thread.settingsRequests ?? [])) return true;
-  if (hasPendingSecretRequest(thread.secretRequests ?? [])) return true;
-  if ((thread.peerMessages?.pending.length ?? 0) > 0) return true;
-  if (hasLiveSideTurn(thread)) return true;
-  if (hasOpenRoomHandOff(thread)) return true;
-  return false;
+  return thread.proposedPlans.some(
+    (plan) => plan.turnId === turnId && plan.implementedAt === null && plan.dismissedAt === null,
+  );
 }
 
 export const makeVerificationReactor = Effect.gen(function* () {
@@ -216,6 +220,13 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
   const readThread = (threadId: ThreadId) =>
     snapshots.getThreadDetailById(threadId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+  /** The thread without its history: every turn that ends comes by here, checks set up or not. */
+  const readThreadWithoutHistory = (threadId: ThreadId) =>
+    readThreadState(snapshots, threadId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
     );
@@ -844,7 +855,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
     state: "error" | "interrupted",
   ) =>
     Effect.gen(function* () {
-      const thread = yield* readThread(threadId);
+      const thread = yield* readThreadWithoutHistory(threadId);
       if (!thread) return;
       const pendingRetry = pendingVerificationRetryRun(thread.verification);
       if (!pendingRetry || pendingRetry.retryMessageId == null) return;
@@ -875,7 +886,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
   const handleSessionReconcile = (threadId: ThreadId) =>
     Effect.gen(function* () {
-      const thread = yield* readThread(threadId);
+      const thread = yield* readThreadWithoutHistory(threadId);
       if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
       const session = thread.session;
       if (!session || session.activeTurnId !== null) return;
@@ -931,14 +942,14 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
   const evaluateAutoTurn = (threadId: ThreadId, turnId: TurnId) =>
     Effect.gen(function* () {
-      const thread = yield* readThread(threadId);
-      if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
-      const project = yield* readProject(thread.projectId);
+      const current = yield* readThreadWithoutHistory(threadId);
+      if (!current || current.deletedAt !== null || current.archivedAt !== null) return;
+      const project = yield* readProject(current.projectId);
       const scripts = project?.kind === "workspace" ? verifyProjectScripts(project.scripts) : [];
       if (!project || scripts.length === 0) {
         // If the last check was removed mid-retry, clear any pending retry so
         // verification stops holding alerts and child reports indefinitely.
-        const pendingRetry = pendingVerificationRetryRun(thread.verification);
+        const pendingRetry = pendingVerificationRetryRun(current.verification);
         if (pendingRetry) {
           const createdAt = yield* nowIso;
           yield* engine
@@ -957,7 +968,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
       // Already evaluated or currently running for this turn.
       if (
-        hasTerminalVerificationForTurn(thread.verification, turnId) ||
+        hasTerminalVerificationForTurn(current.verification, turnId) ||
         activeRuns.get(threadId)?.turnId === turnId
       ) {
         return;
@@ -966,36 +977,47 @@ export const makeVerificationReactor = Effect.gen(function* () {
       // Authoritative turn-state check: a cancelled/interrupted turn can have a
       // placeholder checkpoint recaptured as "ready" while preserving completesTurn.
       if (
-        thread.latestTurn?.turnId !== turnId ||
-        thread.latestTurn.state !== "completed" ||
-        thread.session?.stopRequestedTurnId === turnId
+        current.latestTurn?.turnId !== turnId ||
+        current.latestTurn.state !== "completed" ||
+        current.session?.stopRequestedTurnId === turnId
       ) {
         return;
       }
 
       // Defer (without recording terminal skip) while awaited background tasks are
       // still running so verification runs once they drain.
-      if ((thread.session?.awaitedBackgroundTaskCount ?? 0) > 0) {
+      if ((current.session?.awaitedBackgroundTaskCount ?? 0) > 0) {
         return;
       }
 
-      if (thread.verification?.paused === true) {
+      if (current.verification?.paused === true) {
         yield* dispatchSkip(threadId, scripts, turnId, "paused");
         return;
       }
-      if (thread.interactionMode === "plan") {
+      if (current.interactionMode === "plan") {
         yield* dispatchSkip(threadId, scripts, turnId, "plan_mode");
         return;
       }
-      if (threadWaitsOnUserOrSideWork(thread, turnId)) {
+      if (threadHasOpenCardOrSideWork(current)) {
         yield* dispatchSkip(threadId, scripts, turnId, "waiting_on_user");
         return;
       }
-      if ((thread.queuedFollowUps ?? []).length > 0) {
+
+      // What the turn did, and what it asked the user, is in the history.
+      const thread = yield* readThread(threadId);
+      if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
+      // A new turn can have started while it loaded, and settled what this one left open.
+      if (thread.latestTurn?.turnId !== turnId) return;
+      if (historyWaitsOnUser(thread, turnId)) {
+        yield* dispatchSkip(threadId, scripts, turnId, "waiting_on_user");
+        return;
+      }
+      // From the first read: a follow-up sent since then has left the queue, and its turn is starting.
+      if ((current.queuedFollowUps ?? []).length > 0) {
         yield* dispatchSkip(threadId, scripts, turnId, "queued_follow_up");
         return;
       }
-      if (thread.goal?.status === "active") {
+      if (current.goal?.status === "active") {
         yield* dispatchSkip(threadId, scripts, turnId, "active_goal");
         return;
       }

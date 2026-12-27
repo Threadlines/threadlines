@@ -211,6 +211,8 @@ interface HarnessOptions {
     readonly checkpointFiles?: ReadonlyArray<{ readonly path: string }>;
   }>;
   readonly onRun?: (input: VerificationExecInput) => VerificationExecResult;
+  /** What the thread becomes just before its history is read. */
+  readonly onHistoryRead?: (thread: OrchestrationThread) => OrchestrationThread;
   readonly startupThreadIds?: ReadonlyArray<ThreadId>;
   readonly packagesMissing?: boolean;
   /** Where the server keeps what it cleared, and how setup starts there. */
@@ -245,6 +247,7 @@ const makeHarness = (options: HarnessOptions = {}) =>
     const dispatched: OrchestrationCommand[] = [];
     const runnerCalls: VerificationExecInput[] = [];
     const undone: Array<ReadonlyArray<TurnPaths>> = [];
+    const reads: Array<"state" | "whole history"> = [];
     const state = {
       project: options.project ?? makeProject(),
       thread: options.thread ?? makeThread(),
@@ -286,10 +289,17 @@ const makeHarness = (options: HarnessOptions = {}) =>
           }),
       }),
       Layer.mock(ProjectionSnapshotQuery)({
+        getThreadStateById: (threadId: ThreadId) =>
+          Effect.sync(() => {
+            reads.push("state");
+            return threadId === state.thread.id ? Option.some(state.thread) : Option.none();
+          }),
         getThreadDetailById: (threadId: ThreadId) =>
-          Effect.sync(() =>
-            threadId === state.thread.id ? Option.some(state.thread) : Option.none(),
-          ),
+          Effect.sync(() => {
+            reads.push("whole history");
+            state.thread = options.onHistoryRead?.(state.thread) ?? state.thread;
+            return threadId === state.thread.id ? Option.some(state.thread) : Option.none();
+          }),
         getThreadShellById: () => Effect.succeed(Option.none()),
         getProjectShellById: (projectId: ProjectId) =>
           Effect.sync(() =>
@@ -407,7 +417,7 @@ const makeHarness = (options: HarnessOptions = {}) =>
         yield* Effect.yieldNow;
       });
 
-    return { reactor, state, dispatched, runnerCalls, undone, emit };
+    return { reactor, state, dispatched, runnerCalls, undone, reads, emit };
   });
 
 describe("VerificationReactor", () => {
@@ -445,6 +455,166 @@ describe("VerificationReactor", () => {
         >;
         expect(finish.status).toBe("passed");
         expect(finish.willRetry).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect.each<{
+    name: string;
+    options: HarnessOptions;
+    turn: "completed" | "interrupted";
+    skipped: ReadonlyArray<string>;
+  }>([
+    {
+      name: "the project has no checks",
+      options: { project: makeProject({ scripts: [] }) },
+      turn: "completed",
+      skipped: [],
+    },
+    { name: "the turn was interrupted", options: {}, turn: "interrupted", skipped: [] },
+    {
+      name: "the user asked it to stop as it finished",
+      options: {
+        thread: makeThread({ session: { ...makeThread().session!, stopRequestedTurnId: TURN_1 } }),
+      },
+      turn: "completed",
+      skipped: [],
+    },
+    {
+      name: "background work is still running",
+      options: {
+        thread: makeThread({
+          session: { ...makeThread().session!, awaitedBackgroundTaskCount: 1 },
+        }),
+      },
+      turn: "completed",
+      skipped: [],
+    },
+    {
+      name: "checks are paused",
+      options: { thread: makeThread({ verification: { paused: true, runs: [] } }) },
+      turn: "completed",
+      skipped: ["paused"],
+    },
+    {
+      name: "the thread is in plan mode",
+      options: { thread: makeThread({ interactionMode: "plan" }) },
+      turn: "completed",
+      skipped: ["plan_mode"],
+    },
+    {
+      name: "another agent has the room's next turn",
+      options: {
+        thread: makeThread({
+          agentRequests: {
+            ...EMPTY_AGENT_REQUEST_STATE,
+            open: [{ kind: "hand_off", status: "running" } as never],
+          },
+        }),
+      },
+      turn: "completed",
+      skipped: ["waiting_on_user"],
+    },
+  ])("a turn's end never loads the thread's history when $name", ({ options, turn, skipped }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness(options);
+
+        yield* h.emit({
+          aggregateKind: "thread",
+          aggregateId: THREAD,
+          type: "thread.turn-completed",
+          payload: { threadId: THREAD, turnId: TURN_1, state: turn, completedAt: NOW },
+        });
+        yield* h.reactor.drain;
+
+        expect(h.reads).toEqual(["state"]);
+        expect(h.dispatched).toEqual(
+          skipped.map((skipReason) =>
+            expect.objectContaining({ type: "thread.verification.skip", skipReason }),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.effect("an idle session never loads the thread's history in a project without checks", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ project: makeProject({ scripts: [] }) });
+
+        yield* h.emit({
+          aggregateKind: "thread",
+          aggregateId: THREAD,
+          type: "thread.session-set",
+          payload: { threadId: THREAD, session: h.state.thread.session! },
+        });
+        yield* h.reactor.drain;
+
+        // One read for the session, one for its last turn.
+        expect(h.reads).toEqual(["state", "state"]);
+      }),
+    ),
+  );
+
+  it.effect("leaves a turn alone when the next one starts while its history loads", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          onHistoryRead: (thread) => ({
+            ...thread,
+            latestTurn: { ...thread.latestTurn!, turnId: TURN_2 },
+          }),
+        });
+
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.dispatched).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("names the plan that waits on the user before a queued follow-up", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const plan = { turnId: TURN_1, implementedAt: null, dismissedAt: null };
+        const h = yield* makeHarness({
+          thread: makeThread({ queuedFollowUps: [{ messageId: "m-next" } as never] }),
+          onHistoryRead: (thread) => ({ ...thread, proposedPlans: [plan as never] }),
+        });
+
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.dispatched).toEqual([
+          expect.objectContaining({
+            type: "thread.verification.skip",
+            skipReason: "waiting_on_user",
+          }),
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("skips a turn whose queued follow-up is sent while its history loads", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const queued = { queuedFollowUps: [{ messageId: "m-next" } as never] };
+        const h = yield* makeHarness({
+          thread: makeThread(queued),
+          onHistoryRead: (thread) => ({ ...thread, queuedFollowUps: [] }),
+        });
+
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.dispatched).toEqual([
+          expect.objectContaining({
+            type: "thread.verification.skip",
+            skipReason: "queued_follow_up",
+          }),
+        ]);
       }),
     ),
   );
