@@ -322,7 +322,13 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly env?: Readonly<Record<string, string>> | null;
   }): Promise<void> => {
     this.applyFlagSettingsCalls.push(settings);
+    if (this.refuseFlagSettings(settings)) {
+      throw new Error("apply_flag_settings: nothing in this request was applied");
+    }
   };
+
+  /** Claude Code refuses a whole call over one option in it. */
+  public refuseFlagSettings: (settings: Readonly<Record<string, unknown>>) => boolean = () => false;
 
   public readonly reloadCalls: Array<"plugins" | "skills"> = [];
   public failNextPluginReload = false;
@@ -1727,7 +1733,7 @@ describe("ClaudeAdapterLive", () => {
         {
           effortLevel: "medium",
           alwaysThinkingEnabled: null,
-          fastMode: null,
+          fastMode: false,
           ultracode: null,
           workflowSizeGuideline: null,
         },
@@ -1777,7 +1783,7 @@ describe("ClaudeAdapterLive", () => {
           {
             effortLevel: harness.getLastCreateQueryInput()?.options.effort ?? null,
             alwaysThinkingEnabled: null,
-            fastMode: null,
+            fastMode: false,
             ultracode: null,
             workflowSizeGuideline: null,
           },
@@ -14476,7 +14482,7 @@ describe("ClaudeAdapterLive", () => {
         {
           effortLevel: "xhigh",
           alwaysThinkingEnabled: null,
-          fastMode: null,
+          fastMode: false,
           ultracode: true,
           workflowSizeGuideline: null,
         },
@@ -14540,6 +14546,117 @@ describe("ClaudeAdapterLive", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  // Fast Mode spends usage credits, so a message must not run on it once the
+  // user has turned it off.
+  describe("turning Fast Mode off in a running chat", () => {
+    const selection = (fastMode: boolean, effort = "medium") =>
+      createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-opus-5-5", [
+        { id: "effort", value: effort },
+        { id: "fastMode", value: fastMode },
+      ]);
+    const startFast = Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        modelSelection: selection(true),
+        runtimeMode: "full-access",
+      });
+      return (input: string, modelSelection: ReturnType<typeof selection>) =>
+        adapter.sendTurn({
+          threadId: session.threadId,
+          input,
+          modelSelection,
+          attachments: [],
+        });
+    });
+
+    // Clearing the option (null) brings back what the session started with,
+    // which is Fast Mode on. Checked on Claude Code 2.1.358.
+    it.effect("says off outright, also in later changes", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const send = yield* startFast;
+        yield* send("slower please", selection(false));
+        yield* send("think harder", selection(false, "high"));
+        assert.deepEqual(
+          harness.query.applyFlagSettingsCalls.map(({ effortLevel, fastMode }) => ({
+            effortLevel,
+            fastMode,
+          })),
+          [
+            { effortLevel: "medium", fastMode: false },
+            { effortLevel: "high", fastMode: false },
+          ],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("still turns it off when Claude Code refuses another option with it", () => {
+      const harness = makeHarness();
+      harness.query.refuseFlagSettings = (settings) => settings.effortLevel === "high";
+      return Effect.gen(function* () {
+        const send = yield* startFast;
+        yield* send("slower please", selection(false, "high"));
+        assert.deepEqual(harness.query.applyFlagSettingsCalls.at(-1), { fastMode: false });
+        const sent = yield* Effect.promise(() =>
+          readFirstPromptText(harness.getLastCreateQueryInput()),
+        );
+        assert.equal(sent, "slower please");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("sends nothing while it can't be turned off", () => {
+      const harness = makeHarness();
+      harness.query.refuseFlagSettings = () => true;
+      return Effect.gen(function* () {
+        const send = yield* startFast;
+        for (const attempt of ["first", "second"]) {
+          const error = yield* send(attempt, selection(false)).pipe(Effect.flip);
+          assert.equal(error._tag, "ProviderAdapterRequestError");
+          if (error._tag === "ProviderAdapterRequestError") {
+            assert.equal(
+              error.detail,
+              "Claude Code didn't turn Fast Mode off, so nothing was sent. Retry, or start a new chat.",
+            );
+          }
+        }
+
+        harness.query.refuseFlagSettings = () => false;
+        yield* send("third", selection(false));
+        const sent = yield* Effect.promise(() =>
+          readFirstPromptText(harness.getLastCreateQueryInput()),
+        );
+        assert.equal(sent, "third");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("still sends when only another option is refused", () => {
+      const harness = makeHarness();
+      harness.query.refuseFlagSettings = () => true;
+      return Effect.gen(function* () {
+        const send = yield* startFast;
+        yield* send("think harder", selection(true, "high"));
+        const sent = yield* Effect.promise(() =>
+          readFirstPromptText(harness.getLastCreateQueryInput()),
+        );
+        assert.equal(sent, "think harder");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
   });
 
   it.effect("does not call applyFlagSettings when session options are unchanged", () => {

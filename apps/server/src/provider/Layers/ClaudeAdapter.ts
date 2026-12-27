@@ -12850,7 +12850,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // Apply option changes (effort, thinking, fast mode, ultracode, and the
     // Settings choices) to the running query instead of restarting the
     // session. Best-effort: a failed apply must not block the user's turn,
-    // and an un-updated snapshot means the next turn retries.
+    // and an un-updated snapshot means the next turn retries. Turning Fast
+    // Mode off is the one exception, below.
     {
       const settings = yield* currentSettingsChoices(input.threadId);
       const choices: ClaudeSettingsChoices = input.suggestNextMessage
@@ -12885,7 +12886,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               await applyFlagSettings({
                 effortLevel: desiredFlagSettings.effortLevel,
                 alwaysThinkingEnabled: desiredFlagSettings.alwaysThinkingEnabled,
-                fastMode: desiredFlagSettings.fastMode ? true : null,
+                // Never null: that brings back what the session started with,
+                // so a chat started with Fast Mode on would stay on it.
+                fastMode: desiredFlagSettings.fastMode,
                 ultracode: desiredFlagSettings.ultracode ? true : null,
                 // Null clears an earlier choice; leaving the key out would keep it.
                 workflowSizeGuideline: desiredFlagSettings.workflowSizeGuideline,
@@ -12900,6 +12903,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ? { env: withCodeModeEnv(context.codeMode, suggestionsEnv) }
                   : {}),
               });
+              // In force from here on, whatever the steps below come to.
+              context.currentFlagSettings = {
+                ...desiredFlagSettings,
+                promptSuggestions: context.currentFlagSettings.promptSuggestions,
+              };
               for (const env of laterSuggestionsEnvs) {
                 await applyFlagSettings({ env: withCodeModeEnv(context.codeMode, env) });
               }
@@ -12919,6 +12927,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }),
             ),
           );
+        }
+        // Fast Mode spends usage credits, so no message goes out on it once the
+        // user has turned it off. Claude Code refuses a whole call over one
+        // option in it, so this one is tried again alone.
+        if (context.currentFlagSettings.fastMode && !desiredFlagSettings.fastMode) {
+          yield* Effect.tryPromise({
+            try: async () => {
+              if (applyFlagSettings === undefined) {
+                throw new Error("this Claude Code cannot change options in a running chat");
+              }
+              await applyFlagSettings({ fastMode: false });
+            },
+            catch: (cause) =>
+              toSessionError(input.threadId, cause) ??
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "turn/applyFlagSettings",
+                detail:
+                  "Claude Code didn't turn Fast Mode off, so nothing was sent. Retry, or start a new chat.",
+                cause,
+              }),
+          });
+          context.currentFlagSettings = { ...context.currentFlagSettings, fastMode: false };
         }
       }
     }
