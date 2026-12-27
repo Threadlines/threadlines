@@ -167,7 +167,8 @@ const CLAUDE_USAGE_LIMIT_GROUP_DURATION_MINS: Record<string, number> = {
 
 function normalizeUsagePercent(value: number): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(100, Math.round(value)));
+  // Rounding never spends a window: 99.6% still has room.
+  return value >= 100 ? 100 : Math.max(0, Math.min(99, Math.round(value)));
 }
 
 /**
@@ -549,7 +550,7 @@ export function preferNewerClaudeUsageReadings(
   const limits = fresh.limits.map((limit) => {
     const earlier = previous.limits.find((candidate) => candidate.limitId === limit.limitId);
     if (!earlier) return limit;
-    const pick = <Window extends { readonly checkedAt?: string | undefined }>(
+    const pick = <Window extends ServerProviderUsageWindow>(
       freshWindow: Window | undefined,
       earlierWindow: Window | undefined,
     ): Window | undefined => {
@@ -558,7 +559,11 @@ export function preferNewerClaudeUsageReadings(
         earlierWindow === undefined ||
         !isNewerReading(earlierWindow.checkedAt, freshWindow.checkedAt)
       ) {
-        return freshWindow;
+        if (!earlierWindow || !freshWindow || !staysSpentAtNearlyFull(earlierWindow, freshWindow)) {
+          return freshWindow;
+        }
+        changed = true;
+        return { ...freshWindow, usedPercent: 100, remainingPercent: 0 };
       }
       changed = true;
       return earlierWindow;
@@ -588,6 +593,8 @@ export function preferNewerClaudeUsageReadings(
 
 /** One window's reading in a `rate_limit_event`. */
 export interface ClaudeRateLimitEventWindow {
+  /** `rejected` when the window has no room left, whatever `utilization` says. */
+  readonly status?: string | undefined;
   readonly utilization?: number | undefined;
   readonly resetsAt?: number | undefined;
 }
@@ -600,12 +607,17 @@ export interface ClaudeRateLimitEventWindow {
  *
  * The top-level window (`rateLimitType` + `utilization`) only carries a
  * reading once it crosses a warning threshold. `unifiedWindows` carries
- * every window the CLI tracked on each response; the CLI sends it at
- * runtime but the SDK's typings omit it, so it is read defensively.
+ * every window the CLI tracked on each response, and `usageScopes` the weekly
+ * limits some models have to themselves, also on another model's reply. The
+ * CLI sends both at runtime but the SDK's typings omit `unifiedWindows` and
+ * mark `usageScopes` internal, so they are read defensively.
  */
 export interface ClaudeRateLimitEventInfo extends ClaudeRateLimitEventWindow {
   readonly rateLimitType?: string | undefined;
   readonly unifiedWindows?: unknown;
+  readonly usageScopes?: unknown;
+  /** The model whose own limit refused a request ("Fable"), from the refusal's error note. */
+  readonly limitModel?: string | undefined;
   readonly overageStatus?: string | undefined;
   readonly overageResetsAt?: number | undefined;
   readonly limitScope?: string | undefined;
@@ -627,6 +639,15 @@ const CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS: Record<string, string> = {
   seven_day_opus: "opus",
   seven_day_sonnet: "sonnet",
 };
+
+/** The weekly limit some models have to themselves. Its events don't say which models. */
+const CLAUDE_MODEL_WEEK_EVENT_TYPE = "seven_day_overage_included";
+
+/** How far apart the endpoint and the events can put one reset: they round it differently. */
+const CLAUDE_SAME_RESET_SLACK_MS = 60_000;
+
+/** How long after a refusal a reply to an earlier request can still arrive. */
+const CLAUDE_LATE_REPLY_MS = 2 * 60_000;
 
 type ClaudeUsageLimit = ServerProviderAccountUsage["limits"][number];
 
@@ -658,21 +679,79 @@ function withClaudeUsageWindow(
 }
 
 /**
+ * The model-only weekly limits in an event's `usageScopes`: the one the
+ * request counted toward (`claimed`) and the rest. Claude Code doesn't age
+ * them, so one past its reset is left out. Undefined when the event has none
+ * of this, as from an older Claude Code.
+ */
+function readClaudeModelWeeks(
+  usageScopes: unknown,
+  checkedAt: string,
+): ReadonlyArray<ClaudeRateLimitEventWindow> | undefined {
+  if (!usageScopes || typeof usageScopes !== "object") return undefined;
+  const { claimed, others } = usageScopes as {
+    readonly claimed?: unknown;
+    readonly others?: unknown;
+  };
+  const scopes = [claimed, ...(others && typeof others === "object" ? Object.values(others) : [])];
+  return scopes.flatMap((scope) => {
+    if (!scope || typeof scope !== "object") return [];
+    const { utilization, resets_at, at_limit } = scope as Record<string, unknown>;
+    const resetsAt = typeof resets_at === "number" ? resets_at : undefined;
+    if (hasUsageWindowReset({ resetsAt }, Date.parse(checkedAt))) return [];
+    return [
+      {
+        // At the limit, an ordinary request no longer fits, even at 99%.
+        status: at_limit === true ? "rejected" : undefined,
+        utilization: typeof utilization === "number" ? utilization : undefined,
+        resetsAt,
+      },
+    ];
+  });
+}
+
+/**
  * Every window reading in one event, keyed by window type. `unifiedWindows`
- * entries win over the top-level window; the two agree when both are sent.
+ * and `usageScopes` win over the top-level window, which can be a warning held
+ * from an earlier response.
  */
 function readClaudeRateLimitEventWindows(
   info: ClaudeRateLimitEventInfo,
+  checkedAt: string,
 ): Map<string, ClaudeRateLimitEventWindow> {
   const windows = new Map<string, ClaudeRateLimitEventWindow>();
   if (info.rateLimitType) {
-    windows.set(info.rateLimitType, { utilization: info.utilization, resetsAt: info.resetsAt });
+    windows.set(info.rateLimitType, {
+      // A team's shared pool can refuse a request while the plan's window has room.
+      status: info.limitScope === "group_pool" ? undefined : info.status,
+      utilization: info.utilization,
+      resetsAt: info.resetsAt,
+    });
   }
   if (info.unifiedWindows && typeof info.unifiedWindows === "object") {
     for (const [rateLimitType, window] of Object.entries(
       info.unifiedWindows as Record<string, unknown>,
     )) {
-      if (window && typeof window === "object") windows.set(rateLimitType, window);
+      if (window && typeof window === "object") {
+        windows.set(rateLimitType, { status: windows.get(rateLimitType)?.status, ...window });
+      }
+    }
+  }
+  // A reading held since before the model week's reset says nothing of the new week.
+  const heldWeek = windows.get(CLAUDE_MODEL_WEEK_EVENT_TYPE);
+  if (heldWeek && hasUsageWindowReset(heldWeek, Date.parse(checkedAt))) {
+    windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
+  }
+  // A refusal that names its model needs no scope to say which week it was.
+  const modelWeeks =
+    info.limitModel === undefined ? readClaudeModelWeeks(info.usageScopes, checkedAt) : undefined;
+  if (modelWeeks) {
+    // Scopes carry ids and no names, so several can't be told apart.
+    const [modelWeek] = modelWeeks;
+    if (modelWeek && modelWeeks.length === 1) {
+      windows.set(CLAUDE_MODEL_WEEK_EVENT_TYPE, modelWeek);
+    } else {
+      windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
     }
   }
   return windows;
@@ -691,8 +770,10 @@ export function applyClaudeRateLimitInfoToAccountUsage(
   checkedAt: string,
 ): ServerProviderAccountUsage | undefined {
   let next = current;
-  for (const [rateLimitType, window] of readClaudeRateLimitEventWindows(info)) {
-    next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt) ?? next;
+  for (const [rateLimitType, window] of readClaudeRateLimitEventWindows(info, checkedAt)) {
+    // The named model's limit is the one that refused, not each window listed beside it.
+    const limitModel = rateLimitType === info.rateLimitType ? info.limitModel : undefined;
+    next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt, limitModel) ?? next;
   }
   next = applyClaudeRateLimitOverage(next, info, checkedAt) ?? next;
   return next === current ? undefined : next;
@@ -746,26 +827,128 @@ function applyClaudeRateLimitOverage(
   };
 }
 
+type ClaudeWindowReading = Pick<
+  ServerProviderUsageWindow,
+  "usedPercent" | "resetsAt" | "checkedAt"
+>;
+
+/** Whether a reading that shows room is of the same period as one that shows the window spent. */
+function isRoomInSpentClaudePeriod(spent: ClaudeWindowReading, next: ClaudeWindowReading): boolean {
+  if (spent.usedPercent < 100 || next.usedPercent >= 100) return false;
+  const spentResetMs = usageResetTimeMs(spent.resetsAt);
+  const nextResetMs = usageResetTimeMs(next.resetsAt);
+  return (
+    spentResetMs !== undefined &&
+    nextResetMs !== undefined &&
+    Math.abs(spentResetMs - nextResetMs) <= CLAUDE_SAME_RESET_SLACK_MS
+  );
+}
+
+/** Whether a spent window reads 99% again: too little for the request that was refused. */
+function staysSpentAtNearlyFull(spent: ClaudeWindowReading, next: ClaudeWindowReading): boolean {
+  return next.usedPercent >= 99 && isRoomInSpentClaudePeriod(spent, next);
+}
+
+/**
+ * Whether a live reading leaves a spent limit spent. Replies to parallel requests arrive out of
+ * order, so one just after the refusal can still say 98%. A later one means the limit was raised.
+ */
+function staysSpentAfterReply(
+  spent: ClaudeWindowReading | undefined,
+  next: ClaudeWindowReading,
+): boolean {
+  if (!spent) return false;
+  const sinceMs = Date.parse(next.checkedAt ?? "") - Date.parse(spent.checkedAt ?? "");
+  return (
+    staysSpentAtNearlyFull(spent, next) ||
+    (sinceMs < CLAUDE_LATE_REPLY_MS && isRoomInSpentClaudePeriod(spent, next))
+  );
+}
+
+const claudeModelLabel = (label: string) =>
+  label
+    .trim()
+    .toLowerCase()
+    .replace(/^claude\s+/u, "");
+
+/**
+ * The one weekly row a model limit's event belongs to. Some event types name a
+ * family, and a refusal can name the model. The rest name neither, so only a
+ * reading with a single model week can take them, and not a family that has an
+ * event type of its own.
+ */
+function findClaudeModelWeek(
+  scoped: ReadonlyArray<ServerProviderScopedUsageWindow>,
+  rateLimitType: string,
+  limitModel: string | undefined,
+): ServerProviderScopedUsageWindow | undefined {
+  // A session can share the same family label and must keep its own reading.
+  const weeks = scoped.filter((row) => row.windowDurationMins === SEVEN_DAY_WINDOW_MINS);
+  const isModelWeek = rateLimitType === CLAUDE_MODEL_WEEK_EVENT_TYPE;
+  const model =
+    CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType] ??
+    (isModelWeek ? limitModel : undefined);
+  const [week, ...others] =
+    model === undefined
+      ? weeks
+      : weeks.filter((row) => claudeModelLabel(row.scopeLabel) === claudeModelLabel(model));
+  if (!week || others.length > 0) return undefined;
+  if (model !== undefined) return week;
+  const hasOwnEvent = Object.values(CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS).includes(
+    claudeModelLabel(week.scopeLabel),
+  );
+  return isModelWeek && !hasOwnEvent ? week : undefined;
+}
+
+/** Whether the reading shows the window that refused a request as spent. */
+export function showsClaudeRefusal(
+  usage: ServerProviderAccountUsage | undefined,
+  info: ClaudeRateLimitEventInfo,
+  nowMs: number,
+): boolean {
+  const limit = usage?.limits[claudeUsageLimitIndex(usage)];
+  if (!limit || info.rateLimitType === undefined) return false;
+  const target = CLAUDE_RATE_LIMIT_EVENT_WINDOWS[info.rateLimitType];
+  const window = target
+    ? limit[target.field]
+    : findClaudeModelWeek(limit.scoped ?? [], info.rateLimitType, info.limitModel);
+  return window !== undefined && window.usedPercent >= 100 && !hasUsageWindowReset(window, nowMs);
+}
+
 function applyClaudeRateLimitWindow(
   current: ServerProviderAccountUsage | undefined,
   rateLimitType: string,
   window: ClaudeRateLimitEventWindow,
   checkedAt: string,
+  limitModel: string | undefined,
 ): ServerProviderAccountUsage | undefined {
-  if (typeof window.utilization !== "number" || !Number.isFinite(window.utilization)) {
+  // A refusal says the window is spent, with or without a figure.
+  const utilization = window.status === "rejected" ? 1 : window.utilization;
+  if (typeof utilization !== "number" || !Number.isFinite(utilization)) {
     return undefined;
   }
 
-  const usedPercent = normalizeUsagePercent(window.utilization * 100);
-  const remainingPercent = Math.max(0, 100 - usedPercent);
+  const usedPercent = normalizeUsagePercent(utilization * 100);
+  const remainingPercent = 100 - usedPercent;
   const resetsAt = normalizeClaudeUsageResetsAt(window.resetsAt);
 
   const windowTarget = CLAUDE_RATE_LIMIT_EVENT_WINDOWS[rateLimitType];
   if (windowTarget) {
+    const limitIndex = current ? claudeUsageLimitIndex(current) : -1;
+    const existingLimit = current?.limits[limitIndex];
+    const existingWindow = existingLimit?.[windowTarget.field];
+    // A refusal is of the period under way, so one that names no reset keeps the known one.
+    const knownResetsAt =
+      window.status === "rejected" &&
+      existingWindow &&
+      !hasUsageWindowReset(existingWindow, Date.parse(checkedAt))
+        ? existingWindow.resetsAt
+        : undefined;
+    const nextResetsAt = resetsAt ?? knownResetsAt;
     const nextWindow: ServerProviderUsageWindow = {
       usedPercent,
       remainingPercent,
-      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      ...(nextResetsAt !== undefined ? { resetsAt: nextResetsAt } : {}),
       windowDurationMins: windowTarget.windowDurationMins,
       checkedAt,
     };
@@ -779,8 +962,6 @@ function applyClaudeRateLimitWindow(
       };
     }
 
-    const limitIndex = claudeUsageLimitIndex(current);
-    const existingLimit = current.limits[limitIndex];
     if (!existingLimit) {
       return {
         ...current,
@@ -792,7 +973,7 @@ function applyClaudeRateLimitWindow(
         ],
       };
     }
-    const existingWindow = existingLimit[windowTarget.field];
+    if (staysSpentAfterReply(existingWindow, nextWindow)) return undefined;
     if (
       usageWindowsEqual(existingWindow, nextWindow) &&
       !isReadingDueForConfirmation(existingWindow?.checkedAt, checkedAt)
@@ -808,25 +989,15 @@ function applyClaudeRateLimitWindow(
     };
   }
 
-  const scopedKeyword = CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType];
-  if (!scopedKeyword || !current) return undefined;
+  if (!current) return undefined;
 
   const limitIndex = claudeUsageLimitIndex(current);
   const existingLimit = current.limits[limitIndex];
   const scoped = existingLimit?.scoped;
   if (!existingLimit || !scoped) return undefined;
 
-  // A session can share the same family label and must keep its own reading.
-  const matches = scoped.filter(
-    (row) =>
-      row.windowDurationMins === SEVEN_DAY_WINDOW_MINS &&
-      row.scopeLabel
-        .trim()
-        .toLowerCase()
-        .replace(/^claude\s+/u, "") === scopedKeyword,
-  );
-  const [existingScoped] = matches;
-  if (!existingScoped || matches.length !== 1) return undefined;
+  const existingScoped = findClaudeModelWeek(scoped, rateLimitType, limitModel);
+  if (!existingScoped) return undefined;
 
   const nextScoped: ServerProviderScopedUsageWindow = {
     ...existingScoped,
@@ -835,6 +1006,7 @@ function applyClaudeRateLimitWindow(
     ...(resetsAt !== undefined ? { resetsAt } : {}),
     checkedAt,
   };
+  if (staysSpentAfterReply(existingScoped, { usedPercent, resetsAt, checkedAt })) return undefined;
   if (
     existingScoped.usedPercent === nextScoped.usedPercent &&
     existingScoped.remainingPercent === nextScoped.remainingPercent &&

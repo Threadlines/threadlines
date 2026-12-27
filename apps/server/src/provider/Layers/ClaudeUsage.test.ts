@@ -893,6 +893,303 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
     });
   });
 
+  describe("a weekly limit some models have to themselves", () => {
+    const readAt = "2026-12-27T20:39:50.000Z";
+    const refusedAt = "2026-12-27T20:47:07.000Z";
+    const resetsAt = 1_799_002_800;
+    const weekRow = (display_name: string, percent: number) => ({
+      kind: "weekly_scoped",
+      group: "weekly",
+      percent,
+      resets_at: "2027-01-03T19:00:00.708Z",
+      scope: { model: { display_name }, surface: null },
+    });
+    const usageWith = (...limits: ReadonlyArray<ReturnType<typeof weekRow>>) =>
+      normalizeClaudeAccountUsage(
+        { seven_day: { utilization: 56, resets_at: "2027-01-03T19:00:00.708Z" }, limits },
+        readAt,
+      )!;
+    const scope = (utilization: number, at_limit: boolean, resets_at = resetsAt) => ({
+      usage_scope: "264d05e766ec",
+      utilization,
+      resets_at,
+      at_limit,
+    });
+    const usedPercents = (usage: ReturnType<typeof usageWith> | undefined) =>
+      usage?.limits[0]?.scoped?.map((row) => `${row.scopeLabel} ${row.usedPercent}%`);
+    /** A refusal whose error note names the model. */
+    const refusedFable = {
+      status: "rejected",
+      resetsAt,
+      rateLimitType: "seven_day_overage_included",
+      limitModel: "Fable",
+    };
+
+    it("marks Fable spent from a refused reply, beside a week with room", () => {
+      const next = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 83)),
+        {
+          status: "rejected",
+          resetsAt,
+          rateLimitType: "seven_day_overage_included",
+          unifiedWindows: {
+            seven_day: { utilization: 0.56, resetsAt, status: "allowed" },
+            seven_day_overage_included: { utilization: 1, resetsAt, status: "rejected" },
+          },
+          usageScopes: { claimed: scope(1, true), others: {} },
+        },
+        refusedAt,
+      );
+      expect(next?.limits[0]?.scoped).toEqual([
+        {
+          scopeLabel: "Fable",
+          usedPercent: 100,
+          remainingPercent: 0,
+          resetsAt,
+          windowDurationMins: 10_080,
+          checkedAt: refusedAt,
+        },
+      ]);
+      expect(next?.limits[0]?.secondary?.usedPercent).toBe(56);
+    });
+
+    // The top-level reading can be an earlier reply's: here 86% when Fable was spent.
+    it("reads Fable from another model's reply and not from its held warning", () => {
+      const next = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 83)),
+        {
+          status: "allowed_warning",
+          resetsAt,
+          rateLimitType: "seven_day_overage_included",
+          utilization: 0.86,
+          unifiedWindows: { seven_day: { utilization: 0.56, resetsAt, status: "allowed" } },
+          usageScopes: { others: { "264d05e766ec": scope(1.04, true) } },
+        },
+        refusedAt,
+      );
+      expect(usedPercents(next)).toEqual(["Fable 100%"]);
+    });
+
+    it.each([
+      {
+        name: "follows a limit with room",
+        rows: [weekRow("Fable", 83)],
+        info: { usageScopes: { claimed: scope(0.91, false), others: {} } },
+        expected: ["Fable 91%"],
+      },
+      {
+        name: "counts a limit with no room for a request as spent",
+        rows: [weekRow("Fable", 83)],
+        info: { usageScopes: { claimed: scope(0.99, true), others: {} } },
+        expected: ["Fable 100%"],
+      },
+      {
+        name: "reads the model week from a reply without scopes",
+        rows: [weekRow("Fable", 83)],
+        info: {
+          unifiedWindows: { seven_day_overage_included: { utilization: 0.9, resetsAt } },
+        },
+        expected: ["Fable 90%"],
+      },
+      {
+        name: "marks the model a refusal names, though it gives no figure",
+        rows: [weekRow("Fable", 83), weekRow("Mythos", 12)],
+        info: refusedFable,
+        expected: ["Fable 100%", "Mythos 12%"],
+      },
+      {
+        name: "marks the model a refusal names among several scopes",
+        rows: [weekRow("Fable", 83), weekRow("Mythos", 12)],
+        info: {
+          ...refusedFable,
+          usageScopes: { claimed: scope(1, true), others: { b: scope(0.12, false) } },
+        },
+        expected: ["Fable 100%", "Mythos 12%"],
+      },
+      {
+        name: "keeps each window beside a refusal to its own model",
+        rows: [weekRow("Fable", 83), weekRow("Opus", 12)],
+        info: {
+          ...refusedFable,
+          unifiedWindows: {
+            seven_day_opus: { utilization: 0.4, resetsAt },
+            overage: { utilization: 0.3, resetsAt },
+          },
+        },
+        expected: ["Fable 100%", "Opus 40%"],
+      },
+      {
+        name: "doesn't round a limit with room up to spent",
+        rows: [weekRow("Fable", 83)],
+        info: { usageScopes: { claimed: scope(0.996, false), others: {} } },
+        expected: ["Fable 99%"],
+      },
+      {
+        name: "doesn't keep a check's 99.6% as spent",
+        rows: [weekRow("Fable", 99.6)],
+        info: { usageScopes: { claimed: scope(0.996, false), others: {} } },
+        expected: ["Fable 99%"],
+      },
+      {
+        name: "keeps a refusal beside a figure with no verdict of its own",
+        rows: [weekRow("Fable", 83)],
+        info: {
+          ...refusedFable,
+          unifiedWindows: { seven_day_overage_included: { utilization: 0.99, resetsAt } },
+        },
+        expected: ["Fable 100%"],
+      },
+      {
+        name: "reopens a spent limit that was raised",
+        rows: [weekRow("Fable", 100)],
+        info: { usageScopes: { claimed: scope(0.5, false), others: {} } },
+        expected: ["Fable 50%"],
+      },
+    ])("$name", ({ rows, info, expected }) => {
+      const next = applyClaudeRateLimitInfoToAccountUsage(usageWith(...rows), info, refusedAt);
+      expect(usedPercents(next)).toEqual(expected);
+    });
+
+    it.each([
+      {
+        name: "two model weeks that an unnamed limit could be",
+        rows: [weekRow("Fable", 83), weekRow("Mythos", 12)],
+        info: { usageScopes: { claimed: scope(1, true), others: {} } },
+      },
+      {
+        name: "a family with an event of its own",
+        rows: [weekRow("Opus", 40)],
+        info: { usageScopes: { claimed: scope(1, true), others: {} } },
+      },
+      {
+        name: "several scopes",
+        rows: [weekRow("Fable", 83)],
+        info: { usageScopes: { claimed: scope(1, true), others: { b: scope(0.1, false) } } },
+      },
+      {
+        name: "a scope from before its reset",
+        rows: [weekRow("Fable", 2)],
+        info: { usageScopes: { others: { a: scope(1, true, 1_798_398_000) } } },
+      },
+      {
+        name: "a spent limit that reads 99%",
+        rows: [weekRow("Fable", 100)],
+        info: { usageScopes: { claimed: scope(0.99, false), others: {} } },
+      },
+      {
+        name: "a warning held since before the reset",
+        rows: [weekRow("Fable", 2)],
+        info: {
+          status: "allowed_warning",
+          rateLimitType: "seven_day_overage_included",
+          utilization: 0.86,
+          resetsAt: 1_798_398_000,
+        },
+      },
+      {
+        name: "a figure from before the reset",
+        rows: [weekRow("Fable", 2)],
+        info: {
+          unifiedWindows: {
+            seven_day_overage_included: { utilization: 0.86, resetsAt: 1_798_398_000 },
+          },
+        },
+      },
+      {
+        name: "a refusal of extra usage that names a model",
+        rows: [weekRow("Fable", 83)],
+        info: { ...refusedFable, rateLimitType: "overage" },
+      },
+      {
+        name: "a refusal by the team's shared pool",
+        rows: [weekRow("Fable", 83)],
+        info: {
+          status: "rejected",
+          limitScope: "group_pool",
+          rateLimitType: "seven_day_overage_included",
+        },
+      },
+    ])("leaves the reading alone for $name", ({ rows, info }) => {
+      expect(
+        applyClaudeRateLimitInfoToAccountUsage(usageWith(...rows), info, refusedAt),
+      ).toBeUndefined();
+    });
+
+    it("ignores a reply from just before the refusal", () => {
+      const spent = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 83)),
+        refusedFable,
+        refusedAt,
+      );
+      const late = { usageScopes: { claimed: scope(0.98, false), others: {} } };
+      expect(
+        applyClaudeRateLimitInfoToAccountUsage(spent, late, "2026-12-27T20:47:09.000Z"),
+      ).toBeUndefined();
+    });
+
+    it.each([
+      { checked: 99, expected: ["Fable 100%"] },
+      { checked: 83, expected: ["Fable 83%"] },
+    ])("reads $expected when the check after a refusal says $checked%", ({ checked, expected }) => {
+      const spent = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 99)),
+        refusedFable,
+        refusedAt,
+      );
+      const check = normalizeClaudeAccountUsage(
+        { limits: [weekRow("Fable", checked)] },
+        "2026-12-27T20:55:00.000Z",
+      );
+      expect(usedPercents(preferNewerClaudeUsageReadings(spent, check))).toEqual(expected);
+    });
+
+    it("lowers a spent limit once its next period starts", () => {
+      const next = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 100)),
+        { usageScopes: { claimed: scope(0.01, false, resetsAt + 604_800), others: {} } },
+        "2027-01-03T19:05:00.000Z",
+      );
+      expect(usedPercents(next)).toEqual(["Fable 1%"]);
+    });
+  });
+
+  it.each([
+    { name: "a refusal with no figure", rateLimitType: "five_hour", field: "primary" as const },
+    { name: "a refused week", rateLimitType: "seven_day", field: "secondary" as const },
+  ])("marks a plan window spent from $name", ({ rateLimitType, field }) => {
+    const next = applyClaudeRateLimitInfoToAccountUsage(
+      baseUsage,
+      { status: "rejected", rateLimitType, resetsAt: 1_783_222_222 },
+      checkedAt,
+    );
+    expect(next?.limits[0]?.[field]).toMatchObject({ usedPercent: 100, remainingPercent: 0 });
+  });
+
+  it("keeps the known reset of a window refused without one", () => {
+    const next = applyClaudeRateLimitInfoToAccountUsage(
+      baseUsage,
+      { status: "rejected", rateLimitType: "seven_day" },
+      checkedAt,
+    );
+    expect(next?.limits[0]?.secondary).toMatchObject({
+      usedPercent: 100,
+      resetsAt: baseUsage.limits[0]!.secondary!.resetsAt,
+    });
+  });
+
+  it("keeps a spent plan week spent when a late reply says less", () => {
+    const resetsAt = Date.parse("2026-07-10T20:48:00.000Z") / 1000;
+    const refuse = { status: "rejected", rateLimitType: "seven_day", resetsAt };
+    const spent = applyClaudeRateLimitInfoToAccountUsage(baseUsage, refuse, checkedAt);
+    expect(
+      applyClaudeRateLimitInfoToAccountUsage(
+        spent,
+        { status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.97, resetsAt },
+        checkedAt,
+      ),
+    ).toBeUndefined();
+  });
+
   it("skips per-model events without a matching scoped window", () => {
     expect(
       applyClaudeRateLimitInfoToAccountUsage(

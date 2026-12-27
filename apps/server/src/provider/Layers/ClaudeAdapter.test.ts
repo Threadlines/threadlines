@@ -440,6 +440,7 @@ function makeHarness(config?: {
   readonly installedCliVersion?: string | Effect.Effect<string | undefined>;
   readonly readLaunchVersion?: ClaudeAdapterLiveOptions["readLaunchVersion"];
   readonly promptSuggestions?: ClaudeAdapterLiveOptions["promptSuggestions"];
+  readonly onAccountRateLimitsUpdated?: ClaudeAdapterLiveOptions["onAccountRateLimitsUpdated"];
 }) {
   const query = new FakeClaudeQuery();
   let createInput:
@@ -483,6 +484,9 @@ function makeHarness(config?: {
       : {}),
     ...(config?.readLaunchVersion ? { readLaunchVersion: config.readLaunchVersion } : {}),
     ...(config?.promptSuggestions ? { promptSuggestions: config.promptSuggestions } : {}),
+    ...(config?.onAccountRateLimitsUpdated
+      ? { onAccountRateLimitsUpdated: config.onAccountRateLimitsUpdated }
+      : {}),
   };
 
   return {
@@ -5051,6 +5055,50 @@ describe("ClaudeAdapterLive", () => {
         assert.equal(turnCompleted.value.payload.errorMessage, overloadedText);
         assert.equal(turnCompleted.value.payload.failureCategory, "overloaded");
       }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect.each([
+    { sender: "the chat", parentToolUseId: null },
+    { sender: "a subagent", parentToolUseId: "toolu_subagent" },
+  ])("reports the model limit that the error note of $sender names", ({ parentToolUseId }) => {
+    const reports: Array<unknown> = [];
+    const harness = makeHarness({
+      onAccountRateLimitsUpdated: (report) => Effect.sync(() => void reports.push(report)),
+    });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const completion = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({ threadId: session.threadId, input: "hello", attachments: [] });
+      const text = "You've hit your Fable limit · resets Jan 3, 2027, 12pm (America/Denver)";
+      const rateLimitInfo = {
+        status: "rejected",
+        resetsAt: 1_799_002_800,
+        rateLimitType: "seven_day_overage_included",
+      };
+      harness.query.emit({
+        ...(apiErrorNote({ error: "rate_limit", text }) as object),
+        parent_tool_use_id: parentToolUseId,
+        api_error_params: {
+          rate_limit_info: rateLimitInfo,
+          limit_kind: "model",
+          limit_model: "Fable",
+        },
+      } as unknown as SDKMessage);
+      harness.query.emit(apiErrorResult({ result: text, status: 429 }));
+      yield* Fiber.join(completion);
+      assert.deepEqual(reports, [{ ...rateLimitInfo, limitModel: "Fable" }]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

@@ -43,7 +43,11 @@ import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGenerat
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService, type ServerSettingsShape } from "../../serverSettings.ts";
 import { ProviderDriverError } from "../Errors.ts";
-import { makeClaudeAdapter } from "../Layers/ClaudeAdapter.ts";
+import {
+  type ClaudeRateLimitReport,
+  isBlockingClaudeRateLimit,
+  makeClaudeAdapter,
+} from "../Layers/ClaudeAdapter.ts";
 import {
   carryClaudeUsageAcrossChecks,
   checkClaudeProviderStatus,
@@ -62,6 +66,7 @@ import {
 import { makeClaudeTokenUsageHistoryReader } from "../Layers/ClaudeTokenUsageHistory.ts";
 import {
   applyClaudeRateLimitInfoToAccountUsage,
+  showsClaudeRefusal,
   checkClaudeSignInRenewalDue,
   claudeScopedWindowsOf,
   claudeSignInEndsWindow,
@@ -117,7 +122,10 @@ const WINDOWS_PROBE_TTL = Duration.minutes(14);
 const FAILED_PROBE_TTL = Duration.seconds(30);
 const CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE = "Claude sign-in expired. Sign in again, then retry.";
 
-/** Cache handle for a Claude probe, with invalidation when live state contradicts it. */
+/**
+ * Caches one account's probe, keeping the original usage timestamps on cache
+ * hits. `invalidate` is for when live state contradicts it.
+ */
 export function makeCachedClaudeProbeHandle<A>(input: {
   readonly key: string;
   readonly instanceId: ProviderInstance["instanceId"];
@@ -171,16 +179,54 @@ export function makeCachedClaudeProbeHandle<A>(input: {
   });
 }
 
-/** Cache each account's probe and keep its original usage timestamps on cache hits. */
-export function makeCachedClaudeProbe<A>(input: {
-  readonly key: string;
-  readonly instanceId: ProviderInstance["instanceId"];
-  readonly readStored: ServerSettingsShape["readStored"];
-  readonly platform: NodeJS.Platform;
-  readonly probe: () => Effect.Effect<A>;
-  readonly successful: (result: A) => boolean;
+/**
+ * Handles Claude's live word on the account's limits: folds it into the
+ * snapshot, and reads usage again when that doesn't show the refused limit as
+ * spent. That covers a limit the reading doesn't list yet and one this version
+ * can't place, so a login that is out doesn't keep showing room until the next
+ * check.
+ */
+export function makeClaudeRateLimitHandler(input: {
+  readonly getSnapshot: Effect.Effect<ServerProvider>;
+  readonly patchSnapshot: (
+    patch: (current: ServerProvider) => ServerProvider | null,
+  ) => Effect.Effect<void>;
+  readonly invalidateUsageCaches: Effect.Effect<void>;
+  readonly refresh: Effect.Effect<void>;
+  readonly lastProbeMsRef: Ref.Ref<number>;
+  readonly probeScope: Scope.Scope;
 }) {
-  return makeCachedClaudeProbeHandle(input).pipe(Effect.map((handle) => handle.read));
+  return (report: ClaudeRateLimitReport) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const checkedAt = DateTime.formatIso(now);
+      yield* input.patchSnapshot((current) => {
+        // The event describes the chat account. When usage is read for
+        // another account, it is not these numbers' to change.
+        if (claudeChatAndUsageAccountsDiffer(current.auth)) return null;
+        const accountUsage = applyClaudeRateLimitInfoToAccountUsage(
+          current.accountUsage,
+          report,
+          checkedAt,
+        );
+        return accountUsage ? { ...current, accountUsage } : null;
+      });
+      if (!isBlockingClaudeRateLimit(report)) return;
+
+      const nowMs = DateTime.toEpochMillis(now);
+      const after = yield* input.getSnapshot;
+      if (
+        claudeChatAndUsageAccountsDiffer(after.auth) ||
+        showsClaudeRefusal(after.accountUsage, report, nowMs)
+      ) {
+        return;
+      }
+      const lastMs = yield* Ref.get(input.lastProbeMsRef);
+      if (nowMs - lastMs < UNCLASSIFIED_ERROR_PROBE_MIN_INTERVAL_MS) return;
+      yield* Ref.set(input.lastProbeMsRef, nowMs);
+      yield* input.invalidateUsageCaches;
+      yield* input.refresh.pipe(Effect.forkIn(input.probeScope), Effect.asVoid);
+    });
 }
 
 function clearClaudeLiveVerifiedStatus(provider: ServerProvider): ServerProvider {
@@ -607,7 +653,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       // Plan usage for an instance that chats on a long-lived token, read on
       // its normal sign-in. Every other instance reads it in the capabilities
       // probe above, so no second Claude process starts for it.
-      const readNormalSignInUsage = yield* makeCachedClaudeProbe({
+      const normalSignInUsageProbe = yield* makeCachedClaudeProbeHandle({
         ...probeOptions,
         key: "usage",
         probe: () =>
@@ -616,6 +662,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
           ),
         successful: (check) => check._tag === "Fresh",
       });
+      const readNormalSignInUsage = normalSignInUsageProbe.read;
       const settleScopedWindows = makeClaudeScopedWindowResolver();
 
       // The stored sign-in's end as last read. A read that didn't finish (a
@@ -850,6 +897,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       // driver instance.
       const lastUnclassifiedErrorProbeMsRef = yield* Ref.make(0);
       const lastVerifiedAuthProbeMsRef = yield* Ref.make(0);
+      const lastRefusalProbeMsRef = yield* Ref.make(0);
       const errorProbeScope = yield* Scope.make("sequential");
       yield* Effect.addFinalizer(() => Scope.close(errorProbeScope, Exit.void));
 
@@ -949,21 +997,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
           if (claudeChatAndUsageAccountsDiffer(current.auth)) return undefined;
           return usageLimitFromAccountUsage(current.accountUsage, yield* Clock.currentTimeMillis);
         }),
-        onAccountRateLimitsUpdated: (rateLimitInfo) =>
-          Effect.gen(function* () {
-            const checkedAt = DateTime.formatIso(yield* DateTime.now);
-            yield* snapshot.patchSnapshot((current) => {
-              // The event describes the chat account. When usage is read for
-              // another account, it is not these numbers' to change.
-              if (claudeChatAndUsageAccountsDiffer(current.auth)) return null;
-              const accountUsage = applyClaudeRateLimitInfoToAccountUsage(
-                current.accountUsage,
-                rateLimitInfo,
-                checkedAt,
-              );
-              return accountUsage ? { ...current, accountUsage } : null;
-            });
-          }),
+        onAccountRateLimitsUpdated: makeClaudeRateLimitHandler({
+          getSnapshot: snapshot.getSnapshot,
+          patchSnapshot: snapshot.patchSnapshot,
+          invalidateUsageCaches: Effect.andThen(
+            capabilitiesProbe.invalidate,
+            normalSignInUsageProbe.invalidate,
+          ),
+          refresh: snapshot.refresh.pipe(Effect.asVoid),
+          lastProbeMsRef: lastRefusalProbeMsRef,
+          probeScope: errorProbeScope,
+        }),
         onChatAuthStateChanged: makeClaudeChatAuthStateHandler({
           getSnapshot: snapshot.getSnapshot,
           patchSnapshot: snapshot.patchSnapshot,
