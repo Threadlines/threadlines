@@ -27,11 +27,13 @@ import {
   type ProviderSignInFlowView,
 } from "./providerSignIn";
 
+export const SIGN_IN_INSTRUCTION = "Complete the browser step and come back here.";
+
 export function buildProviderSignInNotice({
   id,
   severity = "error",
   providerLabel,
-  instruction = "Complete the browser step and come back here.",
+  instruction = SIGN_IN_INSTRUCTION,
   detailSuffix,
   extraActions,
   signIn,

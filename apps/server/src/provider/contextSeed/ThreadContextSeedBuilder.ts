@@ -179,6 +179,33 @@ interface MergedToolActivity {
   readonly command: string | undefined;
   readonly createdAt: string;
   readonly isCheckpointFiles: boolean;
+  /** Turned down before it ran: the next agent must not take it as done. */
+  readonly declined: boolean;
+}
+
+/**
+ * The tool calls whose last approval was turned down or cancelled. Not every
+ * agent says so on the step itself: Claude and most ACP agents report it as failed.
+ */
+function collectDeclinedCallIds(activities: ReadonlyArray<RawToolActivity>): ReadonlySet<string> {
+  const callIdByRequest = new Map<string, string>();
+  const declined = new Set<string>();
+  for (const activity of activities) {
+    if (activity.kind !== "approval.requested" && activity.kind !== "approval.resolved") continue;
+    const payload = asRecord(activity.payload);
+    const requestId = asNonEmptyString(payload?.requestId);
+    if (requestId === undefined) continue;
+    if (activity.kind === "approval.requested") {
+      const callId = asNonEmptyString(payload?.toolCallId);
+      if (callId !== undefined) callIdByRequest.set(requestId, callId);
+      continue;
+    }
+    const callId = callIdByRequest.get(requestId);
+    if (callId === undefined) continue;
+    if (payload?.decision === "decline" || payload?.decision === "cancel") declined.add(callId);
+    else declined.delete(callId);
+  }
+  return declined;
 }
 
 function toolLifecycleRank(kind: string | undefined): number {
@@ -318,6 +345,7 @@ function deduplicateToolActivities(
 ): ReadonlyArray<MergedToolActivity> {
   const ordered: Array<MergedToolActivity> = [];
   const byCallId = new Map<string, { index: number; rank: number; entry: MergedToolActivity }>();
+  const declinedCallIds = collectDeclinedCallIds(activities);
 
   for (const activity of activities) {
     if (activity.tone !== "tool") continue;
@@ -345,6 +373,11 @@ function deduplicateToolActivities(
       command,
       createdAt: activity.createdAt,
       isCheckpointFiles,
+      declined:
+        status === "declined" ||
+        asRecord(asRecord(payload?.data)?.item)?.status === "declined" ||
+        // Turned down once, it can still have run in the end.
+        (callId !== undefined && declinedCallIds.has(callId) && extractExitCode(payload) !== 0),
     };
 
     if (callId === undefined) {
@@ -432,10 +465,24 @@ function formatToolEntryText(
     readonly includeCommandOutput: boolean;
   },
 ): string | undefined {
+  const text = describeToolEntry(activity, options);
+  return text !== undefined && activity.declined ? `${text} (declined)` : text;
+}
+
+function describeToolEntry(
+  activity: MergedToolActivity,
+  options: {
+    readonly knownRoots: ReadonlyArray<string>;
+    readonly includeCommandOutput: boolean;
+  },
+): string | undefined {
   if (activity.itemType === "command_execution") {
     const cmd = activity.command ?? activity.detail;
     if (cmd === undefined) {
       return activity.summary;
+    }
+    if (activity.declined) {
+      return `Was not allowed to run \`${singleLineClip(cmd, MAX_COMMAND_CHARS)}\``;
     }
     const exitCode = extractExitCode(activity.payload);
     const failed = activity.status === "failed" || (exitCode !== undefined && exitCode !== 0);
@@ -467,6 +514,9 @@ function formatToolEntryText(
     const location = extractFileLocation(activity.payload);
     if (location !== undefined) {
       const formatted = formatToolPath(location, options.knownRoots);
+      if (activity.declined) {
+        return `Was not allowed to edit ${formatted.display}`;
+      }
       return formatted.outsideRepo
         ? `Edited ${formatted.display} (outside repo; not in moved checkout)`
         : `Edited ${formatted.display}`;

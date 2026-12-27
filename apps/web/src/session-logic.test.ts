@@ -3,6 +3,7 @@ import {
   MessageId,
   ProviderDriverKind,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
   type OrchestrationThreadActivity,
   type OrchestrationSubagent,
@@ -1074,6 +1075,38 @@ describe("findSidebarProposedPlan", () => {
 });
 
 describe("deriveWorkLogEntries", () => {
+  it("keeps a failed reply's agent once another agent joins the chat", () => {
+    const at = (second: number) => `2026-12-27T08:20:0${second}.000Z`;
+    const sent = (second: number, model: string) =>
+      makeActivity({
+        createdAt: at(second),
+        kind: "provider.turn.preparing",
+        tone: "info",
+        payload: { modelSelection: { instanceId: "opencode", model } },
+      });
+    const failed = (second: number) =>
+      makeActivity({
+        id: `failed-${second}`,
+        createdAt: at(second),
+        kind: "runtime.error",
+        summary: "Runtime error",
+        tone: "error",
+      });
+    const joined = {
+      ...makeActivity({ id: "joined", createdAt: at(4), kind: "tool.completed" }),
+      participantId: ThreadParticipantId.make("participant-codex"),
+    };
+    const entries = deriveWorkLogEntries(
+      [sent(1, "big-pickle"), failed(2), sent(3, "claude"), joined, failed(5)],
+      undefined,
+    );
+    const sentTo = (id: string) =>
+      entries.find((entry) => entry.id === id)?.sentTo?.modelSelection.model;
+    expect(sentTo("failed-2")).toBe("big-pickle");
+    // In a room, a send doesn't say which agent it went to.
+    expect(sentTo("failed-5")).toBeUndefined();
+  });
+
   it("shows safety buffering only while its matching turn is active", () => {
     const visible = makeActivity({
       id: "safety-buffering-visible",

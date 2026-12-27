@@ -1022,6 +1022,52 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
+  it("follows a new message when the chat got a few pixels shorter just before it", async () => {
+    const entries = messageEntries(
+      Array.from({ length: 24 }, (_, i) =>
+        chatMessage(`short-${i}`, i % 2 === 0 ? "user" : "assistant", `${i}. ${FILLER}`, i),
+      ),
+    );
+    const sent = messageEntries([
+      chatMessage("sent", "user", `${FILLER} ${FILLER}`, 30),
+      chatMessage("answer", "assistant", "Done.", 31),
+    ]);
+    const props = buildProps();
+    const renderList = (view: number, timelineEntries: TimelineEntry[]) => (
+      <div style={{ height: view, width: 520 }}>
+        <MessagesTimeline
+          {...props}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={timelineEntries}
+        />
+      </div>
+    );
+    const screen = await renderTimeline(renderList(460, entries));
+    try {
+      const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      const belowRows = document.createElement("div");
+      belowRows.style.height = "3px";
+      list.querySelector(".legend-list-content-container")!.after(belowRows);
+      await waitForListToSettle(list);
+      list.scrollTop = list.scrollHeight;
+      await nextFrames(3);
+      const end = list.scrollTop;
+
+      // Reading the position here makes the browser move it up 3px. The new
+      // rows then land before the list hears about either.
+      belowRows.style.height = "0px";
+      expect(list.scrollTop).toBe(end - 3);
+      await screen.rerender(renderList(440, [...entries, sent[0]!]));
+      await screen.rerender(renderList(440, [...entries, ...sent]));
+      await waitForListToSettle(list);
+      expect(list.scrollTop).toBeGreaterThan(end + 50);
+      expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBeLessThanOrEqual(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("keeps messages folded when they replace expanded messages after a scroll", async () => {
     const longText = Array.from({ length: 30 }, (_, i) => `Line ${i} of a long message.`).join(
       "\n",

@@ -27,6 +27,7 @@ import {
   ProviderSignInButton,
   type ProviderSignInFlowView,
 } from "./providerSignIn";
+import { SIGN_IN_INSTRUCTION } from "./providerReadinessNotice";
 import { StatusNoticeActionButtons, useProviderStatusRefresh } from "./statusNotice";
 
 export const PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS = 45_000;
@@ -164,6 +165,15 @@ export function resolveProviderStatusNoticeActions(
 }
 
 /**
+ * Beside a button that signs in, the agent's own login command (`codex login`,
+ * `claude auth login`) is the long way round. Any other command stays: only
+ * the user can run it.
+ */
+export function withoutLoginCommand(message: string): string {
+  return /`(?:wsl )?[\w-]+ (?:auth )?login\b/u.test(message) ? SIGN_IN_INSTRUCTION : message;
+}
+
+/**
  * Builds the provider-status notice, including delayed reveals for recoverable
  * probes. A slow or timed-out health check is usually about to heal in the
  * background, so it only earns the row after a sustained failure.
@@ -271,12 +281,17 @@ export function useProviderStatusNotice(input: {
         ? `${providerLabel} status check is taking longer than usual. Existing sessions may still work.`
         : (status.message ?? defaultMessage);
     const flowStatus = actions.signIn && signIn ? providerSignInStatusText(signIn) : null;
-    const detailText = refreshError ? `${message} ${refreshError}` : message;
+    const statusText = actions.signIn && signIn ? withoutLoginCommand(message) : message;
+    const detailText = refreshError ? `${statusText} ${refreshError}` : statusText;
 
     return {
       id: `provider-status:${status.instanceId}`,
       severity: status.status === "error" ? "error" : "warning",
-      lead: signInRunning ? `Signing in to ${providerLabel}.` : `${providerLabel} provider status`,
+      lead: signInRunning
+        ? `Signing in to ${providerLabel}.`
+        : actions.signIn
+          ? `${providerLabel} needs sign-in.`
+          : `${providerLabel} provider status`,
       detail: flowStatus ?? <LinkifiedText text={detailText} />,
       actions: (
         <>

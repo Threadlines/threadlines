@@ -575,6 +575,72 @@ describe("ThreadContextSeedBuilder", () => {
     }
   });
 
+  it("tells the next agent which steps were declined, however the last agent reported them", async () => {
+    let second = 0;
+    const activity = (kind: string, payload: object, summary = "Command") => ({
+      tone: kind.startsWith("approval") ? "approval" : "tool",
+      kind,
+      summary,
+      payload,
+      createdAt: `2026-12-27T08:24:${String((second += 1)).padStart(2, "0")}.000Z`,
+    });
+    const command = (toolCallId: string, text: string, status: string, data: object = {}) =>
+      activity("tool.completed", {
+        itemType: "command_execution",
+        toolCallId,
+        status,
+        detail: text,
+        data: { command: text, ...data },
+      });
+    const asked = (requestId: string, toolCallId: string) =>
+      activity("approval.requested", { requestId, toolCallId });
+    const answered = (requestId: string, decision: string) =>
+      activity("approval.resolved", { requestId, decision });
+    const thread = fakeThread(
+      [{ role: "user", text: "Clean up", createdAt: "2026-12-27T08:24:00.000Z" }],
+      [
+        // OpenCode and Codex mark the step itself.
+        command("call-1", "rm README.md", "declined", { exitCode: -1, output: "rejected by user" }),
+        // Claude and ACP agents only say it failed.
+        asked("ask-2", "call-2"),
+        answered("ask-2", "decline"),
+        command("call-2", "rm notes.txt", "failed", { output: "User declined tool execution." }),
+        asked("ask-3", "call-3"),
+        answered("ask-3", "cancel"),
+        activity(
+          "tool.completed",
+          {
+            itemType: "file_change",
+            toolCallId: "call-3",
+            status: "failed",
+            detail: "src/cart.js",
+          },
+          "File change",
+        ),
+        // Asked twice and allowed in the end, it ran.
+        asked("ask-4a", "call-4"),
+        answered("ask-4a", "decline"),
+        asked("ask-4b", "call-4"),
+        answered("ask-4b", "accept"),
+        command("call-4", "npm test", "completed", { exitCode: 0 }),
+        // Its result says it ran, whatever the last answer was.
+        asked("ask-5", "call-5"),
+        answered("ask-5", "decline"),
+        command("call-5", "npm run lint", "completed", { exitCode: 0 }),
+      ],
+    );
+
+    const seed = Option.getOrThrow(await build({ thread }));
+
+    expect(seed.entries.filter(({ kind }) => kind === "tool").map(({ text }) => text)).toEqual([
+      "Was not allowed to run `rm README.md` (declined)",
+      "Was not allowed to run `rm notes.txt` (declined)",
+      "Was not allowed to edit src/cart.js (declined)",
+      "Ran `npm test`",
+      "Ran `npm run lint`",
+    ]);
+  });
+
   it("includes waiting proposed plans and ignores post-reply checkpoint file changes for interruptedTurn", async () => {
     const thread = {
       messages: [

@@ -22,6 +22,7 @@ import {
   ModelSelection,
   isProviderDriverKind,
   isProviderInstanceId,
+  type MessageAgentModel,
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationLatestTurn,
   type OrchestrationSubagent,
@@ -236,6 +237,9 @@ export interface WorkLogEntry {
   /** The command has no result, whatever `executionState` says: it went on in
    *  the background or the chat moved on while it ran, or it was stopped. */
   unfinished?: "running" | "stopped";
+  /** On an error that came without its turn, as most do: the agent its message
+   *  went to, which it stays under once the chat goes on with another. */
+  sentTo?: MessageAgentModel;
   /** Set on a failed step that never ran because something turned it down:
    *  it reads as blocked, not as something that went wrong. */
   blocked?: WorkLogStepBlock;
@@ -1725,6 +1729,42 @@ export function deriveTurnDispatchedModelSelections(
   return { byTurn, latest };
 }
 
+/** Kept per send, so an error's agent stays the same object between renders. */
+const sendStamps = new WeakMap<OrchestrationThreadActivity, MessageAgentModel | null>();
+
+function sendStamp(send: OrchestrationThreadActivity): MessageAgentModel | null {
+  let stamp = sendStamps.get(send);
+  if (stamp === undefined) {
+    const modelSelection = Option.getOrNull(
+      decodeModelSelection(asRecord(send.payload)?.modelSelection),
+    );
+    stamp = modelSelection && { modelSelection, nameIndex: 1 };
+    sendStamps.set(send, stamp);
+  }
+  return stamp;
+}
+
+/** Who the message before each error went to, for errors that came without
+ *  their turn. By activity id. Ends at another agent's first step in the chat:
+ *  from there a send doesn't say which agent it went to. */
+function collectErrorSends(
+  ordered: ReadonlyArray<OrchestrationThreadActivity>,
+): ReadonlyMap<string, MessageAgentModel> {
+  const sends = new Map<string, MessageAgentModel>();
+  let latest: MessageAgentModel | null = null;
+  for (const activity of ordered) {
+    if (activity.sideTurnId !== undefined) continue;
+    if (activity.participantId != null) break;
+    if (activity.turnId) continue;
+    if (activity.kind === "provider.turn.preparing") {
+      latest = sendStamp(activity) ?? latest;
+    } else if (activity.tone === "error" && latest !== null) {
+      sends.set(activity.id, latest);
+    }
+  }
+  return sends;
+}
+
 function subagentResultEventSequence(
   previous: InternalSubagentRecord | undefined,
   activity: OrchestrationThreadActivity,
@@ -2886,6 +2926,7 @@ export function deriveWorkLogEntries(
   const denials = collectPermissionDenials(ordered);
   const approvalWaits = collectApprovalWaits(ordered);
   const workflowTaskIds = collectWorkflowTaskIds(ordered);
+  const errorSends = collectErrorSends(ordered);
   const entries = ordered
     // A denial is told on the step it turned down.
     .filter((activity) => permissionDenialToolUseId(activity) === null)
@@ -2932,7 +2973,11 @@ export function deriveWorkLogEntries(
     .filter((activity) => activity.summary !== "Checkpoint captured")
     .filter((activity) => !isPlanBoundaryToolActivity(activity))
     .filter((activity) => !isSubagentNotificationReplayActivity(activity))
-    .map((activity) => toDerivedWorkLogEntry(activity, agentTaskIndex));
+    .map((activity) => {
+      const entry = toDerivedWorkLogEntry(activity, agentTaskIndex);
+      const sentTo = errorSends.get(activity.id);
+      return sentTo ? { ...entry, sentTo } : entry;
+    });
   // `activityKind` and `redactedThinking` stay on the emitted entries: the
   // conversation timeline keys its agent-lifecycle parking on the former and
   // its private-thinking row suppression on the latter. Only the

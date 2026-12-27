@@ -3255,6 +3255,15 @@ describe("createUpwardScrollDetector", () => {
     expect(detector.observe(at(4_400, 5_300))).toBe(true);
   });
 
+  it("ignores a few pixels lost just before a new message lands, then hears the reader again", () => {
+    const detector = createUpwardScrollDetector();
+    detector.observe(at(4_200));
+    expect(detector.observe(at(4_197, 5_150))).toBe(false);
+    expect(detector.observe(at(4_100, 5_150))).toBe(true);
+    // A real scroll up still counts while the chat grows under it.
+    expect(detector.observe(at(4_000, 5_300))).toBe(true);
+  });
+
   it("ignores a small move that stays at the end", () => {
     const detector = createUpwardScrollDetector();
     detector.observe(at(4_200));

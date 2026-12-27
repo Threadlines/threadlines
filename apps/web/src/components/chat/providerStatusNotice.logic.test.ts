@@ -9,6 +9,7 @@ import {
   PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS,
   PROVIDER_STATUS_TIMEOUT_NOTICE_DELAY_MS,
   shouldShowProviderStatusNotice,
+  withoutLoginCommand,
 } from "./providerStatusNotice";
 
 const CHECKED_AT_MS = Date.UTC(2026, 5, 1, 12, 0, 0);
@@ -32,6 +33,23 @@ function makeProvider(overrides: Partial<ServerProvider> = {}): ServerProvider {
     ...overrides,
   };
 }
+
+describe("withoutLoginCommand", () => {
+  it("drops the command the Sign in button runs, and keeps what only the user can do", () => {
+    const vertex =
+      "Sign in to Google Cloud on the computer that runs Threadlines: `gcloud auth application-default login`.";
+    const muse = "Sign in with your Meta account to use your plan (`muse logout`, then Sign in).";
+    for (const message of [
+      "Codex CLI is not authenticated. Run `codex login` and try again.",
+      "Claude is not signed in. Run `claude auth login` to sign in.",
+      "fx isn't signed in. Use Sign in, or run `wsl fx login` in a terminal.",
+    ]) {
+      expect(withoutLoginCommand(message)).toBe("Complete the browser step and come back here.");
+    }
+    expect(withoutLoginCommand(vertex)).toBe(vertex);
+    expect(withoutLoginCommand(muse)).toBe(muse);
+  });
+});
 
 describe("shouldShowProviderStatusNotice", () => {
   it("hides pending Codex probe status before the slow notice delay", () => {
