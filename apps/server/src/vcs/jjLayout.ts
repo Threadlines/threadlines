@@ -575,32 +575,32 @@ export function forgetRecordedJjWorkspaceSync(jjRepoDir: string, workspaceName: 
   });
 }
 
+/** The recorded active bookmark of every workspace that has one, by workspace name. */
+export function readJjActiveBookmarksSync(jjRepoDir: string): ReadonlyMap<string, string> {
+  const raw = safeReadTextSync(NodePath.join(jjRepoDir, THREADLINES_JJ_WORKSPACE_STATE_FILE));
+  if (!raw) {
+    return new Map();
+  }
+  try {
+    const parsed = JSON.parse(raw) as { activeBookmarks?: unknown } | null;
+    return new Map(
+      Object.entries(parsed?.activeBookmarks ?? {}).flatMap(([workspaceName, value]) =>
+        typeof value === "string" && value.trim().length > 0
+          ? [[workspaceName, value.trim()] as const]
+          : [],
+      ),
+    );
+  } catch {
+    // ignore corrupt state file
+    return new Map();
+  }
+}
+
 export function readJjWorkspaceActiveBookmarkSync(
   jjRepoDir: string,
   workspaceName: string,
 ): string | null {
-  const raw = safeReadTextSync(NodePath.join(jjRepoDir, THREADLINES_JJ_WORKSPACE_STATE_FILE));
-  if (!raw) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      "activeBookmarks" in parsed &&
-      typeof (parsed as { activeBookmarks?: unknown }).activeBookmarks === "object" &&
-      (parsed as { activeBookmarks?: unknown }).activeBookmarks !== null
-    ) {
-      const value = (parsed as { activeBookmarks: Record<string, unknown> }).activeBookmarks[
-        workspaceName
-      ];
-      return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-    }
-  } catch {
-    // ignore corrupt state file
-  }
-  return null;
+  return readJjActiveBookmarksSync(jjRepoDir).get(workspaceName) ?? null;
 }
 
 export function writeJjWorkspaceActiveBookmarkSync(

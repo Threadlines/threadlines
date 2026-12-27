@@ -411,27 +411,31 @@ describe("JjVcsWorkflow", () => {
       "utf8",
     );
     const jjCalls: string[][] = [];
+    let bookmarkTip = "b".repeat(40);
+    const restored = new Map<string, string>();
 
     const layer = makeWorkflowLayer((input) => {
       const sub = input.args.filter((a) => !a.startsWith("--color") && !a.startsWith("--no-pager"));
       jjCalls.push(sub);
       if (sub[0] === "workspace" && sub[1] === "list") {
-        const isSecondary =
-          NodeFS.realpathSync.native(input.cwd) === NodeFS.realpathSync.native(secondary);
+        const cwd = NodeFS.realpathSync.native(input.cwd);
+        const isCurrent = (path: string) => (NodeFS.realpathSync.native(path) === cwd ? "1" : "0");
+        const listed = [["default", root, isCurrent(root), "a".repeat(40), "main"]];
+        if (NodeFS.existsSync(secondary)) {
+          listed.push(["ws-feat", secondary, isCurrent(secondary), "b".repeat(40), "feat/ws"]);
+        }
+        for (const [name, path] of restored) {
+          listed.push([name, path, isCurrent(path), "b".repeat(40), ""]);
+        }
         return okOut(
-          [
-            ["default", root, isSecondary ? "0" : "1", "a".repeat(40), "main"].join(JJ_FIELD_SEP),
-            ["ws-feat", secondary, isSecondary ? "1" : "0", "b".repeat(40), "feat/ws"].join(
-              JJ_FIELD_SEP,
-            ),
-          ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
+          listed.map((fields) => fields.join(JJ_FIELD_SEP)).join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
         );
       }
       if (sub[0] === "bookmark" && sub[1] === "list") {
         return okOut(
           [
             ["main", "", "1", "0", "0", "a".repeat(40), "0"].join(JJ_FIELD_SEP),
-            ["feat/ws", "", "1", "0", "0", "b".repeat(40), "1"].join(JJ_FIELD_SEP),
+            ["feat/ws", "", "1", "0", "0", bookmarkTip, "1"].join(JJ_FIELD_SEP),
           ].join(JJ_RECORD_SEP) + JJ_RECORD_SEP,
         );
       }
@@ -445,7 +449,10 @@ describe("JjVcsWorkflow", () => {
       if (sub[0] === "diff" && sub[1] === "--git") {
         return okOut("diff --git a/wip.ts b/wip.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+wip\n");
       }
-      if (sub[0] === "workspace" && sub[1] === "add") return addWorkspaceLikeJj(sub[2]!, jjRepoDir);
+      if (sub[0] === "workspace" && sub[1] === "add") {
+        restored.set(sub[4]!, sub[2]!);
+        return addWorkspaceLikeJj(sub[2]!, jjRepoDir);
+      }
       if (sub[0] === "bookmark" && sub[1] === "create" && sub[2] === "feat/ws") {
         return errOut("Error: Bookmark already exists: feat/ws");
       }
@@ -484,24 +491,44 @@ describe("JjVcsWorkflow", () => {
     expect(snapshots.snapshots[0]?.branch).toBe("feat/ws");
     expect(snapshots.snapshots[0]?.hasWorkingTreeChanges).toBe(true);
 
-    // The snapshot brings its files back byte for byte, whatever .gitattributes says.
+    // The snapshot brings its files back byte for byte, whatever .gitattributes says,
+    // on the bookmark that removing the workspace kept.
     const { refName } = snapshots.snapshots[0]!;
-    const restoreFiles = async () => {
+    const restore = async (branch?: string) => {
       const path = NodePath.join(makeTempDir("jj-restored-"), "ws");
-      await Effect.runPromise(
+      jjCalls.length = 0;
+      const { worktree } = await Effect.runPromise(
         workflow.restoreWorktreeSnapshot({
           cwd: root,
           refName,
-          branch: "feat/restored",
           path,
           deleteSnapshot: false,
+          ...(branch !== undefined ? { branch } : {}),
         }),
       );
-      return ["wip.ts", "wip.bat"].map((name) =>
-        NodeFS.readFileSync(NodePath.join(path, name), "utf8"),
-      );
+      const add = jjCalls.find((call) => call[0] === "workspace" && call[1] === "add") ?? [];
+      return {
+        bookmark: worktree.refName,
+        base: add[add.indexOf("-r") + 1],
+        files: ["wip.ts", "wip.bat"].map((name) =>
+          NodeFS.readFileSync(NodePath.join(path, name), "utf8"),
+        ),
+      };
     };
-    expect(await restoreFiles()).toEqual([wip, "echo wip\n"]);
+    const onIt = { bookmark: "feat/ws", base: "b".repeat(40), files: [wip, "echo wip\n"] };
+    expect(await restore()).toEqual(onIt);
+    const [restoredName = ""] = restored.keys();
+    expect(readJjWorkspaceActiveBookmarkSync(jjRepoDir, restoredName)).toBe("feat/ws");
+
+    // The restored workspace uses it now, so another one gets its own. So does one
+    // whose bookmark has moved on.
+    const onItsOwn = { ...onIt, bookmark: "feature/feat/ws-restored" };
+    expect(await restore()).toEqual(onItsOwn);
+    writeJjWorkspaceActiveBookmarkSync(jjRepoDir, restoredName, null);
+    bookmarkTip = "c".repeat(40);
+    expect(await restore()).toEqual(onItsOwn);
+    await expect(restore("feat/ws")).rejects.toThrow("already exists on another commit");
+    expect(jjCalls.some((call) => call[0] === "workspace" && call[1] === "add")).toBe(false);
 
     // One from before that was so does not say it is, and goes back the way Git took it.
     const git = (args: string[], input?: string) =>
@@ -515,7 +542,7 @@ describe("JjVcsWorkflow", () => {
     expect(older).not.toBe(message);
     const commit = git(["commit-tree", `${refName}^{tree}`, "-F", "-"], older).trim();
     git(["update-ref", refName, commit]);
-    expect(await restoreFiles()).toEqual([wip, "echo wip\r\n"]);
+    expect((await restore()).files).toEqual([wip, "echo wip\r\n"]);
   });
 
   it("fails closed on revset errors, rebases @ when fetch fast-forwards a tracked parent bookmark, and lists parent-bookmark workspaces", async () => {

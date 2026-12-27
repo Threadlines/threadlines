@@ -29,9 +29,11 @@ import {
 import {
   mergeGitStatusParts,
   parseRepositoryWebUrlFromRemoteUrl,
+  resolveAutoFeatureBranchName,
   sanitizeBranchFragment,
 } from "@threadlines/shared/git";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -63,6 +65,7 @@ import {
   forgetRecordedJjWorkspaceSync,
   isPathStrictlyWithin,
   type JjWorkspaceLayout,
+  readJjActiveBookmarksSync,
   readJjFolderIdentitySync,
   readJjWorkspaceActiveBookmarkSync,
   readRecordedJjWorkspacesSync,
@@ -3743,6 +3746,63 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     yield* runBackingGit(operation, layout, ["update-ref", "-d", input.refName]);
   });
 
+  /**
+   * The bookmark a restored workspace works on, as in a Git checkout: its own if
+   * that is still where the workspace left it and no other workspace is on it.
+   * Otherwise a new one, so the restored work never lands on top of newer commits.
+   * Null when the workspace had none.
+   */
+  const resolveRestoreBookmark = Effect.fn("JjVcsWorkflow.resolveRestoreBookmark")(function* (
+    layout: JjWorkspaceLayout,
+    snapshot: ParsedWorktreeSnapshot,
+    input: Parameters<GitVcsDriverShape["restoreWorktreeSnapshot"]>[0],
+  ): Effect.fn.Return<{ readonly name: string; readonly exists: boolean } | null, GitCommandError> {
+    const requested = input.branch?.trim() || null;
+    const name = requested ?? snapshot.branch;
+    if (name === null) {
+      return null;
+    }
+    const bookmarks = yield* listBookmarksInternal(layout.realWorkspaceRoot, true);
+    const local = bookmarks.filter((entry) => entry.remote === null && entry.present);
+    const existing = local.find((entry) => entry.name === name);
+    if (existing === undefined) {
+      return { name, exists: false };
+    }
+    // Only what a workspace recorded counts. One without a record shows any bookmark
+    // on its commit, and the main one often shares that with a new thread.
+    const isInUse = [...readJjActiveBookmarksSync(layout.realJjRepoDir).values()].includes(name);
+    if (!existing.conflict && existing.commitId === snapshot.headSha && !isInUse) {
+      return { name, exists: true };
+    }
+    if (requested !== null) {
+      return yield* new GitCommandError({
+        operation: "JjVcsWorkflow.restoreWorktreeSnapshot",
+        command: "jj workspace add",
+        cwd: input.cwd,
+        detail: `Bookmark '${name}' already exists on another commit or workspace.`,
+      });
+    }
+    const branchPrefix = yield* Option.match(serverSettings, {
+      onNone: () => Effect.succeed(undefined),
+      onSome: (service) =>
+        service.getSettings.pipe(
+          Effect.map(
+            (settings) =>
+              resolveEffectiveSourceControlSettings(settings, input.projectId).branchPrefix,
+          ),
+          Effect.catch(() => Effect.succeed(undefined)),
+        ),
+    });
+    return {
+      name: resolveAutoFeatureBranchName(
+        local.map((entry) => entry.name),
+        `${name}-restored`,
+        branchPrefix,
+      ),
+      exists: false,
+    };
+  });
+
   const restoreWorktreeSnapshot: GitVcsDriverShape["restoreWorktreeSnapshot"] = Effect.fn(
     "JjVcsWorkflow.restoreWorktreeSnapshot",
   )(function* (input): Effect.fn.Return<VcsRestoreWorktreeSnapshotResult, GitCommandError> {
@@ -3755,7 +3815,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         detail: `Invalid worktree snapshot ref: ${input.refName}`,
       });
     }
-    yield* requireLayout(operation, input.cwd);
+    const layout = yield* requireLayout(operation, input.cwd);
     const snapshots = yield* readWorktreeSnapshots(input.cwd);
     const snapshot = snapshots.find((s) => s.refName === input.refName);
     if (!snapshot) {
@@ -3766,17 +3826,24 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         detail: `Recovery snapshot "${input.refName}" was not found.`,
       });
     }
-    const baseRef = snapshot.headSha ?? snapshot.branch ?? "trunk()";
-    const newBranch = input.branch?.trim() || snapshot.branch || undefined;
+    const bookmark = yield* resolveRestoreBookmark(layout, snapshot, input);
     const created = yield* createWorktree({
       cwd: input.cwd,
       ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
-      refName: baseRef,
-      ...(newBranch ? { newRefName: newBranch } : {}),
+      // The bookmark can move meanwhile, and the files belong on this commit.
+      refName: snapshot.headSha ?? "root()",
+      ...(bookmark && !bookmark.exists ? { newRefName: bookmark.name } : {}),
       path: input.path ?? null,
     });
 
     const targetLayout = yield* requireLayout(operation, created.worktree.path);
+    if (bookmark?.exists) {
+      writeJjWorkspaceActiveBookmarkSync(
+        layout.realJjRepoDir,
+        yield* resolveCurrentWorkspaceName(targetLayout.realWorkspaceRoot, targetLayout),
+        bookmark.name,
+      );
+    }
     const tempIndex = NodePath.join(
       NodeOS.tmpdir(),
       `threadlines-jj-ws-restore-${process.pid}-${randomUUID()}`,
@@ -3857,7 +3924,10 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     }
 
     return {
-      worktree: created.worktree,
+      worktree: {
+        path: created.worktree.path,
+        refName: bookmark?.name ?? created.worktree.refName,
+      },
       restoredChanges: snapshot.hasWorkingTreeChanges,
       snapshotDeleted,
     };
