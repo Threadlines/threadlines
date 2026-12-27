@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 import { CommandId, ThreadId, type OrchestrationCommand } from "@threadlines/contracts";
 import { storedToolPictures } from "@threadlines/shared/chatMedia";
 import * as Effect from "effect/Effect";
-import { expect, it, onTestFinished } from "vite-plus/test";
+import { expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import {
   generatedPicturePayload,
@@ -56,7 +56,11 @@ it("gives an older client the step it would have had, in both shapes", async () 
 it("lets the step through with its bytes when the disk is too slow", async () => {
   const store = await makeStore(0);
   const payload = screenshotPayload(testPng(1));
+  // The time runs out before the write gets a turn, however fast the disk is.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => void vi.useRealTimers());
   const prepared = store.prepare(append(payload))!;
+  vi.runAllTimers();
   const { command, failure } = await prepared.ready;
   expect(failure).toBeDefined();
   expect(payloadOf(command)).toEqual(payload);
