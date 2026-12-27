@@ -5906,7 +5906,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   lastAttempt,
                 )
               : undefined;
-      const savedModel = retryRoute?.savesPick ? retryRoute.modelSelection : pickedModel;
+      // A picked account the message still has to reach stays saved.
+      const heldAccount = retryRoute?.binding?.pickedInstanceId;
+      const savedModel = retryRoute?.savesPick
+        ? retryRoute.modelSelection
+        : pickedModel && heldAccount
+          ? { ...pickedModel, instanceId: heldAccount }
+          : pickedModel;
       // Mirrors thread.turn.start, but re-points at the persisted last user
       // message instead of appending a new one: the transcript keeps a single
       // bubble and attachments are reused as stored. A projected lastError is

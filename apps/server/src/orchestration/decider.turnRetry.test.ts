@@ -1313,6 +1313,29 @@ describe("decider continue at reset", () => {
       expect(readModel.threads[0]?.modelSelection).toEqual(moved);
     });
 
+    it("keeps the pick saved when Retry also changes the model", async () => {
+      const model = `${original.model}-next`;
+      const snapshot = withoutRoom(withThird(fable(true), false));
+      const { events, readModel } = await run(
+        before(third, original, moved),
+        { ...retryCommand, retryModel: { ...original, model } },
+        {
+          ...snapshot,
+          providers: snapshot.providers.map((provider) => ({
+            ...provider,
+            models: [...provider.models, { ...provider.models[0]!, slug: model }],
+          })),
+        },
+        { ...last, instanceId: primary, sourceInstanceId: third, pickedInstanceId: alternate },
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, model },
+        usageBinding: { pickedInstanceId: alternate },
+      });
+      expect(readModel.threads[0]?.modelSelection).toEqual({ ...moved, model });
+    });
+
     it.each([
       { after: "its first attempt", accountPick: null },
       { after: "a retry that stayed on the saved account", accountPick: "send" },

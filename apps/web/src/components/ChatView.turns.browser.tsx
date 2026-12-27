@@ -4,6 +4,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   MessageId,
+  type ModelSelection,
   OutsideAgentConnectionId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -1550,6 +1551,52 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  const gpt5On = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "gpt-5" });
+
+  /** The message keeps what it was first sent with. A Retry only leaves its own activity. */
+  const attempts = (sent: ModelSelection, retriedWith: ModelSelection | null) => ({
+    modelSelection: retriedWith ?? sent,
+    messages: createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-retry"),
+      targetText: "Check the changes.",
+    }).threads[0]!.messages.map((message) => ({
+      ...message,
+      agentModels: { primary: { modelSelection: sent, nameIndex: 1 } },
+    })),
+    activities: retriedWith
+      ? [
+          {
+            id: EventId.make("retry-preparing"),
+            tone: "info" as const,
+            kind: "provider.turn.preparing",
+            summary: "Preparing provider turn",
+            payload: { phase: "preparing", modelSelection: retriedWith },
+            turnId: null,
+            createdAt: isoAt(600),
+          },
+        ]
+      : [],
+  });
+
+  it("uses another account picked for the model the last Retry changed to", async () => {
+    const sent = gpt5On("codex");
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      attempts(sent, { ...sent, model: "gpt-5.5" }),
+    );
+    try {
+      await pickModel("GPT-5.5", /Team/);
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          retryAccount: { instanceId: "alternate", model: "gpt-5.5" },
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it.each([
     { sentTo: "codex", retriedOn: null, pick: "alternate" },
     // The message keeps the account it was sent to. The last attempt ran on another.
@@ -1557,31 +1604,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   ])(
     "goes on with the work when Retry is on another account and model ($pick)",
     async (accounts) => {
-      const model = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "gpt-5" });
-      const { messages } = createSnapshotForTargetUser({
-        targetMessageId: MessageId.make("msg-user-retry"),
-        targetText: "Check the changes.",
-      }).threads[0]!;
-      const mounted = await mountFailedTurnWithTwoAccounts({
-        modelSelection: model(accounts.retriedOn ?? accounts.sentTo),
-        messages: messages.map((message) => ({
-          ...message,
-          agentModels: { primary: { modelSelection: model(accounts.sentTo), nameIndex: 1 } },
-        })),
-        activities: accounts.retriedOn
-          ? [
-              {
-                id: EventId.make("retry-preparing"),
-                tone: "info",
-                kind: "provider.turn.preparing",
-                summary: "Preparing provider turn",
-                payload: { phase: "preparing", modelSelection: model(accounts.retriedOn) },
-                turnId: null,
-                createdAt: isoAt(600),
-              },
-            ]
-          : [],
-      });
+      const mounted = await mountFailedTurnWithTwoAccounts(
+        attempts(gpt5On(accounts.sentTo), accounts.retriedOn ? gpt5On(accounts.retriedOn) : null),
+      );
       try {
         await pickModel("GPT-5.5", accounts.pick === "codex" ? /^Codex$/ : /Team/);
         await page.getByRole("button", { name: "Retry last message" }).click();

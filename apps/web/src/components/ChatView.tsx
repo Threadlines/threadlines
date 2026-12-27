@@ -477,6 +477,16 @@ const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
 // separate from drafts that may predate the failure or Stop, or follow an automatic switch.
 const retryPicks = new Map<string, RetryAccountPick>();
 
+/** What the message Retry sends again last went out on. An earlier Retry may have changed it. */
+function lastAttemptModel(thread: Thread, messageId: MessageId | null): ModelSelection {
+  return (
+    (hasRoomHistory(thread) ? null : lastSentModel(thread.activities)) ??
+    thread.messages.find((message) => message.id === messageId)?.agentModels?.primary
+      ?.modelSelection ??
+    thread.modelSelection
+  );
+}
+
 const LazyPullRequestThreadDialog = lazy(() =>
   import("./PullRequestThreadDialog").then((module) => ({
     default: module.PullRequestThreadDialog,
@@ -8686,11 +8696,7 @@ export default function ChatView(props: ChatViewProps) {
         : null;
     // Retry follows the message box, as a send does. Undefined until it is up.
     const shown = composerRef.current?.getSendContext().selectedModelSelection;
-    const sent =
-      (threadHasRoomHistory ? null : lastSentModel(activeThread.activities)) ??
-      activeThread.messages.find((message) => message.id === failedTurnMessageId)?.agentModels
-        ?.primary?.modelSelection ??
-      activeThread.modelSelection;
+    const sent = lastAttemptModel(activeThread, failedTurnMessageId);
     setTurnRetryDispatchingThreadId(threadId);
     try {
       // The failed message can't go again as it was to another agent, or to another
@@ -8783,7 +8789,6 @@ export default function ChatView(props: ChatViewProps) {
     isRetiredGrokThreadLocked,
     providerStatuses,
     selectedProviderEntry,
-    threadHasRoomHistory,
   ]);
 
   const failedTurnRetryAction = useMemo(
@@ -10583,7 +10588,7 @@ export default function ChatView(props: ChatViewProps) {
             (turnSinceSwitch(sent, activeThread.latestTurn) &&
               activeThread.session?.providerInstanceId !==
                 sent.automaticSwitchFromModel.instanceId)) &&
-          resolvedModel === (sent?.modelSelection.model ?? activeThread.modelSelection.model)
+          resolvedModel === lastAttemptModel(activeThread, retryMessageId).model
         ) {
           if (retryPicks.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
             const oldestKey = retryPicks.keys().next().value;
