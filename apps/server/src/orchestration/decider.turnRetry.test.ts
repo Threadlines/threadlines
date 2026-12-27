@@ -940,6 +940,7 @@ describe("decider continue at reset", () => {
         sourceInstanceId: primary,
         accountPick: "retry",
         pickedInstanceId: null,
+        retrySwitch: true,
         ran: true,
       },
     );
@@ -1158,6 +1159,7 @@ describe("decider continue at reset", () => {
       sourceInstanceId: primary,
       accountPick: null,
       pickedInstanceId: null,
+      retrySwitch: false,
       ran: false,
     };
     /** The alternate resets first, with or without its weekly Fable reading. */
@@ -1185,8 +1187,18 @@ describe("decider continue at reset", () => {
     const startOf = (events: Awaited<ReturnType<typeof run>>["events"]) =>
       events.find((event) => event.type === "thread.turn-start-requested")?.payload;
 
-    it.each([primary, alternate])("stays a move while the session is on %s", async (bound) => {
-      const { events } = await run(before(bound), retryCommand, fable(true), last);
+    it.each([
+      { after: "a failed move before binding", bound: primary, sent: moved, attempt: last },
+      { after: "a failed move after binding", bound: alternate, sent: moved, attempt: last },
+      {
+        after: "a failed return to the original account",
+        bound: alternate,
+        sent: original,
+        attempt: { ...last, instanceId: primary, retrySwitch: true },
+      },
+    ])("rechecks the automatic account at dispatch after $after", async (row) => {
+      const { bound, sent, attempt } = row;
+      const { events } = await run(before(bound, sent), retryCommand, fable(true), attempt);
 
       const start = startOf(events);
       expect(start).toMatchObject({

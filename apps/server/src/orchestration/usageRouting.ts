@@ -625,6 +625,8 @@ export interface LastAttempt {
   readonly accountPick: "send" | "retry" | "return" | null;
   /** The account the user picked for the message, wherever it went. */
   readonly pickedInstanceId: ProviderInstanceId | null;
+  /** Retry requested a change of session, even if it was going back to the original account. */
+  readonly retrySwitch: boolean;
   /** A turn started after it. */
   readonly ran: boolean;
 }
@@ -680,8 +682,10 @@ function unfinishedMove(
       return { from: picked, source, picked };
     }
   }
-  // Without it, only a move that switching chose is decided again, from the account it left.
-  return last.accountPick === null && left !== last.instanceId
+  // A failed return names the original account at both ends. The session it failed
+  // to leave is still an automatic destination and must prove its Fable allowance.
+  const failedReturn = last.retrySwitch && up != null && up !== left;
+  return last.accountPick === null && (left !== last.instanceId || failedReturn)
     ? { from: left, source: left, picked: null }
     : undefined;
 }

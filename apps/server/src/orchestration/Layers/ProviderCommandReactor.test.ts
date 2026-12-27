@@ -4593,6 +4593,46 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection.instanceId).toBe(primary);
     });
 
+    it("still checks Fable on the automatic account after a failed return and another failed move", async () => {
+      const third = ProviderInstanceId.make("codex-third");
+      const providers = [claude(primary, 40), claude(alternate.instanceId, 13), claude(third, 60)];
+      const pool = providers.map(({ instanceId }) => ({ instanceId, capPercent: 90 }));
+      const harness = await enrolled(providers, undefined, [], pool);
+      // The automatic account starts its session but loses its Fable reading before dispatch.
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = claude(alternate.instanceId, 13, false);
+            return session;
+          }),
+        ),
+      );
+      await startTurn(harness, "retry this message", { modelSelection: fable });
+      await harness.drain();
+      // Neither retry replaces that session. The user never picked any of these accounts.
+      failNextStart(harness);
+      await repeat(harness, "thread.turn.retry", "return-to-original");
+      providers[2] = claude(third, 5);
+      failNextStart(harness);
+      await repeat(harness, "thread.turn.retry", "move-to-third");
+      expect(harness.startSession.mock.calls).toMatchObject([
+        [expect.anything(), { providerInstanceId: alternate.instanceId }],
+        [expect.anything(), { providerInstanceId: primary }],
+        [expect.anything(), { providerInstanceId: third }],
+      ]);
+      providers[2] = claude(third, 60);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: fable,
+      });
+    });
+
     it("retries from the user's pick when switching chose another account and was refused", async () => {
       const picked = { ...fable, instanceId: ProviderInstanceId.make("codex-third") };
       const providers = [
