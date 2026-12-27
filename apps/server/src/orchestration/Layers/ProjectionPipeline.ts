@@ -47,6 +47,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   countPendingUserInputs,
   isStalePendingRequestFailureDetail,
+  USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 
 import { toPersistenceSqlError, type ProjectionRepositoryError } from "../../persistence/Errors.ts";
@@ -141,6 +142,11 @@ export const ORCHESTRATION_PROJECTOR_NAMES = {
   checkpoints: "projection.checkpoints",
   pendingApprovals: "projection.pending-approvals",
 } as const;
+
+/** The steps that open, answer or close a question to the user. */
+const QUESTION_ACTIVITY_KINDS: ReadonlySet<string> = new Set(
+  Object.values(USER_INPUT_ACTIVITY_KINDS),
+);
 
 type ProjectorName =
   (typeof ORCHESTRATION_PROJECTOR_NAMES)[keyof typeof ORCHESTRATION_PROJECTOR_NAMES];
@@ -520,8 +526,23 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       }
     });
 
+    /** Counts a thread's open questions from every question and answer in it. */
+    const countQuestions = Effect.fn("countQuestions")(function* (threadId: ThreadId) {
+      const promptActivities = yield* projectionThreadActivityRepository.listPromptsByThreadId({
+        threadId,
+      });
+      // Provider timestamps can arrive out of order; count in transcript order.
+      return countPendingUserInputs(
+        [...promptActivities].toSorted(
+          (left, right) =>
+            compareTranscriptOrder(left, right) || left.activityId.localeCompare(right.activityId),
+        ),
+      );
+    });
+
     const refreshThreadShellSummary = Effect.fn("refreshThreadShellSummary")(function* (
       threadId: ThreadId,
+      options?: { readonly questionsChanged?: boolean },
     ) {
       const existingRow = yield* projectionThreadRepository.getById({
         threadId,
@@ -530,27 +551,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         return;
       }
 
-      // This runs inside the projection transaction on every streamed message
-      // and session change, so it reads only the rows the summary depends on,
+      // This runs inside the projection transaction on every sent message and
+      // session change, so it reads only the rows the summary depends on,
       // never the thread's whole history.
-      const [latestUserMessageAt, proposedPlans, promptActivities, pendingApprovals] =
-        yield* Effect.all([
-          projectionThreadMessageRepository.getLatestUserWrittenAt({ threadId }),
-          projectionThreadProposedPlanRepository.listByThreadId({ threadId }),
-          projectionThreadActivityRepository.listPromptsByThreadId({ threadId }),
-          projectionPendingApprovalRepository.listByThreadId({ threadId }),
-        ]);
+      const [latestUserMessageAt, proposedPlans, pendingApprovals] = yield* Effect.all([
+        projectionThreadMessageRepository.getLatestUserWrittenAt({ threadId }),
+        projectionThreadProposedPlanRepository.listByThreadId({ threadId }),
+        projectionPendingApprovalRepository.listByThreadId({ threadId }),
+      ]);
 
       const pendingApprovalCount = pendingApprovals.filter(
         (approval) => approval.status === "pending",
       ).length;
-      // Provider timestamps can arrive out of order; count in transcript order.
-      const userInputCounts = countPendingUserInputs(
-        [...promptActivities].toSorted(
-          (left, right) =>
-            compareTranscriptOrder(left, right) || left.activityId.localeCompare(right.activityId),
-        ),
-      );
+      // A long chat holds hundreds of answered questions, spread over the whole
+      // file. The row says how many are open, so they are read only when that
+      // may change, or while one is: a wrong count can't leave the chat waiting.
+      const recount =
+        options?.questionsChanged === true || existingRow.value.pendingUserInputCount > 0;
+      const userInputCounts = recount ? yield* countQuestions(threadId) : {};
       const actionablePlan = hasActionableProposedPlan({
         latestTurnId: existingRow.value.latestTurnId,
         proposedPlans,
@@ -1570,7 +1588,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             return;
           }
           if (activityMayAffectThreadShellSummary(event.payload.activity)) {
-            yield* refreshThreadShellSummary(event.payload.threadId);
+            yield* refreshThreadShellSummary(event.payload.threadId, {
+              questionsChanged: QUESTION_ACTIVITY_KINDS.has(event.payload.activity.kind),
+            });
           }
           return;
         }
@@ -1749,7 +1769,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             ...(owesSeed ? { historySeedOwed: 1, historySeedMessageId: null } : {}),
             updatedAt: event.occurredAt,
           });
-          yield* refreshThreadShellSummary(event.payload.threadId);
+          // A revert can take away a question or its answer.
+          yield* refreshThreadShellSummary(event.payload.threadId, { questionsChanged: true });
           return;
         }
 
