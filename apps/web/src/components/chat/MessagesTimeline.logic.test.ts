@@ -1764,27 +1764,28 @@ describe("finished turns and the live step", () => {
       });
     });
 
-    it("draws the work of an agent it asked, and folds the question once that is answered", () => {
-      const sideTurnId = SideTurnId.make("side");
-      const asked = (state: "answering" | "answered") => {
-        const question = userEntry("ask", at(4)).message;
-        const view: SideAnswerView = {
-          sideTurnId,
-          participantId: "reviewer" as never,
-          kind: "ask",
-          askedBy: { participantId: null },
-          question: { ...question, sideTurnId, fromAgent: { participantId: null } },
-          answer:
-            state === "answered"
-              ? { ...assistantEntry("reply", at(8), at(8)).message, sideTurnId }
-              : null,
-          steps: [workEntry("reviewed", at(5)).entry],
-          state,
-          error: null,
-          ...(state === "answered" ? { endedAt: at(8) } : {}),
-        };
-        return { ...working, sideAnswers: [view] };
+    const sideTurnId = SideTurnId.make("side");
+    const asked = (state: "answering" | "answered") => {
+      const question = userEntry("ask", at(4)).message;
+      const view: SideAnswerView = {
+        sideTurnId,
+        participantId: "reviewer" as never,
+        kind: "ask",
+        askedBy: { participantId: null },
+        question: { ...question, sideTurnId, fromAgent: { participantId: null } },
+        answer:
+          state === "answered"
+            ? { ...assistantEntry("reply", at(8), at(8)).message, sideTurnId }
+            : null,
+        steps: [workEntry("reviewed", at(5)).entry],
+        state,
+        error: null,
+        ...(state === "answered" ? { endedAt: at(8) } : {}),
       };
+      return { ...working, sideAnswers: [view] };
+    };
+
+    it("draws the work of an agent it asked, and folds the question once that is answered", () => {
       const asking = [
         userEntry("user", at(0)),
         assistantEntry("note", at(2)),
@@ -1844,6 +1845,26 @@ describe("finished turns and the live step", () => {
       expect(
         later.flatMap((row) => (row.kind === "feed" ? [row.groups.map(({ id }) => id)] : [])),
       ).toEqual([["note", "side"], ["steps"]]);
+    });
+
+    it("leaves the waits for you and for an agent it asked out of an update's time", () => {
+      const run = workEntry("run", at(3), {
+        completedAt: at(14),
+        approvalWaits: [[Date.parse(at(6)), Date.parse(at(13))]],
+      });
+      const rows = derive(
+        [
+          userEntry("user", at(0)),
+          assistantEntry("note", at(2)),
+          run,
+          assistantEntry("after", at(15)),
+          workEntry("edit", at(16)),
+        ],
+        { ...asked("answered"), ...feed },
+      );
+      const update = rows.find((row) => row.kind === "feed-update");
+      // 13 seconds, less the agent's 4 to 8 and yours from 6 to 13.
+      expect(update).toMatchObject({ note: { id: "note" }, durationMs: 4_000 });
     });
   });
 

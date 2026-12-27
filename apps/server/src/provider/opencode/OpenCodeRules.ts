@@ -6,7 +6,8 @@
  *
  *   1. what the runtime mode asks about (Supervised asks for shell and edits;
  *      Auto-accept edits for shell, and the adapter then answers for commands
- *      that only look around, OpenCodeReadOnlyShell);
+ *      that only look around, OpenCodeReadOnlyShell and, on Windows,
+ *      OpenCodeReadOnlyPowerShell);
  *   2. the Threadlines tool servers: every one denied, then this thread's own
  *      allowed. A deny whose resource is `*` also hides the tool, so each
  *      session sees only its own browser and room tools even though OpenCode
@@ -17,7 +18,7 @@
  *      (the plan agent denies edits but allows its plan files), never looser
  *      than the mode: an exception the mode would ask about still asks;
  *   4. in the modes that accept edits, a question before git's own folder, where
- *      commands that only look around run without one;
+ *      git commands that only look around run without one;
  *   5. a deny of OpenCode's tools for changing other sessions, which nothing
  *      may override.
  *
@@ -249,10 +250,10 @@ export function openCodeSessionRules(input: {
   /** Computer-use and Chrome tools: ComputerControlService handles per-app/tab approvals itself. */
   readonly computerTools?: boolean;
   /**
-   * Commands that only look around run without a question here (default true),
-   * so in the modes that accept edits, an edit to git's own folder asks.
+   * Git commands that only look around run without a question here (default
+   * true), so in the modes that accept edits, an edit to git's own folder asks.
    */
-  readonly runsLookOnlyCommands?: boolean;
+  readonly runsGitUnasked?: boolean;
 }): ReadonlyArray<OpenCodeRule> {
   const mode = modeRules(input.runtimeMode);
   const acceptsEdits = input.runtimeMode === "auto-accept-edits" || input.runtimeMode === "auto";
@@ -302,9 +303,7 @@ export function openCodeSessionRules(input: {
     ...agentRestrictions(input.agentRules, mode).flatMap((rule) =>
       rule.effect === "deny" ? [rule] : [rule, ...ownToolsOnly(rule)],
     ),
-    ...(acceptsEdits && input.runsLookOnlyCommands !== false
-      ? gitFolderRules(input.agentRules)
-      : []),
+    ...(acceptsEdits && input.runsGitUnasked !== false ? gitFolderRules(input.agentRules) : []),
     // Last: neither the user's own config nor a mode may allow these again.
     ...OPENCODE_SESSION_TOOL_DENIES,
   ];

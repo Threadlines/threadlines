@@ -158,6 +158,7 @@ import {
   parseReadOnlyShellCommand,
   resolveReadOnlyShellPaths,
 } from "../opencode/OpenCodeReadOnlyShell.ts";
+import { parseReadOnlyPowerShellCommand } from "../opencode/OpenCodeReadOnlyPowerShell.ts";
 import {
   isOpenCodeRule,
   type OpenCodeRule,
@@ -256,6 +257,10 @@ export interface OpenCodeAdapterOptions {
   readonly promptSuggestions?: {
     readonly shouldSuggest: (modelSlug: string | undefined) => Effect.Effect<boolean>;
   };
+  /** What our own OpenCode server is started with. Default: this process's. */
+  readonly environment?: NodeJS.ProcessEnv;
+  /** Test seam: the system commands run on. Default: this one. */
+  readonly platform?: NodeJS.Platform;
 }
 
 type Terminal =
@@ -528,13 +533,9 @@ interface ModelInfo {
   readonly contextLimit: number | undefined;
 }
 
-/**
- * Whether commands that only look around can run without a question. PowerShell
- * and cmd read a command their own way, and the files of a server elsewhere
- * can't be checked from here.
- */
-const runsLookOnlyCommands = (ctx: SessionContext): boolean =>
-  process.platform !== "win32" && !ctx.external;
+/** Whether a shell, named by its path or just its name, is PowerShell, old or new. */
+const isPowerShell = (shell: string): boolean =>
+  /^(?:.*[\\/])?(?:powershell|pwsh)(?:\.exe)?$/i.test(shell);
 
 const SHELL_CALL_FIELDS = new Set(["command", "workdir", "timeout", "description"]);
 
@@ -890,7 +891,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const serverConfig = yield* ServerConfig;
     const adapterScope = yield* Scope.Scope;
     const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
-    const { manager, nativeEventLogger } = options;
+    const { manager, nativeEventLogger, platform = process.platform } = options;
 
     const recordOpenCodeTokens = (
       ctx: SessionContext,
@@ -1258,7 +1259,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           commandRequests: ctx.localToolServers && ctx.commandRequests,
           deviceTools: ctx.localToolServers && ctx.deviceTools,
           computerTools: ctx.localToolServers && ctx.computerTools,
-          runsLookOnlyCommands: runsLookOnlyCommands(ctx),
+          // None of the commands PowerShell runs without a question is git.
+          runsGitUnasked: platform !== "win32" && !ctx.external,
         });
       });
 
@@ -1508,8 +1510,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (tool.done) return;
         tool.done = true;
         delete tool.livePeerCall;
+        // OpenCode calls a command that ran a success, however it exited.
+        const failed =
+          outcome.failed ||
+          (tool.identity.kind === "shell" &&
+            isRecord(outcome.metadata) &&
+            typeof outcome.metadata.exit === "number" &&
+            outcome.metadata.exit !== 0);
         if (
-          !outcome.failed &&
+          !failed &&
           tool.sessionId === ctx.rootSessionId &&
           tool.identity.kind === "edit" &&
           ctx.activeTurn?.plan &&
@@ -1530,7 +1539,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             });
           }
         }
-        const mcpApp = outcome.failed
+        const mcpApp = failed
           ? undefined
           : openCodeMcpAppCall(tool.name, tool.input, outcome.metadata);
         const identity = mcpApp ? openCodeMcpIdentity(mcpApp) : tool.identity;
@@ -1548,12 +1557,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           payload: {
             itemType: identity.itemType,
             ...(mcpApp ? { mcpApp } : {}),
-            status: outcome.declined ? "declined" : outcome.failed ? "failed" : "completed",
+            status: outcome.declined ? "declined" : failed ? "failed" : "completed",
             title: identity.title,
             ...(detail ? { detail } : {}),
             data:
               tool.identity.kind === "subagent"
-                ? subagentItemData(ctx, tool, outcome.failed ? "failed" : "completed", report)
+                ? subagentItemData(ctx, tool, failed ? "failed" : "completed", report)
                 : {
                     ...openCodeToolData({
                       name: tool.name,
@@ -1562,7 +1571,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                       toolInput: tool.input,
                       metadata: outcome.metadata,
                       ...(outcome.content !== undefined ? { content: outcome.content } : {}),
-                      failed: outcome.failed,
+                      failed,
                       final: true,
                     }),
                     ...(tool.sessionId !== ctx.rootSessionId
@@ -1702,6 +1711,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         yield* emit({
           type: "request.opened",
           ...(yield* eventBase(ctx, permission.sessionID, turnId)),
+          ...(permission.source?.id ? { itemId: RuntimeItemId.make(permission.source.id) } : {}),
           requestId: RuntimeRequestId.make(requestId),
           payload: {
             requestType,
@@ -1721,6 +1731,39 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       });
 
     /**
+     * Whether OpenCode on Windows runs commands in PowerShell, and not in Git
+     * Bash or cmd, which read the same words another way. It takes the shell its
+     * config names, then the one in SHELL, then the first it finds, and skips one
+     * that isn't there. So all of these have to be PowerShell.
+     */
+    const runsPowerShell = (ctx: SessionContext) =>
+      Effect.all(
+        [
+          runOpenCode("config.shells", (signal) => ctx.client.config.shells({ signal })),
+          runOpenCode("config.get", (signal) =>
+            ctx.client.config.get({ location: { directory: ctx.directory } }, { signal }),
+          ),
+        ],
+        { concurrency: 2 },
+      ).pipe(
+        Effect.map(([shells, configs]) => {
+          const found = shells[0]?.path;
+          const named = [
+            ...configs.map((config) =>
+              config.type === "document" ? config.info.shell : undefined,
+            ),
+            // Windows ignores the case of a variable's name.
+            ...Object.entries(options.environment ?? process.env)
+              .filter(([name]) => name.toUpperCase() === "SHELL")
+              .map(([, shell]) => shell),
+          ].filter((shell) => shell !== undefined && shell !== "");
+          return found !== undefined && [found, ...named].every((shell) => isPowerShell(shell!));
+        }),
+        Effect.timeout(Duration.seconds(2)),
+        Effect.orElseSucceed(() => false),
+      );
+
+    /**
      * Auto-accept edits: whether a shell ask is for a command that only looks
      * around the project, which needs no click. The user's own OpenCode rules
      * still count: a command, search or file they want to be asked about asks.
@@ -1728,10 +1771,16 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const onlyLooksAround = (ctx: SessionContext, permission: OpenCodePermissionRequest) =>
       Effect.gen(function* () {
         if (ctx.runtimeMode !== "auto-accept-edits" && ctx.runtimeMode !== "auto") return false;
-        if (!runsLookOnlyCommands(ctx)) return false;
+        // The files of a server elsewhere can't be checked from here.
+        if (ctx.external) return false;
         const call = openCodeShellCall(ctx, permission);
-        const command = call && parseReadOnlyShellCommand(call.command);
+        const command =
+          call &&
+          (platform === "win32"
+            ? parseReadOnlyPowerShellCommand(call.command)
+            : parseReadOnlyShellCommand(call.command));
         if (!command) return false;
+        if (platform === "win32" && !(yield* runsPowerShell(ctx))) return false;
 
         const agentId =
           permission.sessionID === ctx.rootSessionId

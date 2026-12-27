@@ -2891,7 +2891,23 @@ describe("deriveWorkLogEntries", () => {
   });
 
   it("collapses Threadlines browser work into a durable verification receipt", () => {
+    const asked = "2026-02-23T00:00:01.000Z";
+    const allowed = "2026-02-23T00:00:31.000Z";
     const entries = deriveWorkLogEntries([
+      makeActivity({
+        id: "browser-asked",
+        createdAt: asked,
+        sequence: -1,
+        kind: "approval.requested",
+        payload: { requestId: "open", toolCallId: "call-open" },
+      }),
+      makeActivity({
+        id: "browser-allowed",
+        createdAt: allowed,
+        sequence: 0,
+        kind: "approval.resolved",
+        payload: { requestId: "open", decision: "accept" },
+      }),
       makeActivity({
         id: "browser-open-tab",
         sequence: 1,
@@ -2899,6 +2915,7 @@ describe("deriveWorkLogEntries", () => {
         summary: "MCP tool call",
         payload: {
           itemType: "mcp_tool_call",
+          toolCallId: "call-open",
           title: "MCP tool call",
           data: {
             item: {
@@ -2926,6 +2943,7 @@ describe("deriveWorkLogEntries", () => {
         summary: "MCP tool call",
         payload: {
           itemType: "mcp_tool_call",
+          toolCallId: "call-wait",
           title: "MCP tool call",
           data: {
             item: {
@@ -2981,6 +2999,8 @@ describe("deriveWorkLogEntries", () => {
       detail:
         "Opened https://docs.example.com/manual · Final https://docs.example.com/manual#verified · Verified address, load state, and page content · Closed tab and browser",
       executionState: "completed",
+      // Every call's wait for the user stays, not only the last one's.
+      approvalWaits: [[Date.parse(asked), Date.parse(allowed)]],
     });
   });
 
@@ -3059,12 +3079,16 @@ describe("deriveWorkLogEntries", () => {
     });
   });
 
-  it("takes Codex's own verdict on a command saved as completed", () => {
+  it.each([
     // Before the Codex adapter passed the item's status through, a typecheck
     // that exited 2 was saved as completed and read as passed.
+    ["Codex", { type: "commandExecution", status: "failed" }],
+    // OpenCode calls every command that ran a success.
+    ["OpenCode", {}],
+  ])("takes %s's own verdict on a command saved as completed", (_agent, verdict) => {
     const [entry] = deriveWorkLogEntries([
       makeActivity({
-        id: "codex-typecheck",
+        id: "typecheck",
         kind: "tool.completed",
         summary: "Ran command",
         payload: {
@@ -3073,14 +3097,7 @@ describe("deriveWorkLogEntries", () => {
           status: "completed",
           title: "Ran command",
           detail: "pnpm exec tsc --noEmit",
-          data: {
-            item: {
-              type: "commandExecution",
-              command: "pnpm exec tsc --noEmit",
-              status: "failed",
-              exitCode: 2,
-            },
-          },
+          data: { item: { ...verdict, command: "pnpm exec tsc --noEmit", exitCode: 2 } },
         },
       }),
     ]);

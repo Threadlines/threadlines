@@ -1277,22 +1277,6 @@ const NO_OPENED_SIDE_TURNS: ReadonlyMap<SideTurnId, boolean> = new Map();
 /** The working row says it stopped for you, or for another agent. */
 const WAITS_FOR_SOMEONE_RE = /(?:^W| is w)aiting for (?!model$)/;
 
-/** How long a stretch of work took: its first step's start to its last
- *  finished step's end. Null while nothing in it has finished. */
-export function stretchDurationMs(entries: ReadonlyArray<WorkLogEntry>): number | null {
-  let start = Number.POSITIVE_INFINITY;
-  let end = Number.NEGATIVE_INFINITY;
-  for (const entry of entries) {
-    const started = Date.parse(entry.createdAt);
-    if (Number.isFinite(started)) start = Math.min(start, started);
-    const finished = entry.completedAt ? Date.parse(entry.completedAt) : Number.NaN;
-    if (entry.executionState !== "running" && Number.isFinite(finished)) {
-      end = Math.max(end, finished);
-    }
-  }
-  return end > start ? end - start : null;
-}
-
 /**
  * Folds each stretch of work its agent has moved on from: it wrote again after
  * the stretch (a note, or in a room the hand-off that ends its turn), newer

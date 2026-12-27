@@ -36,6 +36,7 @@ describe("AcpCoreRuntimeEvents", () => {
       }),
     ).toMatchObject({
       type: "request.opened",
+      itemId: "tool-1",
       payload: {
         requestType: "exec_command_approval",
         detail: "cat package.json",

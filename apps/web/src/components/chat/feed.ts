@@ -27,7 +27,11 @@ import type {
 import { roomAgentKey, roomTurnOwners } from "../../rooms";
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage, TurnDiffSummary } from "../../types";
-import { isBackgroundCommandEnd, threadlinesRoomToolOf } from "./activitySteps";
+import {
+  approvalStandstills,
+  isBackgroundCommandEnd,
+  threadlinesRoomToolOf,
+} from "./activitySteps";
 import { feedStep, isRestartStop, stepLandedAt } from "./feedSteps";
 import { feedPartId, foldsAsProgressNote, type FeedList, type FeedView } from "./feedView";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
@@ -95,7 +99,7 @@ export interface FeedUpdateRowData {
   readonly note: ChatMessage | null;
   readonly entries: ReadonlyArray<WorkLogEntry>;
   /** From its note, or its first step, to the next note, without the wait for
-   *  agents it asked. */
+   *  agents it asked and for the user's approval. */
   readonly durationMs: number | null;
   readonly open: boolean;
   /** What is above it: another update, its Feed's words, or its own note. */
@@ -649,11 +653,16 @@ function durationOf({ note, entries, reviews }: Update, next: Update | undefined
       ? []
       : [{ from: Date.parse(side.question.createdAt), to: Date.parse(side.endedAt) }],
   );
-  const waited =
-    answered.length === 0
-      ? 0
-      : Math.max(...answered.map(({ to }) => to)) - Math.min(...answered.map(({ from }) => from));
-  const spent = Math.max(...ends) - start - waited;
+  // With no agent asked, this span is empty and overlaps nothing.
+  const askedAt = Math.min(...answered.map(({ from }) => from));
+  const answeredAt = Math.max(...answered.map(({ to }) => to));
+  const forAgents = Math.max(0, answeredAt - askedAt);
+  const forUser = approvalStandstills(entries).reduce(
+    (ms, [from, to]) =>
+      ms + (to - from) - Math.max(0, Math.min(to, answeredAt) - Math.max(from, askedAt)),
+    0,
+  );
+  const spent = Math.max(...ends) - start - forAgents - forUser;
   return ends.length > 0 && spent > 0 ? spent : null;
 }
 

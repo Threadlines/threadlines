@@ -24,7 +24,7 @@ import {
 import { isRoomAgentKey, isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
 import type { ScopedThreadRef } from "@threadlines/contracts";
-import type { WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
+import type { ApprovalWait, WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { type RoomAgentNames, roomAgentNameByKey } from "../../rooms";
 import {
@@ -256,15 +256,57 @@ function isContentFreeThinking(entry: WorkLogEntry): boolean {
   );
 }
 
-function entryDurationMs(entry: WorkLogEntry): number | null {
-  if (entry.executionState === "running" || !entry.completedAt) {
-    return null;
+/** The times the steps all stood still for the user's approval, oldest first.
+ *  Another step can work on while one waits, and then nothing stood still. */
+export function approvalStandstills(
+  entries: ReadonlyArray<WorkLogEntry>,
+): ReadonlyArray<ApprovalWait> {
+  // When a finished step starts or stops working or waiting.
+  const changes: Array<{ at: number; working: number; waiting: number }> = [];
+  for (const entry of entries) {
+    const started = Date.parse(entry.createdAt);
+    const finished = entry.completedAt ? Date.parse(entry.completedAt) : Number.NaN;
+    if (entry.executionState === "running" || !(finished > started)) continue;
+    changes.push(
+      { at: started, working: 1, waiting: 0 },
+      { at: finished, working: -1, waiting: 0 },
+    );
+    for (const [asked, answered] of entry.approvalWaits ?? []) {
+      const from = Math.max(asked, started);
+      const to = Math.min(answered, finished);
+      if (to <= from) continue;
+      changes.push({ at: from, working: -1, waiting: 1 }, { at: to, working: 1, waiting: -1 });
+    }
   }
-  const started = Date.parse(entry.createdAt);
-  const completed = Date.parse(entry.completedAt);
-  return Number.isFinite(started) && Number.isFinite(completed) && completed > started
-    ? completed - started
-    : null;
+  const standstills: ApprovalWait[] = [];
+  let working = 0;
+  let waiting = 0;
+  let since = 0;
+  for (const change of changes.toSorted((a, b) => a.at - b.at)) {
+    if (waiting > 0 && working === 0 && change.at > since) standstills.push([since, change.at]);
+    working += change.working;
+    waiting += change.waiting;
+    since = change.at;
+  }
+  return standstills;
+}
+
+/** How long a step or a stretch of them took: the first one's start to the
+ *  last finished one's end, without the time it all stood still for the user's
+ *  approval. Null while nothing in it has finished. */
+export function stretchDurationMs(entries: ReadonlyArray<WorkLogEntry>): number | null {
+  let start = Number.POSITIVE_INFINITY;
+  let end = Number.NEGATIVE_INFINITY;
+  for (const entry of entries) {
+    const started = Date.parse(entry.createdAt);
+    if (Number.isFinite(started)) start = Math.min(start, started);
+    const finished = entry.completedAt ? Date.parse(entry.completedAt) : Number.NaN;
+    if (entry.executionState !== "running" && Number.isFinite(finished)) {
+      end = Math.max(end, finished);
+    }
+  }
+  if (end <= start) return null;
+  return approvalStandstills(entries).reduce((ms, [from, to]) => ms - (to - from), end - start);
 }
 
 function displayPath(path: string, workspaceRoot: string | undefined): string {
@@ -1885,7 +1927,7 @@ export function activityStepFromWorkLogEntry(
   }
   const running = entry.executionState === "running";
   const failed = entry.executionState === "failed";
-  const timing = { running, durationMs: entryDurationMs(entry) };
+  const timing = { running, durationMs: stretchDurationMs([entry]) };
   const draft = entry.blocked
     ? blockedDraft(entry, entryDraft(entry, options, false), entry.blocked)
     : entryDraft(entry, options, failed);

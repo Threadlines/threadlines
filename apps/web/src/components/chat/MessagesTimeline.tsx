@@ -184,6 +184,7 @@ import { capitalize } from "./activityWording";
 import {
   activityStepFromWorkLogEntry,
   newestThoughtSentence,
+  stretchDurationMs,
   threadlinesRoomToolOf,
   type ActivityStep,
 } from "./activitySteps";
@@ -232,7 +233,6 @@ import {
   restartLine,
   scheduledRunMessageId,
   shouldCollapseUserMessage,
-  stretchDurationMs,
   timelineMessageView,
   timelineRowTurnIds,
   type StableMessagesTimelineRowsState,

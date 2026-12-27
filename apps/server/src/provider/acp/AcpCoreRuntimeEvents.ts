@@ -155,12 +155,14 @@ export function makeAcpRequestOpenedEvent(input: {
   const toolName =
     requestType === "dynamic_tool_call" ? acpApprovalToolName(input.permissionRequest) : undefined;
   const reason = input.reason?.trim() || undefined;
+  const toolCallId = input.permissionRequest.toolCall?.toolCallId;
   return {
     type: "request.opened",
     ...input.stamp,
     provider: input.provider,
     threadId: input.threadId,
     turnId: input.turnId,
+    ...(toolCallId ? { itemId: RuntimeItemId.make(toolCallId) } : {}),
     requestId: input.requestId,
     payload: {
       requestType,

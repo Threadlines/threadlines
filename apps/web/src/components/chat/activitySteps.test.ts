@@ -15,6 +15,7 @@ import {
   partitionActivitySteps,
   plainAgentStep,
   summarizeRoutineSteps,
+  stretchDurationMs,
   summarizeStretch,
   threadlinesRoomToolOf,
   type ActivityStep,
@@ -394,6 +395,43 @@ describe("shell commands", () => {
       .map((workEntry) => activityStepFromWorkLogEntry(workEntry))
       .filter((step) => step !== null);
     expect(steps.map((step) => step.label)).toEqual(["Tests passed"]);
+  });
+
+  it("leaves the wait for your answers out of a step's time", () => {
+    const at = (seconds: number) =>
+      new Date(Date.UTC(2026, 11, 27, 2, 50) + seconds * 1_000).toISOString();
+    const call = { itemType: "command_execution", toolCallId: "call-1", detail: "npm test" };
+    const ask = { requestKind: "command", toolCallId: "call-1" };
+    const entries = deriveWorkLogEntries(
+      [
+        ["tool.started", 0, { ...call, status: "inProgress" }],
+        ["approval.requested", 2, { ...ask, requestId: "folder" }],
+        ["approval.requested", 10, { ...ask, requestId: "command" }],
+        // Another step's wait, and one nobody answered.
+        ["approval.requested", 11, { ...ask, requestId: "other", toolCallId: "call-2" }],
+        ["approval.requested", 12, { ...ask, requestId: "open" }],
+        ["approval.resolved", 20, { requestId: "folder", decision: "accept" }],
+        ["approval.resolved", 32, { requestId: "command", decision: "accept" }],
+        ["approval.resolved", 34, { requestId: "other", decision: "accept" }],
+        ["tool.completed", 35, { ...call, status: "completed", data: { item: { exitCode: 0 } } }],
+      ].map(([kind, seconds, payload], index) => ({
+        id: EventId.make(`activity-${index}`),
+        kind: kind as string,
+        summary: "Command",
+        tone: "tool" as const,
+        payload,
+        createdAt: at(seconds as number),
+        turnId: TurnId.make("turn-1"),
+      })),
+      undefined,
+    );
+    expect(entries).toHaveLength(1);
+    // Asked from second 2 to 32 of 35.
+    expect(activityStepFromWorkLogEntry(entries[0]!)?.durationMs).toBe(5_000);
+    expect(stretchDurationMs(entries)).toBe(5_000);
+    // Another step worked on until second 31, so only one second stood still.
+    const other = entry({ createdAt: at(1), completedAt: at(31) });
+    expect(stretchDurationMs([...entries, other])).toBe(34_000);
   });
 
   it("counts a turn's edited lines once when its edits carry their own counts", () => {

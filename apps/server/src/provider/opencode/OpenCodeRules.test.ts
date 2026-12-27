@@ -88,7 +88,7 @@ describe("openCodeSessionRules", () => {
   it("accepts edits but still asks about git's own folder, whose config can run programs", () => {
     const rulesFor = (
       agentRules: ReadonlyArray<OpenCodeRule>,
-      options: { readonly runsLookOnlyCommands?: boolean } = {},
+      options: { readonly runsGitUnasked?: boolean } = {},
     ) => [
       ...agentRules,
       ...openCodeSessionRules({
@@ -99,9 +99,9 @@ describe("openCodeSessionRules", () => {
         ...options,
       }),
     ];
-    // Where every command asks anyway (Windows, a server elsewhere), edits don't.
-    const everyCommandAsks = rulesFor(BUILD_AGENT, { runsLookOnlyCommands: false });
-    expect(effect(everyCommandAsks, "edit", ".git/config")).toBe("allow");
+    // Where every git command asks anyway (Windows, a server elsewhere), edits don't.
+    const gitAsks = rulesFor(BUILD_AGENT, { runsGitUnasked: false });
+    expect(effect(gitAsks, "edit", ".git/config")).toBe("allow");
     const build = rulesFor(BUILD_AGENT);
     expect(effect(build, "edit", "src/a.ts")).toBe("allow");
     for (const path of [".git", ".git/config", ".git/hooks/pre-commit", "sub/.git/config"]) {

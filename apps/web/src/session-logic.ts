@@ -230,6 +230,9 @@ export interface WorkLogEntry {
   spawnedAgentIds?: ReadonlyArray<string>;
   requestKind?: PendingApproval["requestKind"];
   executionState?: "running" | "completed" | "failed";
+  /** When the step stood still for the user's answer to an approval, in
+   *  milliseconds, in order and apart. Its time leaves these out. */
+  approvalWaits?: ReadonlyArray<ApprovalWait>;
   /** The command has no result, whatever `executionState` says: it went on in
    *  the background or the chat moved on while it ran, or it was stopped. */
   unfinished?: "running" | "stopped";
@@ -251,6 +254,8 @@ export interface WorkLogEntry {
   /** What the step says about a question to the user (questionReply.ts). */
   question?: WorkLogQuestion;
 }
+
+export type ApprovalWait = readonly [from: number, to: number];
 
 /** Who turned a step down: the provider's auto-mode reviewer, one of its
  *  other safety checks, the user, or something that did not say (Claude
@@ -2879,6 +2884,7 @@ export function deriveWorkLogEntries(
   );
   const agentTaskIndex = collectAgentTaskIndex(ordered);
   const denials = collectPermissionDenials(ordered);
+  const approvalWaits = collectApprovalWaits(ordered);
   const workflowTaskIds = collectWorkflowTaskIds(ordered);
   const entries = ordered
     // A denial is told on the step it turned down.
@@ -2940,7 +2946,10 @@ export function deriveWorkLogEntries(
           ),
         ),
         denials,
-      ),
+      ).map((entry) => {
+        const waits = entry.toolCallId ? approvalWaits.get(entry.toolCallId) : undefined;
+        return waits ? { ...entry, approvalWaits: joinWaits(waits) } : entry;
+      }),
     ),
   ).map(
     ({
@@ -2951,6 +2960,43 @@ export function deriveWorkLogEntries(
       ...entry
     }) => entry,
   );
+}
+
+/** How long each tool call waited for the user, by its call id. */
+function collectApprovalWaits(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): ReadonlyMap<string, ReadonlyArray<ApprovalWait>> {
+  const open = new Map<string, { readonly toolCallId: string; readonly from: number }>();
+  const waits = new Map<string, ApprovalWait[]>();
+  for (const activity of activities) {
+    if (activity.kind !== "approval.requested" && activity.kind !== "approval.resolved") continue;
+    const payload = asRecord(activity.payload);
+    const requestId = asTrimmedString(payload?.requestId);
+    const at = Date.parse(activity.createdAt);
+    if (!requestId || !Number.isFinite(at)) continue;
+    if (activity.kind === "approval.requested") {
+      const toolCallId = asTrimmedString(payload?.toolCallId);
+      if (toolCallId) open.set(requestId, { toolCallId, from: at });
+      continue;
+    }
+    const asked = open.get(requestId);
+    if (!asked) continue;
+    open.delete(requestId);
+    waits.set(asked.toolCallId, [...(waits.get(asked.toolCallId) ?? []), [asked.from, at]]);
+  }
+  return waits;
+}
+
+/** The same waits in order and apart: one step can ask twice at once (for a
+ *  folder, and to run). */
+function joinWaits(waits: ReadonlyArray<ApprovalWait>): ReadonlyArray<ApprovalWait> {
+  const apart: ApprovalWait[] = [];
+  for (const wait of waits.toSorted((a, b) => a[0] - b[0])) {
+    const last = apart.at(-1);
+    if (last && wait[0] <= last[1]) apart.splice(-1, 1, [last[0], Math.max(last[1], wait[1])]);
+    else apart.push(wait);
+  }
+  return apart;
 }
 
 /** A hook that worked is plugin housekeeping (a plugin's note at session
@@ -3407,12 +3453,9 @@ function toDerivedWorkLogEntry(
   if (mcpCall) {
     entry.mcpCall = mcpCall;
   }
-  // Codex reports the exit code on the finished item, not in the output, and
-  // Cursor next to it.
-  const toolData = asRecord(payload?.data);
-  const itemExitCode = asRecord(toolData?.item)?.exitCode ?? toolData?.exitCode;
-  if (typeof itemExitCode === "number" && Number.isInteger(itemExitCode)) {
-    entry.exitCode = itemExitCode;
+  const exitCode = itemExitCode(payload);
+  if (exitCode !== undefined) {
+    entry.exitCode = exitCode;
   }
   if (changedFiles.length > 0) {
     entry.changedFiles = changedFiles;
@@ -4066,6 +4109,10 @@ function mergeDerivedWorkLogEntries(
       ? mergeWorkLogMcpCall(previous.mcpCall, next.mcpCall)
       : undefined;
   const browserReceipt = mergeBrowserReceipt(previous.browserReceipt, next.browserReceipt);
+  const approvalWaits = joinWaits([
+    ...(previous.approvalWaits ?? []),
+    ...(next.approvalWaits ?? []),
+  ]);
   return {
     ...previous,
     ...next,
@@ -4097,6 +4144,7 @@ function mergeDerivedWorkLogEntries(
     ...(subagentTask ? { subagentTask } : {}),
     ...(spawnedAgentIds ? { spawnedAgentIds } : {}),
     ...(browserReceipt ? { browserReceipt } : {}),
+    ...(approvalWaits.length > 0 ? { approvalWaits } : {}),
   };
 }
 
@@ -4232,9 +4280,13 @@ function deriveWorkLogExecutionState(
   ) {
     return undefined;
   }
-  // Codex keeps its own verdict on the item. Rows saved before the Codex
-  // adapter passed it through say "completed" for commands that failed.
-  if (codexItemStatus(payload) === "failed") {
+  // Codex keeps its own verdict on the item, and OpenCode the exit code. Rows
+  // saved before their adapters passed those through say "completed" for
+  // commands that failed.
+  if (
+    codexItemStatus(payload) === "failed" ||
+    (activity.kind === "tool.completed" && (itemExitCode(payload) ?? 0) !== 0)
+  ) {
     return "failed";
   }
   const payloadStatus = normalizeWorkLogExecutionStatus(
@@ -4262,6 +4314,14 @@ function isDeclinedStep(payload: Record<string, unknown> | null): boolean {
     asTrimmedString(payload?.status) === "declined" ||
     asTrimmedString(asRecord(asRecord(payload?.data)?.item)?.status) === "declined"
   );
+}
+
+/** The exit code of a finished command. Codex and OpenCode report it on the
+ *  item, not in the output, and Cursor next to it. */
+function itemExitCode(payload: Record<string, unknown> | null): number | undefined {
+  const data = asRecord(payload?.data);
+  const exitCode = asRecord(data?.item)?.exitCode ?? data?.exitCode;
+  return typeof exitCode === "number" && Number.isInteger(exitCode) ? exitCode : undefined;
 }
 
 /** The status Codex put on the item itself (`data.item`), normalized. */
