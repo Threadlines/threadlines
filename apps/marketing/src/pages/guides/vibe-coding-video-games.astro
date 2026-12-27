@@ -1,4 +1,5 @@
 ---
+import CopyPrompt from "../../components/CopyPrompt.astro";
 import Faq from "../../components/Faq.astro";
 import Icon from "../../components/Icon.astro";
 import KitEnd from "../../components/kit/KitEnd.astro";
@@ -62,17 +63,7 @@ const article = {
     <section class="k-sec">
       <KitHeading>{guide.loop.heading}</KitHeading>
       <p class="k-lede">{guide.loop.body}</p>
-      <blockquote>
-        <p id="prompt">{guide.loop.prompt}</p>
-        <button
-          type="button"
-          class="k-link"
-          id="copy"
-          data-copied={guide.loop.copied}
-          data-failed={guide.loop.failed}
-          aria-live="polite"
-        >{guide.loop.copy}</button>
-      </blockquote>
+      <CopyPrompt text={guide.loop.prompt} />
     </section>
     <section class="k-sec">
       <KitHeading>{guide.preview.heading}</KitHeading>
@@ -128,19 +119,10 @@ const article = {
 </Layout>
 
 <script>
-  import { trackGuideDownload } from "../../lib/analytics";
   import { gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
+  import { trackGuideDownloads } from "../../scripts/guideDownloads";
 
-  for (const link of document.querySelectorAll('a[href="/download"]')) {
-    const placement = link.hasAttribute("data-k-end")
-      ? "end"
-      : link.closest(".k-head")
-        ? "header"
-        : link.closest("footer")
-          ? "footer"
-          : "nav";
-    link.addEventListener("click", () => trackGuideDownload(gamesGuidePath, placement));
-  }
+  trackGuideDownloads(gamesGuidePath);
   document.querySelector('a[href="#demo"]')!.addEventListener("click", () => {
     requestAnimationFrame(() => {
       const target =
@@ -148,23 +130,6 @@ const article = {
         document.getElementById("launch");
       target?.focus({ preventScroll: true });
     });
-  });
-  const copy = document.querySelector<HTMLButtonElement>("#copy")!;
-  const prompt = document.getElementById("prompt")!;
-  const copyLabel = copy.textContent;
-  let resetCopy: number;
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(prompt.textContent!);
-      copy.textContent = copy.dataset.copied!;
-    } catch {
-      window.getSelection()?.selectAllChildren(prompt);
-      copy.textContent = copy.dataset.failed!;
-    }
-    window.clearTimeout(resetCopy);
-    resetCopy = window.setTimeout(() => {
-      copy.textContent = copyLabel;
-    }, 3000);
   });
 </script>
 <style>
@@ -188,23 +153,10 @@ const article = {
     margin-top: 16px;
     max-width: 65ch;
   }
-  blockquote,
   .fix {
     margin-top: 24px;
     max-width: 65ch;
     border-block: 1px solid var(--border);
-  }
-  blockquote {
-    padding-top: 20px;
-  }
-  #copy {
-    border: none;
-    background: none;
-    font: inherit;
-    font-size: var(--k-s);
-    cursor: pointer;
-    min-height: 44px;
-    margin-bottom: 8px;
   }
   img {
     width: 100%;

@@ -1,0 +1,368 @@
+---
+/**
+ * How to use Claude Code and Codex together: what each setup is good for, a review to try first,
+ * and the same thing without Threadlines. Its words are in lib/claudeCodexGuide.ts.
+ */
+import CopyPrompt from "../../components/CopyPrompt.astro";
+import Faq from "../../components/Faq.astro";
+import Icon from "../../components/Icon.astro";
+import KitEnd from "../../components/kit/KitEnd.astro";
+import KitFrame from "../../components/kit/KitFrame.astro";
+import KitHeading from "../../components/kit/KitHeading.astro";
+import KitRules from "../../components/kit/KitRules.astro";
+import KitSteps from "../../components/kit/KitSteps.astro";
+import Layout from "../../layouts/Layout.astro";
+import { claudeCodexGuide as guide, claudeCodexGuidePath } from "../../lib/claudeCodexGuide";
+import { CLAUDE_CODEX_GUIDE_CARD, shareImage } from "../../lib/shareImages";
+import { absoluteSiteUrl, APPLICATION_ID, ORGANIZATION_ID } from "../../lib/site";
+
+const image = shareImage(CLAUDE_CODEX_GUIDE_CARD);
+const article = {
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  url: absoluteSiteUrl(claudeCodexGuidePath),
+  headline: guide.heading,
+  description: guide.description,
+  datePublished: guide.published,
+  dateModified: guide.modified,
+  author: { "@id": ORGANIZATION_ID },
+  publisher: { "@id": ORGANIZATION_ID },
+  about: { "@id": APPLICATION_ID, "@type": "SoftwareApplication", name: "Threadlines" },
+  image: absoluteSiteUrl(image.path),
+};
+---
+
+<Layout
+  title={guide.title}
+  description={guide.description}
+  canonicalPath={claudeCodexGuidePath}
+  structuredData={[article]}
+  shareImage={image}
+>
+  <KitFrame line="ink">
+    <header class="k-head">
+      <h1 class="k-h1" data-k-start data-k-node>{guide.heading}</h1>
+      <p class="k-lede">{guide.lede}</p>
+      <div class="k-actions">
+        <a class="btn" href="/download"><Icon name="download" />{guide.download}</a>
+        <a class="k-link" href="#without">{guide.jump} <span aria-hidden="true">↓</span></a>
+      </div>
+    </header>
+
+    <figure class="k-shot demo">
+      <div class="k-still" id="demo" data-base={guide.demo.base} data-label={guide.demo.label}>
+        <a href={`${guide.demo.base}.mp4`} aria-label={guide.demo.play}>
+          <picture>
+            <source
+              media="(max-width: 640px)"
+              srcset={`${guide.demo.base}-tall.webp`}
+              width="800"
+              height="1000"
+            />
+            <img src={`${guide.demo.base}.webp`} width="1600" height="934" alt={guide.demo.label} />
+          </picture>
+          <span class="play"><Icon name="play" /></span>
+        </a>
+      </div>
+      <figcaption class="k-cap">{guide.demo.caption}</figcaption>
+    </figure>
+
+    <section class="k-sec">
+      <KitHeading>{guide.ways.heading}</KitHeading>
+      <div class="k-table-wrap k-table-wrap-compare">
+        <table class="k-table k-table-compare ways">
+          <thead>
+            <tr>{guide.ways.columns.map((label) => <th scope="col">{label}</th>)}</tr>
+          </thead>
+          <tbody>
+            {
+              guide.ways.rows.map(([name, ...cells]) => (
+                <tr>
+                  <th scope="row">{name}</th>
+                  {cells.map((text, index) => (
+                    <td>
+                      <span class="cell-label" aria-hidden="true">
+                        {guide.ways.columns[index + 1]}
+                      </span>
+                      <span>{text}</span>
+                    </td>
+                  ))}
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.setup.heading}</KitHeading>
+      <KitSteps steps={guide.setup.steps} />
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.review.heading}</KitHeading>
+      <p class="k-lede">{guide.review.body}</p>
+      <ol class="walk">{guide.review.steps.map((step) => <li>{step}</li>)}</ol>
+      <CopyPrompt text={guide.review.prompt} />
+      <p class="note">{guide.review.after}</p>
+    </section>
+
+    <section class="k-sec without" id="without">
+      <KitHeading>{guide.without.heading}</KitHeading>
+      <ul class="setups">
+        {
+          guide.without.items.map((item) => (
+            <li>
+              <h3 class="k-h3">{item.name}</h3>
+              <div>
+                <p>{item.body}</p>
+                <pre><code>{item.code}</code></pre>
+                <p>{item.next}</p>
+                <pre><code>{item.nextCode}</code></pre>
+                <p>{item.after}</p>
+              </div>
+            </li>
+          ))
+        }
+      </ul>
+    </section>
+
+    {
+      [guide.instructions, guide.parallel].map((part) => (
+        <section class="k-sec">
+          <KitHeading>{part.heading}</KitHeading>
+          <p class="k-lede">{part.body}</p>
+          <pre><code>{part.code}</code></pre>
+          <p class="note">{part.after}</p>
+        </section>
+      ))
+    }
+
+    <section class="k-sec">
+      <KitHeading>{guide.costs.heading}</KitHeading>
+      <KitRules items={guide.costs.items} />
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.questions}</KitHeading>
+      <Faq items={guide.faq} />
+      <p class="k-small sources">
+        Checked {guide.checkedOn}, against the docs for {
+          guide.sources.map(([label, href], index) => (
+            <>
+              {index > 0 && (index === guide.sources.length - 1 ? " and " : ", ")}
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {label}
+              </a>
+            </>
+          ))
+        }.
+      </p>
+    </section>
+
+    <KitEnd slot="end" href="/download" label={guide.download}>
+      {guide.links.map(([text, url], i) => <>{i > 0 && " · "}<a href={url}>{text}</a></>)}
+    </KitEnd>
+  </KitFrame>
+</Layout>
+
+<script>
+  import { trackGuidePlay } from "../../lib/analytics";
+  import { claudeCodexGuidePath } from "../../lib/claudeCodexGuide";
+  import { trackGuideDownloads } from "../../scripts/guideDownloads";
+
+  trackGuideDownloads(claudeCodexGuidePath);
+
+  // The video is made on click, so nothing but its first frame loads before. Without this script the
+  // link opens the video file.
+  const demo = document.getElementById("demo")!;
+  demo.querySelector("a")!.addEventListener("click", (event) => {
+    event.preventDefault();
+    const tall = window.matchMedia("(max-width: 640px)").matches;
+    const base = `${demo.dataset.base}${tall ? "-tall" : ""}`;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.controls = true;
+    video.poster = `${base}.webp`;
+    video.width = tall ? 800 : 1600;
+    video.height = tall ? 1000 : 934;
+    video.setAttribute("aria-label", demo.dataset.label!);
+    video.src = `${base}.mp4`;
+    demo.replaceChildren(video);
+    video.focus({ preventScroll: true });
+    video.play().catch(() => {});
+    trackGuidePlay(claudeCodexGuidePath);
+  });
+</script>
+
+<style>
+  .k-h1 {
+    max-width: 22ch;
+  }
+
+  .demo {
+    max-width: 980px;
+  }
+
+  .demo a {
+    position: relative;
+    display: block;
+    width: 100%;
+  }
+
+  .demo img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .demo a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: 12px;
+  }
+
+  .play {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-content: center;
+  }
+
+  .play::before {
+    content: "";
+    grid-area: 1 / 1;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: #f3f4f6;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+    transition: transform 180ms var(--ease);
+  }
+
+  .demo a:hover .play::before {
+    transform: scale(1.06);
+  }
+
+  .play :global(svg) {
+    grid-area: 1 / 1;
+    place-self: center;
+    z-index: 1;
+    width: 24px;
+    height: 24px;
+    color: #16181d;
+  }
+
+  .demo .k-cap {
+    max-width: 72ch;
+  }
+
+  .k-sec .k-lede {
+    margin-top: 16px;
+    max-width: 65ch;
+  }
+
+  .walk {
+    display: grid;
+    gap: 12px;
+    max-width: 65ch;
+    margin-top: 20px;
+    padding-left: 1.4em;
+    text-wrap: pretty;
+  }
+
+  .walk li::marker {
+    color: var(--fg-muted);
+  }
+
+  .note {
+    max-width: 65ch;
+    margin-top: 20px;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  /* Commands to select and copy whole; a long one wraps on a phone. */
+  pre {
+    width: fit-content;
+    max-width: 100%;
+    margin-top: 16px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    background: var(--surface-hover);
+    font-family: var(--font-mono);
+    font-size: var(--k-s);
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  code {
+    font: inherit;
+  }
+
+  .without {
+    scroll-margin-top: 24px;
+  }
+
+  .setups {
+    max-width: 980px;
+    border-bottom: 1px solid var(--border);
+    list-style: none;
+  }
+
+  .setups > li {
+    display: grid;
+    gap: 6px;
+    padding-block: 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  .setups p {
+    max-width: 65ch;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  .setups pre {
+    margin-block: 10px 16px;
+  }
+
+  .sources {
+    max-width: 72ch;
+    margin-top: 20px;
+  }
+
+  .cell-label {
+    display: none;
+  }
+
+  @media (width >= 820px) {
+    .setups > li {
+      grid-template-columns: 26% minmax(0, 1fr);
+      column-gap: 20px;
+      padding-block: 24px;
+    }
+  }
+
+  @media (width > 640px) {
+    .ways tbody th {
+      width: 26%;
+    }
+
+    .ways td {
+      width: 37%;
+    }
+  }
+
+  @media (width <= 640px) {
+    .cell-label {
+      display: block;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.62;
+    }
+  }
+</style>

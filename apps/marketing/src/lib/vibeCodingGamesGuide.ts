@@ -55,9 +55,6 @@ export const gamesGuide = {
     body: "Big open-ended prompts turn into half-wired menus and broken physics. Start with one control, one scoring rule, a fixed physics step, and a single command to launch the game. Paste this prompt into a fresh thread to build a game like Skythread.",
     prompt:
       "Build a side-scrolling flying game in TypeScript and HTML5 Canvas using a single local dev server command. Hold Space or touch the canvas to climb, and release to glide. Spawn rings ahead of the plane at fixed intervals using a 120 Hz fixed physics step. Award 1 point for a ring, rising by 1 per consecutive hit up to 5, and reset the streak on a miss. End the flight after 3 misses and show a restart button. Keep the layout working on both desktop and phone screens.",
-    copy: "Copy prompt",
-    copied: "Copied",
-    failed: "Copy the selected text manually.",
   },
   preview: {
     heading: "Playtest beside the chat",
