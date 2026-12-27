@@ -2017,15 +2017,15 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
                 threadId: childThreadId,
               } satisfies ThreadSendResult;
             }
-            const stays = checkoutMoveRefusal(child);
-            if (stays !== null) {
-              return {
-                outcome: "refused",
-                detail: `'${child.title}' ${stays} Send this again after that.`,
-                threadId: childThreadId,
-              } satisfies ThreadSendResult;
-            }
             if (!isInCheckout(child, resolved.checkout)) {
+              const stays = checkoutMoveRefusal(child);
+              if (stays !== null) {
+                return {
+                  outcome: "refused",
+                  detail: `'${child.title}' ${stays} Send this again after that.`,
+                  threadId: childThreadId,
+                } satisfies ThreadSendResult;
+              }
               checkout = resolved.checkout;
             }
           }

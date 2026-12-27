@@ -372,7 +372,10 @@ function readUpdates(
     } else if (row.kind === "work") {
       const update = current();
       update.entries.push(...row.groupedEntries);
-      update.stepsAt = index;
+      // The checkpoint's file list is no step, so it moves none of them.
+      if (update.stepsAt === null || row.groupedEntries.some((entry) => feedStep(entry) !== null)) {
+        update.stepsAt = index;
+      }
     } else if (row.kind === "message" && hasWords(row.message)) {
       updates.push({ id: row.message.id, note: row, entries: [], stepsAt: null, reviews: [] });
     }

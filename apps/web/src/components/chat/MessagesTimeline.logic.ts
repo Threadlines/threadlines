@@ -46,10 +46,12 @@ import {
   type ActivityStep,
   activityStepFromWorkLogEntry,
   commandCheckResult,
+  isBackgroundCommandEnd,
   isSilentWorkLogEntry,
   liveActivityLabel,
   liveThoughtText,
   OPEN_TAIL_LINES,
+  showsPanel,
 } from "./activitySteps";
 import type { AgentCheck } from "./agentChecks.logic";
 import { standingCheckResults, unfinishedCheckRuns, type CheckResult } from "./checkScope";
@@ -75,6 +77,7 @@ import {
   type FeedTail,
   type FeedUpdateRowData,
 } from "./feed";
+import { feedStep } from "./feedSteps";
 import { sameFeedView, type FeedView } from "./feedView";
 import {
   answersWaitingAgent,
@@ -817,7 +820,7 @@ function deriveRows(
   const visibleTimelineEntries = settleTurnsAboveResponse(
     deriveVisibleTimelineEntries(input),
     input.isWorking ? (input.activeTurnId ?? null) : null,
-    { inPlace: input.feed != null },
+    { inPlace: input.feed != null, incompleteTurnIds: input.incompleteTurnIds },
   );
   const sidePlans =
     (input.sideAnswers?.length ?? 0) === 0
@@ -1756,13 +1759,14 @@ function placeAgentLines(
           last = cursor;
         }
         if (isAnswer(row)) {
-          // What its turn did after it (a Feed leaves those steps there).
+          // What its turn did after it (a Feed leaves those steps there), and
+          // what it showed there (settleTurnsAboveResponse).
           const answerTurn = turnOf(row);
           for (let after = cursor + 1; after < rows.length; after += 1) {
             const later = rows[after]!;
             if (
               answerTurn === null ||
-              (later.kind !== "work" && later.kind !== "feed-update") ||
+              (later.kind !== "work" && later.kind !== "feed-update" && !isAnswerPanel(later)) ||
               isSideRow(later) ||
               turnOf(later) !== answerTurn
             ) {
@@ -1917,11 +1921,13 @@ function settleFinishedTurns(
       continue;
     }
 
-    // In a Feed, what the turn did after its last words is still under them.
+    // What the turn did after its last words can still be under them, with
+    // what it showed there in between.
     let end = index + 1;
     while (
       row.message.turnId &&
-      result[end]?.kind === "work" &&
+      result[end] !== undefined &&
+      (result[end]!.kind === "work" || isAnswerPanel(result[end]!)) &&
       rowTurnId(result[end]!) === row.message.turnId
     ) {
       end += 1;
@@ -2413,7 +2419,9 @@ function deriveTrackerAgentSpawnIds(
  * stands at its reply in time as well, so what the timeline places by time (a
  * side exchange) falls where it was asked, above the pair, never between a
  * panel and its reply. One you wrote back to partway through the turn, or
- * answered a question about, stays above what you wrote.
+ * answered a question about, stays above what you wrote. One shown after the
+ * turn's last words stays under them when the agent worked on after those
+ * words: the turn stopped without a reply, and they introduced the panel.
  *
  * With `inPlace` (a Feed) steps stay where they happened, under the note they
  * came with: a turn that stops keeps the steps in view that were.
@@ -2428,7 +2436,13 @@ function deriveTrackerAgentSpawnIds(
 function settleTurnsAboveResponse(
   entries: TimelineEntry[],
   activeTurnId: TurnId | null,
-  { inPlace }: { readonly inPlace: boolean },
+  {
+    inPlace,
+    incompleteTurnIds,
+  }: {
+    readonly inPlace: boolean;
+    readonly incompleteTurnIds: ReadonlySet<TurnId> | undefined;
+  },
 ): TimelineEntry[] {
   const lastAssistantIndexByTurn = new Map<TurnId, number>();
   /** Where you last wrote, as of each entry. */
@@ -2451,6 +2465,22 @@ function settleTurnsAboveResponse(
   if (lastAssistantIndexByTurn.size === 0) {
     return entries;
   }
+
+  /** Whether a turn did more after its last words than show a panel. Taken as
+   *  so while its steps are still on their way, so they move nothing. */
+  const workedOn = (turnId: TurnId, anchorIndex: number) =>
+    incompleteTurnIds?.has(turnId) === true ||
+    entries
+      .slice(anchorIndex + 1)
+      .some((entry) =>
+        entry.kind === "workflow-run"
+          ? entry.run.turnId === turnId
+          : entry.kind === "work" &&
+            entry.entry.turnId === turnId &&
+            feedStep(entry.entry) !== null &&
+            !isBackgroundCommandEnd(entry.entry) &&
+            !showsPanel(entry.entry),
+      );
 
   const trailingWorkByAnchorIndex = new Map<number, TimelineEntry[]>();
   const panelsByAnchorIndex = new Map<number, TimelineEntry[]>();
@@ -2477,7 +2507,8 @@ function settleTurnsAboveResponse(
     const reply = entries[anchorIndex]!;
     if (
       (reply.kind === "message" && reply.message.streaming) ||
-      wroteAt[index] !== wroteAt[anchorIndex]
+      wroteAt[index] !== wroteAt[anchorIndex] ||
+      (index > anchorIndex && workedOn(turnId, anchorIndex))
     ) {
       continue;
     }

@@ -1951,6 +1951,20 @@ describe("decider child threads in another thread's checkout", () => {
       }),
     });
     expect(await refused(servesStill, sendToArchitect(coderCheckout))).toBe(true);
+    // Nor when another agent in its room left it: that one's session would.
+    const roomServesStill = family({
+      session: session(ARCHITECT, {
+        status: "ready",
+        activeTurnId: null,
+        otherAgentsLeftRunningTasks: [
+          {
+            kind: "command",
+            participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+          },
+        ],
+      }),
+    });
+    expect(await refused(roomServesStill, sendToArchitect(coderCheckout))).toBe(true);
     // The coder took up work again between the call and the decision.
     const coderWorking = readModel([
       thread(PARENT, { session: session(PARENT) }),

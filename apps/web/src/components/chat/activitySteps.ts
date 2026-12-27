@@ -1027,6 +1027,18 @@ function runningCallProgress(entry: WorkLogEntry): string | null {
  * else. The chat gives some of them more than a line.
  */
 export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
+  return serverToolOf(entry, "threadlines_room");
+}
+
+/** Whether a call put a panel in the chat (isAnswerPanel) that its step only
+ *  mentions: a page, a theme offer or a tool's app. */
+export function showsPanel(entry: WorkLogEntry): boolean {
+  if (entry.mcpApp !== undefined) return true;
+  const tool = serverToolOf(entry, "threadlines_pages");
+  return tool === "show_page" || tool === "show_theme";
+}
+
+function serverToolOf(entry: WorkLogEntry, server: string): string | null {
   if (
     entry.itemType !== undefined &&
     entry.itemType !== "mcp_tool_call" &&
@@ -1035,7 +1047,7 @@ export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
     return null;
   }
   const call = mcpCallOfEntry(entry);
-  return call?.server === "threadlines_room" ? call.tool.toLowerCase() : null;
+  return call?.server === server ? call.tool.toLowerCase() : null;
 }
 
 /** One text argument, as the call wrote it, from structured arguments or its

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  CHECKPOINT_FILES_ACTIVITY_ID_PREFIX,
   EventId,
   MessageId,
   SideTurnId,
@@ -1736,6 +1737,78 @@ describe("finished turns and the live step", () => {
           [plan.id, "through"],
           [live.at(-1)!.id, "end"],
         ]);
+      });
+
+      it("leaves it under the last words of a turn that worked on and never replied", () => {
+        const page = made[0]!;
+        const begun = [
+          userEntry("user", at(0)),
+          workEntry("read-1", at(1)),
+          assistantEntry("note-1", at(2)),
+        ];
+        const stopped = [...begun, page, workEntry("read-2", at(4))];
+        const rows = derive(stopped, feed);
+        expect(shown(rows)).toEqual([
+          "user",
+          "feed",
+          "short read-1",
+          "note-1",
+          "page",
+          "newest read-2",
+        ]);
+        expect(lineOf(rows, "note-1-entry", "page")).toEqual([
+          ["note-1-entry", "through"],
+          ["page", "through"],
+        ]);
+        expect(shown(derive([...stopped, next], feed))).toEqual([
+          "user",
+          "feed",
+          "note-1",
+          "page",
+          "next",
+        ]);
+
+        // Its last step can have started before the page came.
+        const cutOff = derive([...begun, workEntry("read-2", at(2)), page], feed);
+        expect(shown(cutOff).slice(-3)).toEqual(["note-1", "newest read-2", "page"]);
+        expect(lineOf(cutOff, "page")).toEqual([["page", "end"]]);
+        // The call that showed it is no more work, so those words are the reply.
+        const showing = workEntry("show", at(2), {
+          itemType: "mcp_tool_call",
+          mcpCall: { server: "threadlines_pages", tool: "show_page" },
+        });
+        const replied = shown(derive([...begun, showing, page], feed));
+        expect(replied.indexOf("page")).toBeLessThan(replied.indexOf("note-1"));
+
+        // Nothing moves as an old chat's steps come in, or the checkpoint's files.
+        const loading = derive([...begun, page], {
+          ...feed,
+          incompleteTurnIds: new Set(["turn-1" as never]),
+        });
+        expect(shown(loading).slice(-2)).toEqual(["note-1", "page"]);
+        const files = workEntry(`${CHECKPOINT_FILES_ACTIVITY_ID_PREFIX}1`, at(5));
+        const saved = derive([...begun, workEntry("read-2", at(2)), page, files], feed);
+        expect(shown(saved).slice(-3)[0]).toBe("note-1");
+        expect(shown(saved).at(-1)).toBe("page");
+      });
+
+      it("counts the checks a turn ran after what it showed", () => {
+        const rows = derive(
+          [
+            userEntry("user", at(0)),
+            assistantEntry("note-1", at(1)),
+            made[0]!,
+            workEntry("test", at(4), {
+              itemType: "command_execution",
+              command: "npm test",
+              executionState: "completed",
+              exitCode: 0,
+            }),
+          ],
+          feed,
+        );
+        expect(shown(rows).indexOf("note-1")).toBeLessThan(shown(rows).indexOf("page"));
+        expect(messageRow(rows, "note-1")!.turnSummary?.agentChecks).toHaveLength(1);
       });
 
       it("leaves it above what you wrote back while the turn went on", () => {
