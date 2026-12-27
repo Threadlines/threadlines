@@ -17,6 +17,7 @@ import {
   headlineUsageMeter,
   isProviderUsageNearLimit,
   modelOwnUsageLimit,
+  modelRowUsageLimit,
   modelUsageLimitLabel,
   providerRateLimitResetCreditsExpirationUrgency,
   providerRateLimitResetCreditExpirationUrgency,
@@ -77,6 +78,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 300,
           label: "5h",
           detail: "37% used · resets in 1h",
+          resetsAtMs: 1_800_003_600_000,
           usedPercent: 37,
           remainingPercent: 63,
           reachedLimit: false,
@@ -89,6 +91,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 10_080,
           label: "Weekly",
           detail: "64% used · ahead of pace · resets in 7d",
+          resetsAtMs: 1_800_604_800_000,
           usedPercent: 64,
           remainingPercent: 36,
           reachedLimit: false,
@@ -366,6 +369,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         windowDurationMins: 300,
         label: "5h",
         detail: "35% used · resets in 2h 32m",
+        resetsAtMs: 1_800_009_120_000,
         usedPercent: 35,
         remainingPercent: 65,
         reachedLimit: false,
@@ -378,6 +382,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         windowDurationMins: 10_080,
         label: "Weekly",
         detail: "39% used · ahead of pace · resets in 7d",
+        resetsAtMs: 1_800_604_800_000,
         usedPercent: 39,
         remainingPercent: 61,
         reachedLimit: false,
@@ -391,6 +396,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         label: "Fable (weekly)",
         shortLabel: "Fable",
         detail: "78% used · ahead of pace · resets in 7d",
+        resetsAtMs: 1_800_604_800_000,
         usedPercent: 78,
         remainingPercent: 22,
         reachedLimit: false,
@@ -449,6 +455,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         label: "Fable (weekly)",
         shortLabel: "Fable",
         detail: "limit reached · resets in 7d",
+        resetsAtMs: 1_800_604_800_000,
         usedPercent: 100,
         remainingPercent: 0,
         reachedLimit: true,
@@ -495,6 +502,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 300,
           label: "5h",
           detail: "limit reached \u00b7 resets in 3h 20m",
+          resetsAtMs: 1_781_116_200_000,
           usedPercent: 100,
           remainingPercent: 0,
           reachedLimit: true,
@@ -507,6 +515,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 10_080,
           label: "Weekly",
           detail: "9% used \u00b7 blocked by 5h limit \u00b7 resets in 1d 11h",
+          resetsAtMs: 1_781_233_200_000,
           usedPercent: 9,
           remainingPercent: 91,
           reachedLimit: false,
@@ -558,6 +567,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 300,
           label: "5h",
           detail: "42% used \u00b7 blocked by weekly limit \u00b7 resets in 3h 20m",
+          resetsAtMs: 1_781_116_200_000,
           usedPercent: 42,
           remainingPercent: 58,
           reachedLimit: false,
@@ -570,6 +580,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
           windowDurationMins: 10_080,
           label: "Weekly",
           detail: "limit reached \u00b7 resets in 1d 11h",
+          resetsAtMs: 1_781_233_200_000,
           usedPercent: 100,
           remainingPercent: 0,
           reachedLimit: true,
@@ -612,6 +623,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       spendControl: {
         label: "Monthly",
         detail: "$35.00 used of $100.00 - 35% used - resets in 1d",
+        resetsAtMs: 1_800_086_400_000,
         usedPercent: 35,
         remainingPercent: 65,
         reachedLimit: false,
@@ -1125,6 +1137,129 @@ describe("a model's own usage limit", () => {
     expect(label(100)).toMatchObject({ text: "Limit · resets in 3d 16h", tone: "reached" });
   });
 
+  describe("on a model's row", () => {
+    const window = (usedPercent: number, resetHours: number | undefined, minutes = 10_080) => ({
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      ...(resetHours !== undefined ? { resetsAt: NOW + resetHours * 3_600_000 } : {}),
+      windowDurationMins: minutes,
+    });
+    type Limit = ServerProviderAccountUsage["limits"][number];
+    type Model = Parameters<typeof modelRowUsageLimit>[2];
+    /** What a model's row says for an account whose plan limit reads like this. */
+    const row = (
+      model: Model,
+      plan: Omit<Limit, "limitId">,
+      {
+        auth = {},
+        others = [],
+      }: { auth?: Partial<ServerProvider["auth"]>; others?: ReadonlyArray<Limit> } = {},
+    ) => {
+      const provider = {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        auth: { status: "authenticated" as const, ...auth },
+        accountUsage: {
+          source: "claude-oauth-usage" as const,
+          checkedAt: new Date(NOW).toISOString(),
+          primaryLimitId: "plan",
+          limits: [{ limitId: "plan", ...plan }, ...others],
+        },
+      };
+      const usage = deriveProviderAccountUsagePresentationForProvider(provider, NOW);
+      return modelRowUsageLimit(provider, usage, model, NOW);
+    };
+    const FABLE = { name: "Claude Fable 5.2", slug: "claude-fable-5-2" };
+    const OPUS = { name: "Claude Opus 5.5", slug: "claude-opus-5-5" };
+    const session = (usedPercent: number, resetHours: number) =>
+      window(usedPercent, resetHours, 300);
+    const fable = (usedPercent: number, resetHours: number | undefined) => [
+      { scopeLabel: "Fable", ...window(usedPercent, resetHours) },
+    ];
+
+    it.each<[string, Model, Omit<Limit, "limitId">, string | undefined]>([
+      [
+        "the account is out, whatever room the model's own limit has",
+        FABLE,
+        { secondary: window(100, 30), scoped: fable(24, 88) },
+        "Limit \u00b7 resets in 1d 6h",
+      ],
+      [
+        "the account is out, for a model with no limit of its own",
+        OPUS,
+        { secondary: window(100, 30), scoped: fable(24, 88) },
+        "Limit \u00b7 resets in 1d 6h",
+      ],
+      [
+        "the later reset when the plan's limit and the model's are both spent",
+        FABLE,
+        { primary: session(100, 2), scoped: fable(100, 88) },
+        "Limit \u00b7 resets in 3d 16h",
+      ],
+      [
+        "no reset while one of the spent limits doesn't name its own",
+        FABLE,
+        { primary: session(100, 2), scoped: fable(100, undefined) },
+        "Limit reached",
+      ],
+      [
+        "nothing when only another model's limit is spent",
+        OPUS,
+        { secondary: window(60, 30), scoped: fable(100, 88) },
+        undefined,
+      ],
+      [
+        "nothing once the model's spent limit has reset",
+        FABLE,
+        { scoped: fable(100, -1) },
+        undefined,
+      ],
+      [
+        "a spent budget's reset",
+        OPUS,
+        {
+          individualLimit: {
+            limit: "$10",
+            used: "$10",
+            remainingPercent: 0,
+            resetsAt: NOW + 7_200_000,
+          },
+        },
+        "Limit \u00b7 resets in 2h",
+      ],
+      ["a refusal that names no limit", OPUS, { rateLimitReachedType: "weekly" }, "Limit reached"],
+      [
+        "only a model's own limit for an agent that lists other providers' models",
+        { ...OPUS, subProvider: "Anthropic" },
+        { secondary: window(100, 30) },
+        undefined,
+      ],
+    ])("says %s", (_, model, plan, text) => {
+      expect(row(model, plan)?.text).toBe(text);
+    });
+
+    it("lists on hover each limit that stops the model", () => {
+      const plan = {
+        primary: session(100, -1),
+        secondary: window(100, 30),
+        scoped: fable(100, 88),
+      };
+      expect(row(FABLE, plan)?.title).toBe(
+        "Weekly \u00b7 limit reached \u00b7 resets in 1d 6h\nFable (weekly) \u00b7 limit reached \u00b7 resets in 3d 16h",
+      );
+    });
+
+    it.each([OPUS, FABLE])("doesn't call $name out on another account's reading", (model) => {
+      const auth = { email: "a@example.invalid", usageEmail: "b@example.invalid" };
+      const plan = { secondary: window(100, 30), scoped: fable(100, 88) };
+      expect(row(model, plan, { auth })).toBeNull();
+    });
+
+    it("leaves the models alone when only a separate pool is spent", () => {
+      const others = [{ limitId: "feature", primary: session(100, 2) }];
+      expect(row(OPUS, { secondary: window(60, 30) }, { others })).toBeNull();
+    });
+  });
+
   const antigravity = deriveProviderAccountUsagePresentation(
     {
       source: "grok-billing",
@@ -1347,6 +1482,7 @@ describe("unlimited spend controls, spendControlReached, and Claude extraUsage",
     expect(presentation?.spendControl).toEqual({
       label: "Monthly",
       detail: "$12.50 used - no cap - resets in 1d",
+      resetsAtMs: 1_784_116_800_000,
       usedPercent: 0,
       remainingPercent: 100,
       reachedLimit: false,
