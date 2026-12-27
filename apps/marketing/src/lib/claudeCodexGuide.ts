@@ -74,6 +74,26 @@ export const claudeCodexGuide = {
     after:
       "It works the other way round too: start with Codex, then add Claude. If one agent gets stuck on a bug, pick the other and ask it to take over in the same thread. It can read the conversation so far.",
   },
+  // From the maintainer's own review benchmark, December 2026, over all ten changes. A problem counts
+  // when two of three graders called it real; a known bug counts when the review explained it fully.
+  // Each range adds one more review to the same "Claude alone" review: lowest and highest result.
+  test: {
+    heading: "Does a second review find more?",
+    body: "We tested this on ten past changes to Threadlines, each with a bug we found and fixed later. Claude (Opus 5.6) and Codex (GPT-6.3-Astra) worked in fresh sessions and never saw each other's reviews. The table counts every real problem they found, then how many of the ten known bugs they fully explained.",
+    columns: ["Who reviewed", "Problems", "Known bugs"],
+    rows: [
+      ["Codex alone", "24", "6"],
+      ["Claude alone", "31", "4"],
+      ["Claude twice", "33 to 38", "4"],
+      ["Claude and Codex", "37 to 40", "4 to 6"],
+    ],
+    after:
+      "Every second review found more problems. Another Claude review added 2 to 7, and a Codex review added 6 to 9. Even the best pair missed three of the known bugs completely, so keep testing your changes.",
+    method: [
+      "This is a small sample from one project, run in December 2026. The changes were already finished, not code an agent had just written.",
+      "The single reviews used high reasoning. The ranges pair that Claude review with one more, from Claude (three at medium, one at extra high) or from Codex (two at medium, one at high). Claude, Codex and Gemini graded every finding without knowing who wrote it, and a finding counted when at least two called it real. They rejected 4 to 8 findings from each Codex run and at most one from each Claude run. Codex grouped the duplicates.",
+    ],
+  },
   instructions: {
     heading: "Give both the same instructions",
     body: "Codex reads AGENTS.md. Claude Code 2.1.277 and later reads it too, but only when the project has no CLAUDE.md or CLAUDE.local.md. If there's a CLAUDE.md in the same folder, add this line to it so your rules live in one file:",
@@ -161,7 +181,7 @@ export const claudeCodexGuide = {
     {
       question: "Do I need both?",
       answer:
-        "No. One agent is enough for small changes. A second one helps with risky changes, and with bugs the first can't find.",
+        "No. One agent is enough for small changes. A second one helps with risky changes, and with bugs the first can't find. If you only have one, ask it for another review in a new session.",
     },
   ],
   sources: [

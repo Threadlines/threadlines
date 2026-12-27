@@ -108,6 +108,28 @@ const article = {
       <p class="note">{guide.review.after}</p>
     </section>
 
+    <section class="k-sec">
+      <KitHeading>{guide.test.heading}</KitHeading>
+      <p class="k-lede">{guide.test.body}</p>
+      <table class="k-table counts">
+        <thead>
+          <tr>{guide.test.columns.map((label) => <th scope="col">{label}</th>)}</tr>
+        </thead>
+        <tbody>
+          {
+            guide.test.rows.map(([who, ...counts]) => (
+              <tr>
+                <th scope="row">{who}</th>
+                {counts.map((count) => <td>{count}</td>)}
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+      <p class="note">{guide.test.after}</p>
+      {guide.test.method.map((text) => <p class="k-small method">{text}</p>)}
+    </section>
+
     <section class="k-sec without" id="without">
       <KitHeading>{guide.without.heading}</KitHeading>
       <ul class="setups">
@@ -301,6 +323,44 @@ const article = {
 
   code {
     font: inherit;
+  }
+
+  /* Short columns that fit a phone, so none of the kit's sideways scrolling or sticky names. */
+  .counts {
+    min-width: 0;
+    max-width: 560px;
+    margin-top: 24px;
+  }
+
+  .counts thead th {
+    font-size: var(--k-s);
+  }
+
+  .counts th {
+    padding-right: 10px;
+  }
+
+  .counts tr > :last-child {
+    padding-right: 0;
+  }
+
+  .counts thead th:first-child,
+  .counts tbody th {
+    position: static;
+    width: 42%;
+    min-width: 0;
+    background: none;
+  }
+
+  .counts td {
+    width: 29%;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .method {
+    max-width: 72ch;
+    margin-top: 12px;
   }
 
   .without {
