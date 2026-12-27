@@ -4593,6 +4593,37 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection.instanceId).toBe(primary);
     });
 
+    it("retries from the Fable pick when routing kept the failed send in place", async () => {
+      const picked = { ...fable, instanceId: alternate.instanceId };
+      const providers = [claude(primary, 13), claude(picked.instanceId, 40, false)];
+      const harness = await enrolled(providers);
+      await startTurn(harness, "first", { composer: "typed", modelSelection: fable });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+
+      // The chat's account resets first, but loses its Fable reading before Retry.
+      harness.sendTurn.mockImplementationOnce(() => Effect.die(new Error("Send failed")));
+      await startTurn(harness, "retry this message", {
+        composer: "typed",
+        modelSelection: picked,
+        createdAt: new Date().toISOString(),
+      });
+      await waitFor(async () => (await projectedSession(harness))?.lastError != null);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: fable });
+      providers[0] = claude(primary, 13, false);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: picked,
+        requireSharedHistory: true,
+      });
+    });
+
     it("retries from the user's pick when switching chose another account and was refused", async () => {
       const picked = { ...fable, instanceId: ProviderInstanceId.make("codex-third") };
       const providers = [
