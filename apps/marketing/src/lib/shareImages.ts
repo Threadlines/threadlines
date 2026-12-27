@@ -1,4 +1,5 @@
 import { type Agent, type AgentSlug, AGENTS } from "./agents";
+import { claudeCodexGuide } from "./claudeCodexGuide";
 import { SHARE_IMAGE_VERSION, SITE_SOCIAL_IMAGE } from "./site";
 import { gamesGuide } from "./vibeCodingGamesGuide";
 
@@ -71,8 +72,16 @@ export const GAMES_GUIDE_CARD: ShareCard = {
   focus: ["claude-code", "codex"],
 };
 
+export const CLAUDE_CODEX_GUIDE_CARD: ShareCard = {
+  id: "claude-code-and-codex",
+  file: "og/claude-code-and-codex.png",
+  ...claudeCodexGuide.share,
+  focus: ["claude-code", "codex"],
+};
+
 export const SHARE_CARDS: ReadonlyArray<ShareCard> = [
   MAIN_SHARE_CARD,
+  CLAUDE_CODEX_GUIDE_CARD,
   GAMES_GUIDE_CARD,
   ...AGENTS.map(agentShareCard),
 ];

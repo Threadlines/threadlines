@@ -1,0 +1,60 @@
+---
+/** A prompt to paste into an agent, with a button that copies it. */
+interface Props {
+  text: string;
+}
+
+const { text } = Astro.props;
+---
+
+<blockquote class="prompt" data-prompt>
+  <p>{text}</p>
+  <button
+    type="button"
+    class="k-link"
+    data-copied="Copied"
+    data-failed="Copy the selected text manually."
+    aria-live="polite">Copy prompt</button
+  >
+</blockquote>
+
+<script>
+  for (const block of document.querySelectorAll<HTMLElement>("[data-prompt]")) {
+    const prompt = block.querySelector("p")!;
+    const copy = block.querySelector("button")!;
+    const label = copy.textContent;
+    let reset: number;
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(prompt.textContent!);
+        copy.textContent = copy.dataset.copied!;
+      } catch {
+        window.getSelection()?.selectAllChildren(prompt);
+        copy.textContent = copy.dataset.failed!;
+      }
+      window.clearTimeout(reset);
+      reset = window.setTimeout(() => {
+        copy.textContent = label;
+      }, 3000);
+    });
+  }
+</script>
+
+<style>
+  .prompt {
+    margin-top: 24px;
+    max-width: 65ch;
+    padding-top: 20px;
+    border-block: 1px solid var(--border);
+  }
+
+  button {
+    min-height: 44px;
+    margin-bottom: 8px;
+    border: none;
+    background: none;
+    font: inherit;
+    font-size: var(--k-s);
+    cursor: pointer;
+  }
+</style>
