@@ -1494,6 +1494,63 @@ describe("ProviderRuntimeIngestion", () => {
     });
   });
 
+  it("keeps a receipt for the user's command, and none for the agent's steps", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const send = harness.engine.dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-turn-start-receipt"),
+      threadId,
+      message: {
+        messageId: asMessageId("message-receipt"),
+        role: "user",
+        text: "run the tests",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: now,
+    });
+    const sent = await Effect.runPromise(send);
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-step-receipt"),
+      provider: ProviderDriverKind.make("codex"),
+      threadId,
+      createdAt: now,
+      turnId: asTurnId("turn-1"),
+      itemId: RuntimeItemId.make("call-receipt"),
+      payload: { itemType: "command_execution", status: "completed", title: "Ran a command" },
+    });
+    await harness.drain();
+
+    const readEvents = () =>
+      Effect.runPromise(
+        harness.engine.readThreadEvents({
+          threadId,
+          fromSequenceExclusive: 0,
+          toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+          limit: 100,
+        }),
+      );
+    const events = await readEvents();
+    const receiptOf = (event: (typeof events)[number] | undefined) =>
+      Effect.runPromise(harness.engine.getCommandReceipt(event!.commandId!));
+    const step = events.find(
+      (event) =>
+        event.type === "thread.activity-appended" &&
+        event.payload.activity.kind === "tool.completed",
+    );
+    expect(step?.commandId).toContain("evt-step-receipt");
+    expect(Option.isNone(await receiptOf(step))).toBe(true);
+
+    // Sent again after a lost answer, the user's message is still sent once.
+    expect(await Effect.runPromise(send)).toEqual(sent);
+    await harness.drain();
+    expect(await readEvents()).toHaveLength(events.length);
+  });
+
   it("keeps an MCP app's call for its card, and puts only the app on the step", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
