@@ -6,6 +6,7 @@
  * them for each thread it runs for a parent on another computer
  * (`remoteThreadFilingOf`), so both computers file that thread alike.
  */
+import { leftRunningCommands } from "./awaitedBackgroundTasks.ts";
 import { waitsForUsage } from "./usageLimits.ts";
 import type { OrchestrationThreadShell, RemoteThreadFiling } from "@threadlines/contracts";
 
@@ -70,6 +71,15 @@ export function hasUnseenSessionFailure(
   return Number.isNaN(seenMs) || failedAt > seenMs;
 }
 
+/** What its agents left running, for a computer that never sees its session. */
+function leftRunningOf(session: OrchestrationThreadShell["session"]) {
+  const { count, tasks } = leftRunningCommands(session);
+  return Array.from({ length: count }, (_, index) => {
+    const description = tasks[index]?.description;
+    return description === undefined ? {} : { description };
+  });
+}
+
 /**
  * How the computer a thread runs on files it, for the parent's computer: the
  * facts behind its own wrap-up rules, read from the thread's shell, its seen
@@ -95,6 +105,7 @@ export function remoteThreadFilingOf(
     handedBackTurnId: shell.handedBackTurnId,
     latestTurn: shell.latestTurn,
   });
+  const leftRunning = leftRunningOf(shell.session);
   return {
     handedBackAt: handedBack ? shell.handedBackAt : null,
     pinned: shell.pinnedAt !== null,
@@ -107,5 +118,6 @@ export function remoteThreadFilingOf(
     // A check-back doesn't hold it: wrapped, it comes back when that fires.
     waiting: waitsForUsage(shell.session) || (shell.queuedFollowUps?.length ?? 0) > 0,
     archived: false,
+    ...(leftRunning.length > 0 ? { leftRunning } : {}),
   };
 }

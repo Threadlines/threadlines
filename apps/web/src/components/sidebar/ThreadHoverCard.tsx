@@ -1,5 +1,6 @@
 import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import type { AwaitedWorkflowProgress } from "@threadlines/contracts";
+import { leftRunningCommands } from "@threadlines/shared/awaitedBackgroundTasks";
 import { formatWorkflowProgress } from "@threadlines/shared/workflowRuns";
 import { humanizeWorkflowName } from "@threadlines/shared/workflowScript";
 import type {
@@ -31,7 +32,6 @@ import {
   describedAwaitedTasks,
   formatAwaitedTasks,
   formatLeftRunningCommands,
-  leftRunningCommands,
 } from "../../sessionShellLogic";
 import {
   useSavedEnvironmentRegistryStore,

@@ -39,6 +39,7 @@ import {
 } from "../../environments/links/computerLinks";
 import {
   buildInboxSections,
+  remoteChildEntry,
   resolveRemoteFamilyChildren,
   resolveInboxThreadStatus,
   resolveThreadStatusPill,
@@ -895,6 +896,57 @@ describe("child thread families in the inbox", () => {
     const settingUpMeta = page.getByTestId("remote-child-meta-setup:request-changelog");
     await expect.element(settingUpMeta).toMatchTextContent("Setting up");
     expect(settingUpMeta.element().querySelector("svg")).toBeNull();
+  });
+
+  it("marks what a thread on another computer left running, and names it on hover", async () => {
+    const childOf = (id: string, linked = true) =>
+      remoteChildEntry(
+        {
+          environmentId: EnvironmentId.make("environment-windows"),
+          label: "Windows PC",
+          threadId: ThreadId.make(id),
+          handle: "Codex",
+          title: "Check the preview",
+          attachmentEpoch: 0,
+          cachedStatus: "idle",
+          updatedAt: "2026-10-21T09:05:00.000Z",
+          followed: false,
+          filing: {
+            handedBackAt: null,
+            pinned: false,
+            override: null,
+            lastActivityAt: "2026-10-21T09:30:00.000Z",
+            seenAt: null,
+            unseen: true,
+            waiting: false,
+            archived: false,
+            running: true,
+            leftRunning: [{ description: "Start the dev server" }, {}],
+          },
+        },
+        "Windows PC",
+        { ...REMOTE_FILING, linked: () => linked },
+      );
+    render(
+      <ul>
+        <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={childOf("live")} />
+        {/* Its link is gone: what it last said is no longer news. */}
+        <InboxRemoteChildRow place={ONLY_CHILD_PLACE} child={childOf("unlinked", false)} />
+        <InboxRemoteDoneRow child={childOf("wrapped")} startedByTitle="Ship the 0.6 release" />
+      </ul>,
+    );
+    const marks = page.getByRole("img", { name: "2 commands still running" });
+    await expect.element(marks.first()).toBeVisible();
+    expect(
+      marks
+        .elements()
+        .map((element) => element.closest("[data-testid]")?.getAttribute("data-testid")),
+    ).toEqual([
+      "remote-child-row-environment-windows:live",
+      "remote-done-row-environment-windows:wrapped",
+    ]);
+    await marks.first().hover();
+    await expect.element(page.getByText("Start the dev server")).toBeVisible();
   });
 
   it("wraps up a finished child on another computer from its row, and reopens it from Wrapped", async () => {

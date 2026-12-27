@@ -1888,6 +1888,8 @@ export interface InboxRemoteChild extends InboxFamilyExit {
   readonly phase: InboxRemoteChildPhase;
   /** The parent's computer no longer links to that one: nothing can be read from there. */
   readonly unlinked?: true | undefined;
+  /** The commands its agents left running there, like a dev server; absent: none known. */
+  readonly leftRunning?: RemoteThreadFiling["leftRunning"];
   /**
    * The user can wrap it up (or reopen it, once done) from here: a thread
    * there that nothing holds in front of them. Absent: a start, or one being
@@ -3118,6 +3120,9 @@ export function remoteChildEntry(
     // With its link gone, its last word is history, not news.
     status: linked ? status : null,
     ...(linked ? {} : { unlinked: true as const }),
+    ...(linked && child.filing?.leftRunning?.length
+      ? { leftRunning: child.filing.leftRunning }
+      : {}),
   };
   const filing = child.filing;
   if (filing === undefined) {

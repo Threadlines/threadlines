@@ -549,9 +549,17 @@ export function sameRemoteThreadFiling(
     left.unseen === right.unseen &&
     left.waiting === right.waiting &&
     left.archived === right.archived &&
-    left.running === right.running
+    left.running === right.running &&
+    sameLeftRunning(left.leftRunning, right.leftRunning)
   );
 }
+
+const sameLeftRunning = (
+  left: RemoteThreadFiling["leftRunning"] = [],
+  right: RemoteThreadFiling["leftRunning"] = [],
+): boolean =>
+  left.length === right.length &&
+  left.every((command, index) => command.description === right[index]?.description);
 
 const sameRemoteChild = (left: RemoteChildThread, right: RemoteChildThread): boolean =>
   left.label === right.label &&
