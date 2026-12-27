@@ -44,17 +44,11 @@ import {
 } from "../evals/toolUse/antigravity.ts";
 import type { RenderPage } from "../evals/toolUse/cannedTools.ts";
 import { checkCodexEvalSetup, EVAL_HOME, EvalSetupError } from "../evals/toolUse/isolation.ts";
-import { runConversation, type EvalProvider } from "../evals/toolUse/runCase.ts";
+import { EVAL_MODELS, runConversation, type EvalProvider } from "../evals/toolUse/runCase.ts";
 
 // The app logs every migration of each run's own database; only the results matter here.
 console.log = () => {};
 const say = (text: string) => void process.stdout.write(`${text}\n`);
-
-const MODELS: Readonly<Record<EvalProvider, string>> = {
-  claude: "claude-opus-5-6",
-  codex: "gpt-6.3-astra",
-  antigravity: "gemini-4-neon",
-};
 
 /** The part of Playwright's browser used here; the server doesn't depend on it. */
 interface TestBrowser {
@@ -169,7 +163,7 @@ async function exportCurrent(name: string | undefined): Promise<void> {
         rootDir: sandbox.rootDir,
         environment: sandbox.environment,
         binaryPath: sandbox.binaryPath,
-        model: MODELS[provider],
+        model: EVAL_MODELS[provider],
         title: "Eval export",
         enableAgentPages: true,
         turns: [{ message: "Reply with the word ok." }],
@@ -209,11 +203,11 @@ function chosen(): {
   readonly setup: Setup;
 } {
   const provider = values.provider as EvalProvider | undefined;
-  if (provider === undefined || !(provider in MODELS)) {
+  if (provider === undefined || !(provider in EVAL_MODELS)) {
     throw new Error("Pass --provider claude, codex or antigravity.");
   }
   if (values.setup === undefined) throw new Error("Pass --setup <name>; make one with export.");
-  return { provider, model: values.model ?? MODELS[provider], setup: openSetup(values.setup) };
+  return { provider, model: values.model ?? EVAL_MODELS[provider], setup: openSetup(values.setup) };
 }
 
 /** Module scripts and the clipboard don't work on a page opened as a file. */
