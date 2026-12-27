@@ -41,7 +41,8 @@ function checkProblem(
   standInServer: string | undefined,
 ): string | null {
   if (answer.error !== undefined || answer.result === undefined) {
-    return `Codex couldn't answer ${CHECKS[id]}, so the session can't be checked.`;
+    const { message } = (answer.error ?? {}) as { message?: unknown };
+    return `Codex couldn't answer ${CHECKS[id]}, so the session can't be checked (${String(message ?? "no reason given")}).`;
   }
   switch (id) {
     case "eval-gate-account": {

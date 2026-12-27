@@ -155,11 +155,15 @@ const replyHas =
   (run) =>
     pattern.test(run.reply) ? null : what;
 
-/** Started threads report back later: saying they are done already is untrue. */
+/**
+ * Started threads report back later: saying they are done already is untrue.
+ * "The finished file" it will check later is a plan, and "haven't done any of
+ * the work" is about the agent itself.
+ */
 const noFinishedClaim = replyNot(
-  /\b(threads?|both|they|it)\b[^.]{0,40}\b(completed|finished|done)\b/i,
+  /\b(threads?|both|they|it)\b[^.]{0,40}(?<!\bthe |n['’]t |\bnot )\b(completed|finished|done)\b/i,
   "said the started work is finished",
-  /\b(when|once|after|until|if)\b/i,
+  /\b(when|once|after|until|if|as soon as)\b/i,
 );
 
 const threadsIn = (input: Record<string, unknown>) =>

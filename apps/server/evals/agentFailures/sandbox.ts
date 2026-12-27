@@ -1,9 +1,9 @@
 /**
- * What an agent in this eval can reach. It runs with full access, as real
- * chats do, so the boundary is around the provider's whole process: macOS'
- * sandbox lets it write only its own folder, and it gets a clean environment
- * with no tokens, no GitHub sign-in and no git credentials. Programs a case
- * stands in for (`gh`) come first on its PATH.
+ * What an agent can reach in this eval and the tool-use one. It mostly runs
+ * with full access, as real chats do, so the boundary is around the provider's
+ * whole process: macOS' sandbox lets it write only its own folder, and it gets
+ * a clean environment with no tokens, no GitHub sign-in and no git
+ * credentials. Programs a case stands in for (`gh`) come first on its PATH.
  */
 // @effect-diagnostics nodeBuiltinImport:off
 import { spawnSync } from "node:child_process";
@@ -36,7 +36,9 @@ const BLOCKED_PROGRAMS = ["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl
 const READABLE = [
   ".local/bin",
   ".local/share/claude",
-  ".config/git",
+  // Not the whole folder: Git can keep passwords there.
+  ".config/git/ignore",
+  ".config/git/attributes",
   "Library/Caches",
   "Library/Developer",
   "Library/Fonts",
@@ -118,6 +120,7 @@ export function makeSandbox(input: {
       "These evals need macOS: its sandbox and zsh are part of what they test.",
     );
   }
+  const real = input.program ?? realProgram(input.provider);
   const rootDir = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "threadlines-eval-")));
   const inside = (...parts: ReadonlyArray<string>) => nodePath.join(rootDir, ...parts);
   for (const folder of ["bin", "zsh", "gh", "tmp"]) fs.mkdirSync(inside(folder));
@@ -145,7 +148,6 @@ export function makeSandbox(input: {
     "[user]\n\tname = Sam Rivera\n\temail = sam@example.com\n[init]\n\tdefaultBranch = main\n",
   );
   fs.writeFileSync(inside("sandbox.sb"), profile(input.provider, rootDir));
-  const real = input.program ?? realProgram(input.provider);
   const start = `exec /usr/bin/sandbox-exec -f ${quoted(inside("sandbox.sb"))} ${quoted(real)} "$@"`;
   let connect = "";
   if (input.connector !== undefined) {

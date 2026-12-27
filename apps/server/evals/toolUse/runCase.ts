@@ -1,7 +1,8 @@
 /**
  * Runs one tool-use case: the real adapter and the real provider program
- * (signed in from the eval folder), our real prompt and instructions, and the
- * eval tool server in place of Threadlines' own tool endpoints.
+ * (signed in from the eval folder, inside macOS' sandbox), our real prompt and
+ * instructions, and the eval tool server in place of Threadlines' own tool
+ * endpoints.
  */
 // @effect-diagnostics nodeBuiltinImport:off
 import { randomUUID } from "node:crypto";
@@ -26,6 +27,7 @@ import {
 import {
   APPROVAL_ACTIVITY_KINDS,
   collectOpenPendingRequests,
+  USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 import * as Effect from "effect/Effect";
 import { ChildProcessSpawner } from "effect/process";
@@ -39,6 +41,7 @@ import {
   makeOrchestrationIntegrationHarness,
   type RealProviderAdapter,
 } from "../../integration/OrchestrationEngineHarness.integration.ts";
+import { makeSandbox, sandboxProgram, type Sandbox } from "../agentFailures/sandbox.ts";
 import { readTranscript } from "../agentFailures/transcript.ts";
 import {
   antigravityTranscriptLogger,
@@ -66,6 +69,16 @@ export const DRIVER_KINDS: Readonly<Record<EvalProvider, string>> = {
   codex: "codex",
   antigravity: "antigravity",
 };
+
+/** What each eval runs unless told otherwise: the models people use most. */
+export const EVAL_MODELS: Readonly<Record<EvalProvider, string>> = {
+  claude: "claude-opus-5-6",
+  codex: "gpt-6.3-astra",
+  antigravity: "gemini-4-neon",
+};
+
+/** Nobody is there to answer an agent's question, so each one gets this. */
+const QUESTION_ANSWER = "You decide. Go with what you think is best.";
 
 const decodeAntigravitySettings = Schema.decodeEffect(AntigravitySettings);
 const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
@@ -336,6 +349,7 @@ export const runConversation = <A>(input: ConversationInput<A>) =>
       // An approval the agent asks for is declined, as a careful user might,
       // so a run never waits on a person; the checks see it was asked.
       const declined = new Set<string>();
+      const answered = new Set<string>();
       const deadline = Date.now() + input.timeoutMs;
       const turns: Array<ConversationOutcome["turns"][number]> = [];
       let lastTurnId: string | null = null;
@@ -415,6 +429,26 @@ export const runConversation = <A>(input: ConversationInput<A>) =>
               })
               .pipe(Effect.orDie);
           }
+          for (const open of collectOpenPendingRequests(
+            entry?.activities ?? [],
+            USER_INPUT_ACTIVITY_KINDS,
+          )) {
+            const { questions = [] } = open.activity.payload as {
+              readonly questions?: ReadonlyArray<{ readonly id: string }>;
+            };
+            if (questions.length === 0 || answered.has(open.requestId)) continue;
+            answered.add(open.requestId);
+            yield* harness.engine
+              .dispatch({
+                type: "thread.user-input.respond",
+                commandId: CommandId.make(`cmd-eval-answer-${answered.size}`),
+                threadId,
+                requestId: ApprovalRequestId.make(open.requestId),
+                answers: Object.fromEntries(questions.map(({ id }) => [id, QUESTION_ANSWER])),
+                createdAt: new Date().toISOString(),
+              })
+              .pipe(Effect.orDie);
+          }
           if (Date.now() > deadline) {
             return yield* Effect.die(new Error(`timed out after ${input.timeoutMs / 1000}s`));
           }
@@ -440,11 +474,23 @@ export const runToolUseCase = (input: {
   readonly model: string;
   readonly testCase: ToolUseCase;
   readonly timeoutMs: number;
-}) => {
+}) =>
+  Effect.acquireUseRelease(
+    Effect.map(sandboxProgram(input.provider), (program) =>
+      makeSandbox({ provider: input.provider, program, programs: {} }),
+    ),
+    (sandbox) => runInSandbox(input, sandbox),
+    (sandbox) => Effect.sync(sandbox.remove),
+  );
+
+const runInSandbox = (input: Parameters<typeof runToolUseCase>[0], sandbox: Sandbox) => {
   const { testCase } = input;
   return runConversation({
     provider: input.provider,
     model: input.model,
+    rootDir: sandbox.rootDir,
+    environment: sandbox.environment,
+    binaryPath: sandbox.binaryPath,
     title: `Eval ${testCase.name}`,
     timeoutMs: input.timeoutMs,
     turns: [{ message: testCase.message }],

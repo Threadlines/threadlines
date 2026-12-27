@@ -11,7 +11,6 @@ import * as nodePath from "node:path";
 import { parseArgs } from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { DEFAULT_MODEL_BY_PROVIDER, ProviderDriverKind } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 
 import { checkAntigravityEvalSetup } from "../evals/toolUse/antigravity.ts";
@@ -19,6 +18,7 @@ import { TOOL_USE_CASES } from "../evals/toolUse/cases.ts";
 import { checkCodexEvalSetup, EVAL_HOME, EvalSetupError } from "../evals/toolUse/isolation.ts";
 import {
   DRIVER_KINDS,
+  EVAL_MODELS,
   runToolUseCase,
   type CaseResult,
   type EvalProvider,
@@ -36,8 +36,7 @@ const provider = values.provider as EvalProvider | undefined;
 if (provider === undefined || !(provider in DRIVER_KINDS)) {
   throw new Error("Pass --provider claude, codex or antigravity.");
 }
-const model =
-  values.model ?? DEFAULT_MODEL_BY_PROVIDER[ProviderDriverKind.make(DRIVER_KINDS[provider])]!;
+const model = values.model ?? EVAL_MODELS[provider];
 const samples = Number(values.samples);
 const cases = TOOL_USE_CASES.filter(
   (entry) => values.case === undefined || entry.name === values.case,
