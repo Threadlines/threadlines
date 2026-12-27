@@ -1,4 +1,3 @@
-import { type ProviderDriverKind, type ProviderInstanceId } from "@threadlines/contracts";
 import { memo } from "react";
 import { ArrowLeftRightIcon, PlusIcon, StarIcon } from "lucide-react";
 import {
@@ -7,7 +6,8 @@ import {
   getTriggerDisplayModelLabel,
   type ModelEsque,
 } from "./providerIconUtils";
-import { ProviderGlyph } from "./ProviderInstanceIcon";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ComboboxItem } from "../ui/combobox";
 import { Kbd } from "../ui/kbd";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -16,17 +16,8 @@ import { cn } from "~/lib/utils";
 export const ModelListRow = memo(function ModelListRow(props: {
   index: number;
   model: ModelEsque;
-  /** Instance the model belongs to — the routing key used in combobox values. */
-  instanceId: ProviderInstanceId;
-  /** Driver kind of the instance: the glyph's fallback, and how the model is named. */
-  driverKind: ProviderDriverKind;
-  /**
-   * Display name to show in the secondary line (provider footer). Usually
-   * the instance's configured `displayName` so custom instances like
-   * "Codex Personal" render with their user-authored label.
-   */
-  providerDisplayName: string;
-  providerAccentColor?: string | undefined;
+  /** The account the model belongs to: the routing key used in combobox values, and the footer. */
+  entry: ProviderInstanceEntry;
   isFavorite: boolean;
   showProvider: boolean;
   preferShortName?: boolean;
@@ -49,24 +40,24 @@ export const ModelListRow = memo(function ModelListRow(props: {
   onToggleFavorite: () => void;
 }) {
   const providerLabel = props.model.subProvider
-    ? `${props.providerDisplayName} · ${props.model.subProvider}`
-    : props.providerDisplayName;
+    ? `${props.entry.displayName} · ${props.model.subProvider}`
+    : props.entry.displayName;
   const modelNameOptions = props.preferShortName ? { preferShortName: true } : undefined;
   const modelLabel = props.useTriggerLabel
     ? props.useProviderScopedLabel
-      ? getProviderScopedDisplayModelLabel(props.model, props.driverKind, {
+      ? getProviderScopedDisplayModelLabel(props.model, props.entry.driverKind, {
           preferShortName: true,
         })
       : getTriggerDisplayModelLabel(props.model)
     : props.useProviderScopedLabel
-      ? getProviderScopedDisplayModelLabel(props.model, props.driverKind, modelNameOptions)
+      ? getProviderScopedDisplayModelLabel(props.model, props.entry.driverKind, modelNameOptions)
       : getDisplayModelName(props.model, modelNameOptions);
 
   return (
     <ComboboxItem
       hideIndicator
       index={props.index}
-      value={`${props.instanceId}:${props.model.slug}`}
+      value={`${props.entry.instanceId}:${props.model.slug}`}
       disabled={props.disabledReason != null}
       contentClassName="flex w-full min-w-0"
       className={cn(
@@ -189,19 +180,8 @@ export const ModelListRow = memo(function ModelListRow(props: {
           </div>
         ) : null}
         {props.showProvider && (
-          <div className="flex items-center gap-1 mt-0.5">
-            <ProviderGlyph
-              instanceId={props.instanceId}
-              driverKind={props.driverKind}
-              className="size-3 shrink-0"
-            />
-            {props.providerAccentColor ? (
-              <span
-                className="size-1.5 shrink-0 rounded-full"
-                style={{ backgroundColor: props.providerAccentColor }}
-                aria-hidden
-              />
-            ) : null}
+          <div className="mt-0.5 flex items-center gap-1.5">
+            <ProviderInstanceIcon account={props.entry} className="size-3" />
             <span className="text-xs font-normal leading-snug text-muted-foreground/70 truncate">
               {providerLabel}
             </span>

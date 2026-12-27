@@ -3,7 +3,7 @@ import { RotateCcwIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
 
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { ProviderUsageSignIn } from "../chat/providerSignIn";
 import { ProviderExternalResetsButton } from "../ProviderRateLimitResetCredit";
 import { Button } from "../ui/button";
@@ -121,10 +121,11 @@ function UsageLimitCard({
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
         <h2 className="flex min-w-0 items-center gap-2 text-sm font-medium">
-          <ProviderGlyph
+          <ProviderInstanceIconById
             instanceId={account.instanceId}
             driverKind={account.driver}
-            className="size-4 shrink-0"
+            environmentId={null}
+            className="size-4"
           />
           <span className="truncate">{account.label}</span>
         </h2>

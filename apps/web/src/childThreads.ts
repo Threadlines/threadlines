@@ -7,10 +7,12 @@
 import type {
   ChildRequestBatchId,
   ChildRequestId,
+  ChildThreadTarget,
   EnvironmentId,
   ModelSelection,
   OrchestrationChildRequest,
   OrchestrationChildRequestState,
+  ProviderInstanceId,
   RemoteChildThread,
   RuntimeMode,
   ThreadId,
@@ -205,7 +207,8 @@ export interface PendingChildThread {
   readonly modelName: string;
   /** The reasoning it would run at, as the model picker names it ("Extra High"), if known. */
   readonly reasoning: string | null;
-  readonly entry: ProviderInstanceEntry | undefined;
+  /** The account it would run on, by its id on the computer it would run on. */
+  readonly instanceId: ProviderInstanceId;
   /** False in a project without git: it shares the project folder. */
   readonly ownWorktree: boolean;
   /**
@@ -215,8 +218,8 @@ export interface PendingChildThread {
   readonly checkout: { readonly title: string | null } | null;
   /** The access it would run at, by name ("Supervised"), when below the asking thread's. */
   readonly access: string | null;
-  /** The linked computer it would run on (by its name), or null for this one. */
-  readonly computer: string | null;
+  /** The linked computer it would run on, or null for this one. */
+  readonly computer: ChildThreadTarget | null;
 }
 
 /** Threads an agent asked to start, waiting for the user's yes (ask mode). */
@@ -302,7 +305,7 @@ export function pendingChildThreads(
             entry,
             launch.workspace.kind === "remote",
           ),
-          entry,
+          instanceId: launch.modelSelection.instanceId,
           ownWorktree: launch.workspace.kind === "worktree",
           checkout:
             launch.checkout === undefined
@@ -312,7 +315,7 @@ export function pendingChildThreads(
             launch.runtimeMode !== thread.runtimeMode
               ? RUNTIME_MODE_LABELS[launch.runtimeMode]
               : null,
-          computer: launch.workspace.kind === "remote" ? (launch.target?.label ?? null) : null,
+          computer: launch.workspace.kind === "remote" ? (launch.target ?? null) : null,
         },
       ];
     }),

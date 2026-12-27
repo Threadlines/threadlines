@@ -292,14 +292,7 @@ function ReviewDialog({
                     }
                   />
                   {row.entry ? (
-                    <ProviderInstanceIcon
-                      instanceId={row.entry.instanceId}
-                      driverKind={row.entry.driverKind}
-                      displayName={row.entry.displayName}
-                      accentColor={row.entry.accentColor}
-                      className="size-4 shrink-0"
-                      iconClassName="size-4"
-                    />
+                    <ProviderInstanceIcon account={row.entry} className="size-4" />
                   ) : null}
                   <span className="min-w-0 wrap-anywhere">
                     {row.name}

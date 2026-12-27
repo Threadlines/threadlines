@@ -13,7 +13,7 @@ import { useThreadTitle } from "../../childThreads";
 import { readEnvironmentConnection } from "../../environments/runtime";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { cn } from "../../lib/utils";
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { SETTINGS_GROUP_ROW_CLASS, SettingsSection } from "../settings/settingsLayout";
 import {
   AlertDialog,
@@ -536,7 +536,7 @@ export function ScheduledTaskDetail({ located }: { readonly located: LocatedTask
         </DetailRow>
         <DetailRow label="Agent">
           <span className="flex min-w-0 items-center gap-1.5">
-            <ProviderGlyph
+            <ProviderInstanceIconById
               instanceId={task.modelSelection.instanceId}
               driverKind={labels.driverKind}
               environmentId={environment.environmentId}

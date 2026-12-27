@@ -59,7 +59,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 
 import { openInPreferredEditor } from "../../editorPreferences";
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderGlyph, ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { resolveEnvironmentHttpUrl } from "../../environments/runtime";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
@@ -465,13 +465,24 @@ function formatBoolean(value: boolean | undefined): string | undefined {
  * The page's primary structure. Underline tabs rather than chips: chips sit next to the filter
  * chips and read as one more filter, which is exactly what these are not.
  */
-/** The provider's own mark, for rows and headers that belong to exactly one provider. */
-function ProviderNameGlyph({ provider }: { provider: ProviderExtensionProviderInventory }) {
+/** The account's icon, for rows, headers and choices that belong to exactly one account. */
+function ExtensionAccountIcon({
+  provider,
+  className = "size-3 text-muted-foreground/70",
+  fallback,
+}: {
+  provider: { readonly instanceId: ProviderInstanceId; readonly driver: string };
+  className?: string;
+  fallback?: ReactNode;
+}) {
+  const environmentId = useContext(ExtensionsScopeContext)?.environmentId ?? null;
   return (
-    <ProviderGlyph
+    <ProviderInstanceIconById
       instanceId={provider.instanceId}
-      driverKind={String(provider.driver)}
-      className="size-3 shrink-0 text-muted-foreground/70"
+      driverKind={provider.driver}
+      environmentId={environmentId}
+      className={className}
+      fallback={fallback}
     />
   );
 }
@@ -881,6 +892,7 @@ function ExtensionItemBadges({
       {/* Both providers ship a "figma"; without this the rows are indistinguishable. */}
       {showProvider ? (
         <Badge size="sm" variant="outline">
+          {/* The logo alone: a mark would cover it at this size, and the name follows. */}
           <ProviderGlyph
             instanceId={item.provider.instanceId}
             driverKind={String(item.provider.driver)}
@@ -3708,11 +3720,7 @@ function InstalledPluginRow({
         role="img"
         aria-label={providerName}
       >
-        <ProviderGlyph
-          instanceId={item.provider.instanceId}
-          driverKind={String(item.provider.driver)}
-          className="size-3.5"
-        />
+        <ExtensionAccountIcon provider={item.provider} className="size-3.5" />
       </span>
       <Switch
         size="sm"
@@ -3761,11 +3769,7 @@ function CustomizationBudgetStrip({
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <ProviderGlyph
-            instanceId={provider.instanceId}
-            driverKind={String(provider.driver)}
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
+          <ExtensionAccountIcon provider={provider} className="size-3.5 text-muted-foreground" />
           <span className="truncate text-[13px] font-medium text-foreground">
             {providerTitle(provider)} tool &amp; skill budget
           </span>
@@ -4071,7 +4075,7 @@ function HooksList({ rows }: { rows: ReadonlyArray<ExtensionHookRow> }) {
               {hook.command ?? hook.handler}
             </span>
             <span className="flex min-w-0 items-center gap-1.5 text-xs text-foreground/90">
-              <ProviderNameGlyph provider={provider} />
+              <ExtensionAccountIcon provider={provider} />
               <span className="truncate">{hookSourceLabel(hook)}</span>
               {inactive ? (
                 <Badge size="sm" variant="outline">
@@ -4145,7 +4149,7 @@ function ConnectionsTable({
                 <span className="flex min-w-0 items-center gap-2">
                   {/* The type column is hidden on a phone, so the provider mark rides with the name. */}
                   <span className="sm:hidden">
-                    <ProviderNameGlyph provider={item.provider} />
+                    <ExtensionAccountIcon provider={item.provider} />
                   </span>
                   <ExtensionItemGlyph item={item} environmentId={environmentId} />
                   <span className="min-w-0">
@@ -4173,7 +4177,7 @@ function ConnectionsTable({
                 </span>
                 <span className="hidden min-w-0 flex-col gap-0.5 sm:flex">
                   <span className="flex min-w-0 items-center gap-1.5 text-xs text-foreground/90">
-                    <ProviderNameGlyph provider={item.provider} />
+                    <ExtensionAccountIcon provider={item.provider} />
                     <span className="truncate">{providerTitle(item.provider)}</span>
                   </span>
                   <span className="flex min-w-0 items-center gap-1.5">
@@ -4280,7 +4284,7 @@ function MarketplacesBlock({
     <section className="space-y-2 border-t border-group-divider pt-3 first:border-t-0 first:pt-0">
       <div className="flex items-center justify-between gap-2">
         <h3 className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
-          <ProviderNameGlyph provider={provider} />
+          <ExtensionAccountIcon provider={provider} />
           {providerTitle(provider)}
         </h3>
         <div className="flex gap-1">
@@ -4888,10 +4892,9 @@ function SkillListRow({
         onClick={() => onSelect(item)}
         type="button"
       >
-        <ProviderGlyph
-          instanceId={item.provider.instanceId}
-          driverKind={String(item.provider.driver)}
-          className="size-3.5 shrink-0 text-muted-foreground/60"
+        <ExtensionAccountIcon
+          provider={item.provider}
+          className="size-3.5 text-muted-foreground/60"
           fallback={
             <ExtensionItemGlyph
               item={item}
@@ -5017,11 +5020,7 @@ function SkillPluginGroup({
             role="img"
             aria-label={providerName}
           >
-            <ProviderGlyph
-              instanceId={provider.instanceId}
-              driverKind={String(provider.driver)}
-              className="size-3.5"
-            />
+            <ExtensionAccountIcon provider={provider} className="size-3.5" />
           </span>
         ) : null}
         {plugin ? (
@@ -5235,16 +5234,18 @@ function ExtensionProviderFilter({
   value,
   onChange,
 }: {
-  options: ReadonlyArray<{
-    readonly value: string;
-    readonly label: string;
-    readonly driver: string;
-  }>;
+  options: ReadonlyArray<ExtensionProviderChip>;
   value: string | null;
   onChange: (instanceId: string | null) => void;
 }) {
   const selected = value ?? ALL_PROVIDERS_FILTER_VALUE;
   const choose = (next: string) => onChange(next === ALL_PROVIDERS_FILTER_VALUE ? null : next);
+  const accountIcon = (option: ExtensionProviderChip, className: string) => (
+    <ExtensionAccountIcon
+      provider={{ instanceId: option.value as ProviderInstanceId, driver: option.driver }}
+      className={className}
+    />
+  );
 
   if (options.length > 3) {
     const selectedOption = options.find((option) => option.value === value);
@@ -5254,11 +5255,7 @@ function ExtensionProviderFilter({
           <SelectValue>
             {selectedOption ? (
               <span className="flex min-w-0 items-center gap-1.5">
-                <ProviderGlyph
-                  instanceId={selectedOption.value as ProviderInstanceId}
-                  driverKind={selectedOption.driver}
-                  className="size-3.5 shrink-0"
-                />
+                {accountIcon(selectedOption, "size-3.5")}
                 <span className="min-w-0 truncate">{selectedOption.label}</span>
               </span>
             ) : (
@@ -5271,11 +5268,7 @@ function ExtensionProviderFilter({
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
               <span className="flex min-w-0 items-center gap-2">
-                <ProviderGlyph
-                  instanceId={option.value as ProviderInstanceId}
-                  driverKind={option.driver}
-                  className="size-3.5 shrink-0"
-                />
+                {accountIcon(option, "size-3.5")}
                 <span className="min-w-0 truncate">{option.label}</span>
               </span>
             </SelectItem>
@@ -5290,11 +5283,7 @@ function ExtensionProviderFilter({
       <SegmentedControlItem value={ALL_PROVIDERS_FILTER_VALUE}>All providers</SegmentedControlItem>
       {options.map((option) => (
         <SegmentedControlItem key={option.value} value={option.value}>
-          <ProviderGlyph
-            instanceId={option.value as ProviderInstanceId}
-            driverKind={option.driver}
-            className="size-3 shrink-0"
-          />
+          {accountIcon(option, "size-3")}
           <span className="min-w-0 truncate">{option.label}</span>
         </SegmentedControlItem>
       ))}

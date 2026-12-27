@@ -3,7 +3,6 @@ import type { SideTurnId } from "@threadlines/contracts";
 import type { TimestampFormat } from "@threadlines/contracts/settings";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
-import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 import { roomAgentKey, type RoomAgentLabel, type RoomAgentNames } from "../../rooms";
 import { Button } from "../ui/button";
 import { TickingText } from "../ui/TickingText";
@@ -200,7 +199,7 @@ export function SideRow({
       >
         <span className="side-name flex min-w-0 items-center gap-2 font-semibold">
           <span className="flex size-3.5 shrink-0">
-            {agent?.entry && <RoomAgentIcon entry={agent.entry} />}
+            {agent?.entry && <ProviderInstanceIcon account={agent.entry} />}
           </span>
           <span className="truncate">{name}</span>
           {agent?.reasoning && (
@@ -482,7 +481,7 @@ function SidePeek({
             {several && (
               <>
                 {agent?.entry && (
-                  <RoomAgentIcon entry={agent.entry} className="mr-1 inline-flex align-[-2px]" />
+                  <ProviderInstanceIcon account={agent.entry} className="mr-1 align-[-2px]" />
                 )}
                 <span className="font-semibold text-foreground">
                   {agent?.name ?? "Former agent"}
@@ -559,7 +558,7 @@ function SideLine({
       <span className="flex shrink-0 gap-1.25" aria-hidden>
         {views.slice(0, LINE_MARKS).map((view) => {
           const entry = agents?.get(roomAgentKey(view.participantId))?.entry;
-          return entry ? <RoomAgentIcon key={view.sideTurnId} entry={entry} /> : null;
+          return entry ? <ProviderInstanceIcon key={view.sideTurnId} account={entry} /> : null;
         })}
       </span>
       <span className="min-w-0 shrink-0 text-muted-foreground">
@@ -820,11 +819,11 @@ function UnseenReplies({ views, agents }: { views: readonly SideAnswerView[]; ag
       data-unseen-replies=""
       className="flex min-w-0 items-center gap-2 overflow-hidden pr-2 pl-1 text-[13px] whitespace-nowrap text-foreground"
     >
-      <span className="flex shrink-0 -space-x-1">
+      <span className="flex shrink-0 gap-1.25">
         {views.slice(0, 3).map((v) => {
           const agent = agents?.get(roomAgentKey(v.participantId));
           return agent?.entry ? (
-            <RoomAgentIcon key={v.sideTurnId} entry={agent.entry} className="bg-card" />
+            <ProviderInstanceIcon key={v.sideTurnId} account={agent.entry} />
           ) : null;
         })}
       </span>
@@ -839,30 +838,6 @@ function UnseenReplies({ views, agents }: { views: readonly SideAnswerView[]; ag
         <span>{unseenCount(views)}</span>
       )}
     </span>
-  );
-}
-
-export function RoomAgentIcon({
-  entry,
-  className,
-  iconClassName = "size-3.5",
-}: {
-  entry: ProviderInstanceEntry;
-  className?: string;
-  /** The mark's own size, which `className` should match. */
-  iconClassName?: string;
-}) {
-  return (
-    <ProviderInstanceIcon
-      instanceId={entry.instanceId}
-      driverKind={entry.driverKind}
-      displayName={entry.displayName}
-      accentColor={entry.accentColor}
-      showBadge={providerInstanceShowsBadge(entry)}
-      badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
-      className={cn("size-3.5", className)}
-      iconClassName={iconClassName}
-    />
   );
 }
 

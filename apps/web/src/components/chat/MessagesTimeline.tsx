@@ -34,7 +34,8 @@ import {
   VerificationPausedNotice,
   type VerificationActions,
 } from "./VerificationCheckCard";
-import { SideRow, WorkingTimer, RoomAgentIcon, formatWorkingDuration } from "./SideBox";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { SideRow, WorkingTimer, formatWorkingDuration } from "./SideBox";
 import {
   createContext,
   Fragment,
@@ -6207,11 +6208,10 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
                   <span className="review-count hidden">
                     {agents.map((agent, index) =>
                       agent.entry ? (
-                        <RoomAgentIcon
+                        <ProviderInstanceIcon
                           key={row.members[index]!.view.sideTurnId}
-                          entry={agent.entry}
-                          className="mr-1 inline-flex size-3 align-[-2px]"
-                          iconClassName="size-3"
+                          account={agent.entry}
+                          className="mr-1 size-3 align-[-2px]"
                         />
                       ) : null,
                     )}
@@ -6585,9 +6585,7 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
   );
   const own = row.groups.filter(({ review }) => review === null);
   const logoOf = (label: RoomAgentLabel | undefined) =>
-    label?.entry ? (
-      <RoomAgentIcon entry={label.entry} className="size-[13px]" iconClassName="size-[13px]" />
-    ) : null;
+    label?.entry ? <ProviderInstanceIcon account={label.entry} className="size-[13px]" /> : null;
   const ownLabel = labelOf(
     row.participantId,
     row.agentLine?.turnId ?? row.turnId,
@@ -8275,7 +8273,7 @@ function AgentAuthorLine({
     return (
       <div className="relative mb-1 flex min-w-0 items-center gap-x-1.5 text-xs">
         {named && label?.entry ? (
-          <RoomAgentIcon entry={label.entry} className="absolute top-px -left-6" />
+          <ProviderInstanceIcon account={label.entry} className="absolute top-px -left-6" />
         ) : null}
         {named && (label || agent !== null) ? (
           <span className="min-w-0 truncate">
@@ -8308,7 +8306,7 @@ function AgentAuthorLine({
   return (
     <div className="relative mb-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
       {label.entry ? (
-        <RoomAgentIcon entry={label.entry} className="absolute top-px -left-6" />
+        <ProviderInstanceIcon account={label.entry} className="absolute top-px -left-6" />
       ) : null}
       <span className="font-medium text-foreground">{label.name}</span>
       {label.reasoning ? (

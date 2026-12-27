@@ -24,7 +24,6 @@ import { failureNotice, toastManager } from "../ui/toast";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { roomAgentKey } from "../../rooms";
 import type { RoomAgentRow, RoomAgents } from "./useRoomAgents";
-import { providerInstanceShowsBadge } from "../../providerInstances";
 import { THREAD_STATUS_DOT_CLASSES } from "../Sidebar.logic";
 
 const PILL_CLASS =
@@ -318,18 +317,7 @@ function AgentPill(props: {
                   "group-hover/agent:invisible group-focus-visible/agent:invisible group-has-focus-visible/agent:invisible group-data-menu-open/agent:invisible",
               )}
             >
-              <ProviderInstanceIcon
-                instanceId={row.entry.instanceId}
-                driverKind={row.entry.driverKind}
-                displayName={row.entry.displayName}
-                accentColor={row.entry.accentColor}
-                // An extra account wears its letter, so two accounts on one
-                // model can be told apart.
-                showBadge={providerInstanceShowsBadge(row.entry)}
-                badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
-                className={PILL_ICON_SIZE}
-                iconClassName={PILL_ICON_SIZE}
-              />
+              <ProviderInstanceIcon account={row.entry} className={PILL_ICON_SIZE} />
             </span>
           ) : (
             <span aria-hidden="true" className={PILL_ICON_SIZE} />
@@ -408,7 +396,8 @@ function AgentPill(props: {
             <span
               data-room-agent-working="true"
               className={cn(
-                "pointer-events-none absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full",
+                // The bottom corner is the account's mark's.
+                "pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full",
                 THREAD_STATUS_DOT_CLASSES.blue,
               )}
             />

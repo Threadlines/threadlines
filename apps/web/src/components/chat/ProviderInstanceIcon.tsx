@@ -1,14 +1,14 @@
-import { type CSSProperties, memo, type ReactNode, useMemo } from "react";
-import {
-  type EnvironmentId,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ServerProvider,
-} from "@threadlines/contracts";
+import { memo, type ReactNode, useMemo } from "react";
+import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@threadlines/contracts";
 import { BotIcon } from "lucide-react";
 
 import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime";
 import { useEnvironmentProviders } from "../../hooks/useEnvironmentProviders";
+import {
+  getProviderInstanceEntry,
+  type ProviderAccountIdentity,
+  providerAccountMark,
+} from "../../providerInstances";
 import { useServerProviders } from "../../rpc/serverState";
 import type { SubagentProviderRef } from "./agentsPanel.logic";
 import {
@@ -17,27 +17,6 @@ import {
   resolveProviderGlyph,
 } from "./providerIconUtils";
 import { cn } from "~/lib/utils";
-
-function labelWords(label: string): string[] {
-  return label
-    .replace(/[_-]+/g, " ")
-    .split(/\s+/u)
-    .filter((word) => /[\p{L}\p{N}]/u.test(word));
-}
-
-/**
- * The letters on an instance's badge. An extra account is named
- * "Claude · Work" and its logo already says Claude, so the badge spells the
- * account: "W" ("Side Project" gives "SP").
- */
-export function providerInstanceBadgeLetters(label: string): string {
-  const separator = label.lastIndexOf(" · ");
-  const words = labelWords(separator === -1 ? label : label.slice(separator + 3));
-  return words
-    .slice(0, 2)
-    .map((word) => word[0]?.toUpperCase() ?? "")
-    .join("");
-}
 
 /**
  * The provider snapshots a glyph looks in. Given its computer, that
@@ -62,7 +41,8 @@ function useKnownServerProviders(
 }
 
 /**
- * A provider's mark, sized and coloured by `className` like any icon. Pass the
+ * A provider's logo, sized and coloured by `className` like any icon. It says
+ * which agent, not which account: `ProviderInstanceIcon` says both. Pass the
  * `instanceId` wherever one is known: an instance with an icon of its own (a
  * community agent) is drawn with it. `driverKind` alone is enough for a
  * built-in provider, and is all there is where no instance exists yet (pass
@@ -150,59 +130,108 @@ export const AgentProviderGlyph = memo(function AgentProviderGlyph(props: {
   );
 });
 
+/**
+ * An account's icon: its agent's logo, wearing the account's mark where it has
+ * one (`providerAccountMark`). Every place that shows an account draws it
+ * here. A caller sizes and places the icon (`className`) and may tint the logo
+ * (`iconClassName`); whether there is a mark, and how it looks, is not a
+ * caller's to say, so one account can't look different on two screens.
+ */
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
-  /** Null only where the instance does not exist yet (a new account's preview). */
-  instanceId: ProviderInstanceId | null;
-  driverKind: ProviderDriverKind;
-  displayName: string;
-  accentColor?: string | undefined;
-  showBadge?: boolean;
-  className?: string;
-  iconClassName?: string;
-  badgeClassName?: string;
-  statusDotClassName?: string;
+  account: ProviderAccountIdentity & {
+    /** Null only where the instance does not exist yet (a new account's preview). */
+    readonly instanceId: ProviderInstanceId | null;
+  };
+  /** The computer the account is on, where the caller knows it (ProviderGlyph). */
+  environmentId?: EnvironmentId | null | undefined;
+  /** `lg` where the icon has room around its logo: the mark is a size up. */
+  size?: "sm" | "lg";
+  className?: string | undefined;
+  iconClassName?: string | undefined;
+  /** Drawn instead of the generic glyph when the provider has no logo of its own. */
+  fallback?: ReactNode;
 }) {
-  const accentStyle = props.accentColor
-    ? ({ "--provider-accent": props.accentColor } as CSSProperties)
-    : undefined;
+  const { account, size = "sm" } = props;
+  const mark = providerAccountMark(account);
 
   return (
     <span
       className={cn(
-        "relative isolate inline-flex shrink-0 items-center justify-center",
+        "relative isolate inline-flex size-3.5 shrink-0 items-center justify-center",
         props.className,
       )}
-      style={accentStyle}
-      data-provider-accent-color={props.accentColor}
     >
       <ProviderGlyph
-        instanceId={props.instanceId}
-        driverKind={props.driverKind}
-        className={cn("size-5 shrink-0", props.iconClassName)}
+        instanceId={account.instanceId}
+        driverKind={account.driverKind}
+        environmentId={props.environmentId}
+        className={cn("size-full shrink-0", props.iconClassName)}
+        fallback={props.fallback}
       />
-      {props.statusDotClassName ? (
+      {mark ? (
         <span
           className={cn(
-            "pointer-events-none absolute -left-0.5 -top-0.5 size-2 rounded-full ring-2 ring-background",
-            props.statusDotClassName,
+            // Drawn by CSS, so the letters never join the text of the row, the
+            // option or the button the icon sits in.
+            "pointer-events-none absolute flex items-center justify-center rounded-full border border-background font-semibold leading-none before:content-[attr(data-account-mark)]",
+            size === "lg"
+              ? "-right-0.5 -bottom-0.5 h-3 min-w-3 px-0.5 text-[7px] shadow-sm"
+              : "right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 text-[6px]",
+            mark.color ? "text-white" : "bg-muted text-muted-foreground",
           )}
+          style={mark.color ? { backgroundColor: mark.color } : undefined}
+          data-account-mark={mark.letters}
           aria-hidden
         />
       ) : null}
-      {props.showBadge ? (
-        <span
-          className={cn(
-            "pointer-events-none absolute right-0 bottom-0 flex h-3.5 min-w-3.5 items-center justify-center rounded-full border border-background px-0.5 text-[8px] font-semibold leading-none shadow-sm",
-            props.accentColor
-              ? "bg-[var(--provider-accent)] text-white"
-              : "bg-muted text-muted-foreground",
-            props.badgeClassName,
-          )}
-          aria-hidden
-        >
-          {providerInstanceBadgeLetters(props.displayName)}
-        </span>
-      ) : null}
     </span>
+  );
+});
+
+/**
+ * `ProviderInstanceIcon` for a surface that holds an account's id rather than
+ * its entry: a thread in a list, a usage row. An account its computer no
+ * longer reports, or a computer not connected, leaves the agent's logo alone.
+ */
+export const ProviderInstanceIconById = memo(function ProviderInstanceIconById(props: {
+  instanceId: ProviderInstanceId | null | undefined;
+  /** A driver kind, or a raw driver label off the wire. */
+  driverKind: string | null | undefined;
+  /**
+   * The computer the account is on. Every computer has a "claudeAgent", so a
+   * surface that lists other computers must say which one it means; null
+   * looks on this computer first.
+   */
+  environmentId: EnvironmentId | null;
+  className?: string | undefined;
+  iconClassName?: string | undefined;
+  /** Drawn instead of the generic glyph when the provider has no logo of its own. */
+  fallback?: ReactNode;
+}) {
+  const { instanceId, environmentId } = props;
+  const providers = useKnownServerProviders(environmentId);
+  const account = useMemo(
+    () => (instanceId ? getProviderInstanceEntry(providers, instanceId) : undefined),
+    [instanceId, providers],
+  );
+  if (account) {
+    return (
+      <ProviderInstanceIcon
+        account={account}
+        environmentId={environmentId}
+        className={props.className}
+        iconClassName={props.iconClassName}
+        fallback={props.fallback}
+      />
+    );
+  }
+  return (
+    <ProviderGlyph
+      instanceId={instanceId}
+      driverKind={props.driverKind}
+      environmentId={environmentId}
+      className={cn("size-3.5 shrink-0", props.className, props.iconClassName)}
+      fallback={props.fallback}
+    />
   );
 });

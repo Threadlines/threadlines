@@ -1,4 +1,5 @@
 import {
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
@@ -116,7 +117,8 @@ export function resolveProviderGlyph(input: {
  * The provider instance and driver to show for a thread's session.
  * While another instance is launching (a provider hand-over), the launching
  * instance takes over and the outgoing driver is dropped so the new instance
- * resolves its own glyph.
+ * resolves its own glyph. A session saved before instance ids were ran on its
+ * driver's default instance, as the server takes it to.
  */
 export function resolveSessionProviderRef(
   session:
@@ -135,7 +137,9 @@ export function resolveSessionProviderRef(
     return { instanceId: null, driverKind: null };
   }
   const launchingInstanceId = session.launchingInstanceId ?? null;
-  const sessionInstanceId = session.providerInstanceId ?? null;
+  const sessionInstanceId =
+    session.providerInstanceId ??
+    (session.provider === null ? null : defaultInstanceIdForDriver(session.provider));
   const instanceId = launchingInstanceId ?? sessionInstanceId;
   const driverKind =
     launchingInstanceId !== null && launchingInstanceId !== sessionInstanceId

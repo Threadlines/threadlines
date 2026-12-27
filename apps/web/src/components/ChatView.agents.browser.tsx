@@ -26,9 +26,9 @@ import {
   SecretRequestId,
   SettingsChangeRequestId,
   type SideTurnId,
-  type ThreadId,
+  ThreadId,
   type ThreadParticipantId,
-  type TurnId,
+  TurnId,
 } from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
 import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
@@ -93,6 +93,7 @@ import {
   waitForURL,
   fixture,
   rpcHarness,
+  createAssistantMessage,
   createUserMessage,
   withLinkedThreadReadFixture,
 } from "./ChatView.browser-harness";
@@ -1171,6 +1172,93 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
+  it("marks a message with the account that wrote it here, never one it was moved with", async () => {
+    const codex = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+    const wroteAs = { agentModels: { primary: { modelSelection: codex, nameIndex: 1 } } };
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-moved"),
+      targetText: "Go on from there.",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (next) => {
+        const [provider] = next.serverConfig.providers;
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [{ ...provider!, displayName: "Codex · Work", accentColor: "#00347D" }],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          movedFrom: {
+            environmentId: EnvironmentId.make("environment-other"),
+            label: "Mac mini",
+            threadId: ThreadId.make("thread-there"),
+            movedAt: isoAt(2),
+          },
+          messages: [
+            // From before messages recorded who wrote them.
+            {
+              ...createAssistantMessage({
+                id: MessageId.make("moved-old-answer"),
+                text: "Written there long ago.",
+                offsetSeconds: 0,
+              }),
+              turnId: TurnId.make("turn-there"),
+              imported: true as const,
+            },
+            {
+              ...createUserMessage({
+                id: MessageId.make("msg-user-there"),
+                text: "And then?",
+                offsetSeconds: 0.5,
+              }),
+              imported: true as const,
+            },
+            {
+              ...createAssistantMessage({
+                id: MessageId.make("moved-answer"),
+                text: "Written on the other computer.",
+                offsetSeconds: 1,
+              }),
+              ...wroteAs,
+              imported: true as const,
+            },
+            createUserMessage({
+              id: MessageId.make("msg-user-moved"),
+              text: "Go on from there.",
+              offsetSeconds: 2,
+            }),
+            {
+              ...createAssistantMessage({
+                id: MessageId.make("local-answer"),
+                text: "Written on this one.",
+                offsetSeconds: 3,
+              }),
+              ...wroteAs,
+            },
+          ],
+        })),
+      },
+    });
+    try {
+      await expect.element(page.getByText("Written on this one.")).toBeVisible();
+      const rowOf = (id: string) => document.querySelector(`[data-message-id="${id}"]`);
+      const markOn = (id: string) =>
+        rowOf(id)?.querySelector<HTMLElement>("[data-account-mark]")?.dataset.accountMark;
+      await vi.waitFor(() => expect(markOn("local-answer")).toBe("W"));
+      const logoOn = (id: string) => rowOf(id)?.querySelector("svg")?.innerHTML;
+      for (const moved of ["moved-old-answer", "moved-answer"]) {
+        expect(logoOn(moved)).toBe(logoOn("local-answer"));
+        expect(markOn(moved)).toBeUndefined();
+      }
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("asks before an agent starts threads, and names the thread whose answer came back", async () => {
     const base = createSnapshotForTargetUser({
       targetMessageId: "msg-user-child-threads" as MessageId,
@@ -1181,7 +1269,8 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     const parentThread = base.threads.find((thread) => thread.id === THREAD_ID)!;
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
-      // The thread for the linked computer runs on a model with reasoning levels.
+      // The thread for the linked computer runs on a model with reasoning levels,
+      // and on that computer's "codex", not on the account here with that id.
       configureFixture: (nextFixture) => {
         const [codexProvider] = nextFixture.serverConfig.providers;
         if (!codexProvider) return;
@@ -1190,6 +1279,8 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           providers: [
             {
               ...codexProvider,
+              displayName: "Codex · Work",
+              accentColor: "#00347D",
               models: [
                 ...codexProvider.models,
                 {
@@ -1419,6 +1510,11 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       expect(rows.at(-1)?.querySelector("[data-child-thread-reasoning]")?.textContent).toBe(
         "Extra High",
       );
+      expect(rows.map((row) => row.querySelector("[data-account-mark]") !== null)).toEqual([
+        true,
+        true,
+        false,
+      ]);
       // The answer that came back is the child's, never the user's.
       const reportOf = (text: string) =>
         [...document.querySelectorAll('[data-thread-message="report"]')].find((report) =>
