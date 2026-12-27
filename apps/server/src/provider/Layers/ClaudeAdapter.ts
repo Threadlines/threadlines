@@ -330,6 +330,7 @@ import {
   estimatePartialFileChangeStat,
   supportsPartialFileChangeStat,
 } from "./claudePartialToolInput.ts";
+import { isClaudeOverageCovering } from "./ClaudeUsage.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -1984,16 +1985,6 @@ export type ClaudeRateLimitReport = SDKRateLimitInfo & {
   /** The model whose own weekly limit refused the request ("Fable"). Only the error note names it. */
   readonly limitModel?: string | undefined;
 };
-
-/** Whether extra usage (overage) is currently covering Claude sends. */
-function isClaudeOverageCovering(info: SDKRateLimitInfo): boolean {
-  return (
-    info.overageStatus === "allowed" ||
-    info.overageStatus === "allowed_warning" ||
-    info.isUsingOverage === true ||
-    info.overageInUse === true
-  );
-}
 
 /**
  * Whether a rate-limit report refuses the plan's ordinary usage for one of its

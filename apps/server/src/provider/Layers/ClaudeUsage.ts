@@ -620,6 +620,8 @@ export interface ClaudeRateLimitEventInfo extends ClaudeRateLimitEventWindow {
   readonly limitModel?: string | undefined;
   readonly overageStatus?: string | undefined;
   readonly overageResetsAt?: number | undefined;
+  readonly isUsingOverage?: boolean | undefined;
+  readonly overageInUse?: boolean | undefined;
   readonly limitScope?: string | undefined;
 }
 
@@ -648,6 +650,25 @@ const CLAUDE_SAME_RESET_SLACK_MS = 60_000;
 
 /** How long after a refusal a reply to an earlier request can still arrive. */
 const CLAUDE_LATE_REPLY_MS = 2 * 60_000;
+
+/** Whether extra usage (overage) is currently covering Claude sends. */
+export function isClaudeOverageCovering(info: ClaudeRateLimitEventInfo): boolean {
+  return (
+    info.overageStatus === "allowed" ||
+    info.overageStatus === "allowed_warning" ||
+    info.isUsingOverage === true ||
+    info.overageInUse === true
+  );
+}
+
+/**
+ * Whether the event refused a request. The limit that refused is dated again each time, so a late
+ * reply, or a check asked just before the refusal, can't undo it. Extra usage that pays for a
+ * request sends the plan's refusal on every reply, and that is none.
+ */
+function refusesClaudeRequest(info: ClaudeRateLimitEventInfo): boolean {
+  return info.status === "rejected" && !isClaudeOverageCovering(info);
+}
 
 type ClaudeUsageLimit = ServerProviderAccountUsage["limits"][number];
 
@@ -681,14 +702,13 @@ function withClaudeUsageWindow(
 /**
  * The model-only weekly limits in an event's `usageScopes`: the one the
  * request counted toward (`claimed`) and the rest. Claude Code doesn't age
- * them, so one past its reset is left out. Undefined when the event has none
- * of this, as from an older Claude Code.
+ * them, so one past its reset is left out.
  */
 function readClaudeModelWeeks(
   usageScopes: unknown,
   checkedAt: string,
-): ReadonlyArray<ClaudeRateLimitEventWindow> | undefined {
-  if (!usageScopes || typeof usageScopes !== "object") return undefined;
+): ReadonlyArray<ClaudeRateLimitEventWindow> {
+  if (!usageScopes || typeof usageScopes !== "object") return [];
   const { claimed, others } = usageScopes as {
     readonly claimed?: unknown;
     readonly others?: unknown;
@@ -720,6 +740,8 @@ function readClaudeRateLimitEventWindows(
   checkedAt: string,
 ): Map<string, ClaudeRateLimitEventWindow> {
   const windows = new Map<string, ClaudeRateLimitEventWindow>();
+  const hasReset = (window: ClaudeRateLimitEventWindow) =>
+    hasUsageWindowReset(window, Date.parse(checkedAt));
   if (info.rateLimitType) {
     windows.set(info.rateLimitType, {
       // A team's shared pool can refuse a request while the plan's window has room.
@@ -733,26 +755,24 @@ function readClaudeRateLimitEventWindows(
       info.unifiedWindows as Record<string, unknown>,
     )) {
       if (window && typeof window === "object") {
-        windows.set(rateLimitType, { status: windows.get(rateLimitType)?.status, ...window });
+        // One without a verdict takes the top-level one, unless that is from an earlier period.
+        const held = windows.get(rateLimitType);
+        const isEarlier = held !== undefined && hasReset(held) && !hasReset(window);
+        windows.set(rateLimitType, { status: isEarlier ? undefined : held?.status, ...window });
       }
     }
   }
   // A reading held since before the model week's reset says nothing of the new week.
   const heldWeek = windows.get(CLAUDE_MODEL_WEEK_EVENT_TYPE);
-  if (heldWeek && hasUsageWindowReset(heldWeek, Date.parse(checkedAt))) {
-    windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
-  }
+  if (heldWeek && hasReset(heldWeek)) windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
   // A refusal that names its model needs no scope to say which week it was.
-  const modelWeeks =
-    info.limitModel === undefined ? readClaudeModelWeeks(info.usageScopes, checkedAt) : undefined;
-  if (modelWeeks) {
+  const [modelWeek, ...otherWeeks] =
+    info.limitModel === undefined ? readClaudeModelWeeks(info.usageScopes, checkedAt) : [];
+  if (modelWeek && otherWeeks.length === 0) {
+    windows.set(CLAUDE_MODEL_WEEK_EVENT_TYPE, modelWeek);
+  } else if (modelWeek) {
     // Scopes carry ids and no names, so several can't be told apart.
-    const [modelWeek] = modelWeeks;
-    if (modelWeek && modelWeeks.length === 1) {
-      windows.set(CLAUDE_MODEL_WEEK_EVENT_TYPE, modelWeek);
-    } else {
-      windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
-    }
+    windows.delete(CLAUDE_MODEL_WEEK_EVENT_TYPE);
   }
   return windows;
 }
@@ -771,9 +791,7 @@ export function applyClaudeRateLimitInfoToAccountUsage(
 ): ServerProviderAccountUsage | undefined {
   let next = current;
   for (const [rateLimitType, window] of readClaudeRateLimitEventWindows(info, checkedAt)) {
-    // The named model's limit is the one that refused, not each window listed beside it.
-    const limitModel = rateLimitType === info.rateLimitType ? info.limitModel : undefined;
-    next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt, limitModel) ?? next;
+    next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt, info) ?? next;
   }
   next = applyClaudeRateLimitOverage(next, info, checkedAt) ?? next;
   return next === current ? undefined : next;
@@ -814,6 +832,7 @@ function applyClaudeRateLimitOverage(
   if (
     existing.resetsAt === nextExtraUsage.resetsAt &&
     Boolean(existing.reached) === Boolean(nextExtraUsage.reached) &&
+    !(isRejected && refusesClaudeRequest(info)) &&
     !isReadingDueForConfirmation(existing.checkedAt, checkedAt)
   ) {
     return undefined;
@@ -920,7 +939,7 @@ function applyClaudeRateLimitWindow(
   rateLimitType: string,
   window: ClaudeRateLimitEventWindow,
   checkedAt: string,
-  limitModel: string | undefined,
+  info: ClaudeRateLimitEventInfo,
 ): ServerProviderAccountUsage | undefined {
   // A refusal says the window is spent, with or without a figure.
   const utilization = window.status === "rejected" ? 1 : window.utilization;
@@ -931,6 +950,11 @@ function applyClaudeRateLimitWindow(
   const usedPercent = normalizeUsagePercent(utilization * 100);
   const remainingPercent = 100 - usedPercent;
   const resetsAt = normalizeClaudeUsageResetsAt(window.resetsAt);
+  // One listed beside the window that refused can be a held reading.
+  const isRefusal =
+    rateLimitType === info.rateLimitType &&
+    window.status === "rejected" &&
+    refusesClaudeRequest(info);
 
   const windowTarget = CLAUDE_RATE_LIMIT_EVENT_WINDOWS[rateLimitType];
   if (windowTarget) {
@@ -976,6 +1000,7 @@ function applyClaudeRateLimitWindow(
     if (staysSpentAfterReply(existingWindow, nextWindow)) return undefined;
     if (
       usageWindowsEqual(existingWindow, nextWindow) &&
+      !isRefusal &&
       !isReadingDueForConfirmation(existingWindow?.checkedAt, checkedAt)
     ) {
       return undefined;
@@ -996,6 +1021,8 @@ function applyClaudeRateLimitWindow(
   const scoped = existingLimit?.scoped;
   if (!existingLimit || !scoped) return undefined;
 
+  // The named model's limit is the one that refused, not each window listed beside it.
+  const limitModel = rateLimitType === info.rateLimitType ? info.limitModel : undefined;
   const existingScoped = findClaudeModelWeek(scoped, rateLimitType, limitModel);
   if (!existingScoped) return undefined;
 
@@ -1011,6 +1038,7 @@ function applyClaudeRateLimitWindow(
     existingScoped.usedPercent === nextScoped.usedPercent &&
     existingScoped.remainingPercent === nextScoped.remainingPercent &&
     existingScoped.resetsAt === nextScoped.resetsAt &&
+    !isRefusal &&
     !isReadingDueForConfirmation(existingScoped.checkedAt, checkedAt)
   ) {
     return undefined;
