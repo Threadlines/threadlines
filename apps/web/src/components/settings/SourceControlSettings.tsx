@@ -236,7 +236,7 @@ import {
   useSettingsSurface,
   type SettingsSurface,
 } from "./settingsPlaceAvailability";
-import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVersionAdvisory";
+import { CompactVersionAdvisory, useSourceControlToolProgress } from "./CompactVersionAdvisory";
 import { IssueTrackersSection } from "./IssueTrackersSection";
 import { AzureDevOpsSignInAction, AzureDevOpsSignInStatus } from "./AzureDevOpsSignInAction";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
@@ -1040,6 +1040,19 @@ function DiscoveryItemRow({
   const showAzureCode = azureBrowserRunning && !azureDialogOpen;
   // A sign-in code takes the row's full width, under the name.
   const codeShown = githubCodeShown || showAzureCode;
+  const toolJob = useSourceControlToolProgress(
+    item.kind === "git" || item.kind === "jj"
+      ? item.kind
+      : item.kind === "github"
+        ? "github-cli"
+        : null,
+    environmentId,
+  );
+  // An update says how it goes in the popover that starts it.
+  const toolProgress =
+    item.versionAdvisory?.actions.length && item.versionAdvisory.status !== "install_available"
+      ? null
+      : toolJob;
   const stackRowActions = showGitHubSignInAction || signInUnchecked;
   const azureBrowserFailureMessage =
     azureDevOpsHostAuthSupported &&
@@ -1077,23 +1090,29 @@ function DiscoveryItemRow({
                   environmentId={environmentId}
                   label={item.label}
                 />
-              ) : item.kind === "git" || item.kind === "jj" || item.kind === "github" ? (
-                <SourceControlToolProgress
-                  target={item.kind === "git" ? "git" : item.kind === "jj" ? "jj" : "github-cli"}
-                  environmentId={environmentId}
-                />
               ) : null}
             </div>
-            <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-[12.5px] text-muted-foreground">
-              {itemSummary({
-                item,
-                auth,
-                authAccount,
-                hostAuthSupported,
-                giteaHostAuthSupported,
-                azureDevOpsHostAuthSupported,
-              })}
-            </p>
+            {toolProgress ? (
+              <p
+                role={toolProgress.failed ? "alert" : "status"}
+                className="text-[12.5px] text-muted-foreground"
+              >
+                {toolProgress.message}
+              </p>
+            ) : null}
+            {/* How to install it is no help while it installs. */}
+            {toolProgress && !toolProgress.failed && item.status !== "available" ? null : (
+              <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-[12.5px] text-muted-foreground">
+                {itemSummary({
+                  item,
+                  auth,
+                  authAccount,
+                  hostAuthSupported,
+                  giteaHostAuthSupported,
+                  azureDevOpsHostAuthSupported,
+                })}
+              </p>
+            )}
           </div>
           <div
             className={cn(

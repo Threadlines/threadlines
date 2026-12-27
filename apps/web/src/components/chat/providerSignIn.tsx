@@ -133,9 +133,7 @@ export function providerSignInStatusText(view: ProviderSignInFlowView): string |
       : "Signing in… continue in Settings.";
   }
   if (isProviderSignInInFlight(view)) {
-    // "Open Settings" and "Cancel" then share the row: on a phone there is no
-    // room for more beside them.
-    return view.needsHandoff ? "Signing in…" : "Check your browser to sign in.";
+    return "Check your browser to sign in.";
   }
   if (view.hasFailed) {
     const reason = view.failureDetail?.trim() || view.lastLine.trim();
@@ -354,7 +352,16 @@ export function ProviderSignInInlineStatus({
       {isProviderSignInInFlight(view) ? (
         <LoaderIcon className="size-3 shrink-0 animate-spin" aria-hidden />
       ) : null}
-      <span className="min-w-0 truncate">{text}</span>
+      {isProviderSignInInFlight(view) && view.needsHandoff && !view.asking ? (
+        // "Open Settings" and "Cancel" share the row, and leave no room for the
+        // whole line on a phone.
+        <>
+          <span className="min-w-0 truncate max-sm:hidden">{text}</span>
+          <span className="min-w-0 truncate sm:hidden">Check your browser</span>
+        </>
+      ) : (
+        <span className="min-w-0 truncate">{text}</span>
+      )}
     </span>
   );
 }

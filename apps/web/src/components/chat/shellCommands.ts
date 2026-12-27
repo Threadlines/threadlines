@@ -1774,7 +1774,10 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
     if ((name === "gci" || name === "get-childitem") && /^env:/iu.test(args[0] ?? "")) {
       return { kind: "env" };
     }
-    return { kind: "list", target: namedTarget(args) };
+    // `find` takes its folders first, then what to look for, like `-path '*/dist/*'`.
+    const test =
+      name === "find" ? args.findIndex((arg) => /^(?:-(?![HLP]+$)|[(!])/u.test(arg)) : -1;
+    return { kind: "list", target: namedTarget(test === -1 ? args : args.slice(0, test)) };
   }
   if (ENV_COMMANDS.has(name)) {
     return { kind: "env" };
@@ -1901,7 +1904,9 @@ function intentPhrase(intent: ShellIntent): Phrase {
     case "search":
       return searchPhrase(intent.query);
     case "list": {
-      const folder = intent.target ? truncate(pathBasename(intent.target), 48) : null;
+      const name = intent.target ? pathBasename(intent.target) : "";
+      // `.` and `..` are no name to show.
+      const folder = /^\.{0,2}$/u.test(name) ? null : truncate(name, 48);
       return folder
         ? phrase(`Listed ${folder}`, `Listing ${folder}`)
         : phrase("Listed files", "Listing files");

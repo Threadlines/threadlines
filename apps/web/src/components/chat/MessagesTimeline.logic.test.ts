@@ -1530,6 +1530,125 @@ describe("finished turns and the live step", () => {
       expect(shown(derive(handedOver, feed))).toContain("note-3");
     });
 
+    it("reads a turn an error cut short in the order it happened, through each Retry", () => {
+      const sentTo = (model: string) => ({
+        modelSelection: { instanceId: "opencode" as never, model },
+        nameIndex: 1,
+      });
+      // Neither comes from a tool, as the fixture's own steps do.
+      const withoutTool = ({ entry, ...row }: ReturnType<typeof workEntry>) => {
+        const { itemType: _itemType, toolTitle: _toolTitle, ...rest } = entry;
+        return { ...row, entry: rest };
+      };
+      const failed = (id: string, second: number, model = "big-pickle") =>
+        withoutTool(
+          workEntry(id, at(second), {
+            label: "Runtime error",
+            tone: "error",
+            detail: "You've hit the free limit.",
+            activityKind: "runtime.error",
+            turnId: null,
+            sentTo: sentTo(model),
+          }),
+        );
+      const asked = (id: string, second: number, model: string) =>
+        withoutTool(
+          workEntry(id, at(second), {
+            providerLifecyclePhase: "preparing",
+            turnId: null,
+            sentTo: sentTo(model),
+          }),
+        );
+      const headings = (rows: Rows) =>
+        rows.flatMap((row) => (row.agentLine?.heads ? [row.agentLine.asWritten] : []));
+      const cutShort = [
+        userEntry("user", at(0)),
+        asked("sent", 0, "big-pickle"),
+        assistantEntry("opening", at(1), at(1)),
+        workEntry("read-1", at(2)),
+        failed("limit", 3),
+      ];
+      const stopped = derive(cutShort, feed);
+      expect(shown(stopped)).toEqual(["user", "feed", "opening", "newest read-1", "limit"]);
+      // Its first words are no answer, and the error is not another agent's.
+      expect(messageRow(stopped, "opening")).toMatchObject({
+        turnSummary: null,
+        settledNote: false,
+      });
+      expect(headings(stopped)).toHaveLength(1);
+      expect(shown(derive([...cutShort, next], feed))).toEqual([
+        "user",
+        "feed",
+        "opening",
+        "limit",
+        "next",
+      ]);
+      // Without a Feed too.
+      const plain = derive(cutShort);
+      expect(shown(plain)).toEqual(["user", "opening", "read-1+limit"]);
+      expect(messageRow(plain, "opening")).toMatchObject({ turnSummary: null });
+
+      // The same error again takes the first one's place.
+      const again = [...cutShort, asked("retry", 4, "big-pickle"), failed("limit-2", 5)];
+      const twice = derive(again, feed);
+      expect(shown(twice)).toEqual(["user", "feed", "opening", "newest read-1", "limit-2"]);
+      expect(ids(feedOf(twice)!.groups[0]!.entries)).toBe("read-1+limit-2");
+
+      // So it does when the Retry got as far, and the first words are still no answer.
+      const asFar = derive(
+        [
+          ...cutShort,
+          asked("retry", 4, "big-pickle"),
+          assistantEntry("opening-2", at(5), at(5), "turn-2"),
+          workEntry("read-2", at(6), { turnId: "turn-2" as never }),
+          failed("limit-2", 7),
+        ],
+        feed,
+      );
+      expect(shown(asFar).filter((row) => row.startsWith("limit"))).toEqual(["limit-2"]);
+      expect(messageRow(asFar, "opening")?.turnSummary).toBeNull();
+      expect(messageRow(asFar, "opening-2")?.turnSummary).toBeNull();
+
+      // Once another agent has joined, an error doesn't say which model hit it.
+      const other = assistantEntry("reviewer", at(4), at(4), "turn-r");
+      const inRoom = derive(
+        [
+          ...cutShort,
+          { ...other, message: { ...other.message, participantId: "reviewer" as never } },
+          failed("limit-2", 5),
+          asked("retry", 6, "big-pickle"),
+          failed("limit-3", 7),
+        ],
+        feed,
+      );
+      expect(shown(inRoom).join(" ")).toContain("limit-2");
+      expect(shown(inRoom).join(" ")).toContain("limit-3");
+
+      const reply = assistantEntry("answer", at(8), at(9), "turn-2");
+      const replied = derive([...again, asked("retry-2", 7, "big-pickle"), reply], feed);
+      expect(shown(replied)).toEqual([
+        "user",
+        "feed",
+        "opening",
+        "newest read-1",
+        "limit-2",
+        "answer",
+      ]);
+      expect(headings(replied)).toHaveLength(1);
+      expect(messageRow(replied, "answer")?.turnSummary).not.toBeNull();
+
+      // On another model, what the Retry did is under that model's name.
+      const switched = [
+        ...cutShort,
+        asked("retry", 4, "deepseek"),
+        failed("limit-2", 5, "deepseek"),
+      ];
+      const both = derive(switched, feed);
+      expect(shown(both).filter((row) => row.startsWith("limit"))).toEqual(["limit", "limit-2"]);
+      expect(headings(both).at(-1)?.modelSelection.model).toBe("deepseek");
+      expect(headings(both)).toHaveLength(2);
+    });
+
     it("keeps a step that waited for you, with what the agent said before it", () => {
       const waited = (fields: Partial<WorkLogEntry>, after = [next]) =>
         derive(

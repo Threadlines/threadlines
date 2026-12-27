@@ -510,6 +510,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   retryAccount: Schema.optionalKey(Schema.Boolean),
   /** `retryAccount` also takes a pick made after Stop. Older servers would refuse it. */
   retryAccountAfterStop: Schema.optionalKey(Schema.Boolean),
+  /** A retry can name another model on the same account. Older servers ignore it. */
+  retryModel: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

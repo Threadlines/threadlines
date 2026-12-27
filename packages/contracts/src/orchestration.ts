@@ -5223,6 +5223,9 @@ const ThreadTurnRetryCommand = Schema.Struct({
   threadId: ThreadId,
   /** The server keeps the sent options. */
   retryAccount: Schema.optionalKey(RetryAccountPick),
+  /** The model the message box shows. The retry runs on it, on the account the
+   *  message last went to. One on another account changes nothing. */
+  retryModel: Schema.optionalKey(ModelSelection),
   createdAt: IsoDateTime,
 });
 

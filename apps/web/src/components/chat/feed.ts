@@ -27,16 +27,13 @@ import type {
 import { roomAgentKey, roomTurnOwners } from "../../rooms";
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage, TurnDiffSummary } from "../../types";
-import {
-  approvalStandstills,
-  isBackgroundCommandEnd,
-  threadlinesRoomToolOf,
-} from "./activitySteps";
+import { approvalStandstills, threadlinesRoomToolOf } from "./activitySteps";
 import { feedStep, isRestartStop, stepLandedAt } from "./feedSteps";
 import { feedPartId, foldsAsProgressNote, type FeedList, type FeedView } from "./feedView";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 import { isSideRow, sideLive, type SideAnswerView } from "./sideAnswers";
 import { isAgentRow, isAnswerPanel, rowTurnId, userWrote } from "./timelineRowKinds";
+import { isAgentError, type ModelChanges } from "./turnAttempts";
 
 /** How many updates stay in short form above the one the agent is on. */
 const SHORT_UPDATES = 2;
@@ -122,6 +119,8 @@ interface Stretch {
   participantId: ThreadParticipantId | null | undefined;
   readonly first: number;
   last: number;
+  /** How often the agent's model had changed by then. */
+  readonly modelChanges: number;
   /** The user has written since. */
   over: boolean;
   /** Its last message carries the turn's footer: only more of the same turn
@@ -147,6 +146,7 @@ export interface FeedContext {
   readonly incompleteTurnIds: ReadonlySet<TurnId> | undefined;
   /** Whose a stretch is that no message names yet. */
   readonly workingParticipantId: ThreadParticipantId | null;
+  readonly modelChanges: ModelChanges;
 }
 
 /** Puts each agent's turn under a Feed. Rows other agents, pages and cards
@@ -156,7 +156,7 @@ export function placeFeeds(
   view: FeedView,
   context: FeedContext,
 ): MessagesTimelineRow[] {
-  const stretches = findStretches(rows, view.heldAt);
+  const stretches = findStretches(rows, view.heldAt, context.modelChanges);
   if (stretches.length === 0) return rows;
   const views = new Map(context.sideAnswers.map((side) => [side.sideTurnId, side] as const));
   // Finished answers in the chat, as far as a reader who holds it has seen.
@@ -232,7 +232,11 @@ function endsStretch(row: MessagesTimelineRow): boolean {
 
 /** One agent's rows of one turn, between two messages to it. Unlike its line
  *  (placeAgentLines), a turn that wakes up after an answer starts a new one. */
-function findStretches(rows: ReadonlyArray<MessagesTimelineRow>, heldAt: string | null): Stretch[] {
+function findStretches(
+  rows: ReadonlyArray<MessagesTimelineRow>,
+  heldAt: string | null,
+  modelChanges: ModelChanges,
+): Stretch[] {
   const stretches: Stretch[] = [];
   let open: Stretch | null = null;
   /** Where the first Feed the user's next message ends is in `stretches`. */
@@ -275,9 +279,11 @@ function findStretches(rows: ReadonlyArray<MessagesTimelineRow>, heldAt: string 
     if (row.kind === "working" || (!isAgentRow(row) && !isAnswerPanel(row))) return;
     const turnId = rowTurnId(row);
     const participantId = writtenBy(row);
+    const changes = modelChanges(row.createdAt);
     let current: Stretch | null = open;
     if (
       current === null ||
+      current.modelChanges !== changes ||
       (current.ended && (turnId === null || turnId !== current.turnId)) ||
       (turnId !== null && current.turnId !== null && turnId !== current.turnId) ||
       (participantId !== undefined &&
@@ -297,6 +303,7 @@ function findStretches(rows: ReadonlyArray<MessagesTimelineRow>, heldAt: string 
             ? askedFrom.index
             : index,
         last: index,
+        modelChanges: changes,
         over: false,
         ended: false,
       };
@@ -626,19 +633,48 @@ function placeFeed(
       continue;
     }
     const kept = keptRow(row);
-    if (kept !== null) placed.push(kept);
     const update = updates[index];
-    if (update?.stepsAt === at && shapeOf(index).steps === "tail") {
-      const entries = update.entries.filter((entry) => !staysInChat(entry));
+    if (update?.stepsAt !== at || shapeOf(index).steps !== "tail") {
+      if (kept !== null) placed.push(kept);
+      continue;
+    }
+    const entries = update.entries.filter((entry) => !staysInChat(entry));
+    // An error after the newest step is what came next, so it stands under them.
+    const lastStep = row.groupedEntries.findLastIndex(
+      (entry) => hasEnded(entry) && !staysInChat(entry),
+    );
+    const under = entries.some(hasEnded)
+      ? row.groupedEntries.slice(lastStep + 1).filter(isAgentError)
+      : [];
+    const above =
+      under.length === 0
+        ? kept
+        : keptRow({
+            ...row,
+            groupedEntries: row.groupedEntries.filter((entry) => !under.includes(entry)),
+          });
+    if (above !== null) placed.push(above);
+    placed.push({
+      ...row,
+      id: `feed-steps:${id}/${update.id}`,
+      groupedEntries: entries,
+      agentAnchorEntries: [],
+      trackerTurnIds: [],
+      trackerAgentSpawnIds: [],
+      folded: false,
+      feedTail: { from: view.heldAt === null ? null : tailStart(entries, before) },
+    });
+    if (under.length > 0) {
       placed.push({
         ...row,
-        id: `feed-steps:${id}/${update.id}`,
-        groupedEntries: entries,
+        id: above === null ? row.id : `${row.id}/after`,
+        createdAt: under[0]!.createdAt,
+        groupedEntries: under,
         agentAnchorEntries: [],
         trackerTurnIds: [],
         trackerAgentSpawnIds: [],
         folded: false,
-        feedTail: { from: view.heldAt === null ? null : tailStart(entries, before) },
+        kept: true,
       });
     }
   }
@@ -739,14 +775,7 @@ function keptRow(row: WorkRow): WorkRow | null {
 }
 
 function staysInChat(entry: WorkLogEntry): boolean {
-  return (
-    waitedForReader(entry) ||
-    (entry.tone === "error" &&
-      entry.itemType === undefined &&
-      entry.command === undefined &&
-      !isBackgroundCommandEnd(entry)) ||
-    isRecordedCall(entry)
-  );
+  return waitedForReader(entry) || isAgentError(entry) || isRecordedCall(entry);
 }
 
 /** Whether a step stopped for the reader: a question, or a sign-in. */

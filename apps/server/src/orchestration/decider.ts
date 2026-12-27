@@ -5864,11 +5864,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // A move to a backup that never got there is checked again, not only sent again.
       // Another agent's message only went along with the move, so it doesn't hold it.
       const unsent = unsentHandoff(targetThread);
+      const sentModel = sentAgentModel(targetThread, null);
       const retriesMove =
         unsent !== undefined &&
         (unsent.message.id === lastUserMessage.id || isAgentOrigin(lastUserMessage)) &&
-        sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
+        sentModel.instanceId === unsent.backup.instanceId;
       const pick = command.type === "thread.turn.retry" ? command.retryAccount : undefined;
+      const shownModel = command.type === "thread.turn.retry" ? command.retryModel : undefined;
+      // A model picked since, on the account the message went to. Another account
+      // has checks of its own (`retryAccount`), and a backup its listed model.
+      const pickedModel =
+        shownModel !== undefined &&
+        shownModel.instanceId === sentModel.instanceId &&
+        (shownModel.model !== sentModel.model ||
+          JSON.stringify(shownModel.options ?? []) !== JSON.stringify(sentModel.options ?? [])) &&
+        !pick &&
+        !retriesMove &&
+        retryParticipantId === null
+          ? shownModel
+          : undefined;
       const retryRoute =
         pick ||
         (retryParticipantId === null && (yield* keepsPickedAccount(targetThread, lastAttempt)))
@@ -5878,19 +5892,27 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               lastUserMessage,
               pick,
               retrySourceProposedPlan,
+              pickedModel,
             )
           : retriesMove
             ? yield* routeHandoffRetry(targetThread, unsent, command.type)
             : retryParticipantId === null
               ? yield* routeUsageSelection(
                   targetThread,
-                  sentAgentModel(targetThread, null),
+                  pickedModel ?? sentModel,
                   command.type,
                   undefined,
                   retrySourceProposedPlan,
                   lastAttempt,
                 )
               : undefined;
+      // A picked account the message still has to reach stays saved.
+      const heldAccount = retryRoute?.binding?.pickedInstanceId;
+      const savedModel = retryRoute?.savesPick
+        ? retryRoute.modelSelection
+        : pickedModel && heldAccount
+          ? { ...pickedModel, instanceId: heldAccount }
+          : pickedModel;
       // Mirrors thread.turn.start, but re-points at the persisted last user
       // message instead of appending a new one: the transcript keeps a single
       // bubble and attachments are reused as stored. A projected lastError is
@@ -5956,7 +5978,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 modelSelection: retryRoute.modelSelection,
                 ...(retryRoute.binding ? { usageBinding: retryRoute.binding } : {}),
               }
-            : {}),
+            : pickedModel
+              ? { modelSelection: pickedModel }
+              : {}),
           ...(retryRoute?.switched ? { requireSharedHistory: true as const } : {}),
           // Claude uses the provider-facing message id as a command UUID and
           // ignores a repeated UUID after reporting it completed. Keep the
@@ -5996,14 +6020,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           childEventBase(command, command.createdAt),
           command.createdAt,
         ),
-        ...(retryRoute?.savesPick
+        ...(savedModel
           ? [
               {
                 ...childEventBase(command, command.createdAt)(command.threadId),
                 type: "thread.meta-updated" as const,
                 payload: {
                   threadId: command.threadId,
-                  modelSelection: retryRoute.modelSelection,
+                  modelSelection: savedModel,
                   updatedAt: command.createdAt,
                 },
               },

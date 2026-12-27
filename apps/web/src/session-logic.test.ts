@@ -1079,6 +1079,7 @@ describe("deriveWorkLogEntries", () => {
     const at = (second: number) => `2026-12-27T08:20:0${second}.000Z`;
     const sent = (second: number, model: string) =>
       makeActivity({
+        id: `sent-${second}`,
         createdAt: at(second),
         kind: "provider.turn.preparing",
         tone: "info",
@@ -1103,6 +1104,8 @@ describe("deriveWorkLogEntries", () => {
     const sentTo = (id: string) =>
       entries.find((entry) => entry.id === id)?.sentTo?.modelSelection.model;
     expect(sentTo("failed-2")).toBe("big-pickle");
+    // The chat reads a change of model on a Retry from the requests.
+    expect([sentTo("sent-1"), sentTo("sent-3")]).toEqual(["big-pickle", "claude"]);
     // In a room, a send doesn't say which agent it went to.
     expect(sentTo("failed-5")).toBeUndefined();
   });

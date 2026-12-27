@@ -4,6 +4,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   MessageId,
+  type ModelSelection,
   OutsideAgentConnectionId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -1463,7 +1464,10 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   /** Two accounts share history, with neither enrolled for automatic switching. */
   function mountFailedTurnWithTwoAccounts(
     overrides: Partial<TestFixture["snapshot"]["threads"][number]> = {},
-    capabilities: Parameters<typeof withPrimaryCapabilities>[1] = { retryAccount: true },
+    capabilities: Parameters<typeof withPrimaryCapabilities>[1] = {
+      retryAccount: true,
+      retryModel: true,
+    },
   ) {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-retry"),
@@ -1476,8 +1480,13 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       configureFixture(next) {
         withEffortModel(next);
         withPrimaryCapabilities(next, capabilities);
+        const provider = next.serverConfig.providers[0]!;
         const account = {
-          ...next.serverConfig.providers[0]!,
+          ...provider,
+          models: [
+            ...provider.models,
+            { ...provider.models[0]!, slug: "gpt-5.5", name: "GPT-5.5", capabilities: null },
+          ],
           continuation: { groupKey: "shared" },
         };
         next.serverConfig = {
@@ -1504,13 +1513,117 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     });
   }
 
-  async function pickTeamAccount() {
+  async function pickModel(name: string, account?: RegExp) {
     await waitForServerConfigToApply();
     const picker = await waitForElement(findComposerProviderModelPicker, "Missing model picker.");
     picker.click();
-    await page.getByRole("tab", { name: /Team/ }).click();
-    await page.getByRole("option", { name: /GPT-5/ }).click();
+    if (account) await page.getByRole("tab", { name: account }).click();
+    await page.getByRole("option", { name: new RegExp(`${name}(?!\\.)`) }).click();
   }
+  const pickTeamAccount = () => pickModel("GPT-5", /Team/);
+
+  it("retries on another model picked on the same account", async () => {
+    const mounted = await mountFailedTurnWithTwoAccounts();
+    try {
+      await pickModel("GPT-5.5");
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() => {
+        const retry = wsRequests.find((request) => request.type === "thread.turn.retry");
+        expect(retry).toMatchObject({ retryModel: { instanceId: "codex", model: "gpt-5.5" } });
+        expect(retry).not.toHaveProperty("retryAccount");
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not retry on the old model when the server is too old to change it", async () => {
+    const mounted = await mountFailedTurnWithTwoAccounts({}, { retryAccount: true });
+    try {
+      await pickModel("GPT-5.5");
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await expect.element(page.getByText(/Update Threadlines .* another model/)).toBeVisible();
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const gpt5On = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "gpt-5" });
+
+  /** The message keeps what it was first sent with. A Retry only leaves its own activity. */
+  const attempts = (sent: ModelSelection, retriedWith: ModelSelection | null) => ({
+    modelSelection: retriedWith ?? sent,
+    messages: createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-retry"),
+      targetText: "Check the changes.",
+    }).threads[0]!.messages.map((message) => ({
+      ...message,
+      agentModels: { primary: { modelSelection: sent, nameIndex: 1 } },
+    })),
+    activities: retriedWith
+      ? [
+          {
+            id: EventId.make("retry-preparing"),
+            tone: "info" as const,
+            kind: "provider.turn.preparing",
+            summary: "Preparing provider turn",
+            payload: { phase: "preparing", modelSelection: retriedWith },
+            turnId: null,
+            createdAt: isoAt(600),
+          },
+        ]
+      : [],
+  });
+
+  it("uses another account picked for the model the last Retry changed to", async () => {
+    const sent = gpt5On("codex");
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      attempts(sent, { ...sent, model: "gpt-5.5" }),
+    );
+    try {
+      await pickModel("GPT-5.5", /Team/);
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          retryAccount: { instanceId: "alternate", model: "gpt-5.5" },
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { sentTo: "codex", retriedOn: null, pick: "alternate" },
+    // The message keeps the account it was sent to. The last attempt ran on another.
+    { sentTo: "codex", retriedOn: "alternate", pick: "codex" },
+  ])(
+    "goes on with the work when Retry is on another account and model ($pick)",
+    async (accounts) => {
+      const mounted = await mountFailedTurnWithTwoAccounts(
+        attempts(gpt5On(accounts.sentTo), accounts.retriedOn ? gpt5On(accounts.retriedOn) : null),
+      );
+      try {
+        await pickModel("GPT-5.5", accounts.pick === "codex" ? /^Codex$/ : /Team/);
+        await page.getByRole("button", { name: "Retry last message" }).click();
+
+        await vi.waitFor(() => {
+          expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+            message: { text: "Continue where you left off." },
+            modelSelection: { instanceId: accounts.pick, model: "gpt-5.5" },
+            trigger: "accountSwitch",
+          });
+        });
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   /** Leave the chat for the Usage page and come back, which rebuilds the chat view. */
   async function visitUsage(mounted: Awaited<ReturnType<typeof mountFailedTurnWithTwoAccounts>>) {

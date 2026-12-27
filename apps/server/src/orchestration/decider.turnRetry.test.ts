@@ -876,6 +876,66 @@ describe("decider continue at reset", () => {
     });
   });
 
+  it("retries on the model the message box shows, on the same account", async () => {
+    const thread = makeThread();
+    const sent = thread.modelSelection;
+    const picked = {
+      ...sent,
+      model: "claude-opus-5",
+      options: [{ id: "effort", value: "high" }],
+    };
+    const retryOn = async (
+      retryModel: typeof sent,
+      snapshot: UsageRoutingState = null,
+      lastAttempt?: LastAttempt,
+    ) => {
+      const { events, readModel } = await run(
+        makeReadModel(thread),
+        { ...retryCommand, retryModel },
+        snapshot,
+        lastAttempt,
+      );
+      const start = events.find((event) => event.type === "thread.turn-start-requested");
+      return { asked: start?.payload, after: readModel.threads[0]! };
+    };
+
+    const { asked, after } = await retryOn(picked);
+    expect(asked).toMatchObject({ messageId: "message-user-2", modelSelection: picked });
+    // The next message goes to it too, as after any send.
+    expect(after.modelSelection).toEqual(picked);
+    expect(after.sentModels?.primary).toEqual(picked);
+
+    // Nothing was picked, or it is on another account.
+    for (const shown of [sent, { ...picked, instanceId: alternate }]) {
+      const unchanged = await retryOn(shown);
+      expect(unchanged.asked).not.toHaveProperty("modelSelection");
+      expect(unchanged.after.modelSelection).toEqual(sent);
+    }
+
+    // An account picked for the last Retry stays.
+    const snapshot = routing();
+    const providers = snapshot.providers.map((provider) => ({
+      ...provider,
+      models: [...provider.models, { ...provider.models[0]!, slug: picked.model }],
+    }));
+    const plain = { ...sent, model: picked.model };
+    const again = await retryOn(
+      plain,
+      { ...snapshot, accounts: [], providers },
+      {
+        instanceId: primary,
+        sourceInstanceId: primary,
+        accountPick: "retry",
+        pickedInstanceId: null,
+        ran: true,
+      },
+    );
+    expect(again.asked).toMatchObject({
+      modelSelection: plain,
+      usageBinding: { accountPick: "retry" },
+    });
+  });
+
   describe("retry on an account chosen after a failure or Stop", () => {
     const lastErrorAt = failedSession.updatedAt;
     const thread = makeThread({ session: { ...failedSession, lastErrorAt } });
@@ -1251,6 +1311,29 @@ describe("decider continue at reset", () => {
       });
       expect(start).not.toHaveProperty("usageBinding.accountPick");
       expect(readModel.threads[0]?.modelSelection).toEqual(moved);
+    });
+
+    it("keeps the pick saved when Retry also changes the model", async () => {
+      const model = `${original.model}-next`;
+      const snapshot = withoutRoom(withThird(fable(true), false));
+      const { events, readModel } = await run(
+        before(third, original, moved),
+        { ...retryCommand, retryModel: { ...original, model } },
+        {
+          ...snapshot,
+          providers: snapshot.providers.map((provider) => ({
+            ...provider,
+            models: [...provider.models, { ...provider.models[0]!, slug: model }],
+          })),
+        },
+        { ...last, instanceId: primary, sourceInstanceId: third, pickedInstanceId: alternate },
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, model },
+        usageBinding: { pickedInstanceId: alternate },
+      });
+      expect(readModel.threads[0]?.modelSelection).toEqual({ ...moved, model });
     });
 
     it.each([

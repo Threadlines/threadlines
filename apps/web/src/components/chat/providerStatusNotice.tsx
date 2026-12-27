@@ -293,6 +293,8 @@ export function useProviderStatusNotice(input: {
           ? `${providerLabel} needs sign-in.`
           : `${providerLabel} provider status`,
       detail: flowStatus ?? <LinkifiedText text={detailText} />,
+      // "Open Settings" joins "Cancel" then.
+      wrapActions: signInRunning && signIn.needsHandoff,
       actions: (
         <>
           {actions.signIn && signIn ? <ProviderSignInButton view={signIn} /> : null}

@@ -30,24 +30,17 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { failureNotice, toastManager } from "../ui/toast";
 
-export function SourceControlToolProgress({
-  target,
-  environmentId,
-}: {
-  readonly target: SourceControlToolUpdateTarget;
-  readonly environmentId?: EnvironmentId | null | undefined;
-}) {
+/** What an install or update of a tool has to say on its row, if anything. */
+export function useSourceControlToolProgress(
+  target: SourceControlToolUpdateTarget | null,
+  environmentId: EnvironmentId | null | undefined,
+): { readonly message: string; readonly failed: boolean } | null {
   const setup = useSourceControlSetup({ environmentId });
   const job = setup.tools.find((tool) => tool.target === target);
-  return job &&
-    (isSourceControlToolBusy(job.status) || job.status === "failed" || job.status === "started") ? (
-    <span
-      role={job.status === "failed" ? "alert" : "status"}
-      className="max-w-64 text-xs text-muted-foreground"
-    >
-      {job.message}
-    </span>
-  ) : null;
+  const failed = job?.status === "failed";
+  return job && (isSourceControlToolBusy(job.status) || failed || job.status === "started")
+    ? { message: job.message, failed }
+    : null;
 }
 
 interface CompactVersionAdvisoryProps {
@@ -120,28 +113,18 @@ export function CompactVersionAdvisory({
   const commandKind = advisory.status === "install_available" ? "install" : "update";
   if (advisory.status === "install_available" && updateAction) {
     return (
-      <span className="inline-flex max-w-72 flex-wrap items-center gap-2">
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          className="h-6 px-2 text-[11px]"
-          disabled={isUpdating}
-          onClick={runUpdate}
-          aria-label={`Install ${label}`}
-        >
-          {isUpdating ? <LoaderIcon className="size-3 animate-spin" aria-hidden /> : null}
-          {isUpdating ? busyLabel : "Install"}
-        </Button>
-        {job && (isUpdating || job.status === "failed" || job.status === "started") ? (
-          <span
-            role={job.status === "failed" ? "alert" : "status"}
-            className="text-[11px] text-muted-foreground"
-          >
-            {job.message}
-          </span>
-        ) : null}
-      </span>
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        className="h-6 px-2 text-[11px]"
+        disabled={isUpdating}
+        onClick={runUpdate}
+        aria-label={`Install ${label}`}
+      >
+        {isUpdating ? <LoaderIcon className="size-3 animate-spin" aria-hidden /> : null}
+        {isUpdating ? busyLabel : "Install"}
+      </Button>
     );
   }
 

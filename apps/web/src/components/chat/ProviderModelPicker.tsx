@@ -347,7 +347,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                     "min-w-0 overflow-hidden",
                     summary ? "shrink" : "flex-1",
                     triggerSubtitle
-                      ? "grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1"
+                      ? // Each name takes the width it needs, and a long one gives way first.
+                        "grid grid-cols-[minmax(0,auto)_auto_minmax(0,auto)] items-center justify-start gap-1"
                       : "truncate",
                   )}
                 />
