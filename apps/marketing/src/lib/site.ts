@@ -10,7 +10,7 @@ export const DEFAULT_SITE_DESCRIPTION =
  * rendered again (lib/shareImages.ts), so X, Slack and the rest fetch the new
  * pictures.
  */
-export const SHARE_IMAGE_VERSION = 3;
+export const SHARE_IMAGE_VERSION = 4;
 
 /** The main share image, for every page without its own. */
 export const SITE_SOCIAL_IMAGE = `/og.png?v=${SHARE_IMAGE_VERSION}`;

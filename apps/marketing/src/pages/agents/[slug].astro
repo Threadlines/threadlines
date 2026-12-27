@@ -1,10 +1,12 @@
 ---
 import { gamesGuide, gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
-import { getPublishedChangelog } from "../../lib/publishedChangelog";
+import { getPublishedChangelog, getPublishedReleaseVersion } from "../../lib/publishedChangelog";
 
+import CodexOptions from "../../components/CodexOptions.astro";
 import AgentChip from "../../components/kit/AgentChip.astro";
 import Faq from "../../components/Faq.astro";
 import Icon from "../../components/Icon.astro";
+import InstallByPlatform from "../../components/InstallByPlatform.astro";
 import KitEnd from "../../components/kit/KitEnd.astro";
 import KitFrame from "../../components/kit/KitFrame.astro";
 import KitHeading from "../../components/kit/KitHeading.astro";
@@ -43,6 +45,8 @@ const { agent } = Astro.props;
 const canonicalPath = agentPath(agent);
 const stableVersion = latestStableVersion(await getPublishedChangelog());
 const inStable = isInStableRelease(agent, stableVersion);
+const isCodex = agent.slug === "codex";
+const publishedVersion = await getPublishedReleaseVersion();
 // Features newer than the stable app stay off the page until that release ships.
 const features = agent.features.filter((feature) => isInStableRelease(feature, stableVersion));
 const others = AGENTS.filter((other) => other.slug !== agent.slug);
@@ -58,6 +62,30 @@ const relatedComparisons = (RELATED_COMPARISON_SLUGS[agent.slug] ?? [])
 const download = inStable
   ? { href: "/download", label: "Download Threadlines", external: false }
   : { href: `${SITE_GITHUB_URL}/releases`, label: "Download the nightly build", external: true };
+
+/** For people who come from the Codex CLI. */
+const fromCodexCli: { icon: IconName; title: string; description: string }[] = [
+  {
+    icon: "account",
+    title: "The same sign-in and settings",
+    description: "Threadlines uses the CLI's sign-in, config.toml, MCP servers and skills.",
+  },
+  {
+    icon: "download",
+    title: "Bring in a conversation",
+    description: 'Open the project, press ⌘K or Ctrl+K, type "bring in" and pick one.',
+  },
+  {
+    icon: "terminal",
+    title: "Keep using the terminal",
+    description: "The CLI works as before. On one ChatGPT account, both share its limits.",
+  },
+  {
+    icon: "accounts",
+    title: "Add a second account",
+    description: "Use work and personal sign-ins without signing out of the CLI.",
+  },
+];
 
 /** What every thread has, whichever agent runs it. */
 const everyThread: { icon: IconName; title: string; description: string }[] = [
@@ -142,6 +170,13 @@ const structuredData = [
         >
           <Icon name="download" /> {download.label}
         </a>
+        {
+          isCodex && (
+            <a class="k-link" href="#install">
+              Linux install steps <span aria-hidden="true">↓</span>
+            </a>
+          )
+        }
         <a class="k-link" href={SITE_GITHUB_URL} target="_blank" rel="noopener noreferrer">
           View the source on GitHub <span aria-hidden="true">↗</span>
         </a>
@@ -182,6 +217,27 @@ const structuredData = [
       <KitHeading>Set up in four steps</KitHeading>
       <KitSteps steps={agent.setup.map((step) => step.text)} />
     </section>
+
+    {
+      isCodex && (
+        <>
+          <section class="k-sec install-sec" id="install">
+            <KitHeading>Install on Linux, Windows or Mac</KitHeading>
+            <InstallByPlatform version={publishedVersion} />
+          </section>
+
+          <section class="k-sec">
+            <KitHeading>If you already use the Codex CLI</KitHeading>
+            <KitRules items={fromCodexCli} />
+          </section>
+
+          <section class="k-sec">
+            <KitHeading>Threadlines, OpenAI's app or the CLI</KitHeading>
+            <CodexOptions />
+          </section>
+        </>
+      )
+    }
 
     <section class="k-sec">
       <KitHeading>In every thread</KitHeading>
@@ -242,5 +298,9 @@ const structuredData = [
 <style>
   .agent-compare {
     margin-top: 24px;
+  }
+
+  .install-sec {
+    scroll-margin-top: 24px;
   }
 </style>

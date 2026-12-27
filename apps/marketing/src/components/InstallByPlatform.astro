@@ -1,0 +1,138 @@
+---
+/**
+ * How to install Threadlines on each system, Linux first because it takes the most steps. The FUSE
+ * step shows only while the published release needs it (lib/releases.ts).
+ */
+import { opensWithoutFuse2 } from "../lib/releases";
+
+interface Props {
+  /** The newest published release, the one /download offers. */
+  version: string;
+}
+
+const { version } = Astro.props;
+const needsFuse2 = !opensWithoutFuse2(version);
+---
+
+<ul class="install">
+  <li>
+    <h3 class="k-h3">Linux</h3>
+    <div>
+      <p>
+        An x64 AppImage for systems with glibc 2.34 or newer, such as Ubuntu 22.04+, Debian 12+ and
+        RHEL 9+. There's no ARM64 build yet.
+      </p>
+      <ol>
+        <li>Get the AppImage from <a href="/download">the download page</a>.</li>
+        <li>
+          Allow it to run:
+          <code>chmod +x ~/Downloads/Threadlines-*.AppImage</code>
+        </li>
+        {
+          needsFuse2 && (
+            <li>
+              Install FUSE 2, or the file won't open.
+              <br />
+              On Ubuntu 24.04+ and Debian 13+:
+              <code>sudo apt install libfuse2t64</code>
+              On Ubuntu 22.04 and Debian 12:
+              <code>sudo apt install libfuse2</code>
+              On Fedora and RHEL:
+              <code>sudo dnf install fuse fuse-libs</code>
+            </li>
+          )
+        }
+        <li>
+          Double-click the file to open Threadlines, or run it in the terminal:
+          <code>~/Downloads/Threadlines-*.AppImage</code>
+          You install later updates from inside the app.
+        </li>
+      </ol>
+    </div>
+  </li>
+  <li>
+    <h3 class="k-h3">Windows</h3>
+    <div>
+      <p>
+        <a href="/download">Download the .exe</a> and run it. It's signed, and made for x64
+        computers.
+      </p>
+    </div>
+  </li>
+  <li>
+    <h3 class="k-h3">Mac</h3>
+    <div>
+      <p>
+        <a href="/download">Download the .dmg</a> for Apple Silicon or Intel. It's signed and
+        notarized, and needs macOS 13 or later.
+      </p>
+    </div>
+  </li>
+</ul>
+
+<style>
+  .install {
+    max-width: 980px;
+    border-bottom: 1px solid var(--border);
+    list-style: none;
+  }
+
+  .install > li {
+    display: grid;
+    gap: 6px;
+    padding-block: 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  .install p,
+  .install ol {
+    max-width: 68ch;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  .install ol {
+    display: grid;
+    gap: 12px;
+    margin-top: 16px;
+    padding-left: 1.4em;
+  }
+
+  .install a {
+    color: var(--fg);
+    text-decoration: underline;
+    text-decoration-color: var(--underline);
+    text-underline-offset: 3px;
+    transition:
+      color 160ms var(--ease),
+      text-decoration-color 160ms var(--ease);
+  }
+
+  .install a:hover {
+    color: var(--accent);
+    text-decoration-color: currentColor;
+  }
+
+  /* A command on its own line, to select and copy whole. */
+  .install code {
+    display: block;
+    width: fit-content;
+    max-width: 100%;
+    margin-block: 6px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--surface-hover);
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: var(--k-s);
+    overflow-wrap: anywhere;
+  }
+
+  @media (width >= 820px) {
+    .install > li {
+      grid-template-columns: 26% minmax(0, 1fr);
+      column-gap: 20px;
+      padding-block: 24px;
+    }
+  }
+</style>
