@@ -2702,65 +2702,143 @@ describe("ProviderRuntimeIngestion", () => {
       status: "running",
       activeTurnId: asTurnId("turn-new"),
       expected: "running",
+      turnState: "running",
     },
-    { change: "a pending start", status: "starting", activeTurnId: null, expected: "starting" },
-    { change: "a cleared turn", status: "ready", activeTurnId: null, expected: "error" },
-  ] as const)(
-    "keeps the right session when a history read races $change",
-    async ({ status, activeTurnId, expected }) => {
-      const harness = await createHarness({ git: false });
-      const turn = {
-        threadId: asThreadId("thread-1"),
-        turnId: asTurnId("turn-old"),
-        provider: ProviderDriverKind.make("codex"),
-        createdAt: "2026-01-01T00:00:00.000Z",
-      };
-      harness.emit({ ...turn, type: "turn.started", eventId: asEventId("evt-old-start") });
-      await harness.drain();
-      const read = harness.snapshotQuery.getThreadDetailById;
-      const history = vi
-        .spyOn(harness.snapshotQuery, "getThreadDetailById")
-        .mockImplementationOnce((...args) =>
-          read(...args).pipe(
-            Effect.tap(() =>
-              harness.engine
-                .dispatch({
-                  type: "thread.session.set",
-                  commandId: CommandId.make("cmd-newer-turn"),
-                  threadId: turn.threadId,
-                  session: {
-                    threadId: turn.threadId,
-                    status,
-                    providerName: "codex",
-                    runtimeMode: "approval-required",
-                    activeTurnId,
-                    updatedAt: turn.createdAt,
-                    lastError: null,
-                  },
-                  createdAt: turn.createdAt,
-                })
-                .pipe(Effect.orDie),
-            ),
+    {
+      change: "a pending start",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "error",
+    },
+    {
+      change: "a pending start after a rejected steer",
+      beforeRead: "ready",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "error",
+    },
+    {
+      change: "a pending start after Stop",
+      beforeRead: "interrupted",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "interrupted",
+    },
+    {
+      change: "Stop followed by a new turn during the read",
+      stopDuringRead: true,
+      status: "running",
+      activeTurnId: asTurnId("turn-new"),
+      expected: "running",
+      turnState: "running",
+    },
+    {
+      change: "a pending start during a provider abort in a git checkout",
+      aborted: true,
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "interrupted",
+    },
+    {
+      change: "a cleared turn",
+      status: "ready",
+      activeTurnId: null,
+      expected: "error",
+      turnState: "error",
+    },
+  ] as const)("keeps the right session when a history read races $change", async (race) => {
+    const { status, activeTurnId, expected, turnState } = race;
+    const aborted = "aborted" in race;
+    const harness = await createHarness({ git: aborted });
+    const turn = {
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-old"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    harness.emit({ ...turn, type: "turn.started", eventId: asEventId("evt-old-start") });
+    harness.emit({
+      ...turn,
+      type: "subagent.metadata.updated",
+      eventId: asEventId("evt-old-foreground"),
+      payload: { callId: "old-helper", status: "running", isBackgrounded: false },
+    });
+    await harness.drain();
+    const setSession = (
+      next: "ready" | "interrupted" | "starting" | "running",
+      nextId: TurnId | null,
+    ) =>
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-session-${next}`),
+        threadId: turn.threadId,
+        session: {
+          threadId: turn.threadId,
+          status: next,
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: nextId,
+          updatedAt: turn.createdAt,
+          lastError: null,
+        },
+        createdAt: turn.createdAt,
+      });
+    if ("beforeRead" in race) {
+      await Effect.runPromise(setSession(race.beforeRead, null));
+    }
+    const read = harness.snapshotQuery.getThreadDetailById;
+    const history = vi
+      .spyOn(harness.snapshotQuery, "getThreadDetailById")
+      .mockImplementationOnce((...args) =>
+        read(...args).pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              if ("stopDuringRead" in race) yield* setSession("interrupted", null);
+              yield* setSession(status, activeTurnId);
+            }).pipe(Effect.orDie),
           ),
-        );
-      try {
-        harness.emit({
-          ...turn,
-          type: "turn.completed",
-          eventId: asEventId("evt-old-end"),
-          payload: { state: "failed", errorMessage: "Turn failed" },
-        });
-        await harness.drain();
-      } finally {
-        history.mockRestore();
-      }
-
-      const thread = (await harness.readModel()).threads.find(
-        (entry) => entry.id === turn.threadId,
+        ),
       );
-      expect(thread?.session).toMatchObject({ status: expected, activeTurnId });
-    },
-  );
+    const stopped =
+      "stopDuringRead" in race || ("beforeRead" in race && race.beforeRead === "interrupted");
+    try {
+      const end = { ...turn, eventId: asEventId("evt-old-end") };
+      harness.emit(
+        aborted
+          ? { ...end, type: "turn.aborted", payload: { reason: "Session stopped" } }
+          : {
+              ...end,
+              type: "turn.completed",
+              payload: stopped
+                ? { state: "interrupted" }
+                : { state: "failed", errorMessage: "Turn failed" },
+            },
+      );
+      await harness.drain();
+    } finally {
+      history.mockRestore();
+    }
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === turn.threadId);
+    expect(thread?.session).toMatchObject({ status: expected, activeTurnId });
+    expect(thread?.latestTurn).toMatchObject({
+      turnId: activeTurnId ?? turn.turnId,
+      state: turnState,
+    });
+    const helper = thread?.subagents?.find((agent) => agent.spawnCallId === "old-helper");
+    expect(helper?.status).toBe("interrupted");
+    const events = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+    const endings = Array.from(events).flatMap((event) =>
+      event.type === "thread.turn-completed" && event.payload.turnId === turn.turnId
+        ? [event.payload.state]
+        : [],
+    );
+    expect(endings).toEqual(stopped ? [] : [aborted ? "interrupted" : "error"]);
+  });
 
   it("ends the turns of a checkout without git, each the way it ended", async () => {
     // No checkpoint ends these turns (a general chat's scratch folder, a
