@@ -88,6 +88,7 @@ export interface UsageRoute {
     | (ReturnType<typeof usageBinding> & {
         readonly handoff?: true;
         readonly accountPick?: "send" | "retry" | "return";
+        readonly pickedInstanceId?: ProviderInstanceId;
       })
     | undefined;
   /** The pick a handoff to a backup leaves. */
@@ -618,35 +619,66 @@ export interface LastAttempt {
   readonly instanceId: ProviderInstanceId;
   readonly sourceInstanceId: ProviderInstanceId;
   readonly accountPick: "send" | "retry" | "return" | null;
+  /** The account the user picked for the message, wherever it went. */
+  readonly pickedInstanceId: ProviderInstanceId | null;
   /** A turn started after it. */
   readonly ran: boolean;
 }
 
 /** Whether the user picked the account this message was last sent to, so a repeat stays on it. */
-export function keepsPickedAccount(
+export const keepsPickedAccount = Effect.fn("keepsPickedAccount")(function* (
   thread: OrchestrationThread,
   last: LastAttempt | undefined,
-): boolean {
+) {
+  if (
+    !last ||
+    last.instanceId !== sentAgentModel(thread, null).instanceId ||
+    thread.latestTurn?.providerInitiated
+  ) {
+    return false;
+  }
+  const owned = ownsSlot(thread, thread.session);
+  const elsewhere = thread.session?.providerInstanceId !== last.instanceId;
+  // A room or goal keeps the account its session is on.
+  if (last.accountPick === "retry") return owned || elsewhere;
+  // A Fable pick can fail to start and then leave the switching list. A repeat that didn't name
+  // it would run on whichever account is up.
+  if (!owned || !elsewhere || last.ran || last.pickedInstanceId !== last.instanceId) return false;
+  const snapshot = yield* yield* UsageRouting;
   return (
-    last?.accountPick === "retry" &&
-    last.instanceId === sentAgentModel(thread, null).instanceId &&
-    !thread.latestTurn?.providerInitiated &&
-    // A room or goal keeps the account its session is on.
-    (ownsSlot(thread, thread.session) || thread.session?.providerInstanceId !== last.instanceId)
+    snapshot !== null &&
+    !("blocked" in snapshot) &&
+    !snapshot.accounts.some(({ instanceId }) => instanceId === last.instanceId)
   );
-}
+});
 
-/** The account an automatic move left, when no turn has started since. */
-export function unfinishedMoveFrom(
+/** Where to decide a change of account from again, when no turn has started since. */
+function unfinishedMove(
   thread: OrchestrationThread,
   last: LastAttempt | undefined,
-): ProviderInstanceId | undefined {
-  return last &&
-    last.accountPick === null &&
-    !last.ran &&
-    last.sourceInstanceId !== last.instanceId &&
-    last.instanceId === sentAgentModel(thread, null).instanceId
-    ? last.sourceInstanceId
+  {
+    accounts,
+    backups,
+    providers,
+  }: Pick<UsageRoutingSnapshot, "accounts" | "backups" | "providers">,
+) {
+  if (!last || last.ran || last.instanceId !== sentAgentModel(thread, null).instanceId) {
+    return undefined;
+  }
+  const { pickedInstanceId: picked, sourceInstanceId: left } = last;
+  const up = thread.session?.providerInstanceId;
+  if (picked !== null && accounts.some(({ instanceId }) => instanceId === picked)) {
+    // Once the user's pick has its session up, it is the account the chat is on.
+    const listed = [...accounts, ...backups].some(({ instanceId }) => instanceId === left);
+    const source = up === picked || !listed ? picked : left;
+    // The pick comes first while it can still open the chat's history.
+    if ([source, up ?? source].every((id) => sharedHistoryBetween(providers, id, picked))) {
+      return { from: picked, source, picked };
+    }
+  }
+  // Without it, only a move that switching chose is decided again, from the account it left.
+  return last.accountPick === null && left !== last.instanceId
+    ? { from: left, source: left, picked: null }
     : undefined;
 }
 
@@ -867,8 +899,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
-  /** The account an automatic move to `selection` left, when a retry finds that move unfinished. */
-  unfinishedFrom?: ProviderInstanceId,
+  /** How the message a retry or resend repeats was last sent. */
+  last?: LastAttempt,
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
@@ -934,17 +966,21 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // A backup can be up before the message that moves the chat there. A new message replaces that one.
   const stillLeaving =
     !!thread && leavesUnusedBackup(lists.providers, thread, selection.instanceId);
+  // A resend repeats a message the provider already had, so its move is over.
+  const unfinished =
+    thread && commandType === "thread.turn.retry" ? unfinishedMove(thread, last, lists) : undefined;
   // A chat that left a login which is only a backup can also go back to it.
   // A refused Fable move still owes proof of its plan, so it is decided again from where it began.
   const reached = lists.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const from =
-    unfinishedFrom && reached && isClaudeFable(reached, selection) ? unfinishedFrom : undefined;
+  const fable = reached !== undefined && isClaudeFable(reached, selection);
+  const move = fable ? unfinished : undefined;
+  // From the user's pick, switching never chooses a login that is only a backup.
   const pool =
-    returning || from
-      ? usagePool(lists, selection.instanceId, ...(from ? [from] : []))
+    returning || (move && !move.picked)
+      ? usagePool(lists, selection.instanceId, ...(move ? [move.from] : []))
       : lists.accounts;
   // Once the user takes that account out of the pool, the one the chat moved to is their choice.
-  const left = pool.some(({ instanceId }) => instanceId === from) ? from : undefined;
+  const again = pool.some(({ instanceId }) => instanceId === move?.from) ? move : undefined;
   // An unused backup holds no conversation to come back from, so it needn't be on a list.
   if (
     returning &&
@@ -983,7 +1019,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const selected = selectUsageAccount({
     ...snapshot,
     accounts: pool,
-    selection: left ? { ...selection, instanceId: left } : selection,
+    selection: again ? { ...selection, instanceId: again.from } : selection,
     runtimeMode: subject.runtimeMode,
     onlyCurrent: manualChoice || !thread || prior === null,
     ...(excluded ? { excluded } : {}),
@@ -1002,6 +1038,15 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     (thread ? sentAgentModel(thread, null).instanceId : selection.instanceId);
   const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
+  const canStay = () =>
+    boundEnrolled &&
+    selectUsageAccount({
+      ...snapshot,
+      selection: { ...selection, instanceId: bound },
+      runtimeMode: subject.runtimeMode,
+      onlyCurrent: true,
+      ...(prior ? { excluded: prior.filter((id) => id !== bound) } : {}),
+    }).kind === "selected";
   const unused = thread && unusedBackup(thread);
   // While that move is under way, the message goes wherever the move would, without asking for a retry.
   // One that failed leaves the session "ready", and its message is checked like any other.
@@ -1092,18 +1137,28 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       "No compatible account is available below its limits. Check Usage or choose another account.",
     );
   }
-  if (thread && left) {
-    const changesSession = bound !== selected.instanceId;
-    if (changesSession && busy(thread, session, start, sourceProposedPlan)) {
-      return yield* refuse(cannotSwitchYet);
+  if (thread && again) {
+    const { picked, source } = again;
+    // Naming the account the chat was on has the check before sending ask for that proof again,
+    // even when the move's own session is up. Going back needs none, and nor does the user's pick.
+    let instanceId = selected.instanceId;
+    if (instanceId !== bound && busy(thread, session, start, sourceProposedPlan)) {
+      // A busy chat can only stay, and never on an account that still owes that proof.
+      if (!picked || bound !== source || !canStay()) {
+        return yield* refuse(cannotSwitchYet);
+      }
+      instanceId = bound;
     }
     return {
-      modelSelection: { ...selection, instanceId: selected.instanceId },
-      switched: changesSession || selected.instanceId !== left,
-      // Naming the account it left has the check before sending ask for that proof again, even
-      // when the move's own session is up. Going back needs none.
-      binding: usageBinding(snapshot.providers, left, selected.instanceId),
-      savesPick: true,
+      modelSelection: { ...selection, instanceId },
+      switched: instanceId !== bound || instanceId !== source,
+      binding: {
+        ...usageBinding(snapshot.providers, source, instanceId),
+        ...(picked === instanceId ? { accountPick: "send" as const } : {}),
+        ...(picked ? { pickedInstanceId: picked } : {}),
+      },
+      // The user's pick stays saved. An account that switching chose doesn't, once it failed.
+      ...(thread.modelSelection.instanceId !== picked ? { savesPick: true as const } : {}),
     };
   }
   const unchangedFor = (instanceId: ProviderInstanceId) => ({
@@ -1162,20 +1217,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     // or an open approval), stay on the bound account when it is still eligible
     // rather than blocking the user's send.
     if (
-      boundEnrolled &&
       thread.messages.length > 0 &&
-      commandType !== "thread.continue-at-reset.fire"
+      commandType !== "thread.continue-at-reset.fire" &&
+      canStay()
     ) {
-      const stay = selectUsageAccount({
-        ...snapshot,
-        selection: { ...selection, instanceId: bound },
-        runtimeMode: subject.runtimeMode,
-        onlyCurrent: true,
-        ...(prior ? { excluded: prior.filter((id) => id !== bound) } : {}),
-      });
-      if (stay.kind === "selected") {
-        return unchangedFor(bound);
-      }
+      return unchangedFor(bound);
     }
     return yield* refuse(cannotSwitchYet);
   }
@@ -1186,7 +1232,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const direct = repeating
     ? thread.modelSelection.instanceId === selection.instanceId &&
       !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
-    : start?.composer !== undefined &&
+    : // Implement sends the user's pick too, but its words aren't the user's own.
+      (start?.composer !== undefined || start?.sourceProposedPlan !== undefined) &&
       !start.trigger &&
       start.modelSelection?.instanceId === selection.instanceId;
   return {
@@ -1201,6 +1248,8 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       ...(direct && selected.instanceId === selection.instanceId
         ? { accountPick: "send" as const }
         : {}),
+      // A repeat can only guess whose choice the account was, so it names no pick.
+      ...(fable && direct && !repeating ? { pickedInstanceId: selection.instanceId } : {}),
     },
   };
 });

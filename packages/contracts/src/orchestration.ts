@@ -8263,6 +8263,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
       fingerprint: TrimmedNonEmptyString,
       /** A change to the bound account can also be the user's choice or a return after reset. */
       accountPick: Schema.optionalKey(Schema.Literals(["send", "retry", "return"])),
+      /** The account the user picked. Until a turn starts, Fable retries decide from it. */
+      pickedInstanceId: Schema.optionalKey(ProviderInstanceId),
       /** The target is a listed backup, which starts from a recap instead of the history. */
       handoff: Schema.optionalKey(Schema.Literal(true)),
     }),

@@ -837,12 +837,30 @@ describe("decider continue at reset", () => {
     createdAt: now,
   } as const;
 
-  it("remembers when a fresh send picked the new login directly", async () => {
-    const thread = typed(makeThread());
+  const { composer: _composer, ...untyped } = send;
+  const readyPlan = {
+    id: "plan-1",
+    turnId: null,
+    planMarkdown: "Fix the test",
+    implementedAt: null,
+    implementationThreadId: null,
+    dismissedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  it.each([
+    { by: "a typed message", command: send },
+    {
+      by: "Implement",
+      command: { ...untyped, sourceProposedPlan: { threadId, planId: readyPlan.id } },
+    },
+  ])("remembers when $by picked the new login directly", async ({ command }) => {
+    const thread = { ...typed(makeThread()), proposedPlans: [readyPlan] };
     const selection = { ...thread.modelSelection, instanceId: alternate };
     const { events } = await run(
       makeReadModel(thread),
-      { ...send, modelSelection: selection },
+      { ...command, modelSelection: selection },
       routing(),
     );
 
@@ -850,7 +868,11 @@ describe("decider continue at reset", () => {
       events.find((event) => event.type === "thread.turn-start-requested")?.payload,
     ).toMatchObject({
       modelSelection: selection,
-      usageBinding: { sourceInstanceId: primary, accountPick: "send" },
+      usageBinding: {
+        sourceInstanceId: primary,
+        accountPick: "send",
+        pickedInstanceId: alternate,
+      },
     });
   });
 
@@ -1050,11 +1072,11 @@ describe("decider continue at reset", () => {
   describe("retry of an automatic Fable move that never got a turn", () => {
     const original = makeThread().modelSelection;
     const moved = { ...original, instanceId: alternate };
-    const before = (bound: ProviderInstanceId) =>
+    const before = (bound: ProviderInstanceId, sent: ModelSelection = moved, saved = sent) =>
       makeReadModel(
         makeThread({
-          modelSelection: moved,
-          sentModels: { primary: moved },
+          modelSelection: saved,
+          sentModels: { primary: sent },
           session: { ...failedSession, providerInstanceId: bound },
         }),
       );
@@ -1062,6 +1084,7 @@ describe("decider continue at reset", () => {
       instanceId: alternate,
       sourceInstanceId: primary,
       accountPick: null,
+      pickedInstanceId: null,
       ran: false,
     };
     /** The alternate resets first, with or without its weekly Fable reading. */
@@ -1114,26 +1137,308 @@ describe("decider continue at reset", () => {
       },
     );
 
-    it("saves a third account when only that one has proof", async () => {
-      const third = ProviderInstanceId.make("third");
-      const snapshot = fable(false);
-      const proven = fable(true).providers[1]!;
-      const { events, readModel } = await run(
+    const third = ProviderInstanceId.make("third");
+    /** Adds a third account that resets with the alternate, with or without its Fable reading. */
+    const withThird = (snapshot: UsageRoutingSnapshot, week = true): UsageRoutingSnapshot => ({
+      ...snapshot,
+      accounts: [...snapshot.accounts, { instanceId: third }],
+      providers: [
+        ...snapshot.providers,
+        {
+          ...fable(week).providers[1]!,
+          instanceId: third,
+          auth: { status: "authenticated", email: "third@example.invalid" },
+        },
+      ],
+    });
+
+    it.each([
+      {
+        to: "their pick",
+        week: false,
+        backups: [],
+        instanceId: primary,
+        kept: { accountPick: "send" },
+      },
+      { to: "a new move", week: true, backups: [], instanceId: alternate, kept: {} },
+      {
+        to: "their pick once the other account is only a backup",
+        week: true,
+        backups: [{ instanceId: alternate, model: "claude-opus-4-8" }],
+        instanceId: primary,
+        kept: { accountPick: "send" },
+      },
+    ])("decides from the user's pick and keeps it on $to", async (row) => {
+      const { week, backups, instanceId, kept } = row;
+      const snapshot = withThird(fable(week), false);
+      const accounts = snapshot.accounts.filter(
+        (account) => !backups.some((backup) => backup.instanceId === account.instanceId),
+      );
+      const { events } = await run(
+        before(alternate),
+        retryCommand,
+        { ...snapshot, accounts, backups },
+        { ...last, sourceInstanceId: third, pickedInstanceId: primary },
+      );
+
+      const start = startOf(events);
+      expect(start).toMatchObject({ modelSelection: { instanceId } });
+      expect(start?.usageBinding).toEqual({
+        sourceInstanceId: third,
+        pickedInstanceId: primary,
+        fingerprint: expect.any(String),
+        ...kept,
+      });
+    });
+
+    /** Leaves the account the message last went to over its cap. */
+    const withoutRoom = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      accounts: snapshot.accounts.map((account) =>
+        account.instanceId === alternate ? { ...account, capPercent: 10 } : account,
+      ),
+    });
+
+    it.each([
+      { next: "that pick", week: false, to: alternate, kept: { accountPick: "send" } },
+      { next: "another account", week: true, to: primary, kept: {} },
+    ])("checks $next from the user's pick once its session is up", async ({ week, to, kept }) => {
+      const snapshot = withThird(fable(week));
+      const { events } = await run(
         before(alternate),
         retryCommand,
         {
-          ...snapshot,
-          accounts: [...snapshot.accounts, { instanceId: third }],
-          providers: [
-            ...snapshot.providers,
-            {
-              ...proven,
-              instanceId: third,
-              auth: { status: "authenticated", email: "third@example.invalid" },
-            },
-          ],
+          ...(week ? withoutRoom(snapshot) : snapshot),
+          // The account the chat was on is only a backup now, so switching can't choose it.
+          accounts: (week ? withoutRoom(snapshot) : snapshot).accounts.slice(0, 2),
+          backups: [{ instanceId: third, model: "claude-opus-4-8" }],
         },
-        last,
+        { ...last, sourceInstanceId: third, accountPick: "send", pickedInstanceId: alternate },
+      );
+
+      const start = startOf(events);
+      expect(start).toMatchObject({ modelSelection: { instanceId: to } });
+      expect(start?.usageBinding).toEqual({
+        sourceInstanceId: alternate,
+        pickedInstanceId: alternate,
+        fingerprint: expect.any(String),
+        ...kept,
+      });
+    });
+
+    it.each([
+      { failed: "that pick", sent: moved, accountPick: "send" },
+      { failed: "another account", sent: original, accountPick: null },
+    ] as const)("keeps the pick saved and asks for proof after $failed failed", async (row) => {
+      const { events, readModel } = await run(
+        // An earlier automatic move left its session up.
+        before(primary, row.sent, moved),
+        retryCommand,
+        withoutRoom(withThird(fable(true), false)),
+        {
+          ...last,
+          instanceId: row.sent.instanceId,
+          sourceInstanceId: third,
+          accountPick: row.accountPick,
+          pickedInstanceId: alternate,
+        },
+      );
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        modelSelection: original,
+        usageBinding: { sourceInstanceId: third, pickedInstanceId: alternate },
+      });
+      expect(start).not.toHaveProperty("usageBinding.accountPick");
+      expect(readModel.threads[0]?.modelSelection).toEqual(moved);
+    });
+
+    it.each([
+      { after: "its first attempt", accountPick: null },
+      { after: "a retry that stayed on the saved account", accountPick: "send" },
+    ] as const)("names no pick the user didn't make after $after", async ({ accountPick }) => {
+      const { events } = await run(
+        before(primary),
+        retryCommand,
+        withoutRoom(withThird(fable(true))),
+        { ...last, sourceInstanceId: alternate, accountPick },
+      );
+
+      const start = startOf(events);
+      expect(start).toMatchObject({ modelSelection: { instanceId: third } });
+      expect(start).not.toHaveProperty("usageBinding.pickedInstanceId");
+    });
+
+    /** Gives one account a history of its own. */
+    const apart = (snapshot: UsageRoutingSnapshot, instanceId: string): UsageRoutingSnapshot => ({
+      ...snapshot,
+      providers: snapshot.providers.map((provider) =>
+        provider.instanceId === instanceId
+          ? { ...provider, continuation: { groupKey: "separate" } }
+          : provider,
+      ),
+    });
+
+    it("stays with the chat's history when the user's pick no longer shares it", async () => {
+      const { events } = await run(
+        before(alternate),
+        retryCommand,
+        apart(fable(true), primary),
+        // The chat's own account is off the list by now.
+        { ...last, sourceInstanceId: third, pickedInstanceId: primary },
+      );
+
+      expect(startOf(events)).toMatchObject({ modelSelection: moved });
+    });
+
+    it.each([
+      { where: "on the list", off: null, reason: "same history" },
+      { where: "off the list", off: alternate, reason: "retry on that account" },
+    ])("refuses the user's failed pick $where once its history is separate", async (row) => {
+      const { accounts, ...snapshot } = apart(fable(true), alternate);
+      const listed = accounts.filter(({ instanceId }) => instanceId !== row.off);
+      const result = run(
+        before(primary),
+        retryCommand,
+        { ...snapshot, accounts: listed },
+        { ...last, accountPick: "send", pickedInstanceId: alternate },
+      );
+
+      await expect(result).rejects.toThrow(row.reason);
+    });
+
+    it.each(["deleted", "off the list", "on a separate history"] as const)(
+      "goes back to the account the move left once the user's pick is %s",
+      async (change) => {
+        const snapshot = withThird(fable(false), false);
+        const left = (login: { readonly instanceId: ProviderInstanceId }) =>
+          login.instanceId !== third;
+        const now = {
+          deleted: { ...snapshot, providers: snapshot.providers.filter(left) },
+          "off the list": { ...snapshot, accounts: snapshot.accounts.filter(left) },
+          "on a separate history": apart(snapshot, third),
+        }[change];
+        const { events } = await run(before(alternate), retryCommand, now, {
+          ...last,
+          pickedInstanceId: third,
+        });
+
+        const start = startOf(events);
+        expect(start).toMatchObject({
+          modelSelection: original,
+          usageBinding: { sourceInstanceId: primary },
+        });
+        expect(start).not.toHaveProperty("usageBinding.accountPick");
+        expect(start).not.toHaveProperty("usageBinding.pickedInstanceId");
+      },
+    );
+
+    const failedPick = { ...last, accountPick: "send", pickedInstanceId: alternate } as const;
+    const fast = { ...moved, options: [{ id: "fastMode", value: true }] };
+    const offersFast = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      providers: snapshot.providers.map((provider) => ({
+        ...provider,
+        models: provider.models.map((entry) => ({
+          ...entry,
+          capabilities: {
+            optionDescriptors: [{ id: "fastMode", label: "Fast Mode", type: "boolean" }],
+          },
+        })),
+      })),
+    });
+
+    it.each([
+      { up: "the chat's own account up", session: primary, selection: moved },
+      { up: "another account up", session: third, selection: moved },
+      { up: "Fast Mode on", session: primary, selection: fast },
+    ])(
+      "names the user's failed pick again once it is off the list, with $up",
+      async ({ session, selection }) => {
+        const { accounts, ...snapshot } = offersFast(withThird(fable(true)));
+        const { events } = await run(
+          before(session, selection),
+          retryCommand,
+          {
+            ...snapshot,
+            accounts: accounts.filter(({ instanceId }) => instanceId !== alternate),
+          },
+          failedPick,
+        );
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: selection,
+          requireSharedHistory: true,
+          // The mark of a pick keeps later retries on it.
+          usageBinding: { sourceInstanceId: session, accountPick: "retry" },
+        });
+      },
+    );
+
+    it("leaves a pick the user took off the list alone while its session is up", async () => {
+      const { events } = await run(
+        before(alternate),
+        retryCommand,
+        { ...fable(false), accounts: [{ instanceId: primary }] },
+        failedPick,
+      );
+
+      expect(startOf(events)).not.toHaveProperty("modelSelection");
+    });
+
+    describe("while the chat has background work", () => {
+      const working = (bound: ProviderInstanceId, sent?: ModelSelection) => {
+        const model = before(bound, sent);
+        const [thread] = model.threads;
+        const session = { ...thread!.session!, pendingBackgroundTaskCount: 1 };
+        return { ...model, threads: [{ ...thread!, session }] };
+      };
+
+      it.each([
+        { failed: "the user's pick", sent: moved, attempt: failedPick, saved: moved },
+        { failed: "the user's Fast Mode pick", sent: fast, attempt: failedPick, saved: fast },
+        {
+          failed: "an account that switching chose",
+          sent: { ...original, instanceId: third },
+          attempt: { ...last, instanceId: third, pickedInstanceId: alternate },
+          saved: original,
+        },
+      ])("stays on its own account after $failed failed", async (row) => {
+        const { events, readModel } = await run(
+          working(primary, row.sent),
+          retryCommand,
+          offersFast(withThird(fable(true))),
+          row.attempt,
+        );
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(row.saved);
+        const start = startOf(events);
+        expect(start).toMatchObject({
+          modelSelection: { instanceId: primary },
+          usageBinding: { sourceInstanceId: primary, pickedInstanceId: alternate },
+        });
+        expect(start).not.toHaveProperty("usageBinding.accountPick");
+      });
+
+      it.each([
+        { where: "an account that switching chose", bound: third, attempt: failedPick },
+        { where: "its own account without a known pick", bound: primary, attempt: last },
+      ])("won't stay on $where", async ({ bound, attempt }) => {
+        const result = run(working(bound), retryCommand, withThird(fable(true)), attempt);
+
+        await expect(result).rejects.toThrow("finish any pending work");
+      });
+    });
+
+    it.each([
+      { pick: "a known pick", pickedInstanceId: primary },
+      { pick: "no known pick", pickedInstanceId: null },
+    ])("saves a third account when only that one has proof, with $pick", async (row) => {
+      const { events, readModel } = await run(
+        before(alternate),
+        retryCommand,
+        withThird(fable(false)),
+        { ...last, pickedInstanceId: row.pickedInstanceId },
       );
 
       expect(startOf(events)).toMatchObject({
@@ -1167,6 +1472,26 @@ describe("decider continue at reset", () => {
       );
 
       expect(startOf(events)).toMatchObject({ modelSelection: onOpus });
+    });
+
+    it("needs no proof for an account the user picked, after its start failed", async () => {
+      const model = before(primary);
+      const thread = model.threads[0]!;
+      const agentModels = {
+        primary: { nameIndex: 1, modelSelection: moved, automaticSwitchFrom: primary },
+      };
+      const messages = thread.messages.map((message) => ({ ...message, agentModels }));
+      const { events } = await run(
+        { ...model, threads: [{ ...thread, messages }] },
+        retryCommand,
+        fable(false),
+        { ...last, accountPick: "send", pickedInstanceId: alternate },
+      );
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: moved,
+        usageBinding: { sourceInstanceId: primary, accountPick: "send" },
+      });
     });
 
     it("refuses when the original account is out and the move has no proof", async () => {

@@ -382,7 +382,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     // Explicit switches still need a shared history check when automatic switching is off.
     const pickedRetry =
       (command.type === "thread.turn.retry" && command.retryAccount !== undefined) ||
-      lastAttempt?.accountPick === "retry";
+      lastAttempt?.accountPick === "retry" ||
+      !!lastAttempt?.pickedInstanceId;
     if (
       accounts.length === 0 &&
       backups.length === 0 &&
@@ -412,6 +413,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         json_extract(start.payload_json, '$.modelSelection.instanceId') AS "instanceId",
         json_extract(start.payload_json, '$.usageBinding.sourceInstanceId') AS "sourceInstanceId",
         json_extract(start.payload_json, '$.usageBinding.accountPick') AS "accountPick",
+        json_extract(start.payload_json, '$.usageBinding.pickedInstanceId') AS "pickedInstanceId",
         json_extract(start.payload_json, '$.usageBinding.handoff') AS "handoff",
         EXISTS (
           SELECT 1
@@ -437,6 +439,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               instanceId: row.instanceId,
               sourceInstanceId: row.sourceInstanceId,
               accountPick: row.accountPick,
+              pickedInstanceId: row.pickedInstanceId,
               ran: row.ran === 1,
             }
           : undefined,
