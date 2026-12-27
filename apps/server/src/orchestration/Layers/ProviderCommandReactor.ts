@@ -97,7 +97,11 @@ import { secretRequestNotesFor } from "@threadlines/shared/secretRequestState";
 import { secretRequestNote } from "@threadlines/shared/secretRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { selectUsageAccount, usageExhausted } from "@threadlines/shared/usageAccountSelection";
+import {
+  selectUsageAccount,
+  usageExhausted,
+  usesPaidFastMode,
+} from "@threadlines/shared/usageAccountSelection";
 import { usageBackupReady, usagePool } from "@threadlines/shared/usageBackupSelection";
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
@@ -5370,9 +5374,12 @@ const make = Effect.gen(function* () {
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,
       // A return to a login that is only a backup needs no more proof of its usage than before it left.
-      sourceInstanceId: accounts.some((account) => account.instanceId === selection.instanceId)
-        ? (picked?.instanceId ?? sourceId)
-        : selection.instanceId,
+      // Nor does Fast Mode, which only goes to the account the user picked for it.
+      sourceInstanceId:
+        accounts.some((account) => account.instanceId === selection.instanceId) &&
+        !usesPaidFastMode(target, selection)
+          ? (picked?.instanceId ?? sourceId)
+          : selection.instanceId,
     });
     return checked.kind === "selected" && checked.instanceId === selection.instanceId;
   });
