@@ -596,7 +596,7 @@ function workWaits(
       found.push(wait("background", FAMILY_WAIT_WORDS));
     }
   }
-  if (hasBackgroundWork(session, "any")) found.push(wait("background"));
+  if (hasBackgroundWork(session, "room")) found.push(wait("background"));
   if (hasLiveCommandRun(thread.commandRuns)) found.push(wait("command_run"));
   if ((thread.workflowRuns ?? []).some((run) => run.status === "running")) {
     found.push(wait("workflow_run"));
@@ -789,6 +789,7 @@ const FROZEN_THREAD_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Se
   "thread.activity.append",
   "thread.effective-cwd.set",
   "thread.check-backs.set",
+  "thread.other-agent-tasks.set",
   // What the provider reports of its goal as the move's stop pauses it: the
   // goal bar must say what the provider holds, should the move be dropped.
   "thread.goal.state.set",

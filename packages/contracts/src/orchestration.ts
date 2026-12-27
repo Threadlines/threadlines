@@ -2418,6 +2418,14 @@ export const OrchestrationAwaitedBackgroundTask = Schema.Struct({
 });
 export type OrchestrationAwaitedBackgroundTask = typeof OrchestrationAwaitedBackgroundTask.Type;
 
+/** A background task and the room agent whose runtime it lives in. */
+export const OrchestrationRoomAgentTask = Schema.Struct({
+  ...OrchestrationAwaitedBackgroundTask.fields,
+  /** Null: the thread's own agent. */
+  participantId: Schema.NullOr(ThreadParticipantId),
+});
+export type OrchestrationRoomAgentTask = typeof OrchestrationRoomAgentTask.Type;
+
 /**
  * What a starting session is busy with, when it is more than preparing the
  * turn. `launching`: the agent's own program is starting (a cold start, a
@@ -2512,6 +2520,13 @@ export const OrchestrationSession = Schema.Struct({
   // server. Filled by the same providers, so it can hold fewer tasks than the
   // two counts leave.
   leftRunningTasks: Schema.optional(Schema.Array(OrchestrationAwaitedBackgroundTask)),
+  /**
+   * In a room, what the agents without the session slot left running. It lives
+   * in their own runtimes, so the counts above leave it out and nothing about
+   * this session waits for it. The decider owns it (see
+   * `thread.other-agent-tasks.set`); a writer's copy is ignored.
+   */
+  otherAgentsLeftRunningTasks: Schema.optional(Schema.Array(OrchestrationRoomAgentTask)),
   /**
    * Set while the agent's program starts; see OrchestrationSessionStartup.
    * Only the provider command reactor sets and clears it. A session update
@@ -5420,6 +5435,19 @@ const ThreadGoalClearCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** Provider-internal: what a room agent without the session slot has left
+ *  running, as its runtime reports it; replaces that agent's part of
+ *  OrchestrationSession.otherAgentsLeftRunningTasks. */
+const ThreadOtherAgentTasksSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.other-agent-tasks.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  /** Null: the thread's own agent. Absent: every agent, to clear the list after a restart. */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
+  tasks: Schema.Array(OrchestrationAwaitedBackgroundTask),
+  createdAt: IsoDateTime,
+});
+
 /** Provider-internal: an agent's pending check-backs, as its runtime reports
  *  them; replaces that agent's list. Emitted by runtime ingestion off
  *  `session.check-backs.updated`. */
@@ -7346,6 +7374,7 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadRealtimeStateSetCommand,
   ThreadEffectiveCwdSetCommand,
   ThreadCheckBacksSetCommand,
+  ThreadOtherAgentTasksSetCommand,
   ThreadGoalSetCommand,
   ThreadGoalClearCommand,
   ThreadGoalStateSetCommand,

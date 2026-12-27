@@ -2,9 +2,12 @@ import type {
   AwaitedWorkflowProgress,
   OrchestrationAwaitedBackgroundTask,
   OrchestrationBackgroundTaskKind,
+  OrchestrationRoomAgentTask,
   OrchestrationSession,
   RuntimeTaskId,
+  ThreadParticipantId,
 } from "@threadlines/contracts";
+import { sessionSlotParticipantId } from "@threadlines/shared/threadParticipants";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 
@@ -54,18 +57,69 @@ export function carriedBackgroundTasks(
 }
 
 /**
+ * What the room's other agents have left running once `holderId` holds the
+ * session slot. An agent giving up the slot keeps its runtime, so what it left
+ * running joins the list; the one taking it has its tasks on the session again.
+ */
+export function otherAgentsTasksFor(
+  session: OrchestrationSession | null,
+  holderId: ThreadParticipantId | null,
+): ReadonlyArray<OrchestrationRoomAgentTask> {
+  const previousId = sessionSlotParticipantId(session);
+  const others = (session?.otherAgentsLeftRunningTasks ?? []).filter(
+    (task) => task.participantId !== holderId,
+  );
+  if (session === null || previousId === holderId || session.status === "stopped") {
+    return others;
+  }
+  return [
+    ...others,
+    ...(session.leftRunningTasks ?? []).map((task) => ({ ...task, participantId: previousId })),
+  ];
+}
+
+/** The background tasks of an agent taking the session slot: what it left running before. */
+export function returningAgentTasks(
+  session: OrchestrationSession | null,
+  holderId: ThreadParticipantId | null,
+): SessionBackgroundTasks {
+  const leftRunningTasks = (session?.otherAgentsLeftRunningTasks ?? []).flatMap(
+    ({ participantId, ...task }) => (participantId === holderId ? [task] : []),
+  );
+  return {
+    ...NO_BACKGROUND_TASKS,
+    pendingBackgroundTaskCount: leftRunningTasks.length,
+    leftRunningTasks,
+  };
+}
+
+/** The session with that list on it. Left out when empty, as in every thread that is no room. */
+export function withOtherAgentsTasks(
+  session: OrchestrationSession,
+  tasks: ReadonlyArray<OrchestrationRoomAgentTask>,
+): OrchestrationSession {
+  const { otherAgentsLeftRunningTasks: _replaced, ...rest } = session;
+  return tasks.length === 0 ? rest : { ...rest, otherAgentsLeftRunningTasks: tasks };
+}
+
+/**
  * Whether a session has background work running: `awaited`, the tasks its
  * agent waits on (it wakes when they finish); `any`, every task its runtime
  * holds, a dev server it left running included. Stopping the runtime kills
- * them all.
+ * them all. `room`: those, and what the thread's other agents left running,
+ * for an action that stops every agent in it.
  */
 export function hasBackgroundWork(
   session:
-    | Pick<OrchestrationSession, "pendingBackgroundTaskCount" | "awaitedBackgroundTaskCount">
+    | Pick<
+        OrchestrationSession,
+        "pendingBackgroundTaskCount" | "awaitedBackgroundTaskCount" | "otherAgentsLeftRunningTasks"
+      >
     | null
     | undefined,
-  which: "awaited" | "any",
+  which: "awaited" | "any" | "room",
 ): boolean {
+  if (which === "room" && (session?.otherAgentsLeftRunningTasks ?? []).length > 0) return true;
   const { pendingBackgroundTaskCount, awaitedBackgroundTaskCount } =
     carriedBackgroundTasks(session);
   return which === "awaited"

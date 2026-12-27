@@ -356,6 +356,9 @@ function mapSession(session: OrchestrationSession): ThreadSession {
       ? { awaitedBackgroundTasks: session.awaitedBackgroundTasks }
       : {}),
     ...(session.leftRunningTasks?.length ? { leftRunningTasks: session.leftRunningTasks } : {}),
+    ...(session.otherAgentsLeftRunningTasks?.length
+      ? { otherAgentsLeftRunningTasks: session.otherAgentsLeftRunningTasks }
+      : {}),
     ...(session.startup?.phase === "launching"
       ? { launchingInstanceId: session.startup.providerInstanceId }
       : {}),
@@ -1405,7 +1408,8 @@ function threadSessionsEqual(
     left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
     left.awaitedBackgroundTaskCount === right.awaitedBackgroundTaskCount &&
     sameAwaitedBackgroundTasks(left.awaitedBackgroundTasks, right.awaitedBackgroundTasks) &&
-    sameAwaitedBackgroundTasks(left.leftRunningTasks, right.leftRunningTasks)
+    sameAwaitedBackgroundTasks(left.leftRunningTasks, right.leftRunningTasks) &&
+    sameAwaitedBackgroundTasks(left.otherAgentsLeftRunningTasks, right.otherAgentsLeftRunningTasks)
   );
 }
 

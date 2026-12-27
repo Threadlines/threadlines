@@ -11,6 +11,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   OrchestrationAwaitedBackgroundTask,
+  OrchestrationRoomAgentTask,
   OrchestrationContinueAtReset,
   OrchestrationSessionStartup,
   OrchestrationSessionUsageLimit,
@@ -47,6 +48,7 @@ export const ProjectionThreadSession = Schema.Struct({
   awaitedBackgroundTaskCount: NonNegativeInt,
   awaitedBackgroundTasks: Schema.Array(OrchestrationAwaitedBackgroundTask),
   leftRunningTasks: Schema.Array(OrchestrationAwaitedBackgroundTask),
+  otherAgentsLeftRunningTasks: Schema.Array(OrchestrationRoomAgentTask),
   /**
    * The startup phase; see OrchestrationSession.startup. Absent on write
    * keeps the stored phase.

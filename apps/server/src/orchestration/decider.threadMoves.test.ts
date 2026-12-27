@@ -3311,6 +3311,25 @@ describe("across the link: a child alone, and a thread going home (Part 3f, (h))
         },
       });
       expect(sharedCheckoutWait(backgroundWork)).toHaveLength(1);
+      // Or a command another agent in its room left running.
+      const roomCommand = withParent(model, {
+        session: {
+          threadId: THREAD,
+          status: "ready",
+          providerName: "codex",
+          runtimeMode: "auto",
+          activeTurnId: null,
+          lastError: null,
+          otherAgentsLeftRunningTasks: [
+            {
+              kind: "command",
+              participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+            },
+          ],
+          updatedAt: now,
+        },
+      });
+      expect(sharedCheckoutWait(roomCommand)).toHaveLength(1);
     });
 
     it("sharing a folder, a child moving alone doesn't wait for the parent's message its own move holds", async () => {

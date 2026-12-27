@@ -509,7 +509,7 @@ A setting opens its page with the row lit. A typed folder path offers Add projec
     id: "terminals",
     title: "Terminals",
     keywords: ["terminal", "shell", "split", "dev server", "tabs", "command line", "console"],
-    body: `Each thread has a terminal drawer under the chat (Cmd+J, Ctrl+J on Windows and Linux): its tabs start in the thread's folder and belong to that thread. In the sidebar, a terminal icon on the thread's row pulses while a command runs in one of them. The icon stays still when the thread's agent left a command running, like a dev server; hovering the row names it.
+    body: `Each thread has a terminal drawer under the chat (Cmd+J, Ctrl+J on Windows and Linux): its tabs start in the thread's folder and belong to that thread. In the sidebar, a terminal icon on the thread's row pulses while a command runs in one of them. The icon stays still when an agent in the thread left a command running, like a dev server; hovering the row names it.
 
 {place:terminals} (the rail button, or Cmd+Shift+J) holds terminals tied to no chat, for running a web server and an API side by side. "New tabs in" at the top picks the project the next tab or split starts in; each tab names its folder, and picking another project leaves open tabs where they are. Nothing there starts an agent or a chat.
 

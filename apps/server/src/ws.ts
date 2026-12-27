@@ -138,6 +138,7 @@ import {
   isShellStreamRelevantEvent,
 } from "./orchestration/shellStreamCoalescing.ts";
 import { threadsArchivedWith } from "./orchestration/archivedWithParent.ts";
+import { hasBackgroundWork } from "./orchestration/sessionBackgroundTasks.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationDispatchResult,
@@ -2671,8 +2672,11 @@ const makeCoreRpcLayer = (
                 Effect.map(
                   Option.match({
                     onNone: () => false,
-                    onSome: (thread) =>
-                      thread.session !== null && thread.session.status !== "stopped",
+                    // In a room, the agent that had the last turn can have stopped
+                    // while a command another one left keeps that one's runtime up.
+                    onSome: ({ session }) =>
+                      session !== null &&
+                      (session.status !== "stopped" || hasBackgroundWork(session, "room")),
                   }),
                 ),
                 Effect.catch(() => Effect.succeed(false)),

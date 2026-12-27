@@ -2061,7 +2061,8 @@ export function stillGoingInputOfSummary(
       thread.hasActionableProposedPlan,
     backgroundWork:
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
-      (session?.awaitedBackgroundTaskCount ?? 0) > 0,
+      (session?.awaitedBackgroundTaskCount ?? 0) > 0 ||
+      (session?.otherAgentsLeftRunningTasks ?? []).length > 0,
     openRequestCount: (thread.awaitedChildThreadCount ?? 0) + (thread.pendingChildApproval ? 1 : 0),
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),

@@ -274,6 +274,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           awaited_background_task_count,
           awaited_background_tasks,
           left_running_tasks,
+          other_agents_left_running_tasks,
           last_error,
           updated_at
         )
@@ -289,6 +290,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           1,
           '[{"kind":"agent","description":"Review the diff"}]',
           '[{"kind":"command","description":"Start the dev server"}]',
+          '[{"kind":"command","description":"Serve the docs","participantId":null}]',
           NULL,
           '2026-02-24T00:00:07.000Z'
         )
@@ -491,6 +493,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             awaitedBackgroundTaskCount: 1,
             awaitedBackgroundTasks: [{ kind: "agent", description: "Review the diff" }],
             leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
+            otherAgentsLeftRunningTasks: [
+              { kind: "command", description: "Serve the docs", participantId: null },
+            ],
             lastError: null,
             updatedAt: "2026-02-24T00:00:07.000Z",
           },
@@ -577,6 +582,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             awaitedBackgroundTaskCount: 1,
             awaitedBackgroundTasks: [{ kind: "agent", description: "Review the diff" }],
             leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
+            otherAgentsLeftRunningTasks: [
+              { kind: "command", description: "Serve the docs", participantId: null },
+            ],
             lastError: null,
             updatedAt: "2026-02-24T00:00:07.000Z",
           },

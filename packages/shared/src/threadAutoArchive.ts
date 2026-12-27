@@ -65,6 +65,8 @@ export interface AutoArchiveThreadFields {
         readonly orchestrationStatus?: string | undefined;
         readonly activeTurnId?: unknown;
         readonly pendingBackgroundTaskCount?: number | undefined;
+        /** What a room's other agents left running, which archiving stops too. */
+        readonly otherAgentsLeftRunningTasks?: ReadonlyArray<unknown> | undefined;
       })
     | null;
 }
@@ -190,6 +192,7 @@ export function isAutoArchiveProtectedThread(
     session.orchestrationStatus === "running" ||
     session.activeTurnId != null ||
     (session.pendingBackgroundTaskCount ?? 0) > 0 ||
+    (session.otherAgentsLeftRunningTasks ?? []).length > 0 ||
     // It may still switch accounts or resume after a reset.
     waitsForUsage(session)
   );

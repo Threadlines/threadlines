@@ -21,6 +21,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
@@ -1100,6 +1101,12 @@ describe("decider child threads", () => {
         pendingBackgroundTaskCount: 1,
         awaitedBackgroundTaskCount: 1,
         awaitedBackgroundTasks: [{ kind: "command", description: "pnpm test" }],
+        otherAgentsLeftRunningTasks: [
+          {
+            kind: "command",
+            participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+          },
+        ],
       }),
     });
     const archived = await run(readModel([waiting, settled, live]), {
@@ -1117,13 +1124,16 @@ describe("decider child threads", () => {
       threadId: PARENT,
     });
     expect(threadIn(unarchived.model, settled.id).archivedAt).toBeNull();
-    // The archive stopped the command it waited on.
-    expect(threadIn(unarchived.model, PARENT).session).toMatchObject({
+    // The archive stopped the command it waited on, and what another agent in
+    // the room had left running.
+    const restored = threadIn(unarchived.model, PARENT).session;
+    expect(restored).toMatchObject({
       status: "ready",
       pendingBackgroundTaskCount: 0,
       awaitedBackgroundTaskCount: 0,
       awaitedBackgroundTasks: [],
     });
+    expect(restored?.otherAgentsLeftRunningTasks).toBeUndefined();
   });
 
   it("archiving a parent separates a child with a dev server or a terminal command still running", async () => {
@@ -1162,14 +1172,28 @@ describe("decider child threads", () => {
         awaitedBackgroundTaskCount: 0,
       }),
     });
+    // One another agent in its room left on, while the last to work had nothing.
+    const roomServer = child("room-server", {
+      session: session(ThreadId.make("room-server"), {
+        status: "ready",
+        activeTurnId: null,
+        otherAgentsLeftRunningTasks: [
+          {
+            kind: "command",
+            participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+          },
+        ],
+      }),
+    });
     const inTerminal = child("in-terminal", { commandRuns: [commandRun("running")] });
     const ranEarlier = child("ran-earlier", { commandRuns: [commandRun("finished")] });
-    const archived = await run(readModel([thread(PARENT), devServer, inTerminal, ranEarlier]), {
+    const model = readModel([thread(PARENT), devServer, roomServer, inTerminal, ranEarlier]);
+    const archived = await run(model, {
       type: "thread.archive",
       commandId: CommandId.make("archive"),
       threadId: PARENT,
     });
-    for (const live of [devServer, inTerminal]) {
+    for (const live of [devServer, roomServer, inTerminal]) {
       expect(threadIn(archived.model, live.id).archivedAt).toBeNull();
       expect(threadIn(archived.model, live.id).attachedToParent).toBe(false);
     }

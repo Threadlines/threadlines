@@ -1087,6 +1087,7 @@ export function stillGoingInputOfShell(
           readonly status: string;
           readonly pendingBackgroundTaskCount?: number | undefined;
           readonly awaitedBackgroundTaskCount?: number | undefined;
+          readonly otherAgentsLeftRunningTasks?: ReadonlyArray<unknown> | undefined;
         })
       | null;
     readonly latestTurn: { readonly state: string } | null;
@@ -1111,7 +1112,8 @@ export function stillGoingInputOfShell(
       shell.hasPendingApprovals || shell.hasPendingUserInput || shell.hasActionableProposedPlan,
     backgroundWork:
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
-      (session?.awaitedBackgroundTaskCount ?? 0) > 0,
+      (session?.awaitedBackgroundTaskCount ?? 0) > 0 ||
+      (session?.otherAgentsLeftRunningTasks ?? []).length > 0,
     openRequestCount: (shell.awaitedChildThreadCount ?? 0) + (shell.pendingChildApproval ? 1 : 0),
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(shell),

@@ -132,6 +132,7 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.move.progress",
   "thread.effective-cwd.set",
   "thread.check-backs.set",
+  "thread.other-agent-tasks.set",
   "thread.check-back.cancel",
   "thread.pull-request-automation.set",
   "thread.pull-request.link",

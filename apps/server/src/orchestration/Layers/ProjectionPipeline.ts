@@ -2481,6 +2481,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           : {}),
         activeTurnId: event.payload.session.activeTurnId,
         ...carriedBackgroundTasks(event.payload.session),
+        otherAgentsLeftRunningTasks: event.payload.session.otherAgentsLeftRunningTasks ?? [],
         // Absent keeps the stored startup phase; see OrchestrationSession.
         ...(event.payload.session.startup !== undefined
           ? { startup: event.payload.session.startup }

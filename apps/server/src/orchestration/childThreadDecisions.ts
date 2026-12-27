@@ -1825,7 +1825,7 @@ export function childHasLiveWork(
     thread.latestTurn?.state === "running" ||
     session?.status === "running" ||
     session?.status === "starting" ||
-    hasBackgroundWork(session, running ? "any" : "awaited") ||
+    hasBackgroundWork(session, running ? "room" : "awaited") ||
     (running && hasLiveCommandRun(thread.commandRuns)) ||
     (thread.queuedFollowUps ?? []).length > 0 ||
     hasLiveSideTurn(thread) ||
@@ -1861,7 +1861,7 @@ export function threadIsStillGoing(thread: OrchestrationThread): boolean {
       hasPendingSettingsChange(thread.settingsRequests ?? []) ||
       hasPendingSecretRequest(thread.secretRequests ?? []) ||
       awaitingInvite(thread.agentRequests) !== undefined,
-    backgroundWork: hasBackgroundWork(session, "any"),
+    backgroundWork: hasBackgroundWork(session, "room"),
     openRequestCount: thread.childRequests.open.length,
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),

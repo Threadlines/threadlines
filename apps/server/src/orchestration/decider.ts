@@ -11,6 +11,7 @@ import {
   type OrchestrationMessage,
   type OrchestrationReadModel,
   type OrchestrationQueuedFollowUp,
+  type OrchestrationRoomAgentTask,
   type OrchestrationSession,
   type OrchestrationSessionUsageLimit,
   type OrchestrationThread,
@@ -234,6 +235,10 @@ import {
 } from "./threadMoveDecisions.ts";
 import {
   carriedBackgroundTasks,
+  otherAgentsTasksFor,
+  returningAgentTasks,
+  sameAwaitedBackgroundTasks,
+  withOtherAgentsTasks,
   hasBackgroundWork,
   NO_BACKGROUND_TASKS,
 } from "./sessionBackgroundTasks.ts";
@@ -2936,14 +2941,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         // Archiving stops its agent, and the background work with it: restored,
         // it must not read as waiting for work that is gone. First, as it writes
         // the whole session: what the events below end in it stays ended.
-        ...(thread.session !== null && hasBackgroundWork(thread.session, "any")
+        ...(thread.session !== null && hasBackgroundWork(thread.session, "room")
           ? [
               {
                 ...baseFor(thread.id),
                 type: "thread.session-set" as const,
                 payload: {
                   threadId: thread.id,
-                  session: { ...thread.session, ...NO_BACKGROUND_TASKS, updatedAt: occurredAt },
+                  session: withOtherAgentsTasks(
+                    { ...thread.session, ...NO_BACKGROUND_TASKS, updatedAt: occurredAt },
+                    [],
+                  ),
                 },
               },
             ]
@@ -5320,7 +5328,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     // Same reasoning: the live runtime still owns its background
                     // tasks. Dropping the count here would tell the reactor the
                     // session is free to be cycled into another checkout.
-                    ...carriedBackgroundTasks(priorSession),
+                    ...(handsOverSlot
+                      ? returningAgentTasks(slotSession, participantId)
+                      : carriedBackgroundTasks(priorSession)),
+                    otherAgentsLeftRunningTasks: otherAgentsTasksFor(slotSession, participantId),
                     activeTurnId: null,
                     lastError: priorSession?.lastError ?? null,
                     updatedAt: command.createdAt,
@@ -5903,6 +5914,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               runtimeMode: targetThread.runtimeMode,
               checkoutCwd: session.checkoutCwd ?? null,
               ...carriedBackgroundTasks(session),
+              otherAgentsLeftRunningTasks: otherAgentsTasksFor(session, retryParticipantId),
               activeTurnId: null,
               lastError: session.lastError,
               updatedAt: command.createdAt,
@@ -7565,10 +7577,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...answeredRequests,
         ...acceptedEvents,
       ];
-      const nextSession: OrchestrationSession =
+      const nextSession = withOtherAgentsTasks(
         command.keepBackgroundTasks === true
           ? { ...command.session, ...carriedBackgroundTasks(thread.session) }
-          : command.session;
+          : command.session,
+        otherAgentsTasksFor(
+          thread.session,
+          command.session.participantId === undefined
+            ? sessionSlotParticipantId(thread.session)
+            : command.session.participantId,
+        ),
+      );
       const switchable =
         command.usageLimit !== undefined &&
         (yield* nextUsageAccount(thread, { ...command.session, ...NO_BACKGROUND_TASKS })) !== null;
@@ -8537,6 +8556,51 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             participantId: command.participantId,
           })),
           updatedAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.other-agent-tasks.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const session = thread.session;
+      const agentId = command.participantId;
+      if (session === null || agentId === sessionSlotParticipantId(session)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The session slot holder's tasks are recorded with its session.",
+        });
+      }
+      const current = session.otherAgentsLeftRunningTasks ?? [];
+      const isTheirs = (task: OrchestrationRoomAgentTask) =>
+        agentId === undefined || task.participantId === agentId;
+      if (sameAwaitedBackgroundTasks(current.filter(isTheirs), command.tasks)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Those tasks are already recorded.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+          metadata: {},
+        }),
+        type: "thread.session-set",
+        payload: {
+          threadId: command.threadId,
+          // Not this session's own news, so its time stays.
+          session: withOtherAgentsTasks(session, [
+            ...current.filter((task) => !isTheirs(task)),
+            ...(agentId === undefined
+              ? []
+              : command.tasks.map((task) => ({ ...task, participantId: agentId }))),
+          ]),
         },
       };
     }

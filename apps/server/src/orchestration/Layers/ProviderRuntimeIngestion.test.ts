@@ -1494,6 +1494,151 @@ describe("ProviderRuntimeIngestion", () => {
     });
   });
 
+  it("keeps what a room agent left running through another agent's turn, until it ends", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const base = { provider: ProviderDriverKind.make("codex"), threadId, createdAt: now } as const;
+    const session = async () => {
+      await harness.drain();
+      return (await harness.readModel()).threads.find((entry) => entry.id === threadId)?.session;
+    };
+    const ownSnapshot = (id: string, taskIds: ReadonlyArray<string>) =>
+      harness.emit({
+        ...base,
+        type: "task.snapshot.updated",
+        eventId: asEventId(id),
+        payload: {
+          tasks: taskIds.map((taskId) => ({ taskId, kind: "command" as const, awaited: false })),
+        },
+      });
+    const send = (id: string, participantId: ThreadParticipantId | null) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cmd-${id}`),
+          threadId,
+          message: { messageId: asMessageId(id), role: "user", text: "Go on", attachments: [] },
+          participantId,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: now,
+        }),
+      );
+    const endTurn = (id: string, participantId: ThreadParticipantId | null) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-${id}`),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            participantId,
+            activeTurnId: null,
+            updatedAt: now,
+            lastError: null,
+          },
+          createdAt: now,
+        }),
+      );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-room-add-astra"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      }),
+    );
+    ownSnapshot("evt-server-started", ["server"]);
+    await harness.drain();
+
+    // Astra takes the thread, and its own runtime starts with no tasks.
+    await send("to-astra", astraId);
+    harness.emit({
+      ...base,
+      type: "session.started",
+      eventId: asEventId("evt-astra-started"),
+      participantId: astraId,
+      payload: {},
+    });
+    expect(await session()).toMatchObject({
+      participantId: astraId,
+      pendingBackgroundTaskCount: 0,
+      otherAgentsLeftRunningTasks: [{ kind: "command", taskId: "server", participantId: null }],
+    });
+
+    ownSnapshot("evt-second-server", ["server", "docs"]);
+    expect((await session())?.otherAgentsLeftRunningTasks).toHaveLength(2);
+
+    // Back with its agent, the commands are its session's own again.
+    await endTurn("astra-done", astraId);
+    await send("back-to-own", null);
+    const returned = await session();
+    expect(returned).toMatchObject({
+      pendingBackgroundTaskCount: 2,
+      awaitedBackgroundTaskCount: 0,
+      leftRunningTasks: [{ taskId: "server" }, { taskId: "docs" }],
+    });
+    expect(returned?.participantId ?? null).toBeNull();
+    expect(returned?.otherAgentsLeftRunningTasks).toBeUndefined();
+
+    // Its runtime ends while Astra has the thread, and the commands with it.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-own-done"),
+        threadId,
+        keepBackgroundTasks: true,
+        session: { ...returned!, status: "ready", activeTurnId: null },
+        createdAt: now,
+      }),
+    );
+    await send("to-astra-again", astraId);
+    expect((await session())?.otherAgentsLeftRunningTasks).toHaveLength(2);
+    harness.emit({
+      ...base,
+      type: "session.exited",
+      eventId: asEventId("evt-own-exited"),
+      payload: { exitKind: "graceful" },
+    });
+    expect((await session())?.otherAgentsLeftRunningTasks).toBeUndefined();
+
+    // The same, with Astra taking the thread while the exit is being recorded.
+    await endTurn("astra-done-again", astraId);
+    await send("back-to-own-again", null);
+    await endTurn("own-done-again", null);
+    ownSnapshot("evt-server-restarted", ["server"]);
+    expect((await session())?.leftRunningTasks).toHaveLength(1);
+    const dispatch = harness.engine.dispatch;
+    const racing = vi.spyOn(harness.engine, "dispatch").mockImplementation((command) => {
+      if (command.type !== "thread.session.set" || command.session.status !== "stopped") {
+        return dispatch(command);
+      }
+      racing.mockRestore();
+      return Effect.promise(() => send("to-astra-racing", astraId)).pipe(
+        Effect.andThen(dispatch(command)),
+      );
+    });
+    harness.emit({
+      ...base,
+      type: "session.exited",
+      eventId: asEventId("evt-own-exited-racing"),
+      payload: { exitKind: "graceful" },
+    });
+    const taken = await session();
+    expect(taken?.participantId).toBe(astraId);
+    expect(taken?.otherAgentsLeftRunningTasks).toBeUndefined();
+  });
+
   it("keeps a receipt for the user's command, and none for the agent's steps", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

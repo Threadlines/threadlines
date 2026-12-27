@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
   OrchestrationAwaitedBackgroundTask,
+  OrchestrationRoomAgentTask,
   OrchestrationContinueAtReset,
   OrchestrationSessionStartup,
   OrchestrationSessionUsageLimit,
@@ -31,6 +32,7 @@ const ProjectionThreadSessionDbRow = ProjectionThreadSession.mapFields(
   Struct.assign({
     awaitedBackgroundTasks: Schema.fromJsonString(Schema.Array(OrchestrationAwaitedBackgroundTask)),
     leftRunningTasks: Schema.fromJsonString(Schema.Array(OrchestrationAwaitedBackgroundTask)),
+    otherAgentsLeftRunningTasks: Schema.fromJsonString(Schema.Array(OrchestrationRoomAgentTask)),
     startup: Schema.optional(Schema.NullOr(Schema.fromJsonString(OrchestrationSessionStartup))),
     lastErrorUsageLimit: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(OrchestrationSessionUsageLimit)),
@@ -73,6 +75,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           awaited_background_task_count,
           awaited_background_tasks,
           left_running_tasks,
+          other_agents_left_running_tasks,
           startup,
           last_error,
           last_error_at,
@@ -104,6 +107,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           ${row.awaitedBackgroundTaskCount},
           ${JSON.stringify(row.awaitedBackgroundTasks)},
           ${JSON.stringify(row.leftRunningTasks)},
+          ${JSON.stringify(row.otherAgentsLeftRunningTasks)},
           CASE
             WHEN ${row.startup === undefined ? 1 : 0} = 1 THEN (
               SELECT startup
@@ -135,6 +139,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           awaited_background_task_count = excluded.awaited_background_task_count,
           awaited_background_tasks = excluded.awaited_background_tasks,
           left_running_tasks = excluded.left_running_tasks,
+          other_agents_left_running_tasks = excluded.other_agents_left_running_tasks,
           startup = excluded.startup,
           last_error = excluded.last_error,
           last_error_at = excluded.last_error_at,
@@ -166,6 +171,7 @@ const makeProjectionThreadSessionRepository = Effect.gen(function* () {
           awaited_background_task_count AS "awaitedBackgroundTaskCount",
           awaited_background_tasks AS "awaitedBackgroundTasks",
           left_running_tasks AS "leftRunningTasks",
+          other_agents_left_running_tasks AS "otherAgentsLeftRunningTasks",
           startup,
           last_error AS "lastError",
           last_error_at AS "lastErrorAt",
