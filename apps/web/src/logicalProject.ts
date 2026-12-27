@@ -1,5 +1,9 @@
 import { scopedProjectKey, scopeProjectRef } from "@threadlines/client-runtime";
-import { GENERAL_CHATS_PROJECT_ID, type ScopedProjectRef } from "@threadlines/contracts";
+import {
+  GENERAL_CHATS_PROJECT_ID,
+  type EnvironmentId,
+  type ScopedProjectRef,
+} from "@threadlines/contracts";
 import {
   DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE,
   type SidebarProjectGroupingMode,
@@ -168,7 +172,46 @@ export function deriveLogicalProjectKeyFromRef(
   return project ? deriveLogicalProjectKey(project, options) : scopedProjectKey(projectRef);
 }
 
-export function deriveProjectGroupLabel(input: {
+/** Names a project row after this computer's copy, or else the copy added first. */
+export function deriveProjectRowName(input: {
+  members: ReadonlyArray<
+    Pick<Project, "createdAt" | "cwd" | "environmentId" | "name" | "repositoryIdentity">
+  >;
+  primaryEnvironmentId: EnvironmentId | null;
+}): string {
+  // The list's own order won't do: it follows which computer connected first.
+  const oldestFirst = input.members.toSorted((left, right) =>
+    (left.createdAt ?? "").localeCompare(right.createdAt ?? ""),
+  );
+  const namesake =
+    oldestFirst.find((member) => member.environmentId === input.primaryEnvironmentId) ??
+    oldestFirst[0]!;
+
+  // One folder's name would hide the others in its row.
+  return mixesRepositoryFolders(input.members)
+    ? deriveRepositoryLabel({ representative: namesake, members: input.members })
+    : namesake.name;
+}
+
+/** Whether a row holds different folders of its repository, not just copies of one. */
+function mixesRepositoryFolders(
+  members: ReadonlyArray<Pick<Project, "cwd" | "environmentId" | "repositoryIdentity">>,
+): boolean {
+  const folders = members.map((member) => {
+    const folder = deriveRepositoryRelativeProjectPath(member);
+    // Windows paths arrive in lower case, others as they are on disk.
+    if (folder !== null) return folder.toLowerCase();
+    // A folder opened through a link can't be placed. It counts as the root
+    // only when its computer has nothing else in the row.
+    const hasNeighbor = members.some(
+      (other) => other !== member && other.environmentId === member.environmentId,
+    );
+    return hasNeighbor ? member.cwd : "";
+  });
+  return new Set(folders).size > 1;
+}
+
+function deriveRepositoryLabel(input: {
   representative: Pick<Project, "name" | "repositoryIdentity">;
   members: ReadonlyArray<Pick<Project, "name" | "repositoryIdentity">>;
 }): string {

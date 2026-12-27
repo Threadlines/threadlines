@@ -3,7 +3,7 @@ import type { EnvironmentId, ScopedProjectRef } from "@threadlines/contracts";
 import {
   deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKey,
-  deriveProjectGroupLabel,
+  deriveProjectRowName,
   type ProjectGroupingSettings,
 } from "./logicalProject";
 import type { Project } from "./types";
@@ -131,13 +131,10 @@ export function buildSidebarProjectSnapshots(input: {
     result.push({
       ...representative,
       projectKey: logicalKey,
-      displayName:
-        members.length > 1
-          ? deriveProjectGroupLabel({
-              representative,
-              members,
-            })
-          : representative.name,
+      displayName: deriveProjectRowName({
+        members,
+        primaryEnvironmentId: input.primaryEnvironmentId,
+      }),
       groupedProjectCount: members.length,
       environmentPresence:
         hasLocal && hasRemote ? "mixed" : hasRemote ? "remote-only" : "local-only",
@@ -147,5 +144,28 @@ export function buildSidebarProjectSnapshots(input: {
     });
   }
 
-  return result;
+  return addRepositoryToSharedNames(result);
+}
+
+/** Tells projects of different repositories apart when they have the same name. */
+function addRepositoryToSharedNames(
+  rows: ReadonlyArray<SidebarProjectSnapshot>,
+): SidebarProjectSnapshot[] {
+  const nameKeyOf = (row: SidebarProjectSnapshot) => row.displayName.toLowerCase();
+  // General Chats run in a scratch folder, which a repository of the home
+  // folder can happen to hold.
+  const repositoryOf = (row: SidebarProjectSnapshot) =>
+    row.kind === "general-chat" ? undefined : row.repositoryIdentity?.displayName;
+  const repositoriesByName = new Map<string, Set<string | undefined>>();
+  for (const row of rows) {
+    const repositories = repositoriesByName.get(nameKeyOf(row)) ?? new Set<string | undefined>();
+    repositoriesByName.set(nameKeyOf(row), repositories.add(repositoryOf(row)));
+  }
+
+  return rows.map((row) => {
+    const repository = repositoryOf(row);
+    return repository && repositoriesByName.get(nameKeyOf(row))!.size > 1
+      ? { ...row, displayName: `${row.displayName} (${repository})` }
+      : row;
+  });
 }
