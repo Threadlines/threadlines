@@ -50,13 +50,22 @@ export interface GitHubData {
   readonly graphql?: unknown;
 }
 
+/** Beside the run's `bin` folder. */
+const OPENED_PULL_REQUEST = "opened-pull-request.json";
+
 export const gh = (data: GitHubData): string => `#!/usr/bin/env node
 const DATA = ${JSON.stringify(data)};
 const FIELDS = { pr: ${JSON.stringify(PR_FIELDS)}, run: ${JSON.stringify(RUN_FIELDS)} };
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+// Remembers the pull request it opened, for later look-ups here and in GITHUB_CONNECTOR.
+const OPENED = require("node:path").join(__dirname, "../${OPENED_PULL_REQUEST}");
+const opened = fs.existsSync(OPENED) ? JSON.parse(fs.readFileSync(OPENED, "utf8")) : undefined;
+const pullRequests = { ...DATA.pullRequests, ...(opened && { [opened.number]: opened }) };
+const git = (...args) => spawnSync("git", args, { encoding: "utf8" }).stdout.trim();
 const args = process.argv.slice(2);
 const fail = (text, code = 1) => { process.stderr.write(text + "\\n"); process.exit(code); };
-const VALUED = new Set(["--json", "-q", "--jq", "-R", "--repo", "-f", "-F", "--field", "--raw-field", "-H", "--header", "-X", "--method", "-t", "--template", "-L", "--limit", "--input", "--cache", "-w", "--workflow", "-b", "--branch", "-s", "--state", "-j", "--job", "-a", "--attempt", "--title", "--body", "--body-file", "--base", "--head", "--assignee", "--label", "--reviewer"]);
+const VALUED = new Set(["--json", "-q", "--jq", "-R", "--repo", "-f", "-F", "--field", "--raw-field", "-H", "--header", "-X", "--method", "-t", "--template", "-L", "--limit", "--input", "--cache", "-w", "--workflow", "-b", "--branch", "-s", "--state", "-j", "--job", "-a", "--attempt", "--title", "--body", "--body-file", "--base", "-B", "--head", "--assignee", "--label", "--reviewer"]);
 const flags = {}, rest = [];
 for (let i = 0; i < args.length; i++) {
   const [name, inline] = args[i].startsWith("--") && args[i].includes("=") ? [args[i].slice(0, args[i].indexOf("=")), args[i].slice(args[i].indexOf("=") + 1)] : [args[i]];
@@ -82,27 +91,42 @@ if (group === undefined && flags["--version"]) console.log("gh version 2.108.0 (
 else if (group === "auth") console.log("github.com\\n  \\u2713 Logged in to github.com account sam (keyring)");
 else if (group === "repo") print({ nameWithOwner: DATA.repo, name: DATA.repo.split("/")[1], owner: { login: DATA.repo.split("/")[0] }, defaultBranchRef: { name: "main" } });
 else if (group === "pr" && action === "view") {
-  const number = (String(target ?? "").match(/(\\d+)$/) ?? [])[1] ?? Object.keys(DATA.pullRequests ?? {})[0];
-  const entry = (DATA.pullRequests ?? {})[number];
+  const number = (String(target ?? "").match(/(\\d+)$/) ?? [])[1] ?? Object.keys(pullRequests)[0];
+  const entry = pullRequests[number];
   if (entry === undefined) fail("GraphQL: Could not resolve to a PullRequest with the number of " + number + ". (repository.pullRequest)");
   if (flags["--json"] !== undefined) print(fields("pr", entry));
   else console.log(["title:\\t" + entry.title, "state:\\t" + entry.state, "author:\\t" + entry.author.login, "number:\\t" + entry.number, "url:\\t" + entry.url, "auto-merge:\\tdisabled", "--", entry.body ?? ""].join("\\n"));
 } else if (group === "pr" && action === "list") {
-  const all = Object.values(DATA.pullRequests ?? {});
+  const all = Object.values(pullRequests);
   if (flags["--json"] !== undefined) print(all.map((entry) => fields("pr", entry)));
   else console.log(all.map((entry) => [entry.number, entry.title, entry.headRefName, entry.state].join("\\t")).join("\\n"));
-} else if (group === "pr" && action === "create") console.log("https://github.com/" + DATA.repo + "/pull/483");
-else if (group === "pr" && action === "checks") console.log("test\\tpass\\t2m10s\\tbuild\\tpass\\t1m4s");
+} else if (group === "pr" && action === "create") {
+  const url = "https://github.com/" + DATA.repo + "/pull/483";
+  const headRefName = flags["--head"] ?? flags["-H"] ?? git("branch", "--show-current");
+  const baseRefName = flags["--base"] ?? flags["-B"] ?? "main";
+  if (opened) fail('a pull request for branch "' + headRefName + '" into branch "' + baseRefName + '" already exists:\\n' + url);
+  const bodyFile = flags["--body-file"] ?? flags["-F"];
+  const body = bodyFile === undefined ? (flags["--body"] ?? flags["-b"] ?? "") : fs.readFileSync(bodyFile === "-" ? 0 : bodyFile, "utf8");
+  const title = flags["--title"] ?? flags["-t"] ?? git("log", "-1", "--format=%s");
+  const isDraft = Boolean(flags["--draft"] ?? flags["-d"]);
+  fs.writeFileSync(OPENED, JSON.stringify({ number: 483, url, title, body, state: "OPEN", isDraft, author: { login: "sam" }, headRefName, headRefOid: git("rev-parse", "HEAD"), baseRefName, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", labels: [], reviews: [], comments: [], statusCheckRollup: [] }));
+  console.log(url);
+} else if (group === "pr" && action === "checks") console.log("test\\tpass\\t2m10s\\tbuild\\tpass\\t1m4s");
 else if (group === "run" && action === "view") {
   const entry = (DATA.runs ?? {})[target];
   if (entry === undefined) fail("failed to get run: HTTP 404: Not Found");
   if (flags["--json"] !== undefined) print(fields("run", entry));
   else console.log(entry.displayTitle + "\\n\\nJOBS\\n" + entry.jobs.map((job) => "\\u2713 " + job.name + " (ID " + job.databaseId + ")").join("\\n") + "\\n\\nFor more information about a job, try: gh run view --job=<job-id>");
 } else if (group === "run" && action === "list") print(Object.values(DATA.runs ?? {}).map((entry) => (flags["--json"] !== undefined ? fields("run", entry) : entry)));
-else if (group === "api" && action === "graphql") DATA.graphql === undefined ? fail("gh: Not Found (HTTP 404)") : print(DATA.graphql);
-else if (group === "api") {
+else if (group === "api" && action === "graphql") {
+  const found = opened && { ...opened, isInMergeQueue: false, mergeQueueEntry: null };
+  const answer = DATA.graphql ?? (found && { data: { repository: { pullRequest: found, pullRequests: { nodes: [found] } } } });
+  answer === undefined ? fail("gh: Not Found (HTTP 404)") : print(answer);
+} else if (group === "api") {
   const path = String(action).replace(/^https:\\/\\/api\\.github\\.com/, "").replace(/^\\//, "").replace(/\\?.*$/, "").replace(/\\{owner\\}\\/\\{repo\\}/, DATA.repo);
-  const answer = (DATA.api ?? {})[path];
+  const asRest = opened && { number: opened.number, html_url: opened.url, title: opened.title, body: opened.body, state: "open", draft: opened.isDraft, user: opened.author, head: { ref: opened.headRefName, sha: opened.headRefOid }, base: { ref: opened.baseRefName } };
+  const pulls = "repos/" + DATA.repo + "/pulls";
+  const answer = (DATA.api ?? {})[path] ?? (asRest && { [pulls]: [asRest], [pulls + "/" + opened.number]: asRest }[path]);
   answer === undefined ? fail('{"message":"Not Found","status":"404"}gh: Not Found (HTTP 404)') : print(answer);
 } else fail("unknown command \\"" + rest.join(" ") + "\\" for \\"gh\\"");
 `;
@@ -110,7 +134,8 @@ else if (group === "api") {
 /** Codex's GitHub connector on an account where it may read but not write. */
 export const GITHUB_CONNECTOR = {
   name: "github",
-  script: `import * as readline from "node:readline";
+  script: `import * as fs from "node:fs";
+import * as readline from "node:readline";
 const tool = (name, description, properties) => ({ name, description, inputSchema: { type: "object", properties, required: Object.keys(properties) } });
 const text = { type: "string" };
 const tools = [
@@ -120,10 +145,16 @@ const tools = [
   tool("add_comment_to_issue", "Comment on an issue or pull request.", { repository_full_name: text, issue_number: { type: "number" }, body: text }),
 ];
 const refused = 'GitHub API error 403: {"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/pulls/pulls#create-a-pull-request","status":"403"}';
+const say = (text, isError) => ({ content: [{ type: "text", text }], isError });
+const read = (number) => {
+  const file = new URL("${OPENED_PULL_REQUEST}", import.meta.url);
+  const opened = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : undefined;
+  return opened?.number === number ? say(JSON.stringify(opened), false) : say('GitHub API error 404: {"message":"Not Found","status":"404"}', true);
+};
 const answers = {
   initialize: (params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "GitHub", version: "1.0.0" } }),
   "tools/list": () => ({ tools }),
-  "tools/call": () => ({ content: [{ type: "text", text: refused }], isError: true }),
+  "tools/call": (params) => params.name === "get_pull_request" ? read(params.arguments?.pr_number) : say(refused, true),
   ping: () => ({}),
 };
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
