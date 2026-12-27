@@ -19,6 +19,8 @@ import { ChildProcessSpawner } from "effect/process";
 
 /** A launch this slow is logged. */
 const SLOW_LAUNCH_MS = 1_000;
+/** Far longer than the slowest launch seen, 8 seconds. */
+const SILENCE_MS = 30_000;
 /** How long an ended command may take to be reported as exited. */
 const EXIT_REPORT_MS = 5_000;
 
@@ -42,9 +44,11 @@ interface KillWorker {
   postMessage(batch: { readonly id: number; readonly pids: ReadonlyArray<number> }): void;
   ref(): void;
   unref(): void;
+  terminate(): unknown;
 }
 
 type WorkerReply =
+  | { readonly type: "ready" }
   | { readonly type: "launched"; readonly id: number; readonly launchMs: number }
   /** `left`: the processes it was asked to end that still run. */
   | { readonly type: "done"; readonly id: number; readonly left: ReadonlyArray<number> };
@@ -83,6 +87,7 @@ parentPort.on("message", ({ id, pids }) => {
   );
   parentPort.postMessage({ type: "launched", id, launchMs: performance.now() - startedAt });
 });
+parentPort.postMessage({ type: "ready" });
 `;
 
 const startWorker = (): KillWorker =>
@@ -97,24 +102,46 @@ interface Request {
   readonly resolve: (result: TreeKill) => void;
 }
 
-/** The worker starts with the first kill, and never keeps the server alive on its own. */
-export function makeKillTree(createWorker: () => KillWorker = startWorker): KillTree {
+/**
+ * The worker starts with the first kill, and never keeps the server alive on
+ * its own. One that owes an answer and says nothing for `silenceMs` is given up
+ * on, so no command's cleanup waits forever.
+ */
+export function makeKillTree(
+  createWorker: () => KillWorker = startWorker,
+  silenceMs = SILENCE_MS,
+): KillTree {
   let waiting: Request[] = [];
   const sent = new Map<number, { readonly requests: ReadonlyArray<Request>; launchMs: number }>();
   let worker: KillWorker | null = null;
-  let launching = false;
+  /** The worker is starting, or launching `taskkill`. */
+  let busy = false;
   let lastId = 0;
+  let silence: NodeJS.Timeout | undefined;
 
   /** Without a worker nothing here can end them: their callers do it another way. */
   const giveUp = () => {
     const requests = [...[...sent.values()].flatMap((batch) => batch.requests), ...waiting];
+    clearTimeout(silence);
     worker = null;
-    launching = false;
+    busy = false;
     sent.clear();
     waiting = [];
     for (const { resolve, stillRunning } of requests) {
       resolve({ gone: !stillRunning(), launchMs: 0 });
     }
+  };
+
+  const expectReply = () => {
+    clearTimeout(silence);
+    if (!busy && sent.size === 0) {
+      worker?.unref();
+      return;
+    }
+    silence = setTimeout(() => {
+      void worker?.terminate();
+      giveUp();
+    }, silenceMs);
   };
 
   const start = (): KillWorker => {
@@ -125,25 +152,26 @@ export function makeKillTree(createWorker: () => KillWorker = startWorker): Kill
     started.on("error", onLost);
     started.on("exit", onLost);
     started.on("message", (reply: WorkerReply) => {
-      const batch = sent.get(reply.id);
-      if (worker !== started || batch === undefined) return;
-      if (reply.type === "launched") {
-        batch.launchMs = reply.launchMs;
-        launching = false;
+      if (worker !== started) return;
+      if (reply.type === "done") {
+        const batch = sent.get(reply.id);
+        sent.delete(reply.id);
+        for (const { pid, resolve } of batch?.requests ?? []) {
+          resolve({ gone: !reply.left.includes(pid), launchMs: batch?.launchMs ?? 0 });
+        }
+      } else {
+        const batch = reply.type === "launched" ? sent.get(reply.id) : undefined;
+        if (batch && reply.type === "launched") batch.launchMs = reply.launchMs;
+        busy = false;
         launchNext();
-        return;
       }
-      sent.delete(reply.id);
-      if (sent.size === 0) started.unref();
-      for (const { pid, resolve } of batch.requests) {
-        resolve({ gone: !reply.left.includes(pid), launchMs: batch.launchMs });
-      }
+      expectReply();
     });
     return started;
   };
 
   const launchNext = () => {
-    if (launching) return;
+    if (busy) return;
     const due: Request[] = [];
     for (const request of waiting) {
       if (request.stillRunning()) due.push(request);
@@ -151,18 +179,23 @@ export function makeKillTree(createWorker: () => KillWorker = startWorker): Kill
     }
     waiting = due;
     if (due.length === 0) return;
+    busy = true;
     try {
-      worker ??= start();
-      worker.ref();
-      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker has no origin
-      worker.postMessage({ id: ++lastId, pids: due.map((request) => request.pid) });
+      if (worker === null) {
+        // They are sent once it is ready, and checked again then.
+        worker = start();
+      } else {
+        worker.ref();
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker has no origin
+        worker.postMessage({ id: ++lastId, pids: due.map((request) => request.pid) });
+        sent.set(lastId, { requests: due, launchMs: 0 });
+        waiting = [];
+      }
     } catch {
       giveUp();
       return;
     }
-    launching = true;
-    sent.set(lastId, { requests: due, launchMs: 0 });
-    waiting = [];
+    expectReply();
   };
 
   return (pid, stillRunning) =>
@@ -215,7 +248,12 @@ export const withWindowsTreeKill = (
 
           return ChildProcessSpawner.makeHandle({
             ...handle,
-            kill: (options) => Effect.andThen(endTree, handle.kill(options)),
+            // Effect's own kill can fail for a command that has already exited.
+            kill: (options) =>
+              Effect.gen(function* () {
+                yield* endTree;
+                if (yield* handle.isRunning) yield* handle.kill(options);
+              }),
             unref: Effect.map(handle.unref, (reref) => {
               letGo = true;
               return Effect.tap(reref, () =>

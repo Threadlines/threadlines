@@ -21,6 +21,9 @@ class FakeWorker extends EventEmitter {
   }
   ref() {}
   unref() {}
+  terminate() {
+    this.emit("exit", 1);
+  }
 }
 
 const running = () => true;
@@ -31,9 +34,14 @@ describe("makeKillTree", () => {
     const worker = new FakeWorker();
     const killTree = makeKillTree(() => worker);
     let fourRuns = true;
+    let nineRuns = true;
 
+    const exitedEarly = killTree(9, () => nineRuns);
     const first = [killTree(1, running), killTree(2, running)];
     await nextTurn();
+    nineRuns = false;
+    worker.emit("message", { type: "ready" });
+    expect((await exitedEarly).gone).toBe(true);
     const later = [killTree(3, running), killTree(4, () => fourRuns), killTree(5, running)];
     await nextTurn();
     expect(worker.sent.map((batch) => batch.pids)).toEqual([[1, 2]]);
@@ -56,24 +64,32 @@ describe("makeKillTree", () => {
     expect((await Promise.all(later)).map((result) => result.gone)).toEqual([true, true, true]);
   });
 
-  it("answers every kill when its worker dies, and starts another for the next", async () => {
+  it("answers every kill when its worker dies or goes silent, and starts another for the next", async () => {
     const workers: FakeWorker[] = [];
     const killTree = makeKillTree(() => {
       const worker = new FakeWorker();
       workers.push(worker);
       return worker;
-    });
+    }, 50);
 
     const sent = killTree(1, running);
     await nextTurn();
+    workers[0]!.emit("message", { type: "ready" });
     const waiting = killTree(2, running);
     workers[0]!.emit("exit", 1);
     expect((await sent).gone).toBe(false);
     expect((await waiting).gone).toBe(false);
 
-    void killTree(3, running);
+    const unanswered = killTree(3, running);
     await nextTurn();
-    expect(workers[1]?.sent.map((batch) => batch.pids)).toEqual([[3]]);
+    workers[1]!.emit("message", { type: "ready" });
+    expect(workers[1]!.sent.map((batch) => batch.pids)).toEqual([[3]]);
+    expect((await unanswered).gone).toBe(false);
+
+    void killTree(4, running);
+    await nextTurn();
+    expect(workers).toHaveLength(3);
+    workers[2]!.emit("exit", 0);
   });
 });
 
