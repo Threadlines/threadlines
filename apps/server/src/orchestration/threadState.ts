@@ -6,7 +6,7 @@
  * A snapshot service that has only the full read (a test's stand-in) answers
  * these with that.
  */
-import type { OrchestrationThread, ThreadId } from "@threadlines/contracts";
+import type { MessageId, OrchestrationThread, ThreadId, TurnId } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -39,6 +39,31 @@ export const readThreadState = (
   withFullRead<Option.Option<ProjectionThreadState>>(
     snapshots.getThreadStateById?.(threadId, options),
     Effect.suspend(() => snapshots.getThreadDetailById(threadId, options)),
+  );
+
+/** The newest message from the thread's agent in one turn, among the chat's recent ones. */
+export const readLastAssistantMessageId = (
+  snapshots: Pick<
+    ProjectionSnapshotQueryShape,
+    "getThreadDetailById" | "getLastAssistantMessageId"
+  >,
+  input: { readonly threadId: ThreadId; readonly turnId: TurnId },
+): Effect.Effect<Option.Option<MessageId>, ProjectionRepositoryError> =>
+  withFullRead<Option.Option<MessageId>>(
+    snapshots.getLastAssistantMessageId?.(input),
+    Effect.suspend(() =>
+      snapshots.getThreadDetailById(input.threadId, { messages: "recent" }),
+    ).pipe(
+      Effect.map(
+        Option.flatMap((thread) =>
+          Option.fromUndefinedOr(
+            thread.messages.findLast(
+              (message) => message.role === "assistant" && message.turnId === input.turnId,
+            )?.id,
+          ),
+        ),
+      ),
+    ),
   );
 
 /** The agents the thread's own agent started. */

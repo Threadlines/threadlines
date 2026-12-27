@@ -38,7 +38,7 @@ import {
   type SnapshotWaitError,
   SnapshotWaitLimits,
 } from "../snapshotWait.ts";
-import { readThreadState } from "../threadState.ts";
+import { readLastAssistantMessageId, readThreadState } from "../threadState.ts";
 import { makeKeyedDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import { normalizeWorkspacePath } from "@threadlines/shared/path";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
@@ -426,11 +426,22 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => undefined),
     );
 
-  /** The thread with its recent messages: all a turn's own snapshot looks at. */
-  const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
-    return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId, { messages: "recent" })
+  /** The thread as it stands with its checkpoints: all a turn's own snapshot looks at. */
+  const resolveThreadForCapture = Effect.fn("resolveThreadForCapture")(function* (
+    threadId: ThreadId,
+  ) {
+    const thread = yield* readThreadState(projectionSnapshotQuery, threadId).pipe(
+      Effect.map(Option.getOrUndefined),
+    );
+    if (!thread) {
+      return undefined;
+    }
+    const context = yield* projectionSnapshotQuery
+      .getThreadCheckpointContext(threadId)
       .pipe(Effect.map(Option.getOrUndefined));
+    // Gone since the read above. Without its checkpoints, this turn would
+    // count as the first and overwrite that one's snapshot.
+    return context ? { ...thread, checkpoints: context.checkpoints } : undefined;
   });
 
   // When the completing turn's diff window opened. The pre-turn baseline is
@@ -589,11 +600,6 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly turnId: TurnId;
       readonly thread: {
-        readonly messages: ReadonlyArray<{
-          readonly id: MessageId;
-          readonly role: string;
-          readonly turnId: TurnId | null;
-        }>;
         readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
         readonly diffStatBaselineTurnCount: number;
       };
@@ -609,6 +615,13 @@ const make = Effect.gen(function* () {
       readonly turnWindowStartIso: string | undefined;
       readonly createdAt: string;
     }) {
+      // Looked up before the checkpoint is taken: a read that fails afterwards
+      // would leave it in git without its record in the thread.
+      const assistantMessageId =
+        input.assistantMessageId ??
+        Option.getOrElse(yield* readLastAssistantMessageId(projectionSnapshotQuery, input), () =>
+          MessageId.make(`assistant:${input.turnId}`),
+        );
       const fromTurnCount = Math.max(0, input.turnCount - 1);
       const fromCheckpointRef = checkpointRefForThreadTurn(input.threadId, fromTurnCount);
       const targetCheckpointRef = checkpointRefForThreadTurn(input.threadId, input.turnCount);
@@ -767,13 +780,6 @@ const make = Effect.gen(function* () {
           })
         : undefined;
 
-      const assistantMessageId =
-        input.assistantMessageId ??
-        input.thread.messages
-          .toReversed()
-          .find((entry) => entry.role === "assistant" && entry.turnId === input.turnId)?.id ??
-        MessageId.make(`assistant:${input.turnId}`);
-
       yield* orchestrationEngine.dispatch({
         type: "thread.turn.diff.complete",
         commandId: serverCommandId("checkpoint-turn-diff-complete"),
@@ -879,7 +885,7 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const thread = yield* resolveThreadDetail(event.threadId);
+      const thread = yield* resolveThreadForCapture(event.threadId);
       if (!thread) {
         return;
       }
@@ -969,7 +975,7 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const thread = yield* resolveThreadDetail(threadId);
+    const thread = yield* resolveThreadForCapture(threadId);
     if (!thread) {
       yield* Effect.logWarning("checkpoint capture from placeholder skipped: thread not found", {
         threadId,

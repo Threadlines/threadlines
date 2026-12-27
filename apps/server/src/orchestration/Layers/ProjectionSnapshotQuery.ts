@@ -2440,6 +2440,26 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  // Walks back from the chat's newest message and stops at the turn's last reply.
+  const getLastAssistantMessageIdRow = SqlSchema.findOneOption({
+    Request: Schema.Struct({ threadId: ThreadId, turnId: TurnId }),
+    Result: Schema.Struct({ messageId: MessageId }),
+    execute: ({ threadId, turnId }) =>
+      sql`
+        SELECT message_id AS "messageId"
+        FROM (
+          SELECT message_id, turn_id, role, event_sequence, created_at
+          FROM projection_thread_messages
+          WHERE thread_id = ${threadId}
+          ORDER BY event_sequence DESC, created_at DESC, message_id DESC
+          LIMIT ${MAX_THREAD_MESSAGES}
+        )
+        WHERE turn_id = ${turnId} AND role = 'assistant'
+        ORDER BY event_sequence DESC, created_at DESC, message_id DESC
+        LIMIT 1
+      `,
+  });
+
   // Workflow runs: the run is stored as JSON (see ProjectionThreadWorkflowRuns).
   const listThreadWorkflowRunRows = SqlSchema.findAll({
     Request: Schema.Void,
@@ -5574,6 +5594,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
+  const getLastAssistantMessageId: NonNullable<
+    ProjectionSnapshotQueryShape["getLastAssistantMessageId"]
+  > = (input) =>
+    getLastAssistantMessageIdRow(input).pipe(
+      Effect.map(Option.map((row) => row.messageId)),
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getLastAssistantMessageId:query",
+          "ProjectionSnapshotQuery.getLastAssistantMessageId:decodeRow",
+        ),
+      ),
+    );
+
   const lastTurnCheckpointRow = SqlSchema.findOneOption({
     Request: Schema.Struct({
       threadId: ThreadId,
@@ -6103,6 +6136,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getTurnActivities,
     getThreadMessage,
     getLastTurnCheckpoint,
+    getLastAssistantMessageId,
     hasAssistantMessageForTurn,
   } satisfies ProjectionSnapshotQueryShape;
 });
