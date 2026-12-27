@@ -362,9 +362,13 @@ async function openModelPicker() {
   expect(trigger).not.toBeNull();
   trigger!.click();
 
-  await vi.waitFor(() => {
-    expect(document.querySelector(".model-picker-list")).not.toBeNull();
-  });
+  // The first one opened loads the picker's code, which can take a slow computer a while.
+  await vi.waitFor(
+    () => {
+      expect(document.querySelector(".model-picker-list")).not.toBeNull();
+    },
+    { timeout: 8_000, interval: 16 },
+  );
 }
 
 // The search field is collapsed to an icon until the user types or clicks
@@ -472,7 +476,7 @@ describe("ProviderModelPicker", () => {
               ...codex.models[0]!,
               slug: "long-model",
               name: "DeepSeek V4.1 Flash 1214 Free",
-              subProvider: "OpenCode",
+              subProvider: "Zen",
             },
           ],
         },
@@ -480,7 +484,7 @@ describe("ProviderModelPicker", () => {
     });
 
     try {
-      const provider = page.getByText("OpenCode", { exact: true }).element() as HTMLElement;
+      const provider = page.getByText("Zen", { exact: true }).element() as HTMLElement;
       const model = page.getByText("DeepSeek V4.1 Flash 1214 Free").element() as HTMLElement;
       // The provider's name is whole, with nothing left over beside it.
       expect(provider.scrollWidth).toBeLessThanOrEqual(provider.clientWidth);
