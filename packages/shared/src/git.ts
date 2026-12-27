@@ -1,5 +1,6 @@
 import type {
   GitCommitHookFailure,
+  GitCommitIdentityMissing,
   GitPushNonFastForwardFailure,
   GitRemoteAuthFailure,
   NewWorktreeBaseSettings,
@@ -779,6 +780,18 @@ export function classifyGitCommitHookFailure(message: string): "pre-commit" | "c
     return "pre-commit";
   }
   return null;
+}
+
+/** The name and email a commit stopped for, as attached by the server on `GitCommandError`. */
+export function gitCommitIdentityMissingFromError(error: unknown): GitCommitIdentityMissing | null {
+  if (typeof error !== "object" || error === null) return null;
+  const raw = (error as { commitIdentityMissing?: unknown }).commitIdentityMissing;
+  if (typeof raw !== "object" || raw === null) return null;
+  const { name, email } = raw as Record<string, unknown>;
+  return {
+    name: typeof name === "string" ? name : null,
+    email: typeof email === "string" ? email : null,
+  };
 }
 
 /**

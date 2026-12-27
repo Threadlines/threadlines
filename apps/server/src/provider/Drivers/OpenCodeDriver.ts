@@ -438,7 +438,13 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         },
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
-      const textGeneration = yield* makeOpenCodeTextGeneration(manager);
+      const textGeneration = yield* makeOpenCodeTextGeneration(manager, {
+        offeredModels: Effect.suspend(() =>
+          liveSnapshot
+            ? liveSnapshot.getSnapshot.pipe(Effect.map((current) => current.models))
+            : Effect.succeed([]),
+        ),
+      });
 
       // Scheduled ticks reuse the last check for local instances while the
       // binary, OpenCode database/auth files, and config files on disk are

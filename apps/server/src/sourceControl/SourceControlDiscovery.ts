@@ -23,6 +23,7 @@ import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscover
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import {
   isHomebrewCellarExecutable,
+  linuxGitInstallCommand,
   selectSourceControlToolPackageManager,
 } from "./SourceControlToolPackages.ts";
 import * as SourceControlToolVersionAdvisory from "./SourceControlToolVersionAdvisory.ts";
@@ -174,6 +175,17 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
     options?.latestVersionResolver ?? (() => Effect.succeed<string | null>(null));
   const packageManager = () =>
     selectSourceControlToolPackageManager({ platform, commandAvailable });
+  /** The command that installs Git on this Linux computer, when nothing here can run it. */
+  const gitInstallCommand = () =>
+    platform === "linux" && packageManager() === null
+      ? linuxGitInstallCommand(commandAvailable)
+      : null;
+  const gitProbeWithHint = (entry: VcsProbe): VcsProbe => {
+    if (entry.kind !== "git") return entry;
+    if (platform === "darwin") return { ...entry, installHint: MAC_GIT_INSTALL_HINT };
+    const command = gitInstallCommand();
+    return command === null ? entry : { ...entry, installHint: `Run ${command} in a terminal.` };
+  };
   const homebrewManagedExecutable =
     options?.homebrewManagedExecutable ??
     ((executable: string): boolean => {
@@ -369,6 +381,9 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
         item.status !== "available" &&
         item.executable !== undefined &&
         !commandAvailable(item.executable),
+      ...(item.kind === "git" && !isCustomVcsBinary(item)
+        ? { installCommand: gitInstallCommand() }
+        : {}),
     });
   };
 
@@ -376,13 +391,9 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
     discover: Effect.suspend(() =>
       Effect.all({
         versionControlSystems: Effect.all(
-          VCS_PROBES.map((entry) =>
-            probe(
-              platform === "darwin" && entry.kind === "git"
-                ? { ...entry, installHint: MAC_GIT_INSTALL_HINT }
-                : entry,
-            ),
-          ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+          VCS_PROBES.map((entry) => probe(gitProbeWithHint(entry))) as ReadonlyArray<
+            Effect.Effect<VcsDiscoveryItem>
+          >,
           { concurrency: "unbounded" },
         ).pipe(
           Effect.flatMap((items) =>

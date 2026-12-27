@@ -59,25 +59,30 @@ export function makeTextGenerationFromText(input: {
     request: TextGenerationRequest & { readonly outputSchema: S },
   ) =>
     Effect.gen(function* () {
-      const text = yield* input.generateText(request);
-      if (!text.trim()) {
-        return yield* new TextGenerationError({
-          operation: request.operation,
-          detail: `${input.label} returned empty output.`,
-        });
-      }
-      return yield* decodeJson(extractJsonObject(text))
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(request.outputSchema)))
-        .pipe(
-          Effect.mapError(
-            (cause) =>
+      const readReply = (text: string) =>
+        text.trim()
+          ? decodeJson(extractJsonObject(text)).pipe(
+              Effect.flatMap(Schema.decodeUnknownEffect(request.outputSchema)),
+              Effect.mapError(
+                (cause) =>
+                  new TextGenerationError({
+                    operation: request.operation,
+                    detail: `${input.label} returned invalid structured output.`,
+                    cause,
+                  }),
+              ),
+            )
+          : Effect.fail(
               new TextGenerationError({
                 operation: request.operation,
-                detail: `${input.label} returned invalid structured output.`,
-                cause,
+                detail: `${input.label} returned empty output.`,
               }),
-          ),
-        );
+            );
+      const ask = input.generateText(request);
+      return yield* readReply(yield* ask).pipe(
+        // A model can ramble instead of answering. Asked again, it usually answers.
+        Effect.catch(() => Effect.flatMap(ask, readReply)),
+      );
     });
 
   return {

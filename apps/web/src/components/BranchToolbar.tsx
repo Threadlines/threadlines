@@ -85,6 +85,8 @@ interface BranchToolbarProps {
    * no longer change anything.
    */
   preparingWorktreeFrom?: string | null;
+  /** False while Git isn't installed: there is no branch to name or pick. */
+  hasBranches?: boolean;
 }
 
 interface MobileRunContextSelectorProps {
@@ -291,6 +293,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   onEnvironmentChange,
   onSetUpElsewhere,
   preparingWorktreeFrom,
+  hasBranches = true,
 }: BranchToolbarProps) {
   const threadRef = useMemo(
     () => scopeThreadRef(environmentId, threadId),
@@ -462,24 +465,31 @@ export const BranchToolbar = memo(function BranchToolbar({
           existingWorktrees={existingWorktrees}
           projectCwd={activeProject.cwd}
           onExistingWorktreeSelect={onExistingWorktreeSelect}
-        />{" "}
-        {sentence.branchPreposition}{" "}
-        <BranchToolbarBranchSelector
-          presentation="sentence"
-          environmentId={environmentId}
-          threadId={threadId}
-          {...(draftId ? { draftId } : {})}
-          envLocked={envLocked}
-          locked={branchLocked}
-          {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
-          {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
-          {...(activeThreadBranchOverrideFromSetting
-            ? { activeThreadBranchOverrideFromSetting }
-            : {})}
-          {...(onActiveThreadBranchOverrideChange ? { onActiveThreadBranchOverrideChange } : {})}
-          {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
-          {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
         />
+        {hasBranches ? (
+          <>
+            {" "}
+            {sentence.branchPreposition}{" "}
+            <BranchToolbarBranchSelector
+              presentation="sentence"
+              environmentId={environmentId}
+              threadId={threadId}
+              {...(draftId ? { draftId } : {})}
+              envLocked={envLocked}
+              locked={branchLocked}
+              {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
+              {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
+              {...(activeThreadBranchOverrideFromSetting
+                ? { activeThreadBranchOverrideFromSetting }
+                : {})}
+              {...(onActiveThreadBranchOverrideChange
+                ? { onActiveThreadBranchOverrideChange }
+                : {})}
+              {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
+              {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+            />
+          </>
+        ) : null}
         .
       </div>
     );
@@ -541,26 +551,28 @@ export const BranchToolbar = memo(function BranchToolbar({
         />
       ) : null}
 
-      <BranchToolbarBranchSelector
-        className={
-          pendingCheckoutSwitch
-            ? "min-w-0 flex-1 justify-end desktop:flex-none"
-            : "min-w-0 flex-1 justify-end desktop:ml-auto desktop:flex-none"
-        }
-        environmentId={environmentId}
-        threadId={threadId}
-        {...(draftId ? { draftId } : {})}
-        envLocked={envLocked}
-        locked={branchLocked}
-        {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
-        {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
-        {...(activeThreadBranchOverrideFromSetting
-          ? { activeThreadBranchOverrideFromSetting }
-          : {})}
-        {...(onActiveThreadBranchOverrideChange ? { onActiveThreadBranchOverrideChange } : {})}
-        {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
-        {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
-      />
+      {hasBranches ? (
+        <BranchToolbarBranchSelector
+          className={
+            pendingCheckoutSwitch
+              ? "min-w-0 flex-1 justify-end desktop:flex-none"
+              : "min-w-0 flex-1 justify-end desktop:ml-auto desktop:flex-none"
+          }
+          environmentId={environmentId}
+          threadId={threadId}
+          {...(draftId ? { draftId } : {})}
+          envLocked={envLocked}
+          locked={branchLocked}
+          {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
+          {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
+          {...(activeThreadBranchOverrideFromSetting
+            ? { activeThreadBranchOverrideFromSetting }
+            : {})}
+          {...(onActiveThreadBranchOverrideChange ? { onActiveThreadBranchOverrideChange } : {})}
+          {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
+          {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+        />
+      ) : null}
     </div>
   );
 });

@@ -874,6 +874,10 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         assert.equal(first?.stagedDeletions, 0);
         assert.equal(first?.unstagedInsertions, 0);
         assert.equal(first?.unstagedDeletions, 0);
+
+        // A failure here would hold back the whole status after "Initialize Git".
+        const remote = yield* driver.statusDetailsRemote(cwd);
+        assert.equal(remote.hasUpstream, false);
       }),
     );
 

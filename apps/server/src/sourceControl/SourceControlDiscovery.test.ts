@@ -348,6 +348,68 @@ it.effect(
   },
 );
 
+it.effect("gives the command that installs Git on Linux", () => {
+  const processMock = {
+    run: (input: VcsProcess.VcsProcessInput) =>
+      Effect.fail(
+        new VcsProcessSpawnError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          cause: new Error(`${input.command} not found`),
+        }),
+      ),
+  } satisfies Partial<VcsProcess.VcsProcessShape>;
+  const testLayer = Layer.effect(
+    SourceControlDiscovery.SourceControlDiscovery,
+    SourceControlDiscovery.make({
+      commandAvailable: (command) => command === "apt-get",
+      platform: "linux",
+      latestVersionResolver: noLatestToolVersion,
+    }),
+  ).pipe(
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-linux-git-" }),
+    ),
+    Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+    Layer.provide(
+      sourceControlProviderRegistryTestLayer({
+        process: processMock,
+        commandAvailable: () => false,
+        bitbucket: {
+          probeAuth: Effect.succeed({
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+          }),
+        },
+      }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  return Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const result = yield* discovery.discover;
+    const gitItem = result.versionControlSystems.find((item) => item.kind === "git");
+
+    assert.ok(gitItem);
+    assert.strictEqual(gitItem.status, "missing");
+    assert.include(gitItem.installHint, "sudo apt install git");
+    // It asks for a password, so it is shown to copy and never run here.
+    assert.deepEqual(
+      gitItem.versionAdvisory?.actions.map((action) =>
+        action.kind === "runUpdate" ? action.kind : [action.kind, action.value],
+      ),
+      [
+        ["copyCommand", "sudo apt install git"],
+        ["openUrl", "https://git-scm.com/downloads"],
+      ],
+    );
+  }).pipe(Effect.provide(testLayer));
+});
+
 it.effect("rejects relative gitBinaryPath values in discovery without spawning them", () => {
   const invokedCommands: Array<string> = [];
   const processMock = {

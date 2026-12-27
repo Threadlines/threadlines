@@ -58,7 +58,7 @@ interface CompactVersionAdvisoryProps {
 
 function advisoryTitle(advisory: SourceControlToolVersionAdvisory): string {
   if (advisory.status === "current") return "Up to date";
-  return advisory.status === "install_available" ? "Install available" : "Update available";
+  return advisory.status === "install_available" ? "How to install" : "Update available";
 }
 
 function packageManagerLabel(copyLabel: string | undefined): string {
@@ -117,6 +117,7 @@ export function CompactVersionAdvisory({
       .finally(() => setIsUpdating(false));
   };
 
+  const commandKind = advisory.status === "install_available" ? "install" : "update";
   if (advisory.status === "install_available" && updateAction) {
     return (
       <span className="inline-flex max-w-72 flex-wrap items-center gap-2">
@@ -238,12 +239,12 @@ export function CompactVersionAdvisory({
                   render={
                     <CopyIconButton
                       value={copyAction.value}
-                      what="update command"
+                      what={`${commandKind} command`}
                       type="button"
                       size="icon-xs"
                       variant="ghost"
                       className="size-6 shrink-0 rounded-sm p-0 text-muted-foreground hover:text-foreground"
-                      aria-label={`Copy ${label} update command`}
+                      aria-label={`Copy ${label} ${commandKind} command`}
                     />
                   }
                 />
@@ -280,11 +281,11 @@ export function CompactVersionAdvisory({
                   ? "Threadlines runs only the verified WinGet package shown above after you click Update now. Windows may ask for permission."
                   : `Threadlines runs only the verified ${packageManagerLabel(copyAction?.label)} ${updateAction.operation === "install" ? "install" : "update"} recipe shown above after you click ${updateAction.label}.`
               : copyAction
-                ? "Threadlines cannot run this automatically. Use the copied command on this environment's host."
+                ? "Threadlines can't run this for you. Paste the command into a terminal on the computer that runs Threadlines."
                 : advisory.status === "current"
                   ? "This tool is up to date."
                   : advisory.status === "install_available"
-                    ? "Threadlines cannot run this install automatically yet. Use the official install guide on this environment's host."
+                    ? "Threadlines can't install this for you. Follow the install guide on the computer that runs Threadlines."
                     : "Threadlines cannot run this update automatically yet. Use the official release link or check again later."}
           </p>
         </div>

@@ -19,8 +19,13 @@ const VANISHING_POPUP_SELECTOR = [
   "transcript-selection-popover",
 ]
   .map((slot) => `[data-slot="${slot}"]`)
-  // Our own full-window viewers (a file preview, an expanded image) have no slot.
-  .concat('[role="dialog"]')
+  .concat(
+    // Our own full-window viewers (a file preview, an expanded image) have no slot.
+    '[role="dialog"]',
+    // An answered approval takes its buttons along and leaves the mic, Send or
+    // the next approval in their place.
+    '[data-slot="approval-actions"] button',
+  )
   .join(",");
 
 /** The longest double-click Windows allows by default; macOS is close to it. */
@@ -55,9 +60,10 @@ function swallow(event: Event): void {
  * A double-click on a popup's row picks on the first click and closes the
  * popup, which leaves the second click to land on whatever was underneath: a
  * thread row, a link, a confirm button. This swallows that second press whole,
- * for every popup in the app, so it neither activates what is under the pointer
- * nor dismisses a panel that is still open. Listens on the window in the capture
- * phase, ahead of React and every popup's own handlers. Returns the way to undo it.
+ * for every popup in the app and for an approval's buttons, so it neither
+ * activates what is under the pointer nor dismisses a panel that is still open.
+ * Listens on the window in the capture phase, ahead of React and every popup's
+ * own handlers. Returns the way to undo it.
  */
 export function installPopupPickGuard(): () => void {
   let lastClick: PopupClick | null = null;

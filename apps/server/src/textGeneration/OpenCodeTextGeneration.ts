@@ -6,17 +6,24 @@
  * call, no session created or removed). Falls back to a throwaway session
  * (`session.create` -> `session.generate` -> `session.remove`) when talking
  * to an older OpenCode server without the endpoint or when the requested model
- * or provider is only configured in the project's directory.
+ * or provider is only configured in the project's directory, and for OpenCode's
+ * own free models, which the endpoint refuses.
  *
  * @module textGeneration/OpenCodeTextGeneration
  */
-import { ProviderDriverKind, TextGenerationError } from "@threadlines/contracts";
+import {
+  DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  ProviderDriverKind,
+  type ServerProviderModel,
+  TextGenerationError,
+} from "@threadlines/contracts";
 import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 
 import {
+  isFreeOpenCodeModel,
   type OpenCodeClient,
   OpenCodeError,
   openCodeErrorClientReason,
@@ -40,6 +47,14 @@ import {
 
 const OPENCODE_TEXT_GENERATION_TIMEOUT_MS = 180_000;
 const OPENCODE_PROVIDER = ProviderDriverKind.make("opencode");
+
+/**
+ * Said to a session, which is set up to work as an agent: without it a small
+ * model sets out to look at the files and never gives the answer. Its tools
+ * stay on, as in a chat: OpenCode refuses its free models without them.
+ */
+const ANSWER_ONLY =
+  "Answer from the text below alone, in one reply. Do not use any tools. Reply with only the JSON object.";
 
 function readOpenCodeTokens(value: unknown): OpenCodeTokens | undefined {
   if (typeof value !== "object" || value === null) return undefined;
@@ -76,7 +91,27 @@ function shouldFallbackToSessionGenerate(error: OpenCodeError): boolean {
   );
 }
 
-export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) =>
+/**
+ * The model to write with. The built-in pick belongs to a provider the user may
+ * not have connected: free OpenCode has none of its models. Then the model a
+ * new chat starts with writes instead. A model the user chose is never swapped.
+ */
+export function openCodeWritingModel(
+  picked: string,
+  offered: ReadonlyArray<Pick<ServerProviderModel, "slug" | "isDefault">>,
+): string {
+  if (picked !== DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER[OPENCODE_PROVIDER]) return picked;
+  if (offered.length === 0 || offered.some((model) => model.slug === picked)) return picked;
+  return (offered.find((model) => model.isDefault === true) ?? offered[0]!).slug;
+}
+
+export const makeOpenCodeTextGeneration = (
+  manager: OpenCodeServerManagerShape,
+  options: {
+    /** The models this OpenCode can use now; empty while they aren't known. */
+    readonly offeredModels?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  } = {},
+) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
@@ -148,7 +183,7 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
               "session.generate",
               (signal) =>
                 client.session.generate(
-                  { sessionID: session.id, prompt: input.prompt },
+                  { sessionID: session.id, prompt: `${ANSWER_ONLY}\n\n${input.prompt}` },
                   { signal },
                 ),
               { timeoutMs: OPENCODE_TEXT_GENERATION_TIMEOUT_MS },
@@ -168,17 +203,26 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
 
     const generateText = (input: TextGenerationRequest) =>
       Effect.gen(function* () {
-        const ref = parseOpenCodeModelSlug(input.modelSelection.model);
+        const picked = input.modelSelection.model;
+        const offered =
+          input.operation === "review" || options.offeredModels === undefined
+            ? []
+            : yield* options.offeredModels;
+        const writingModel = openCodeWritingModel(picked, offered);
+        const isFree = offered.some(
+          (offer) => offer.slug === writingModel && isFreeOpenCodeModel(offer),
+        );
+        const ref = parseOpenCodeModelSlug(writingModel);
         if (!ref) {
           return yield* new TextGenerationError({
             operation: input.operation,
             detail: "OpenCode model selection must use the 'provider/model' format.",
           });
         }
-        const variant = getModelSelectionStringOptionValue(
-          input.modelSelection as never,
-          "variant",
-        );
+        const variant =
+          writingModel === picked
+            ? getModelSelectionStringOptionValue(input.modelSelection as never, "variant")
+            : undefined;
         const model = { ...ref, ...(variant ? { variant } : {}) };
         const modelSlug = openCodeModelSlug(model);
         const consentSnapshot = Option.isSome(tokenTelemetry)
@@ -202,7 +246,8 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
                     model,
                     consentSnapshot,
                   });
-            if (typeof server.client.experimental?.generate?.text !== "function") {
+            // OpenCode turns its free models away outside a session.
+            if (isFree || typeof server.client.experimental?.generate?.text !== "function") {
               return fallback;
             }
             return runOpenCode(

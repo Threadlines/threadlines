@@ -76,6 +76,8 @@ export interface ProviderSignInFlowView {
   /** The server's plain-language failure reason, when it gave one. */
   readonly failureDetail: string | null;
   readonly start: () => void;
+  /** Ends the run on the computer too, which brings back "Sign in". */
+  readonly cancel: () => void;
 }
 
 export function toProviderSignInFlowView(input: {
@@ -109,6 +111,7 @@ export function toProviderSignInFlowView(input: {
     lastLine: controller.state.lastLine,
     failureDetail: controller.startError ?? controller.state.detail,
     start: controller.start,
+    cancel: controller.reset,
   };
 }
 
@@ -119,7 +122,8 @@ export function isProviderSignInInFlight(view: ProviderSignInFlowView): boolean 
 
 /**
  * One line describing where the run is, or null when there is nothing to say
- * yet. Deliberately short: every surface that shows it truncates.
+ * yet. Deliberately short: every surface that shows it truncates. What the
+ * agent's own command prints is written for a terminal, so it stays out.
  */
 export function providerSignInStatusText(view: ProviderSignInFlowView): string | null {
   if (view.asking) {
@@ -129,9 +133,9 @@ export function providerSignInStatusText(view: ProviderSignInFlowView): string |
       : "Signing in… continue in Settings.";
   }
   if (isProviderSignInInFlight(view)) {
-    return view.lastLine.trim().length > 0
-      ? `Signing in… ${view.lastLine}`
-      : "Signing in… finish it in your browser.";
+    // "Open Settings" and "Cancel" then share the row: on a phone there is no
+    // room for more beside them.
+    return view.needsHandoff ? "Signing in…" : "Check your browser to sign in.";
   }
   if (view.hasFailed) {
     const reason = view.failureDetail?.trim() || view.lastLine.trim();
@@ -149,8 +153,9 @@ interface ProviderSignInButtonProps {
 }
 
 /**
- * The primary action: start the flow, retry a failed one, or step aside for
- * the hand-off once the run needs more room than the row has.
+ * The primary action: start the flow, cancel the one that runs, retry a failed
+ * one, or step aside for the hand-off once the run needs more room than the row
+ * has.
  */
 export function ProviderSignInButton(props: ProviderSignInButtonProps): ReactNode {
   return props.view.elsewhere ? (
@@ -187,11 +192,28 @@ function ProviderSignInHereButton({
   if (isCommunityAgent) {
     return <ProviderSignInSettingsLink instanceId={view.instanceId} className={className} />;
   }
+  const cancelButton = view.isActive ? (
+    <Button
+      size="xs"
+      variant="ghost"
+      className={cn("text-muted-foreground", className)}
+      aria-label="Cancel signing in"
+      onClick={view.cancel}
+    >
+      Cancel
+    </Button>
+  ) : null;
   if (view.needsHandoff && !view.hasFailed) {
-    return <ProviderSignInSettingsLink instanceId={view.instanceId} className={className} />;
+    return (
+      <>
+        <ProviderSignInSettingsLink instanceId={view.instanceId} className={className} />
+        {cancelButton}
+      </>
+    );
   }
   if (isProviderSignInInFlight(view)) {
-    return null;
+    // A surface that shows the agent's question has its own Cancel beside it.
+    return view.asking ? null : cancelButton;
   }
   return (
     <Button

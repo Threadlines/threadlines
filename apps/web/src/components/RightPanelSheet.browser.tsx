@@ -14,6 +14,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 
 import { RightPanelSheet } from "./RightPanelSheet";
+import { Dialog, DialogPopup, DialogTitle } from "./ui/dialog";
 import { ToastProvider, toastManager } from "./ui/toast";
 
 const zIndexOf = (element: Element) => Number.parseInt(getComputedStyle(element).zIndex, 10);
@@ -22,6 +23,43 @@ describe("RightPanelSheet", () => {
   afterEach(async () => {
     toastManager.close();
     await resetTestPage();
+  });
+
+  it("leaves an older notice behind a dialog, and shows a new one over it", async () => {
+    const app = (open: boolean) => (
+      <ToastProvider>
+        <Dialog open={open}>
+          <DialogPopup>
+            <DialogTitle>Add a second agent</DialogTitle>
+          </DialogPopup>
+        </Dialog>
+      </ToastProvider>
+    );
+    const mounted = await render(app(false));
+
+    try {
+      toastManager.add({ type: "error", title: "Couldn't push", timeout: 0 });
+      await expect.element(page.getByText("Couldn't push")).toBeVisible();
+      await mounted.rerender(app(true));
+      const layers = await vi.waitFor(() => {
+        const dialog = document.querySelector("[data-slot='dialog-viewport']");
+        expect(dialog).toBeTruthy();
+        const notices = document.querySelector("[data-slot='toast-viewport']")!;
+        return { dialog: zIndexOf(dialog!), notices: () => zIndexOf(notices) };
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(layers.notices()).toBeLessThan(layers.dialog);
+
+      toastManager.add({ type: "error", title: "Couldn't install Codex", timeout: 0 });
+      await vi.waitFor(() => expect(layers.notices()).toBeGreaterThan(layers.dialog));
+      // Up there the old one would cover the dialog's buttons after all.
+      await expect.element(page.getByText("Couldn't push")).not.toBeInTheDocument();
+
+      await mounted.rerender(app(false));
+      await expect.element(page.getByText("Couldn't push")).toBeVisible();
+    } finally {
+      await mounted.unmount();
+    }
   });
 
   it("keeps notices in view beside the floating panel, or over it where there is no room", async () => {

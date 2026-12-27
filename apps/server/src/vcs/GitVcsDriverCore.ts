@@ -3306,7 +3306,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (branchResult === null) {
       return NON_REPOSITORY_REMOTE_STATUS_DETAILS;
     }
-    if (branchResult.exitCode !== 0) {
+    // Before the first commit HEAD names a branch that doesn't exist yet, and
+    // rev-parse refuses it. A failure here would hold back the whole status, so
+    // the panel would go on offering "Initialize Git" right after it ran.
+    const unbornBranch =
+      branchResult.exitCode === 0
+        ? null
+        : yield* executeGit(
+            "GitVcsDriver.statusDetailsRemote.unbornBranch",
+            cwd,
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            { allowNonZeroExit: true },
+          ).pipe(
+            Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() || null : null)),
+          );
+    if (branchResult.exitCode !== 0 && unbornBranch === null) {
       const stderr = branchResult.stderr.trim();
       return yield* createGitCommandError(
         "GitVcsDriver.statusDetailsRemote.branch",
@@ -3316,7 +3330,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
-    const branchValue = branchResult.stdout.trim();
+    const branchValue = unbornBranch ?? branchResult.stdout.trim();
     const branch = branchValue.length > 0 && branchValue !== "HEAD" ? branchValue : null;
     const upstream = yield* reads.upstream;
     const upstreamRef = upstream?.upstreamRef ?? null;

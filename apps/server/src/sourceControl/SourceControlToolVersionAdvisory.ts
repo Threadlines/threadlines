@@ -397,6 +397,8 @@ function createMissingToolAdvisory(input: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly packageManager: SourceControlToolPackageManager | null;
   readonly canRunInstall: boolean;
+  /** For the user to run in a terminal, where no package manager runs it here. */
+  readonly installCommand: string | null;
   readonly checkedAt: string;
 }): SourceControlToolVersionAdvisory | undefined {
   const target = sourceControlToolTargetForItem(input.item);
@@ -429,13 +431,20 @@ function createMissingToolAdvisory(input: {
     });
   }
 
-  const actions = installActions({
-    target,
-    packageManager: input.packageManager,
-    canRun: input.canRunInstall,
-    openLabel: "Open install guide",
-    openUrl: TOOL_RELEASE_URLS[target],
-  });
+  const actions = [
+    ...(input.packageManager === null && input.installCommand !== null
+      ? ([
+          { label: "Copy install command", kind: "copyCommand", value: input.installCommand },
+        ] as const)
+      : []),
+    ...installActions({
+      target,
+      packageManager: input.packageManager,
+      canRun: input.canRunInstall,
+      openLabel: "Open install guide",
+      openUrl: TOOL_RELEASE_URLS[target],
+    }),
+  ];
 
   return advisory({
     status: "install_available",
@@ -444,7 +453,7 @@ function createMissingToolAdvisory(input: {
     latestVersion: null,
     recommendedVersion: null,
     checkedAt: input.checkedAt,
-    message: `Install ${sourceControlToolLabel(target)} to enable this source control integration.`,
+    message: `Install ${sourceControlToolLabel(target)} so Threadlines can use it.`,
     notificationKey: null,
     actions,
   });
@@ -709,6 +718,7 @@ export function withSourceControlToolVersionAdvisory<
   readonly canRunUpdate?: boolean;
   readonly packageManager?: SourceControlToolPackageManager | null;
   readonly canRunInstall?: boolean;
+  readonly installCommand?: string | null;
 }): Effect.Effect<Item> {
   const checkedAt = new Date().toISOString();
 
@@ -717,6 +727,7 @@ export function withSourceControlToolVersionAdvisory<
       item: input.item,
       packageManager: input.packageManager ?? null,
       canRunInstall: input.canRunInstall === true,
+      installCommand: input.installCommand ?? null,
       checkedAt,
     });
     return Effect.succeed(

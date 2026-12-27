@@ -4042,6 +4042,113 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
+  it("asks for a missing name and email, then runs the same commit with them", async () => {
+    gitActionMock.runStackedAction
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Git needs your name and email before it can commit."), {
+          _tag: "GitCommandError",
+          commitIdentityMissing: { name: "Sam", email: null },
+        }),
+      )
+      .mockResolvedValueOnce({
+        action: "commit",
+        branch: { status: "skipped_not_requested" },
+        commit: { status: "created", commitSha: "b".repeat(40), subject: "Add the cart" },
+        push: { status: "skipped_not_requested" },
+        pr: { status: "skipped_not_requested" },
+        toast: { title: "Committed", description: "Add the cart", cta: { kind: "none" } },
+      } satisfies GitRunStackedActionResult);
+    const mounted = await renderPanel({
+      // A new project, never published: there is nowhere to push to.
+      status: makeStatus({
+        refName: "main",
+        isDefaultRef: true,
+        hasPrimaryRemote: false,
+        hasUpstream: false,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+          insertions: 2,
+          deletions: 0,
+        },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Generate & commit all" }).click();
+      const dialog = page.getByRole("dialog", { name: "Set your Git name and email" });
+      await expect.element(dialog.getByLabelText("Name")).toHaveValue("Sam");
+      const save = dialog.getByRole("button", { name: "Save & commit" });
+      await expect.element(save).toBeDisabled();
+      await dialog.getByLabelText("Email").fill("sam@example.com");
+      await save.click();
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(2);
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "commit",
+            commitIdentity: { name: "Sam", email: "sam@example.com" },
+            expectedBranch: "main",
+          }),
+          expect.anything(),
+        );
+      });
+      await expect.element(dialog).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("doesn't commit every file when the staged ones went while it asked for a name", async () => {
+    const statusWith = (stagedStatus: "added" | null) =>
+      makeStatus({
+        hasPrimaryRemote: false,
+        hasUpstream: false,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [
+            {
+              path: "src/app.ts",
+              insertions: 2,
+              deletions: 0,
+              indexStatus: stagedStatus,
+              worktreeStatus: stagedStatus === null ? "modified" : null,
+            },
+            { path: "notes.txt", insertions: 1, deletions: 0, worktreeStatus: "modified" },
+          ],
+          insertions: 3,
+          deletions: 0,
+        },
+      });
+    gitActionMock.runStackedAction.mockImplementationOnce(async () => {
+      // An agent commits or unstages them behind the dialog.
+      gitStatusMock.data = statusWith(null);
+      throw Object.assign(new Error("Git needs your name and email before it can commit."), {
+        _tag: "GitCommandError",
+        commitIdentityMissing: { name: "Sam", email: "sam@example.com" },
+      });
+    });
+    const mounted = await renderPanel({ status: statusWith("added") });
+
+    try {
+      await page.getByRole("button", { name: "Generate & commit staged" }).click();
+      await page
+        .getByRole("dialog", { name: "Set your Git name and email" })
+        .getByRole("button", { name: "Save & commit" })
+        .click();
+
+      await vi.waitFor(() =>
+        expect(gitActionMock.toastAdd).toHaveBeenCalledWith(
+          expect.objectContaining({ title: "Your staged files changed" }),
+        ),
+      );
+      expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("opens force-with-lease confirmation from diverged menu inspect and from PR push rejection, closing PR dialog on recovery", async () => {
     const localSha = "1".repeat(40);
     const remoteSha = "2".repeat(40);

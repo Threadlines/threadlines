@@ -13,6 +13,7 @@ import {
   usageResetTimeMs,
 } from "@threadlines/shared/usageLimits";
 
+import { isFreeOpenCodeModel } from "../opencode/OpenCodeClient.ts";
 import {
   PROMPT_SUGGESTION_INSTRUCTIONS,
   PROMPT_SUGGESTION_USAGE_CEILING_PERCENT,
@@ -83,7 +84,7 @@ export function isOpenCodeSuggestionIncluded(
   promoLabel: string | undefined,
   usage: ServerProviderAccountUsage | undefined,
 ): boolean {
-  if (slug?.startsWith("opencode/") && promoLabel === "Free") return true;
+  if (isFreeOpenCodeModel({ slug, promoLabel })) return true;
   return (
     slug?.startsWith("opencode-go/") === true &&
     usage?.limits.some((limit) => limit.limitId === "opencode" && limit.planType === "Go") === true

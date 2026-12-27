@@ -4800,9 +4800,17 @@ const makeCoreRpcLayer = (
         [WS_METHODS.vcsInit]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsInit,
+            // Answers once the panel has the new repository, so its button doesn't
+            // offer to make it again in between.
             vcsProvisioning
               .initRepository(input)
-              .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              .pipe(
+                Effect.tap(() =>
+                  vcsStatusBroadcaster
+                    .refreshStatus(input.cwd)
+                    .pipe(Effect.ignoreCause({ log: true })),
+                ),
+              ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.terminalOpen]: (input) =>

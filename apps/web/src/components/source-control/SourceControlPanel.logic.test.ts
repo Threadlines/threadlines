@@ -75,6 +75,27 @@ describe("SourceControlPanel.logic", () => {
     });
   });
 
+  it("commits without pushing while the project has no remote", () => {
+    const local = status({
+      hasWorkingTreeChanges: true,
+      hasUpstream: false,
+      hasPrimaryRemote: false,
+    });
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: local,
+        hasCommitMessage: false,
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: "No primary remote.",
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toMatchObject({
+      action: "commit",
+      label: "Generate & commit all",
+      disabledReason: null,
+    });
+  });
+
   it("enables New PR on a default branch with unpushed commits so the feature-branch dialog can open", () => {
     expect(
       sourceControlActionDisabledReason({
