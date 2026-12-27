@@ -19,10 +19,12 @@ import {
   createRef,
   type ReactElement,
   type ReactNode,
+  useLayoutEffect,
   useState,
   type ComponentProps,
 } from "react";
-import type { LegendListRef } from "@legendapp/list/react";
+import { flushSync } from "react-dom";
+import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
@@ -1321,6 +1323,182 @@ describe("mobile upward scroll stability", () => {
       expect(firstRow!.getBoundingClientRect().top - list.getBoundingClientRect().top).toBeLessThan(
         64,
       );
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  /** A list whose reader flicks up 40px just after a row above them grew by
+   *  500px. The browser has not said yet that the scroll ended. */
+  async function renderFlickedList() {
+    const resizeRow = new Map<string, (height: number) => void>();
+    const listRef = createRef<LegendListRef>();
+    const items = Array.from({ length: 30 }, (_, index) => `flick-row-${index}`);
+    function Row({ id }: { id: string }) {
+      const [height, setHeight] = useState(120);
+      useLayoutEffect(() => {
+        resizeRow.set(id, setHeight);
+      }, [id]);
+      return (
+        <div data-flick-row={id} style={{ height }}>
+          {id}
+        </div>
+      );
+    }
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={items}
+          keyExtractor={(item) => item}
+          renderItem={({ item }) => <Row id={item} />}
+          estimatedItemSize={120}
+          drawDistance={600}
+          initialScrollIndex={18}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>,
+    );
+    // Moving the list from a test ends each move with a scrollend of its own.
+    let scrollEnds = false;
+    const holdBackScrollEnd = (event: Event) => {
+      if (!scrollEnds) event.stopImmediatePropagation();
+    };
+    window.addEventListener("scrollend", holdBackScrollEnd, true);
+    const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+    const moveTo = (top: number) => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event("scroll"));
+    };
+    await waitForListToSettle(scroller);
+    dispatchTouch(scroller, "touchstart", 300);
+    flushSync(() => resizeRow.get("flick-row-15")!(620));
+    await nextFrames(2);
+    dispatchTouch(scroller, "touchend", 340);
+    const position = scroller.scrollTop - 40;
+    moveTo(position);
+    await nextFrames(1);
+    return {
+      scroller,
+      position,
+      moveTo,
+      growRowAbove: (height: number) => flushSync(() => resizeRow.get("flick-row-15")!(height)),
+      isTouchScrolling: () => listRef.current!.getState().isTouchScrolling,
+      rowTop: () =>
+        scroller
+          .querySelector<HTMLElement>('[data-flick-row="flick-row-18"]')!
+          .getBoundingClientRect().top,
+      endScroll: () => {
+        scrollEnds = true;
+        scroller.dispatchEvent(new Event("scrollend"));
+        scrollEnds = false;
+      },
+      cleanup: async () => {
+        window.removeEventListener("scrollend", holdBackScrollEnd, true);
+        await screen.unmount();
+      },
+    };
+  }
+
+  // Safari reports none of the touches of a drag that catches a glide. It says
+  // the scroll ended as that drag ends, then puts its own position back over a
+  // correction written on that word.
+  it("keeps the reader's place when the browser puts its own position back after a correction", async () => {
+    const list = await renderFlickedList();
+    try {
+      const before = list.rowTop();
+      list.endScroll();
+      expect(list.scroller.scrollTop).toBe(list.position + 500);
+      await nextFrames(1);
+
+      list.moveTo(list.position);
+      expect(Math.abs(list.rowTop() - before), "no row may move on screen").toBeLessThanOrEqual(1);
+
+      await vi.waitFor(() => expect(list.scroller.scrollTop).toBe(list.position + 500), {
+        timeout: 5_000,
+      });
+      expect(Math.abs(list.rowTop() - before)).toBeLessThanOrEqual(1);
+    } finally {
+      await list.cleanup();
+    }
+  });
+
+  it("ends a touch scroll while text above the reader keeps growing", async () => {
+    const list = await renderFlickedList();
+    let height = 620;
+    const growing = window.setInterval(() => list.growRowAbove((height += 20)), 50);
+    try {
+      list.endScroll();
+      await vi.waitFor(() => expect(list.isTouchScrolling()).toBe(false), {
+        timeout: 5_000,
+        interval: 10,
+      });
+    } finally {
+      window.clearInterval(growing);
+      await list.cleanup();
+    }
+  });
+
+  // A turn's folded steps load as the reader nears them, which changes the
+  // guess for a row that already has a place in the list.
+  it("keeps the reader's place when a row above is measured at its newly guessed height", async () => {
+    interface Item {
+      readonly id: string;
+      readonly guess: number;
+    }
+    const listRef = createRef<LegendListRef>();
+    const items: Item[] = Array.from({ length: 30 }, (_, index) => ({
+      id: `guess-row-${index}`,
+      guess: index === 8 ? 34 : 104,
+    }));
+    const list = (data: ReadonlyArray<Item>) => (
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={data}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => (
+            <div data-guess-row={item.id} style={{ height: 104 }}>
+              {item.id}
+            </div>
+          )}
+          estimatedItemSize={104}
+          getEstimatedItemSize={(item) => item.guess}
+          drawDistance={200}
+          initialScrollIndex={18}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>
+    );
+    const screen = await renderTimeline(list(items));
+    try {
+      const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(scroller);
+      expect(scroller.querySelector('[data-guess-row="guess-row-8"]')).toBeNull();
+      await screen.rerender(
+        list(items.map((item, index) => (index === 8 ? { ...item, guess: 104 } : item))),
+      );
+      await waitForListToSettle(scroller);
+
+      for (let step = 0; step < 30; step++) {
+        const viewTop = scroller.getBoundingClientRect().top;
+        const row = [...scroller.querySelectorAll<HTMLElement>("[data-guess-row]")].find(
+          (element) => {
+            const top = element.getBoundingClientRect().top - viewTop;
+            return top >= 0 && top < 400;
+          },
+        )!;
+        const id = row.dataset.guessRow!;
+        const before = row.getBoundingClientRect().top;
+        scroller.scrollTop -= 40;
+        await nextFrames(3);
+        const after = scroller
+          .querySelector<HTMLElement>(`[data-guess-row="${id}"]`)!
+          .getBoundingClientRect().top;
+        expect(Math.abs(after - before - 40), `step ${step}`).toBeLessThanOrEqual(1);
+      }
     } finally {
       await screen.unmount();
     }
