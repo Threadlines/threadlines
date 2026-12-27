@@ -344,7 +344,7 @@ export const AGENTS: readonly Agent[] = [
       {
         question: "Are there usage meters for OpenCode?",
         answer:
-          "No. OpenCode doesn't report plan limits, so Threadlines has nothing to show. Check your model provider's own dashboard.",
+          "Yes, if you have an OpenCode Go plan or set a budget in OpenCode. Threadlines shows Go's rolling, weekly and monthly limits, and how much of your budget is left. For models you connect from another provider, check that provider's own dashboard.",
       },
       {
         question: "What does it cost?",
@@ -715,8 +715,8 @@ export const AGENTS: readonly Agent[] = [
     ],
     setup: [
       DOWNLOAD_STEP,
-      { icon: "package", text: "Turn Pi on in Settings › Providers" },
-      { icon: "key", text: "Type /login in Pi, or add an API key" },
+      { icon: "package", text: "Turn Pi on in Settings › Providers, or install it there" },
+      { icon: "key", text: "Choose Sign in, then pick an account or an API key" },
       START_STEP,
     ],
     faq: [
@@ -726,14 +726,14 @@ export const AGENTS: readonly Agent[] = [
           "In Threadlines it does, unless you give it full access. Supervised asks before commands and file changes, and auto-accept edits asks only before commands and other tools. These approvals aren't a sandbox, though: Pi's own ! shell commands and tools from other Pi extensions skip them.",
       },
       {
-        question: "Can I use Pi on the stable app today?",
+        question: "Do I need to install Pi first?",
         answer:
-          "Yes, as a community agent. Install Pi from pi.dev, then install pi-acp under Community agents in Settings › Providers. After you update, its row offers to move you to the built-in Pi.",
+          "No. If you have Pi 1.3 or newer, Threadlines uses it. If you don't, choose Install in Settings › Providers and Threadlines adds its own copy. If you used Pi as a community agent (pi-acp) before, its row offers to move you to the built-in Pi.",
       },
       {
         question: "What doesn't work with Pi yet?",
         answer:
-          "Extra accounts, side answers in rooms, and goals. Pi's terminal-only commands such as /model and /login don't run from the composer, and a turn a Pi extension starts on its own can't be reverted exactly.",
+          "Extra accounts and side answers in rooms. Pi can review changes in a room, but it sees only the diff and you need to pick a specific model. Pi's terminal-only commands such as /model and /login don't run from the composer, so sign in from Settings instead. A turn a Pi extension starts on its own can't be reverted exactly.",
       },
       {
         question: "What does it cost?",

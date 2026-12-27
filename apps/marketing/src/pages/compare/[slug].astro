@@ -1,4 +1,5 @@
 ---
+import ComparePicks from "../../components/ComparePicks.astro";
 import ComparePreview from "../../components/ComparePreview.astro";
 import Faq from "../../components/Faq.astro";
 import KitEnd from "../../components/kit/KitEnd.astro";
@@ -55,6 +56,11 @@ const checkedOn = new Intl.DateTimeFormat("en-US", {
 
 const { status, switching, screenshot } = comparison;
 const rowGroups = groupComparisonRows(comparison.rows);
+const alternatives = (comparison.alternatives ?? []).map(({ slug, ...facts }) => {
+  const app = COMPARISONS.find((entry) => entry.slug === slug);
+  if (!app) throw new Error(`No comparison page for ${slug}`);
+  return { app, ...facts };
+});
 
 /** Splits text on backticks so the code inside them can be set in mono. */
 const codeSpans = (text: string) =>
@@ -149,6 +155,8 @@ const structuredData = [
         }
       </p>
     </header>
+
+    {comparison.picksFirst && <ComparePicks comparison={comparison} />}
 
     {
       screenshot ? (
@@ -256,35 +264,54 @@ const structuredData = [
       </div>
     </section>
 
-    <!-- The two lists stand side by side from 820px: one stop on the line for the pair. -->
-    <section class="k-sec k-pair choices">
-      <div>
-        <KitHeading>Pick Threadlines if</KitHeading>
-        <ul class="k-ticks">
-          {
-            comparison.pickThreadlines.map((reason) => (
-              <li>
-                <Icon name="check" class="pick-ours" />
-                {reason}
-              </li>
-            ))
-          }
-        </ul>
-      </div>
-      <div>
-        <KitHeading node={false}>Pick {comparison.name} if</KitHeading>
-        <ul class="k-ticks">
-          {
-            comparison.pickOther.map((reason) => (
-              <li>
-                <Icon name="check" />
-                {reason}
-              </li>
-            ))
-          }
-        </ul>
-      </div>
-    </section>
+    {!comparison.picksFirst && <ComparePicks comparison={comparison} />}
+
+    {
+      alternatives.length > 0 && (
+        <section class="k-sec">
+          <KitHeading>Other {comparison.name} alternatives</KitHeading>
+          <p class="alternatives-intro">
+            These apps also run coding agents on your computer. Each name links to our full
+            comparison, with sources and the date we checked the facts.
+          </p>
+          <div class="k-table-wrap k-table-wrap-compare">
+            <table class="k-table k-table-compare alternatives">
+              <thead>
+                <tr>
+                  <th scope="col">App</th>
+                  <th scope="col">Pick it if</th>
+                  <th scope="col">Runs on</th>
+                  <th scope="col">Price</th>
+                </tr>
+              </thead>
+              <tbody>
+                {alternatives.map(({ app, pickIf, runsOn, price }) => (
+                  <tr>
+                    <th scope="row">
+                      <a class="k-link" href={comparisonPath(app)}>
+                        {app.name}
+                      </a>
+                    </th>
+                    {[
+                      { label: "Pick it if", text: pickIf },
+                      { label: "Runs on", text: runsOn },
+                      { label: "Price", text: price },
+                    ].map(({ label, text }) => (
+                      <td>
+                        <span class="cell-brand" aria-hidden="true">
+                          {label}
+                        </span>
+                        <span>{text}</span>
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )
+    }
 
     {
       switching && (
@@ -508,20 +535,32 @@ const structuredData = [
     color: var(--fg-faint);
   }
 
-  .choices .k-ticks {
-    margin-top: 20px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
-    border-bottom: 0;
+  .alternatives-intro {
+    max-width: 68ch;
+    color: var(--fg-muted);
+    text-wrap: pretty;
   }
 
-  .choices .k-ticks li {
-    padding-block: 8px;
-    border: 0;
+  .alternatives-intro + .k-table-wrap {
+    margin-top: 24px;
   }
 
-  .choices :global(.pick-ours) {
-    color: var(--accent);
+  .alternatives .k-link:not(:hover) {
+    color: var(--fg);
+  }
+
+  @media (width > 640px) {
+    .alternatives tbody th {
+      width: 18%;
+    }
+
+    .alternatives td {
+      width: 22%;
+    }
+
+    .alternatives td:first-of-type {
+      width: 38%;
+    }
   }
 
   .switching {

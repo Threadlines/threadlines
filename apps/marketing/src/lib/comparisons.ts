@@ -61,6 +61,14 @@ export interface ComparisonSwitching {
   leftBehind: string[];
 }
 
+/** Another app with its own comparison page. Its facts here must match that page. */
+export interface ComparisonAlternative {
+  slug: string;
+  pickIf: string;
+  runsOn: string;
+  price: string;
+}
+
 export interface Comparison {
   slug: string;
   name: string;
@@ -78,6 +86,10 @@ export interface Comparison {
   rows: ComparisonRow[];
   pickThreadlines: string[];
   pickOther: string[];
+  /** Puts the two "pick" lists right under the header, above the table. */
+  picksFirst?: boolean;
+  /** Other apps to consider, each with its own page here. */
+  alternatives?: ComparisonAlternative[];
   switching?: ComparisonSwitching;
   faq: { question: string; answer: string }[];
   /** The day the facts about the other app were last checked, as YYYY-MM-DD. */
@@ -487,20 +499,20 @@ export const COMPARISONS: readonly Comparison[] = [
     maker: "Google",
     title: "Google Jules alternative: Threadlines vs Jules",
     description:
-      "Google Jules winds down on December 31, 2026. Threadlines is a free, MIT desktop app that runs Antigravity's Gemini agent, Claude Code and Codex locally.",
+      "Google set December 31, 2026 as the last day for Jules. Threadlines is a free, MIT desktop app that runs Antigravity's Gemini agent, Claude Code and Codex locally.",
     headline: "A Google Jules alternative that runs on your computer",
     summary:
-      "Google's cloud coding agent, read-only since Nov 11 and winding down Dec 31. Threadlines runs Antigravity's Gemini agent, Claude Code and Codex on your computers.",
+      "Google's cloud coding agent, read-only after Nov 11, 2026, with Dec 31, 2026 as its last day. Threadlines runs Antigravity's Gemini agent, Claude Code and Codex on your computers.",
     intro:
-      "Jules is Google's cloud coding agent for GitHub repos, read-only since November 11 and winding down on December 31, 2026. Threadlines runs agents on your own computers instead, including Google Antigravity's Gemini agent alongside Claude Code and Codex, free and MIT-licensed.",
+      "Google launched Jules as a cloud coding agent for GitHub repos. It went read-only after November 11, 2026, and Google set December 31, 2026 as its last day. Threadlines runs agents on your own computers instead, including Google Antigravity's Gemini agent alongside Claude Code and Codex, free and MIT-licensed.",
     status: {
-      heading: "Jules is winding down",
-      text: "On October 29, 2026, Google announced it is winding down Jules to unify its agentic coding efforts into products including Google Antigravity. Export your Jules settings, setup scripts, memories and sessions before December 31.",
+      heading: "Google set December 31, 2026 as the last day for Jules",
+      text: "On October 29, 2026, Google said it would wind down Jules to bring its coding agents together, and pointed to Google Antigravity. Jules went read-only after November 11, giving people until the end of 2026 to export their settings, setup scripts, memories and sessions.",
       timeline: [
         { date: "Nov 11", text: "Last day to finish sessions. Jules became read-only after that." },
-        { date: "Dec 31", text: "Jules winds down completely." },
+        { date: "Dec 31", text: "Last day for Jules, and for exporting your data." },
       ],
-      label: "Winding down Dec 31",
+      label: "Last day Dec 31, 2026",
       announcement: {
         label: "Read Google's notice",
         url: "https://jules.google/docs/changelog/2026-10-29/",
@@ -515,7 +527,7 @@ export const COMPARISONS: readonly Comparison[] = [
           mark: "yes",
           text: "Free MIT desktop app (macOS, Windows, Linux x64 AppImage)",
         },
-        other: { mark: "no", text: "Read-only since Nov 11, 2026; winds down Dec 31, 2026" },
+        other: { mark: "no", text: "Read-only after Nov 11, 2026; last day Dec 31, 2026" },
       },
       {
         group: "Where they differ most",
@@ -527,7 +539,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Ran in Google-managed cloud VMs while your laptop was off (read-only since Nov 11)",
+          text: "Ran in Google-managed cloud VMs while your laptop was off (until Nov 11, 2026)",
         },
       },
       {
@@ -590,7 +602,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Cloud schedules, proactive suggested tasks, labeled GitHub issues and Render auto-fixes (ended Nov 11)",
+          text: "Cloud schedules, proactive suggested tasks, labeled GitHub issues and Render auto-fixes (ended Nov 11, 2026)",
         },
       },
       {
@@ -603,7 +615,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Opened GitHub PRs, acted on PR feedback and auto-fixed CI failures (read-only since Nov 11)",
+          text: "Opened GitHub PRs, acted on PR feedback and auto-fixed CI failures (until Nov 11, 2026)",
         },
       },
       {
@@ -629,7 +641,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "partial",
-          text: "Tested web apps inside cloud VMs and rendered visual diffs (read-only since Nov 11)",
+          text: "Tested web apps inside cloud VMs and rendered visual diffs (until Nov 11, 2026)",
         },
       },
       {
@@ -668,7 +680,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Per-repo Ubuntu cloud VM setup scripts, snapshots and environment variables (scripts and env vars exportable until Dec 31)",
+          text: "Per-repo Ubuntu cloud VM setup scripts, snapshots and environment variables (scripts and env vars exportable until Dec 31, 2026)",
         },
       },
       {
@@ -681,7 +693,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Interactive plans, AGENTS.md, Jules memories and MCP support (sessions and memories exportable until Dec 31)",
+          text: "Interactive plans, AGENTS.md, Jules memories and MCP support (sessions and memories exportable until Dec 31, 2026)",
         },
       },
       {
@@ -707,7 +719,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "yes",
-          text: "Jules Tools CLI (@google/jules) and REST API (read-only until Dec 31)",
+          text: "Jules Tools CLI (@google/jules) and REST API (read-only until Dec 31, 2026)",
         },
       },
     ],
@@ -718,14 +730,14 @@ export const COMPARISONS: readonly Comparison[] = [
       "You want agents to run against your real local toolchain, live mobile simulators, or an always-on home or office machine linked via Fleet.",
     ],
     pickOther: [
-      "You still need to read or export past Jules sessions, setup scripts, environment variables and memories before December 31, 2026.",
+      "It's before December 31, 2026, the last day for Jules, and you need to export your past sessions, setup scripts, environment variables and memories.",
     ],
     switching: {
       heading: "Coming from Jules",
       steps: [
         {
-          title: "Export your Jules data before December 31",
-          text: "Install Jules Tools (`npm install -g @google/jules`), run `jules login`, confirm your GitHub account is connected if you had linked repos, and start a CLI agent (such as Antigravity CLI) from your home directory, never inside a Git repo. Google's export script writes `./jules-export` containing settings, setup scripts, scheduled tasks, memories, sessions and `env-variables.json`. Check for any reported export errors before December 31, keep `./jules-export` private and out of Git, and rotate any secrets you don't want saved on disk.",
+          title: "Export your Jules data before December 31, 2026",
+          text: "If that date has passed, start with the next step: your code, branches and pull requests are still on GitHub. Otherwise, install Jules Tools (`npm install -g @google/jules`), run `jules login`, confirm your GitHub account is connected if you had linked repos, and start a CLI agent (such as Antigravity CLI) from your home directory, never inside a Git repo. Google's export script writes `./jules-export` containing settings, setup scripts, scheduled tasks, memories, sessions and `env-variables.json`. Check for any reported export errors before December 31, 2026, keep `./jules-export` private and out of Git, and rotate any secrets you don't want saved on disk.",
         },
         {
           title: "Clone your repos and add them to Threadlines",
@@ -746,7 +758,7 @@ export const COMPARISONS: readonly Comparison[] = [
       ],
       leftBehindHeading: "What stays in Jules",
       leftBehind: [
-        "Past Jules sessions, plans, patches and activity logs stay read-only in Jules until December 31, 2026. The export prompt saves a local copy.",
+        "Past Jules sessions, plans, patches and activity logs. Google set December 31, 2026 as the last day to save a local copy with its export prompt.",
         "Jules memories and proactive suggested-task history. Copy durable project rules into `AGENTS.md`, `CLAUDE.md` or Settings › Agent Instructions.",
         "Google-managed cloud VMs, VM snapshots, Jules MCP connections and the Jules REST API. In Threadlines, agents run on your own computers (or an always-on machine you link with Fleet).",
       ],
@@ -755,12 +767,12 @@ export const COMPARISONS: readonly Comparison[] = [
       {
         question: "When does Google Jules shut down?",
         answer:
-          "Google announced the wind-down on October 29, 2026, ended active sessions on November 11, 2026, and shuts Jules down completely on December 31, 2026. Until then, Jules is read-only so you can export your history and configuration.",
+          "December 31, 2026. Google announced it on October 29, 2026 and gave people until November 11, 2026 to finish their sessions. Jules went read-only after that, so people could export their history and configuration before the last day.",
       },
       {
-        question: "How do I export my Google Jules data before December 31?",
+        question: "How do I export my Google Jules data before December 31, 2026?",
         answer:
-          "Install Jules Tools with npm install -g @google/jules, run jules login, verify your GitHub connection if you linked repos, and run the export prompt from Google's turndown notice in a CLI coding agent started from your home directory (never inside a Git repo). It writes ./jules-export with your settings, setup scripts, env-variables.json, scheduled tasks, memories and session logs. Check for reported errors before December 31 and keep that folder private.",
+          "Install Jules Tools with npm install -g @google/jules, run jules login, verify your GitHub connection if you linked repos, and run the export prompt from Google's turndown notice in a CLI coding agent started from your home directory (never inside a Git repo). It writes ./jules-export with your settings, setup scripts, env-variables.json, scheduled tasks, memories and session logs. Check for reported errors before December 31, 2026 and keep that folder private.",
       },
       {
         question: "Can Threadlines run Gemini models without installing the Antigravity IDE?",
@@ -804,13 +816,13 @@ export const COMPARISONS: readonly Comparison[] = [
     maker: "T3 Tools",
     title: "T3 Code alternative: Threadlines vs T3 Code",
     description:
-      "Threadlines began as a fork of T3 Code. Compare both free, MIT-licensed apps across multi-agent rooms, Mac and Chrome control, Jujutsu, Fleet, and mobile apps.",
-    headline: "A T3 Code alternative with rooms, Jujutsu, and Mac control",
+      "Threadlines forked from T3 Code. Compare both free, MIT apps on multi-agent rooms, Mac and Windows app control, Chrome control, Jujutsu, and phone apps.",
+    headline: "A T3 Code alternative with rooms, Jujutsu, and desktop control",
     summary:
-      "The open-source app Threadlines began from. Threadlines adds multi-agent rooms, Mac and Chrome control, Jujutsu, and zero-account Fleet; T3 Code adds native phone apps and Linear.",
+      "The open-source app Threadlines began from. Threadlines adds multi-agent rooms, Mac and Windows app control, Chrome control, Jujutsu, and zero-account Fleet; T3 Code adds native phone apps and Linear.",
     intro:
-      "Threadlines began as a fork of T3 Code, and both are free, MIT-licensed apps for the agents you pay for. Threadlines adds multi-agent rooms, Mac app and Chrome control, Jujutsu, and zero-account Fleet. T3 Code goes further on native phone apps, Linear, and multi-repo projects.",
-    otherVersion: "0.1.16",
+      "Threadlines began as a fork of T3 Code, and both are free, MIT-licensed apps for the agents you pay for. Threadlines adds multi-agent rooms, Mac and Windows app control, Chrome control, Jujutsu, and zero-account Fleet. T3 Code goes further on native phone apps, Linear, and multi-repo projects.",
+    otherVersion: "0.1.18",
     rows: [
       {
         group: "Where they differ most",
@@ -829,7 +841,7 @@ export const COMPARISONS: readonly Comparison[] = [
         },
         other: {
           mark: "partial",
-          text: "Window SnapShots and built-in browser with cookie import",
+          text: "Window SnapShots, built-in browser, Claude in Chrome with its extension",
         },
       },
       {
@@ -870,8 +882,14 @@ export const COMPARISONS: readonly Comparison[] = [
         group: "Where they differ most",
         icon: "undo",
         label: "Undo in a shared folder",
-        threadlines: { mark: "yes", text: "Undoes only that thread's changes" },
-        other: { mark: "partial", text: "Worktrees only, restores your edits too" },
+        threadlines: {
+          mark: "partial",
+          text: "Undoes only that thread's changes; off for good once you add a second agent",
+        },
+        other: {
+          mark: "partial",
+          text: "Only in worktrees no other thread shares; rolls back your edits too",
+        },
       },
       {
         group: "Agents and automation",
@@ -879,7 +897,7 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "Agents",
         threadlines: THREADLINES_AGENTS,
         other: {
-          text: "Nine built-in (adds Kiro), plus ACP registry agents",
+          text: "Ten built-in (adds GitHub Copilot and Kiro), plus ACP registry agents",
         },
       },
       {
@@ -921,7 +939,7 @@ export const COMPARISONS: readonly Comparison[] = [
           mark: "yes",
           text: "GitHub, GitLab, Bitbucket, Azure, Gitea, Forgejo, Codeberg",
         },
-        other: { mark: "yes", text: "Those, plus GitCafe, Cursor Origin, TanStack Source (beta)" },
+        other: { mark: "yes", text: "Those, plus GitCafe, Cursor Origin, TanStack Source" },
       },
       {
         group: "Code, workspace, and basics",
@@ -931,7 +949,7 @@ export const COMPARISONS: readonly Comparison[] = [
           mark: "partial",
           text: "7 trackers, including GitHub, GitLab, Jira, Azure, Forgejo",
         },
-        other: { mark: "yes", text: "Those, plus Linear and TanStack Source (beta)" },
+        other: { mark: "yes", text: "Those, plus Linear and TanStack Source" },
       },
       {
         group: "Code, workspace, and basics",
@@ -963,18 +981,53 @@ export const COMPARISONS: readonly Comparison[] = [
       },
     ],
     pickThreadlines: [
-      "You want multiple agents sharing one room to debug, answer side questions, and review each other's work.",
-      "You want agents to control approved native Mac apps or real Chrome tabs with no browser extension.",
+      "You want several agents in one thread, answering side questions and reviewing each other's work.",
+      "You want agents to use Mac and Windows apps you approve, or your real Chrome tabs without an extension.",
       "You use Jujutsu (jj) alongside or instead of Git.",
-      "You want phone alerts, cloud assistants, and Fleet across your computers with no account or host cap.",
-      "You want to move rooms and child thread families across computers (starting even while busy), or undo one thread's work in a shared folder.",
+      "You want phone alerts, cloud assistants, and linked computers with no account and no machine limit.",
+      "You run several threads in one folder and want to undo one thread's work. Adding a second agent to a thread turns undo off for good.",
     ],
     pickOther: [
-      "You want native iOS and Android apps with widgets, Live Activities, or a hosted web client (app.t3.codes).",
-      "You work from Linear issues, multi-repo projects, or durable TypeScript workflows.",
-      "You want pooled subscription limits across machines and hubs, or 1Password secrets integration.",
-      "You drive physical Android devices, Simlock pools, or host code on GitCafe or Cursor Origin.",
-      "You'd rather use the bigger project, with over 102,000 GitHub stars.",
+      "You want native iOS and Android apps with widgets and Live Activities.",
+      "You work from Linear issues, multi-repo projects, or TypeScript workflows.",
+      "You want GitHub Copilot or Kiro built in, or secrets from 1Password.",
+      "You test on physical Android devices, or host code on GitCafe or Cursor Origin.",
+      "You'd rather use the bigger project, with over 113,000 GitHub stars.",
+    ],
+    picksFirst: true,
+    alternatives: [
+      {
+        slug: "orca",
+        pickIf:
+          "You want a code editor beside your agents, and bots your team can message in Slack",
+        runsOn: "macOS, Windows, Linux",
+        price: "Free, MIT",
+      },
+      {
+        slug: "paradev",
+        pickIf: "You want hosted cloud workspaces and team features",
+        runsOn: "macOS, with an experimental Linux build",
+        price: "Free locally for one user, MIT; Pro $20 per user a month",
+      },
+      {
+        slug: "synara",
+        pickIf: "You want a coordinator chat with shared memory, or a code editor with a debugger",
+        runsOn: "macOS, Windows, Linux",
+        price: "Free, MIT; remote access and iPhone app (beta) $9.99 a month",
+      },
+      {
+        slug: "emdash",
+        pickIf: "You start tasks from Asana, Trello, Notion or another of its 12 issue trackers",
+        runsOn: "macOS, Windows, Linux",
+        price: "Free, Apache 2.0; new work has moved to Emdash 2.0",
+      },
+      {
+        slug: "monocode",
+        pickIf:
+          "You want split panes, a Git history graph, and a phone companion (iPhone beta, Android from source)",
+        runsOn: "macOS, Windows, Linux",
+        price: "Free, MIT",
+      },
     ],
     switching: {
       heading: "Coming from T3 Code",
@@ -1029,12 +1082,16 @@ export const COMPARISONS: readonly Comparison[] = [
           "Your repos, Git branches, worktrees, personal skills, and shared CLI sign-ins (Claude Code, Codex, OpenCode, Pi, Muse Code, and fx) carry over right away. Antigravity and Grok Build sign in separately per app, old chats stay in T3 Code, and setup commands from t3.json are added as project actions in Threadlines.",
       },
     ],
-    checkedOn: "2026-12-16",
+    checkedOn: "2026-12-27",
     sources: [
       { label: "T3 Code's README", url: "https://github.com/pingdotgg/t3code" },
       {
-        label: "v0.1.16 release notes",
-        url: "https://github.com/pingdotgg/t3code/releases/tag/v0.1.16",
+        label: "v0.1.18 release notes",
+        url: "https://github.com/pingdotgg/t3code/releases/tag/v0.1.18",
+      },
+      {
+        label: "Claude docs",
+        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md",
       },
       {
         label: "source control docs",
@@ -2084,12 +2141,12 @@ export const COMPARISONS: readonly Comparison[] = [
     maker: "Paradev, formerly Superset",
     title: "Paradev (Superset) alternative for Windows and Linux: Threadlines vs Paradev",
     description:
-      "Comparing Paradev (Superset) alternatives? Both are MIT. Threadlines adds Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
+      "Comparing Paradev (Superset) alternatives? Both are MIT. Threadlines adds supported Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
     headline: "A Paradev (Superset) alternative for Windows and Linux",
     summary:
       "Formerly Superset. MIT-licensed Mac app with paid Pro plans for cloud workspaces, mobile and automations. Threadlines adds Windows, multi-agent rooms and free Fleet.",
     intro:
-      "Paradev, formerly Superset, is an MIT-licensed Mac app with paid plans for cloud workspaces, remote access, automations and mobile apps. Threadlines is MIT-licensed too, adding Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
+      "Paradev, formerly Superset, is an MIT-licensed Mac app with paid plans for cloud workspaces, remote access, automations and mobile apps. Threadlines is MIT-licensed too, adding supported Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
     otherVersion: "2.0.19",
     rows: [
       {

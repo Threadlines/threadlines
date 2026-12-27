@@ -5,8 +5,11 @@ import Layout from "../../layouts/Layout.astro";
 import { comparisonPath, COMPARISONS } from "../../lib/comparisons";
 import { absoluteSiteUrl, ORGANIZATION_ID } from "../../lib/site";
 
-// Search snippets cut off long lists, so the title and description name the first few apps.
-const leadNames = COMPARISONS.slice(0, 3).map((comparison) => comparison.name);
+// Search snippets cut off long lists, so the title and description name a few apps, skipping any
+// that are shutting down or changing hands.
+const leadNames = COMPARISONS.filter((comparison) => !comparison.status)
+  .slice(0, 3)
+  .map((comparison) => comparison.name);
 const title = `Alternatives to ${leadNames.slice(0, 2).join(", ")} and more | Threadlines`;
 const description = `Alternatives to ${leadNames.join(", ")} and ${COMPARISONS.length - leadNames.length} more coding agent apps, side by side with Threadlines, including where they're ahead.`;
 const formatDate = (isoDate: string) =>
