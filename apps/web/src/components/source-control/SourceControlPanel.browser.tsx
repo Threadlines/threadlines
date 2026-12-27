@@ -4042,6 +4042,93 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
+  it("takes the last failure's notice down when the action is tried again", async () => {
+    gitActionMock.runStackedAction
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Git command failed in GitVcsDriver.commit: index.lock exists"), {
+          _tag: "GitCommandError",
+          detail: "index.lock exists",
+        }),
+      )
+      .mockResolvedValueOnce({
+        action: "commit",
+        branch: { status: "skipped_not_requested" },
+        commit: { status: "created", commitSha: "b".repeat(40), subject: "Add the cart" },
+        push: { status: "skipped_not_requested" },
+        pr: { status: "skipped_not_requested" },
+        toast: { title: "Committed", description: "Add the cart", cta: { kind: "none" } },
+      } satisfies GitRunStackedActionResult);
+    gitActionMock.toastAdd.mockReturnValueOnce("failure-notice");
+    const mounted = await renderPanel({
+      status: makeStatus({
+        hasUpstream: false,
+        hasPrimaryRemote: false,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [{ path: "src/cart.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+          insertions: 2,
+          deletions: 0,
+        },
+      }),
+    });
+
+    try {
+      const commit = page.getByRole("button", { name: "Generate & commit all" });
+      await commit.click();
+      await vi.waitFor(() =>
+        expect(gitActionMock.toastAdd).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            title: "Couldn't finish the Git action",
+            description: "index.lock exists",
+          }),
+        ),
+      );
+      expect(gitActionMock.toastClose).not.toHaveBeenCalled();
+
+      await commit.click();
+      await vi.waitFor(() =>
+        expect(gitActionMock.toastAdd).toHaveBeenLastCalledWith(
+          expect.objectContaining({ title: "Committed" }),
+        ),
+      );
+      expect(gitActionMock.toastClose.mock.calls).toEqual([["failure-notice"]]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("takes a failed pull's notice down when the pull is tried again", async () => {
+    const pull: EnvironmentApi["vcs"]["pull"] = vi.fn(async () => {
+      throw new Error("Could not resolve host");
+    });
+    const mounted = await renderPanel({
+      status: makeStatus({ behindCount: 2 }),
+      environmentApi: makeEnvironmentApi({ vcs: { pull } }),
+    });
+    const pulls = () =>
+      gitActionMock.toastPromise.mock.calls.map(
+        (call) =>
+          (call as unknown[])[1] as {
+            loading: { id: string };
+            error: (error: unknown) => unknown;
+          },
+      );
+
+    try {
+      const button = page.getByRole("button", { name: /^Pull/ }).first();
+      await button.click();
+      await vi.waitFor(() => expect(pulls()).toHaveLength(1));
+      pulls()[0]!.error(new Error("Could not resolve host"));
+      expect(gitActionMock.toastClose).not.toHaveBeenCalled();
+      await expect.element(button).toBeEnabled();
+      await button.click();
+      await vi.waitFor(() => expect(pulls()).toHaveLength(2));
+      expect(gitActionMock.toastClose.mock.calls).toEqual([[pulls()[0]!.loading.id]]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("asks for a missing name and email, then runs the same commit with them", async () => {
     gitActionMock.runStackedAction
       .mockRejectedValueOnce(

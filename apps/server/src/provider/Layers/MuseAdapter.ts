@@ -1932,7 +1932,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           requestId: RuntimeRequestId.make(requestId),
           payload: {
             requestType,
-            ...(detail ? { detail: detail.slice(0, 2_000) } : {}),
+            ...(detail ? { detail } : {}),
             ...(reason ? { reason } : {}),
             availableDecisions: museAvailableDecisions(approval.availableChoices),
             args: {

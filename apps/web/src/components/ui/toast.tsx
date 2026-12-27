@@ -128,7 +128,7 @@ interface NoticeManager {
   readonly promise: <Value>(
     promiseValue: Promise<Value>,
     options: {
-      readonly loading: string | NoticeUpdateOptions;
+      readonly loading: string | NoticeAddOptions;
       readonly success: NoticePromiseOption<Value>;
       readonly error: NoticePromiseOption<unknown>;
     },
@@ -758,10 +758,9 @@ function ToastProvider({ children, position = "top-right", ...props }: ToastProv
   );
 }
 
-function Toasts({ position = "top-right" }: { position: ToastPosition }) {
+function Toasts({ position: restingPosition }: { position: ToastPosition }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const activeThreadRef = useActiveThreadRefFromRoute();
-  const isTop = position.startsWith("top");
   const stackToasts = selectStackNotices(
     toasts.filter((toast) => shouldRenderThreadScopedToast(toast.data, activeThreadRef)),
   );
@@ -772,7 +771,11 @@ function Toasts({ position = "top-right" }: { position: ToastPosition }) {
   });
   const visibleToasts = stackToasts.filter((toast) => !backdrops.leftBehind?.has(noticeKey(toast)));
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
-  const placement = useNoticePlacement();
+  const placement = useNoticePlacement(backdrops.leftBehind !== null);
+  const position = placement.atBottom
+    ? (restingPosition.replace("top", "bottom") as ToastPosition)
+    : restingPosition;
+  const isTop = position.startsWith("top");
   const windowInFront = usePageAttended();
   const hiddenForThread = toasts.filter(
     (toast) =>

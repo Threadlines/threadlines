@@ -121,17 +121,26 @@ const NOTICE_ROOM = "22rem";
  * Where the notices sit at the window's right edge: beside the right panel,
  * docked or floating (`--right-panel-inset`). A floating panel can leave too
  * little room for that; then they go over it (`overPanel`), never under.
+ * Notices above a dialog's backdrop (`aboveBackdrop`) keep clear of the dialog:
+ * over a docked panel, which the backdrop covers too, and `atBottom`, since a
+ * dialog rests in the upper part of the window. Not on a phone, where dialogs
+ * come up from the bottom.
  */
-export function useNoticePlacement(): {
+export function useNoticePlacement(aboveBackdrop: boolean): {
   readonly style: CSSProperties;
   readonly overPanel: boolean;
+  readonly atBottom: boolean;
 } {
-  const endInset = useMainAreaStore((bounds) => bounds.endInset);
+  const isWide = useMediaQuery("sm");
+  const dockedInset = useMainAreaStore((bounds) => bounds.endInset);
+  const endInset = aboveBackdrop ? 0 : dockedInset;
   const floatingInset = useMainAreaStore((bounds) => bounds.floatingInset);
   const hasRoom = useMediaQuery(`(min-width: calc(${floatingInset}px + ${NOTICE_ROOM}))`);
   const inset = hasRoom ? Math.max(endInset, floatingInset) : endInset;
   return {
     style: { "--right-panel-inset": `${inset}px` } as CSSProperties,
     overPanel: floatingInset > 0 && !hasRoom,
+    // The backdrop of a floating panel is its own, with no dialog to clear.
+    atBottom: aboveBackdrop && isWide && floatingInset === 0,
   };
 }

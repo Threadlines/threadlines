@@ -41,9 +41,9 @@ function toApprovalRequestId(value: string | undefined): ApprovalRequestId | und
   return value === undefined ? undefined : ApprovalRequestId.make(value);
 }
 
-const APPROVAL_DETAIL_LIMIT = 600;
-// What the agent says about an approval can spell out what approving grants
-// (folders, hosts): kept nearly whole so nothing in it is cut from view.
+// What an approval would run, and what the agent says about it (folders, hosts
+// it grants): kept nearly whole so nothing in it is cut from view.
+const APPROVAL_DETAIL_LIMIT = 4000;
 const APPROVAL_NOTE_LIMIT = 4000;
 // Every valid DNS host or IP:port fits well under 300 chars; keep every
 // distinct host in the list so approving never hides a destination behind a cap.
@@ -110,6 +110,15 @@ function workflowApprovalPreview(args: unknown): Record<string, unknown> | undef
     phases: meta?.phases ?? [],
     ...(script !== undefined ? { script: script.slice(0, WORKFLOW_APPROVAL_SCRIPT_LIMIT) } : {}),
   };
+}
+
+/** Both ends of a very long command: the end can change what the start does. */
+function clipApprovalDetail(value: string): string {
+  if (value.length <= APPROVAL_DETAIL_LIMIT) return value;
+  const kept = APPROVAL_DETAIL_LIMIT - 100;
+  const start = value.slice(0, kept / 2).replace(/[\uD800-\uDBFF]$/u, "");
+  const end = value.slice(-kept / 2).replace(/^[\uDC00-\uDFFF]/u, "");
+  return `${start}\n\n... ${value.length - start.length - end.length} characters left out here ...\n\n${end}`;
 }
 
 function truncateDetail(value: string, limit = 180): string {
@@ -770,9 +779,7 @@ export function projectRuntimeEventToActivities(
             ...(workflowPreview ? { workflowPreview } : {}),
             // The approval panel shows this as the thing being approved, so
             // keep more of it than a one-line activity detail.
-            ...(event.payload.detail
-              ? { detail: truncateDetail(event.payload.detail, APPROVAL_DETAIL_LIMIT) }
-              : {}),
+            ...(event.payload.detail ? { detail: clipApprovalDetail(event.payload.detail) } : {}),
             // The agent's own words about the request, shown with it.
             ...(event.payload.title
               ? { title: truncateDetail(event.payload.title, APPROVAL_NOTE_LIMIT) }

@@ -12571,9 +12571,10 @@ describe("ClaudeAdapterLive", () => {
         return;
       }
 
+      const command = `echo ${"a".repeat(3_000)} | sh`;
       const permissionPromise = canUseTool(
         "Bash",
-        { command: "pwd" },
+        { command },
         {
           signal: new AbortController().signal,
           suggestions: [
@@ -12597,6 +12598,8 @@ describe("ClaudeAdapterLive", () => {
       if (requested.value.type !== "request.opened") {
         return;
       }
+      // Whole: a cut command could hide what it does.
+      assert.equal(requested.value.payload.detail, command);
       assert.deepEqual(requested.value.providerRefs, {
         providerItemId: ProviderItemId.make("tool-use-1"),
       });

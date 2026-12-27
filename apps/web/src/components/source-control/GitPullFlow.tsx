@@ -13,6 +13,11 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { gitPullMutationOptions, gitQueryKeys } from "~/lib/gitReactQuery";
 import { refreshGitStatus } from "~/lib/gitStatusState";
+import { randomUUID } from "~/lib/utils";
+import {
+  rememberGitActionFailureNotice,
+  takeGitActionFailureNotice,
+} from "../gitActionProgressState";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -178,8 +183,14 @@ export function useGitPull(input: {
       const requestTarget: GitPullTarget = { environmentId, cwd };
       // The server broadcasts status and the mutation invalidates refs and the graph on either outcome.
       const promise = pullMutation.mutateAsync(options);
+      // The one notice this pull has. Its failure goes when the checkout's next
+      // pull or commit starts, so it can't hide that this one worked.
+      const noticeId = `git-pull:${randomUUID()}`;
+      const lastFailureNoticeId = takeGitActionFailureNotice(requestTarget);
+      if (lastFailureNoticeId !== null) toastManager.close(lastFailureNoticeId);
       void toastManager.promise<Awaited<ReturnType<typeof pullMutation.mutateAsync>>>(promise, {
         loading: {
+          id: noticeId,
           title: options?.historyReconciliation
             ? isJj
               ? "Updating bookmark from rewritten upstream..."
@@ -261,6 +272,7 @@ export function useGitPull(input: {
           }
         },
         error: (error) => {
+          rememberGitActionFailureNotice(requestTarget, noticeId);
           const remoteAuthFailure = gitRemoteAuthFailureFromError(error);
           if (remoteAuthFailure) {
             return failureNotice({

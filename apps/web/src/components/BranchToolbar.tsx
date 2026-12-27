@@ -467,28 +467,23 @@ export const BranchToolbar = memo(function BranchToolbar({
           onExistingWorktreeSelect={onExistingWorktreeSelect}
         />
         {hasBranches ? (
-          <>
-            {" "}
-            {sentence.branchPreposition}{" "}
-            <BranchToolbarBranchSelector
-              presentation="sentence"
-              environmentId={environmentId}
-              threadId={threadId}
-              {...(draftId ? { draftId } : {})}
-              envLocked={envLocked}
-              locked={branchLocked}
-              {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
-              {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
-              {...(activeThreadBranchOverrideFromSetting
-                ? { activeThreadBranchOverrideFromSetting }
-                : {})}
-              {...(onActiveThreadBranchOverrideChange
-                ? { onActiveThreadBranchOverrideChange }
-                : {})}
-              {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
-              {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
-            />
-          </>
+          <BranchToolbarBranchSelector
+            presentation="sentence"
+            preposition={sentence.branchPreposition}
+            environmentId={environmentId}
+            threadId={threadId}
+            {...(draftId ? { draftId } : {})}
+            envLocked={envLocked}
+            locked={branchLocked}
+            {...(effectiveEnvModeOverride ? { effectiveEnvModeOverride } : {})}
+            {...(activeThreadBranchOverride !== undefined ? { activeThreadBranchOverride } : {})}
+            {...(activeThreadBranchOverrideFromSetting
+              ? { activeThreadBranchOverrideFromSetting }
+              : {})}
+            {...(onActiveThreadBranchOverrideChange ? { onActiveThreadBranchOverrideChange } : {})}
+            {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
+            {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+          />
         ) : null}
         .
       </div>

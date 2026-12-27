@@ -72,14 +72,22 @@ import {
   registerChatViewSuiteHooks,
 } from "./ChatView.browser-harness";
 
-const gitStatusMock = vi.hoisted(() => ({ data: null as VcsStatusResult | null }));
+const gitStatusMock = vi.hoisted(() => ({
+  data: null as VcsStatusResult | null,
+  isPending: false,
+}));
 
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
   // to be missing; these suites never exercise a deleted checkout.
   getGitStatusSnapshot: () => ({ data: null, error: null, cause: null, isPending: false }),
   GIT_STATUS_STALE_MESSAGE: "Source control status isn't updating.",
-  useGitStatus: () => ({ data: gitStatusMock.data, error: null, cause: null, isPending: false }),
+  useGitStatus: () => ({
+    data: gitStatusMock.data,
+    error: null,
+    cause: null,
+    isPending: gitStatusMock.isPending,
+  }),
   useGitStatuses: () => new Map(),
   rebuildGitStatusSubscription: () => undefined,
   refreshGitStatus: () => Promise.resolve(null),
@@ -2394,6 +2402,47 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       );
     } finally {
       gitStatusMock.data = null;
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks for a branch only once Git has said whether the folder has any", async () => {
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {
+        [THREAD_KEY]: {
+          threadId: THREAD_ID,
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          projectId: PROJECT_ID,
+          logicalProjectKey: PROJECT_DRAFT_KEY,
+          createdAt: NOW_ISO,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          envMode: "local",
+        },
+      },
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {
+        [PROJECT_DRAFT_KEY]: THREAD_KEY,
+      },
+    });
+    gitStatusMock.isPending = true;
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createDraftOnlySnapshot(),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.vcsListRefs
+          ? { isRepo: false, hasPrimaryRemote: false, nextCursor: null, totalCount: 0, refs: [] }
+          : undefined,
+    });
+
+    try {
+      const sentence = page.getByTestId("branch-toolbar-sentence");
+      await expect.element(sentence).toHaveTextContent("Runs in the current checkout.");
+      await waitForLayout();
+      expect(sentence.element().textContent).toBe("Runs in the current checkout.");
+    } finally {
+      gitStatusMock.isPending = false;
       await mounted.cleanup();
     }
   });

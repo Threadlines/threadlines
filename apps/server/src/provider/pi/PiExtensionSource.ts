@@ -185,9 +185,11 @@ function inputJson(input: unknown): string {
   }
 }
 
-// What the approval card shows; never what a grant is matched on.
+// What the approval card shows; never what a grant is matched on. Both ends
+// of a huge one: the end of a command can change what its start does.
 function inputSummary(input: unknown): string {
-  return inputJson(input).slice(0, 4000);
+  const json = inputJson(input);
+  return json.length > 40000 ? json.slice(0, 20000) + " ... " + json.slice(-20000) : json;
 }
 
 function parseRpcBody(body: string, contentType: string): any {

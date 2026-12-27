@@ -1,6 +1,6 @@
 import type { ProviderDriverKind, ProviderInstanceId } from "@threadlines/contracts";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { useServerProviders } from "../../rpc/serverState";
 import { useProviderUpdateRunner } from "../settings/useProviderUpdateRunner";
@@ -17,6 +17,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
+import { useSecondAgentDialogStore } from "./secondAgentDialogStore";
 
 /**
  * Installs or signs in to another agent without leaving the thread, with the
@@ -54,6 +55,10 @@ function AddSecondAgent({
   readonly onLeave: () => void;
 }) {
   const { agents, pending, install, turnOn } = useSetupAgents({ turnOnFound: false });
+  useEffect(() => {
+    useSecondAgentDialogStore.setState({ isOnScreen: true });
+    return () => useSecondAgentDialogStore.setState({ isOnScreen: false });
+  }, []);
   const updateRunner = useProviderUpdateRunner(useServerProviders());
   // The rows chosen when it opened stay: an agent getting ready must not
   // move the one next to it.

@@ -409,8 +409,8 @@ export function resolveSourceControlPrimaryAction(input: {
   }
 
   const hasChanges = Boolean(status?.hasWorkingTreeChanges);
-  // A project that was never published has nowhere to push to.
-  const nowhereToPush = Boolean(status?.isRepo && !status.hasUpstream && !status.hasPrimaryRemote);
+  // A folder without Git, or a project that was never published, has nowhere to push to.
+  const nowhereToPush = Boolean(status && !status.hasUpstream && !status.hasPrimaryRemote);
   if (input.defaultCommitAction === "commit" || nowhereToPush) {
     const label =
       !hasChanges || isJj

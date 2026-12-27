@@ -606,6 +606,9 @@ describe("Grok Build tool approvals and URL prompts", () => {
         expect(yield* reply(shell.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
           detail: expect.stringContaining("Unknown pending approval request"),
         });
+        const long = `echo ${"a".repeat(3_000)} | sh`;
+        ask("long", { kind: "shell", command: long, workingDirectory: cwd });
+        yield* check("long", "command_execution_approval", long, "decline", rejected);
         const mcp = { kind: "mcp", toolName: "query", args: { key: "value" } } as const;
         ask("browser", { ...mcp, serverName: "threadlines_browser" });
         ask("file", { kind: "read", path });
@@ -622,7 +625,7 @@ describe("Grok Build tool approvals and URL prompts", () => {
           tool: "query",
           input: mcp.args,
         });
-        expect(responses().slice(1, 3)).toEqual(
+        expect(responses().slice(2, 4)).toEqual(
           ["browser", "file"].map((approvalId) => ({
             sessionKey: run.sessionKey,
             approvalId,

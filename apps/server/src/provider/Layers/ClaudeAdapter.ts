@@ -3229,7 +3229,11 @@ function summarizeGenericToolArguments(input: Record<string, unknown>): string |
 function summarizeToolRequest(
   toolName: string,
   input: Record<string, unknown>,
-  options?: { readonly cwd?: string | undefined },
+  options?: {
+    readonly cwd?: string | undefined;
+    /** For an approval, where a cut command could hide what it does. */
+    readonly wholeCommand?: boolean;
+  },
 ): string {
   const cwd = options?.cwd;
   const text = nonEmptyString;
@@ -3241,7 +3245,7 @@ function summarizeToolRequest(
   const itemType = classifyToolItemType(toolName);
   const command = text(input.command ?? input.cmd);
   if (command && itemType === "command_execution") {
-    return command.slice(0, 400);
+    return options?.wholeCommand ? command : command.slice(0, 400);
   }
 
   switch (toolName.toLowerCase()) {
@@ -11711,7 +11715,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
         const requestType = classifyRequestType(toolName);
-        const detail = summarizeToolRequest(toolName, toolInput, { cwd: input.cwd });
+        const detail = summarizeToolRequest(toolName, toolInput, {
+          cwd: input.cwd,
+          wholeCommand: true,
+        });
         // A workflow launched from a file or by name: the approval shows the
         // plan from that script. One passed inline is already in the input.
         const workflowScript =

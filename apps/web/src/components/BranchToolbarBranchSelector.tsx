@@ -78,6 +78,8 @@ interface BranchToolbarBranchSelectorProps {
    * from it or works on it.
    */
   presentation?: "chip" | "sentence";
+  /** The word a sentence needs before the branch ("on", "from"). */
+  preposition?: string;
   environmentId: EnvironmentId;
   threadId: ThreadId;
   draftId?: DraftId;
@@ -124,6 +126,7 @@ function getBranchTriggerLabel(input: {
 export function BranchToolbarBranchSelector({
   className,
   presentation = "chip",
+  preposition,
   environmentId,
   threadId,
   draftId,
@@ -714,6 +717,14 @@ export function BranchToolbarBranchSelector({
   const triggerDisabled =
     locked || (isBranchesSearchPending && refs.length === 0) || isBranchActionPending;
 
+  // Until the status arrives nobody knows if the folder has branches at all,
+  // so nothing asks to pick one yet.
+  const branchIsUnknown =
+    resolvedActiveBranch === null &&
+    pendingWorktreeBaseLabel === null &&
+    branchStatusQuery.data === null &&
+    branchStatusQuery.isPending;
+
   function renderPickerItem(itemValue: string, index: number) {
     if (checkoutPullRequestItemValue && itemValue === checkoutPullRequestItemValue) {
       return (
@@ -778,8 +789,11 @@ export function BranchToolbarBranchSelector({
     );
   }
 
+  if (branchIsUnknown) return null;
+
   return (
     <>
+      {preposition ? ` ${preposition} ` : null}
       <AlertDialog
         open={pendingWorkingTreeAction !== null}
         onOpenChange={(open) => {

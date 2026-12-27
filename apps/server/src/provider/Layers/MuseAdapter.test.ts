@@ -1168,8 +1168,10 @@ describe("MuseAdapter", () => {
       const host = hosts[0]!;
       yield* host.notify("turn/started", { sessionId: SESSION, turnId: turn.turnId });
       // The request and the notification carry the same approval: one card.
+      const command = `rm -rf build ${"a".repeat(3_000)} | sh`;
       const approval = {
         ...shellApproval({ approvalId: "a-1", turnId: turn.turnId }),
+        subject: { kind: "shell", command },
         judgeEscalated: true,
         reviewerReason: " This removes the build directory. ",
       };
@@ -1177,7 +1179,7 @@ describe("MuseAdapter", () => {
       yield* host.notify("approval/requested", approval);
       const opened = yield* nextEvent((event) => event.type === "request.opened");
       expect(opened.payload).toMatchObject({
-        detail: "rm -rf build",
+        detail: command,
         reason: "This removes the build directory.",
       });
       expect(opened.type === "request.opened" && opened.payload.availableDecisions).toEqual([

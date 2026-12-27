@@ -28,6 +28,7 @@ import {
 } from "../providerUpdateRunStore";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../rpc/atomRegistry";
 import { setServerConfigSnapshot } from "../rpc/serverState";
+import { useSecondAgentDialogStore } from "./chat/secondAgentDialogStore";
 import { ProviderUpdateProgress } from "./ProviderUpdateProgress";
 import { ToastProvider, toastManager } from "./ui/toast";
 import { resetTestPage } from "../lib/testPage.browser-harness";
@@ -203,6 +204,22 @@ describe("ProviderUpdateProgress", () => {
         notice,
       );
     } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("leaves an install to the second-agent dialog until it closes", async () => {
+    useSecondAgentDialogStore.setState({ isOnScreen: true });
+    setServerConfigSnapshot(serverConfig(running));
+    const mounted = await mountProgress();
+
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(noticeTitles()).toEqual([]);
+      useSecondAgentDialogStore.setState({ isOnScreen: false });
+      await vi.waitFor(() => expect(noticeTitles()).toEqual(["Updating Codex"]));
+    } finally {
+      useSecondAgentDialogStore.setState({ isOnScreen: false });
       await mounted.unmount();
     }
   });

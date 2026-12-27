@@ -5,7 +5,11 @@ import { page } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 
 import { resetTestPage } from "../lib/testPage.browser-harness";
-import { publishFloatingPanelInset } from "../mainAreaLayout";
+import {
+  publishFloatingPanelInset,
+  publishMainAreaEndInset,
+  publishMainAreaStart,
+} from "../mainAreaLayout";
 
 // Notices read the open thread from the route; there is none here.
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -26,6 +30,10 @@ describe("RightPanelSheet", () => {
   });
 
   it("leaves an older notice behind a dialog, and shows a new one over it", async () => {
+    await page.viewport(1200, 700);
+    // The thread list, and a docked panel, which the dialog's backdrop covers.
+    publishMainAreaStart(290);
+    publishMainAreaEndInset(400);
     const app = (open: boolean) => (
       <ToastProvider>
         <Dialog open={open}>
@@ -49,15 +57,33 @@ describe("RightPanelSheet", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(layers.notices()).toBeLessThan(layers.dialog);
+      const notices = document.querySelector("[data-slot='toast-viewport']")!;
+      expect(notices.getBoundingClientRect().right).toBeLessThanOrEqual(800);
 
       toastManager.add({ type: "error", title: "Couldn't install Codex", timeout: 0 });
       await vi.waitFor(() => expect(layers.notices()).toBeGreaterThan(layers.dialog));
       // Up there the old one would cover the dialog's buttons after all.
       await expect.element(page.getByText("Couldn't push")).not.toBeInTheDocument();
+      // Clear of the dialog, wherever the page's center is.
+      const isClear = () => {
+        const notice = Array.from(document.querySelectorAll("[data-slot='toast-title']"))
+          .find((title) => title.textContent === "Couldn't install Codex")!
+          .closest("[data-type]")!
+          .getBoundingClientRect();
+        const dialog = document
+          .querySelector("[data-slot='dialog-popup']")!
+          .getBoundingClientRect();
+        return notice.left >= dialog.right || notice.top >= dialog.bottom;
+      };
+      await vi.waitFor(() => expect(isClear()).toBe(true));
+      publishMainAreaEndInset(0);
+      await vi.waitFor(() => expect(isClear()).toBe(true));
 
       await mounted.rerender(app(false));
       await expect.element(page.getByText("Couldn't push")).toBeVisible();
     } finally {
+      publishMainAreaStart(0);
+      publishMainAreaEndInset(0);
       await mounted.unmount();
     }
   });

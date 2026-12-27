@@ -197,7 +197,9 @@ import {
 import {
   dispatchGitActionProgressEvent,
   finishGitActionProgress,
+  rememberGitActionFailureNotice,
   startGitActionProgress,
+  takeGitActionFailureNotice,
   useGitActionProgressView,
 } from "../gitActionProgressState";
 import {
@@ -3446,6 +3448,10 @@ export function SourceControlPanel({
       // survives this panel unmounting (diff viewer, route swaps) mid-action.
       const progressTarget = { environmentId: originEnvironmentId, cwd: originCwd };
       startGitActionProgress(progressTarget, { actionId, initialTitle });
+      // A new try replaces what the last one said: an error left in front would
+      // hide that this one worked.
+      const lastFailureNoticeId = takeGitActionFailureNotice(progressTarget);
+      if (lastFailureNoticeId !== null) toastManager.close(lastFailureNoticeId);
 
       const applyProgressEvent = (event: GitActionProgressEvent) => {
         dispatchGitActionProgressEvent(progressTarget, event);
@@ -3687,13 +3693,14 @@ export function SourceControlPanel({
         }
 
         if (!options?.suppressFailureToast && !openedRecoveryDialog) {
-          toastManager.add(
+          const failureNoticeId = toastManager.add(
             failureNotice({
               title: "Couldn't finish the Git action",
               reason,
               ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
             }),
           );
+          rememberGitActionFailureNotice(progressTarget, failureNoticeId);
         }
         return { ok: false, error: reason };
       }
