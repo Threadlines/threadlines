@@ -1181,10 +1181,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       ...(thread.modelSelection.instanceId !== picked ? { savesPick: true as const } : {}),
     };
   }
-  const unchangedFor = (instanceId: ProviderInstanceId) => ({
+  const unchangedFor = (instanceId: ProviderInstanceId, pickedInstanceId?: ProviderInstanceId) => ({
     modelSelection: { ...selection, instanceId },
     switched: false,
-    binding: usageBinding(snapshot.providers, instanceId, instanceId),
+    binding: {
+      ...usageBinding(snapshot.providers, instanceId, instanceId),
+      ...(pickedInstanceId ? { pickedInstanceId } : {}),
+    },
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
   // The backup's session holds nothing yet, so any account here starts from a recap.
@@ -1195,8 +1198,16 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   ) {
     return unchangedFor(selected.instanceId);
   }
+  // Implement sends the user's pick too, but its words aren't the user's own.
+  const pickedOnSend =
+    (start?.composer !== undefined || start?.sourceProposedPlan !== undefined) &&
+    !start.trigger &&
+    start.modelSelection?.instanceId === selection.instanceId;
+  // Retry still needs the Fable pick if the message stays here and never starts a turn.
+  const heldPick =
+    fable && pickedOnSend && bound !== selection.instanceId ? selection.instanceId : undefined;
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
-    return unchangedFor(bound);
+    return unchangedFor(bound, heldPick);
   }
   if (selected.instanceId === selection.instanceId && (!changedBinding || !boundEnrolled)) {
     return unchangedFor(selection.instanceId);
@@ -1241,7 +1252,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       commandType !== "thread.continue-at-reset.fire" &&
       canStay()
     ) {
-      return unchangedFor(bound);
+      return unchangedFor(bound, heldPick);
     }
     return yield* refuse(cannotSwitchYet);
   }
@@ -1254,10 +1265,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     (repeating
       ? thread.modelSelection.instanceId === selection.instanceId &&
         !(stamp?.automaticSwitchFrom && stamp.modelSelection.instanceId === selection.instanceId)
-      : // Implement sends the user's pick too, but its words aren't the user's own.
-        (start?.composer !== undefined || start?.sourceProposedPlan !== undefined) &&
-        !start.trigger &&
-        start.modelSelection?.instanceId === selection.instanceId);
+      : pickedOnSend);
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
     switched: true,

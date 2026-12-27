@@ -889,6 +889,24 @@ describe("decider continue at reset", () => {
     });
   });
 
+  it.each([
+    { by: "a typed message", command: send, pick: { pickedInstanceId: alternate } },
+    { by: "a button", command: untyped, pick: {} },
+  ])("checks for a user pick on $by while the chat is busy", async ({ command, pick }) => {
+    const thread = makeThread({ session: { ...failedSession, pendingBackgroundTaskCount: 1 } });
+    const modelSelection = { ...thread.modelSelection, instanceId: alternate };
+
+    const { events } = await run(makeReadModel(thread), { ...command, modelSelection }, routing());
+
+    const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+    expect(start?.modelSelection).toEqual(thread.modelSelection);
+    expect(start?.usageBinding).toEqual({
+      sourceInstanceId: primary,
+      fingerprint: expect.any(String),
+      ...pick,
+    });
+  });
+
   it("retries on the model the message box shows, on the same account", async () => {
     const thread = makeThread();
     const sent = thread.modelSelection;
