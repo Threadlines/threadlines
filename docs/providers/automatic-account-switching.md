@@ -25,8 +25,12 @@ when eligible rather than blocking your send.
 For Claude Fable, a model listing alone doesn't show whether a subscription covers it.
 Before switching to another account or a backup for Fable, Threadlines looks for a fresh
 weekly Fable allowance with room. It doesn't count paid usage credits as plan allowance.
-If that move is refused before the agent starts, **Retry** makes the same check again, or
-returns to the account the thread was leaving.
+If a move to another account is refused before the agent starts, **Retry** decides again. It
+starts from the account you picked while that is still in the list, or else from the one the
+thread was leaving. If your pick itself failed and has since left the list, it stays your
+choice, so Retry uses it again. Switching can still choose another account, which has to pass
+the check again. An account you pick yourself doesn't need it, whether you send a message or
+press **Implement**.
 
 After your message fails in a single-agent chat without an active goal, you can pick the
 same model on another account that shares the chat's history and press **Retry**. Both

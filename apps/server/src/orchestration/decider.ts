@@ -126,7 +126,6 @@ import {
   routeUsageSend,
   standingHandoff,
   turnBeforeBackup,
-  unfinishedMoveFrom,
   type UnsentHandoff,
   unsentHandoff,
   waitingPick,
@@ -5871,7 +5870,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
       const pick = command.type === "thread.turn.retry" ? command.retryAccount : undefined;
       const retryRoute =
-        pick || (retryParticipantId === null && keepsPickedAccount(targetThread, lastAttempt))
+        pick ||
+        (retryParticipantId === null && (yield* keepsPickedAccount(targetThread, lastAttempt)))
           ? yield* routePickedRetry(
               targetThread,
               command.type,
@@ -5888,10 +5888,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   command.type,
                   undefined,
                   retrySourceProposedPlan,
-                  // The provider already had a message it asks to send again.
-                  command.type === "thread.turn.retry"
-                    ? unfinishedMoveFrom(targetThread, lastAttempt)
-                    : undefined,
+                  lastAttempt,
                 )
               : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user

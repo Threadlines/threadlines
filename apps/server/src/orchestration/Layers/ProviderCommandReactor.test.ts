@@ -4386,14 +4386,29 @@ describe("ProviderCommandReactor", () => {
           }),
         ),
       );
+    /** The running turn finishes without an error. */
+    const endTurn = async (harness: Awaited<ReturnType<typeof createHarness>>) => {
+      const session = await projectedSession(harness);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("end-turn"),
+          threadId: ThreadId.make("thread-1"),
+          session: { ...session!, status: "ready", activeTurnId: null, lastError: null },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+    };
     const repeat = async (
       harness: Awaited<ReturnType<typeof createHarness>>,
       type: "thread.turn.retry" | "thread.turn.resend",
+      commandId = "repeat-attempt",
     ) => {
       await Effect.runPromise(
         harness.engine.dispatch({
           type,
-          commandId: CommandId.make("repeat-attempt"),
+          commandId: CommandId.make(commandId),
           threadId: ThreadId.make("thread-1"),
           messageId: asMessageId("user-message-retry this message"),
           createdAt: new Date().toISOString(),
@@ -4461,31 +4476,33 @@ describe("ProviderCommandReactor", () => {
       });
     });
 
-    it("asks for Fable proof again when a refused move is retried", async () => {
-      const fable = createModelSelection(primary, "claude-fable-5");
-      const claude = (instanceId: ProviderInstanceId, hours: number, week = true) => {
-        const login = reading(instanceId, 25, hours);
-        const { secondary } = login.accountUsage!.limits[0]!;
-        return {
-          ...login,
-          driver: ProviderDriverKind.make("claudeAgent"),
-          accountUsage: {
-            ...login.accountUsage!,
-            source: "claude-oauth-usage" as const,
-            primaryLimitId: "claude",
-            limits: [
-              {
-                limitId: "claude",
-                secondary: secondary!,
-                ...(week ? { scoped: [{ ...secondary!, scopeLabel: "Fable" }] } : {}),
-              },
-            ],
-          },
-          models: [
-            { slug: fable.model, name: "Claude Fable 5", isCustom: false, capabilities: null },
+    const fable = createModelSelection(primary, "claude-fable-5");
+    /** A Claude login whose week resets in `hours`, with or without its Fable reading. */
+    const claude = (instanceId: ProviderInstanceId, hours: number, week = true) => {
+      const login = reading(instanceId, 25, hours);
+      const { secondary } = login.accountUsage!.limits[0]!;
+      return {
+        ...login,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        accountUsage: {
+          ...login.accountUsage!,
+          source: "claude-oauth-usage" as const,
+          primaryLimitId: "claude",
+          limits: [
+            {
+              limitId: "claude",
+              secondary: secondary!,
+              ...(week ? { scoped: [{ ...secondary!, scopeLabel: "Fable" }] } : {}),
+            },
           ],
-        } satisfies ServerProvider;
-      };
+        },
+        models: [
+          { slug: fable.model, name: "Claude Fable 5", isCustom: false, capabilities: null },
+        ],
+      } satisfies ServerProvider;
+    };
+
+    it("asks for Fable proof again when a refused move is retried", async () => {
       const providers = [claude(primary, 40), claude(alternate.instanceId, 13)];
       const harness = await enrolled(providers);
       const start = harness.startSession.getMockImplementation()!;
@@ -4514,6 +4531,124 @@ describe("ProviderCommandReactor", () => {
       expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: fable });
       const thread = (await harness.readModel()).threads.find(({ id }) => id === "thread-1");
       expect(thread?.modelSelection.instanceId).toBe(primary);
+    });
+
+    it("retries from the user's pick when switching chose another account and was refused", async () => {
+      const picked = { ...fable, instanceId: ProviderInstanceId.make("codex-third") };
+      const providers = [
+        claude(primary, 5),
+        claude(alternate.instanceId, 60),
+        claude(picked.instanceId, 70),
+      ];
+      const pool = providers.map(({ instanceId }) => ({ instanceId, capPercent: 90 }));
+      const harness = await enrolled(providers, undefined, [], pool);
+      await startTurn(harness, "first", { composer: "typed", modelSelection: fable });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+      // Only the one that resets first has a Fable reading now, and it loses that on the way.
+      providers.splice(
+        0,
+        3,
+        claude(primary, 30, false),
+        claude(alternate.instanceId, 13),
+        claude(picked.instanceId, 40, false),
+      );
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = claude(alternate.instanceId, 13, false);
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+      await startTurn(harness, "second", {
+        composer: "typed",
+        modelSelection: picked,
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      expect(harness.startSession.mock.calls.at(-1)?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "second",
+        modelSelection: picked,
+        requireSharedHistory: true,
+      });
+      const thread = (await harness.readModel()).threads.find(({ id }) => id === "thread-1");
+      expect(thread?.modelSelection).toEqual(picked);
+    });
+
+    it("stays on the user's failed pick through each Retry once switching is off", async () => {
+      const picked = { ...fable, instanceId: alternate.instanceId };
+      const providers = [claude(primary, 5), claude(picked.instanceId, 60)];
+      const harness = await enrolled(providers);
+      await startTurn(harness, "first", { composer: "typed", modelSelection: fable });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+      providers.splice(0, 2, claude(primary, 30), claude(picked.instanceId, 13));
+      failNextStart(harness);
+      await startTurn(harness, "second", {
+        composer: "typed",
+        modelSelection: picked,
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+      await harness.updateServerSettings({ usageSwitchAccounts: [] });
+      failNextStart(harness);
+
+      await repeat(harness, "thread.turn.retry");
+      nextStart(harness, { resumed: true });
+      await repeat(harness, "thread.turn.retry", "repeat-again");
+
+      const onPick = [expect.anything(), { providerInstanceId: picked.instanceId }];
+      expect(harness.startSession.mock.calls.slice(1)).toMatchObject([onPick, onPick, onPick]);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "second",
+        modelSelection: picked,
+        requireSharedHistory: true,
+      });
+    });
+
+    it.each([
+      { to: "the pick itself", week: false, sentTo: "codex-third" },
+      { to: "another account", week: true, sentTo: alternate.instanceId },
+    ])("sends to $to when the chat's own account doesn't offer Fable", async ({ week, sentTo }) => {
+      const own = claude(primary, 5);
+      const picked = { ...fable, instanceId: ProviderInstanceId.make("codex-third") };
+      const providers = [
+        { ...own, models: own.models.map((model) => ({ ...model, fallbackOnly: true as const })) },
+        claude(alternate.instanceId, 13, week),
+        claude(picked.instanceId, 40, week),
+      ];
+      const pool = providers.map(({ instanceId }) => ({ instanceId, capPercent: 90 }));
+      const harness = await enrolled(providers, undefined, [], pool);
+      await startTurn(harness, "first", { composer: "typed", modelSelection: fable });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+      nextStart(harness, { resumed: true });
+
+      await startTurn(harness, "second", {
+        composer: "typed",
+        modelSelection: picked,
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "second",
+        modelSelection: { instanceId: sentTo },
+      });
     });
 
     it("retries the same pick after its failed start leaves the original session", async () => {

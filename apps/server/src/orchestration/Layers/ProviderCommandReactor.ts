@@ -5356,6 +5356,11 @@ const make = Effect.gen(function* () {
         ).kind !== "unavailable"
       );
     }
+    // The user's pick decides whether the message may change accounts, not the one it leaves.
+    const picked =
+      sourceId === selection.instanceId
+        ? undefined
+        : pool.find(({ instanceId }) => instanceId === binding.pickedInstanceId);
     const checked = selectUsageAccount({
       accounts: pool,
       providers,
@@ -5366,7 +5371,7 @@ const make = Effect.gen(function* () {
       onlyCurrent: true,
       // A return to a login that is only a backup needs no more proof of its usage than before it left.
       sourceInstanceId: accounts.some((account) => account.instanceId === selection.instanceId)
-        ? sourceId
+        ? (picked?.instanceId ?? sourceId)
         : selection.instanceId,
     });
     return checked.kind === "selected" && checked.instanceId === selection.instanceId;
