@@ -251,14 +251,46 @@ describe("ChatView (full app): a new install's next steps", () => {
   it("carries the thread on with the agent picked once the free limit is used up", async () => {
     const snapshot = answeredSnapshot("What does this do?");
     const openCode = ProviderInstanceId.make("opencode");
+    const bigPickle = { instanceId: openCode, model: "opencode/big-pickle" };
+    const claude = { instanceId: CLAUDE_TEST_PROVIDER.instanceId, model: "claude-opus-4-7" };
+    const after = (seconds: number) =>
+      new Date(Date.parse(NOW_ISO) + seconds * 1_000).toISOString();
     await using _mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: {
         ...snapshot,
         threads: snapshot.threads.map((thread) => ({
           ...thread,
-          modelSelection: { instanceId: openCode, model: "opencode/big-pickle" },
-          latestTurn: { ...thread.latestTurn!, state: "error" as const },
+          modelSelection: bigPickle,
+          messages: thread.messages.slice(0, 1),
+          latestTurn: {
+            ...thread.latestTurn!,
+            state: "error" as const,
+            assistantMessageId: null,
+          },
+          // OpenCode's failure names no turn, so nothing on it says who failed.
+          activities: [
+            {
+              id: EventId.make("activity-sent"),
+              tone: "info" as const,
+              kind: "provider.turn.preparing",
+              summary: "Preparing turn",
+              payload: { phase: "preparing", modelSelection: bigPickle },
+              turnId: null,
+              sequence: 1,
+              createdAt: after(1),
+            },
+            {
+              id: EventId.make("activity-limit"),
+              tone: "error" as const,
+              kind: "runtime.error",
+              summary: "Runtime error",
+              payload: { message: "You've hit OpenCode's free limit." },
+              turnId: null,
+              sequence: 2,
+              createdAt: after(2),
+            },
+          ],
           session: {
             ...thread.session!,
             providerName: "opencode",
@@ -315,12 +347,89 @@ describe("ChatView (full app): a new install's next steps", () => {
     expect(wsRequests.find((request) => request.type === "thread.runtime-mode.set")).toMatchObject({
       runtimeMode: "approval-required",
     });
-    // The next message goes to the same agent.
+    // The next message goes to the same agent, and the thread is saved as its.
     await vi.waitFor(() =>
       expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
         CLAUDE_TEST_PROVIDER.instanceId,
       ),
     );
+    const sentWith = (sentTurns()[0] as unknown as { message: { messageId: string } }).message
+      .messageId;
+    await vi.waitFor(() =>
+      expect(wsRequests.find((request) => request.type === "thread.meta.update")).toMatchObject({
+        threadId: THREAD_ID,
+        modelSelection: { instanceId: CLAUDE_TEST_PROVIDER.instanceId },
+        sentWith,
+      }),
+    );
+
+    // Claude answers. What OpenCode failed at stays under its own name.
+    const failedReply = () => document.querySelector('[data-timeline-row-kind="feed"]')!;
+    expect(failedReply().textContent).toContain("Big Pickle1 step");
+    const thread = fixture.snapshot.threads.find((entry) => entry.id === THREAD_ID)!;
+    rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+        thread: {
+          ...thread,
+          modelSelection: claude,
+          activities: [
+            ...thread.activities,
+            {
+              id: EventId.make("activity-sent-claude"),
+              tone: "info",
+              kind: "provider.turn.preparing",
+              summary: "Preparing turn",
+              payload: { phase: "preparing", modelSelection: claude },
+              turnId: null,
+              sequence: 3,
+              createdAt: after(11),
+            },
+          ],
+          messages: [
+            ...thread.messages,
+            {
+              ...createUserMessage({
+                id: "msg-continue" as MessageId,
+                text: "Continue where you left off.",
+                offsetSeconds: 0,
+              }),
+              createdAt: after(10),
+            },
+            {
+              ...createAssistantMessage({
+                id: "msg-claude" as MessageId,
+                text: "The totals leave out refunds.",
+                offsetSeconds: 0,
+              }),
+              turnId: "turn-claude" as TurnId,
+              createdAt: after(20),
+              updatedAt: after(21),
+            },
+          ],
+          latestTurn: {
+            turnId: "turn-claude" as TurnId,
+            state: "completed",
+            requestedAt: after(10),
+            startedAt: after(10),
+            completedAt: after(21),
+            assistantMessageId: "msg-claude" as MessageId,
+          },
+          session: {
+            ...thread.session!,
+            providerName: "claudeAgent",
+            providerInstanceId: CLAUDE_TEST_PROVIDER.instanceId,
+            status: "ready",
+            lastError: null,
+            lastErrorAt: null,
+            lastErrorUsageLimit: null,
+          },
+        },
+      },
+    });
+    await expect.element(page.getByText("The totals leave out refunds.")).toBeVisible();
+    expect(failedReply().textContent).toContain("Big Pickle1 step");
   });
 
   it("keeps what the user typed while the agent joined, and sends nothing", async () => {

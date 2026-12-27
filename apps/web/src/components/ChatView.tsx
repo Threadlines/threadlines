@@ -8994,6 +8994,7 @@ export default function ChatView(props: ChatViewProps) {
         return false;
       }
       const threadId = activeThread.id;
+      const messageId = newMessageId();
       setUsageLimitSwitchingThreadId(threadId);
       try {
         const createdAt = new Date().toISOString();
@@ -9010,7 +9011,7 @@ export default function ChatView(props: ChatViewProps) {
           commandId: newCommandId(),
           threadId,
           message: {
-            messageId: newMessageId(),
+            messageId,
             role: "user",
             text: CONTINUE_AT_RESET_MESSAGE,
             attachments: [],
@@ -9024,13 +9025,20 @@ export default function ChatView(props: ChatViewProps) {
           trigger: "accountSwitch",
           createdAt,
         });
-        // A room turn saves the participant's selection itself. The draft
-        // belongs to the thread's original agent.
+        // A room turn saves the participant's selection itself. The draft and
+        // the thread's saved agent belong to the thread's original agent.
         if (activeSessionParticipantId === null) {
           setComposerDraftModelSelection(
             scopeThreadRef(activeThread.environmentId, threadId),
             modelSelection,
           );
+          // It went out either way, and the next message saves the agent again.
+          await persistThreadSettingsForNextTurn({
+            threadId,
+            createdAt,
+            modelSelection,
+            sentWith: messageId,
+          }).catch(() => undefined);
         }
         return true;
       } catch (err) {

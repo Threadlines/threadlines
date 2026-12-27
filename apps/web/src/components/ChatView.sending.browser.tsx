@@ -1259,6 +1259,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
           ...nextFixture.serverConfig.providers[0]!,
           status: "warning",
           auth: { status: "unauthenticated" },
+          message: "Codex CLI is not authenticated. Run `codex login` and try again.",
         };
         nextFixture.serverConfig = {
           ...nextFixture.serverConfig,
@@ -1292,6 +1293,11 @@ describe("ChatView (full app): first sends and worktree setup", () => {
           request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
           request.type === "thread.turn.start",
       );
+
+    // Beside a button that signs in, the notice leaves out the command to type.
+    await expect.element(page.getByText("Codex needs sign-in.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    expect(document.body.textContent).not.toContain("codex login");
 
     useComposerDraftStore.getState().setPrompt(THREAD_REF, "Explain this repo");
     await waitForLayout();

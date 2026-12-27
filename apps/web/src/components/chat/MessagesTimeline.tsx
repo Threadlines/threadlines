@@ -6588,7 +6588,11 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
     label?.entry ? (
       <RoomAgentIcon entry={label.entry} className="size-[13px]" iconClassName="size-[13px]" />
     ) : null;
-  const ownLabel = labelOf(row.participantId, row.turnId, row.asWritten);
+  const ownLabel = labelOf(
+    row.participantId,
+    row.agentLine?.turnId ?? row.turnId,
+    row.agentLine?.asWritten ?? row.asWritten,
+  );
   let updateNumber = 0;
   const groups = row.groups.map(({ id, entries, review }): FeedBarGroup => {
     if (review !== null) {

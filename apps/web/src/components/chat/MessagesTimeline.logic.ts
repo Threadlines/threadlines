@@ -1683,6 +1683,22 @@ function placeAgentLines(
         stretchStamp = authorStamp(row.message);
       }
     }
+    // Only an error: a retry under it can be another agent's, still starting.
+    if (stretchStamp === null && turnId === null && agent === null) {
+      const own = rows.slice(first, last + 1).filter((row) => !isSideRow(row));
+      if (!own.some((row) => row.kind === "working" || (row.kind === "feed" && row.live))) {
+        stretchStamp =
+          own
+            .flatMap((row) =>
+              row.kind === "work"
+                ? row.groupedEntries
+                : row.kind === "feed"
+                  ? row.groups.flatMap((group) => (group.review === null ? group.entries : []))
+                  : [],
+            )
+            .find((entry) => entry.sentTo !== undefined)?.sentTo ?? null;
+      }
+    }
     for (let index = first; index <= last; index += 1) {
       const row = rows[index]!;
       const sideTurnId = isSideRow(row) ? sideTurnOf(row) : undefined;

@@ -189,7 +189,16 @@ export function createUpwardScrollDetector() {
       }
       // Slow scrolls can move under a pixel per report; they add up.
       climbed -= moved;
-      if (climbed <= 1 || isScrollMetricsAtEnd(metrics)) {
+      // Measured from where the end last was: a row that landed since moved the
+      // end away, not the reader.
+      if (
+        climbed <= 1 ||
+        isScrollMetricsAtEnd({
+          ...metrics,
+          viewportLength: previous.viewportLength,
+          contentLength: previous.contentLength,
+        })
+      ) {
         return false;
       }
       climbed = 0;
