@@ -549,6 +549,11 @@ export const ProviderSteerTurnInput = Schema.Struct({
    * Omit for automated steers, plans and messages with a queued follow-up.
    */
   suggestNextMessage: Schema.optional(Schema.Boolean),
+  /**
+   * The message was sent without Fast Mode. A Claude turn running on it leaves
+   * it before the message goes in, or the steer fails: it spends usage credits.
+   */
+  fastModeOff: Schema.optional(Schema.Literal(true)),
 });
 export type ProviderSteerTurnInput = typeof ProviderSteerTurnInput.Type;
 

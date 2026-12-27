@@ -7110,6 +7110,12 @@ const make = Effect.gen(function* () {
         ...withAgentTexts([authoredText(thread, followUpMessage, event.payload.text)]),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
+        ...(event.payload.modelSelection !== undefined &&
+        !event.payload.modelSelection.options?.some(
+          ({ id, value }) => id === "fastMode" && value === true,
+        )
+          ? { fastModeOff: true as const }
+          : {}),
         ...(steerSuggestsNextMessage
           ? {
               suggestNextMessage: true,

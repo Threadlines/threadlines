@@ -1565,6 +1565,14 @@ function decideFollowUpSubmit(
           text: command.message.text,
           attachments: command.message.attachments,
           ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
+          // If it misses this turn, it becomes the next one under this pick and these modes.
+          ...(command.modelSelection !== undefined
+            ? { modelSelection: command.modelSelection }
+            : {}),
+          ...(command.runtimeMode !== undefined ? { runtimeMode: command.runtimeMode } : {}),
+          ...(command.interactionMode !== undefined
+            ? { interactionMode: command.interactionMode }
+            : {}),
           // Steering goes to the agent at work.
           ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
