@@ -461,6 +461,13 @@ const resolveAgent = (client: ConnectClient, flags: SharedFlags, raw: string) =>
     return { instanceId: raw, model };
   });
 
+/** Match the server's trimming before recognizing switches. */
+const optionSelections = (pairs: Record<string, string>) =>
+  Object.entries(pairs).map(([key, raw]) => {
+    const value = raw.trim();
+    return { id: key.trim(), value: value === "true" ? true : value === "false" ? false : value };
+  });
+
 // ----- commands --------------------------------------------------------------------
 
 /**
@@ -691,6 +698,18 @@ const threadStartCommand = Command.make("start", {
     Flag.withDescription("<instance>[/<model>] from threadlines agents. Default: the user's."),
     Flag.optional,
   ),
+  reasoning: Flag.String("reasoning").pipe(
+    Flag.withDescription(
+      "A level from threadlines agents --json for --agent's model, or default for the provider's own.",
+    ),
+    Flag.optional,
+  ),
+  option: Flag.KeyValuePair("option").pipe(
+    Flag.withDescription(
+      "A model setting as <id>=<value>, such as ultracode=true on Claude. Repeat for more settings.",
+    ),
+    Flag.optional,
+  ),
   local: Flag.Boolean("local").pipe(
     Flag.withDescription("Work in the project folder itself, not a new worktree."),
     Flag.withDefault(false),
@@ -707,6 +726,24 @@ const threadStartCommand = Command.make("start", {
   Command.withHandler((flags) =>
     withClient(flags, (client, target) =>
       Effect.gen(function* () {
+        // The level and the settings belong to a named agent, as in thread_start's `agent`.
+        if (
+          Option.isNone(flags.agent) &&
+          (Option.isSome(flags.reasoning) || Option.isSome(flags.option))
+        ) {
+          return yield* usageError(
+            "Pass --agent with --reasoning or --option: they set up the agent it names.",
+          );
+        }
+        const reasoning = Option.getOrUndefined(flags.reasoning)?.trim();
+        const options = Option.getOrUndefined(Option.map(flags.option, optionSelections));
+        if (reasoning === "") return yield* usageError("Give --reasoning a level.");
+        if (options?.some(({ id, value }) => !id || value === "")) {
+          return yield* usageError("Give --option a nonempty id and value.");
+        }
+        if (options && new Set(options.map(({ id }) => id)).size !== options.length) {
+          return yield* usageError("Two --option names match after trimming spaces.");
+        }
         const prompt = yield* readText(flags.prompt, "prompt");
         const agent = Option.isSome(flags.agent)
           ? yield* resolveAgent(client, flags, flags.agent.value)
@@ -716,7 +753,15 @@ const threadStartCommand = Command.make("start", {
           project: flags.project,
           prompt,
           ...Option.match(flags.title, { onNone: () => ({}), onSome: (title) => ({ title }) }),
-          ...(agent === null ? {} : { agent }),
+          ...(agent === null
+            ? {}
+            : {
+                agent: {
+                  ...agent,
+                  ...(reasoning === undefined ? {} : { reasoning }),
+                  ...(options === undefined ? {} : { options }),
+                },
+              }),
           ...(flags.local ? { workspace: "project_folder" as const } : {}),
           ...Option.match(flags.access, { onNone: () => ({}), onSome: (access) => ({ access }) }),
           ...requestIdFor(flags.requestId, target, flags),
