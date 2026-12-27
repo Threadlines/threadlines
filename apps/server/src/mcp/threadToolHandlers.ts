@@ -2450,12 +2450,14 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       const open = thread.childRequests.open.filter(
         (request) => request.childThreadId === child.threadId,
       );
-      // A check-back there doesn't show in its status here, so a quiet child
-      // with one is not reached (a known limit).
+      // Its status reads idle with only a dev server or a check-back left, so
+      // that computer says apart whether anything still runs. An older one
+      // doesn't, and a quiet child there is not reached.
       if (
         open.length === 0 &&
         child.cachedStatus !== "working" &&
-        child.cachedStatus !== "waiting"
+        child.cachedStatus !== "waiting" &&
+        child.filing?.running !== true
       ) {
         return {
           outcome: "not_running",

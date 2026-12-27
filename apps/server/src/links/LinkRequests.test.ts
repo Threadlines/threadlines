@@ -1501,9 +1501,45 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       const computer = yield* makeComputer();
       yield* computer.addLink(DEVICE, "allowed");
       const { service, threadId } = yield* startedChild(computer, "request-1");
+      // The user here queued a message, which no Stop from there takes back.
+      yield* userTurnRunning(computer, threadId, "turn-user");
+      yield* computer.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("user-follow-up"),
+        threadId,
+        turnId: TurnId.make("turn-user"),
+        message: {
+          messageId: MessageId.make("m-queued"),
+          role: "user",
+          text: "Check the docs next.",
+          attachments: [],
+        },
+        delivery: "queue",
+        createdAt: AT,
+      });
+      yield* computer.engine.dispatch({
+        type: "thread.turn.complete",
+        commandId: CommandId.make("user-turn-ends"),
+        threadId,
+        turnId: TurnId.make("turn-user"),
+        state: "completed",
+        completedAt: AT,
+        createdAt: AT,
+      });
       yield* idleSession(computer, threadId);
+      assert.lengthOf((yield* computer.thread(threadId))?.queuedFollowUps ?? [], 1);
+      // What the asking computer hears, which decides whether it sends a Stop.
+      const saysRunning = Effect.map(
+        replay(service.watch(link(), { threads: [threadId] })),
+        (events) =>
+          events.flatMap((event) =>
+            event.type === "thread" ? [[event.status, event.filing?.running]] : [],
+          ),
+      );
+      assert.deepEqual(yield* saysRunning, [["idle", false]]);
       assert.equal((yield* service.stopThread(link(), threadId)).status, "not_running");
       yield* otherAgentLeftRunning(computer, threadId, [{ kind: "command" }]);
+      assert.deepEqual(yield* saysRunning, [["idle", true]]);
       assert.equal((yield* service.stopThread(link(), threadId)).status, "stopped");
       assert.equal(stopsFor(yield* computer.events, threadId), 1);
 

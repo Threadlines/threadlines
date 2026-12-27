@@ -3417,6 +3417,13 @@ export const RemoteThreadFiling = Schema.Struct({
   waiting: Schema.Boolean,
   /** Archived or deleted there: it left that computer's lists. */
   archived: Schema.Boolean,
+  /**
+   * A Stop there would end something, though the thread can read idle: a turn,
+   * a command any of its agents left running (a dev server), a check-back or
+   * a message an agent queued. It doesn't file the thread; it says whether a Stop here
+   * is worth sending. Absent: an older computer, which doesn't say.
+   */
+  running: Schema.optional(Schema.Boolean),
 });
 export type RemoteThreadFiling = typeof RemoteThreadFiling.Type;
 

@@ -74,8 +74,9 @@ export interface ThreadMenuFacts {
  * - Every thread its Stop reaches on this computer that is still going, by
  *   the server's own walk (`stopReachOf`) and test (`isStillGoing`), threads
  *   started without report back that the user hasn't written in included.
- * - Each child on a linked computer it has a request open with: that request
- *   is settled and the child stopped there.
+ * - Each child on a linked computer it has a request open with (that request
+ *   is settled and the child stopped there), or that still runs something
+ *   there (`RemoteThreadFiling.running`).
  * - Each child started here that is still being set up, with no thread yet.
  * `threads` is every thread the app holds.
  */
@@ -105,7 +106,9 @@ export function countThreadsToStop(
     return summary !== undefined && isStillGoing(stillGoingInputOfSummary(summary, now));
   }).length;
   // Absent `followed` is an older server's: it says nothing, so the request is taken as open.
-  const linked = (thread.remoteChildren ?? []).filter((child) => child.followed !== false).length;
+  const linked = (thread.remoteChildren ?? []).filter(
+    (child) => child.followed !== false || child.filing?.running === true,
+  ).length;
   const settingUp = (thread.localChildStarts ?? []).filter(
     (start) => !summaries.has(start.childThreadId),
   ).length;

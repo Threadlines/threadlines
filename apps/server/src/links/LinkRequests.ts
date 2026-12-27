@@ -36,6 +36,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationThread,
+  type OrchestrationThreadShell,
   type PeerCancelResult,
   type PeerRequestOutcome,
   type PeerRequestStatus,
@@ -60,6 +61,7 @@ import {
 } from "@threadlines/contracts";
 import { hasLiveCheckBack } from "@threadlines/shared/checkBacks";
 import { requestCeilingRefusal, sameRemoteThreadFiling } from "@threadlines/shared/childThreads";
+import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { remoteThreadFilingOf } from "@threadlines/shared/threadFiling";
 import {
@@ -1273,7 +1275,10 @@ const make = Effect.gen(function* () {
    * last (`any`). (Unlike isWorking, messages queued for later don't count:
    * a stop leaves those, and an unlink takes back its own.)
    */
-  const isRunning = (thread: OrchestrationThread, backgroundWork: "any" | "room") => {
+  const isRunning = (
+    thread: Pick<OrchestrationThreadShell, "latestTurn" | "session">,
+    backgroundWork: "any" | "room",
+  ) => {
     const session = thread.session;
     return (
       thread.latestTurn?.state === "running" ||
@@ -1285,12 +1290,18 @@ const make = Effect.gen(function* () {
     );
   };
 
-  /** Whether a thread still has anything going: a turn, a session at work, a
-   *  check-back that would wake it later, queued messages. */
-  const isWorking = (thread: OrchestrationThread) =>
+  /** Whether a thread still has anything going that a stop ends: a turn, a
+   *  session at work, a check-back that would wake it later, messages agents
+   *  queued. The ones the user here queued stay, so they don't count. */
+  const isWorking = (
+    thread: Pick<
+      OrchestrationThreadShell,
+      "latestTurn" | "session" | "checkBacks" | "queuedFollowUps"
+    >,
+  ) =>
     isRunning(thread, "room") ||
     hasLiveCheckBack(thread) ||
-    (thread.queuedFollowUps ?? []).length > 0;
+    (thread.queuedFollowUps ?? []).some(isAgentOrigin);
 
   /** Which turn a thread is at, for telling "still at it" from "moved on". */
   const turnKeyOf = (thread: OrchestrationThread) => thread.latestTurn?.turnId ?? "none";
@@ -2139,7 +2150,8 @@ const make = Effect.gen(function* () {
           title: shell.title,
           status: threadStatus(shell).word,
           updatedAt: yield* nowIso,
-          filing: remoteThreadFilingOf(shell),
+          // The same test a Stop from there meets here, so it is sent when it counts.
+          filing: { ...remoteThreadFilingOf(shell), running: isWorking(shell) },
         };
         return { deviceId: origin.linkDeviceId, event };
       }
@@ -2169,6 +2181,8 @@ const make = Effect.gen(function* () {
           waiting: false,
           ...last?.filing,
           archived: true,
+          // Archiving stopped whatever ran in it.
+          running: false,
         },
       };
       return { deviceId: origin.linkDeviceId, event };
