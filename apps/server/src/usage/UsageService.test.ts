@@ -516,6 +516,75 @@ describe("UsageService.readSummary", () => {
     }),
   );
 
+  it.live("answers with the newest complete days once its time to read is up", () =>
+    Effect.gen(function* () {
+      const { claudeProjects, layer, root } = yield* makeFixture();
+      const write = (
+        name: string,
+        writtenAt: string,
+        turns: readonly (readonly [string, number])[],
+      ) =>
+        Effect.promise(async () => {
+          const transcript = NodePath.join(claudeProjects, name);
+          const lines = turns.map(([timestamp, outputTokens]) =>
+            claudeAssistantLine({
+              messageId: `msg_${timestamp}`,
+              requestId: `req_${timestamp}`,
+              timestamp,
+              sessionId: name,
+              outputTokens,
+            }),
+          );
+          await NodeFSP.writeFile(transcript, `${lines.join("\n")}\n`);
+          await NodeFSP.utimes(transcript, new Date(writtenAt), new Date(writtenAt));
+        });
+      const august = Date.parse("2026-08-07T14:00:00.000Z") / 1000;
+      yield* Effect.promise(async () => {
+        for (const entry of await NodeFSP.readdir(root, { recursive: true })) {
+          if (entry.endsWith(".jsonl")) {
+            await NodeFSP.utimes(NodePath.join(root, entry), august, august);
+          }
+        }
+      });
+      yield* write("newest.jsonl", "2026-08-31T10:00:00.000Z", [
+        ["2026-08-30T10:00:00.000Z", 1],
+        ["2026-08-31T10:00:00.000Z", 2],
+      ]);
+      // The last moment a file can be from and still be asked about August 31.
+      yield* write("edge.jsonl", "2026-08-29T12:00:00.000Z", [["2026-08-29T12:00:00.000Z", 4]]);
+      yield* write("older.jsonl", "2026-08-29T11:59:59.000Z", [["2026-08-29T11:00:00.000Z", 8]]);
+
+      const claudeDays = (summary: UsageSummary) =>
+        summary.buckets.flatMap((bucket) =>
+          bucket.provider === "claude" ? [[bucket.day, bucket.totals.outputTokens]] : [],
+        );
+      const filesRead = (summary: UsageSummary) =>
+        summary.sources.map((source) => source.scannedFiles + source.skippedFiles);
+
+      yield* Effect.gen(function* () {
+        const usage = yield* UsageService;
+        const newest = yield* usage.readSummary({ ...window, readBudgetMs: 0 });
+        expect(newest.sinceDay).toBe("2026-08-31");
+        expect(claudeDays(newest)).toEqual([["2026-08-31", 2]]);
+
+        const lastDay = UsageDay.make("2026-08-31");
+        const onlyThatDay = yield* usage.readSummary({ ...window, sinceDay: lastDay });
+        expect(newest.buckets).toEqual(onlyThatDay.buckets);
+        expect(filesRead(newest)).toEqual(filesRead(onlyThatDay));
+
+        const whole = yield* usage.readSummary({ ...window, readBudgetMs: 60_000 });
+        expect(whole.sinceDay).toBe(window.sinceDay);
+        expect(claudeDays(whole)).toEqual([
+          ["2026-08-07", 40],
+          ["2026-08-29", 12],
+          ["2026-08-30", 1],
+          ["2026-08-31", 2],
+        ]);
+        expect(whole.buckets).toEqual((yield* usage.readSummary(window)).buckets);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.live("counts a chat that moves to another computer and back where it was spent", () =>
     Effect.gen(function* () {
       const home = yield* makeMovingComputer();

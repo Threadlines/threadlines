@@ -10,6 +10,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  filterSummaryWindow,
   mergeUsage,
   mergeUsageProjects,
   NO_PROJECT_KEY,
@@ -179,6 +180,23 @@ describe("mergeUsage", () => {
 
     expect(merged.costUsd).toBe(10);
     expect(merged.duplicateSources).toEqual([]);
+  });
+
+  it("counts a shared directory from the environment that read the most days", () => {
+    const whole = summary([bucket()], [claudeSource("mac")]);
+    const cutShort = { ...whole, sinceDay: "2026-08-20" as UsageDay, buckets: [] };
+    const environments = [environment("env-a", cutShort), environment("env-b", whole)];
+    expect(mergeUsage(environments, USAGE_CONTRACT_VERSION).costUsd).toBe(10);
+
+    const narrowed = environments.map((entry) => ({
+      ...entry,
+      summary: filterSummaryWindow(
+        entry.summary,
+        "2026-08-05" as UsageDay,
+        "2026-08-31" as UsageDay,
+      ),
+    }));
+    expect(mergeUsage(narrowed, USAGE_CONTRACT_VERSION).costUsd).toBe(10);
   });
 
   it("excludes an environment on an older contract instead of failing", () => {

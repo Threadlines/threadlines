@@ -10,7 +10,8 @@
  *
  * Transcripts are append-only, so parsed records are memoised per file by
  * `(size, mtime)`; warm scans only reparse files that changed. A database is
- * queried for the window on every scan.
+ * queried for the window on every scan. The first scan reads every file, so a
+ * client can ask for the newest days before the rest (`readBudgetMs`).
  *
  * A chat that moved here from another computer brought its session along. What
  * was spent there still counts there, so it is left out here
@@ -33,7 +34,7 @@ import {
   USAGE_MAX_WINDOW_DAYS,
   USAGE_RECENT_HOURS,
   type UsageByProject,
-  type UsageDay,
+  UsageDay,
   type UsageProviderKind,
   type UsageSource,
   type UsageSummary,
@@ -135,25 +136,30 @@ const HOUR_MS = 60 * 60 * 1000;
  */
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 
-/** Longest window the UI offers, plus slack. Older entries are pruned. */
-const CACHE_RETENTION_DAYS = USAGE_MAX_WINDOW_DAYS;
+/**
+ * The oldest file the longest window lists, with a day for a time zone behind
+ * UTC. Older entries are pruned.
+ */
+const CACHE_RETENTION_MS = (USAGE_MAX_WINDOW_DAYS + 1) * DAY_MS + MTIME_SLACK_MS;
 
 const decodeOpenCodeSettings = Schema.decodeUnknownOption(OpenCodeSettings);
+
+interface UsageFileSource {
+  readonly kind: "files";
+  readonly provider: UsageProviderKind;
+  readonly dir: string;
+  /** Only files with this name (Grok keeps usage in `updates.jsonl` beside other logs). */
+  readonly fileName?: string | undefined;
+  /** How files in `dir` are parsed (defaults to the provider's native transcript parser). */
+  readonly format?: UsageFileFormat | undefined;
+}
 
 /**
  * Where one provider keeps its usage: a folder of append-only transcripts,
  * cached per file, or a database queried for the window on every scan.
  */
 type UsageScanSource =
-  | {
-      readonly kind: "files";
-      readonly provider: UsageProviderKind;
-      readonly dir: string;
-      /** Only files with this name (Grok keeps usage in `updates.jsonl` beside other logs). */
-      readonly fileName?: string;
-      /** How files in `dir` are parsed (defaults to the provider's native transcript parser). */
-      readonly format?: UsageFileFormat;
-    }
+  | UsageFileSource
   | {
       readonly kind: "database";
       readonly provider: UsageProviderKind;
@@ -609,6 +615,24 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.ignore),
   );
 
+  /** What a file held when it was last read, or null when it has changed since. */
+  const cachedRecords = (
+    filePath: string,
+    size: number,
+    mtimeMs: number,
+    provider: UsageProviderKind,
+  ): readonly UsageRecord[] | null => {
+    const cached = fileCache.get(filePath);
+    // Provider is part of the identity: if both providers were ever pointed
+    // at one directory, a hit parsed by the other parser must not be reused.
+    return cached &&
+      cached.size === size &&
+      cached.mtimeMs === mtimeMs &&
+      cached.provider === provider
+      ? cached.records
+      : null;
+  };
+
   /** Parses one transcript, reusing the cached result when it is unchanged. */
   const readFileRecords = (
     filePath: string,
@@ -618,18 +642,10 @@ export const make = Effect.gen(function* () {
     format?: UsageFileFormat,
   ): Effect.Effect<readonly UsageRecord[]> =>
     Effect.gen(function* () {
-      const cached = fileCache.get(filePath);
-      // Provider is part of the identity: if both providers were ever pointed
-      // at one directory, a hit parsed by the other parser must not be reused.
-      if (
-        cached &&
-        cached.size === size &&
-        cached.mtimeMs === mtimeMs &&
-        cached.provider === provider
-      ) {
-        return cached.records;
-      }
+      const unchanged = cachedRecords(filePath, size, mtimeMs, provider);
+      if (unchanged !== null) return unchanged;
 
+      const cached = fileCache.get(filePath);
       const isGrown = cached?.provider === provider && size > cached.size;
       const parsed = yield* Effect.promise(() =>
         readTranscript(
@@ -661,7 +677,7 @@ export const make = Effect.gen(function* () {
     });
 
   const listSourceFiles = (
-    source: Extract<UsageScanSource, { readonly kind: "files" }>,
+    source: UsageFileSource,
     sinceMs: number,
   ): Effect.Effect<readonly TranscriptFile[]> =>
     Effect.promise(() =>
@@ -669,6 +685,42 @@ export const make = Effect.gen(function* () {
         ? listCursorSdkRunFiles(source.dir, sinceMs)
         : listTranscriptFiles(source.dir, sinceMs, source.fileName),
     );
+
+  /**
+   * Reads the window's files into the cache, newest first, and stops once
+   * `budgetMs` is up. Returns each source's files and the start of the first
+   * day whose files are all read: the window's own when none is left. The last
+   * day is always read, however long it takes.
+   */
+  const readNewestFirst = Effect.fn("UsageService.readNewestFirst")(function* (
+    scanSources: readonly UsageScanSource[],
+    window: { readonly sinceMs: number; readonly untilMs: number },
+    budgetMs: number,
+  ) {
+    const listedFiles = new Map<UsageScanSource, readonly TranscriptFile[]>();
+    const newestFirst: (TranscriptFile & Pick<UsageFileSource, "provider" | "format">)[] = [];
+    for (const source of scanSources) {
+      if (source.kind !== "files") continue;
+      const { provider, format } = source;
+      const files = yield* listSourceFiles(source, window.sinceMs - MTIME_SLACK_MS);
+      listedFiles.set(source, files);
+      for (const file of files) newestFirst.push({ ...file, provider, format });
+    }
+    newestFirst.sort((left, right) => right.mtimeMs - left.mtimeMs);
+
+    const startedAtMs = yield* Clock.currentTimeMillis;
+    for (const { path: filePath, size, mtimeMs, provider, format } of newestFirst) {
+      if (cachedRecords(filePath, size, mtimeMs, provider) !== null) continue;
+      if ((yield* Clock.currentTimeMillis) - startedAtMs >= budgetMs) {
+        // The first day whose window leaves this file out, and with it every
+        // older one: a shorter request for that day would not list them.
+        const completeSinceMs = (Math.floor((mtimeMs + MTIME_SLACK_MS) / DAY_MS) + 1) * DAY_MS;
+        if (completeSinceMs <= window.untilMs) return { listedFiles, sinceMs: completeSinceMs };
+      }
+      yield* readFileRecords(filePath, size, mtimeMs, provider, format);
+    }
+    return { listedFiles, sinceMs: window.sinceMs };
+  });
 
   interface InFlightSummaryRead {
     readonly deferred: Deferred.Deferred<UsageSummary, UsageReadError>;
@@ -707,10 +759,9 @@ export const make = Effect.gen(function* () {
   const runReadSummary = Effect.fn("UsageService.readSummary")(function* (
     input: UsageSummaryInput,
     shownProviders: ReadonlySet<string>,
-    sinceMs: number,
+    window: { readonly sinceMs: number; readonly untilMs: number },
   ) {
     const startedAtMs = yield* Clock.currentTimeMillis;
-    yield* ensureRates();
     yield* ensureScanCacheLoaded;
 
     const hostId = NodeOS.hostname();
@@ -721,11 +772,26 @@ export const make = Effect.gen(function* () {
     const scanSources = (yield* resolveSources().pipe(
       Effect.provideService(Path.Path, path),
     )).filter((source) => shownProviders.has(source.provider));
+    const [{ listedFiles, sinceMs }] = yield* Effect.all(
+      [
+        readNewestFirst(scanSources, window, input.readBudgetMs ?? Number.POSITIVE_INFINITY),
+        ensureRates(),
+      ],
+      { concurrency: "unbounded" },
+    );
+    // From here on this is a request for the days that are read, so their
+    // figures are the ones a request for only them would get.
+    const sinceDay =
+      sinceMs === window.sinceMs
+        ? input.sinceDay
+        : UsageDay.make(DateTime.formatIso(DateTime.makeUnsafe(sinceMs)).slice(0, 10));
     const windowStartMs = sinceMs - MTIME_SLACK_MS;
+    const filesOf = (source: UsageScanSource) =>
+      (listedFiles.get(source) ?? []).filter((file) => file.mtimeMs >= windowStartMs);
 
     const aggregator = new UsageAggregator({
       timeZone: input.timeZone,
-      sinceDay: input.sinceDay,
+      sinceDay,
       untilDay: input.untilDay,
       rates,
       // The current hour and the USAGE_RECENT_HOURS before it, which is one
@@ -746,14 +812,11 @@ export const make = Effect.gen(function* () {
         ),
       );
     const carriedProviders = new Set(carried.map(({ provider }) => provider));
-    const listedFiles = new Map<UsageScanSource, readonly TranscriptFile[]>();
     const filesOfCarried: UsageFile[] = [];
     for (const source of scanSources) {
       const { provider } = source;
       if (source.kind !== "files" || !carriedProviders.has(provider)) continue;
-      const files = yield* listSourceFiles(source, windowStartMs);
-      listedFiles.set(source, files);
-      for (const file of files) {
+      for (const file of filesOf(source)) {
         const records = yield* readFileRecords(
           file.path,
           file.size,
@@ -820,9 +883,6 @@ export const make = Effect.gen(function* () {
 
       walkedRoots.push(dir);
       const fileFormat = source.kind === "files" ? source.format : undefined;
-      const files =
-        listedFiles.get(source) ??
-        (source.kind === "files" ? yield* listSourceFiles(source, windowStartMs) : []);
       let scannedFiles = 0;
       let skippedFiles = 0;
       // Distinct per directory. Buckets carry per-cell session counts, but a
@@ -831,7 +891,7 @@ export const make = Effect.gen(function* () {
       const dedupeCursorSession =
         provider === "grok" && (fileFormat === "ledger" || fileFormat === "cursorRuns");
 
-      for (const file of files) {
+      for (const file of filesOf(source)) {
         livePaths.add(file.path);
         const records = yield* readFileRecords(
           file.path,
@@ -877,7 +937,7 @@ export const make = Effect.gen(function* () {
       livePaths,
       walkedRoots,
       windowStartMs,
-      retentionCutoffMs: startedAtMs - CACHE_RETENTION_DAYS * DAY_MS,
+      retentionCutoffMs: startedAtMs - CACHE_RETENTION_MS,
     });
     if (pruned > 0) markCacheDirty();
     yield* schedulePersistScanCache;
@@ -891,7 +951,7 @@ export const make = Effect.gen(function* () {
       contractVersion: USAGE_CONTRACT_VERSION,
       readAt: DateTime.formatIso(readAt),
       timeZone: input.timeZone,
-      sinceDay: input.sinceDay,
+      sinceDay,
       untilDay: input.untilDay,
       buckets: aggregated.buckets,
       hourlyBuckets: aggregated.hourlyBuckets,
@@ -931,8 +991,11 @@ export const make = Effect.gen(function* () {
       );
     }
 
-    const sinceMs = DateTime.toEpochMillis(windowStart.value);
-    const spanDays = Math.round((DateTime.toEpochMillis(windowEnd.value) - sinceMs) / DAY_MS) + 1;
+    const window = {
+      sinceMs: DateTime.toEpochMillis(windowStart.value),
+      untilMs: DateTime.toEpochMillis(windowEnd.value),
+    };
+    const spanDays = Math.round((window.untilMs - window.sinceMs) / DAY_MS) + 1;
     // The scan cache only retains this far back, so a longer window would cold
     // scan every call. Reject it rather than silently taking minutes.
     if (spanDays > USAGE_MAX_WINDOW_DAYS) {
@@ -951,6 +1014,7 @@ export const make = Effect.gen(function* () {
       input.timeZone,
       [...shownProviders].toSorted(),
       input.includeProjects === true,
+      input.readBudgetMs ?? null,
     ]);
 
     return Effect.uninterruptibleMask((restore) =>
@@ -963,7 +1027,7 @@ export const make = Effect.gen(function* () {
           const created: InFlightSummaryRead = { deferred, fiber: null, waiters: 1 };
           inFlightSummaries.set(key, created);
           created.fiber = yield* Effect.exit(
-            Effect.interruptible(runReadSummary(input, shownProviders, sinceMs)),
+            Effect.interruptible(runReadSummary(input, shownProviders, window)),
           ).pipe(
             Effect.flatMap((exit) =>
               Effect.sync(() => {

@@ -117,6 +117,7 @@ const viewOf = (environments: readonly UsageEnvironmentReport[]) => {
     scanSinceDay: DAY,
     sinceDay: DAY,
     untilDay: DAY,
+    reach: { readSinceDay: DAY, comparableSinceDay: DAY },
   });
 };
 

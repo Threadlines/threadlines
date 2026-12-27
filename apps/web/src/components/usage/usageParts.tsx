@@ -94,9 +94,11 @@ export function UsageTrendBars({
           key={bin.key}
           className="min-w-0 max-w-1.5 flex-1 rounded-t-[1px]"
           style={
-            bin.height === 0
-              ? { height: 1, backgroundColor: "var(--border)" }
-              : { height: `${Math.max(8, bin.height * 100)}%`, backgroundColor: color }
+            bin.isUnread
+              ? { height: "100%", backgroundColor: "var(--muted)" }
+              : bin.height === 0
+                ? { height: 1, backgroundColor: "var(--border)" }
+                : { height: `${Math.max(8, bin.height * 100)}%`, backgroundColor: color }
           }
         />
       ))}

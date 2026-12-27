@@ -13,6 +13,7 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
 } from "@threadlines/contracts";
+import { formatDayShort, windowStartDay } from "@threadlines/shared/usageFormat";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -260,6 +261,88 @@ describe("UsageView", () => {
     await expect.element(card).toMatchTextContent("No activity");
     await userEvent.hover(page.getByRole("tab", { name: "Overview" }));
     await expect.element(card).not.toBeInTheDocument();
+  });
+
+  /** A server that answers each request when told to, and what it was asked. */
+  function answerByHand() {
+    const asked: {
+      readonly input: UsageSummaryInput;
+      readonly answer: (daysRead?: number) => void;
+      readonly fail: (message: string) => void;
+    }[] = [];
+    __setEnvironmentApiOverrideForTests(STUDIO, {
+      usage: {
+        summary: (input: UsageSummaryInput) =>
+          new Promise<UsageSummary>((resolve, reject) => {
+            asked.push({
+              input,
+              answer: (daysRead = 90) =>
+                resolve(
+                  makeSummary({
+                    ...input,
+                    sinceDay: UsageDay.make(windowStartDay(input.untilDay, daysRead)),
+                  }),
+                ),
+              fail: (message) => reject(new Error(message)),
+            });
+          }),
+      },
+    } as unknown as EnvironmentApi);
+    return asked;
+  }
+
+  it("shows the newest days while it reads the rest, and refreshes all of them at once", async () => {
+    const asked = answerByHand();
+    await renderUsage();
+    await vi.waitFor(() => expect(asked).toHaveLength(1));
+    asked[0]!.answer(8);
+
+    const note = page.getByTestId("usage-still-reading");
+    const since = formatDayShort(windowStartDay(asked[0]!.input.untilDay, 8));
+    await expect.element(note).toHaveTextContent(`Still reading the days before ${since}.`);
+    await expect
+      .element(page.getByRole("button", { name: `Last 30 days Since ${since}` }))
+      .toBeVisible();
+    await userEvent.hover(page.getByTestId("usage-chart-day").first());
+    await expect.element(page.getByTestId("usage-chart-card")).toMatchTextContent("Not read");
+
+    // A week is all there, but not the week before it.
+    await userEvent.click(page.getByTestId("usage-window-7"));
+    await expect.element(note).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("tab", { name: "Activity" }));
+    await expect.element(page.getByText("1 of 7 days active")).toBeVisible();
+    await expect.element(page.getByText("Older days haven't been read")).toBeVisible();
+
+    await vi.waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked[1]!.input.readBudgetMs).toBeGreaterThan(asked[0]!.input.readBudgetMs!);
+    asked[1]!.answer();
+    await expect.element(page.getByText("No activity in the 7 days before")).toBeVisible();
+
+    await userEvent.click(page.getByTestId("usage-refresh"));
+    await vi.waitFor(() => expect(asked).toHaveLength(3));
+    expect(asked[2]!.input.readBudgetMs).toBeUndefined();
+    asked[2]!.answer();
+  });
+
+  it("keeps the days it read when the older ones fail, and says so", async () => {
+    const asked = answerByHand();
+    await renderUsage();
+    await vi.waitFor(() => expect(asked).toHaveLength(1));
+    asked[0]!.answer(8);
+    await vi.waitFor(() => expect(asked).toHaveLength(2));
+    asked[1]!.fail("Studio went to sleep.");
+
+    const since = formatDayShort(windowStartDay(asked[0]!.input.untilDay, 8));
+    await expect
+      .element(page.getByTestId("usage-not-counted"))
+      .toHaveTextContent(`Studio is only counted from ${since}. See Computers`);
+    await expect.element(page.getByTestId("usage-still-reading")).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "See Computers" }));
+    await expect
+      .element(
+        page.getByText(`Couldn't read its usage from before ${since}. Studio went to sleep.`),
+      )
+      .toBeVisible();
   });
 
   it("says when a computer isn't counted, and why", async () => {

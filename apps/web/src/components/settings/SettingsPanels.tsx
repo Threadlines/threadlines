@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@tanstack/react-router";
-import { formatTokens, formatUsd } from "@threadlines/shared/usageFormat";
+import { formatDayShort, formatTokens, formatUsd } from "@threadlines/shared/usageFormat";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ACP_REGISTRY_DRIVER_KIND,
@@ -1476,10 +1476,13 @@ function ProviderUsageLinkRow() {
   // The same scan the usage page reads, narrowed here rather than re-fetched.
   const usageQuery = useQuery(usageSummaryQueryOptions({ targets }));
   const scan = usageQuery.data ?? null;
-  const merged = useMemo(
-    () => (scan ? deriveUsageWindow(scan, USAGE_SETTINGS_WINDOW_DAYS).merged : null),
+  const shown = useMemo(
+    () => (scan ? deriveUsageWindow(scan, USAGE_SETTINGS_WINDOW_DAYS) : null),
     [scan],
   );
+  const merged = shown?.merged ?? null;
+  // Older days can still be on their way, or have failed to read.
+  const isPartial = shown !== null && shown.readSinceDay > shown.window.sinceDay;
 
   return (
     <Link
@@ -1488,7 +1491,9 @@ function ProviderUsageLinkRow() {
       to="/usage"
     >
       <span className="shrink-0 text-[13.5px] font-medium text-foreground select-none">
-        Last {USAGE_SETTINGS_WINDOW_DAYS} days
+        {isPartial
+          ? `Since ${formatDayShort(shown.readSinceDay)}`
+          : `Last ${USAGE_SETTINGS_WINDOW_DAYS} days`}
       </span>
       {/* One typeface AND one color: mixing brightness on a line of small
           mono type erodes the dim glyphs' anti-aliased bottom edge. */}
