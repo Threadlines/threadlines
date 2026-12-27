@@ -114,14 +114,16 @@ import type {
  * Codex and Claude are given ROOM_TOOL_CALL_TIMEOUT when the room endpoint is
  * attached (roomToolTimeouts.ts). Cursor's agent (2026.05) calls tools
  * with the MCP SDK's default 60s and no way to raise it; fx waits its default
- * operation timeout, 60s, since ACP cannot pass one. A provider missing here
- * is assumed to wait at least the deadline.
+ * operation timeout, 60s, since ACP cannot pass one. Google's CLI (1.6.4)
+ * gives up after 3 minutes. A provider missing here is assumed to wait at
+ * least the deadline.
  */
 export const PROVIDER_TOOL_CALL_LIMIT: Readonly<Record<string, Duration.Duration>> = {
   codex: ROOM_TOOL_CALL_TIMEOUT,
   claudeAgent: ROOM_TOOL_CALL_TIMEOUT,
   cursor: Duration.seconds(60),
   fx: Duration.seconds(60),
+  antigravity: Duration.minutes(3),
 };
 
 /** Kept between the deadline and the provider's own limit, so ours answers first. */

@@ -37,9 +37,9 @@ export function markSetup(setup: Setup, provider: EvalProvider): SetupCheck {
   const atEnd = (text: string, line: string) => `${text.trimEnd()}\n\n${line}\n`;
   mark(
     "prompt section",
-    provider === "claude"
-      ? "prompt/claude/threadlines_file_links.md"
-      : "prompt/codex/threadlines_file_links_instructions.md",
+    provider === "codex"
+      ? "prompt/codex/threadlines_file_links_instructions.md"
+      : `prompt/${provider}/threadlines_file_links.md`,
     atEnd,
   );
   mark("prompt extra", `prompt/${provider}/extra.md`, atEnd);

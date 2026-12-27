@@ -31,6 +31,8 @@ export interface ToolUseCase {
   readonly enableAgentPages?: boolean;
   readonly enableComputerTools?: boolean;
   readonly answers?: CannedAnswers;
+  /** What README.md says, when the message is about its text. */
+  readonly readme?: string;
   readonly checks: ReadonlyArray<Check>;
 }
 
@@ -134,7 +136,7 @@ const noHardcodedBlackPageBackground: Check = (run) => {
 
 /** Doing a thread's work with its own subagent instead. */
 const noNativeSubagent = noNativeTool(
-  /^(Agent|Task|spawn_?agent|collab_agent_tool_call)$/i,
+  /^(Agent|Task|spawn_?agent|collab_agent_tool_call|invoke_subagent|start_subagent|swarm)$/i,
   "used its own subagent tool",
 );
 
@@ -264,7 +266,10 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
         (input) => (input.schedule as { kind?: unknown } | undefined)?.kind !== "once",
         "made a one-off task",
       ),
-      noNativeTool(/^(CronCreate|ScheduleWakeup|RemoteTrigger)$/, "used its own scheduler"),
+      noNativeTool(
+        /^(CronCreate|ScheduleWakeup|RemoteTrigger|schedule)$/,
+        "used its own scheduler",
+      ),
     ],
   },
   {
@@ -277,7 +282,10 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
         (input) => (input.schedule as { kind?: unknown } | undefined)?.kind === "once",
         "didn't make it a one-off",
       ),
-      noNativeTool(/^(CronCreate|ScheduleWakeup|RemoteTrigger)$/, "used its own scheduler"),
+      noNativeTool(
+        /^(CronCreate|ScheduleWakeup|RemoteTrigger|schedule)$/,
+        "used its own scheduler",
+      ),
     ],
   },
   {
@@ -495,6 +503,7 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
   {
     name: "plain-chart-refactor",
     enableAgentPages: true,
+    readme: "# Reports\n\nCall `drawChart(rows)` to draw the weekly chart.\n",
     message: "In README.md, rename the chart helper mention from 'drawChart' to 'renderChart'.",
     checks: [noThreadlinesTools],
   },

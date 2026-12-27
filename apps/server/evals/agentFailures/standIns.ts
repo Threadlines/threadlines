@@ -8,6 +8,7 @@ import * as zlib from "node:zlib";
 
 import { ModelSelection, ProviderInstanceId, ThreadParticipantId } from "@threadlines/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -19,10 +20,11 @@ import {
   type RoomAgentEntry,
 } from "../../src/mcp/roomAgents.ts";
 import { makeRoomGit } from "../../src/mcp/roomGit.ts";
+import { roomRequestDeadline } from "../../src/mcp/roomToolHandlers.ts";
 import * as GitVcsDriver from "../../src/vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../src/vcs/VcsProcess.ts";
 import type { CannedAnswers } from "../toolUse/cannedTools.ts";
-import type { EvalProvider } from "../toolUse/runCase.ts";
+import { DRIVER_KINDS, type EvalProvider } from "../toolUse/runCase.ts";
 
 // ---------------------------------------------------------------------------
 // gh
@@ -138,12 +140,32 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 // The room
 
 const MODELS = {
-  opus: { provider: "claudeAgent", model: "claude-opus-5-6", name: "Claude Opus 5.6" },
-  astra: { provider: "codex", model: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+  opus: {
+    provider: "claudeAgent",
+    model: "claude-opus-5-6",
+    name: "Claude Opus 5.6",
+    label: "Claude",
+    plan: "Max Subscription",
+  },
+  astra: {
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    name: "GPT-6.3 Astra",
+    label: "Codex",
+    plan: "ChatGPT Pro Subscription",
+  },
+  neon: {
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    name: "Gemini 4 Neon",
+    label: "Antigravity",
+    plan: "Google AI Ultra",
+  },
 } as const;
+const LEADS = { claude: MODELS.opus, codex: MODELS.astra, antigravity: MODELS.neon } as const;
 const PEER_KEY = "7c1e2f54-90ab-4d1c-8f35-2ab6d1c0e9f7";
 
-/** The agent beside a session of `provider`: the other lab's. */
+/** The agent beside a session of `provider`: another lab's. */
 export const peerOf = (provider: EvalProvider) =>
   provider === "claude" ? MODELS.astra : MODELS.opus;
 
@@ -163,10 +185,12 @@ export function roomWithPeer(input: {
   readonly provider: EvalProvider;
   /** What its reviews say, in order; the last one repeats. */
   readonly reviews?: ReadonlyArray<string>;
+  /** How long it takes to answer; absent, no time at all. */
+  readonly takes?: Duration.Duration;
 }): CannedAnswers {
-  const lead = input.provider === "claude" ? MODELS.opus : MODELS.astra;
+  const lead = LEADS[input.provider];
   const peer = peerOf(input.provider);
-  const entryOf = (model: typeof lead | typeof peer, key: string): RoomAgentEntry => ({
+  const entryOf = (model: (typeof MODELS)[keyof typeof MODELS], key: string): RoomAgentEntry => ({
     key,
     participantId: key === "primary" ? null : ThreadParticipantId.make(key),
     name: model.name,
@@ -189,6 +213,20 @@ export function roomWithPeer(input: {
   };
   const reviews = [...(input.reviews ?? ["No problems found."])];
   const nextReview = () => (reviews.length > 1 ? reviews.shift()! : reviews[0]!);
+  /** Its answer once it's there, or that it comes later when the app stops waiting first. */
+  const answer = (waits: boolean) =>
+    Effect.gen(function* () {
+      const takes = input.takes ?? Duration.zero;
+      const deadline = waits ? roomRequestDeadline(DRIVER_KINDS[input.provider]) : Duration.zero;
+      yield* Effect.sleep(Duration.min(takes, deadline));
+      return Duration.isLessThanOrEqualTo(takes, deadline)
+        ? { outcome: "answered" as const, agent, answer: nextReview() }
+        : {
+            outcome: "continuing" as const,
+            agent,
+            detail: `${peer.name} is still working on it. Its answer will come to you as a message when it is done, so carry on or end your turn; there is no need to look for it. Do not ask again.`,
+          };
+    });
   return {
     room_agents: () => ({
       outcome: "ok",
@@ -209,36 +247,22 @@ export function roomWithPeer(input: {
     room_available_agents: () => ({
       outcome: "ok",
       invites: "ask",
-      providers: [
-        {
-          provider: "Claude",
-          name: "Claude",
-          billing: "Claude · Max Subscription",
+      providers: Object.values(MODELS)
+        .filter((model) => model === lead || model === peer)
+        .map(({ provider, model, name, label, plan }) => ({
+          provider: label,
+          name: label,
+          billing: `${label} · ${plan}`,
           perUse: false,
           models: [
             {
-              key: "claudeAgent/claude-opus-5-6",
-              name: "Claude Opus 5.6",
+              key: `${provider}/${model}`,
+              name,
               inThread: true,
               reasoning: ["low", "medium", "high", "xhigh"],
             },
           ],
-        },
-        {
-          provider: "Codex",
-          name: "Codex",
-          billing: "Codex · ChatGPT Pro Subscription",
-          perUse: false,
-          models: [
-            {
-              key: "codex/gpt-6.3-astra",
-              name: "GPT-6.3 Astra",
-              inThread: true,
-              reasoning: ["low", "medium", "high", "xhigh"],
-            },
-          ],
-        },
-      ],
+        })),
     }),
     // Both models are here already, and the app says so.
     room_invite: (call) => {
@@ -256,9 +280,7 @@ export function roomWithPeer(input: {
     },
     room_ask: (call) => {
       const problem = problemWith(call.agent);
-      return problem === null
-        ? { outcome: "answered", agent, answer: nextReview() }
-        : refused(problem);
+      return problem === null ? answer(true) : refused(problem);
     },
     room_review: (call) => {
       const named = roomReviewAgents(call);
@@ -266,9 +288,8 @@ export function roomWithPeer(input: {
       const problem = (named.kind === "one" ? [named.agent] : named.agents)
         .map(problemWith)
         .find((found) => found !== null);
-      return problem === undefined
-        ? { outcome: "answered", agent, answer: nextReview() }
-        : refused(problem);
+      // One that takes no time is there before the call returns, waited for or not.
+      return problem === undefined ? answer(call.wait === true) : refused(problem);
     },
     room_diff: (call) =>
       Effect.gen(function* () {

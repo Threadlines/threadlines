@@ -2,7 +2,7 @@
 
 These check how real models use the tools Threadlines gives agents: starting and stopping threads, schedules, the app guide, settings changes. When a change to a tool's description or to our instructions makes models misuse a tool, a case starts failing.
 
-Each case sends one message to a real agent: the real Claude or Codex program, through our real adapter, with our real prompt, instructions and tool list. Only Threadlines' tool endpoints are stand-ins. They serve the production tool definitions, listing and sign-in check, log every call and answer with canned results (`cannedTools.ts`), so nothing real happens. Checks then grade the calls, the agent's own tools and its reply (`cases.ts`).
+Each case sends one message to a real agent: the real Claude, Codex or Antigravity program, through our real adapter, with our real prompt, instructions and tool list. Only Threadlines' tool endpoints are stand-ins. They serve the production tool definitions, listing and sign-in check, log every call and answer with canned results (`cannedTools.ts`), so nothing real happens. Checks then grade the calls, the agent's own tools and its reply (`cases.ts`).
 
 They're not part of CI. Models vary, so read the pass rates, not a single run.
 
@@ -12,6 +12,7 @@ They're not part of CI. Models vary, so read the pass rates, not a single run.
 cd apps/server
 node scripts/eval-tool-use.ts --provider claude [--model claude-opus-5-5] [--case parallel-threads] [--samples 2]
 node scripts/eval-tool-use.ts --provider codex  [--model gpt-6.1-sol]
+node scripts/eval-tool-use.ts --provider antigravity [--model gemini-4-neon]
 ```
 
 Full results (every call and reply) go to `~/.threadlines-evals/results/`.
@@ -32,6 +33,14 @@ Codex turns on your ChatGPT connectors and syncs your account's plugins even in 
 apps = false
 plugins = false
 ```
+
+For Antigravity, one command downloads the eval's own copy of Google's CLI and signs it in with a Google account:
+
+```
+cd apps/server && node scripts/eval-antigravity-sign-in.ts
+```
+
+It opens Google's sign-in page in this computer's browser and prints its link. Choose Continue with Google there. The link works only on this computer, for five minutes. Everything goes in `~/.threadlines-evals/antigravity`, so your Antigravity in Threadlines and your `~/.gemini` stay as they are.
 
 Before the first model request, each session checks the sign-in is a subscription, the model backend isn't a paid gateway, and only Threadlines' tool servers are connected. If any check fails, the run stops. API-key and sign-in environment variables are removed from the run.
 

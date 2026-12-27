@@ -5,7 +5,7 @@ These recreate failures agents hit often in real Threadlines chats: a screenshot
 There are two parts:
 
 - **Recorded calls** (`recordedCalls.ts`) make the exact kinds of call that failed again, without a model. They take seconds.
-- **Live cases** (`cases.ts`) put a real agent, Claude or Codex, in the situation a failure came from, and check what it did. The app's own engine runs the chat, so server changes count too. Only the outside world is a stand-in: `gh`, the other agents in the room, the browser panel and the GitHub connector.
+- **Live cases** (`cases.ts`) put a real agent (Claude, Codex or Antigravity) in the situation a failure came from, and check what it did. The app's own engine runs the chat, so server changes count too. Only the outside world is a stand-in: `gh`, the other agents in the room, the browser panel and the GitHub connector.
 
 Every case says in `seen` what happened in real use. All files, names and pages in the cases are made up.
 
@@ -21,10 +21,11 @@ node scripts/eval-agent-failures.ts export today                              # 
 node scripts/eval-agent-failures.ts calls                                     # the recorded calls
 node scripts/eval-agent-failures.ts run --provider claude --setup today       # every live case, 3 times
 node scripts/eval-agent-failures.ts run --provider codex --setup today --case open-a-pull-request,fact-that-changed --samples 4
+node scripts/eval-agent-failures.ts run --provider antigravity --setup today --case merge-queue-place
 node scripts/eval-agent-failures.ts compare <before.json> <after.json>        # side by side
 ```
 
-Results, with every call and reply, go to `~/.threadlines-evals/results/`. One run per provider at a time; Claude and Codex can run side by side.
+Results, with every call and reply, go to `~/.threadlines-evals/results/`. One run per provider at a time; different providers can run side by side. `export` leaves Antigravity out until it has an eval sign-in, and moves it to Google's newest release when it has one.
 
 ## Changing what agents are given
 
@@ -32,9 +33,9 @@ A setup is a folder of plain files in `~/.threadlines-evals/setups/<name>/`. Edi
 
 | Files                                                | What they are                                                                                                                           |
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `prompt/claude/*.md`, `prompt/codex/*.md`            | Threadlines' part of the system prompt, one file per section. Empty a file to drop its section. Text in `extra.md` is added at the end. |
+| `prompt/<claude, codex or antigravity>/*.md`         | Threadlines' part of the system prompt, one file per section. Empty a file to drop its section. Text in `extra.md` is added at the end. |
 | `tools/<server>.<tool>.md`                           | A tool's description, then a heading per parameter.                                                                                     |
-| `user/CLAUDE.md`, `user/common.md`, `user/AGENTS.md` | Your own instructions.                                                                                                                  |
+| `user/CLAUDE.md`, `user/common.md`, `user/AGENTS.md` | Your own instructions. Codex and Antigravity read `AGENTS.md`.                                                                          |
 | `user/skills/<name>/`                                | Your skills.                                                                                                                            |
 | `user/ImageMagick/`                                  | Your ImageMagick settings, from `~/.config`.                                                                                            |
 | `project/AGENTS.md`, `project/CLAUDE.md`             | This repo's instructions, for cases about it.                                                                                           |
@@ -57,6 +58,7 @@ Real chats run with full access, so agents here do too, inside macOS' sandbox (`
 - It can write to its own folder, the temporary folder and its own eval sign-in.
 - In your home folder it can open only the programs it needs, their caches and its own sign-in. Your files, keys, chats, setups and this repo are closed to it.
 - It gets no tokens, no GitHub sign-in, no Docker and no ssh agent, and can't signal your programs.
+- Antigravity can also read the rest of its eval folder, because Google's CLI has to read the folder it runs from.
 - It can use the network, local servers included. Claude can also use the keychain, because its sign-in is there.
 - The browser it drives runs outside the sandbox, and opens no files but the run's own.
 

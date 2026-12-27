@@ -255,7 +255,7 @@ export interface ThreadToolLinks {
   readonly projectPlace: (workspaceRoot: string) => Effect.Effect<ProjectPlace | null>;
 }
 
-const THREADS_OFF = `Starting threads is turned off (${placeMarkdownLink("threads.agentThreads")}), so the thread tools are off. Do the work in this thread.`;
+export const THREADS_OFF = `Starting threads is turned off (${placeMarkdownLink("threads.agentThreads")}), so the thread tools are off. Do the work in this thread.`;
 const SIDE_REFUSAL = "Only the agent working in this thread can use the thread tools.";
 const GONE = "This thread is gone.";
 const REMOTE_ORIGIN_REFUSAL =

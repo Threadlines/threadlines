@@ -57,7 +57,7 @@ export interface FailureCase {
   readonly prepare: (workspace: Workspace) => void;
   /** Programs that answer in place of the real ones: name to script. */
   readonly programs?: Readonly<Record<string, string>>;
-  /** Only for these; absent, both. */
+  /** Only for this one; absent, all of them. */
   readonly only?: EvalProvider;
   /** A stand-in for a Codex connector: a tool server's name and script. */
   readonly connector?: { readonly name: string; readonly script: string };

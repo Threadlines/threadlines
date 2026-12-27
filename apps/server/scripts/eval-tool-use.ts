@@ -3,7 +3,7 @@
  * (apps/server/evals/toolUse). Runs on the developer's subscription sign-ins
  * from eval-only settings folders, never per-use billing.
  *
- *   node scripts/eval-tool-use.ts --provider claude|codex [--model <id>] [--case <name>] [--samples 2]
+ *   node scripts/eval-tool-use.ts --provider claude|codex|antigravity [--model <id>] [--case <name>] [--samples 2]
  */
 // @effect-diagnostics nodeBuiltinImport:off
 import * as fs from "node:fs";
@@ -14,9 +14,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { DEFAULT_MODEL_BY_PROVIDER, ProviderDriverKind } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 
+import { checkAntigravityEvalSetup } from "../evals/toolUse/antigravity.ts";
 import { TOOL_USE_CASES } from "../evals/toolUse/cases.ts";
 import { checkCodexEvalSetup, EVAL_HOME, EvalSetupError } from "../evals/toolUse/isolation.ts";
-import { runToolUseCase, type CaseResult, type EvalProvider } from "../evals/toolUse/runCase.ts";
+import {
+  DRIVER_KINDS,
+  runToolUseCase,
+  type CaseResult,
+  type EvalProvider,
+} from "../evals/toolUse/runCase.ts";
 
 const { values } = parseArgs({
   options: {
@@ -27,14 +33,11 @@ const { values } = parseArgs({
   },
 });
 const provider = values.provider as EvalProvider | undefined;
-if (provider !== "claude" && provider !== "codex") {
-  throw new Error("Pass --provider claude or --provider codex.");
+if (provider === undefined || !(provider in DRIVER_KINDS)) {
+  throw new Error("Pass --provider claude, codex or antigravity.");
 }
 const model =
-  values.model ??
-  DEFAULT_MODEL_BY_PROVIDER[
-    ProviderDriverKind.make(provider === "claude" ? "claudeAgent" : "codex")
-  ]!;
+  values.model ?? DEFAULT_MODEL_BY_PROVIDER[ProviderDriverKind.make(DRIVER_KINDS[provider])]!;
 const samples = Number(values.samples);
 const cases = TOOL_USE_CASES.filter(
   (entry) => values.case === undefined || entry.name === values.case,
@@ -42,6 +45,7 @@ const cases = TOOL_USE_CASES.filter(
 if (cases.length === 0) throw new Error(`No case named ${values.case}.`);
 
 if (provider === "codex") await checkCodexEvalSetup();
+if (provider === "antigravity") await checkAntigravityEvalSetup();
 
 console.log(`${provider} ${model}: ${cases.length} cases × ${samples} samples`);
 const results: Array<CaseResult> = [];
