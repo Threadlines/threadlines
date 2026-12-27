@@ -1,7 +1,9 @@
-import type {
-  DesktopSshEnvironmentBootstrap,
-  DesktopSshEnvironmentTarget,
-  DesktopSshResumeResult,
+import {
+  type DesktopSshEnvironmentBootstrap,
+  type DesktopSshEnvironmentTarget,
+  type DesktopSshResumeResult,
+  MIGRATION_RUNNING_LOG_PREFIX,
+  MIGRATIONS_COMPLETE_LOG_PREFIX,
 } from "@threadlines/contracts";
 import * as NetService from "@threadlines/shared/Net";
 import { extractJsonObject, fromLenientJson } from "@threadlines/shared/schemaJson";
@@ -57,7 +59,23 @@ const REMOTE_PORT_SCAN_WINDOW = 200;
 const SSH_READY_TIMEOUT_MS = 20_000;
 const SSH_READY_PROBE_TIMEOUT_MS = 1_000;
 const TUNNEL_SHUTDOWN_TIMEOUT_MS = 2_000;
-const REMOTE_READY_TIMEOUT_MS = 15_000;
+/**
+ * How long a server gets to start. The first start after an app update also
+ * downloads the server: 10 seconds on a fast Mac and connection. One that
+ * exits is noticed at once, so the wait only costs time when it hangs.
+ */
+const REMOTE_READY_TIMEOUT_MS = 60_000;
+/**
+ * How long connecting waits for a server that is upgrading its database. One
+ * that needs longer keeps running, and the next connect waits for it again.
+ */
+const REMOTE_UPGRADE_WAIT_MS = 3 * 60_000;
+/** The script's longest run: an upgrade that ends just in time, then a full start. */
+const REMOTE_LAUNCH_COMMAND_TIMEOUT_MS = REMOTE_UPGRADE_WAIT_MS + REMOTE_READY_TIMEOUT_MS + 30_000;
+/** Written to the server's log before each start, so an earlier run's lines don't count. */
+const REMOTE_LAUNCH_LOG_MARK = "Starting Threadlines over SSH";
+/** Exit code of the wait script for a server that is still upgrading its database. */
+const REMOTE_STILL_UPGRADING_EXIT_CODE = 75;
 const REMOTE_REUSE_READY_TIMEOUT_MS = 2_000;
 const REMOTE_FIND_READY_TIMEOUT_MS = 5_000;
 const SSH_HTTP_BRIDGE_TIMEOUT_MS = 15_000;
@@ -202,8 +220,10 @@ export function classifySshResumeFailure(
 }
 
 const RemoteLaunchResult = Schema.Struct({
-  remotePort: Schema.Number,
+  remotePort: Schema.optionalKey(Schema.Number),
   serverKind: Schema.optional(Schema.Literals(["external", "managed"])),
+  /** The server runs, but its database upgrade outlasted the wait. */
+  upgrading: Schema.optionalKey(Schema.Boolean),
 });
 
 const RemoteFindResult = Schema.Struct({
@@ -356,14 +376,57 @@ function tryPort(port) {
 })().catch(() => process.exit(1));
 `;
 
-export const REMOTE_WAIT_READY_SCRIPT = `const http = require("node:http");
+/**
+ * Waits for a server to answer. Given the server's pid and log as well, it
+ * stops waiting once that process is gone, and it doesn't count the time the
+ * log says a database upgrade takes: SQLite blocks the server until it ends,
+ * and stopping it halfway throws the current step away.
+ */
+export const REMOTE_WAIT_READY_SCRIPT = `const fs = require("node:fs");
+const http = require("node:http");
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 const timeoutMs = Number.parseInt(process.argv[3] ?? "", 10);
 const probeTimeoutMs = Number.parseInt(process.argv[4] ?? "", 10);
+const serverPid = Number.parseInt(process.argv[5] ?? "", 10);
+const logPath = process.argv[6] ?? "";
 if (!Number.isInteger(port) || !Number.isInteger(timeoutMs) || !Number.isInteger(probeTimeoutMs)) {
   process.exit(1);
 }
-const deadline = Date.now() + timeoutMs;
+let deadline = Date.now() + timeoutMs;
+const upgradeDeadline = Date.now() + @@THREADLINES_UPGRADE_WAIT_MS@@;
+
+function serverIsGone() {
+  if (!Number.isInteger(serverPid)) return false;
+  try {
+    process.kill(serverPid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
+function databaseIsUpgrading() {
+  if (logPath === "") return false;
+  let log = "";
+  try {
+    const file = fs.openSync(logPath, "r");
+    try {
+      const size = fs.fstatSync(file).size;
+      const tail = Buffer.alloc(Math.min(size, 65536));
+      fs.readSync(file, tail, 0, tail.length, size - tail.length);
+      log = tail.toString("utf8");
+    } finally {
+      fs.closeSync(file);
+    }
+  } catch {
+    return false;
+  }
+  const started = log.lastIndexOf("@@THREADLINES_MIGRATION_RUNNING@@");
+  return (
+    started > log.lastIndexOf("@@THREADLINES_MIGRATIONS_COMPLETE@@") &&
+    started > log.lastIndexOf("@@THREADLINES_LAUNCH_LOG_MARK@@")
+  );
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -394,13 +457,25 @@ function probe() {
 }
 
 (async () => {
-  while (Date.now() < deadline) {
+  for (;;) {
     if (await probe()) {
       process.exit(0);
     }
+    if (serverIsGone()) {
+      process.exit(1);
+    }
+    const now = Date.now();
+    if (databaseIsUpgrading()) {
+      if (now >= upgradeDeadline) {
+        process.exit(@@THREADLINES_STILL_UPGRADING_EXIT_CODE@@);
+      }
+      // It still has to start once the upgrade is done.
+      deadline = now + @@THREADLINES_READY_TIMEOUT_MS@@;
+    } else if (now >= deadline) {
+      process.exit(1);
+    }
     await sleep(100);
   }
-  process.exit(1);
 })().catch(() => process.exit(1));
 `;
 
@@ -558,6 +633,8 @@ DEFAULT_RUNTIME_FILE="$DEFAULT_SERVER_HOME/userdata/server-runtime.json"
 PORT_FILE="$STATE_DIR/port"
 PID_FILE="$STATE_DIR/pid"
 MANAGED_FILE="$STATE_DIR/managed"
+# There from a launch until the server first answers.
+STARTING_FILE="$STATE_DIR/starting"
 LOG_FILE="$STATE_DIR/server.log"
 RUNNER_FILE="$STATE_DIR/run-threadlines.sh"
 RUNNER_NEXT="$STATE_DIR/run-threadlines.next.$$"
@@ -585,7 +662,7 @@ pick_port() {
 NODE
 }
 wait_ready() {
-  node - "$REMOTE_PORT" "$1" "@@THREADLINES_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
+  node - "$REMOTE_PORT" "$1" "@@THREADLINES_READY_PROBE_TIMEOUT_MS@@" "\${2:-}" "\${3:-}" <<'NODE'
 @@THREADLINES_WAIT_READY_SCRIPT@@
 NODE
 }
@@ -596,6 +673,30 @@ wait_for_pid_exit() {
     WAIT_COUNT=$((WAIT_COUNT + 1))
     sleep 0.1
   done
+}
+# Waits for a server this script started, now or in an earlier connect, and
+# stops it if it fails to start. One that is still upgrading its database keeps
+# running, and its files stay for the next connect to find it.
+wait_for_start() {
+  WAIT_STATUS=0
+  wait_ready "@@THREADLINES_READY_TIMEOUT_MS@@" "$REMOTE_PID" "$LOG_FILE" || WAIT_STATUS=$?
+  if [ "$WAIT_STATUS" -eq 0 ]; then
+    rm -f "$STARTING_FILE"
+    return 0
+  fi
+  if [ "$WAIT_STATUS" -eq @@THREADLINES_STILL_UPGRADING_EXIT_CODE@@ ]; then
+    printf '{"upgrading":true}\\n'
+    exit 0
+  fi
+  printf 'Remote Threadlines server did not become ready on 127.0.0.1:%s.\\n' "$REMOTE_PORT" >&2
+  tail -n 80 "$LOG_FILE" >&2 2>/dev/null || true
+  kill "$REMOTE_PID" 2>/dev/null || true
+  wait_for_pid_exit "$REMOTE_PID"
+  # Another connect may have replaced this server, and these are its files then.
+  if [ "$(cat "$PID_FILE" 2>/dev/null || true)" = "$REMOTE_PID" ]; then
+    rm -f "$PID_FILE" "$PORT_FILE" "$MANAGED_FILE" "$STARTING_FILE"
+  fi
+  exit 1
 }
 resolve_default_runtime_port() {
   node - "$DEFAULT_RUNTIME_FILE" <<'NODE'
@@ -658,6 +759,8 @@ elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && kill -0 "$REMOTE_PID" 2>/d
     REMOTE_PID=""
     REMOTE_PORT=""
     REMOTE_MANAGED=""
+  elif [ -f "$STARTING_FILE" ]; then
+    wait_for_start
   elif ! wait_ready "@@THREADLINES_REUSE_READY_TIMEOUT_MS@@"; then
     kill "$REMOTE_PID" 2>/dev/null || true
     wait_for_pid_exit "$REMOTE_PID"
@@ -676,19 +779,18 @@ if [ -z "$REMOTE_PORT" ]; then
     printf 'Failed to find an available port on the remote host. Ensure node is available on PATH.\\n' >&2
     exit 1
   fi
+  # The wait learns of a database upgrade from the log, so the log can't be quieter.
+  case "\${THREADLINES_LOG_LEVEL:-}" in
+    Warn | Error | Fatal | None) export THREADLINES_LOG_LEVEL=Info ;;
+  esac
+  printf '%s\\n' "@@THREADLINES_LAUNCH_LOG_MARK@@" >>"$LOG_FILE"
+  : >"$STARTING_FILE"
   nohup env THREADLINES_NO_BROWSER=1 "$RUNNER_FILE" serve --host 127.0.0.1 --port "$REMOTE_PORT" --base-dir "$DEFAULT_SERVER_HOME" >>"$LOG_FILE" 2>&1 < /dev/null &
   REMOTE_PID="$!"
   printf '%s\\n' "$REMOTE_PID" >"$PID_FILE"
   printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
   printf 'managed\\n' >"$MANAGED_FILE"
-  if ! wait_ready "@@THREADLINES_READY_TIMEOUT_MS@@"; then
-    printf 'Remote Threadlines server did not become ready on 127.0.0.1:%s.\\n' "$REMOTE_PORT" >&2
-    tail -n 80 "$LOG_FILE" >&2 2>/dev/null || true
-    kill "$REMOTE_PID" 2>/dev/null || true
-    wait_for_pid_exit "$REMOTE_PID"
-    rm -f "$PID_FILE" "$PORT_FILE" "$MANAGED_FILE"
-    exit 1
-  fi
+  wait_for_start
 fi
 printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGED:-managed}"
 `;
@@ -792,16 +894,45 @@ function buildRemoteNodeEnvScript(input?: RemoteThreadlinesRunnerOptions): strin
   );
 }
 
-export function buildRemoteLaunchScript(input?: RemoteThreadlinesRunnerOptions): string {
+export interface RemoteLaunchWaits {
+  readonly readyTimeoutMs: number;
+  readonly upgradeWaitMs: number;
+}
+
+const DEFAULT_REMOTE_LAUNCH_WAITS: RemoteLaunchWaits = {
+  readyTimeoutMs: REMOTE_READY_TIMEOUT_MS,
+  upgradeWaitMs: REMOTE_UPGRADE_WAIT_MS,
+};
+
+function buildRemoteWaitReadyScript(waits = DEFAULT_REMOTE_LAUNCH_WAITS): string {
+  return stripTrailingNewlines(
+    applyScriptPlaceholders(REMOTE_WAIT_READY_SCRIPT, {
+      THREADLINES_MIGRATION_RUNNING: MIGRATION_RUNNING_LOG_PREFIX,
+      THREADLINES_MIGRATIONS_COMPLETE: MIGRATIONS_COMPLETE_LOG_PREFIX,
+      THREADLINES_LAUNCH_LOG_MARK: REMOTE_LAUNCH_LOG_MARK,
+      THREADLINES_UPGRADE_WAIT_MS: String(waits.upgradeWaitMs),
+      THREADLINES_READY_TIMEOUT_MS: String(waits.readyTimeoutMs),
+      THREADLINES_STILL_UPGRADING_EXIT_CODE: String(REMOTE_STILL_UPGRADING_EXIT_CODE),
+    }),
+  );
+}
+
+/** `waits` lets tests run the script without its real, minutes-long waits. */
+export function buildRemoteLaunchScript(
+  input?: RemoteThreadlinesRunnerOptions,
+  waits = DEFAULT_REMOTE_LAUNCH_WAITS,
+): string {
   return applyScriptPlaceholders(REMOTE_LAUNCH_SCRIPT, {
     THREADLINES_NODE_ENV_SCRIPT: buildRemoteNodeEnvScript(input),
     THREADLINES_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteThreadlinesRunnerScript(input)),
     THREADLINES_PICK_PORT_SCRIPT: stripTrailingNewlines(REMOTE_PICK_PORT_SCRIPT),
-    THREADLINES_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
+    THREADLINES_WAIT_READY_SCRIPT: buildRemoteWaitReadyScript(waits),
     THREADLINES_RUNTIME_PORT_SCRIPT: stripTrailingNewlines(REMOTE_RUNTIME_PORT_SCRIPT),
     THREADLINES_DEFAULT_REMOTE_PORT: String(DEFAULT_REMOTE_PORT),
     THREADLINES_REMOTE_PORT_SCAN_WINDOW: String(REMOTE_PORT_SCAN_WINDOW),
-    THREADLINES_READY_TIMEOUT_MS: String(REMOTE_READY_TIMEOUT_MS),
+    THREADLINES_LAUNCH_LOG_MARK: REMOTE_LAUNCH_LOG_MARK,
+    THREADLINES_STILL_UPGRADING_EXIT_CODE: String(REMOTE_STILL_UPGRADING_EXIT_CODE),
+    THREADLINES_READY_TIMEOUT_MS: String(waits.readyTimeoutMs),
     THREADLINES_REUSE_READY_TIMEOUT_MS: String(REMOTE_REUSE_READY_TIMEOUT_MS),
     THREADLINES_READY_PROBE_TIMEOUT_MS: String(SSH_READY_PROBE_TIMEOUT_MS),
   });
@@ -811,7 +942,7 @@ export function buildRemoteFindScript(input?: RemoteThreadlinesRunnerOptions): s
   return applyScriptPlaceholders(REMOTE_FIND_SCRIPT, {
     THREADLINES_NODE_ENV_SCRIPT: buildRemoteNodeEnvScript(input),
     THREADLINES_RUNTIME_PORT_SCRIPT: stripTrailingNewlines(REMOTE_RUNTIME_PORT_SCRIPT),
-    THREADLINES_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
+    THREADLINES_WAIT_READY_SCRIPT: buildRemoteWaitReadyScript(),
     THREADLINES_FIND_READY_TIMEOUT_MS: String(REMOTE_FIND_READY_TIMEOUT_MS),
     THREADLINES_READY_PROBE_TIMEOUT_MS: String(SSH_READY_PROBE_TIMEOUT_MS),
   });
@@ -846,7 +977,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     runner?: RemoteThreadlinesRunnerOptions,
   ): Effect.fn.Return<
     { readonly remotePort: number; readonly remoteServerKind: "external" | "managed" | null },
-    SshCommandError | SshInvalidTargetError | SshLaunchError,
+    SshCommandError | SshInvalidTargetError | SshLaunchError | SshReadinessError,
     ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
   > {
     yield* Effect.logInfo("ssh.remoteServer.launch.start", {
@@ -855,8 +986,11 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
       stateKey: remoteStateKey(target),
     });
     const result = yield* runSshCommand(target, {
+      // The wait can be long, so notice a dropped connection before it ends.
+      preHostArgs: ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"],
       remoteCommandArgs: ["sh", "-s", "--", remoteStateKey(target)],
       stdin: buildRemoteLaunchScript(runner),
+      timeoutMs: REMOTE_LAUNCH_COMMAND_TIMEOUT_MS,
       ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
       ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
       ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
@@ -877,7 +1011,16 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
           }),
       ),
     );
-    if (!Number.isInteger(parsed.remotePort)) {
+    if (parsed.upgrading) {
+      yield* Effect.logInfo("ssh.remoteServer.launch.upgrading", {
+        ...sshTargetLogFields(target),
+        stateKey: remoteStateKey(target),
+      });
+      return yield* new SshReadinessError({
+        message: `Threadlines on ${target.alias || target.hostname} is still upgrading its database. The upgrade keeps running there. Try connecting again in a few minutes.`,
+      });
+    }
+    if (parsed.remotePort === undefined || !Number.isInteger(parsed.remotePort)) {
       return yield* new SshLaunchError({
         message: `SSH launch returned an invalid remote port: ${String(parsed.remotePort)}.`,
         stdout: result.stdout,

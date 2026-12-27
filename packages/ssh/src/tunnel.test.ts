@@ -18,6 +18,10 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import {
+  MIGRATION_RUNNING_LOG_PREFIX,
+  MIGRATIONS_COMPLETE_LOG_PREFIX,
+} from "@threadlines/contracts";
 
 import { SshPasswordPrompt } from "./auth.ts";
 import { SshCommandError } from "./errors.ts";
@@ -274,6 +278,31 @@ describe("ssh tunnel scripts", () => {
       const result = yield* launchOrReuseRemoteServer(target);
       assert.equal(result.remotePort, 3774);
     }).pipe(Effect.provide(processLayer));
+  });
+
+  it.effect("says that a server is still upgrading its database", () => {
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(makeSuccessfulProcess('{"upgrading":true}\n')),
+    );
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        launchOrReuseRemoteServer({
+          alias: "devbox",
+          hostname: "devbox.example.com",
+          username: "julius",
+          port: 2222,
+        }),
+      );
+      assert.equal(error._tag, "SshReadinessError");
+      assert.include(error.message, "Threadlines on devbox is still upgrading its database.");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          NodeServices.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      ),
+    );
   });
 
   it("allows the remote port picker to run without a state file path", () => {
@@ -631,6 +660,159 @@ describe("ssh tunnel scripts", () => {
         Layer.merge(TestClock.layer(), Layer.succeed(HttpClient.HttpClient, hangingHttpClient)),
       ),
     ),
+  );
+});
+
+describe.skipIf(process.platform === "win32")("starting a server over SSH", () => {
+  /**
+   * Stands in for the server: it logs like the real one, and its upgrade blocks
+   * the process the way SQLite does.
+   */
+  const FAKE_SERVER = `
+    const { existsSync } = require("node:fs");
+    const { join } = require("node:path");
+    const folder = __dirname;
+    const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
+    if (existsSync(join(folder, "exits"))) process.exit(1);
+    if (existsSync(join(folder, "hangs"))) setInterval(() => {}, 1000);
+    else {
+      console.log("${MIGRATION_RUNNING_LOG_PREFIX}7_Slow (7 of 7) [step 1 of 1]");
+      const nap = new Int32Array(new SharedArrayBuffer(4));
+      while (!existsSync(join(folder, "upgraded"))) Atomics.wait(nap, 0, 0, 50);
+      console.log("${MIGRATIONS_COMPLETE_LOG_PREFIX} in 1s");
+      // The rest of the start takes a while too.
+      if (existsSync(join(folder, "boots-slowly"))) Atomics.wait(nap, 0, 0, 3000);
+      require("node:http").createServer((_, response) => response.end("ok")).listen(port, "127.0.0.1");
+    }
+  `;
+
+  const freePort = () =>
+    new Promise<number>((resolve) => {
+      const server = NodeHttp.createServer().listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        server.close(() => resolve(typeof address === "object" && address ? address.port : 0));
+      });
+    });
+
+  /** Gives each test a home folder of its own, and stops the server it left running. */
+  const withRemote = async (
+    use: (remote: {
+      readonly connect: (waits: {
+        readonly readyTimeoutMs: number;
+        readonly upgradeWaitMs: number;
+      }) => Promise<{
+        readonly exitCode: number;
+        readonly stdout: string;
+        readonly stderr: string;
+      }>;
+      readonly mark: (name: "boots-slowly" | "exits" | "hangs" | "upgraded") => void;
+      readonly state: (name: "pid" | "port") => string | null;
+      readonly writeLog: (text: string) => void;
+    }) => Promise<void>,
+  ) => {
+    const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "threadlines-ssh-launch-"));
+    const serverPath = NodePath.join(home, "server.cjs");
+    const stateDir = NodePath.join(home, ".threadlines", "ssh-launch", "key");
+    const state = (name: string) => {
+      const path = NodePath.join(stateDir, name);
+      return NodeFS.existsSync(path) ? NodeFS.readFileSync(path, "utf8").trim() : null;
+    };
+    NodeFS.writeFileSync(serverPath, FAKE_SERVER);
+    NodeFS.mkdirSync(stateDir, { recursive: true });
+    // The default port may be taken by a real server on this computer.
+    NodeFS.writeFileSync(NodePath.join(stateDir, "port"), `${await freePort()}\n`);
+    try {
+      await use({
+        connect: (waits) =>
+          new Promise((resolve) => {
+            const child = NodeChildProcess.execFile(
+              process.platform === "darwin" ? "/bin/dash" : "sh",
+              ["-s", "--", "key"],
+              { env: { HOME: home, PATH: `${NodePath.dirname(process.execPath)}:/usr/bin:/bin` } },
+              (error, stdout, stderr) =>
+                resolve({ exitCode: error ? Number(error.code) : 0, stdout, stderr }),
+            );
+            child.stdin?.end(buildRemoteLaunchScript({ nodeScriptPath: serverPath }, waits));
+          }),
+        mark: (name) => NodeFS.writeFileSync(NodePath.join(home, name), ""),
+        state,
+        writeLog: (text) => NodeFS.writeFileSync(NodePath.join(stateDir, "server.log"), text),
+      });
+    } finally {
+      const pid = Number(state("pid"));
+      if (pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // It already ended.
+        }
+      }
+      NodeFS.rmSync(home, { recursive: true, force: true });
+    }
+  };
+
+  it(
+    "waits for a database upgrade that takes longer than a start may",
+    () =>
+      withRemote(async ({ connect, mark, state }) => {
+        const connecting = connect({ readyTimeoutMs: 3_000, upgradeWaitMs: 60_000 });
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        mark("upgraded");
+
+        const result = await connecting;
+        assert.equal(result.exitCode, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), {
+          remotePort: Number(state("port")),
+          serverKind: "managed",
+        });
+      }),
+    30_000,
+  );
+
+  it(
+    "leaves a longer upgrade running for the next connect",
+    () =>
+      withRemote(async ({ connect, mark, state }) => {
+        const first = await connect({ readyTimeoutMs: 20_000, upgradeWaitMs: 100 });
+        assert.equal(first.exitCode, 0, first.stderr);
+        assert.deepEqual(JSON.parse(first.stdout), { upgrading: true });
+        const pid = state("pid");
+        assert.isNotNull(pid);
+
+        mark("boots-slowly");
+        mark("upgraded");
+        const second = await connect({ readyTimeoutMs: 20_000, upgradeWaitMs: 60_000 });
+        assert.equal(second.exitCode, 0, second.stderr);
+        assert.equal(JSON.parse(second.stdout).remotePort, Number(state("port")));
+        assert.equal(state("pid"), pid);
+      }),
+    30_000,
+  );
+
+  it(
+    "reports a server that ends without waiting for it",
+    () =>
+      withRemote(async ({ connect, mark, state }) => {
+        mark("exits");
+        const result = await connect({ readyTimeoutMs: 60_000, upgradeWaitMs: 60_000 });
+        assert.equal(result.exitCode, 1);
+        assert.include(result.stderr, "did not become ready");
+        assert.isNull(state("pid"));
+      }),
+    30_000,
+  );
+
+  it(
+    "stops a server that hangs, whatever an earlier start wrote in the log",
+    () =>
+      withRemote(async ({ connect, mark, state, writeLog }) => {
+        mark("hangs");
+        writeLog(`${MIGRATION_RUNNING_LOG_PREFIX}7_Slow (7 of 7) [step 1 of 1]\n`);
+        const result = await connect({ readyTimeoutMs: 500, upgradeWaitMs: 60_000 });
+        assert.equal(result.exitCode, 1);
+        assert.isNull(state("pid"));
+      }),
+    30_000,
   );
 });
 
