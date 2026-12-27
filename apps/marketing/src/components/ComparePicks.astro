@@ -1,0 +1,60 @@
+---
+/** "Pick Threadlines if" beside "Pick the other app if" on a compare page. */
+import type { Comparison } from "../lib/comparisons";
+import Icon from "./Icon.astro";
+import KitHeading from "./kit/KitHeading.astro";
+
+interface Props {
+  comparison: Pick<Comparison, "name" | "pickThreadlines" | "pickOther">;
+}
+
+const { comparison } = Astro.props;
+---
+
+<!-- The two lists stand side by side from 820px: one stop on the line for the pair. -->
+<section class="k-sec k-pair choices">
+  <div>
+    <KitHeading>Pick Threadlines if</KitHeading>
+    <ul class="k-ticks">
+      {
+        comparison.pickThreadlines.map((reason) => (
+          <li>
+            <Icon name="check" class="pick-ours" />
+            {reason}
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+  <div>
+    <KitHeading node={false}>Pick {comparison.name} if</KitHeading>
+    <ul class="k-ticks">
+      {
+        comparison.pickOther.map((reason) => (
+          <li>
+            <Icon name="check" />
+            {reason}
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+</section>
+
+<style>
+  .choices .k-ticks {
+    margin-top: 20px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+  }
+
+  .choices .k-ticks li {
+    padding-block: 8px;
+    border: 0;
+  }
+
+  .choices :global(.pick-ours) {
+    color: var(--accent);
+  }
+</style>

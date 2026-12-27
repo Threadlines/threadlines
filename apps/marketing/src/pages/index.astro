@@ -352,8 +352,8 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
           <h2 id="own-title">Your machine, your accounts</h2>
           <p class="lede">
             Threadlines runs on your computer and uses the Claude, Codex and other agent accounts you already
-            pay for. You don't need a Threadlines account. The code is MIT-licensed and began as a fork of
-            T3&nbsp;Code.
+            pay for. You don't need a Threadlines account. The code is MIT-licensed and began as a fork of{" "}
+            <a href="/compare/t3-code">T3&nbsp;Code</a>.
           </p>
           <a class="btn" href="/download"><Icon name="download" /> Download Threadlines</a>
         </div>
@@ -428,7 +428,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
     fetchLatestRelease,
     installerSlotFor,
     isReleaseAtLeast,
-    pickInstaller,
+    pickDirectInstaller,
     stableInstallers,
     type InstallerSet,
     type InstallerSlot,
@@ -445,8 +445,8 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
       if (downloadSlot) trackInstallerDownload(downloadSlot, "hero");
     });
 
-    const applyHeroInstaller = (installers: InstallerSet, arch?: CpuArch) => {
-      const asset = pickInstaller(installers, device, arch);
+    const applyHeroInstaller = (installers: InstallerSet, version: string, arch?: CpuArch) => {
+      const asset = pickDirectInstaller(installers, version, device, arch);
       if (!asset) return;
       dl.href = asset.browser_download_url;
       downloadSlot = installerSlotFor(installers, asset);
@@ -454,11 +454,11 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 
     // deep-link the button straight to the installer; /download stays the fallback
     const linkInstaller = async (arch?: CpuArch) => {
-      if (stableVersion) applyHeroInstaller(stableInstallers(stableVersion), arch);
+      if (stableVersion) applyHeroInstaller(stableInstallers(stableVersion), stableVersion, arch);
       try {
         const release = await fetchLatestRelease(stableVersion);
         if (!isReleaseAtLeast(release.tag_name, stableVersion)) return;
-        applyHeroInstaller(classifyAssets(release.assets), arch);
+        applyHeroInstaller(classifyAssets(release.assets), release.tag_name, arch);
       } catch {
         // Build-time link already points at the published release; /download stays the fallback.
       }
@@ -477,7 +477,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
           label.textContent = "Choose a Linux download";
           return;
         }
-        label.textContent = "Download Linux x64 AppImage";
+        label.textContent = "Download for Linux";
         linkInstaller(linuxArch);
       });
     } else if (device === "mac") {
@@ -934,6 +934,20 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 
   .own-copy .btn {
     margin-top: 34px;
+  }
+
+  .own-copy .lede a {
+    text-decoration: underline;
+    text-decoration-color: var(--underline);
+    text-underline-offset: 3px;
+    transition:
+      color 160ms var(--ease),
+      text-decoration-color 160ms var(--ease);
+  }
+
+  .own-copy .lede a:hover {
+    color: var(--accent);
+    text-decoration-color: currentColor;
   }
 
   .facts {

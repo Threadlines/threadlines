@@ -159,6 +159,7 @@ const upcomingNote =
     hasAnyInstaller,
     installerSlotFor,
     isReleaseAtLeast,
+    opensWithoutFuse2,
     pickInstaller,
     stableInstallers,
     type InstallerSet,
@@ -175,15 +176,13 @@ const upcomingNote =
   const linuxHint = document.getElementById("dl-linux-hint")!;
   const linuxOpen = document.getElementById("dl-linux-open")!;
   const linuxFuse = document.getElementById("dl-linux-fuse")!;
-  /** From this release on, the AppImage brings the FUSE that opens it. */
-  const FIRST_WITHOUT_FUSE2 = "0.15.3";
   const list = document.getElementById("dl-list")!;
   const fallback = document.getElementById("dl-fallback")!;
 
   const device = detectDevice(navigator, isTouchOnly(window));
   const isMobile = device === "mobile";
   const stableVersion = inner.dataset.stableVersion;
-  if (stableVersion) linuxFuse.hidden = isReleaseAtLeast(stableVersion, FIRST_WITHOUT_FUSE2);
+  if (stableVersion) linuxFuse.hidden = opensWithoutFuse2(stableVersion);
   let primarySlot: InstallerSlot | undefined;
 
   primary.addEventListener("click", () => {
@@ -322,7 +321,7 @@ const upcomingNote =
     if (isReleaseAtLeast(release.tag_name, stableVersion)) {
       const installers = classifyAssets(release.assets);
       if (!applyInstallers(installers, arch)) throw new Error("No installers in release");
-      linuxFuse.hidden = isReleaseAtLeast(release.tag_name, FIRST_WITHOUT_FUSE2);
+      linuxFuse.hidden = opensWithoutFuse2(release.tag_name);
       if (!isMobile) versionEl.textContent = `Latest release: ${release.tag_name}`;
     }
   } catch {

@@ -34,7 +34,7 @@ const threads = AGENTS.map((_, i) => {
 const falls = AGENTS.map((_, i) => `M${Math.round((i + 0.5) * WIDE.pitch * 100) / 100} 0V1`);
 
 /** The apps people most often weigh against this one. */
-const COMPARED = ["conductor", "codex-app", "claude-code-desktop", "t3-code", "orca", "emdash"];
+const COMPARED = ["paradev", "codex-app", "claude-code-desktop", "t3-code", "orca", "emdash"];
 const compared = COMPARED.flatMap((slug) => COMPARISONS.find((entry) => entry.slug === slug) ?? []);
 
 const external = { target: "_blank", rel: "noopener noreferrer" };

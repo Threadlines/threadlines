@@ -142,6 +142,28 @@ export function pickInstaller(
   }
 }
 
+/** From this release on, the AppImage brings the FUSE that opens it. */
+const FIRST_WITHOUT_FUSE2 = "0.15.3";
+
+/** Whether this release's AppImage opens on Ubuntu 24.04 and later without installing libfuse2. */
+export function opensWithoutFuse2(tagOrVersion: string): boolean {
+  return isReleaseAtLeast(tagOrVersion, FIRST_WITHOUT_FUSE2);
+}
+
+/**
+ * The installer a button can link to directly, away from /download. Undefined where
+ * `pickInstaller` has none, and for a Linux release that needs the extra step /download explains.
+ */
+export function pickDirectInstaller(
+  installers: InstallerSet,
+  tagOrVersion: string,
+  device: Device,
+  arch: CpuArch | undefined,
+): ReleaseAsset | undefined {
+  if (device === "linux" && !opensWithoutFuse2(tagOrVersion)) return undefined;
+  return pickInstaller(installers, device, arch);
+}
+
 export function formatAssetSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
