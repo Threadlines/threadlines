@@ -164,9 +164,18 @@ const isRunning = (pid: number) => {
 /** The terminal flow runs `/bin/sh`. */
 const itLiveSkipOnWindows = process.platform === "win32" ? it.live.skip : it.live;
 
-/** Opens the app for one test, and closes it however the test ends. */
+let appsOpened = 0;
+
+/**
+ * Opens the app for one test, and closes it however the test ends. Each app names
+ * its turns its own way: the server remembers in memory which turns still owe a
+ * snapshot, and one closed before its turn's was taken leaves that behind.
+ */
 const openApp = (options?: Parameters<typeof makeOrchestrationIntegrationHarness>[0]) =>
-  Effect.acquireRelease(makeOrchestrationIntegrationHarness(options), (harness) => harness.dispose);
+  Effect.acquireRelease(
+    makeOrchestrationIntegrationHarness({ turnIdPrefix: `app-${++appsOpened}-turn`, ...options }),
+    (harness) => harness.dispose,
+  );
 
 describe("user flows", () => {
   it.live("a thread in a new worktree leaves the project folder as the user left it", () =>
@@ -310,7 +319,7 @@ describe("user flows", () => {
 
   it.live("quitting mid-turn keeps the agent's edits apart from the user's since", () =>
     Effect.gen(function* () {
-      const app = yield* openApp({ turnIdPrefix: "cut" });
+      const app = yield* openApp();
       const inProject = (file: string) => path.join(app.workspaceDir, file);
       const write = (file: string, text: string) =>
         Effect.sync(() => fs.writeFileSync(inProject(file), text));
@@ -339,7 +348,6 @@ describe("user flows", () => {
 
       const reopened = yield* openApp({
         rootDir: app.rootDir,
-        turnIdPrefix: "since",
         serverSettings: { continueAfterRestart: false },
       });
       yield* reopened.adapterHarness!.queueTurnResponseForNextSession(
