@@ -129,6 +129,7 @@ import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { type CommandRelease, releasesCommand } from "../leftRunningCommands.ts";
 import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
+  OPENCODE_FREE_LIMIT_MESSAGE,
   type OpenCodeClient,
   OpenCodeError,
   type OpenCodeModelRef,
@@ -856,6 +857,7 @@ export function openCodeFailureCategory(
   switch (type) {
     case "provider.rate-limit":
     case "provider.quota":
+    case "provider.free-limit":
       return "rate_limit";
     case "provider.auth":
       return "auth";
@@ -879,6 +881,8 @@ export function openCodeFailureCategory(
 }
 
 function failureMessage(terminal: Extract<Terminal, { kind: "failed" }>): string {
+  // OpenCode's own words send the user to its paid plan and are too long for a row.
+  if (terminal.type === "provider.free-limit") return OPENCODE_FREE_LIMIT_MESSAGE;
   const message = terminal.message?.trim() || "OpenCode reported the run failed.";
   return terminal.type === "provider.auth"
     ? `${message} Sign in to a model provider with \`opencode auth login\`.`
@@ -2311,10 +2315,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           planMarkdown = planFromFile || turn.finalText.trim();
         }
-        const usageLimit =
-          failureCategory === "rate_limit" && options.readUsageLimit
-            ? yield* options.readUsageLimit.pipe(Effect.orElseSucceed(() => undefined))
-            : undefined;
+        const usageLimit: RuntimeUsageLimit | undefined =
+          terminal.kind === "failed" && terminal.type === "provider.free-limit"
+            ? { free: true }
+            : failureCategory === "rate_limit" && options.readUsageLimit
+              ? yield* options.readUsageLimit.pipe(Effect.orElseSucceed(() => undefined))
+              : undefined;
 
         if (ctx.stopped || ctx.activeTurn !== turn) return;
         ctx.activeTurn = undefined;

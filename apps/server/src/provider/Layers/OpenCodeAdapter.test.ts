@@ -2731,6 +2731,26 @@ describe("OpenCodeAdapter", () => {
           class: "provider_error",
           failureCategory: "rate_limit",
         });
+
+        // The free models ran out: no plan's window or reset time belongs to that.
+        yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m-free"), input: "hi" });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_m-free" });
+        yield* send("session.execution.failed", {
+          sessionID: ROOT,
+          error: {
+            type: "provider.free-limit",
+            message:
+              "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+          },
+        });
+        const freeDone = yield* next((event) => event.type === "turn.completed");
+        expect(freeDone.payload).toEqual({
+          state: "failed",
+          errorMessage: "You've hit OpenCode's free limit.",
+          failureCategory: "rate_limit",
+          usageLimit: { free: true },
+        });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

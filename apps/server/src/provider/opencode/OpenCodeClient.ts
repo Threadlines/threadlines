@@ -56,6 +56,20 @@ export function openCodeErrorTag(cause: unknown): string | undefined {
   return isRecord(inner) && typeof inner._tag === "string" ? inner._tag : undefined;
 }
 
+/**
+ * What we say when OpenCode's free models stop answering. No reset time:
+ * OpenCode blurs the one it sends on purpose.
+ */
+export const OPENCODE_FREE_LIMIT_MESSAGE = "You've hit OpenCode's free limit.";
+
+/**
+ * Whether the free models turned a request away. Outside a session, OpenCode
+ * says so only in the words of a `ServiceUnavailableError`.
+ */
+export function isOpenCodeFreeLimitError(cause: unknown): boolean {
+  return /^ServiceUnavailableError: free usage limit reached\b/iu.test(openCodeErrorDetail(cause));
+}
+
 /** HTTP status of a `ClientError("UnexpectedStatus")`, if the failure was one. */
 export function openCodeErrorStatus(cause: unknown): number | undefined {
   const inner = OpenCodeError.is(cause) ? cause.cause : cause;

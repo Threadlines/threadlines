@@ -200,10 +200,11 @@ describe("OpenCodeTextGeneration", () => {
     Effect.gen(function* () {
       const cwd = realpathSync(mkdtempSync(join(tmpdir(), "opencode-textgen-fail-")));
       const removed: Array<unknown> = [];
+      let failure: unknown = new Error("upstream overloaded");
       const client = {
         session: {
           create: async () => ({ id: "ses_fail" }),
-          generate: async () => Promise.reject(new Error("upstream overloaded")),
+          generate: async () => Promise.reject(failure),
           remove: async (input: unknown) => {
             removed.push(input);
           },
@@ -231,7 +232,7 @@ describe("OpenCodeTextGeneration", () => {
       };
 
       const textGen = yield* makeOpenCodeTextGeneration(manager);
-      const error = yield* textGen
+      const failedTitle = textGen
         .generateThreadTitle({
           cwd,
           message: "Audit our OpenCode integration",
@@ -239,8 +240,16 @@ describe("OpenCodeTextGeneration", () => {
         })
         .pipe(Effect.flip);
 
-      expect(error.detail).toContain("upstream overloaded");
+      expect((yield* failedTitle).detail).toContain("upstream overloaded");
       expect(removed).toEqual([{ sessionID: "ses_fail" }]);
+
+      // OpenCode's own words here name the error's tag and link to its paid plan.
+      failure = {
+        _tag: "ServiceUnavailableError",
+        message:
+          "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go?utm_source=gateway",
+      };
+      expect((yield* failedTitle).detail).toBe("You've hit OpenCode's free limit.");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

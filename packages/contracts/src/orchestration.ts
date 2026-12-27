@@ -1509,8 +1509,9 @@ export type MessageComposer = typeof MessageComposer.Type;
  * limit stopped the thread's agent: `usageLimitReset`, the server sent it once
  * the limit reset. `accountSwitch` moves the thread to another account of
  * the same agent, either from the limit notice or automatically (marked
- * `automaticSwitchFrom` on the primary model), or automatically to a backup the
- * user listed (also `automaticSwitchFromModel`). Older clients understand both triggers.
+ * `automaticSwitchFrom` on the primary model), automatically to a backup the
+ * user listed (also `automaticSwitchFromModel`), or to another agent the user
+ * picked from the notice. Older clients understand both triggers.
  * `serverRestart`: the server restarted while the agent worked, and sent it at
  * startup so the agent picks its turn back up (RESTART_CONTINUE_MESSAGE).
  * Absent on every other message.
@@ -2458,6 +2459,8 @@ export type UsageSwitchMode = typeof UsageSwitchMode.Type;
 export const OrchestrationSessionUsageLimit = Schema.Struct({
   window: OrchestrationUsageLimitWindow,
   resetsAt: Schema.NullOr(IsoDateTime),
+  /** What an agent gives away without an account or a plan ran out (OpenCode's free models). */
+  free: Schema.optionalKey(Schema.Literal(true)),
   /** Server-owned. Never put a switch in continueAtReset: older servers would retry the spent account. */
   pendingSwitch: Schema.optionalKey(UsageSwitchMode),
   /** Server-owned. Another account had room at the stop: the switch waits for background work to end. */
@@ -5041,7 +5044,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
   composer: Schema.optional(MessageComposer),
   /** See MessagePastedRanges. */
   pastedRanges: Schema.optional(MessagePastedRanges),
-  /** Sent from the usage limit notice's account button. See MessageTrigger. */
+  /** Sent from the usage limit notice's account or agent button. See MessageTrigger. */
   trigger: Schema.optional(Schema.Literal("accountSwitch")),
   createdAt: IsoDateTime,
 });

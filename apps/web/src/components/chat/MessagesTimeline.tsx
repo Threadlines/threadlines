@@ -3953,7 +3953,8 @@ function MessageSentFromGlyph({ sentFrom }: { sentFrom: MessageSentFrom | undefi
  */
 const MESSAGE_TRIGGER_LABELS: Record<Exclude<MessageTrigger, "serverRestart">, string> = {
   usageLimitReset: "Sent at reset",
-  accountSwitch: "Sent on switching accounts",
+  // To another account, or to another agent.
+  accountSwitch: "Sent when you switched",
   verificationRetry: "Automatic verification retry",
 };
 

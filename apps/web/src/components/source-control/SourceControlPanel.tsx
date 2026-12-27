@@ -586,8 +586,9 @@ function ActionButton({
     return button;
   }
 
+  // The label lands on the commit button above: clicks there must reach the button.
   return (
-    <Tooltip>
+    <Tooltip disableHoverablePopup>
       <TooltipTrigger render={<span className="min-w-0" />}>{button}</TooltipTrigger>
       <TooltipPopup side="top">{disabledReason}</TooltipPopup>
     </Tooltip>
@@ -1610,6 +1611,25 @@ function toGitActionErrorMessage(error: unknown): string {
   return formatGitErrorMessage(error);
 }
 
+/** Nothing was committed: the agent that writes the message couldn't. */
+function isCommitMessageFailure(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { _tag, operation } = error as { readonly _tag?: unknown; readonly operation?: unknown };
+  return _tag === "TextGenerationError" && operation === "generateCommitMessage";
+}
+
+const writeYourOwnMessage = (reason: string) =>
+  `${reason.replace(/[.\s]*$/u, ".")} Write your own, then commit.`;
+
+function isTypingOutside(container: HTMLElement | null): boolean {
+  const focused = document.activeElement;
+  return (
+    focused instanceof HTMLElement &&
+    !container?.contains(focused) &&
+    (focused.isContentEditable || focused.matches("input, textarea, select"))
+  );
+}
+
 function isRefOnCurrentBranch(refName: string, currentBranch: string | null | undefined): boolean {
   if (!currentBranch) {
     return false;
@@ -2560,6 +2580,8 @@ export function SourceControlPanel({
   const queryClient = useQueryClient();
   const [commitMessage, setCommitMessage] = useState("");
   const [commitMessageEditorOpen, setCommitMessageEditorOpen] = useState(false);
+  // Off when it opens by itself while the user types somewhere else.
+  const [commitMessageEditorTakesFocus, setCommitMessageEditorTakesFocus] = useState(true);
   const [commitMessageEditorMounted, setCommitMessageEditorMounted] = useState(false);
   const [isPublishDialogOpen, setIsPublishDialogOpen] = useState(false);
   const [stashDialogMode, setStashDialogMode] = useState<"create" | "manage" | null>(null);
@@ -3692,11 +3714,20 @@ export function SourceControlPanel({
           }
         }
 
+        // The user can still write it: the box opens for that.
+        const messageFailed = isCommitMessageFailure(error);
+        if (messageFailed && isCurrentTarget) {
+          setCommitMessageEditorTakesFocus(!isTypingOutside(commitControlsRef.current));
+          setCommitMessageEditorOpen(true);
+        }
+
         if (!options?.suppressFailureToast && !openedRecoveryDialog) {
           const failureNoticeId = toastManager.add(
             failureNotice({
-              title: "Couldn't finish the Git action",
-              reason,
+              title: messageFailed
+                ? "Couldn't write the commit message"
+                : "Couldn't finish the Git action",
+              reason: messageFailed && isCurrentTarget ? writeYourOwnMessage(reason) : reason,
               ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
             }),
           );
@@ -4820,27 +4851,23 @@ export function SourceControlPanel({
       return;
     }
 
-    const hadCommitMessage = commitMessage.trim().length > 0;
     setCommitMessageEditorOpen(true);
     try {
       const result = await generateCommitMessageMutation.mutateAsync({});
       setCommitMessage(result.message);
       setCommitMessageEditorOpen(result.message.trim().length > 0);
     } catch (error) {
-      if (!hadCommitMessage) {
-        setCommitMessageEditorOpen(false);
-      }
+      // The box stays open, so the user can write it.
       toastManager.add(
         failureNotice({
           title: "Couldn't write the commit message",
-          error,
+          reason: writeYourOwnMessage(toGitActionErrorMessage(error)),
           ...(threadToastData !== undefined ? { data: threadToastData } : {}),
         }),
       );
     }
   }, [
     changedFileCount,
-    commitMessage,
     cwd,
     environmentId,
     generateCommitMessageMutation,
@@ -5774,7 +5801,11 @@ export function SourceControlPanel({
                     size="sm"
                     // 16px on a phone: iPhone Safari zooms into a smaller field on focus.
                     className="min-h-[4.5rem] resize-none text-base sm:text-xs"
-                    autoFocus={showCommitMessageEditor && commitMessageEditorOpen}
+                    autoFocus={
+                      showCommitMessageEditor &&
+                      commitMessageEditorOpen &&
+                      commitMessageEditorTakesFocus
+                    }
                     onBlur={closeEmptyCommitMessageEditor}
                     disabled={generateCommitMessageMutation.isPending || !showCommitMessageEditor}
                     aria-busy={generateCommitMessageMutation.isPending}
@@ -5900,7 +5931,10 @@ export function SourceControlPanel({
                     )}
                     <MenuItem
                       disabled={commitDisabledReason !== null}
-                      onClick={() => setCommitMessageEditorOpen(true)}
+                      onClick={() => {
+                        setCommitMessageEditorTakesFocus(true);
+                        setCommitMessageEditorOpen(true);
+                      }}
                     >
                       <FileTextIcon className="size-3.5" />
                       <span>Write message</span>

@@ -4,6 +4,8 @@ import {
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   type OrchestrationReadModel,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type ThreadParticipantId,
   type TurnId,
 } from "@threadlines/contracts";
@@ -243,6 +245,81 @@ describe("ChatView (full app): a new install's next steps", () => {
           message: { text: expect.stringContaining("Check the last answer") },
         },
       ]),
+    );
+  });
+
+  it("carries the thread on with the agent picked once the free limit is used up", async () => {
+    const snapshot = answeredSnapshot("What does this do?");
+    const openCode = ProviderInstanceId.make("opencode");
+    await using _mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          modelSelection: { instanceId: openCode, model: "opencode/big-pickle" },
+          latestTurn: { ...thread.latestTurn!, state: "error" as const },
+          session: {
+            ...thread.session!,
+            providerName: "opencode",
+            providerInstanceId: openCode,
+            status: "error" as const,
+            activeTurnId: null,
+            lastError: "You've hit OpenCode's free limit.",
+            lastErrorAt: NOW_ISO,
+            lastErrorUsageLimit: { window: "other" as const, resetsAt: null, free: true as const },
+          },
+        })),
+      },
+      configureFixture: (nextFixture) => {
+        withClaude(nextFixture);
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("opencode"),
+              instanceId: openCode,
+              models: [
+                {
+                  slug: "opencode/big-pickle",
+                  name: "Big Pickle",
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            },
+          ],
+        };
+      },
+      resolveRpc: accept,
+    });
+    await expect.element(page.getByRole("button", { name: "Retry last message" })).toBeVisible();
+    // Lowered after the turn that stopped: the next agent must not get more.
+    useComposerDraftStore.getState().setRuntimeMode(THREAD_REF, "approval-required");
+    await page.getByRole("button", { name: "Use another agent" }).click();
+    await expect.element(page.getByRole("button", { name: "Continue with Codex" })).toBeVisible();
+    await page.getByRole("button", { name: "Continue with Claude" }).click();
+    await vi.waitFor(() =>
+      expect(sentTurns()).toMatchObject([
+        {
+          threadId: THREAD_ID,
+          trigger: "accountSwitch",
+          modelSelection: { instanceId: CLAUDE_TEST_PROVIDER.instanceId },
+          runtimeMode: "approval-required",
+          message: { text: "Continue where you left off." },
+        },
+      ]),
+    );
+    expect(wsRequests.find((request) => request.type === "thread.runtime-mode.set")).toMatchObject({
+      runtimeMode: "approval-required",
+    });
+    // The next message goes to the same agent.
+    await vi.waitFor(() =>
+      expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+        CLAUDE_TEST_PROVIDER.instanceId,
+      ),
     );
   });
 

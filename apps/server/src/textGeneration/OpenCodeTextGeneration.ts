@@ -24,6 +24,8 @@ import * as Option from "effect/Option";
 
 import {
   isFreeOpenCodeModel,
+  isOpenCodeFreeLimitError,
+  OPENCODE_FREE_LIMIT_MESSAGE,
   type OpenCodeClient,
   OpenCodeError,
   openCodeErrorClientReason,
@@ -281,7 +283,9 @@ export const makeOpenCodeTextGeneration = (
               (cause) =>
                 new TextGenerationError({
                   operation: input.operation,
-                  detail: cause.detail,
+                  detail: isOpenCodeFreeLimitError(cause)
+                    ? OPENCODE_FREE_LIMIT_MESSAGE
+                    : cause.detail,
                   cause,
                 }),
             ),

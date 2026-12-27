@@ -4097,6 +4097,84 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
+  it("lets the user write the message when the agent can't, under a disabled button's label", async () => {
+    gitActionMock.runStackedAction.mockRejectedValueOnce(
+      Object.assign(new Error("Text generation failed in generateCommitMessage: used up"), {
+        _tag: "TextGenerationError",
+        operation: "generateCommitMessage",
+        detail: "You've hit OpenCode's free limit.",
+      }),
+    );
+    const mounted = await renderPanel({
+      status: makeStatus({
+        hasUpstream: false,
+        hasPrimaryRemote: false,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [{ path: "src/cart.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+          insertions: 2,
+          deletions: 0,
+        },
+      }),
+    });
+
+    try {
+      const commit = page.getByRole("button", { name: "Generate & commit all" });
+      await expect.element(commit).toBeVisible();
+      const pull = page.getByRole("button", { name: /^Pull/ }).first().element();
+      await userEvent.hover(pull.parentElement!);
+      const label = await vi.waitFor(() => {
+        const popup = document.querySelector<HTMLElement>('[data-slot="tooltip-popup"]');
+        expect(popup).not.toBeNull();
+        return popup!;
+      });
+      // The label covers part of the commit button. A click there is for the button.
+      await vi.waitFor(() => {
+        const box = label.getBoundingClientRect();
+        const button = commit.element().getBoundingClientRect();
+        const y = Math.max(box.top, button.top) + 2;
+        expect(y).toBeLessThan(Math.min(box.bottom, button.bottom));
+        const hit = document.elementFromPoint(box.left + box.width / 2, y);
+        expect(commit.element().contains(hit)).toBe(true);
+      });
+
+      await commit.click();
+      await vi.waitFor(() =>
+        expect(gitActionMock.toastAdd).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            title: "Couldn't write the commit message",
+            description: "You've hit OpenCode's free limit. Write your own, then commit.",
+          }),
+        ),
+      );
+      await expect.element(page.getByPlaceholder("Commit message")).toHaveFocus();
+
+      gitActionMock.runStackedAction.mockResolvedValueOnce({
+        action: "commit",
+        branch: { status: "skipped_not_requested" },
+        commit: { status: "created", commitSha: "b".repeat(40), subject: "Add the cart" },
+        push: { status: "skipped_not_requested" },
+        pr: { status: "skipped_not_requested" },
+        toast: { title: "Committed", description: "Add the cart", cta: { kind: "none" } },
+      } satisfies GitRunStackedActionResult);
+      await userEvent.keyboard("Add the cart");
+      await page.getByRole("button", { name: "Commit all", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({ commitMessage: "Add the cart" }),
+          expect.anything(),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(gitActionMock.toastAdd).toHaveBeenLastCalledWith(
+          expect.objectContaining({ title: "Committed" }),
+        ),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("takes a failed pull's notice down when the pull is tried again", async () => {
     const pull: EnvironmentApi["vcs"]["pull"] = vi.fn(async () => {
       throw new Error("Could not resolve host");

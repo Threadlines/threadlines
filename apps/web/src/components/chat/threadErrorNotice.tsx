@@ -44,6 +44,8 @@ export interface UsageLimitNoticeState {
   readonly window: OrchestrationUsageLimitWindow;
   /** When it resets, when the agent said. */
   readonly resetsAt: string | null;
+  /** The agent's free models ran out, not a plan: another agent is the way on. */
+  readonly free?: boolean;
   /** When the thread continues by itself, or null if it needs the user. */
   readonly continueAt: string | null;
   readonly switchingOnLimit?: boolean;
@@ -60,6 +62,11 @@ export interface UsageLimitAccountSwitch {
   readonly accounts: ReadonlyArray<{ readonly instanceId: string; readonly label: string }>;
   readonly isSwitching: boolean;
   readonly onSwitch: (instanceId: string) => void;
+}
+
+/** Opens the dialog that carries the thread on with another agent. */
+export interface UseAnotherAgentAction {
+  readonly onOpen: () => void;
 }
 
 const USAGE_LIMIT_WINDOW_LABELS: Record<OrchestrationUsageLimitWindow, string> = {
@@ -111,6 +118,7 @@ export function buildThreadErrorNotice({
   agentLabel,
   usageLimit,
   accountSwitch,
+  anotherAgent,
   planUpgradeUrl,
   signIn,
   threadRef = null,
@@ -127,6 +135,8 @@ export function buildThreadErrorNotice({
   agentLabel?: string;
   usageLimit?: UsageLimitNoticeState | null;
   accountSwitch?: UsageLimitAccountSwitch | null;
+  /** Offered only once a free limit is used up. */
+  anotherAgent?: UseAnotherAgentAction | null;
   /** The active provider's subscription page, for plan-gate failures. */
   planUpgradeUrl?: string | null;
   /** Live state of the active instance's sign-in flow. */
@@ -252,6 +262,7 @@ export function buildThreadErrorNotice({
       error,
       usageLimit,
       accountSwitch: accountSwitch ?? null,
+      anotherAgent: usageLimit.free ? (anotherAgent ?? null) : null,
       agentLabel: agentLabel?.trim() || providerLabel?.trim() || "This agent",
       usageResetAction,
       retry: retry ?? null,
@@ -302,6 +313,7 @@ function buildUsageLimitNotice({
   error,
   usageLimit,
   accountSwitch,
+  anotherAgent,
   agentLabel,
   usageResetAction,
   retry,
@@ -311,6 +323,7 @@ function buildUsageLimitNotice({
   error: string;
   usageLimit: UsageLimitNoticeState;
   accountSwitch: UsageLimitAccountSwitch | null;
+  anotherAgent: UseAnotherAgentAction | null;
   agentLabel: string;
   usageResetAction: ReactNode;
   retry: TurnRetryAction | null;
@@ -363,12 +376,19 @@ function buildUsageLimitNotice({
         </MenuPopup>
       </Menu>
     );
+  const anotherAgentAction = anotherAgent ? (
+    <Button size="xs" variant={accountAction ? "outline" : "default"} onClick={anotherAgent.onOpen}>
+      Use another agent
+    </Button>
+  ) : null;
   // With nothing else to do, Retry stays: a reset the user spent elsewhere
-  // makes it worth trying now.
+  // makes it worth trying now. A free limit never says when it resets, so
+  // trying again is the only way to find out.
   const retryAction =
-    retry && !continueSwitch && !accountAction ? (
+    retry && (usageLimit.free || (!continueSwitch && !accountAction)) ? (
       <Button
         size="xs"
+        variant={accountAction || anotherAgentAction ? "outline" : "default"}
         disabled={retry.isRetrying}
         onClick={retry.onRetry}
         aria-label="Retry last message"
@@ -386,11 +406,21 @@ function buildUsageLimitNotice({
         <>
           Continues <ResetMoment iso={usageLimit.continueAt} />.
         </>
+      ) : usageLimit.free ? (
+        // The server's own sentence names the agent that stopped, whichever is picked now.
+        error
       ) : (
         `${agentLabel} ${limitLabel}.`
       ),
     detail:
-      resetsAt === null ? (
+      usageLimit.free && !waiting ? (
+        // The row has room for a few words on a phone, and the button says the rest.
+        anotherAgent ? (
+          "Try again later."
+        ) : (
+          "Use another agent, or try again later."
+        )
+      ) : resetsAt === null ? (
         waiting ? undefined : (
           <LinkifiedText text={error} threadRef={threadRef} />
         )
@@ -407,6 +437,7 @@ function buildUsageLimitNotice({
       <>
         {continueSwitch}
         {accountAction}
+        {anotherAgentAction}
         {usageResetAction}
         {retryAction}
       </>
