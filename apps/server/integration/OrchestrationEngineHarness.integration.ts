@@ -281,6 +281,11 @@ interface MakeOrchestrationIntegrationHarnessOptions {
    * earlier harness's `rootDir`, or one a test filled. Absent: a new folder.
    */
   readonly rootDir?: string;
+  /**
+   * Turns are `<prefix>-1`, `<prefix>-2`… Which turns still owe a snapshot is
+   * remembered per process, so a test about that needs ids no other test used.
+   */
+  readonly turnIdPrefix?: string;
   /** Start a new test folder with a private copy of the empty, migrated database. */
   readonly reuseEmptyDatabase?: boolean;
   /** Worktrees and branches are made by git itself, and `bootstrap` is there to ask for them. */
@@ -335,7 +340,11 @@ export const makeOrchestrationIntegrationHarness = (
       : yield* makeTestProviderAdapterHarness({
           provider,
           // A real agent never repeats a turn id the saved threads already have.
-          ...(options?.rootDir !== undefined ? { turnIdPrefix: "reopened-turn" } : {}),
+          ...(options?.turnIdPrefix !== undefined
+            ? { turnIdPrefix: options.turnIdPrefix }
+            : options?.rootDir !== undefined
+              ? { turnIdPrefix: "reopened-turn" }
+              : {}),
         });
     const fakeRegistry = adapterHarness
       ? Layer.succeed(

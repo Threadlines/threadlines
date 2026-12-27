@@ -19,6 +19,7 @@ import {
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -31,6 +32,7 @@ import {
   type OrchestrationIntegrationHarness,
 } from "./OrchestrationEngineHarness.integration.ts";
 import { checkpointRefForThreadTurn } from "../src/checkpointing/Utils.ts";
+import { checkpointHandover } from "../src/orchestration/checkpointHandover.ts";
 import type {
   CheckpointDiffFinalizedReceipt,
   TurnProcessingQuiescedReceipt,
@@ -97,9 +99,14 @@ function runtimeBase(
 function withHarness<A, E>(
   use: (harness: OrchestrationIntegrationHarness) => Effect.Effect<A, E>,
   provider: IntegrationProvider = CODEX_PROVIDER,
+  turnIdPrefix?: string,
 ) {
   return Effect.acquireUseRelease(
-    makeOrchestrationIntegrationHarness({ provider, reuseEmptyDatabase: true }),
+    makeOrchestrationIntegrationHarness({
+      provider,
+      reuseEmptyDatabase: true,
+      ...(turnIdPrefix !== undefined ? { turnIdPrefix } : {}),
+    }),
     use,
     (harness) => harness.dispose,
   ).pipe(Effect.provide(NodeServices.layer));
@@ -513,6 +520,114 @@ it.live("tells the agent which files changed after its last reply, but not its o
       assert.include(sent[2], 'after your last reply: "limits.json".');
       assert.include(sent[2], "Message 3");
     }),
+  ),
+);
+
+it.live.each([
+  { moment: "before the agent has confirmed the stop", confirmed: false, turns: "stopping" },
+  { moment: "while its last snapshot is being taken", confirmed: true, turns: "stopped" },
+])("keeps a stopped turn's files apart from a message sent $moment", ({ confirmed, turns }) =>
+  withHarness(
+    (harness) =>
+      Effect.gen(function* () {
+        yield* seedProjectAndThread(harness);
+        const agentStops = yield* Deferred.make<void>();
+        const snapshotCanRun = yield* Deferred.make<void>();
+        const turn = (
+          count: number,
+          status: string,
+          edits: (cwd: string) => Effect.Effect<void>,
+        ) => {
+          const base = (step: number) => ({
+            ...runtimeBase(`evt-stop-${count}-${step}`, `2026-02-24T10:0${count}:0${step}.000Z`),
+            threadId: THREAD_ID,
+            turnId: FIXTURE_TURN_ID,
+          });
+          return {
+            events: [
+              { type: "turn.started", ...base(1) },
+              { type: "message.delta", ...base(2), delta: "Working.\n" },
+              { type: "turn.completed", ...base(3), status },
+            ],
+            mutateWorkspace: ({ cwd }) => edits(cwd),
+          } satisfies TestTurnResponse;
+        };
+        const save = (cwd: string, name: string) =>
+          Effect.sync(() => fs.writeFileSync(path.join(cwd, name), `${name}\n`, "utf8"));
+
+        yield* harness.adapterHarness!.queueTurnResponseForNextSession(
+          turn(1, "interrupted", (cwd) =>
+            save(cwd, "first.md").pipe(
+              Effect.andThen(Deferred.await(agentStops)),
+              Effect.andThen(save(cwd, "second.md")),
+            ),
+          ),
+        );
+        yield* startTurn({
+          harness,
+          commandId: "cmd-stop-1",
+          messageId: "msg-stop-1",
+          text: "Make two edits",
+        });
+        yield* harness.waitForThread(
+          THREAD_ID,
+          (entry) => entry.session?.activeTurnId === `${turns}-1`,
+        );
+        yield* harness.adapterHarness!.queueTurnResponse(
+          THREAD_ID,
+          turn(2, "completed", (cwd) => save(cwd, "third.md")),
+        );
+
+        yield* harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("cmd-stop"),
+          threadId: THREAD_ID,
+          createdAt: nowIso(),
+        });
+        yield* harness.waitForThread(THREAD_ID, (entry) => entry.session?.status === "interrupted");
+        if (confirmed) {
+          // Snapshots of a thread take turns, so this one holds up the stopped turn's.
+          const holding = yield* Deferred.make<void>();
+          yield* checkpointHandover
+            .capture(
+              THREAD_ID,
+              "turn-holding-the-lock",
+              Deferred.succeed(holding, undefined).pipe(
+                Effect.andThen(Deferred.await(snapshotCanRun)),
+              ),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(holding);
+          yield* Deferred.succeed(agentStops, undefined);
+          yield* harness.waitForThread(THREAD_ID, (entry) => entry.session?.status === "ready");
+        }
+
+        yield* startTurn({
+          harness,
+          commandId: "cmd-stop-2",
+          messageId: "msg-stop-2",
+          text: "Make another edit",
+        });
+        // Long enough for the message to reach the agent if nothing held it.
+        yield* Effect.sleep(500);
+        assert.isFalse(fs.existsSync(path.join(harness.workspaceDir, "third.md")));
+        yield* Deferred.succeed(agentStops, undefined);
+        yield* Deferred.succeed(snapshotCanRun, undefined);
+
+        const thread = yield* harness.waitForThread(
+          THREAD_ID,
+          (entry) => entry.latestTurn?.turnId === `${turns}-2` && entry.checkpoints.length === 2,
+        );
+        assert.deepEqual(
+          thread.checkpoints.map((entry) => [entry.turnId, entry.files.map((file) => file.path)]),
+          [
+            [`${turns}-1`, ["first.md", "second.md"]],
+            [`${turns}-2`, ["third.md"]],
+          ],
+        );
+      }),
+    CODEX_PROVIDER,
+    turns,
   ),
 );
 
