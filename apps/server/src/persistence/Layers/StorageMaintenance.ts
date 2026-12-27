@@ -27,9 +27,10 @@ import {
 } from "../Services/StorageMaintenance.ts";
 
 /**
- * Receipts only guard command idempotency (client retries after reconnects,
- * provider redeliveries within a turn). Nothing legitimately re-dispatches a
- * command a week later, so anything older is dead weight.
+ * Receipts only guard command idempotency (client retries after reconnects).
+ * Nothing legitimately re-dispatches a command a week later, so anything older
+ * is dead weight. Commands that are never sent twice leave none
+ * (`singleUseCommandId.ts`).
  */
 const RECEIPT_TTL = Duration.days(7);
 

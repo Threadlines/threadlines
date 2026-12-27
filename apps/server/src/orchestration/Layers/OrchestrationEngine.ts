@@ -51,6 +51,7 @@ import {
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
 import { cancelWatchesForEvent, claimPullRequestWatch } from "../pullRequestWatchStore.ts";
+import { isSingleUseCommandId } from "../singleUseCommandId.ts";
 import { decideOrchestrationCommand, findRetryTargetMessage } from "../decider.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
 import { checkoutOf } from "../threadMoveDecisions.ts";
@@ -697,6 +698,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       return logSlowWait(envelope.command, wait, endedAtMs);
     });
     const aggregateRef = commandToAggregateRef(envelope.command);
+    const keepsReceipt = !isSingleUseCommandId(envelope.command.commandId);
     const baseMetricAttributes = {
       commandType: envelope.command.type,
       aggregateKind: aggregateRef.aggregateKind,
@@ -735,9 +737,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           "orchestration.queue_loop_busy_share": currentWait.loopBusyShare,
         });
 
-        const existingReceipt = yield* commandReceiptRepository.getByCommandId({
-          commandId: envelope.command.commandId,
-        });
+        const existingReceipt = keepsReceipt
+          ? yield* commandReceiptRepository.getByCommandId({
+              commandId: envelope.command.commandId,
+            })
+          : Option.none();
         if (Option.isSome(existingReceipt)) {
           if (existingReceipt.value.status === "accepted") {
             return {
@@ -851,15 +855,17 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 });
               }
 
-              yield* commandReceiptRepository.upsert({
-                commandId: envelope.command.commandId,
-                aggregateKind: lastSavedEvent.aggregateKind,
-                aggregateId: lastSavedEvent.aggregateId,
-                acceptedAt: lastSavedEvent.occurredAt,
-                resultSequence: lastSavedEvent.sequence,
-                status: "accepted",
-                error: null,
-              });
+              if (keepsReceipt) {
+                yield* commandReceiptRepository.upsert({
+                  commandId: envelope.command.commandId,
+                  aggregateKind: lastSavedEvent.aggregateKind,
+                  aggregateId: lastSavedEvent.aggregateId,
+                  acceptedAt: lastSavedEvent.occurredAt,
+                  resultSequence: lastSavedEvent.sequence,
+                  status: "accepted",
+                  error: null,
+                });
+              }
 
               return {
                 committedEvents,
@@ -944,7 +950,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandInvariantError(error)) {
+            if (keepsReceipt && isOrchestrationCommandInvariantError(error)) {
               yield* commandReceiptRepository
                 .upsert({
                   commandId: envelope.command.commandId,

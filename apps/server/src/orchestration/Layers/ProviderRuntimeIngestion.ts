@@ -88,6 +88,7 @@ import {
   ProviderRuntimeIngestionService,
   type ProviderRuntimeIngestionShape,
 } from "../Services/ProviderRuntimeIngestion.ts";
+import { makeSingleUseCommandId } from "../singleUseCommandId.ts";
 import { toOrchestrationThreadGoal } from "../threadGoalLifecycle.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { AgentPages } from "../../pages/AgentPages.ts";
@@ -128,9 +129,8 @@ import {
 } from "../sessionBackgroundTasks.ts";
 
 const providerTurnKey = (threadId: ThreadId, turnId: TurnId) => `${threadId}:${turnId}`;
-// The event id comes first, so receipts made close together are close in their index too.
 const providerCommandId = (event: ProviderRuntimeEvent, tag: string): CommandId =>
-  CommandId.make(`provider:${event.eventId}:${tag}:${crypto.randomUUID()}`);
+  makeSingleUseCommandId(event.eventId, tag);
 
 interface AssistantSegmentState {
   baseKey: string;
