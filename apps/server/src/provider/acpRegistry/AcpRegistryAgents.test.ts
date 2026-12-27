@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import * as zlib from "node:zlib";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   ACP_REGISTRY_DRIVER_KIND,
   type AcpRegistryCatalogAgent,
@@ -251,13 +251,10 @@ const installOnDiskAt = (stateDir: string, version: string) =>
     yield* installer.install(acpRegistryRecipeDigest(recipe));
   });
 
+/** Real time: what it waits for reads files first, and on a busy computer those
+ *  reads outlast any number of event loop turns. */
 const waitFor = (met: () => boolean) =>
-  Effect.gen(function* () {
-    for (let turn = 0; turn < 1000 && !met(); turn += 1) {
-      yield* Effect.promise(() => new Promise((resolve) => setImmediate(resolve)));
-    }
-    assert.isTrue(met());
-  });
+  Effect.promise(() => vi.waitFor(() => assert.isTrue(met()), { timeout: 30_000, interval: 5 }));
 
 it.layer(NodeServices.layer)("AcpRegistryAgents", (it) => {
   it.effect("adds exactly the listing the user confirmed, and starts its install", () => {
