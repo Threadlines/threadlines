@@ -5384,6 +5384,108 @@ describe("ProviderCommandReactor", () => {
       );
     });
 
+    /** Age the usage reading without changing its reset time. */
+    const hourOld = (login: ServerProvider): ServerProvider => ({
+      ...login,
+      accountUsage: {
+        ...login.accountUsage!,
+        checkedAt: new Date(Date.parse(login.checkedAt) - 3_600_000).toISOString(),
+      },
+    });
+    /** A fallback model does not prove that another account can run the same model. */
+    const manualOnly = (login: ServerProvider): ServerProvider => ({
+      ...login,
+      models: login.models.map((model) => ({ ...model, fallbackOnly: true as const })),
+    });
+    /** The same two accounts with no cap set on either. */
+    const uncapped = accounts.map(({ instanceId }) => ({ instanceId }));
+    /** Give the chat a previous account so the next pick requires a resume. */
+    const afterFirstTurn = async (
+      providers: ServerProvider[],
+      pool: typeof accounts | typeof uncapped,
+    ) => {
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: pool },
+        getProviders: () => providers,
+      });
+      await startTurn(harness, "first", { composer: "typed" });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+      return harness;
+    };
+    /** Types a message with the other account picked in the message box. */
+    const typeOnPick = async (harness: Awaited<ReturnType<typeof createHarness>>) => {
+      await startTurn(harness, "second", {
+        composer: "typed",
+        modelSelection: alternate,
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+    };
+
+    // Each row is one reason the same move would be refused as an automatic switch.
+    it.each([
+      {
+        scenario: "every usage reading is an hour old and no cap is set",
+        logins: () => [hourOld(reading(primary)), hourOld(reading(alternate.instanceId))],
+        pool: uncapped,
+      },
+      {
+        scenario: "the chat's own account lists the model for manual use only",
+        logins: () => [manualOnly(reading(primary)), reading(alternate.instanceId)],
+        pool: accounts,
+      },
+    ])("sends a typed message on the user's pick when $scenario", async ({ logins, pool }) => {
+      const harness = await afterFirstTurn(logins(), pool);
+      nextStart(harness, { resumed: true });
+
+      await typeOnPick(harness);
+
+      expect(harness.sendTurn.mock.calls.map(([turn]) => turn)).toMatchObject([
+        { input: "first", modelSelection: { instanceId: primary } },
+        { input: "second", modelSelection: alternate },
+      ]);
+    });
+
+    // Each row changes usage during startup, with either a 90% cap or an uncapped, stale reading.
+    it.each([
+      {
+        scenario: "it reaches its cap while its session starts",
+        pool: accounts,
+        aged: (login: ServerProvider) => login,
+        usedOnceStarted: 90,
+      },
+      {
+        scenario: "an old reading shows the uncapped account is out of usage during startup",
+        pool: uncapped,
+        aged: hourOld,
+        usedOnceStarted: 100,
+      },
+    ])("withholds the user's pick when $scenario", async ({ pool, aged, usedOnceStarted }) => {
+      const providers = [aged(reading(primary)), aged(reading(alternate.instanceId))];
+      const harness = await afterFirstTurn(providers, pool);
+      // From here the pick resets first, so no reset order can move the typed message off it.
+      providers[1] = aged(reading(alternate.instanceId, 25, 8));
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = aged(reading(alternate.instanceId, usedOnceStarted));
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+
+      await typeOnPick(harness);
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
     it("refuses a target removed from the registry during checkpoint capture", async () => {
       const providers = [reading(primary, 90), reading(alternate.instanceId)];
       let captured = false;

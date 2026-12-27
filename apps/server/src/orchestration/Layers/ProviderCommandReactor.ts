@@ -5378,9 +5378,10 @@ const make = Effect.gen(function* () {
       runtimeMode,
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,
-      // A return to a login that is only a backup needs no more proof of its usage than before it left.
-      // Nor does Fast Mode, which only goes to the account the user picked for it.
+      // A direct send was checked from the user's pick, even if the chat was on another account.
+      // Fast Mode and returns to backup-only accounts also stay on the prepared account.
       sourceInstanceId:
+        binding.accountPick !== "send" &&
         accounts.some((account) => account.instanceId === selection.instanceId) &&
         !usesPaidFastMode(target, selection)
           ? (picked?.instanceId ?? sourceId)
