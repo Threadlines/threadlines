@@ -12,6 +12,7 @@ import {
   MAX_PR_VERDICT_AGE_MS,
   REFERENCED_DEPLOY_WORKFLOW_PATH,
   REQUIRED_CI_CHECKS,
+  TEST_APPS,
   // @ts-expect-error plain ESM script executed directly by system node on ubuntu-latest
 } from "./ci-precheck.mjs";
 import { DEFAULT_REQUIRED_CHECKS } from "./verify-release-ci.ts";
@@ -134,9 +135,91 @@ const baseMergeGroupInput = () => ({
   nowMs: NOW_MS,
 });
 
+// Model a PR that ran before main advanced. Give both trees identical configs
+// and shared code, but different src trees for the named apps.
+const previousBase = "1".repeat(40);
+const priorTree = "2".repeat(40);
+const treeRoute = (sha: string) => `repos/${REPO}/git/trees/${sha}`;
+const ancestryRoute = `repos/${REPO}/compare/${previousBase}...${BASE_SHA}?per_page=1`;
+const treeId = (name: string) => Buffer.from(name).toString("hex").padEnd(40, "0");
+const directory = (path: string, sha: string) => ({ path, sha, type: "tree", mode: "040000" });
+const manifest = { path: "package.json", sha: "f".repeat(40), type: "blob", mode: "100644" };
+
+function advancedMainRoutes(changed: readonly string[], overrides: Record<string, unknown> = {}) {
+  const trees: Record<string, unknown> = {};
+  const tree = (sha: string, entries: ReturnType<typeof directory>[]) => {
+    trees[treeRoute(sha)] = { sha, tree: entries, truncated: false };
+    return sha;
+  };
+  for (const [version, root] of [priorTree, TREE_SHA].entries()) {
+    const apps = ["desktop", "server", "web"].map((app) => {
+      const id = changed.includes(app) && version ? `${app}-new` : app;
+      return directory(app, tree(treeId(id), [manifest, directory("src", treeId(`${id}/src`))]));
+    });
+    tree(root, [directory("apps", tree(treeId(`apps-${version}`), apps)), manifest]);
+  }
+  return makeHealthyMergeGroupRoutes({
+    [`repos/${REPO}/git/commits/${PR_MERGE_SHA}`]: {
+      sha: PR_MERGE_SHA,
+      tree: { sha: priorTree },
+      parents: [{ sha: previousBase }, { sha: PR_HEAD_SHA }],
+    },
+    [ancestryRoute]: { status: "ahead", merge_base_commit: { sha: previousBase } },
+    ...trees,
+    ...overrides,
+  });
+}
+
 describe("ci-precheck", () => {
   it("keeps REQUIRED_CI_CHECKS synced with DEFAULT_REQUIRED_CHECKS in verify-release-ci.ts", () => {
     assert.deepEqual(REQUIRED_CI_CHECKS, DEFAULT_REQUIRED_CHECKS);
+  });
+
+  it("only reuses app tests that omit the other apps' source from both checkouts", () => {
+    const workflow = new URL("../.github/workflows/ci.yml", import.meta.url);
+    const { jobs } = parse(readFileSync(workflow, "utf8")) as {
+      jobs: Record<
+        string,
+        {
+          env?: { TEST_APP?: string };
+          steps?: { id?: string; if?: string; with?: Record<string, string | boolean> }[];
+        }
+      >;
+    };
+    const appJobs = Object.entries(jobs).filter(([, job]) =>
+      job.steps?.some((step) => step.if?.includes("reuse_{0}_tests")),
+    );
+    assert.deepEqual(Object.fromEntries(appJobs.map(([name, job]) => [name, job.env?.TEST_APP])), {
+      server_test: "server",
+      browser: "web",
+      windows_test: "${{ matrix.scope }}",
+    });
+    for (const [, job] of appJobs) {
+      const [reuse, checkout, ...steps] = job.steps!;
+      assert.equal(reuse?.id, "reuse");
+      assert.include(
+        reuse?.if,
+        "github.event_name == 'merge_group' && needs.precheck.result == 'success'",
+      );
+      assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
+      const patterns = String(checkout?.with?.["sparse-checkout"]).trim().split("\n");
+      const apps: string[] = TEST_APPS;
+      assert.deepEqual(
+        patterns.filter((line) => line.includes("/src/")),
+        apps.map((app) => {
+          const others = apps
+            .filter((other) => other !== app)
+            .map((other) => `env.TEST_APP == '${other}'`);
+          return `\${{ (${others.join(" || ")}) && '!/apps/${app}/src/' || '' }}`;
+        }),
+      );
+      for (const step of [checkout, ...steps]) {
+        assert.match(
+          step?.if ?? "",
+          /steps\.reuse\.outcome != 'success'|github\.event_name != 'merge_group'/,
+        );
+      }
+    }
   });
 
   it("reuses a fresh passing pull_request run on merge_group when workflow, tree, parents, and PR provenance match", async () => {
@@ -214,6 +297,72 @@ describe("ci-precheck", () => {
     });
 
     assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("only reuses app tests whose entire checkout matches after main advances", async () => {
+    for (const [changed, expected] of [
+      [["web"], ["server", "desktop"]],
+      [["server"], ["web", "desktop"]],
+      [["web", "desktop"], ["server"]],
+      [["web", "server", "desktop"], []],
+    ] as const) {
+      const result = await evaluatePrecheck({
+        ...baseMergeGroupInput(),
+        api: makeStubApi(advancedMainRoutes(changed)),
+      });
+      assert.isFalse(result.reusePrVerdict);
+      assert.isFalse(result.skipPushCi);
+      assert.deepEqual(result.reusedApps ?? [], expected);
+    }
+  });
+
+  it("falls back to all checks on incomplete trees, changed inputs or missing PR proof", async () => {
+    const jobs = passingJobs();
+    const webTree = treeId("web-new");
+    const src = directory("src", "d".repeat(40));
+    const web = { sha: webTree, truncated: false, tree: [manifest, src] };
+    for (const override of [
+      { [treeRoute(webTree)]: { ...web, truncated: true } },
+      { [treeRoute(webTree)]: { ...web, tree: [{ ...manifest, mode: "100755" }, src] } },
+      {
+        [treeRoute(webTree)]: {
+          ...web,
+          tree: [manifest, { ...src, type: "blob", mode: "120000" }],
+        },
+      },
+      { [treeRoute(webTree)]: { ...web, tree: [manifest, src, directory("test", priorTree)] } },
+      {
+        [treeRoute(TREE_SHA)]: {
+          sha: TREE_SHA,
+          truncated: false,
+          tree: [directory("apps", treeId("apps-1")), { ...manifest, sha: treeId("new-manifest") }],
+        },
+      },
+      { [treeRoute(TREE_SHA)]: new Error("GitHub unavailable") },
+      { [ancestryRoute]: { status: "diverged", merge_base_commit: { sha: previousBase } } },
+      {
+        [`repos/${REPO}/git/commits/${PR_MERGE_SHA}`]: {
+          tree: { sha: priorTree },
+          parents: [{ sha: previousBase }, { sha: BASE_SHA }],
+        },
+      },
+      {
+        [`repos/${REPO}/actions/runs/47290946433/jobs?filter=latest&per_page=100`]: {
+          jobs: [
+            ...jobs,
+            { name: "Server Test (1/5)", status: "completed", conclusion: "failure" },
+          ],
+        },
+      },
+    ]) {
+      const result = await evaluatePrecheck({
+        ...baseMergeGroupInput(),
+        api: makeStubApi(advancedMainRoutes(["web"], override)),
+      });
+      assert.isFalse(result.reusePrVerdict);
+      assert.isEmpty(result.reusedApps ?? []);
+      assert.isEmpty(result.reusedRunUrl);
+    }
   });
 
   it("reuses the PR run when the PR branch is behind main but main has not moved since that run", async () => {

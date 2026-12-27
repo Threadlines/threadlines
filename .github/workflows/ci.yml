@@ -28,8 +28,8 @@ jobs:
   # On pushes to main, skip duplicate CI if merge_group already verified this exact
   # commit. On merge_group targeting main, short-circuit the heavy steps inside
   # each job if a fresh pull_request CI run already verified the exact same git
-  # tree descended from the current queue base (while keeping every required check
-  # run green for branch protection and scripts/verify-release-ci.ts).
+  # tree on the current queue base. Individual app tests can also reuse an
+  # identical sparse checkout. Every required job still reports its result.
   # Skipped immediately on pull_request and workflow_dispatch with no runner cost.
   # Fails open: if precheck errors or skips, full CI still runs.
   precheck:
@@ -46,6 +46,9 @@ jobs:
     outputs:
       skip_push_ci: ${{ steps.check.outputs.skip_push_ci }}
       reuse_pr_verdict: ${{ steps.check.outputs.reuse_pr_verdict }}
+      reuse_web_tests: ${{ steps.check.outputs.reuse_web_tests }}
+      reuse_server_tests: ${{ steps.check.outputs.reuse_server_tests }}
+      reuse_desktop_tests: ${{ steps.check.outputs.reuse_desktop_tests }}
       warm_cache: ${{ steps.check.outputs.warm_cache }}
       warm_windows_native_cache: ${{ steps.check.outputs.warm_windows_native_cache }}
       warm_web_caches: ${{ steps.check.outputs.warm_web_caches }}
@@ -86,6 +89,9 @@ jobs:
             {
               echo "skip_push_ci=false"
               echo "reuse_pr_verdict=false"
+              echo "reuse_web_tests=false"
+              echo "reuse_server_tests=false"
+              echo "reuse_desktop_tests=false"
               echo "warm_cache=false"
               echo "warm_windows_native_cache=false"
               echo "warm_web_caches=false"
@@ -432,25 +438,46 @@ jobs:
     if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TEST_APP: server
     strategy:
       # One failing shard still lets the others report their own failures.
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5]
     steps:
-      - name: Reuse passing pull_request CI verdict
-        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+      # Only these suites omit other apps' source. Keep the exclusions in
+      # sync with unchangedTestApps in the trusted precheck.
+      - &reuse-app-tests
+        name: Reuse passing pull_request CI verdict
+        id: reuse
+        if: >-
+          github.event_name == 'merge_group' && needs.precheck.result == 'success' &&
+          (needs.precheck.outputs.reuse_pr_verdict == 'true' ||
+           needs.precheck.outputs[format('reuse_{0}_tests', env.TEST_APP)] == 'true')
+        shell: bash
         env:
           REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
         run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
 
-      - name: Checkout
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+      - &checkout-app-tests
+        name: Checkout
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: *test-checkout
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/.repos/effect/
+            !/docs/marketing/
+            !/docs/**/*.png
+            !/apps/marketing/public/
+            ${{ (env.TEST_APP == 'server' || env.TEST_APP == 'desktop') && '!/apps/web/src/' || '' }}
+            ${{ (env.TEST_APP == 'web' || env.TEST_APP == 'desktop') && '!/apps/server/src/' || '' }}
+            ${{ (env.TEST_APP == 'web' || env.TEST_APP == 'server') && '!/apps/desktop/src/' || '' }}
 
       - name: Setup Vite+ and install dependencies
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
@@ -458,7 +485,7 @@ jobs:
           skip-electron-download: "true"
 
       - name: Server test
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         env:
           THREADLINES_SHARD_TIMINGS_FILE: ${{ runner.temp }}/test-timings.json
         run: vp exec vp run --filter @threadlines/server test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
@@ -466,7 +493,7 @@ jobs:
       # `node --run test:shard-weights -- server` reads these from the newest
       # green run on main to rebalance the shards.
       - name: Upload server test timings
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-test-timings-${{ matrix.shard }}
@@ -488,6 +515,8 @@ jobs:
     if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      TEST_APP: ${{ matrix.scope }}
     strategy:
       fail-fast: false
       matrix:
@@ -501,20 +530,11 @@ jobs:
           - { suite: builds, scope: server }
           - { suite: index, scope: server }
     steps:
-      - name: Reuse passing pull_request CI verdict
-        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
-        shell: bash
-        env:
-          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
-        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
-
-      - name: Checkout
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: *test-checkout
+      - *reuse-app-tests
+      - *checkout-app-tests
 
       - name: Setup Vite+ and install dependencies
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: ./.github/actions/setup-vp
         with:
           # One Windows cache writer on full main runs (must install all).
@@ -525,17 +545,17 @@ jobs:
       # Parallel desktop tests and DesktopLiveChrome (via DesktopControlServer)
       # import Electron; install it explicitly so workers never race extraction.
       - name: Ensure Electron binary is installed
-        if: ${{ (matrix.suite == 'desktop' || matrix.suite == 'browsers') && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ (matrix.suite == 'desktop' || matrix.suite == 'browsers') && steps.reuse.outcome != 'success' }}
         run: node scripts/ensure-electron-binary.ts
 
       - name: Run Electron browser smoke test
-        if: ${{ matrix.suite == 'desktop' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ matrix.suite == 'desktop' && steps.reuse.outcome != 'success' }}
         shell: bash
         run: vp run '@threadlines/desktop#smoke-test:browser'
 
       - id: native_key
         name: Compute Windows helper cache key
-        if: ${{ matrix.suite == 'native' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ matrix.suite == 'native' && steps.reuse.outcome != 'success' }}
         shell: bash
         run: |
           key="$(node apps/desktop/scripts/build-windows-computer-use.mjs --cache-key | tr -d '\r\n')"
@@ -543,14 +563,14 @@ jobs:
 
       - id: restore_native
         name: Restore Windows helper cache
-        if: ${{ matrix.suite == 'native' && steps.native_key.outputs.key != '' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ matrix.suite == 'native' && steps.native_key.outputs.key != '' && steps.reuse.outcome != 'success' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/desktop/dist-native
           key: windows-computer-use-v1-${{ steps.native_key.outputs.key }}
 
       - name: Run Windows guardrail suite
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         shell: bash
         run: node scripts/windows-ci-tests.ts ${{ matrix.suite }}
 
@@ -598,24 +618,18 @@ jobs:
     if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      TEST_APP: web
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - name: Reuse passing pull_request CI verdict
-        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
-        env:
-          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
-        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
-
-      - name: Checkout
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: *test-checkout
+      - *reuse-app-tests
+      - *checkout-app-tests
 
       - name: Setup Vite+ and install dependencies
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: ./.github/actions/setup-vp
         with:
           cache-mode: read
@@ -631,7 +645,7 @@ jobs:
       # (azure., *.ec2., etc.) to archive.ubuntu.com over HTTPS with a 10 s
       # timeout and 1 retry so a stuck mirror cannot starve the job.
       - name: Install browser test runtime
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         timeout-minutes: 10
         shell: bash
         run: |
@@ -660,7 +674,7 @@ jobs:
           fi
 
       - name: Restore web compiler cache
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/web/node_modules/.vite/react-compiler-cache
@@ -669,7 +683,7 @@ jobs:
             web-rc-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Browser test
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         env:
           THREADLINES_SHARD_TIMINGS_FILE: ${{ runner.temp }}/test-timings.json
         run: vp exec vp run --filter @threadlines/web test:browser --shard=${{ matrix.shard }}/${{ strategy.job-total }}
@@ -677,7 +691,7 @@ jobs:
       # `node --run test:shard-weights -- browser` reads these from the newest
       # green run on main to rebalance the shards.
       - name: Upload browser test timings
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ steps.reuse.outcome != 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-test-timings-${{ matrix.shard }}
@@ -688,7 +702,7 @@ jobs:
       # Browser test failures are timing-sensitive and CI-only more often than
       # not; the on-failure screenshot is the only evidence of what rendered.
       - name: Upload browser test failure screenshots
-        if: ${{ failure() && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ failure() && steps.reuse.outcome != 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-test-screenshots-${{ matrix.shard }}
