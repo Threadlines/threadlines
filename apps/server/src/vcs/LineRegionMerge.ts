@@ -127,7 +127,7 @@ function regionsOverlap(left: LineEditRegion, right: LineEditRegion): boolean {
 }
 
 /** A line without the carriage return of a Windows line ending. */
-export const withoutCr = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
+const withoutCr = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
 
 export interface MergeRegionEditsInput {
   /** The change to apply, expressed against the base (e.g. base -> target). */
@@ -137,11 +137,11 @@ export interface MergeRegionEditsInput {
   /** Current content lines (without a trailing empty element). */
   readonly currentLines: ReadonlyArray<string>;
   /**
-   * For a base that git took the Windows line endings off. The current lines may
-   * have them: they keep theirs, and a line put back gets that of the line it
-   * replaces or follows.
+   * For an edit without Windows line endings, when all or some of the current
+   * lines have them. They don't count then, and stay. A line put back gets one
+   * if all have it, and otherwise ends like the line it replaces or follows.
    */
-  readonly ignoreCr?: boolean;
+  readonly windowsEndings?: "all" | "some";
 }
 
 /**
@@ -186,20 +186,21 @@ export function mergeRegionEditsIntoCurrent(input: MergeRegionEditsInput): strin
     const replacedCount = edit.baseLines.length;
     for (let index = 0; index < replacedCount; index += 1) {
       const line = input.currentLines[currentStart + index] ?? "";
-      if ((input.ignoreCr ? withoutCr(line) : line) !== edit.baseLines[index]) {
+      if ((input.windowsEndings ? withoutCr(line) : line) !== edit.baseLines[index]) {
         return null;
       }
     }
 
     append(input.currentLines.slice(currentCursor, currentStart));
     append(
-      input.ignoreCr
+      input.windowsEndings
         ? edit.newLines.map((line, index) => {
             const like =
               replacedCount > 0
                 ? currentStart + Math.min(index, replacedCount - 1)
                 : Math.max(currentStart - 1, 0);
-            const hasCr = input.currentLines[like]?.endsWith("\r") && !line.endsWith("\r");
+            const hasCr =
+              input.windowsEndings === "all" || input.currentLines[like]?.endsWith("\r");
             return hasCr ? `${line}\r` : line;
           })
         : edit.newLines,

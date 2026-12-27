@@ -1,10 +1,6 @@
 import * as Effect from "effect/Effect";
 
-import {
-  mergeRegionEditsIntoCurrent,
-  parseUnifiedDiffRegions,
-  withoutCr,
-} from "./LineRegionMerge.ts";
+import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import type { VcsRestoreCheckpointFileEditsInput } from "./VcsDriver.ts";
 import type { VcsProcessOutput } from "./VcsProcess.ts";
 
@@ -12,16 +8,16 @@ const MAX_OUTPUT_BYTES = 10_000_000;
 
 // -U0 keeps regions minimal so nearby-but-separate edits stay
 // mergeable instead of fusing into one conflicting hunk.
-const diffArgs = (from: string, to: string, ...rest: ReadonlyArray<string>) => [
+const diffArgs = (...rest: ReadonlyArray<string>) => [
   "diff",
   "-U0",
   "--no-color",
   "--no-ext-diff",
   "--no-textconv",
-  from,
-  to,
   ...rest,
 ];
+
+const hasCr = (lines: ReadonlyArray<string>) => lines.some((line) => line.endsWith("\r"));
 
 /**
  * Takes one or more snapshot transitions back out of a file's content, for Git
@@ -68,6 +64,20 @@ export const undoFileEdits = Effect.fn("undoFileEdits")(function* <E>(input: {
     lines.pop();
   }
 
+  const unixText = (text: string) => text.replaceAll("\r\n", "\n");
+  const isWindowsText = content.includes("\r\n") && !/(?:^|[^\r])\n/u.test(content);
+  // Git can take Windows line endings off on the way into a snapshot
+  // (`core.autocrlf`, `.gitattributes`). Then the file's own don't count.
+  let isConverted = false;
+  if (content.includes("\r\n")) {
+    const stored = yield* git(["hash-object", "--stdin", `--path=${path}`], {
+      stdin: content,
+      allowNonZeroExit: true,
+    });
+    const unix = yield* git(["hash-object", "--stdin"], { stdin: unixText(content) });
+    isConverted = stored.stdout === unix.stdout;
+  }
+
   let undone = false;
   for (const { fromCommit, toCommit } of input.steps) {
     const inversePatch = yield* git(diffArgs(fromCommit, toCommit, "--", `:(literal)${path}`), {
@@ -84,42 +94,50 @@ export const undoFileEdits = Effect.fn("undoFileEdits")(function* <E>(input: {
       continue;
     }
 
-    const base = `${fromCommit}:${path}`;
-    // Git can take Windows line endings off on the way into a snapshot
-    // (`core.autocrlf`, `.gitattributes`). Then the file's own don't count.
-    let ignoreCr = false;
-    if (lines.some((line) => line.endsWith("\r"))) {
-      const baseText = yield* git(["cat-file", "blob", base], {
-        allowNonZeroExit: true,
-        maxOutputBytes: MAX_OUTPUT_BYTES,
-      });
-      if (baseText.exitCode !== 0 || baseText.stdoutTruncated) {
-        return null;
-      }
-      ignoreCr = !baseText.stdout.includes("\r\n");
-    }
-
     // Drift is diffed blob-to-blob: comparing the snapshot commit
     // against the worktree would consult the index and misreport files
     // that are not tracked there (e.g. created by an agent and never
     // staged) as deleted.
-    const baseBlob = yield* git(["rev-parse", "--verify", "--quiet", base], {
+    const baseBlob = yield* git(["rev-parse", "--verify", "--quiet", `${fromCommit}:${path}`], {
       allowNonZeroExit: true,
     });
     const baseOid = baseBlob.exitCode === 0 ? baseBlob.stdout.trim() : "";
-    const currentBlob = yield* git(["hash-object", "-w", "--stdin"], {
-      stdin: textOf(ignoreCr ? lines.map(withoutCr) : lines),
-    });
-    const currentOid = currentBlob.stdout.trim();
-    if (baseOid.length === 0 || currentOid.length === 0) {
+    if (baseOid.length === 0) {
       return null;
     }
-    let driftRegions: ReturnType<typeof parseUnifiedDiffRegions> = [];
-    if (currentOid !== baseOid) {
-      const driftPatch = yield* git(diffArgs(baseOid, currentOid), {
+    const driftTo = Effect.fn("driftTo")(function* (text: string, ...options: string[]) {
+      const currentBlob = yield* git(["hash-object", "-w", "--stdin"], { stdin: text });
+      const currentOid = currentBlob.stdout.trim();
+      if (currentOid.length === 0) {
+        return null;
+      }
+      if (currentOid === baseOid) {
+        return [];
+      }
+      const driftPatch = yield* git(diffArgs(...options, baseOid, currentOid), {
         maxOutputBytes: MAX_OUTPUT_BYTES,
       });
-      driftRegions = driftPatch.stdoutTruncated ? null : parseUnifiedDiffRegions(driftPatch.stdout);
+      return driftPatch.stdoutTruncated ? null : parseUnifiedDiffRegions(driftPatch.stdout);
+    });
+
+    const text = textOf(lines);
+    const takesCrOut = editRegions.some((region) => hasCr(region.baseLines));
+    const putsCrBack = editRegions.some((region) => hasCr(region.newLines));
+    let windowsEndings: "all" | "some" | undefined;
+    let driftRegions: ReturnType<typeof parseUnifiedDiffRegions> = null;
+    if (isWindowsText && !takesCrOut && !putsCrBack) {
+      windowsEndings = "all";
+      driftRegions = yield* driftTo(text, "--ignore-cr-at-eol");
+    } else if (isConverted && !putsCrBack) {
+      driftRegions = yield* driftTo(unixText(text));
+      // Git leaves them on in a file that was committed with them. Then the bytes
+      // decide, since lines can differ in nothing else.
+      if (!driftRegions?.some((region) => hasCr(region.baseLines))) {
+        windowsEndings = isWindowsText ? "all" : "some";
+      }
+    }
+    if (windowsEndings === undefined) {
+      driftRegions = yield* driftTo(text);
     }
     if (driftRegions === null) {
       return null;
@@ -129,7 +147,7 @@ export const undoFileEdits = Effect.fn("undoFileEdits")(function* <E>(input: {
       editRegions,
       driftRegions,
       currentLines: lines,
-      ignoreCr,
+      ...(windowsEndings ? { windowsEndings } : {}),
     });
     if (merged === null) {
       return null;

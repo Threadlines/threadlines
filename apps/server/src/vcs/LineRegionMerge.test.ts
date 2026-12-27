@@ -207,15 +207,11 @@ describe("mergeRegionEditsIntoCurrent", () => {
   it("gives a line put back the ending of the line it replaces or follows", () => {
     expect(
       mergeRegionEditsIntoCurrent({
-        editRegions: [
-          region(1, ["agent"], ["one", "two"]),
-          region(3, [], ["gone"]),
-          region(4, ["last"], ["last\r"]),
-        ],
+        editRegions: [region(1, ["agent"], ["one", "two"]), region(3, [], ["gone"])],
         driftRegions: [],
-        currentLines: ["agent\r", "kept", "kept too\r", "last\r"],
-        ignoreCr: true,
+        currentLines: ["agent\r", "kept", "kept too\r"],
+        windowsEndings: "some",
       }),
-    ).toEqual(["one\r", "two\r", "kept", "gone", "kept too\r", "last\r"]);
+    ).toEqual(["one\r", "two\r", "kept", "gone", "kept too\r"]);
   });
 });

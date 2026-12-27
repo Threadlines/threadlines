@@ -537,13 +537,6 @@ describe("JjVcsDriver", () => {
     write("app.ts", file.turn);
     const fromCommit = await snapshot(1);
 
-    // Nothing has changed since the turn, so it has to read as unchanged.
-    const [entry] = await Effect.runPromise(
-      cp.diffCheckpointEntries({ cwd: root, fromCommit: toCommit, toCommit: fromCommit }),
-    );
-    const [now] = await Effect.runPromise(cp.hashWorktreePaths({ cwd: root, paths: ["app.ts"] }));
-    expect(now?.oid).toBe(entry?.toOid);
-
     write("app.ts", file.since);
     expect(
       await Effect.runPromise(

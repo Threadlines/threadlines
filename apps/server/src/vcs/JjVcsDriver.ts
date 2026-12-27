@@ -1215,15 +1215,11 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       const hashablePaths = input.paths.filter((_, index) => found[index]?.kind === "file");
 
       const oids = new Map<string, string>();
-      const hash = Effect.fn("hash")(function* (
-        chunk: ReadonlyArray<string>,
-        ...options: ReadonlyArray<string>
-      ) {
-        if (chunk.length === 0) return;
+      for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
         const result = yield* backingGitCommand(
           operation,
           layout,
-          ["hash-object", ...options, "--stdin-paths"],
+          ["hash-object", "--no-filters", "--stdin-paths"],
           {
             stdin: `${chunk.join("\n")}\n`,
             maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
@@ -1246,30 +1242,6 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         chunk.forEach((relativePath, index) => {
           oids.set(relativePath, lines[index] ?? "");
         });
-      });
-      for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
-        // Snapshots have line endings as `.gitattributes` says, so they are hashed
-        // that way. A filter program can leave out more than that. A file with one
-        // counts as changed unless it is the same to the byte.
-        const attributes = yield* backingGitCommand(
-          operation,
-          layout,
-          ["check-attr", "-z", "--stdin", "filter"],
-          {
-            stdin: `${chunk.join("\0")}\0`,
-            maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
-            includeWorkTree: true,
-          },
-        );
-        // Three to a file: its path, "filter" and the value.
-        const values = attributes.stdout.split("\0").filter((_, index) => index % 3 === 2);
-        const isFiltered = (index: number) =>
-          !["unspecified", "unset"].includes(values[index] ?? "");
-        yield* hash(chunk.filter((_, index) => !isFiltered(index)));
-        yield* hash(
-          chunk.filter((_, index) => isFiltered(index)),
-          "--no-filters",
-        );
       }
 
       return input.paths.map((relativePath, index) => ({
@@ -1428,7 +1400,8 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
           content: contentBytes,
           path: input.path,
           steps: input.steps,
-          git: (args, options) => backingGitCommand(operation, layout, args, options),
+          git: (args, options) =>
+            backingGitCommand(operation, layout, args, { ...options, includeWorkTree: true }),
         });
         if (nextContent === null) {
           return false;
