@@ -1084,7 +1084,13 @@ function withLastErrorStamps(
     !movedOn && (previous?.pendingSwitch || previous?.switchAfterWork || previous?.retryInstanceId)
       ? previous
       : (usageLimit ??
-        (previous ? { window: previous.window, resetsAt: previous.resetsAt } : null));
+        (previous
+          ? {
+              window: previous.window,
+              resetsAt: previous.resetsAt,
+              ...(previous.free ? { free: previous.free } : {}),
+            }
+          : null));
   const carriedContinue = movedOn ? null : (prior.continueAtReset ?? null);
   return {
     ...session,
@@ -1110,10 +1116,11 @@ function usageLimitAsOf(
   at: string,
 ): OrchestrationSessionUsageLimit {
   // Provider observations describe the limit. Only this decider arms a switch.
-  const { window, resetsAt } = usageLimit;
+  const { window, resetsAt, free } = usageLimit;
   return {
     window,
     resetsAt: resetsAt !== null && Date.parse(resetsAt) > Date.parse(at) ? resetsAt : null,
+    ...(free ? { free } : {}),
   };
 }
 

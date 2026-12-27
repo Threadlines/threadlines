@@ -154,6 +154,8 @@ interface Command {
   readonly options: Readonly<Record<string, Kind>>;
   /** The options that words without a name are for, in order. */
   readonly order: ReadonlyArray<string>;
+  /** Options PowerShell has none of, so it prints an error and runs nothing. No need to ask. */
+  readonly unknown?: RegExp;
   /** Words without a name are all for the last of those (`echo a b`). */
   readonly takesRest?: boolean;
   /** Prints what is in the files it is given. */
@@ -184,6 +186,8 @@ const GET_CHILD_ITEM: Command = {
     exclude: "filter",
   },
   order: ["path", "filter"],
+  // `ls -la`, out of habit from other systems. Not `-l`, `-a` or `-ah`, which it reads as its own.
+  unknown: /^(?=.*l)[lah]{2,4}$/,
   takes: "nothing",
   gives: "objects",
 };
@@ -340,6 +344,7 @@ function readPaths(command: Command, words: ReadonlyArray<Word>): ReadonlyArray<
       continue;
     }
     const name = word.values[0]!.slice(1).toLowerCase();
+    if (command.unknown?.test(name)) continue;
     if (!Object.hasOwn(options, name) || given.has(name)) return null;
     if (options[name] === "switch") continue;
     const value = words[(index += 1)];

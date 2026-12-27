@@ -17,29 +17,41 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { useSecondAgentDialogStore } from "./secondAgentDialogStore";
+import { type SecondAgentPurpose, useSecondAgentDialogStore } from "./secondAgentDialogStore";
 
 /**
  * Installs or signs in to another agent without leaving the thread, with the
- * start screen's own rows. Asking it is a click of its own: an agent getting
+ * start screen's own rows, to check the last answer or to take over from an
+ * agent that can't go on. Asking it is a click of its own: an agent getting
  * ready sends nothing.
  */
 export function AddSecondAgentDialog({
   open,
   onOpenChange,
   ownDriver,
+  purpose = "check",
+  stopsCommands = false,
   onAsk,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  /** The agent that answered: not offered again. */
+  /** The agent that answered, or that stopped: not offered again. */
   readonly ownDriver: ProviderDriverKind | undefined;
+  readonly purpose?: SecondAgentPurpose;
+  /** The agent that stopped left commands running, which end with its session. */
+  readonly stopsCommands?: boolean;
   readonly onAsk: (instanceId: ProviderInstanceId) => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-md" data-testid="add-second-agent">
-        <AddSecondAgent ownDriver={ownDriver} onAsk={onAsk} onLeave={() => onOpenChange(false)} />
+        <AddSecondAgent
+          ownDriver={ownDriver}
+          purpose={purpose}
+          stopsCommands={stopsCommands}
+          onAsk={onAsk}
+          onLeave={() => onOpenChange(false)}
+        />
       </DialogPopup>
     </Dialog>
   );
@@ -47,10 +59,14 @@ export function AddSecondAgentDialog({
 
 function AddSecondAgent({
   ownDriver,
+  purpose,
+  stopsCommands,
   onAsk,
   onLeave,
 }: {
   readonly ownDriver: ProviderDriverKind | undefined;
+  readonly purpose: SecondAgentPurpose;
+  readonly stopsCommands: boolean;
   readonly onAsk: (instanceId: ProviderInstanceId) => void;
   readonly onLeave: () => void;
 }) {
@@ -83,15 +99,19 @@ function AddSecondAgent({
   }, []);
   const isReady = (agent: SetupAgent) =>
     agent.status.kind === "ready" && !hasOpenSetupChoice(agent.snapshot);
-  const ready = listed.find(isReady) ?? null;
+  const allReady = listed.filter(isReady);
+  const ready = allReady[0] ?? null;
   const isWorking = signingIn.size + pending.size > 0;
   const primary = ready || isWorking ? null : (listed[0] ?? null);
+  const continues = purpose === "continue";
   return (
     <>
       <DialogHeader>
-        <DialogTitle>Add a second agent</DialogTitle>
+        <DialogTitle>{continues ? "Use another agent" : "Add a second agent"}</DialogTitle>
         <DialogDescription>
-          It reads this thread and checks the last answer. You only need one.
+          {continues
+            ? "It gets a recap of this thread and picks up where you left off. You only need one."
+            : "It reads this thread and checks the last answer. You only need one."}
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>
@@ -107,19 +127,46 @@ function AddSecondAgent({
             onSigningIn={reportSigningIn}
           />
         ))}
-        {ready ? (
+        {continues && stopsCommands ? (
+          <p className="mt-3 text-xs text-muted-foreground">
+            Commands still running in this thread will stop.
+          </p>
+        ) : null}
+        {ready && !continues ? (
           <p className="mt-3 text-xs text-muted-foreground">
             {ready.definition.label} joins this thread. After that, you can't revert messages here.
           </p>
         ) : null}
       </DialogPanel>
-      <DialogFooter>
+      {/* Two or more long buttons don't fit beside each other. */}
+      <DialogFooter
+        className={
+          continues && allReady.length > 1 ? "sm:flex-col-reverse sm:items-stretch" : undefined
+        }
+      >
         <Button variant="ghost" render={<Link to="/settings/providers" onClick={onLeave} />}>
           All agents in Settings
         </Button>
-        <Button disabled={ready === null} onClick={() => ready && onAsk(ready.row.instanceId)}>
-          {ready ? `Ask ${ready.definition.label} to check this` : "Ask it to check this"}
-        </Button>
+        {continues && allReady.length > 0 ? (
+          // It takes over the thread, so the user says which one. Stacked, the last is on top.
+          allReady.toReversed().map((agent) => (
+            <Button
+              key={agent.driverKind}
+              variant={agent === ready ? "default" : "outline"}
+              onClick={() => onAsk(agent.row.instanceId)}
+            >
+              Continue with {agent.definition.label}
+            </Button>
+          ))
+        ) : (
+          <Button disabled={ready === null} onClick={() => ready && onAsk(ready.row.instanceId)}>
+            {continues
+              ? "Continue"
+              : ready
+                ? `Ask ${ready.definition.label} to check this`
+                : "Ask it to check this"}
+          </Button>
+        )}
       </DialogFooter>
     </>
   );

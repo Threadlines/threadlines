@@ -26,8 +26,11 @@ const LOOKS_AROUND = [
   "echo '---' done && ls || pwd\nResolve-Path src",
 ];
 
+/** Written for other systems: PowerShell only prints an error. */
+const RUNS_NOTHING = ["ls -la", "ls -al src", "dir -lah", "ls -lh; Get-Location"];
+
 describe("parseReadOnlyPowerShellCommand", () => {
-  it.each(LOOKS_AROUND)("lets %j through", (command) => {
+  it.each([...LOOKS_AROUND, ...RUNS_NOTHING])("lets %j through", (command) => {
     expect(parseReadOnlyPowerShellCommand(command)).not.toBeNull();
   });
 
@@ -98,6 +101,12 @@ describe("parseReadOnlyPowerShellCommand", () => {
     "cat a.log -Wait",
     "cat a.txt -Stream hidden",
     "ls -Dir",
+    "ls -l",
+    "ls -ah",
+    "ls -lR",
+    "ls -la ..",
+    "ls -la; rm x",
+    "cat -la a.txt",
     "ls -Path:src",
     "ls -Path a -Path .env",
     "cat -TotalCount -Path .env",
@@ -154,7 +163,8 @@ describe("parseReadOnlyPowerShellCommand", () => {
         ConvertTo-Json @($results) -Depth 4 -Compress
       `;
       // Windows PowerShell has no `&&` or `||` and says so instead of running it.
-      const commands = LOOKS_AROUND.filter((command) => !command.includes("&&"));
+      const known = LOOKS_AROUND.filter((command) => !command.includes("&&"));
+      const commands = [...known, ...RUNS_NOTHING];
       const run = spawnSync(
         "powershell.exe",
         [
@@ -167,8 +177,12 @@ describe("parseReadOnlyPowerShellCommand", () => {
         { env: { ...process.env, COMMANDS: JSON.stringify(commands) }, encoding: "utf8" },
       );
       expect(run.status, run.stderr).toBe(0);
-      expect(JSON.parse(run.stdout)).toEqual(
-        commands.map((command) => ({
+      const results: ReadonlyArray<{ readonly problems: ReadonlyArray<string> }> = JSON.parse(
+        run.stdout,
+      );
+      for (const { problems } of results.slice(known.length)) expect(problems).not.toEqual([]);
+      expect(results.slice(0, known.length)).toEqual(
+        known.map((command) => ({
           problems: [],
           paths: parseReadOnlyPowerShellCommand(command)?.paths,
         })),

@@ -8883,6 +8883,7 @@ export default function ChatView(props: ChatViewProps) {
         : {
             window: activeSessionUsageLimit.window,
             resetsAt: activeSessionUsageLimit.resetsAt,
+            ...(activeSessionUsageLimit.free ? { free: true } : {}),
             continueAt: activeSessionContinueAt,
             switchingOnLimit,
             switchAfterWork,
@@ -8983,21 +8984,27 @@ export default function ChatView(props: ChatViewProps) {
   const [usageLimitSwitchingThreadId, setUsageLimitSwitchingThreadId] = useState<ThreadId | null>(
     null,
   );
-  const onUsageLimitAccountSwitch = useCallback(
-    async (instanceId: string) => {
-      if (!activeThread || !usageLimitModel) return;
+  /** Carries the stopped work on with `modelSelection`. Resolves to whether it was sent. */
+  const continueAfterLimit = useCallback(
+    async (modelSelection: ModelSelection, failure: `Couldn't ${string}`): Promise<boolean> => {
+      if (!activeThread) return false;
       const api = readEnvironmentApi(environmentId);
       if (!api) {
-        addComputerNotConnectedNotice({ environmentId, failure: "Couldn't switch accounts" });
-        return;
+        addComputerNotConnectedNotice({ environmentId, failure });
+        return false;
       }
       const threadId = activeThread.id;
-      const modelSelection: ModelSelection = {
-        ...usageLimitModel,
-        instanceId: ProviderInstanceId.make(instanceId),
-      };
       setUsageLimitSwitchingThreadId(threadId);
       try {
+        const createdAt = new Date().toISOString();
+        // What the message box shows now, as for any send: the user may have
+        // lowered the access since the turn that stopped.
+        await persistThreadSettingsForNextTurn({
+          threadId,
+          createdAt,
+          runtimeMode,
+          interactionMode,
+        });
         await api.orchestration.dispatchCommand({
           type: "thread.turn.start",
           commandId: newCommandId(),
@@ -9012,10 +9019,10 @@ export default function ChatView(props: ChatViewProps) {
           ...(activeSessionParticipantId !== null
             ? { participantId: activeSessionParticipantId }
             : {}),
-          runtimeMode: activeThread.runtimeMode,
-          interactionMode: activeThread.interactionMode,
+          runtimeMode,
+          interactionMode,
           trigger: "accountSwitch",
-          createdAt: new Date().toISOString(),
+          createdAt,
         });
         // A room turn saves the participant's selection itself. The draft
         // belongs to the thread's original agent.
@@ -9025,8 +9032,10 @@ export default function ChatView(props: ChatViewProps) {
             modelSelection,
           );
         }
+        return true;
       } catch (err) {
-        toastManager.add(failureNotice({ title: "Couldn't switch accounts", error: err }));
+        toastManager.add(failureNotice({ title: failure, error: err }));
+        return false;
       } finally {
         setUsageLimitSwitchingThreadId((current) => (current === threadId ? null : current));
       }
@@ -9035,9 +9044,21 @@ export default function ChatView(props: ChatViewProps) {
       activeSessionParticipantId,
       activeThread,
       environmentId,
+      interactionMode,
+      persistThreadSettingsForNextTurn,
+      runtimeMode,
       setComposerDraftModelSelection,
-      usageLimitModel,
     ],
+  );
+  const onUsageLimitAccountSwitch = useCallback(
+    async (instanceId: string) => {
+      if (!usageLimitModel) return;
+      await continueAfterLimit(
+        { ...usageLimitModel, instanceId: ProviderInstanceId.make(instanceId) },
+        "Couldn't switch accounts",
+      );
+    },
+    [continueAfterLimit, usageLimitModel],
   );
   useEffect(() => {
     if (!activeThread || activeThread.session?.participantId) return;
@@ -9092,6 +9113,9 @@ export default function ChatView(props: ChatViewProps) {
       usageLimitSwitchingThreadId,
     ],
   );
+  // Installing and signing in act on this computer only.
+  const canContinueOnAnotherAgent =
+    isServerThread && canPickRetryAccount && environmentId === primaryEnvironmentId;
   const threadErrorNotice = useMemo(
     () =>
       buildThreadErrorNotice({
@@ -9113,6 +9137,13 @@ export default function ChatView(props: ChatViewProps) {
             : undefined) ?? formatProviderDriverKindLabel(activeProviderDriver),
         usageLimit: threadUsageLimitNotice,
         accountSwitch: usageLimitAccountSwitch,
+        anotherAgent:
+          activeThreadKey && canContinueOnAnotherAgent
+            ? {
+                onOpen: () =>
+                  useSecondAgentDialogStore.getState().open(activeThreadKey, "continue"),
+              }
+            : null,
         planUpgradeUrl: activeProviderStatus?.planUpgradeUrl ?? null,
         signIn: composerSignInView,
         threadRef: routeThreadRef,
@@ -9124,6 +9155,8 @@ export default function ChatView(props: ChatViewProps) {
       activeProviderStatus?.planUpgradeUrl,
       activeSessionParticipantId,
       activeThread?.error,
+      activeThreadKey,
+      canContinueOnAnotherAgent,
       checkoutRecovery,
       composerSignInView,
       onDismissThreadError,
@@ -11360,7 +11393,13 @@ export default function ChatView(props: ChatViewProps) {
   const isAddingSecondAgent = useSecondAgentDialogStore(
     (state) => activeThreadKey !== null && state.threadKey === activeThreadKey,
   );
+  const secondAgentPurpose = useSecondAgentDialogStore((state) => state.purpose);
   const closeSecondAgentDialog = useSecondAgentDialogStore((state) => state.close);
+  // The agent the thread runs on, even once the picker shows another.
+  const threadAgentInstanceId = ownSessionInstanceId ?? activeThread?.modelSelection.instanceId;
+  const threadAgentDriver = providerInstanceEntries.find(
+    (entry) => entry.instanceId === threadAgentInstanceId,
+  )?.driverKind;
   // The agent asked to check the answer, from the click until it has joined.
   // Its message waits for that: sent earlier, it would go to the first agent.
   const [joiningAgent, setJoiningAgent] = useState<{
@@ -11442,6 +11481,35 @@ export default function ChatView(props: ChatViewProps) {
       } catch (error) {
         setJoiningAgent(null);
         toastManager.add(failureNotice({ title: `Couldn't add ${name}`, error }));
+      }
+    },
+    /** Carries the thread on with another agent, after its own can't go on. */
+    continueWith: async (instanceId: ProviderInstanceId) => {
+      if (!activeThread || !serverConfig) return;
+      const name =
+        providerInstanceEntries.find((entry) => entry.instanceId === instanceId)?.displayName ??
+        "the agent";
+      closeSecondAgentDialog();
+      // It became a room or began to move while the dialog was open.
+      if (!canContinueOnAnotherAgent) {
+        toastManager.add({
+          type: "info",
+          title: "The thread changed, so nothing was sent",
+          description: `Pick ${name} in the message box to use it.`,
+        });
+        return;
+      }
+      if (!isThreadQuiet) {
+        toastManager.add({
+          type: "info",
+          title: "The thread is busy",
+          description: `Pick ${name} in the message box when this thread is ready.`,
+        });
+        return;
+      }
+      const modelSelection = defaultModelSelectionFor(serverConfig, instanceId);
+      if (await continueAfterLimit(modelSelection, `Couldn't continue with ${name}`)) {
+        setStickyComposerModelSelection(modelSelection);
       }
     },
     addSecondAgent: () => {
@@ -11738,8 +11806,18 @@ export default function ChatView(props: ChatViewProps) {
                 onOpenChange={(open) => {
                   if (!open) closeSecondAgentDialog();
                 }}
-                ownDriver={selectedProviderEntry?.driverKind}
-                onAsk={(instanceId) => void nextStepHandlers.askToCheck(instanceId)}
+                ownDriver={
+                  secondAgentPurpose === "continue"
+                    ? threadAgentDriver
+                    : selectedProviderEntry?.driverKind
+                }
+                purpose={secondAgentPurpose}
+                stopsCommands={(activeThread?.session?.pendingBackgroundTaskCount ?? 0) > 0}
+                onAsk={(instanceId) =>
+                  void (secondAgentPurpose === "continue"
+                    ? nextStepHandlers.continueWith(instanceId)
+                    : nextStepHandlers.askToCheck(instanceId))
+                }
               />
             ) : null}
             {/* Input bar */}

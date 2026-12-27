@@ -5046,6 +5046,7 @@ const make = Effect.gen(function* () {
                 usageLimit: {
                   window: failedUsageLimit.window ?? "other",
                   resetsAt: failedUsageLimit.resetsAt ?? null,
+                  ...(failedUsageLimit.free ? { free: true as const } : {}),
                 },
                 continueAfterUsageLimits: yield* serverSettingsService.readStored.pipe(
                   Effect.map((settings) => settings.continueAfterUsageLimits),

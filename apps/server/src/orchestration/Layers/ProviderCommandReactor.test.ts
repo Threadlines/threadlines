@@ -1597,7 +1597,7 @@ describe("ProviderCommandReactor", () => {
     extra?: {
       readonly modelSelection?: ModelSelection;
       readonly composer?: "typed";
-      readonly trigger?: "usageLimitReset" | "serverRestart";
+      readonly trigger?: "usageLimitReset" | "serverRestart" | "accountSwitch";
       readonly createdAt?: string;
     },
   ) =>
@@ -6336,6 +6336,38 @@ describe("ProviderCommandReactor", () => {
 
       expect(harness.sendTurn).not.toHaveBeenCalled();
       expect((await projectedSession(harness))?.lastError).toContain("recap");
+    });
+
+    it("continues on the agent picked once the free limit is used up, with a recap", async () => {
+      const harness = await createHarness();
+      await startTurn(harness, "before-limit");
+      await harness.drain();
+      const session = { ...(await projectedSession(harness))!, status: "error" as const };
+      const free = { window: "other", resetsAt: null, free: true } as const;
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("free-limit"),
+          threadId: ThreadId.make("thread-1"),
+          session: { ...session, activeTurnId: null, lastError: "The free limit is used up." },
+          usageLimit: free,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      expect((await projectedSession(harness))?.lastErrorUsageLimit).toEqual(free);
+
+      await startTurn(harness, "Continue where you left off.", {
+        trigger: "accountSwitch",
+        modelSelection: backup,
+      });
+      await harness.drain();
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: backup.instanceId,
+      });
+      expect(harness.seedBuildInputs).toHaveLength(1);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: backup });
+      expect((await projectedSession(harness))?.lastError).toBeNull();
     });
 
     it("still sends the user's own words when no recap can be built", async () => {

@@ -683,11 +683,13 @@ export type TurnStartedPayload = typeof TurnStartedPayload.Type;
  * A failed turn's error is the user's plan usage limit, not a brief rate limit:
  * the driver only says so on the agent's own word (its limit event or its
  * usage-limit message). `resetsAt` when the agent or its usage reading named
- * one; `window` as in OrchestrationUsageLimitWindow.
+ * one; `window` as in OrchestrationUsageLimitWindow; `free` as in
+ * OrchestrationSessionUsageLimit.
  */
 export const RuntimeUsageLimit = Schema.Struct({
   window: Schema.optional(Schema.Literals(["session", "weekly"])),
   resetsAt: Schema.optional(IsoDateTime),
+  free: Schema.optional(Schema.Literal(true)),
 });
 export type RuntimeUsageLimit = typeof RuntimeUsageLimit.Type;
 
