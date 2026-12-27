@@ -520,6 +520,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     );
   }, [defaultActiveTabId, manualActiveTabId, showTabList, tabs]);
   const activeTabId = activeTab?.id ?? null;
+  // Another tab's models start from the top. Opening is left alone: the list
+  // then scrolls to the model in use.
+  const listScrollerRef = useRef<HTMLDivElement>(null);
+  const scrolledTabIdRef = useRef(activeTabId);
+  useLayoutEffect(() => {
+    if (scrolledTabIdRef.current === activeTabId) return;
+    scrolledTabIdRef.current = activeTabId;
+    if (listScrollerRef.current) listScrollerRef.current.scrollTop = 0;
+  }, [activeTabId]);
 
   const activeTabModels = activeTab?.models ?? providerTabs[0]?.models ?? EMPTY_MODEL_PICKER_ITEMS;
   const compactTabs = tabs.length > 4;
@@ -1012,6 +1021,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 models, broad searches) scroll behind it. It still shrinks
                 with the card's --available-height clamp on short windows. */}
             <div
+              ref={listScrollerRef}
               className={cn(
                 "model-picker-list thin-scrollbar flex min-h-0 w-full shrink flex-col overflow-y-auto overscroll-contain",
                 props.variant === "sheet" ? "h-56" : "h-40",

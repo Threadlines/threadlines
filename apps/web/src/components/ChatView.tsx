@@ -192,6 +192,7 @@ import {
   isLatestTurnSettled,
   describedAwaitedTasks,
   isWaitingOnBackgroundTasks,
+  lastSentModel,
   type McpAuthReconnectAction,
   type PendingApproval,
   type PendingUserInput,
@@ -8526,6 +8527,84 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, [activeThread, contextCompactDisabledReason, environmentId]);
 
+  const [usageLimitSwitchingThreadId, setUsageLimitSwitchingThreadId] = useState<ThreadId | null>(
+    null,
+  );
+  /** Carries the stopped work on with `modelSelection`. Resolves to whether it was sent. */
+  const continueAfterLimit = useCallback(
+    async (modelSelection: ModelSelection, failure: `Couldn't ${string}`): Promise<boolean> => {
+      if (!activeThread) return false;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) {
+        addComputerNotConnectedNotice({ environmentId, failure });
+        return false;
+      }
+      const threadId = activeThread.id;
+      const messageId = newMessageId();
+      setUsageLimitSwitchingThreadId(threadId);
+      try {
+        const createdAt = new Date().toISOString();
+        // What the message box shows now, as for any send: the user may have
+        // lowered the access since the turn that stopped.
+        await persistThreadSettingsForNextTurn({
+          threadId,
+          createdAt,
+          runtimeMode,
+          interactionMode,
+        });
+        await api.orchestration.dispatchCommand({
+          type: "thread.turn.start",
+          commandId: newCommandId(),
+          threadId,
+          message: {
+            messageId,
+            role: "user",
+            text: CONTINUE_AT_RESET_MESSAGE,
+            attachments: [],
+          },
+          modelSelection,
+          ...(activeSessionParticipantId !== null
+            ? { participantId: activeSessionParticipantId }
+            : {}),
+          runtimeMode,
+          interactionMode,
+          trigger: "accountSwitch",
+          createdAt,
+        });
+        // A room turn saves the participant's selection itself. The draft and
+        // the thread's saved agent belong to the thread's original agent.
+        if (activeSessionParticipantId === null) {
+          setComposerDraftModelSelection(
+            scopeThreadRef(activeThread.environmentId, threadId),
+            modelSelection,
+          );
+          // It went out either way, and the next message saves the agent again.
+          await persistThreadSettingsForNextTurn({
+            threadId,
+            createdAt,
+            modelSelection,
+            sentWith: messageId,
+          }).catch(() => undefined);
+        }
+        return true;
+      } catch (err) {
+        toastManager.add(failureNotice({ title: failure, error: err }));
+        return false;
+      } finally {
+        setUsageLimitSwitchingThreadId((current) => (current === threadId ? null : current));
+      }
+    },
+    [
+      activeSessionParticipantId,
+      activeThread,
+      environmentId,
+      interactionMode,
+      persistThreadSettingsForNextTurn,
+      runtimeMode,
+      setComposerDraftModelSelection,
+    ],
+  );
+
   // Match the server's slot checks at both clicks. A room's own agent also has
   // no participant ID, and its thread stays a room after the other agents leave.
   const canPickRetryAccount =
@@ -8538,81 +8617,6 @@ export default function ChatView(props: ChatViewProps) {
     activeThread.goal?.status !== "active" &&
     activeThread.goal?.status !== "usageLimited" &&
     !activeThread.latestTurn?.providerInitiated;
-  const onRetryFailedTurn = useCallback(
-    async (messageId: MessageId | null) => {
-      if (!activeThread || isRetiredGrokThreadLocked) {
-        return;
-      }
-      const api = readEnvironmentApi(environmentId);
-      if (!api) {
-        addComputerNotConnectedNotice({ environmentId, failure: "Couldn't retry" });
-        return;
-      }
-
-      const threadId = activeThread.id;
-      const pick = activeThreadKey && retryPicks.get(activeThreadKey);
-      const retryAccount =
-        pick &&
-        canPickRetryAccount &&
-        isRetryPickCurrent(pick, activeThread.session, messageId) &&
-        pick.instanceId === composerActiveModelSelection?.instanceId &&
-        pick.model === composerActiveModelSelection.model
-          ? pick
-          : null;
-      setTurnRetryDispatchingThreadId(threadId);
-      try {
-        // The composer can show a fallback if the user disabled the pick in Settings.
-        if (
-          retryAccount &&
-          (selectedProviderEntry?.instanceId !== retryAccount.instanceId ||
-            !selectedProviderEntry.enabled)
-        ) {
-          throw new Error("That account is off or missing. Pick an available account to retry.");
-        }
-        // An older server could ignore the pick and retry on the wrong account, or refuse it.
-        if (
-          retryAccount &&
-          !readConnectedComputerCapability(
-            environmentId,
-            "stoppedMessageId" in retryAccount ? "retryAccountAfterStop" : "retryAccount",
-          )
-        ) {
-          throw new Error(
-            "Update Threadlines on the computer running this chat to retry on another account.",
-          );
-        }
-        await api.orchestration.dispatchCommand({
-          type: "thread.turn.retry",
-          commandId: newCommandId(),
-          threadId,
-          ...(retryAccount ? { retryAccount } : {}),
-          createdAt: new Date().toISOString(),
-        });
-        if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
-          retryPicks.delete(activeThreadKey);
-        }
-      } catch (error) {
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't retry",
-            error,
-          }),
-        );
-      } finally {
-        setTurnRetryDispatchingThreadId((current) => (current === threadId ? null : current));
-      }
-    },
-    [
-      activeThread,
-      activeThreadKey,
-      canPickRetryAccount,
-      composerActiveModelSelection,
-      environmentId,
-      isRetiredGrokThreadLocked,
-      selectedProviderEntry,
-    ],
-  );
-
   const retryThreadId = activeThread?.id ?? null;
   const retryMessages = activeThread?.messages;
   const retryQueuedFollowUps = activeThread?.queuedFollowUps;
@@ -8623,7 +8627,7 @@ export default function ChatView(props: ChatViewProps) {
   const retrySessionParticipantId = activeThread?.session?.participantId;
   const retryLatestTurnState = activeThread ? (activeThread.latestTurn?.state ?? null) : undefined;
   const retryLatestTurnProviderInitiated = activeThread?.latestTurn?.providerInitiated;
-  const failedTurnRetryAction = useMemo(() => {
+  const failedTurnMessageId = useMemo(() => {
     if (retryThreadId === null || retryMessages === undefined || isRetiredGrokThreadLocked) {
       return null;
     }
@@ -8638,27 +8642,17 @@ export default function ChatView(props: ChatViewProps) {
       sessionParticipantId: retrySessionParticipantId,
       participants: retryParticipants,
     });
-    if (
-      failedMessageId === null ||
-      !shouldOfferFailedTurnRetry({
+    return failedMessageId !== null &&
+      shouldOfferFailedTurnRetry({
         isServerThread,
         failedMessageId,
         orchestrationStatus: retrySessionOrchestrationStatus,
       })
-    ) {
-      return null;
-    }
-    return {
-      messageId: failedMessageId,
-      isRetrying: turnRetryDispatchingThreadId === retryThreadId,
-      onRetry: () => {
-        void onRetryFailedTurn(failedMessageId);
-      },
-    };
+      ? failedMessageId
+      : null;
   }, [
     isRetiredGrokThreadLocked,
     isServerThread,
-    onRetryFailedTurn,
     retryHasSession,
     retryLatestTurnProviderInitiated,
     retryLatestTurnState,
@@ -8669,8 +8663,142 @@ export default function ChatView(props: ChatViewProps) {
     retrySessionOrchestrationStatus,
     retrySessionParticipantId,
     retryThreadId,
-    turnRetryDispatchingThreadId,
   ]);
+  const onRetryFailedTurn = useCallback(async () => {
+    if (!activeThread || isRetiredGrokThreadLocked) {
+      return;
+    }
+    const api = readEnvironmentApi(environmentId);
+    if (!api) {
+      addComputerNotConnectedNotice({ environmentId, failure: "Couldn't retry" });
+      return;
+    }
+
+    const threadId = activeThread.id;
+    const pick = activeThreadKey && retryPicks.get(activeThreadKey);
+    const retryAccount =
+      pick &&
+      canPickRetryAccount &&
+      isRetryPickCurrent(pick, activeThread.session, failedTurnMessageId) &&
+      pick.instanceId === composerActiveModelSelection?.instanceId &&
+      pick.model === composerActiveModelSelection.model
+        ? pick
+        : null;
+    // Retry follows the message box, as a send does. Undefined until it is up.
+    const shown = composerRef.current?.getSendContext().selectedModelSelection;
+    const sent =
+      (threadHasRoomHistory ? null : lastSentModel(activeThread.activities)) ??
+      activeThread.messages.find((message) => message.id === failedTurnMessageId)?.agentModels
+        ?.primary?.modelSelection ??
+      activeThread.modelSelection;
+    setTurnRetryDispatchingThreadId(threadId);
+    try {
+      // The failed message can't go again as it was to another agent, or to another
+      // model on another account. The work goes on there, as it does after a limit.
+      if (
+        shown &&
+        retryAccount === null &&
+        canPickRetryAccount &&
+        // Retry sends a report that is waiting again, so it isn't left behind.
+        !activeThread.queuedFollowUps?.some((queued) => queued.putBack) &&
+        shown.instanceId !== sent.instanceId &&
+        shown.instanceId === composerActiveModelSelection?.instanceId
+      ) {
+        const statusOf = (id: ProviderInstanceId) =>
+          providerStatuses.find((status) => status.instanceId === id);
+        const target = statusOf(shown.instanceId);
+        if (
+          target &&
+          (shown.model !== sent.model || !sharesUsageHistory(statusOf(sent.instanceId), target))
+        ) {
+          await continueAfterLimit(
+            shown,
+            `Couldn't retry with ${selectedProviderEntry?.displayName ?? "that agent"}`,
+          );
+          return;
+        }
+      }
+      // The composer can show a fallback if the user disabled the pick in Settings.
+      if (
+        retryAccount &&
+        (selectedProviderEntry?.instanceId !== retryAccount.instanceId ||
+          !selectedProviderEntry.enabled)
+      ) {
+        throw new Error("That account is off or missing. Pick an available account to retry.");
+      }
+      // An older server could ignore the pick and retry on the wrong account, or refuse it.
+      if (
+        retryAccount &&
+        !readConnectedComputerCapability(
+          environmentId,
+          "stoppedMessageId" in retryAccount ? "retryAccountAfterStop" : "retryAccount",
+        )
+      ) {
+        throw new Error(
+          "Update Threadlines on the computer running this chat to retry on another account.",
+        );
+      }
+      // An older server would ignore a picked model too.
+      if (
+        !retryAccount &&
+        activeSessionParticipantId === null &&
+        shown?.instanceId === sent.instanceId &&
+        shown.model !== sent.model &&
+        shown.model === composerActiveModelSelection?.model &&
+        !readConnectedComputerCapability(environmentId, "retryModel")
+      ) {
+        throw new Error(
+          "Update Threadlines on the computer running this chat to retry on another model.",
+        );
+      }
+      await api.orchestration.dispatchCommand({
+        type: "thread.turn.retry",
+        commandId: newCommandId(),
+        threadId,
+        ...(retryAccount ? { retryAccount } : shown ? { retryModel: shown } : {}),
+        createdAt: new Date().toISOString(),
+      });
+      if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
+        retryPicks.delete(activeThreadKey);
+      }
+    } catch (error) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't retry",
+          error,
+        }),
+      );
+    } finally {
+      setTurnRetryDispatchingThreadId((current) => (current === threadId ? null : current));
+    }
+  }, [
+    activeSessionParticipantId,
+    activeThread,
+    activeThreadKey,
+    canPickRetryAccount,
+    composerActiveModelSelection,
+    continueAfterLimit,
+    environmentId,
+    failedTurnMessageId,
+    isRetiredGrokThreadLocked,
+    providerStatuses,
+    selectedProviderEntry,
+    threadHasRoomHistory,
+  ]);
+
+  const failedTurnRetryAction = useMemo(
+    () =>
+      failedTurnMessageId === null
+        ? null
+        : {
+            messageId: failedTurnMessageId,
+            isRetrying: turnRetryDispatchingThreadId === retryThreadId,
+            onRetry: () => {
+              void onRetryFailedTurn();
+            },
+          },
+    [failedTurnMessageId, onRetryFailedTurn, retryThreadId, turnRetryDispatchingThreadId],
+  );
 
   const threadErrorRetryAction = useMemo(() => {
     if (
@@ -8690,7 +8818,7 @@ export default function ChatView(props: ChatViewProps) {
     return {
       isRetrying: turnRetryDispatchingThreadId === activeThread?.id,
       onRetry: () => {
-        void onRetryFailedTurn(failedTurnRetryAction?.messageId ?? null);
+        void onRetryFailedTurn();
       },
     };
   }, [
@@ -8698,7 +8826,6 @@ export default function ChatView(props: ChatViewProps) {
     activeThread?.id,
     activeThread?.session?.orchestrationStatus,
     activeTurnInProgress,
-    failedTurnRetryAction?.messageId,
     isServerThread,
     onRetryFailedTurn,
     providerAuthReconnectPrompt,
@@ -8990,83 +9117,6 @@ export default function ChatView(props: ChatViewProps) {
     switchingOnLimit,
     usageClock,
   ]);
-  const [usageLimitSwitchingThreadId, setUsageLimitSwitchingThreadId] = useState<ThreadId | null>(
-    null,
-  );
-  /** Carries the stopped work on with `modelSelection`. Resolves to whether it was sent. */
-  const continueAfterLimit = useCallback(
-    async (modelSelection: ModelSelection, failure: `Couldn't ${string}`): Promise<boolean> => {
-      if (!activeThread) return false;
-      const api = readEnvironmentApi(environmentId);
-      if (!api) {
-        addComputerNotConnectedNotice({ environmentId, failure });
-        return false;
-      }
-      const threadId = activeThread.id;
-      const messageId = newMessageId();
-      setUsageLimitSwitchingThreadId(threadId);
-      try {
-        const createdAt = new Date().toISOString();
-        // What the message box shows now, as for any send: the user may have
-        // lowered the access since the turn that stopped.
-        await persistThreadSettingsForNextTurn({
-          threadId,
-          createdAt,
-          runtimeMode,
-          interactionMode,
-        });
-        await api.orchestration.dispatchCommand({
-          type: "thread.turn.start",
-          commandId: newCommandId(),
-          threadId,
-          message: {
-            messageId,
-            role: "user",
-            text: CONTINUE_AT_RESET_MESSAGE,
-            attachments: [],
-          },
-          modelSelection,
-          ...(activeSessionParticipantId !== null
-            ? { participantId: activeSessionParticipantId }
-            : {}),
-          runtimeMode,
-          interactionMode,
-          trigger: "accountSwitch",
-          createdAt,
-        });
-        // A room turn saves the participant's selection itself. The draft and
-        // the thread's saved agent belong to the thread's original agent.
-        if (activeSessionParticipantId === null) {
-          setComposerDraftModelSelection(
-            scopeThreadRef(activeThread.environmentId, threadId),
-            modelSelection,
-          );
-          // It went out either way, and the next message saves the agent again.
-          await persistThreadSettingsForNextTurn({
-            threadId,
-            createdAt,
-            modelSelection,
-            sentWith: messageId,
-          }).catch(() => undefined);
-        }
-        return true;
-      } catch (err) {
-        toastManager.add(failureNotice({ title: failure, error: err }));
-        return false;
-      } finally {
-        setUsageLimitSwitchingThreadId((current) => (current === threadId ? null : current));
-      }
-    },
-    [
-      activeSessionParticipantId,
-      activeThread,
-      environmentId,
-      interactionMode,
-      persistThreadSettingsForNextTurn,
-      runtimeMode,
-      setComposerDraftModelSelection,
-    ],
-  );
   const onUsageLimitAccountSwitch = useCallback(
     async (instanceId: string) => {
       if (!usageLimitModel) return;

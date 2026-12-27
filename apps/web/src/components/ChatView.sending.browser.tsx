@@ -1401,7 +1401,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
             exitCode: null,
             detail: null,
           });
-          await expect.element(page.getByText("Signing in…").first()).toBeVisible();
+          await expect.element(page.getByText("Check your browser to sign in.")).toBeVisible();
           await goOnWriting();
           emitProviderAuthEvent({ type: "status", status: "succeeded", exitCode: 0, detail: null });
         } else {

@@ -72,6 +72,7 @@ import {
 import { AgentThreads } from "./AgentThreads";
 import { dismissFirstRunSetup } from "./firstRunGate";
 import { useFirstRunSetupGate, useSetupEnvironmentId } from "./firstRunGateState";
+import { forgetPickedFolders, readPickedFolders, savePickedFolders } from "./pickedFolders";
 import { AgentQuestionRow, hasSetupAction, SetupAgentRow } from "./SetupAgentRow";
 import { type FirstMessage, StartWork, WITHOUT_PROJECT } from "./StartWork";
 import { useSetupAgents } from "./useSetupAgents";
@@ -156,8 +157,12 @@ export function AgentSetupScreen() {
     descriptor?.capabilities.recentAgentFolders === true,
   );
   const awaitsFolders = foldersLoading && !checksTimedOut;
-  const [pickedPaths, setPickedPaths] = useState<ReadonlyArray<string>>([]);
-  const [chosenProject, setChosenProject] = useState<string | null>(null);
+  // Picked before the app was closed, on this same first run.
+  const remembered = useMemo(() => readPickedFolders(environmentId), [environmentId]);
+  const [pickedNow, setPickedNow] = useState<ReadonlyArray<string> | null>(null);
+  const pickedPaths = pickedNow ?? remembered?.paths ?? [];
+  const [chosenNow, setChosenNow] = useState<string | null>(null);
+  const chosenProject = chosenNow ?? remembered?.choice ?? null;
   const projects = listStartProjects({
     pickedPaths,
     launchPath: config?.cwd ?? null,
@@ -172,7 +177,7 @@ export function AgentSetupScreen() {
   if (choice !== null && choice !== chosenProject && isLoaded && !awaitsFolders) {
     // Kept from here on: a project that turns busy moves up the list, and the
     // selection must not move with it.
-    setChosenProject(choice);
+    setChosenNow(choice);
   }
   const project = projects.find(({ key }) => key === choice) ?? null;
 
@@ -337,6 +342,7 @@ export function AgentSetupScreen() {
       });
       // First, or the empty chat would be sent straight back here.
       dismissFirstRunSetup(environmentId);
+      forgetPickedFolders();
       await handleNewThread(projectRef, {
         replace: true,
         modelSelection,
@@ -360,10 +366,18 @@ export function AgentSetupScreen() {
     }
   };
 
-  const choosePath = (path: string) => {
-    setPickedPaths((paths) => [path, ...paths.filter((other) => other !== path)]);
-    setChosenProject(normalizeProjectPathForComparison(path));
+  const chooseProject = (key: string, paths = pickedPaths) => {
+    setPickedNow(paths);
+    setChosenNow(key);
+    if (isFirstRun && environmentId !== null) {
+      savePickedFolders({ environmentId, paths, choice: key });
+    }
   };
+  const choosePath = (path: string) =>
+    chooseProject(normalizeProjectPathForComparison(path), [
+      path,
+      ...pickedPaths.filter((other) => other !== path),
+    ]);
 
   const openAddProjectDialog = (event: MouseEvent<HTMLElement>, step: "browse" | "create") => {
     openAddProject({
@@ -404,6 +418,7 @@ export function AgentSetupScreen() {
     }
     record({ kind: "dismissed", step });
     dismissFirstRunSetup(environmentId);
+    forgetPickedFolders();
     void navigate({ to: "/", replace: true });
   };
 
@@ -577,7 +592,7 @@ export function AgentSetupScreen() {
               environmentId={environmentId}
               projects={projects}
               choice={choice}
-              onChoose={setChosenProject}
+              onChoose={(key) => chooseProject(key)}
               onOpenFolder={openFolder}
               onNewProject={(event) => openAddProjectDialog(event, "create")}
               run={{

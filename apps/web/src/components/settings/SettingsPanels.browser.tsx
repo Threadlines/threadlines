@@ -6045,7 +6045,16 @@ describe("SourceControlSettingsPanel discovery states", () => {
         currentVersion: "2.98.0",
         discovery: discoveryResult,
       });
-    setSourceControlDiscoveryStub(async () => discoveryResult, updateSourceControlTool);
+    const message = "Waiting for the installer to finish. This can take a few minutes.";
+    setSourceControlDiscoveryStub(async () => discoveryResult, updateSourceControlTool, {
+      getSourceControlSetup: async () => ({
+        tools:
+          updateSourceControlTool.mock.calls.length > 0
+            ? [{ target: "github-cli", operation: "install", status: "running", message }]
+            : [],
+        githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+      }),
+    });
 
     mounted = await renderWithTestRouter(
       <TestAppProviders>
@@ -6053,6 +6062,8 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
+    const installHint = page.getByText("Install GitHub CLI.", { exact: true });
+    await expect.element(installHint).toBeVisible();
     expect(updateSourceControlTool).not.toHaveBeenCalled();
 
     await page.getByRole("button", { name: "Install GitHub" }).click();
@@ -6060,6 +6071,9 @@ describe("SourceControlSettingsPanel discovery states", () => {
       target: "github-cli",
       operation: "install",
     });
+    // How it goes takes the place of how to install it, on the row's own line.
+    await expect.element(page.getByRole("status").getByText(message)).toBeVisible();
+    await expect.element(installHint).not.toBeInTheDocument();
   });
 
   it("offers the official Git for Windows updater without waiting for WinGet", async () => {

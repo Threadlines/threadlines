@@ -780,6 +780,12 @@ exit 2`;
     for (const [command, past] of [
       ["find src | xargs grep -n useState", "Searched for useState"],
       ["find src -name '*.ts' | xargs cat", "Read files"],
+      // The folder comes first. The paths after it are what to look for or leave out.
+      [
+        "find /home/me/shop -maxdepth 3 -not -path '*/node_modules/*' -not -path '*/.git/*' | head -100",
+        "Listed shop",
+      ],
+      ["find . -name '*.ts' -not -path './dist/*'", "Listed files"],
       ["cat ids | xargs -I % gh run view %", "Checked a CI run"],
       // What `xargs` runs says less than what feeds it.
       ["rg -l foo | xargs head -5", "Searched for foo"],

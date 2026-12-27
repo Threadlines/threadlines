@@ -459,6 +459,73 @@ describe("ProviderModelPicker", () => {
     }
   });
 
+  it("gives a long model name the width its short provider name leaves", async () => {
+    const codex = TEST_PROVIDERS.find((candidate) => candidate.driver === "codex")!;
+    const mounted = await mountPicker({
+      model: "long-model",
+      lockedProvider: null,
+      providers: [
+        {
+          ...codex,
+          models: [
+            {
+              ...codex.models[0]!,
+              slug: "long-model",
+              name: "DeepSeek V4.1 Flash 1214 Free",
+              subProvider: "OpenCode",
+            },
+          ],
+        },
+      ],
+    });
+
+    try {
+      const provider = page.getByText("OpenCode", { exact: true }).element() as HTMLElement;
+      const model = page.getByText("DeepSeek V4.1 Flash 1214 Free").element() as HTMLElement;
+      // The provider's name is whole, with nothing left over beside it.
+      expect(provider.scrollWidth).toBeLessThanOrEqual(provider.clientWidth);
+      const text = document.createRange();
+      text.selectNodeContents(provider);
+      expect(provider.clientWidth - text.getBoundingClientRect().width).toBeLessThan(1.5);
+      // Only the model's is cut, and it takes the rest.
+      expect(model.scrollWidth).toBeGreaterThan(model.clientWidth);
+      expect(model.clientWidth).toBeGreaterThan(provider.clientWidth);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("starts another agent's models from the top", async () => {
+    const manyModels = (driver: "codex" | "claudeAgent") => {
+      const provider = TEST_PROVIDERS.find((candidate) => candidate.driver === driver)!;
+      return {
+        ...provider,
+        models: Array.from({ length: 20 }, (_, index) => ({
+          ...provider.models[0]!,
+          slug: `${driver}-${index}`,
+          name: `${driver} ${index}`,
+        })),
+      };
+    };
+    const mounted = await mountPicker({
+      model: "codex-15",
+      lockedProvider: null,
+      providers: [manyModels("codex"), manyModels("claudeAgent")],
+    });
+
+    try {
+      await openModelPicker();
+      // It opens at the model in use.
+      await vi.waitFor(() => expect(getModelPickerListElement().scrollTop).toBeGreaterThan(0));
+      await clickModelPickerTab("claudeAgent");
+      await vi.waitFor(() => expect(getModelPickerListText()).toContain("claudeAgent 0"));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(getModelPickerListElement().scrollTop).toBe(0);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("shows locked provider header and only its models in locked mode", async () => {
     localStorage.setItem(
       CLIENT_SETTINGS_STORAGE_KEY,

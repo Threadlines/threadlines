@@ -58,6 +58,7 @@ import {
 import { FirstRunCover } from "./FirstRunCover";
 import { useFirstRunSetupDismissalStore } from "./firstRunGate";
 import { AgentSetupScreen } from "./AgentSetupScreen";
+import { forgetPickedFolders } from "./pickedFolders";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -206,6 +207,7 @@ describe("AgentSetupScreen", () => {
   afterEach(async () => {
     await mounted?.unmount();
     mounted = null;
+    forgetPickedFolders();
     resetPrimaryEnvironmentDescriptorForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
     useComposerDraftStore.setState({
@@ -481,6 +483,37 @@ describe("AgentSetupScreen", () => {
       ).not.toBeNull(),
     );
     expect(dispatchCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("still has the folder picked before the app was closed", async () => {
+    stubServer();
+    const pickFolder = vi.fn(async () => "C:\\code\\blog").mockResolvedValueOnce("C:\\code\\shop");
+    Object.assign(window.nativeApi!, { dialogs: { pickFolder } });
+    window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+    try {
+      setServerConfigSnapshot(serverConfig([provider("codex")]));
+      mounted = await renderSetup().mounted;
+      await page.getByRole("button", { name: "Open a folder" }).click();
+      await expect.element(page.getByRole("radio", { name: /shop/ })).toBeChecked();
+      await page.getByRole("button", { name: "Open a folder" }).click();
+      await expect.element(page.getByRole("radio", { name: /blog/ })).toBeChecked();
+      await page.getByRole("radio", { name: /shop/ }).click();
+
+      await mounted.unmount();
+      mounted = await renderSetup().mounted;
+      await expect.element(page.getByText("What should we work on first?")).toBeVisible();
+      await expect.element(page.getByRole("radio", { name: /shop/ })).toBeChecked();
+      await expect.element(page.getByRole("radio", { name: /blog/ })).toBeVisible();
+
+      // Left without a thread, it isn't kept for another day.
+      await page.getByRole("button", { name: "Set up later" }).click();
+      await expect.element(page.getByText("Home")).toBeVisible();
+      await mounted.unmount();
+      mounted = await renderSetup().mounted;
+      await expect.element(page.getByText("Open a project to start")).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(window, "desktopBridge");
+    }
   });
 
   it("offers to review changes only where there can be some", async () => {

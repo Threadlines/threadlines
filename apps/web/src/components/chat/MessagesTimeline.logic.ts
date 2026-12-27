@@ -46,12 +46,10 @@ import {
   type ActivityStep,
   activityStepFromWorkLogEntry,
   commandCheckResult,
-  isBackgroundCommandEnd,
   isSilentWorkLogEntry,
   liveActivityLabel,
   liveThoughtText,
   OPEN_TAIL_LINES,
-  showsPanel,
 } from "./activitySteps";
 import type { AgentCheck } from "./agentChecks.logic";
 import { standingCheckResults, unfinishedCheckRuns, type CheckResult } from "./checkScope";
@@ -77,8 +75,14 @@ import {
   type FeedTail,
   type FeedUpdateRowData,
 } from "./feed";
-import { feedStep } from "./feedSteps";
 import { sameFeedView, type FeedView } from "./feedView";
+import {
+  isOwnWork,
+  type ModelChanges,
+  readCutShortTurns,
+  readModelChanges,
+  repeatedErrorIds,
+} from "./turnAttempts";
 import {
   answersWaitingAgent,
   isAgentRow,
@@ -817,10 +821,15 @@ function deriveRows(
   shownPageIds = new Set<string>(),
 ): MessagesTimelineRow[] {
   const nextRows: MessagesTimelineRow[] = [];
+  const modelChanges = readModelChanges(input.timelineEntries);
+  const repeatedErrors = repeatedErrorIds(input.timelineEntries, modelChanges);
+  const allVisibleEntries = deriveVisibleTimelineEntries(input);
+  // Read with every error in place: a hidden one still ended its turn.
+  const cutShortTurns = readCutShortTurns(allVisibleEntries);
   const visibleTimelineEntries = settleTurnsAboveResponse(
-    deriveVisibleTimelineEntries(input),
+    allVisibleEntries.filter((entry) => !repeatedErrors.has(entry.id)),
     input.isWorking ? (input.activeTurnId ?? null) : null,
-    { inPlace: input.feed != null, incompleteTurnIds: input.incompleteTurnIds },
+    { inPlace: input.feed != null, incompleteTurnIds: input.incompleteTurnIds, cutShortTurns },
   );
   const sidePlans =
     (input.sideAnswers?.length ?? 0) === 0
@@ -887,6 +896,7 @@ function deriveRows(
       while (cursor < visibleTimelineEntries.length) {
         const nextEntry = visibleTimelineEntries[cursor];
         if (!nextEntry || nextEntry.kind !== "work") break;
+        if (modelChanges(nextEntry.createdAt) !== modelChanges(timelineEntry.createdAt)) break;
         // A side exchange goes between these two steps.
         if (
           sideBreaks.length > 0 &&
@@ -1081,6 +1091,7 @@ function deriveRows(
   const settledRows = settleFinishedTurns(nextRows, {
     isWorking: input.isWorking,
     activeTurnId: input.activeTurnId ?? null,
+    cutShortTurns,
     turnRequestedAts,
     workspaceRoot: input.workspaceRoot,
   });
@@ -1172,10 +1183,12 @@ function deriveRows(
           sideAnswers: input.sideAnswers ?? [],
           incompleteTurnIds: input.incompleteTurnIds,
           workingParticipantId: input.workingParticipantId ?? null,
+          modelChanges,
         })
       : placed,
     input.isWorking,
     input.workingParticipantId ?? null,
+    modelChanges,
   );
 }
 
@@ -1360,6 +1373,7 @@ function placeRows(
   rows: ReadonlyArray<MessagesTimelineRow>,
   isWorking: boolean,
   workingParticipantId: ThreadParticipantId | null,
+  modelChanges: ModelChanges,
 ): MessagesTimelineRow[] {
   const visible = rows.map((row) => !drawsNothing(row, isWorking));
   // A review's details extend the reviewer's line. Opening one never
@@ -1372,8 +1386,9 @@ function placeRows(
         rows.filter((r) => !detail(r)),
         visible.filter((_, i) => !detail(rows[i]!)),
         workingParticipantId,
+        modelChanges,
       )
-    : placeAgentLines(rows, visible, workingParticipantId);
+    : placeAgentLines(rows, visible, workingParticipantId, modelChanges);
   let position = 0;
   let arrival: AgentLine | undefined;
 
@@ -1410,7 +1425,9 @@ function placeRows(
         : agentsOwn(row)
           ? above === undefined ||
             !agentsOwn(above) ||
-            (above.kind === "message" && above.turnSummary !== null)
+            (above.kind === "message" && above.turnSummary !== null) ||
+            // A Retry on another model starts under a name of its own.
+            modelChanges(above.createdAt) !== modelChanges(row.createdAt)
           : above !== undefined && (agentsOwn(above) || isAnswerPanel(above));
     if (visible[index]) {
       above = row;
@@ -1452,6 +1469,7 @@ function placeAgentLines(
   rows: ReadonlyArray<MessagesTimelineRow>,
   visible: ReadonlyArray<boolean>,
   workingParticipantId: ThreadParticipantId | null,
+  modelChanges: ModelChanges,
 ): Array<AgentLine | undefined> {
   const owners = roomTurnOwners(
     rows.flatMap((row) => (row.kind === "message" ? [row.message] : [])),
@@ -1764,11 +1782,16 @@ function placeAgentLines(
         ) {
           break;
         }
-        const rowAgent = agentOf(row);
+        // An error a Feed keeps often names no turn, and is still its agent's.
+        const rowAgent: ReturnType<typeof agentOf> =
+          row.kind === "work" && row.kept && turnOf(row) === null ? agent : agentOf(row);
         if (rowAgent === undefined) {
           continue;
         }
-        if (rowAgent !== agent) {
+        if (
+          rowAgent !== agent ||
+          modelChanges(row.createdAt) !== modelChanges(rows[start]!.createdAt)
+        ) {
           break;
         }
         if (visible[cursor]) {
@@ -1893,13 +1916,14 @@ function isNestedSideRow(row: MessagesTimelineRow, agent: ThreadParticipantId | 
  * the tail, and the notes before it fade. Settling goes turn by turn, so a turn
  * resumed after a background task leaves the earlier turn's footer in place.
  * A turn that ended without a message has no footer, and its first group keeps
- * the agent tracker.
+ * the agent tracker. Nor has one an error cut short (readCutShortTurns).
  */
 function settleFinishedTurns(
   rows: ReadonlyArray<MessagesTimelineRow>,
   options: {
     readonly isWorking: boolean;
     readonly activeTurnId: TurnId | null;
+    readonly cutShortTurns: ReadonlySet<TurnId>;
     readonly turnRequestedAts: ReadonlyArray<string>;
     readonly workspaceRoot: string | undefined;
   },
@@ -1933,7 +1957,12 @@ function settleFinishedTurns(
       (options.isWorking &&
         index > lastUserIndex &&
         (!row.message.turnId || row.message.turnId === options.activeTurnId));
-    if (row.message.role !== "assistant" || !row.showAssistantCopyButton || running) {
+    if (
+      row.message.role !== "assistant" ||
+      !row.showAssistantCopyButton ||
+      running ||
+      (row.message.turnId && options.cutShortTurns.has(row.message.turnId))
+    ) {
       continue;
     }
 
@@ -2440,7 +2469,8 @@ function deriveTrackerAgentSpawnIds(
  * words: the turn stopped without a reply, and they introduced the panel.
  *
  * With `inPlace` (a Feed) steps stay where they happened, under the note they
- * came with: a turn that stops keeps the steps in view that were.
+ * came with: a turn that stops keeps the steps in view that were. So does a
+ * turn an error cut short, which has no reply to put them above.
  *
  * The turn named by `activeTurnId` keeps raw order. While it is still
  * working, activity that starts after a streamed commentary segment really
@@ -2455,9 +2485,11 @@ function settleTurnsAboveResponse(
   {
     inPlace,
     incompleteTurnIds,
+    cutShortTurns,
   }: {
     readonly inPlace: boolean;
     readonly incompleteTurnIds: ReadonlySet<TurnId> | undefined;
+    readonly cutShortTurns: ReadonlySet<TurnId>;
   },
 ): TimelineEntry[] {
   const lastAssistantIndexByTurn = new Map<TurnId, number>();
@@ -2474,7 +2506,7 @@ function settleTurnsAboveResponse(
       continue;
     }
     const turnId = entry.message.turnId;
-    if (turnId != null && turnId !== activeTurnId) {
+    if (turnId != null && turnId !== activeTurnId && !cutShortTurns.has(turnId)) {
       lastAssistantIndexByTurn.set(turnId, index);
     }
   }
@@ -2491,11 +2523,7 @@ function settleTurnsAboveResponse(
       .some((entry) =>
         entry.kind === "workflow-run"
           ? entry.run.turnId === turnId
-          : entry.kind === "work" &&
-            entry.entry.turnId === turnId &&
-            feedStep(entry.entry) !== null &&
-            !isBackgroundCommandEnd(entry.entry) &&
-            !showsPanel(entry.entry),
+          : entry.kind === "work" && entry.entry.turnId === turnId && isOwnWork(entry.entry),
       );
 
   const trailingWorkByAnchorIndex = new Map<number, TimelineEntry[]>();

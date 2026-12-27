@@ -422,6 +422,11 @@ describe("the Feed in the chat", () => {
     await expect.element(page.getByText("Stopped when Threadlines restarted")).toBeVisible();
     await expect.element(page.getByText("Send a message to continue.")).toBeVisible();
     expect(page.getByText("vp run typecheck").query()).toBeNull();
+    // Under the steps it came after, and the note above them is no answer.
+    const stop = page.getByText("Stopped when Threadlines restarted").element() as HTMLElement;
+    const lastStep = page.getByText("second-4.ts").element() as HTMLElement;
+    expect(top(stop)).toBeGreaterThan(top(lastStep));
+    expect(document.querySelector("[data-turn-footer]")).toBeNull();
 
     await userEvent.click(page.getByRole("button", { name: "1 of 9 steps failed" }));
     await settle();

@@ -707,7 +707,8 @@ export function checkRetryAccount(
 
 /**
  * A different account picked after a failure or Stop may run the same message, never a recap.
- * Without a `pick`, the message goes again to the account last picked for it.
+ * Without a `pick`, the message goes again to the account last picked for it, on
+ * the model of `sent`.
  */
 export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
   thread: OrchestrationThread,
@@ -715,9 +716,9 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
   message: OrchestrationMessage,
   pick?: RetryAccountPick,
   plan?: SourceProposedPlanReference,
+  sent: ModelSelection = sentAgentModel(thread, null),
 ): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
   const session = thread.session;
-  const sent = sentAgentModel(thread, null);
   // A failed launch can record the attempted pick before the new session ever binds.
   // Resume the actual session, including when the user picks that same destination again.
   const source = session?.providerInstanceId ?? sent.instanceId;

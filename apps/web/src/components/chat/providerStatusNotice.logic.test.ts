@@ -5,6 +5,7 @@ import {
   type ServerProvider,
 } from "@threadlines/contracts";
 
+import { providerSignInStatusText } from "./providerSignIn";
 import {
   PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS,
   PROVIDER_STATUS_TIMEOUT_NOTICE_DELAY_MS,
@@ -48,6 +49,32 @@ describe("withoutLoginCommand", () => {
     }
     expect(withoutLoginCommand(vertex)).toBe(vertex);
     expect(withoutLoginCommand(muse)).toBe(muse);
+  });
+});
+
+describe("providerSignInStatusText", () => {
+  it("still points at the browser once a slow sign-in offers Settings too", () => {
+    const signIn = {
+      instanceId: ProviderInstanceId.make("codex"),
+      elsewhere: null,
+      canReachComputer: true,
+      isActive: true,
+      isStarting: false,
+      hasRun: true,
+      hasFailed: false,
+      needsHandoff: true,
+      asking: false,
+      waitingInHandoff: false,
+      lastLine: "",
+      failureDetail: null,
+      start: () => {},
+      cancel: () => {},
+    };
+    expect(providerSignInStatusText(signIn)).toBe("Check your browser to sign in.");
+    // A question is answered in Settings, so it says that instead.
+    expect(providerSignInStatusText({ ...signIn, asking: true, waitingInHandoff: true })).toBe(
+      "Signing in… continue in Settings.",
+    );
   });
 });
 

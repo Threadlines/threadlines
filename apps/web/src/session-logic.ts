@@ -238,7 +238,8 @@ export interface WorkLogEntry {
    *  the background or the chat moved on while it ran, or it was stopped. */
   unfinished?: "running" | "stopped";
   /** On an error that came without its turn, as most do: the agent its message
-   *  went to, which it stays under once the chat goes on with another. */
+   *  went to, which it stays under once the chat goes on with another. On the
+   *  request that starts a turn: the agent it names. */
   sentTo?: MessageAgentModel;
   /** Set on a failed step that never ran because something turned it down:
    *  it reads as blocked, not as something that went wrong. */
@@ -1745,7 +1746,7 @@ function sendStamp(send: OrchestrationThreadActivity): MessageAgentModel | null 
 }
 
 /** Who the message before each error went to, for errors that came without
- *  their turn. By activity id. Ends at another agent's first step in the chat:
+ *  their turn, and who each send names. By activity id. Ends at another agent's first step in the chat:
  *  from there a send doesn't say which agent it went to. */
 function collectErrorSends(
   ordered: ReadonlyArray<OrchestrationThreadActivity>,
@@ -1757,12 +1758,30 @@ function collectErrorSends(
     if (activity.participantId != null) break;
     if (activity.turnId) continue;
     if (activity.kind === "provider.turn.preparing") {
-      latest = sendStamp(activity) ?? latest;
+      const stamp = sendStamp(activity);
+      if (stamp === null) continue;
+      sends.set(activity.id, stamp);
+      latest = stamp;
     } else if (activity.tone === "error" && latest !== null) {
       sends.set(activity.id, latest);
     }
   }
   return sends;
+}
+
+/** The model the thread's own agent was last asked with. A Retry can change it, and
+ *  the retried message keeps the model it was first sent to. Only for a chat no
+ *  other agent joined, whose sends would count too. */
+export function lastSentModel(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): ModelSelection | null {
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const activity = activities[index]!;
+    if (activity.kind !== "provider.turn.preparing" || activity.sideTurnId !== undefined) continue;
+    const stamp = sendStamp(activity);
+    if (stamp !== null) return stamp.modelSelection;
+  }
+  return null;
 }
 
 function subagentResultEventSequence(

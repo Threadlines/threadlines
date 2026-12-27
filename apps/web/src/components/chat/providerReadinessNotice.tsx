@@ -64,6 +64,8 @@ export function buildProviderSignInNotice({
     severity,
     lead: inFlight ? `Signing in to ${providerLabel}.` : `${providerLabel} needs sign-in.`,
     detail,
+    // "Open Settings" joins "Cancel" then.
+    wrapActions: inFlight && signIn.needsHandoff,
     actions: (
       <>
         {signIn ? <ProviderSignInButton view={signIn} /> : null}
