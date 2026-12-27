@@ -3,6 +3,7 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
   LEGACY_RUNTIME_MODES,
+  OLDER_DEFAULT_MODELS_BY_PROVIDER,
   ProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   RUNTIME_MODES,
@@ -141,6 +142,12 @@ export function providerModelSupportsInputModality(
   return modalities ? modalities.includes(modality) : true;
 }
 
+/** Our own picks for a provider that hasn't said its default model, best first. */
+export function getBackupModels(provider: ProviderDriverKind): ReadonlyArray<string> {
+  const newest = DEFAULT_MODEL_BY_PROVIDER[provider];
+  return newest ? [newest, ...(OLDER_DEFAULT_MODELS_BY_PROVIDER[provider] ?? [])] : [];
+}
+
 export function getDefaultServerModel(
   providers: ReadonlyArray<ServerProvider>,
   provider: ProviderDriverKind,
@@ -153,22 +160,17 @@ export function getDefaultServerModel(
     return liveDefault;
   }
 
-  const providerDefault = DEFAULT_MODEL_BY_PROVIDER[provider];
-  if (
-    providerDefault &&
-    models.some(
-      (model) =>
-        !model.isCustom &&
-        model.isHidden !== true &&
-        normalizeModelSlug(model.slug, provider) === providerDefault,
-    )
-  ) {
-    return providerDefault;
-  }
+  const backups = getBackupModels(provider);
+  const listed = new Set(
+    models
+      .filter((model) => !model.isCustom && model.isHidden !== true)
+      .map((model) => normalizeModelSlug(model.slug, provider)),
+  );
   return (
+    backups.find((slug) => listed.has(slug)) ??
     models.find((model) => !model.isCustom && model.isHidden !== true)?.slug ??
     models.find((model) => model.isHidden !== true)?.slug ??
-    providerDefault ??
+    backups[0] ??
     DEFAULT_MODEL
   );
 }

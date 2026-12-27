@@ -209,9 +209,10 @@ export const DEFAULT_GIT_TEXT_GENERATION_OPTIONS: ReadonlyArray<ProviderOptionSe
   { id: "reasoningEffort", value: DEFAULT_GIT_TEXT_GENERATION_REASONING_EFFORT },
 ];
 
+/** Used only while the provider hasn't said which model is its default. */
 export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> = {
   [CODEX_DRIVER_KIND]: DEFAULT_MODEL,
-  [CLAUDE_DRIVER_KIND]: "claude-sonnet-5",
+  [CLAUDE_DRIVER_KIND]: "claude-opus-5-5",
   [CURSOR_DRIVER_KIND]: "auto",
   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
   [FX_DRIVER_KIND]: DEFAULT_FX_MODEL,
@@ -219,6 +220,17 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [MUSE_DRIVER_KIND]: DEFAULT_MUSE_MODEL,
   [GROK_DRIVER_KIND]: DEFAULT_GROK_MODEL,
   [PI_DRIVER_KIND]: DEFAULT_PI_MODEL,
+};
+
+/**
+ * What to use when the provider doesn't list its `DEFAULT_MODEL_BY_PROVIDER`,
+ * best first. An older Claude Code can't run Opus 5.5, and without these it
+ * would get the first model in its list, a Fable.
+ */
+export const OLDER_DEFAULT_MODELS_BY_PROVIDER: Partial<
+  Record<ProviderDriverKind, ReadonlyArray<string>>
+> = {
+  [CLAUDE_DRIVER_KIND]: ["claude-sonnet-5-5", "claude-sonnet-5"],
 };
 
 /** Per-provider text generation model defaults. */
