@@ -291,6 +291,7 @@ import {
 } from "./userMessageTerminalContexts";
 import { renderPeerDestinations } from "./PeerDestination";
 import { SkillInlineText } from "./SkillInlineText";
+import { createEndFollower, type EndFollower } from "./followEnd";
 import {
   finiteScrollMetric,
   holdTimelineRow,
@@ -307,7 +308,6 @@ import {
   type OpenSection,
   onceFoldDrawn,
 } from "./openFolds";
-import { createStillEnd, END_ROOM_ATTRIBUTE, type StillEnd } from "./stillEnd";
 import { userWrote } from "./timelineRowKinds";
 import { ShowLessButton } from "./ShowLessButton";
 import {
@@ -560,13 +560,7 @@ type AgentLabelResolver = (
 ) => RoomAgentLabel | undefined;
 const TimelineAgentLabelCtx = createContext<AgentLabelResolver>(() => undefined);
 const TIMELINE_LIST_HEADER = <div className="h-3 sm:h-4" />;
-const END_ROOM = <div aria-hidden="true" {...{ [END_ROOM_ATTRIBUTE]: "" }} />;
-const TIMELINE_LIST_FOOTER = (
-  <>
-    <div className="h-3 sm:h-4" />
-    {END_ROOM}
-  </>
-);
+const TIMELINE_LIST_FOOTER = <div className="h-3 sm:h-4" />;
 const EMPTY_TIMELINE_SKILLS: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">> = [];
 type McpAuthReconnectStatus = "running" | "completed";
 // What holds the list: a finger (until its glide settles) or a mouse button.
@@ -1854,7 +1848,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     drawn: boolean;
     showsEnd: boolean;
   } | null>(null);
-  const stillEndRef = useRef<StillEnd | null>(null);
+  const endFollowerRef = useRef<EndFollower | null>(null);
   const [readingPosition] = useState(() =>
     holdReadingPosition(() => toggledRef.current?.rowId ?? null),
   );
@@ -2304,7 +2298,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   const handleScroll = useCallback(
     (event: TimelineScrollEvent) => {
-      if (!autoStickToBottomRef.current) stillEndRef.current?.drop();
       const eventAtEnd = isTimelineScrollEventAtEnd(event);
       const nextIsAtEnd =
         eventAtEnd !== null ? eventAtEnd : Boolean(listRef.current?.getState?.().isAtEnd);
@@ -2353,7 +2346,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // own listeners hearing it; the scroll itself says the reader left.
       if (
         metrics !== null &&
-        !stillEndRef.current?.listIsBehind() &&
         upwardScrollDetectorRef.current.observe(metrics) &&
         autoStickToBottomRef.current &&
         !stickToBottomRequestPending
@@ -2739,11 +2731,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ) {
       return;
     }
-    const stillEnd = createStillEnd(scroller, content);
-    stillEndRef.current = stillEnd;
+    const endFollower = createEndFollower(scroller, content);
+    endFollowerRef.current = endFollower;
     const observer = new MutationObserver((records) => {
       if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
-        stillEnd.release();
+        endFollower.release();
         return;
       }
       // The list sizes its container and positions the rows directly inside
@@ -2760,16 +2752,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // Like the list's own follow, only while its last scroll left it at the
       // end; anything else that moved it (a followed link, find in page) wins.
       if (!listRef.current?.getState?.().isWithinMaintainScrollAtEndThreshold) {
-        stillEnd.release();
+        endFollower.release();
         return;
       }
-      stillEnd.follow(feedWorksRef.current);
+      endFollower.follow({ glide: feedWorksRef.current });
     });
     observer.observe(content, { attributes: true, attributeFilter: ["style"], subtree: true });
     return () => {
       observer.disconnect();
-      stillEnd.dispose();
-      stillEndRef.current = null;
+      endFollower.release();
+      endFollowerRef.current = null;
     };
   }, [legendListReady, listRef, routeThreadKey, searchTargetRowIndex]);
 
@@ -2778,7 +2770,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     () => rows.findLast((row) => row.kind === "message" && userWrote(row.message))?.id,
     [rows],
   );
-  useLayoutEffect(() => stillEndRef.current?.drop({ now: true }), [exchangeId]);
+  useLayoutEffect(() => endFollowerRef.current?.release(), [exchangeId]);
 
   useEffect(() => {
     return () => {
@@ -2890,29 +2882,24 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return TIMELINE_LIST_FOOTER;
     }
     return (
-      <>
-        <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
-          <div className="px-1">
-            {standaloneVerificationRuns.map((run) => (
-              <VerificationCheckCard
-                key={run.runId}
-                run={run}
-                isLatestRun={run.runId === latestVisibleVerificationRunId}
-                actions={verificationActions}
-                formatTime={formatCheckTime}
-                agentChecks={NO_AGENT_CHECKS}
-                agentName={null}
-              />
-            ))}
-            {showPausedVerificationNotice && verificationActions ? (
-              <VerificationPausedNotice
-                onResume={() => verificationActions.onTogglePaused(false)}
-              />
-            ) : null}
-          </div>
+      <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
+        <div className="px-1">
+          {standaloneVerificationRuns.map((run) => (
+            <VerificationCheckCard
+              key={run.runId}
+              run={run}
+              isLatestRun={run.runId === latestVisibleVerificationRunId}
+              actions={verificationActions}
+              formatTime={formatCheckTime}
+              agentChecks={NO_AGENT_CHECKS}
+              agentName={null}
+            />
+          ))}
+          {showPausedVerificationNotice && verificationActions ? (
+            <VerificationPausedNotice onResume={() => verificationActions.onTogglePaused(false)} />
+          ) : null}
         </div>
-        {END_ROOM}
-      </>
+      </div>
     );
   }, [
     formatCheckTime,
