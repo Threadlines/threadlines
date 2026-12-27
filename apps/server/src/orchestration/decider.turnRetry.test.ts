@@ -854,7 +854,7 @@ describe("decider continue at reset", () => {
     });
   });
 
-  describe("retry on an account chosen after a failure", () => {
+  describe("retry on an account chosen after a failure or Stop", () => {
     const lastErrorAt = failedSession.updatedAt;
     const thread = makeThread({ session: { ...failedSession, lastErrorAt } });
     const retry = {
@@ -879,6 +879,50 @@ describe("decider continue at reset", () => {
       });
       expect(readModel.threads[0]?.sentModels?.primary).toEqual(selection);
       expect(readModel.threads[0]?.modelSelection).toEqual(selection);
+    });
+
+    const stoppedMessageId = thread.messages.at(-1)!.id;
+    const stoppedThread = makeThread({
+      latestTurn: { ...thread.latestTurn!, state: "interrupted" },
+      session: { ...failedSession, status: "interrupted", lastError: null },
+    });
+    const retryAfterStop = (messageId: MessageId) => ({
+      ...retryCommand,
+      retryAccount: {
+        instanceId: alternate,
+        model: thread.modelSelection.model,
+        stoppedMessageId: messageId,
+      },
+    });
+
+    it.each([
+      ["a stopped turn", stoppedThread],
+      ["a Stop before the first turn", { ...stoppedThread, latestTurn: null }],
+      // The provider can report an error while it stops.
+      ["a Stop that left an error", { ...stoppedThread, session: thread.session }],
+    ])("uses the account chosen after %s", async (_, stopped) => {
+      const { events } = await run(
+        makeReadModel(stopped),
+        retryAfterStop(stoppedMessageId),
+        routing(),
+      );
+
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({
+        messageId: stoppedMessageId,
+        modelSelection: { ...thread.modelSelection, instanceId: alternate },
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary, accountPick: "retry" },
+      });
+    });
+
+    it("refuses an account chosen for a message stopped earlier", async () => {
+      const earlier = thread.messages[0]!.id;
+
+      const result = run(makeReadModel(stoppedThread), retryAfterStop(earlier), routing());
+
+      await expect(result).rejects.toThrow("retry on that account");
     });
 
     it("can pick the bound login again after the other account failed to start", async () => {

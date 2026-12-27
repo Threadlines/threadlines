@@ -9,7 +9,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   ThreadParticipantId,
-  type TurnId,
+  TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
@@ -1463,7 +1463,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   /** Two accounts share history, with neither enrolled for automatic switching. */
   function mountFailedTurnWithTwoAccounts(
     overrides: Partial<TestFixture["snapshot"]["threads"][number]> = {},
-    supportsRetryAccount = true,
+    capabilities: Parameters<typeof withPrimaryCapabilities>[1] = { retryAccount: true },
   ) {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-retry"),
@@ -1475,7 +1475,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       initialPath: `/${THREAD_REF.environmentId}/${overrides.id ?? THREAD_ID}`,
       configureFixture(next) {
         withEffortModel(next);
-        if (supportsRetryAccount) withPrimaryCapabilities(next, { retryAccount: true });
+        withPrimaryCapabilities(next, capabilities);
         const account = {
           ...next.serverConfig.providers[0]!,
           continuation: { groupKey: "shared" },
@@ -1512,6 +1512,14 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     await page.getByRole("option", { name: /GPT-5/ }).click();
   }
 
+  /** Leave the chat for the Usage page and come back, which rebuilds the chat view. */
+  async function visitUsage(mounted: Awaited<ReturnType<typeof mountFailedTurnWithTwoAccounts>>) {
+    const threadPath = mounted.router.state.location.pathname;
+    await mounted.router.navigate({ to: "/usage" });
+    await vi.waitFor(() => expect(findComposerProviderModelPicker()).toBeNull());
+    await mounted.router.navigate({ to: threadPath });
+  }
+
   it.each(["Retry last message", "Retry this message"])(
     "%s uses the account picked for the same model after a failure",
     async (retryLabel) => {
@@ -1533,15 +1541,182 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     },
   );
 
+  const takesStoppedPick = { retryAccount: true, retryAccountAfterStop: true };
+
+  /** The turn is running, or Stop ended it without an error. */
+  const turnOf = (id: ThreadId, state: "running" | "interrupted") => {
+    const turnId = TurnId.make("turn-stopped");
+    return {
+      id,
+      session: {
+        threadId: id,
+        status: state,
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        runtimeMode: "full-access" as const,
+        activeTurnId: state === "running" ? turnId : null,
+        lastError: null,
+        updatedAt: NOW_ISO,
+      },
+      latestTurn: {
+        turnId,
+        state,
+        requestedAt: isoAt(1),
+        startedAt: isoAt(1),
+        completedAt: state === "running" ? null : isoAt(2),
+        assistantMessageId: null,
+      },
+    };
+  };
+
+  const expectRetryOf = (threadId: ThreadId) =>
+    vi.waitFor(() => {
+      const messages = fixture.snapshot.threads.find(({ id }) => id === threadId)!.messages;
+      expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+        threadId,
+        retryAccount: {
+          ...alternate,
+          stoppedMessageId: messages.findLast(({ role }) => role === "user")!.id,
+        },
+      });
+    });
+
+  it("uses the account picked for the same model after Stop", async () => {
+    const threadId = ThreadId.make("retry-stopped");
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      turnOf(threadId, "interrupted"),
+      takesStoppedPick,
+    );
+    try {
+      await pickTeamAccount();
+
+      await page.getByRole("button", { name: "Retry this message" }).click();
+
+      await expectRetryOf(threadId);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  /** The server reports a change to the chat, the `step`th one in a test. */
+  const emitThreadEvent = (
+    step: number,
+    type: string,
+    payload: { threadId: ThreadId } & Record<string, unknown>,
+  ) =>
+    rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+      kind: "event",
+      event: {
+        sequence: fixture.snapshot.snapshotSequence + step,
+        eventId: EventId.make(`evt-turn-${step}`),
+        aggregateKind: "thread",
+        aggregateId: payload.threadId,
+        occurredAt: NOW_ISO,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type,
+        payload,
+      },
+    });
+  const emitSession = (
+    step: number,
+    session: NonNullable<TestFixture["snapshot"]["threads"][number]["session"]>,
+  ) => emitThreadEvent(step, "thread.session-set", { threadId: session.threadId, session });
+
+  /** The server takes the Stop at once. The turn ends later, with its session. */
+  const pressStop = async (threadId: ThreadId) => {
+    await page.getByRole("button", { name: "Stop generation" }).click();
+    await vi.waitFor(() =>
+      expect(wsRequests.some((request) => request.type === "thread.turn.interrupt")).toBe(true),
+    );
+    const { turnId } = turnOf(threadId, "running").latestTurn;
+    emitThreadEvent(1, "thread.turn-interrupt-requested", {
+      threadId,
+      turnId,
+      createdAt: NOW_ISO,
+    });
+  };
+
+  it("uses the account picked while Stop is still ending the turn", async () => {
+    const threadId = ThreadId.make("retry-stopping");
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      turnOf(threadId, "running"),
+      takesStoppedPick,
+    );
+    try {
+      await pressStop(threadId);
+      await visitUsage(mounted);
+      await pickTeamAccount();
+      emitSession(2, turnOf(threadId, "interrupted").session);
+
+      await page.getByRole("button", { name: "Retry this message" }).click();
+
+      await expectRetryOf(threadId);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps default retry routing for an account picked once the stopped message is sent again", async () => {
+    const threadId = ThreadId.make("retry-after-stop-again");
+    const running = turnOf(threadId, "running").session;
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      turnOf(threadId, "running"),
+      takesStoppedPick,
+    );
+    try {
+      await pressStop(threadId);
+      emitSession(2, turnOf(threadId, "interrupted").session);
+      await page.getByRole("button", { name: "Retry this message" }).click();
+      emitSession(3, { ...running, status: "starting", activeTurnId: null });
+      await expect
+        .element(page.getByRole("button", { name: "Retry this message" }))
+        .not.toBeInTheDocument();
+      await pickTeamAccount();
+      emitSession(4, { ...running, activeTurnId: TurnId.make("turn-again") });
+      emitSession(5, {
+        ...running,
+        status: "error",
+        activeTurnId: null,
+        lastError: "It failed again",
+        lastErrorAt: isoAt(3),
+      });
+
+      await page.getByRole("button", { name: "Retry this message" }).click();
+
+      await vi.waitFor(() => {
+        const retries = wsRequests.filter((request) => request.type === "thread.turn.retry");
+        expect(retries).toHaveLength(2);
+        expect(retries[1]).not.toHaveProperty("retryAccount");
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not send an account picked after Stop to a server that would refuse it", async () => {
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      turnOf(ThreadId.make("retry-stopped-old-server"), "interrupted"),
+    );
+    try {
+      await pickTeamAccount();
+      await page.getByRole("button", { name: "Retry this message" }).click();
+
+      await expect.element(page.getByText(/Update Threadlines .* to retry/)).toBeVisible();
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps a pick when visiting Usage and returning before Retry", async () => {
     const threadId = ThreadId.make("retry-after-usage");
     const mounted = await mountFailedTurnWithTwoAccounts({ id: threadId });
     try {
       await pickTeamAccount();
-      const threadPath = mounted.router.state.location.pathname;
-      await mounted.router.navigate({ to: "/usage" });
-      await vi.waitFor(() => expect(findComposerProviderModelPicker()).toBeNull());
-      await mounted.router.navigate({ to: threadPath });
+      await visitUsage(mounted);
       await page.getByRole("button", { name: "Retry last message" }).click();
 
       await vi.waitFor(() => {
@@ -1582,7 +1757,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   it("does not send a picked retry to an older server that could ignore the account", async () => {
     const mounted = await mountFailedTurnWithTwoAccounts(
       { id: ThreadId.make("retry-old-server") },
-      false,
+      {},
     );
     try {
       await pickTeamAccount();
@@ -1711,7 +1886,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   it("keeps default retry routing when the other account was already in the draft", async () => {
     useComposerDraftStore.getState().setModelSelection(THREAD_REF, alternate);
-    const mounted = await mountFailedTurnWithTwoAccounts({}, false);
+    const mounted = await mountFailedTurnWithTwoAccounts({}, {});
     try {
       await page.getByRole("button", { name: "Retry last message" }).click();
 

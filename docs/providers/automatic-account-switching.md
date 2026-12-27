@@ -28,12 +28,12 @@ weekly Fable allowance with room. It doesn't count paid usage credits as plan al
 If that move is refused before the agent starts, **Retry** makes the same check again, or
 returns to the account the thread was leaving.
 
-After your message fails in a single-agent chat without an active goal, you can pick the
-same model on another account that shares the chat's history and press **Retry**. Both
-Retry buttons use that account,
-keeping the original message, attachments and model options. If the account reaches its cap
-or the chat can't switch safely, the retry stops. A Claude message sent with Fast Mode can't
-change accounts this way, because Fast Mode spends usage credits.
+After your message fails or you stop it, you can pick the same model on another account that
+shares the chat's history and press **Retry**. This works in a single-agent chat with no
+active or usage-limited goal and no unfinished move to a backup. Any Retry button in the chat
+uses that account, keeping the original message, attachments and model options. If the
+account reaches its cap or the chat can't switch safely, the retry stops. A Claude message
+sent with Fast Mode can't change accounts this way, because Fast Mode spends usage credits.
 
 Retrying the same message again stays on that account and repeats the checks, until you pick
 another one. If you reload before pressing **Retry**, pick the account again. Ordinary sends

@@ -5204,6 +5204,16 @@ const ThreadCheckBackCancelCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+const retryAccountFields = { instanceId: ProviderInstanceId, model: TrimmedNonEmptyString };
+
+/** A same-model account picked for Retry, with the failure or stopped message it is for. */
+export const RetryAccountPick = Schema.Union([
+  Schema.Struct({ ...retryAccountFields, lastErrorAt: IsoDateTime }),
+  // Stop usually leaves no error to name.
+  Schema.Struct({ ...retryAccountFields, stoppedMessageId: MessageId }),
+]);
+export type RetryAccountPick = typeof RetryAccountPick.Type;
+
 /** Re-requests the thread's last user message after a failed or stopped turn. The
  *  server recovers the message from the thread's history, so the client
  *  never rebuilds text or attachments. */
@@ -5211,14 +5221,8 @@ const ThreadTurnRetryCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.retry"),
   commandId: CommandId,
   threadId: ThreadId,
-  /** A same-model account pick made for this failure. The server keeps the sent options. */
-  retryAccount: Schema.optionalKey(
-    Schema.Struct({
-      instanceId: ProviderInstanceId,
-      model: TrimmedNonEmptyString,
-      lastErrorAt: IsoDateTime,
-    }),
-  ),
+  /** The server keeps the sent options. */
+  retryAccount: Schema.optionalKey(RetryAccountPick),
   createdAt: IsoDateTime,
 });
 
