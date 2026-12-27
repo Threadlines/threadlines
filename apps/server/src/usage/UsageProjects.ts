@@ -230,39 +230,49 @@ export const makeUsageProjects = Effect.fnUntraced(function* (input: RecordedFol
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       );
-      const checked = new Set<string>();
+      const lookups = new Map<string, Effect.Success<ReturnType<typeof projectFolder>>>();
       yield* Effect.forEach(
         unsure,
         (folder) =>
           projectFolder(folder).pipe(
             Effect.map((found) => {
-              if (found === null) return;
-              // A repository inside a project's folder is part of that project. Only
-              // a worktree in there can belong to a repository somewhere else.
-              const around = known(folder)?.row;
-              if (around !== undefined) {
-                const root = keyOf(around.workspaceRoot);
-                const isInside = [root, aliases.get(root) ?? root].some((outer) =>
-                  isFilesystemPathWithin(keyOf(found.folder), outer),
-                );
-                if (isInside) return;
-              }
-              // A worktree made outside Threadlines leads back to a project here,
-              // or to the same app's folder in it when only that is a project.
-              const match = known(NodePath.join(found.folder, found.inside));
-              if (match !== undefined) return placeKnown(folder, match.row);
-              const key = keyOf(found.folder);
-              place(folder, key, () => ({
-                projectId: null,
-                // A drive or a share has no name but its path.
-                name: NodePath.basename(found.folder) || found.folder,
-                path: found.folder,
-              }));
-              if (found.checked) checked.add(key);
+              lookups.set(folder, found);
             }),
           ),
         { concurrency: LOOKUP_CONCURRENCY, discard: true },
       ).pipe(Effect.timeoutOption(LOOKUP_TIMEOUT));
+
+      const checked = new Set<string>();
+      // In the order they were asked for: the disk answers in another one each time.
+      for (const folder of unsure) {
+        const found = lookups.get(folder);
+        if (!found) continue;
+        // A repository inside a project's folder is part of that project. Only
+        // a worktree in there can belong to a repository somewhere else.
+        const around = known(folder)?.row;
+        if (around !== undefined) {
+          const root = keyOf(around.workspaceRoot);
+          const isInside = [root, aliases.get(root) ?? root].some((outer) =>
+            isFilesystemPathWithin(keyOf(found.folder), outer),
+          );
+          if (isInside) continue;
+        }
+        // A worktree made outside Threadlines leads back to a project here,
+        // or to the same app's folder in it when only that is a project.
+        const match = known(NodePath.join(found.folder, found.inside));
+        if (match !== undefined) {
+          placeKnown(folder, match.row);
+          continue;
+        }
+        const key = keyOf(found.folder);
+        place(folder, key, () => ({
+          projectId: null,
+          // A drive or a share has no name but its path.
+          name: NodePath.basename(found.folder) || found.folder,
+          path: found.folder,
+        }));
+        if (found.checked) checked.add(key);
+      }
 
       // The keys only match repositories across computers; the split stands without.
       const named = [...list];

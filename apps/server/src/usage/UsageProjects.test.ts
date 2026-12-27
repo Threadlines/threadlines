@@ -181,21 +181,30 @@ it.live("names the folders of no project, and leaves out what never is one", () 
       const { folder, home, repository, resolve } = yield* makeComputer;
       // A home folder kept in git doesn't make everything in it one project.
       repository();
+      const tool = repository("code", "tool");
+      const real = yield* FileSystem.FileSystem;
       const { list, names } = yield* resolve([
-        repository("code", "tool"),
+        tool,
         folder("code", "tool", "src"),
         folder("notes"),
         home,
         folder("temp", "probe"),
         NodePath.join(home, "code", "deleted"),
-      ]);
+      ]).pipe(
+        // The first folder is still listed first when the disk answers for it last.
+        Effect.provideService(FileSystem.FileSystem, {
+          ...real,
+          stat: (path) =>
+            path.startsWith(tool) ? Effect.delay(real.stat(path), "20 millis") : real.stat(path),
+        }),
+      );
 
       assert.deepEqual(names, ["tool", "tool", "notes", null, null, null]);
       assert.deepEqual(list, [
         {
           projectId: null,
           name: "tool",
-          path: NodePath.join(home, "code", "tool"),
+          path: tool,
           repositoryKey: "example.com/tool",
         },
         {
