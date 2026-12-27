@@ -13,7 +13,11 @@
  *
  * @module SelectiveRevert
  */
-import type { CheckpointEntry, WorktreePathState } from "./Services/CheckpointStore.ts";
+import type {
+  CheckpointEntry,
+  CheckpointRename,
+  WorktreePathState,
+} from "./Services/CheckpointStore.ts";
 
 /**
  * Normalizes a checkpoint file path for attribution comparisons across
@@ -70,12 +74,68 @@ export interface BuildSelectiveRevertPlanInput {
   /** Normalized paths attributed to the thread within the reverted turn range. */
   readonly attributedPaths: ReadonlySet<string>;
   /**
+   * Normalized old names of the files those turns renamed. They only count where
+   * the file is still gone: what goes by an old name now may be someone else's.
+   */
+  readonly renamedAwayPaths?: ReadonlySet<string>;
+  /**
    * Normalized paths that also changed outside the thread's turn windows
    * (between-turn edits by other sessions, the user, or external tools).
    */
   readonly contestedPaths: ReadonlySet<string>;
   /** Current worktree state for attributed candidate paths, keyed by entry path. */
   readonly worktreeStates: ReadonlyMap<string, WorktreePathState>;
+  /**
+   * New name to old name, for files the turns may have renamed. What is under a
+   * new name is only undone when the old one is back: until then it may be the
+   * only place the file still exists.
+   */
+  readonly renamedFrom?: ReadonlyMap<string, string>;
+}
+
+/** Whether the undone turns are known to have changed the entry's path. */
+export function isAttributedEntry(
+  input: Pick<BuildSelectiveRevertPlanInput, "attributedPaths" | "renamedAwayPaths">,
+  entry: CheckpointEntry,
+): boolean {
+  const normalizedPath = normalizeCheckpointFilePath(entry.path);
+  return (
+    input.attributedPaths.has(normalizedPath) ||
+    (entry.toOid === null && input.renamedAwayPaths?.has(normalizedPath) === true)
+  );
+}
+
+/**
+ * Tells the plan about files whose name only changed between upper and lower
+ * case. macOS and Windows find the one file under both names, so the old name
+ * would read as still there, and removing the new one would lose the file.
+ */
+function withCaseRenames(
+  input: BuildSelectiveRevertPlanInput,
+): Required<Pick<BuildSelectiveRevertPlanInput, "worktreeStates" | "renamedFrom">> {
+  const worktreeStates = new Map(input.worktreeStates);
+  const renamedFrom = new Map(input.renamedFrom);
+  const added = new Map(
+    input.entries
+      .filter((entry) => entry.fromOid === null)
+      .map((entry) => [normalizeCheckpointFilePath(entry.path), entry]),
+  );
+  for (const { path, toOid } of input.entries) {
+    const renamed = toOid === null ? added.get(normalizeCheckpointFilePath(path)) : undefined;
+    if (renamed === undefined) continue;
+    const oldName = input.worktreeStates.get(path);
+    const newName = input.worktreeStates.get(renamed.path);
+    if (oldName?.fileId === undefined || oldName.fileId !== newName?.fileId) continue;
+    const unchanged = newName.oid === renamed.toOid;
+    worktreeStates.set(path, { path, kind: unchanged ? "missing" : "other", oid: null });
+    // Restoring the old name writes over that one file. When it came from a third
+    // name (the turn removed Notes.md and renamed other.md to notes.md), both
+    // names have to wait for that one.
+    const origin = renamedFrom.get(renamed.path);
+    if (origin === undefined || origin === path) renamedFrom.set(renamed.path, path);
+    else renamedFrom.set(path, origin);
+  }
+  return { worktreeStates, renamedFrom };
 }
 
 export function buildSelectiveRevertPlan(
@@ -88,15 +148,16 @@ export function buildSelectiveRevertPlan(
   const contestedCandidatePaths: string[] = [];
   const conflicts: SelectiveRevertConflict[] = [];
   const unattributedPaths: string[] = [];
+  const { worktreeStates, renamedFrom } = withCaseRenames(input);
 
   for (const entry of input.entries) {
     const normalizedPath = normalizeCheckpointFilePath(entry.path);
-    if (!input.attributedPaths.has(normalizedPath)) {
+    if (!isAttributedEntry(input, entry)) {
       unattributedPaths.push(entry.path);
       continue;
     }
 
-    const worktreeState = input.worktreeStates.get(entry.path);
+    const worktreeState = worktreeStates.get(entry.path);
     if (entry.hasUnsupportedMode || worktreeState === undefined) {
       conflicts.push({ path: entry.path, reason: "unsupported" });
       continue;
@@ -146,12 +207,42 @@ export function buildSelectiveRevertPlan(
     }
   }
 
+  // Leave a new name alone when its old one doesn't come back. That name may be
+  // the old one of another file, so go on until nothing more has to stay.
+  const undoable = [
+    ...restorePaths,
+    ...deletePaths,
+    ...hunkCandidatePaths,
+    ...contestedCandidatePaths,
+  ];
+  const back = new Set(
+    [...restorePaths, ...noopPaths].filter(
+      (path) => !input.contestedPaths.has(normalizeCheckpointFilePath(path)),
+    ),
+  );
+  const reasons = new Map(conflicts.map(({ path, reason }) => [path, reason]));
+  const stays = new Set<string>();
+  let settled: boolean;
+  do {
+    settled = true;
+    for (const path of undoable) {
+      const oldName = renamedFrom.get(path);
+      if (oldName === undefined || back.has(oldName) || stays.has(path)) continue;
+      const reason = reasons.get(oldName) ?? "interleaved";
+      reasons.set(path, reason);
+      conflicts.push({ path, reason });
+      stays.add(path);
+      if (back.delete(path)) settled = false;
+    }
+  } while (!settled);
+  const canUndo = (path: string) => !stays.has(path);
+
   return {
-    restorePaths,
-    deletePaths,
+    restorePaths: restorePaths.filter(canUndo),
+    deletePaths: deletePaths.filter(canUndo),
     noopPaths,
-    hunkCandidatePaths,
-    contestedCandidatePaths,
+    hunkCandidatePaths: hunkCandidatePaths.filter(canUndo),
+    contestedCandidatePaths: contestedCandidatePaths.filter(canUndo),
     conflicts,
     unattributedPaths,
   };
@@ -182,4 +273,58 @@ export function attributedPathsForTurnRange(input: {
     }
   }
   return paths;
+}
+
+/**
+ * New name to old name, for the files the undone turns may have renamed. The
+ * turns' own records come first. `likely` is what git makes of the same range: it
+ * fills in for older turns, and for turns beside another thread, which list the
+ * files their agent reported.
+ */
+export function renamesInUndoneTurns(input: {
+  readonly entries: ReadonlyArray<Pick<CheckpointEntry, "path">>;
+  readonly contestedPaths: ReadonlySet<string>;
+  readonly undone: ReadonlyArray<{
+    readonly checkpointTurnCount: number;
+    readonly files: ReadonlyArray<{
+      readonly path: string;
+      readonly previousPath?: string | undefined;
+    }>;
+  }>;
+  readonly likely: ReadonlyArray<CheckpointRename>;
+}): ReadonlyMap<string, string> {
+  // Followed from turn to turn, so a file renamed twice leads to its first name,
+  // or to a later one that was also changed between the turns. No snapshot the
+  // undo restores from has that change, so such a name never counts as back.
+  const recorded = new Map<string, string>();
+  for (const { files } of input.undone.toSorted(
+    (left, right) => left.checkpointTurnCount - right.checkpointTurnCount,
+  )) {
+    const inThisTurn = files.flatMap(({ path, previousPath }) => {
+      if (previousPath === undefined) return [];
+      const oldKey = normalizeCheckpointFilePath(previousPath);
+      const earlier = input.contestedPaths.has(oldKey) ? undefined : recorded.get(oldKey);
+      return [[normalizeCheckpointFilePath(path), earlier ?? previousPath] as const];
+    });
+    // All at once: one rename of a turn can free the name another one takes.
+    for (const [newKey, firstName] of inThisTurn) recorded.set(newKey, firstName);
+  }
+
+  const changed = new Map(
+    input.entries.map(({ path }) => [normalizeCheckpointFilePath(path), path]),
+  );
+  for (const { path } of input.entries) changed.set(path, path);
+  const renamedFrom = new Map(input.likely.map((rename) => [rename.path, rename.previousPath]));
+  for (const { path } of input.entries) {
+    const firstName = recorded.get(normalizeCheckpointFilePath(path));
+    if (firstName === undefined) continue;
+    const firstKey = normalizeCheckpointFilePath(firstName);
+    // Neither: the undone turns made the file themselves, before renaming it.
+    const oldName =
+      changed.get(firstName) ??
+      changed.get(firstKey) ??
+      (input.contestedPaths.has(firstKey) ? firstName : undefined);
+    if (oldName !== undefined && oldName !== path) renamedFrom.set(path, oldName);
+  }
+  return renamedFrom;
 }

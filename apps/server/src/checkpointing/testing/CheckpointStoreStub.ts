@@ -25,6 +25,7 @@ export function makeCheckpointStoreStub(
     listHeadMovementPaths: () => Effect.succeed([]),
     diffCheckpointAgainstHead: () => Effect.succeed(null),
     diffCheckpointEntries: () => Effect.succeed([]),
+    listCheckpointRenames: () => Effect.succeed([]),
     hashWorktreePaths: () => Effect.succeed([]),
     restoreCheckpointPaths: () => Effect.void,
     restoreCheckpointFileEdits: () => Effect.succeed(false),

@@ -41,6 +41,12 @@ import {
   parseJjWorkspaceList,
   parseJjWorkspaceListPlain,
 } from "./jjParsers.ts";
+import {
+  checkpointRenameArgs,
+  lookAtWorktreePaths,
+  parseCheckpointRenames,
+  removeRevertedFile,
+} from "./revertedFiles.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -1172,6 +1178,29 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       },
     ),
 
+    listCheckpointRenames: Effect.fn("JjVcsDriver.checkpoints.listCheckpointRenames")(
+      function* (input) {
+        const operation = "JjVcsDriver.checkpoints.listCheckpointRenames";
+        const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
+        const result = yield* backingGitCommand(
+          operation,
+          layout,
+          checkpointRenameArgs(input.fromCommit, input.toCommit),
+          { maxOutputBytes: CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES },
+        );
+        if (result.stdoutTruncated) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git diff-tree",
+            cwd: input.cwd,
+            exitCode: 0,
+            detail: "Checkpoint rename listing exceeded the output limit.",
+          });
+        }
+        return parseCheckpointRenames(result.stdout);
+      },
+    ),
+
     hashWorktreePaths: Effect.fn("JjVcsDriver.checkpoints.hashWorktreePaths")(function* (input) {
       const operation = "JjVcsDriver.checkpoints.hashWorktreePaths";
       if (input.paths.length === 0) {
@@ -1180,21 +1209,8 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
       const toplevel = layout.realWorkspaceRoot;
 
-      const kinds = new Map<string, VcsDriver.VcsWorktreePathKind>();
-      const hashablePaths: string[] = [];
-      for (const relativePath of input.paths) {
-        const info = yield* fileSystem
-          .stat(path.join(toplevel, relativePath))
-          .pipe(Effect.catch(() => Effect.succeed(null)));
-        if (info === null) {
-          kinds.set(relativePath, "missing");
-        } else if (info.type === "File") {
-          kinds.set(relativePath, "file");
-          hashablePaths.push(relativePath);
-        } else {
-          kinds.set(relativePath, "other");
-        }
-      }
+      const found = yield* lookAtWorktreePaths(toplevel, input.paths);
+      const hashablePaths = input.paths.filter((_, index) => found[index]?.kind === "file");
 
       const oids = new Map<string, string>();
       for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
@@ -1226,11 +1242,11 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         });
       }
 
-      return input.paths.map((relativePath) => {
-        const kind = kinds.get(relativePath) ?? "missing";
-        const oid = kind === "file" ? (oids.get(relativePath) ?? null) : null;
-        return { path: relativePath, kind, oid };
-      });
+      return input.paths.map((relativePath, index) => ({
+        path: relativePath,
+        oid: oids.get(relativePath) ?? null,
+        ...(found[index] ?? { kind: "missing" as const }),
+      }));
     }),
 
     restoreCheckpointPaths: Effect.fn("JjVcsDriver.checkpoints.restoreCheckpointPaths")(
@@ -1303,6 +1319,12 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
           }
         }
 
+        const restoredPaths = new Map(
+          input.restorePaths.map((restored) => {
+            const restoredPath = NodePath.resolve(toplevel, restored);
+            return [restoredPath.toLowerCase(), restoredPath];
+          }),
+        );
         for (const relativePath of input.deletePaths) {
           if (isProtectedMetadataPath(relativePath)) {
             continue;
@@ -1317,7 +1339,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
               detail: `Refusing to delete a path outside the workspace: ${relativePath}`,
             });
           }
-          yield* fileSystem.remove(absolutePath, { force: true }).pipe(
+          yield* removeRevertedFile(fileSystem, absolutePath, restoredPaths).pipe(
             Effect.mapError(
               (error) =>
                 new VcsProcessExitError({

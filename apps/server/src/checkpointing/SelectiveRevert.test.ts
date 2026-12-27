@@ -4,6 +4,7 @@ import {
   attributedPathsForTurnRange,
   buildSelectiveRevertPlan,
   normalizeCheckpointFilePath,
+  renamesInUndoneTurns,
 } from "./SelectiveRevert.ts";
 import type { CheckpointEntry, WorktreePathState } from "./Services/CheckpointStore.ts";
 
@@ -169,6 +170,187 @@ describe("buildSelectiveRevertPlan", () => {
     ]);
   });
 
+  it("only takes a renamed file's new name away once its old name is back", () => {
+    const planFor = (oldName: string | null, attributed = ["old.ts", "new.ts"]) =>
+      buildSelectiveRevertPlan({
+        entries: [
+          entry({ path: "old.ts", toOid: null }),
+          entry({ path: "new.ts", fromOid: null, toOid: "renamed-oid" }),
+        ],
+        attributedPaths: new Set(attributed),
+        contestedPaths: new Set(),
+        worktreeStates: new Map([fileState("old.ts", oldName), fileState("new.ts", "renamed-oid")]),
+        renamedFrom: new Map([["new.ts", "old.ts"]]),
+      });
+
+    expect(planFor(null)).toMatchObject({ restorePaths: ["old.ts"], deletePaths: ["new.ts"] });
+    // Someone has already put the old file back.
+    expect(planFor("target-oid")).toMatchObject({ noopPaths: ["old.ts"], deletePaths: ["new.ts"] });
+    // Another file goes by the old name now.
+    expect(planFor("foreign-oid")).toMatchObject({
+      restorePaths: [],
+      deletePaths: [],
+      conflicts: [
+        { path: "old.ts", reason: "changed-after-thread" },
+        { path: "new.ts", reason: "changed-after-thread" },
+      ],
+    });
+    // Nothing shows that this thread is the one that moved it.
+    expect(planFor(null, ["new.ts"])).toMatchObject({
+      deletePaths: [],
+      conflicts: [{ path: "new.ts", reason: "interleaved" }],
+      unattributedPaths: ["old.ts"],
+    });
+  });
+
+  it("does not touch what someone else has put under a renamed file's old name", () => {
+    // Made while a later turn ran, so it is in the thread's last snapshot too.
+    const plan = buildSelectiveRevertPlan({
+      entries: [
+        entry({ path: "old.ts", toOid: "foreign-oid" }),
+        entry({ path: "Old.ts", fromOid: null, toOid: "foreign-oid" }),
+        entry({ path: "new.ts", fromOid: null, toOid: "renamed-oid" }),
+      ],
+      attributedPaths: new Set(["new.ts"]),
+      renamedAwayPaths: new Set(["old.ts"]),
+      contestedPaths: new Set(),
+      worktreeStates: new Map([
+        fileState("old.ts", "foreign-oid"),
+        fileState("Old.ts", "foreign-oid"),
+        fileState("new.ts", "renamed-oid"),
+      ]),
+      renamedFrom: new Map([["new.ts", "old.ts"]]),
+    });
+
+    expect(plan).toMatchObject({
+      restorePaths: [],
+      deletePaths: [],
+      conflicts: [{ path: "new.ts", reason: "interleaved" }],
+      unattributedPaths: ["old.ts", "Old.ts"],
+    });
+  });
+
+  it("leaves every file of a chain of renames alone when the first name is taken", () => {
+    // b.ts became c.ts, then a.ts became b.ts, and someone made another a.ts.
+    const plan = buildSelectiveRevertPlan({
+      entries: [
+        entry({ path: "a.ts", fromOid: "a-oid", toOid: null }),
+        entry({ path: "b.ts", fromOid: "b-oid", toOid: "a-oid" }),
+        entry({ path: "c.ts", fromOid: null, toOid: "b-oid" }),
+      ],
+      attributedPaths: new Set(["a.ts", "b.ts", "c.ts"]),
+      contestedPaths: new Set(),
+      worktreeStates: new Map([
+        fileState("a.ts", "foreign-oid"),
+        fileState("b.ts", "a-oid"),
+        fileState("c.ts", "b-oid"),
+      ]),
+      renamedFrom: new Map([
+        ["c.ts", "b.ts"],
+        ["b.ts", "a.ts"],
+      ]),
+    });
+
+    expect(plan).toMatchObject({ restorePaths: [], deletePaths: [] });
+    expect(plan.conflicts.map((conflict) => conflict.path)).toEqual(["a.ts", "b.ts", "c.ts"]);
+  });
+
+  it("keeps the new name when only the old one's earlier text is back", () => {
+    // The user edited old.ts between the turns, so new.ts has text that no snapshot restores.
+    const plan = buildSelectiveRevertPlan({
+      entries: [
+        entry({ path: "old.ts", toOid: null }),
+        entry({ path: "new.ts", fromOid: null, toOid: "renamed-oid" }),
+      ],
+      attributedPaths: new Set(["old.ts", "new.ts"]),
+      contestedPaths: new Set(["old.ts"]),
+      worktreeStates: new Map([
+        fileState("old.ts", "target-oid"),
+        fileState("new.ts", "renamed-oid"),
+      ]),
+      renamedFrom: new Map([["new.ts", "old.ts"]]),
+    });
+
+    expect(plan).toMatchObject({
+      noopPaths: ["old.ts"],
+      deletePaths: [],
+      conflicts: [{ path: "new.ts", reason: "interleaved" }],
+    });
+  });
+
+  it("never loses a file whose name only changed case", () => {
+    // The turn renamed Notes.md to notes.md and edited it.
+    const planFor = (
+      current: string,
+      { contested = [] as string[], oldNameFinds = "file-1", renamedFrom = new Map() } = {},
+    ) =>
+      buildSelectiveRevertPlan({
+        entries: [
+          entry({ path: "Notes.md", toOid: null }),
+          entry({ path: "notes.md", fromOid: null }),
+        ],
+        attributedPaths: new Set(["notes.md"]),
+        contestedPaths: new Set(contested),
+        worktreeStates: new Map<string, WorktreePathState>([
+          ["Notes.md", { path: "Notes.md", kind: "file", oid: current, fileId: oldNameFinds }],
+          ["notes.md", { path: "notes.md", kind: "file", oid: current, fileId: "file-1" }],
+        ]),
+        renamedFrom,
+      });
+
+    expect(planFor("expected-oid")).toMatchObject({
+      restorePaths: ["Notes.md"],
+      deletePaths: ["notes.md"],
+      conflicts: [],
+    });
+    for (const plan of [
+      planFor("edited-since-oid"),
+      // Back to its earlier text, but still under the new name.
+      planFor("target-oid"),
+      planFor("expected-oid", { contested: ["notes.md"] }),
+      // On Linux, a copy that someone made under the old name is a file of its own.
+      planFor("expected-oid", {
+        oldNameFinds: "file-2",
+        renamedFrom: new Map([["notes.md", "Notes.md"]]),
+      }),
+    ]) {
+      expect(plan).toMatchObject({
+        restorePaths: [],
+        deletePaths: [],
+        hunkCandidatePaths: [],
+        contestedCandidatePaths: [],
+      });
+      expect(plan.conflicts.map((conflict) => conflict.path)).toEqual(["Notes.md", "notes.md"]);
+    }
+  });
+
+  it("keeps a renamed file whose new name differs only in case from a removed one", () => {
+    // The turn removed Notes.md and renamed other.md to notes.md: one name to macOS and Windows.
+    const planFor = (otherOid: string | null) =>
+      buildSelectiveRevertPlan({
+        entries: [
+          entry({ path: "Notes.md", toOid: null }),
+          entry({ path: "notes.md", fromOid: null, toOid: "other-oid" }),
+          entry({ path: "other.md", fromOid: "other-oid", toOid: null }),
+        ],
+        attributedPaths: new Set(["notes.md", "other.md"]),
+        contestedPaths: new Set(),
+        worktreeStates: new Map<string, WorktreePathState>([
+          ["Notes.md", { path: "Notes.md", kind: "file", oid: "other-oid", fileId: "file-1" }],
+          ["notes.md", { path: "notes.md", kind: "file", oid: "other-oid", fileId: "file-1" }],
+          fileState("other.md", otherOid),
+        ]),
+        renamedFrom: new Map([["notes.md", "other.md"]]),
+      });
+
+    expect(planFor("foreign-oid")).toMatchObject({ restorePaths: [], deletePaths: [] });
+    expect(planFor(null)).toMatchObject({
+      restorePaths: ["Notes.md", "other.md"],
+      deletePaths: ["notes.md"],
+      conflicts: [],
+    });
+  });
+
   it("matches attribution across path separator and case differences", () => {
     const plan = buildSelectiveRevertPlan({
       entries: [entry({ path: "src/App.ts" })],
@@ -195,5 +377,55 @@ describe("attributedPathsForTurnRange", () => {
     });
 
     expect(attributed).toEqual(new Set(["src/mixed.ts", "third.ts"]));
+  });
+});
+
+describe("renamesInUndoneTurns", () => {
+  const oldNames = (
+    paths: ReadonlyArray<string>,
+    turns: ReadonlyArray<Record<string, string>>,
+    { contested = [] as string[], likely = {} as Record<string, string> } = {},
+  ) =>
+    Object.fromEntries(
+      renamesInUndoneTurns({
+        entries: paths.map((path) => ({ path })),
+        contestedPaths: new Set(contested),
+        undone: turns.map((renames, index) => ({
+          checkpointTurnCount: index + 1,
+          files: Object.entries(renames).map(([path, previousPath]) => ({ path, previousPath })),
+        })),
+        likely: Object.entries(likely).map(([path, previousPath]) => ({ path, previousPath })),
+      }),
+    );
+
+  it("follows a file through the turns to the name it had before them", () => {
+    const turns = [{ "b.ts": "a.ts" }, { "c.ts": "b.ts" }];
+    expect(oldNames(["a.ts", "c.ts"], turns)).toEqual({ "c.ts": "a.ts" });
+    // What was changed under the middle name is in no snapshot the undo restores.
+    expect(oldNames(["a.ts", "c.ts"], turns, { contested: ["b.ts"] })).toEqual({ "c.ts": "b.ts" });
+    // The turns made this file themselves, so it had no name before them.
+    expect(oldNames(["c.ts"], [{ "c.ts": "b.ts" }])).toEqual({});
+  });
+
+  it("does not mix up renames of one turn when one takes the name another frees", () => {
+    // Told apart only by case, which attribution ignores.
+    expect(
+      oldNames(["A.ts", "B.ts", "a.ts", "z.ts"], [{ "a.ts": "B.ts", "z.ts": "A.ts" }]),
+      // On most Macs and PCs A.ts and a.ts are one place, so A.ts waits for B.ts too.
+    ).toEqual({ "A.ts": "B.ts", "a.ts": "B.ts", "z.ts": "A.ts" });
+  });
+
+  it("finds an old name that was recorded with other separators or case", () => {
+    expect(oldNames(["Old/Name.ts", "new.ts"], [{ "new.ts": "old\\name.ts" }])).toEqual({
+      "new.ts": "Old/Name.ts",
+    });
+  });
+
+  it("goes by what git finds only where the turns recorded nothing", () => {
+    expect(
+      oldNames(["a.ts", "b.ts", "c.ts", "d.ts"], [{ "c.ts": "a.ts" }], {
+        likely: { "c.ts": "b.ts", "d.ts": "b.ts" },
+      }),
+    ).toEqual({ "c.ts": "a.ts", "d.ts": "b.ts" });
   });
 });

@@ -89,6 +89,12 @@ import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { GIT_NOT_SET_UP_ON_MAC, GIT_SETUP_OPENED_ON_MAC } from "./gitLaunch.ts";
 import * as GitVcsDriverCore from "./GitVcsDriverCore.ts";
 import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
+import {
+  checkpointRenameArgs,
+  lookAtWorktreePaths,
+  parseCheckpointRenames,
+  removeRevertedFile,
+} from "./revertedFiles.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
@@ -2589,6 +2595,28 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       },
     ),
 
+    listCheckpointRenames: Effect.fn("GitVcsDriver.checkpoints.listCheckpointRenames")(
+      function* (input) {
+        const operation = "GitVcsDriver.checkpoints.listCheckpointRenames";
+        const result = yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: checkpointRenameArgs(input.fromCommit, input.toCommit),
+          maxOutputBytes: CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES,
+        });
+        if (result.stdoutTruncated) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git diff-tree",
+            cwd: input.cwd,
+            exitCode: 0,
+            detail: "Checkpoint rename listing exceeded the output limit.",
+          });
+        }
+        return parseCheckpointRenames(result.stdout);
+      },
+    ),
+
     hashWorktreePaths: Effect.fn("GitVcsDriver.checkpoints.hashWorktreePaths")(function* (input) {
       const operation = "GitVcsDriver.checkpoints.hashWorktreePaths";
       if (input.paths.length === 0) {
@@ -2596,21 +2624,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }
       const toplevel = yield* resolveWorktreeToplevel(input.cwd);
 
-      const kinds = new Map<string, VcsDriver.VcsWorktreePathKind>();
-      const hashablePaths: string[] = [];
-      for (const relativePath of input.paths) {
-        const info = yield* fileSystem
-          .stat(path.join(toplevel, relativePath))
-          .pipe(Effect.catch(() => Effect.succeed(null)));
-        if (info === null) {
-          kinds.set(relativePath, "missing");
-        } else if (info.type === "File") {
-          kinds.set(relativePath, "file");
-          hashablePaths.push(relativePath);
-        } else {
-          kinds.set(relativePath, "other");
-        }
-      }
+      const found = yield* lookAtWorktreePaths(toplevel, input.paths);
+      const hashablePaths = input.paths.filter((_, index) => found[index]?.kind === "file");
 
       const oids = new Map<string, string>();
       for (const chunk of chunkPathsByByteBudget(hashablePaths, GIT_PATH_ARGS_MAX_BYTES)) {
@@ -2639,11 +2654,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         });
       }
 
-      return input.paths.map((relativePath) => {
-        const kind = kinds.get(relativePath) ?? "missing";
-        const oid = kind === "file" ? (oids.get(relativePath) ?? null) : null;
-        return { path: relativePath, kind, oid };
-      });
+      return input.paths.map((relativePath, index) => ({
+        path: relativePath,
+        oid: oids.get(relativePath) ?? null,
+        ...(found[index] ?? { kind: "missing" as const }),
+      }));
     }),
 
     restoreCheckpointPaths: Effect.fn("GitVcsDriver.checkpoints.restoreCheckpointPaths")(
@@ -2670,6 +2685,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           });
         }
 
+        const restoredPaths = new Map(
+          input.restorePaths.map((restored) => {
+            const restoredPath = nodePath.resolve(toplevel, restored);
+            return [restoredPath.toLowerCase(), restoredPath];
+          }),
+        );
         for (const relativePath of input.deletePaths) {
           const absolutePath = nodePath.resolve(toplevel, relativePath);
           if (!isInsideToplevel(toplevel, absolutePath)) {
@@ -2681,7 +2702,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               detail: `Refusing to delete a path outside the worktree: ${relativePath}`,
             });
           }
-          yield* fileSystem.remove(absolutePath, { force: true }).pipe(
+          yield* removeRevertedFile(fileSystem, absolutePath, restoredPaths).pipe(
             Effect.mapError(
               (error) =>
                 new VcsProcessExitError({

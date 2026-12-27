@@ -106,6 +106,11 @@ export interface CheckpointEntry {
   readonly hasUnsupportedMode: boolean;
 }
 
+export interface CheckpointRename {
+  readonly path: string;
+  readonly previousPath: string;
+}
+
 export interface HashWorktreePathsInput {
   readonly cwd: string;
   /** Repository-root-relative paths. */
@@ -119,6 +124,8 @@ export interface WorktreePathState {
   readonly kind: WorktreePathKind;
   /** Blob oid of the current worktree content; null unless kind is "file". */
   readonly oid: string | null;
+  /** Which file is there, when kind is "file": the same for two names of one file. */
+  readonly fileId?: string;
 }
 
 export interface RestoreCheckpointPathsInput {
@@ -285,6 +292,14 @@ export interface CheckpointStoreShape {
   readonly diffCheckpointEntries: (
     input: DiffCheckpointEntriesInput,
   ) => Effect.Effect<ReadonlyArray<CheckpointEntry>, CheckpointStoreError>;
+
+  /**
+   * List the files git takes for renamed between two checkpoint commits. It goes
+   * by their content, so a pair is a likely rename and not a certain one.
+   */
+  readonly listCheckpointRenames: (
+    input: DiffCheckpointEntriesInput,
+  ) => Effect.Effect<ReadonlyArray<CheckpointRename>, CheckpointStoreError>;
 
   /**
    * Report the current worktree state (kind and blob oid) for the given paths.
