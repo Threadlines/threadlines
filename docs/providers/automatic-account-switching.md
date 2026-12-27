@@ -25,13 +25,19 @@ when eligible rather than blocking your send.
 For Claude Fable, a model listing alone doesn't show whether a subscription covers it.
 Before switching to another account or a backup for Fable, Threadlines looks for a fresh
 weekly Fable allowance with room. It doesn't count paid usage credits as plan allowance.
+If that move is refused before the agent starts, **Retry** makes the same check again, or
+returns to the account the thread was leaving.
 
 After your message fails in a single-agent chat without an active goal, you can pick the
 same model on another account that shares the chat's history and press **Retry**. Both
-Retry buttons use that account for this attempt,
+Retry buttons use that account,
 keeping the original message, attachments and model options. If the account reaches its cap
-or the chat can't switch safely, the retry stops. If another attempt fails or you reload
-before retrying, pick the account again. Ordinary sends still use the weekly reset order.
+or the chat can't switch safely, the retry stops. A Claude message sent with Fast Mode can't
+change accounts this way, because Fast Mode spends usage credits.
+
+Retrying the same message again stays on that account and repeats the checks, until you pick
+another one. If you reload before pressing **Retry**, pick the account again. Ordinary sends
+still use the weekly reset order.
 
 ## Reserve part of an allowance
 

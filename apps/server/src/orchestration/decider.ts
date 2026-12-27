@@ -111,6 +111,8 @@ import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import {
   checkGoalStart,
   isRoomAccountSwitch,
+  keepsPickedAccount,
+  type LastAttempt,
   nextUsageAccount,
   pickBehindBackup,
   preparingHandoff,
@@ -121,6 +123,7 @@ import {
   routeUsageSend,
   standingHandoff,
   turnBeforeBackup,
+  unfinishedMoveFrom,
   type UnsentHandoff,
   unsentHandoff,
   waitingPick,
@@ -2108,6 +2111,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   drained,
   retrySourceProposedPlan,
+  lastAttempt,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -2122,6 +2126,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
    * the message being retried or resent.
    */
   readonly retrySourceProposedPlan?: SourceProposedPlanReference | undefined;
+  /** Internal: how the message being retried or resent was last sent, from the event log. */
+  readonly lastAttempt?: LastAttempt | undefined;
 }): Effect.fn.Return<DecideOrchestrationCommandResult, OrchestrationCommandInvariantError> {
   // Route here so the first message of a draft and an attached child's
   // first request go through the same gate as a later composer send.
@@ -5778,12 +5784,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         unsent !== undefined &&
         (unsent.message.id === lastUserMessage.id || isAgentOrigin(lastUserMessage)) &&
         sentAgentModel(targetThread, null).instanceId === unsent.backup.instanceId;
+      const pick = command.type === "thread.turn.retry" ? command.retryAccount : undefined;
       const retryRoute =
-        command.type === "thread.turn.retry" && command.retryAccount
+        pick || (retryParticipantId === null && keepsPickedAccount(targetThread, lastAttempt))
           ? yield* routePickedRetry(
               targetThread,
-              command.retryAccount,
+              command.type,
               lastUserMessage,
+              pick,
               retrySourceProposedPlan,
             )
           : retriesMove
@@ -5795,6 +5803,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   command.type,
                   undefined,
                   retrySourceProposedPlan,
+                  // The provider already had a message it asks to send again.
+                  command.type === "thread.turn.retry"
+                    ? unfinishedMoveFrom(targetThread, lastAttempt)
+                    : undefined,
                 )
               : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user
@@ -5901,7 +5913,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           childEventBase(command, command.createdAt),
           command.createdAt,
         ),
-        ...(retryRoute?.binding?.accountPick === "retry"
+        // The message box follows the account the user picked, or the one the chat goes back to.
+        ...(retryRoute?.binding?.accountPick === "retry" ||
+        retryRoute?.binding?.accountPick === "return"
           ? [
               {
                 ...childEventBase(command, command.createdAt)(command.threadId),

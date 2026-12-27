@@ -36,6 +36,7 @@ import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
 import { turnMessageOrigin } from "./turnOrigin.ts";
 import {
+  type LastAttempt,
   unusedBackup,
   UsageRouting,
   type UsageRoutingSnapshot,
@@ -763,9 +764,10 @@ const decideWithUsage = (
   readModel: OrchestrationReadModel,
   command: OrchestrationCommand,
   snapshot: UsageRoutingState,
+  lastAttempt?: LastAttempt,
 ) =>
   Effect.runPromise(
-    decideOrchestrationCommand({ command, readModel }).pipe(
+    decideOrchestrationCommand({ command, readModel, lastAttempt }).pipe(
       Effect.provideService(UsageRouting, Effect.succeed(snapshot)),
     ),
   );
@@ -775,8 +777,9 @@ describe("decider continue at reset", () => {
     readModel: OrchestrationReadModel,
     command: OrchestrationCommand,
     snapshot: UsageRoutingState = null,
+    lastAttempt?: LastAttempt,
   ) => {
-    const decided = await decideWithUsage(readModel, command, snapshot);
+    const decided = await decideWithUsage(readModel, command, snapshot, lastAttempt);
     const events = Array.isArray(decided) ? decided : [decided];
     let projected = readModel;
     for (const event of events) {
@@ -940,6 +943,13 @@ describe("decider continue at reset", () => {
       ).rejects.toThrow("bill per use");
     });
 
+    it("refuses to take Claude Fast Mode to the picked account", async () => {
+      const options = [{ id: "fastMode", value: true }];
+      const fast = { ...thread, modelSelection: { ...thread.modelSelection, options } };
+
+      await expect(run(makeReadModel(fast), retry, routing())).rejects.toThrow("Fast Mode");
+    });
+
     it("refreshes stale usage before retrying a capped login", async () => {
       const asked: string[] = [];
       const snapshot = {
@@ -977,6 +987,87 @@ describe("decider continue at reset", () => {
       const result = run(makeReadModel({ ...thread, session }), retry, snapshot);
 
       await expect(result).rejects.toThrow("retry on that account");
+    });
+  });
+
+  describe("retry of an automatic Fable move that never got a turn", () => {
+    const original = makeThread().modelSelection;
+    const moved = { ...original, instanceId: alternate };
+    const before = (bound: ProviderInstanceId) =>
+      makeReadModel(
+        makeThread({
+          modelSelection: moved,
+          sentModels: { primary: moved },
+          session: { ...failedSession, providerInstanceId: bound },
+        }),
+      );
+    const last: LastAttempt = {
+      instanceId: alternate,
+      sourceInstanceId: primary,
+      accountPick: null,
+      ran: false,
+    };
+    /** The alternate resets first, with or without its weekly Fable reading. */
+    const fable = (week: boolean, primaryUsed = 40): UsageRoutingSnapshot => {
+      const snapshot = routing(20);
+      return {
+        ...snapshot,
+        // Without a cap of its own, a missing reading only rules out an automatic move.
+        accounts: [{ instanceId: primary }, { instanceId: alternate }],
+        providers: snapshot.providers.map((provider) => {
+          const [limit] = provider.accountUsage!.limits;
+          const { scoped, secondary, ...rest } = limit!;
+          const used = provider.instanceId === primary ? primaryUsed : secondary!.usedPercent!;
+          const weekly = { ...secondary!, usedPercent: used, remainingPercent: 100 - used };
+          return {
+            ...provider,
+            accountUsage: {
+              ...provider.accountUsage!,
+              limits: [{ ...rest, secondary: weekly, ...(week ? { scoped: scoped! } : {}) }],
+            },
+          };
+        }),
+      };
+    };
+    const startOf = (events: Awaited<ReturnType<typeof run>>["events"]) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+
+    it.each([primary, alternate])("stays a move while the session is on %s", async (bound) => {
+      const { events } = await run(before(bound), retryCommand, fable(true), last);
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        modelSelection: moved,
+        requireSharedHistory: true,
+        usageBinding: { sourceInstanceId: primary },
+      });
+      expect(start).not.toHaveProperty("usageBinding.accountPick");
+    });
+
+    it.each([primary, alternate])(
+      "goes back without proof of its own while the session is on %s",
+      async (bound) => {
+        const { events, readModel } = await run(before(bound), retryCommand, fable(false), last);
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: original,
+          usageBinding: { sourceInstanceId: bound, accountPick: "return" },
+        });
+        expect(readModel.threads[0]?.modelSelection).toEqual(original);
+      },
+    );
+
+    it("refuses when the original account is out and the move has no proof", async () => {
+      await expect(run(before(alternate), retryCommand, fable(false, 100), last)).rejects.toThrow(
+        "weekly Fable allowance",
+      );
+    });
+
+    it("keeps the account once a turn ran on it", async () => {
+      const ran = { ...last, ran: true };
+      const { events } = await run(before(alternate), retryCommand, fable(false), ran);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: moved });
     });
   });
 

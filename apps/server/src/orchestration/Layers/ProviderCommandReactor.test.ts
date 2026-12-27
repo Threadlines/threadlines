@@ -4360,8 +4360,8 @@ describe("ProviderCommandReactor", () => {
       expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
     });
 
-    it("retries the same pick after its failed start leaves the original session", async () => {
-      const { harness, retryPicked } = await failedTypedTurn();
+    /** The picked account's session never starts, so the chat stays on the original one. */
+    const failNextStart = (harness: Awaited<ReturnType<typeof createHarness>>) =>
       harness.startSession.mockImplementationOnce(() =>
         Effect.fail(
           new ProviderAdapterRequestError({
@@ -4371,6 +4371,139 @@ describe("ProviderCommandReactor", () => {
           }),
         ),
       );
+    const repeat = async (
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      type: "thread.turn.retry" | "thread.turn.resend",
+    ) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type,
+          commandId: CommandId.make("repeat-attempt"),
+          threadId: ThreadId.make("thread-1"),
+          messageId: asMessageId("user-message-retry this message"),
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+    };
+
+    it.each([
+      { scenario: "the original resets sooner", pool: accounts },
+      { scenario: "automatic switching is off", pool: [] },
+    ])("keeps the pick for a plain Retry when $scenario", async ({ pool }) => {
+      const { harness, retryPicked } = await failedTypedTurn(pool);
+      failNextStart(harness);
+      await retryPicked();
+      expect((await projectedSession(harness))?.providerInstanceId).toBe(primary);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.startSession.mock.calls[2]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("checks a picked account's history again on a plain Retry with switching off", async () => {
+      const { harness, providers, retryPicked } = await failedTypedTurn([]);
+      failNextStart(harness);
+      await retryPicked();
+      providers[1] = {
+        ...reading(alternate.instanceId),
+        continuation: { groupKey: "codex:home:/different" },
+      };
+
+      await expect(repeat(harness, "thread.turn.retry")).rejects.toThrow("retry on that account");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("resends a picked message on the picked account after its sign-in is renewed", async () => {
+      const { harness, retryPicked } = await failedTypedTurn();
+      nextStart(harness, { resumed: true });
+      await retryPicked();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      const session = await projectedSession(harness);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("sign-in-renewed"),
+          threadId: ThreadId.make("thread-1"),
+          session: { ...session!, status: "stopped", activeTurnId: null },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+
+      await repeat(harness, "thread.turn.resend");
+
+      expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
+    it("asks for Fable proof again when a refused move is retried", async () => {
+      const fable = createModelSelection(primary, "claude-fable-5");
+      const claude = (instanceId: ProviderInstanceId, hours: number, week = true) => {
+        const login = reading(instanceId, 25, hours);
+        const { secondary } = login.accountUsage!.limits[0]!;
+        return {
+          ...login,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          accountUsage: {
+            ...login.accountUsage!,
+            source: "claude-oauth-usage" as const,
+            primaryLimitId: "claude",
+            limits: [
+              {
+                limitId: "claude",
+                secondary: secondary!,
+                ...(week ? { scoped: [{ ...secondary!, scopeLabel: "Fable" }] } : {}),
+              },
+            ],
+          },
+          models: [
+            { slug: fable.model, name: "Claude Fable 5", isCustom: false, capabilities: null },
+          ],
+        } satisfies ServerProvider;
+      };
+      const providers = [claude(primary, 40), claude(alternate.instanceId, 13)];
+      const harness = await enrolled(providers);
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              providers[1] = claude(alternate.instanceId, 13, false);
+            }),
+          ),
+        ),
+      );
+      await startTurn(harness, "retry this message", { composer: "typed", modelSelection: fable });
+      await waitFor(async () =>
+        Boolean((await projectedSession(harness))?.lastError?.includes("Check Usage")),
+      );
+      await harness.drain();
+      expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ modelSelection: fable });
+      const thread = (await harness.readModel()).threads.find(({ id }) => id === "thread-1");
+      expect(thread?.modelSelection.instanceId).toBe(primary);
+    });
+
+    it("retries the same pick after its failed start leaves the original session", async () => {
+      const { harness, retryPicked } = await failedTypedTurn();
+      failNextStart(harness);
       await retryPicked();
       expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
         providerInstanceId: alternate.instanceId,

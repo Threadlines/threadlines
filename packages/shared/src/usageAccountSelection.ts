@@ -514,17 +514,21 @@ export function usageStillSpent(
   return !resetSince && fresh(usage.checkedAt, nowMs) && usageSpent(provider, model, nowMs);
 }
 
+/** Claude Fast Mode spends additional usage credits instead of the plan's allowance. */
+export function usesPaidFastMode(provider: ServerProvider, selection: ModelSelection): boolean {
+  return (
+    provider.driver === "claudeAgent" &&
+    selection.options?.some(({ id, value }) => id === "fastMode" && value === true) === true
+  );
+}
+
 /** A pick another account can take over unchanged: an advertised model on the plan's allowance. */
 function canChangeAccount(source: ServerProvider, selection: ModelSelection): boolean {
   return (
     source.auth.modelProvider === undefined &&
     source.auth.modelProviderUnknown !== true &&
     advertised(source, listedModel(source, selection.model)) &&
-    // Claude Fast Mode spends additional usage credits.
-    !(
-      source.driver === "claudeAgent" &&
-      selection.options?.some(({ id, value }) => id === "fastMode" && value === true)
-    )
+    !usesPaidFastMode(source, selection)
   );
 }
 
