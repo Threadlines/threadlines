@@ -110,6 +110,7 @@ import {
 } from "../orchestration/Services/RemoteRequestTurnEnds.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { VerificationReactor } from "../orchestration/Services/VerificationReactor.ts";
+import { readThreadState } from "../orchestration/threadState.ts";
 import { ProjectionThreadRepository } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
@@ -559,6 +560,13 @@ const make = Effect.gen(function* () {
 
   const readThread = (threadId: ThreadId) =>
     readThreadOrFail(threadId).pipe(Effect.orElseSucceed(() => undefined));
+
+  /** The thread without its history: the events below come from every thread here, linked or not. */
+  const readThreadWithoutHistory = (threadId: ThreadId) =>
+    readThreadState(snapshots, threadId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
 
   const readRequest = (deviceId: string, requestId: ChildRequestId) =>
     ledger
@@ -1937,7 +1945,7 @@ const make = Effect.gen(function* () {
   // Turns ending, sessions changing
   // ---------------------------------------------------------------------------
 
-  const openRowsForThread = (thread: OrchestrationThread) =>
+  const openRowsForThread = (thread: Pick<OrchestrationThread, "id">) =>
     ledger.listByThread(thread.id).pipe(
       Effect.map((rows) => rows.filter((row) => !isTerminalLinkRequest(row))),
       Effect.orElseSucceed(() => []),
@@ -2058,7 +2066,7 @@ const make = Effect.gen(function* () {
 
   const settleStopped = (threadId: ThreadId) =>
     Effect.gen(function* () {
-      const thread = yield* readThread(threadId);
+      const thread = yield* readThreadWithoutHistory(threadId);
       const status = thread?.session?.status;
       if (thread === undefined || (status !== "stopped" && status !== "error")) return;
       for (const row of yield* openRowsForThread(thread)) {
@@ -2081,7 +2089,7 @@ const make = Effect.gen(function* () {
 
   const onSession = (threadId: ThreadId) =>
     Effect.gen(function* () {
-      const thread = yield* readThread(threadId);
+      const thread = yield* readThreadWithoutHistory(threadId);
       if (thread === undefined || (thread.remoteOrigin ?? null) === null) return;
       yield* publishThreadStatus(thread.id);
       for (const row of yield* openRowsForThread(thread)) {
@@ -2185,7 +2193,7 @@ const make = Effect.gen(function* () {
         case "thread.turn-start-requested": {
           const origin = event.payload.fromThread;
           if (origin?.kind !== "request" || origin.environmentId === undefined) {
-            const thread = yield* readThread(event.payload.threadId);
+            const thread = yield* readThreadWithoutHistory(event.payload.threadId);
             if (thread !== undefined && (thread.remoteOrigin ?? null) !== null) {
               const retryRun = verificationRunForRetryMessage(
                 thread.verification,
@@ -2213,7 +2221,7 @@ const make = Effect.gen(function* () {
             return;
           }
           turnsStartedHere.add(event.payload.messageId);
-          const thread = yield* readThread(event.payload.threadId);
+          const thread = yield* readThreadWithoutHistory(event.payload.threadId);
           const deviceId = thread?.remoteOrigin?.linkDeviceId;
           if (deviceId === undefined) return;
           const row = yield* ledger
@@ -2236,7 +2244,7 @@ const make = Effect.gen(function* () {
           if (event.type === "thread.verification-finished" && event.payload.willRetry) {
             return;
           }
-          const thread = yield* readThread(event.payload.threadId);
+          const thread = yield* readThreadWithoutHistory(event.payload.threadId);
           if (thread === undefined || (thread.remoteOrigin ?? null) === null) return;
           for (const row of yield* openRowsForThread(thread)) {
             if (row.status === "awaiting_background") {

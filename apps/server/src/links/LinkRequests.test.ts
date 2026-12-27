@@ -740,6 +740,65 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       }),
   );
 
+  it.effect("turns and sessions of a thread started here are looked at without its history", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer();
+      const threadId = ThreadId.make("started-here");
+      yield* computer.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-started-here"),
+        threadId,
+        projectId: PROJECT,
+        title: "Started here",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        interactionMode: "default",
+        runtimeMode: "auto",
+        branch: null,
+        worktreePath: null,
+        createdAt: AT,
+      });
+      const reads: Array<"state" | "whole history"> = [];
+      const service = yield* computer.boot({
+        snapshots: {
+          getThreadStateById: (id, options) => {
+            reads.push("state");
+            return computer.snapshots.getThreadStateById!(id, options);
+          },
+          getThreadDetailById: (id, options) => {
+            reads.push("whole history");
+            return computer.snapshots.getThreadDetailById(id, options);
+          },
+        },
+      });
+      yield* service.startReactor();
+
+      yield* computer.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("start-user-turn"),
+        threadId,
+        message: {
+          messageId: MessageId.make("m-user"),
+          role: "user",
+          text: "Check the docs.",
+          attachments: [],
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        createdAt: AT,
+      });
+      yield* userTurnRunning(computer, threadId, "first");
+      // Events are handled in turn, so by this one's read those before it are done.
+      yield* userTurnRunning(computer, threadId, "second");
+      yield* eventually(
+        Effect.sync(() => reads.length >= 4),
+        "the turn and both session changes are looked at",
+      );
+
+      // Two for the turn's start, one for each session change.
+      assert.deepEqual(reads, ["state", "state", "state", "state"]);
+    }),
+  );
+
   it.effect(
     "an answer acked before its turn's checkpoint is handed back, and the asking computer hears it once the turn ends",
     () =>
