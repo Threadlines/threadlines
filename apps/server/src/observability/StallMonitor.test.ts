@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "@effect/vitest";
@@ -18,6 +19,7 @@ import {
   STALL_REPORT_WINDOW_MS,
   type StallSample,
 } from "./StallMonitor.ts";
+import { timeTaskkillLaunches } from "./taskkillLaunchTime.ts";
 
 const START: StallSample = {
   wallMs: 1_000_000,
@@ -48,6 +50,10 @@ function after(
 const idleMachine = (): MachineLoad => ({ average1m: 2, cpuCount: 14, reported: true });
 const overloadedMachine = (): MachineLoad => ({ average1m: 219.4, cpuCount: 18, reported: true });
 const windowsMachine = (): MachineLoad => ({ average1m: 0, cpuCount: 8, reported: false });
+const busyWindowsMachine = (cpuBusyPercent: number) => (): MachineLoad => ({
+  ...windowsMachine(),
+  cpuBusyPercent,
+});
 
 describe("classifyStall", () => {
   it("names what stopped the server", () => {
@@ -103,6 +109,30 @@ describe("classifyStall", () => {
     });
   });
 
+  it("tells an overloaded Windows computer by how busy its cores were", () => {
+    const stuck = after(5_100, { loop: 1, cpu: 0 });
+    expect(classifyStall(START, stuck, busyWindowsMachine(98))).toEqual({
+      cause: "overloaded",
+      durationMs: 5_100,
+      cpuBusyPercent: 98,
+    });
+    expect(classifyStall(START, stuck, busyWindowsMachine(65))).toEqual({
+      cause: "unknown",
+      durationMs: 5_100,
+      cpuBusyPercent: 65,
+    });
+    const inDatabase = after(8_000, { loop: 1, cpu: 0.1, database: 0.9 });
+    expect(classifyStall(START, inDatabase, busyWindowsMachine(100))).toEqual({
+      cause: "busy",
+      durationMs: 8_000,
+      databaseMs: 7_200,
+      cpuBusyPercent: 100,
+    });
+    // An idle loop that woke late may have slept, however busy waking up was.
+    const woke = after(10_000, { loop: 0.02, cpu: 0 });
+    expect(classifyStall(START, woke, busyWindowsMachine(90))).toBeNull();
+  });
+
   it("says nothing when the server could answer, or when it slept", () => {
     expect(classifyStall(START, after(500, { loop: 0.2, cpu: 0.1 }), idleMachine)).toBeNull();
     expect(classifyStall(START, after(1_900, { loop: 1, cpu: 1 }), idleMachine)).toBeNull();
@@ -127,7 +157,7 @@ describe("classifyStall", () => {
     expect(classifyStall(START, after(8_000, { loop: 0.01, cpu: 0 }), idleMachine)).toBeNull();
     // CPU from the process's other threads while the loop sat idle isn't its own work.
     expect(classifyStall(START, after(12_000, { loop: 0.1, cpu: 0.7 }), idleMachine)).toBeNull();
-    // Windows reports no load, so an idle late timer there stays unexplained, and unreported.
+    // Windows reports no load, so an idle late timer on a quiet computer stays unreported.
     expect(classifyStall(START, after(60_000, { loop: 0, cpu: 0 }), windowsMachine)).toBeNull();
   });
 });
@@ -154,6 +184,14 @@ describe("reportableStall", () => {
         wallMs: 5_000_000 + STALL_REPORT_WINDOW_MS + 1,
       }),
     ).toBeNull();
+  });
+
+  it("sends how busy a Windows computer's CPU was only when that was overloaded", () => {
+    const at = { monoMs: 1_000, wallMs: 5_000_000 };
+    expect(reportableStall({ ...recorded, cpuBusyPercent: 97 }, at)?.cpuBusyPercent).toBe(97);
+    expect(reportableStall({ ...recorded, cpuBusyPercent: 40 }, at)).not.toHaveProperty(
+      "cpuBusyPercent",
+    );
   });
 
   it("ages a freeze by the wall clock too, so a sleep since doesn't make it fresh", () => {
@@ -303,6 +341,33 @@ describe("stall warnings", () => {
       }).pipe(Effect.provide(capture(messages)));
     });
   }
+
+  // Node 22 doesn't report its launches.
+  const reportsLaunches = !process.versions.node.startsWith("22.");
+  it.effect.skipIf(!reportsLaunches)("times taskkill launches, and no other program's", () =>
+    Effect.gen(function* () {
+      const startedAt: number[] = [];
+      const launch = (file: string, args: ReadonlyArray<string>) =>
+        Effect.callback<void>((resume) => {
+          execFile(file, args, { windowsHide: true }, () => resume(Effect.void));
+        });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* timeTaskkillLaunches((at) => startedAt.push(at));
+          yield* launch(process.execPath, ["--version"]);
+          expect(startedAt).toEqual([]);
+          // Where there is no taskkill, its failed launch counts the same.
+          const before = performance.now();
+          yield* launch("taskkill", ["/?"]);
+          expect(startedAt).toHaveLength(1);
+          expect(startedAt[0]).toBeGreaterThanOrEqual(before);
+          expect(startedAt[0]).toBeLessThanOrEqual(performance.now());
+        }),
+      );
+      yield* launch("taskkill", ["/?"]);
+      expect(startedAt).toHaveLength(1);
+    }),
+  );
 
   it.effect("keeps databaseMs and only logs safe metadata even for failed calls", () => {
     const messages: unknown[] = [];

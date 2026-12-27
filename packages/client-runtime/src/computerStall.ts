@@ -65,7 +65,9 @@ export function describeComputerStall(
   const threadlines = computer.thisComputer ? "Threadlines" : `Threadlines on ${computer.name}`;
   const loadDetail = stall.load
     ? ` (load ${formatLoad(stall.load.average1m)} on ${stall.load.cpuCount} cores)`
-    : "";
+    : stall.cpuBusyPercent !== undefined
+      ? ` (${stall.cpuBusyPercent}% busy)`
+      : "";
   switch (stall.cause) {
     case "busy":
       return {
@@ -73,7 +75,7 @@ export function describeComputerStall(
         description:
           stall.databaseMs === undefined
             ? "It was busy with its own work, so it couldn't answer."
-            : stall.load
+            : loadDetail
               ? `It was busy with its database, so it couldn't answer. The computer was under heavy load too${loadDetail}.`
               : "It was busy with its database, so it couldn't answer.",
       };

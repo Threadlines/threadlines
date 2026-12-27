@@ -11,12 +11,14 @@
  *   own work when its database calls or its CPU time cover the gap (the
  *   database first: the SQLite driver is synchronous, and a slow read waiting
  *   on the disk holds the loop without using the CPU), the computer was
- *   overloaded when its load average exceeds its cores, and otherwise the
- *   cause is unknown (a slow disk, memory pressure: "stopped answering", which
- *   stays true even for the rare sleep that slips through);
+ *   overloaded when its load average exceeds its cores (on Windows, which has
+ *   no load average, when its cores were nearly all busy: `machineCpuMeter.ts`),
+ *   and otherwise the cause is unknown (a slow disk, memory pressure: "stopped
+ *   answering", which stays true even for the rare sleep that slips through);
  * - the loop sat idle while its timer ran late: reported only when the
  *   computer was overloaded (starved of CPU). On an idle computer that is
- *   timer throttling (macOS App Nap), not a freeze anyone felt.
+ *   timer throttling (macOS App Nap), not a freeze anyone felt. Never on
+ *   Windows, where busy cores can't rule out that the computer also slept.
  *
  * Sleep is never reported, and must never pass for a freeze. How the clocks
  * treat sleep differs by system and Node version (Linux's monotonic clock
@@ -68,6 +70,8 @@ import {
 } from "../telemetry/AnalyticsProperties.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import { readDatabaseCallMs } from "./databaseCallTime.ts";
+import { makeMachineCpuMeter } from "./machineCpuMeter.ts";
+import { timeTaskkillLaunches } from "./taskkillLaunchTime.ts";
 
 /** How often the clocks are read. */
 export const STALL_SAMPLE_INTERVAL_MS = 500;
@@ -98,6 +102,8 @@ export interface MachineLoad {
   readonly cpuCount: number;
   /** Windows reports no load average. */
   readonly reported: boolean;
+  /** How busy its CPU was over the freeze and up to a minute or so before it (Windows). */
+  readonly cpuBusyPercent?: number | undefined;
 }
 
 export interface ClassifiedStall {
@@ -106,6 +112,8 @@ export interface ClassifiedStall {
   /** Set when database calls held the server up (cause `busy`). */
   readonly databaseMs?: number;
   readonly load?: { readonly average1m: number; readonly cpuCount: number };
+  /** As `MachineLoad` has it, overloaded or not. */
+  readonly cpuBusyPercent?: number;
 }
 
 /** Of a frozen stretch, the share the loop was busy for it to count as frozen. */
@@ -114,6 +122,8 @@ const OCCUPIED_SHARE = 0.5;
 const OWN_WORK_SHARE = 0.6;
 /** Of a frozen stretch, the share spent inside database calls for them to be what froze it. */
 const DATABASE_SHARE = 0.5;
+/** How busy a Windows computer's cores are when it is overloaded: 89% and up measured, 65% at half load. */
+const OVERLOADED_CPU_PERCENT = 85;
 
 /** What froze the server between two samples, or null when nothing did. See the module comment. */
 export function classifyStall(
@@ -150,6 +160,11 @@ export function classifyStall(
     machine.reported && machine.average1m >= machine.cpuCount
       ? { average1m: Math.round(machine.average1m * 10) / 10, cpuCount: machine.cpuCount }
       : null;
+  const cpuBusyPercent = machine.cpuBusyPercent;
+  const measured = {
+    ...(load ? { load } : {}),
+    ...(cpuBusyPercent !== undefined ? { cpuBusyPercent } : {}),
+  };
   // Under heavy load too, it says both: the load is what the computer reported,
   // not proof the CPU slowed the database (disk waits count in it on Linux).
   if (heldByDatabase) {
@@ -157,13 +172,13 @@ export function classifyStall(
       cause: "busy",
       durationMs,
       databaseMs: Math.round(databaseMs),
-      ...(load ? { load } : {}),
+      ...measured,
     };
   }
-  if (load) {
-    return { cause: "overloaded", durationMs, load };
+  if (load || (occupied && (cpuBusyPercent ?? 0) >= OVERLOADED_CPU_PERCENT)) {
+    return { cause: "overloaded", durationMs, ...measured };
   }
-  return occupied ? { cause: "unknown", durationMs } : null;
+  return occupied ? { cause: "unknown", durationMs, ...measured } : null;
 }
 
 function readSample(): StallSample {
@@ -332,6 +347,9 @@ export function reportableStall(
     agoMs,
     ...(recorded.databaseMs !== undefined ? { databaseMs: recorded.databaseMs } : {}),
     ...(recorded.load ? { load: recorded.load } : {}),
+    ...(recorded.cpuBusyPercent !== undefined && recorded.cpuBusyPercent >= OVERLOADED_CPU_PERCENT
+      ? { cpuBusyPercent: recorded.cpuBusyPercent }
+      : {}),
   };
 }
 
@@ -373,6 +391,7 @@ export const logStall = (
       databaseCallMs: Math.round(next.databaseMs - previous.databaseMs),
       ...(stall.databaseMs !== undefined ? { databaseMs: stall.databaseMs } : {}),
       ...(stall.load ? { load: stall.load } : {}),
+      ...(stall.cpuBusyPercent !== undefined ? { cpuBusyPercent: stall.cpuBusyPercent } : {}),
       ...(slowSyncOps.length > 0 ? { slowSyncOps } : {}),
     });
     if (stall.cause === "overloaded" || stall.cause === "unknown") {
@@ -382,6 +401,9 @@ export const logStall = (
 
 const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
+  const onWindows = process.platform === "win32";
+  if (onWindows) yield* timeTaskkillLaunches();
+  const cpuMeter = onWindows ? makeMachineCpuMeter() : null;
   const stallCounter = yield* makeDailyAnalyticsCounter<{
     readonly cause: ServerStallCause;
     readonly durationBucket: AnalyticsStallDurationBucket;
@@ -422,9 +444,15 @@ const make = Effect.gen(function* () {
   const watch = Effect.suspend(() => {
     const before = previous;
     const next = readSample();
-    const stall = classifyStall(before, next, readMachineLoad);
+    const stall = classifyStall(before, next, () => ({
+      ...readMachineLoad(),
+      cpuBusyPercent: cpuMeter?.readBusyPercent(),
+    }));
     previous = next;
-    if (stall === null) return expireOld;
+    if (stall === null) {
+      cpuMeter?.refresh();
+      return expireOld;
+    }
     sequence += 1;
     return record(
       {
