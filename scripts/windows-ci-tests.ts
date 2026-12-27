@@ -58,6 +58,7 @@ const serverSuites = {
     "src/persistence/NodeSqliteClient.test.ts",
     "src/preview/parseListeningPorts.test.ts",
     "src/process/externalLauncher.test.ts",
+    "src/process/windowsTreeKill.test.ts",
     "src/secrets/AgentSecretRequests.test.ts",
     "src/secrets/ownerOnlyFolder.test.ts",
     "src/secrets/secretDestinations.test.ts",
