@@ -94,6 +94,17 @@ describe("SourceControlPanel.logic", () => {
       label: "Generate & commit all",
       disabledReason: null,
     });
+
+    // Nor has a folder Git doesn't track yet.
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ isRepo: false, hasUpstream: false, hasPrimaryRemote: false }),
+        hasCommitMessage: false,
+        commitDisabledReason: "Not a Git repository.",
+        commitAndPushDisabledReason: "Not a Git repository.",
+        pushDisabledReason: "Not a Git repository.",
+      }).label,
+    ).toBe("Generate & commit");
   });
 
   it("enables New PR on a default branch with unpushed commits so the feature-branch dialog can open", () => {

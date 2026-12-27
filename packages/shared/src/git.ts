@@ -1024,6 +1024,25 @@ export function isGitRepositoryMetadataCorruptionErrorMessage(message: string): 
   );
 }
 
+/**
+ * Failures from the server whose `message` leads with the step's internal name
+ * ("Git command failed in GitVcsDriver.commit.commit: ..."), which is for logs.
+ * Their `detail` is the reason by itself.
+ */
+const STEP_NAMING_GIT_ERROR_TAGS: ReadonlySet<unknown> = new Set([
+  "GitCommandError",
+  "GitManagerError",
+  "SourceControlProviderError",
+  "TextGenerationError",
+]);
+
+function gitErrorDetail(error: Error): string | null {
+  const { _tag, detail } = error as { readonly _tag?: unknown; readonly detail?: unknown };
+  return STEP_NAMING_GIT_ERROR_TAGS.has(_tag) && typeof detail === "string" && detail.trim()
+    ? detail.trim()
+    : null;
+}
+
 export function formatGitErrorMessage(error: unknown): string {
   const message =
     error instanceof Error
@@ -1037,7 +1056,7 @@ export function formatGitErrorMessage(error: unknown): string {
     return describeGitRemoteAuthFailure(authFailure);
   }
 
-  return message;
+  return (error instanceof Error ? gitErrorDetail(error) : null) ?? message;
 }
 
 function getLastRepositoryPathSegment(value: string): string | null {

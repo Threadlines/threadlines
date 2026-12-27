@@ -18,6 +18,7 @@ import {
   type VcsListWorktreesResult,
   type VcsListWorktreeSnapshotsResult,
   type VcsMergeRefResult,
+  VcsProcessExitError,
   type VcsPullResult,
   type VcsRef,
   type VcsRestoreWorktreeSnapshotResult,
@@ -137,6 +138,7 @@ export class JjVcsWorkflow extends Context.Service<JjVcsWorkflow, JjVcsWorkflowS
 ) {}
 
 const isGitCommandError = Schema.is(GitCommandError);
+const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 
 function mapVcsErrorToGitCommandError(
   operation: string,
@@ -147,7 +149,10 @@ function mapVcsErrorToGitCommandError(
   if (isGitCommandError(error)) {
     return error;
   }
-  const detail = error instanceof Error ? error.message : String(error);
+  // An exit error's message leads with the step's internal name; its detail is
+  // what jj said.
+  const said = isVcsProcessExitError(error) ? error.detail.trim() : "";
+  const detail = said || (error instanceof Error ? error.message : String(error));
   return new GitCommandError({
     operation,
     command,

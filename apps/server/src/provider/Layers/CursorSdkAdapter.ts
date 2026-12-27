@@ -285,11 +285,10 @@ function approvalPayload(request: CursorSdkToolApprovalRequest): RequestOpenedPa
   switch (kind) {
     case "shell": {
       const { command, workingDirectory } = request;
-      const detail = command.trim();
       return {
         ...common,
         requestType: "command_execution_approval",
-        detail: detail.length > 600 ? detail.slice(0, 599) + "…" : detail || "Run command",
+        detail: command.trim() || "Run command",
         args: { kind, command, cwd: workingDirectory, workingDirectory },
       };
     }

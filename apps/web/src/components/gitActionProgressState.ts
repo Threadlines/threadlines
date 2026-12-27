@@ -21,6 +21,9 @@ interface GitActionProgressTarget {
 // while the action runs and still show the live progress when they remount.
 const activeGitActionProgressByKey = new Map<string, ActiveGitActionProgress>();
 const knownGitActionProgressKeys = new Set<string>();
+// The notice about each checkout's last failed action. Kept here for the same
+// reason: the panel that retries may not be the one that failed.
+const failureNoticeIdByKey = new Map<string, string>();
 let progressTickerId: ReturnType<typeof setInterval> | null = null;
 
 const GIT_ACTION_PROGRESS_TICK_MS = 1_000;
@@ -139,6 +142,23 @@ export function finishGitActionProgress(target: GitActionProgressTarget, actionI
   syncGitActionProgressTicker();
 }
 
+export function rememberGitActionFailureNotice(
+  target: GitActionProgressTarget,
+  noticeId: string,
+): void {
+  const key = getGitActionProgressTargetKey(target);
+  if (key !== null) failureNoticeIdByKey.set(key, noticeId);
+}
+
+/** The notice left by the checkout's last failure, if there is one, handed over once. */
+export function takeGitActionFailureNotice(target: GitActionProgressTarget): string | null {
+  const key = getGitActionProgressTargetKey(target);
+  if (key === null) return null;
+  const noticeId = failureNoticeIdByKey.get(key) ?? null;
+  failureNoticeIdByKey.delete(key);
+  return noticeId;
+}
+
 export function getGitActionProgressViewSnapshot(
   target: GitActionProgressTarget,
 ): GitActionProgressView | null {
@@ -162,6 +182,7 @@ export function useGitActionProgressView(
 
 export function resetGitActionProgressStateForTests(): void {
   activeGitActionProgressByKey.clear();
+  failureNoticeIdByKey.clear();
   syncGitActionProgressTicker();
 
   for (const key of knownGitActionProgressKeys) {

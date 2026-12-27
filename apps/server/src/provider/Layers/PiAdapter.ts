@@ -1334,7 +1334,12 @@ export function makePiAdapter(options: PiAdapterOptions) {
           } catch {
             input = undefined;
           }
-          const detail = piToolDetail(identity, input) ?? approval.input;
+          // The whole command: the one-line detail could cut off what it does.
+          const command =
+            identity.kind === "shell" && isRecord(input) && typeof input.command === "string"
+              ? input.command.trim()
+              : "";
+          const detail = command || (piToolDetail(identity, input) ?? approval.input);
           yield* emit({
             type: "request.opened",
             ...base,
@@ -1342,7 +1347,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             requestId: RuntimeRequestId.make(requestId),
             payload: {
               requestType,
-              ...(detail ? { detail: detail.slice(0, 2_000) } : {}),
+              ...(detail ? { detail } : {}),
               availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
               args: {
                 toolName: approval.toolName,

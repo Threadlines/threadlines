@@ -599,6 +599,14 @@ describe("formatGitErrorMessage", () => {
     );
   });
 
+  it("leaves out the step name a server error's message is logged with", () => {
+    const error = Object.assign(
+      new Error("Git manager failed in GitManager.runStackedAction: Nothing to commit."),
+      { _tag: "GitManagerError", detail: "Nothing to commit." },
+    );
+    expect(formatGitErrorMessage(error)).toBe("Nothing to commit.");
+  });
+
   it("keeps unrelated git errors intact", () => {
     expect(formatGitErrorMessage(new Error("Branch is behind upstream."))).toBe(
       "Branch is behind upstream.",

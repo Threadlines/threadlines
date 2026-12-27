@@ -539,23 +539,33 @@ const runsLookOnlyCommands = (ctx: SessionContext): boolean =>
 const SHELL_CALL_FIELDS = new Set(["command", "workdir", "timeout", "description"]);
 
 /**
- * The exact command a shell ask is for, as the agent called the tool. The ask
- * itself lists only the parts OpenCode's rules match on, which leaves out
- * things that change what runs (`export PATH=...`). Undefined when the call
+ * What the agent passed to the shell call an ask comes from. The ask itself
+ * lists only the parts OpenCode's rules match on, which leaves out things that
+ * change what runs (`cd`, `|`, `export PATH=...`).
+ */
+function openCodeShellInput(
+  ctx: SessionContext,
+  permission: OpenCodePermissionRequest,
+): Record<string, unknown> | undefined {
+  const callId = permission.source?.id;
+  const tool = callId === undefined ? undefined : ctx.tools.get(callId);
+  if (!tool || tool.done || tool.name !== "shell" || tool.sessionId !== permission.sessionID) {
+    return undefined;
+  }
+  return isRecord(tool.input) ? tool.input : undefined;
+}
+
+/**
+ * The exact command a shell ask is for, to judge it. Undefined when the call
  * isn't known, or says something this doesn't understand.
  */
 function openCodeShellCall(
   ctx: SessionContext,
   permission: OpenCodePermissionRequest,
 ): { readonly command: string; readonly workdir: string | undefined } | undefined {
-  const callId = permission.source?.id;
-  if (permission.action !== "shell" || callId === undefined) return undefined;
-  const tool = ctx.tools.get(callId);
-  if (!tool || tool.done || tool.name !== "shell" || tool.sessionId !== permission.sessionID) {
-    return undefined;
-  }
-  const input = tool.input;
-  if (!isRecord(input) || !Object.keys(input).every((field) => SHELL_CALL_FIELDS.has(field))) {
+  if (permission.action !== "shell") return undefined;
+  const input = openCodeShellInput(ctx, permission);
+  if (!input || !Object.keys(input).every((field) => SHELL_CALL_FIELDS.has(field))) {
     return undefined;
   }
   const { command, workdir } = input;
@@ -816,8 +826,10 @@ function requestTypeForAction(action: string): CanonicalRequestType {
     case "edit":
       return "file_change_approval";
     case "read":
-    case "external_directory":
       return "file_read_approval";
+    // Whatever asked may read or write there; OpenCode doesn't say which.
+    case "external_directory":
+      return "permissions_approval";
     default:
       return "dynamic_tool_call";
   }
@@ -1664,19 +1676,44 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         const turnId = turnIdFor(ctx, permission.sessionID);
         ctx.approvals.set(requestId, { permission, requestType, turnId });
         ctx.approvalIds.set(permission.id, requestId);
-        const detail = permission.resources.join("\n").trim();
+        const resources = permission.resources.join("\n").trim();
+        const shell = openCodeShellInput(ctx, permission);
+        const command = typeof shell?.command === "string" ? shell.command.trim() : "";
+        const isShell = permission.action === "shell";
+        const isOutsideFolder = permission.action === "external_directory";
+        const detail =
+          isShell && command
+            ? command
+            : // OpenCode asks for every folder when it can't tell which a command needs.
+              isOutsideFolder && resources === "*"
+              ? "Any folder"
+              : resources;
+        const workdir =
+          typeof shell?.workdir === "string"
+            ? NodePath.resolve(ctx.directory, shell.workdir)
+            : ctx.directory;
+        const notes = [
+          ...(workdir !== ctx.directory ? [`Runs in ${workdir}`] : []),
+          // Wider than the command shown (`npm *` for `npm test`).
+          ...(isShell && permission.save?.length
+            ? [`"Always allow this session" covers ${permission.save.join(", ")}`]
+            : []),
+        ];
         yield* emit({
           type: "request.opened",
           ...(yield* eventBase(ctx, permission.sessionID, turnId)),
           requestId: RuntimeRequestId.make(requestId),
           payload: {
             requestType,
-            ...(detail ? { detail: detail.slice(0, 2_000) } : {}),
+            ...(detail ? { detail } : {}),
+            ...(isOutsideFolder ? { title: "Wants to use a folder outside the project" } : {}),
+            ...(isOutsideFolder && command ? { reason: `Needed to run ${command}` } : {}),
+            ...(notes.length > 0 ? { description: notes.join(". ") } : {}),
             args: {
               action: permission.action,
               resources: permission.resources,
               ...(requestType === "dynamic_tool_call" ? { toolName: permission.action } : {}),
-              ...(permission.action === "shell" ? { command: detail } : {}),
+              ...(isShell ? { command: detail } : {}),
             },
           },
           raw: { source: "opencode.sdk.event", method: "permission.asked", payload: permission },

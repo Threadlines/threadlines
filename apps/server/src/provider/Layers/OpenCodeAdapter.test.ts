@@ -1286,6 +1286,11 @@ describe("OpenCodeAdapter", () => {
         source: { type: "tool", messageID: "msg_a", id: "call_1" },
       });
       const asked = yield* next((event) => event.type === "request.opened");
+      // Wider than the command, so the card says so.
+      expect(asked.payload).toMatchObject({
+        detail: "npm test",
+        description: '"Always allow this session" covers npm *',
+      });
       yield* adapter.respondToRequest(
         threadId,
         ApprovalRequestId.make(asked.requestId!),
@@ -1468,6 +1473,10 @@ describe("OpenCodeAdapter", () => {
           yield* waitUntil(`permission decision for ${permissionId}`, () => isRan() || isAsked());
           return isRan() ? "ran" : "asked";
         });
+      const lastAsked = () => {
+        const event = allEvents.findLast((candidate) => candidate.type === "request.opened");
+        return event?.type === "request.opened" ? event.payload : undefined;
+      };
 
       yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
       // OpenCode sends this as a session starts, and the rules are then read again.
@@ -1481,16 +1490,43 @@ describe("OpenCodeAdapter", () => {
 
       expect(yield* ask({ command: "npm install" })).toBe("asked");
       yield* next((event) => event.type === "request.opened");
-      expect(yield* ask({ command: "cd / && ls" }, ["ls"])).toBe("asked");
-      // OpenCode's ask leaves the export out; the call has it.
+      // What the user approves is what runs, not the parts OpenCode's ask lists.
+      expect(yield* ask({ command: "cd / && ls | sh" }, ["ls", "sh"])).toBe("asked");
+      expect(lastAsked()).toMatchObject({
+        detail: "cd / && ls | sh",
+        args: { command: "cd / && ls | sh" },
+      });
+      // The folder it needs is a question of its own, and can be the only one.
       expect(yield* ask({ command: "export PATH=.; ls" }, ["ls"])).toBe("asked");
+      expect(lastAsked()?.detail).toBe("export PATH=.; ls");
       // The user's own rules still ask, for a command and for a file.
       expect(yield* ask({ command: "du -sh ." })).toBe("asked");
       expect(yield* ask({ command: "cat .env" })).toBe("asked");
       expect(yield* ask({ command: "ls", workdir: "/" })).toBe("asked");
-      expect(yield* ask({ command: "ls", background: true })).toBe("asked");
+      expect(lastAsked()).toMatchObject({ detail: "ls", description: "Runs in /" });
+      // The folder it needs is a question of its own, and can be the only one.
+      const eventsBefore = allEvents.length;
+      yield* send("permission.asked", {
+        id: "per_folder",
+        sessionID: ROOT,
+        action: "external_directory",
+        resources: ["/*"],
+        save: ["/*"],
+        source: { type: "tool", messageID: "msg_a", id: `call_${asks}` },
+      });
+      yield* waitUntil("folder ask", () => allEvents.length > eventsBefore);
+      expect(lastAsked()).toMatchObject({
+        requestType: "permissions_approval",
+        title: "Wants to use a folder outside the project",
+        detail: "/*",
+        reason: "Needed to run ls",
+        description: "Runs in /",
+      });
+      expect(yield* ask({ command: "cd / && ls", background: true }, ["ls"])).toBe("asked");
+      expect(lastAsked()?.detail).toBe("cd / && ls");
       // A call the adapter never saw can't be judged.
       expect(yield* ask(undefined, ["ls"])).toBe("asked");
+      expect(lastAsked()?.detail).toBe("ls");
 
       // While OpenCode takes new rules, what the agent may edit isn't known.
       let updateArrived = () => {};

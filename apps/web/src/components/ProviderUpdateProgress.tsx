@@ -25,6 +25,7 @@ import {
   type ProviderUpdateProgressStatus,
   type ProviderUpdateRunView,
 } from "./ProviderUpdateLaunchNotification.logic";
+import { useSecondAgentDialogStore } from "./chat/secondAgentDialogStore";
 import { SETUP_ROUTE_PATH } from "./setup/firstRunGateState";
 import { failureNotice, stackedThreadToast, toastManager, type NoticeAddOptions } from "./ui/toast";
 import { cn } from "~/lib/utils";
@@ -185,8 +186,9 @@ function noticeForRun(
  * device all end up here. Mounted once, in every kind of client.
  *
  * Closing the notice while it runs leaves the run going; a failure still
- * comes back as a new notice, a success finishes quietly. On the setup
- * screen, which shows its own progress, only failures appear.
+ * comes back as a new notice, a success finishes quietly. Over the setup
+ * screen and the "Add a second agent" dialog, which show their own progress,
+ * only failures appear.
  */
 export function ProviderUpdateProgress() {
   const navigate = useNavigate();
@@ -199,6 +201,8 @@ export function ProviderUpdateProgress() {
   const onSetupScreen = useLocation({
     select: (location) => location.pathname === SETUP_ROUTE_PATH,
   });
+  const inSecondAgentDialog = useSecondAgentDialogStore((state) => state.isOnScreen);
+  const progressIsShown = onSetupScreen || inSecondAgentDialog;
   /** The running run's notice; `closed` once the user put it away. */
   const noticeRef = useRef<{
     id: string | null;
@@ -320,7 +324,7 @@ export function ProviderUpdateProgress() {
         return;
       }
       const adoptedId = takeProviderUpdateNotice();
-      if (adoptedId === null && onSetupScreen) return;
+      if (adoptedId === null && progressIsShown) return;
       const handle = {
         id: null as string | null,
         environmentId: run.environmentId,
@@ -510,7 +514,7 @@ export function ProviderUpdateProgress() {
     }
     noticeRef.current = null;
     endProviderUpdateRun();
-  }, [environmentId, navigate, onSetupScreen, providers, resolvingBlockers, storedRun]);
+  }, [environmentId, navigate, progressIsShown, providers, resolvingBlockers, storedRun]);
 
   return null;
 }

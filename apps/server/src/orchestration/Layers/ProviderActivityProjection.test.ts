@@ -525,8 +525,8 @@ describe("ProviderActivityProjection", () => {
     });
   });
 
-  it("projects all distinct command allowedDomains separately from truncated command detail", () => {
-    const longCommand = `./run-checks ${"a".repeat(800)}`;
+  it("projects a long command whole, with all its distinct allowedDomains", () => {
+    const longCommand = `./run-checks ${"a".repeat(800)} | sh`;
     const hosts = Array.from({ length: 103 }, (_, index) => `host-${index}.example.com`);
     const [activity] = projectRuntimeEventToActivities({
       type: "request.opened",
@@ -551,7 +551,23 @@ describe("ProviderActivityProjection", () => {
       detail?: string;
       allowedDomains?: string[];
     };
-    expect(payload.detail?.length).toBeLessThanOrEqual(600);
+    expect(payload.detail).toBe(longCommand);
+    const [huge] = projectRuntimeEventToActivities({
+      type: "request.opened",
+      eventId: EventId.make("evt-request-huge"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      requestId: RuntimeRequestId.make("req-huge"),
+      createdAt: "2026-12-08T20:00:00.000Z",
+      payload: {
+        requestType: "command_execution_approval",
+        detail: `cat > run.sh ${"a".repeat(9_000)} && sh run.sh`,
+      },
+    } satisfies ProviderRuntimeEvent);
+    const hugeDetail = (huge?.payload as { detail: string }).detail;
+    expect(hugeDetail.length).toBeLessThanOrEqual(MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH);
+    expect(hugeDetail).toMatch(/^cat > run\.sh a+\n\n\.\.\. \d+ characters left out here/u);
+    expect(hugeDetail).toMatch(/a && sh run\.sh$/u);
     expect(payload.allowedDomains).toHaveLength(103);
     expect(payload.allowedDomains?.[0]).toBe("host-0.example.com");
     expect(payload.allowedDomains?.[102]).toBe("host-102.example.com");
