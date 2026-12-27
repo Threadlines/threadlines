@@ -23,6 +23,7 @@ import {
 } from "@threadlines/contracts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { withoutChangesOutside } from "./checkpointAsOf.ts";
+import { type ExactBytes, makeExactBytes } from "./exactBytes.ts";
 import {
   isPathStrictlyWithin,
   type JjWorkspaceLayout,
@@ -208,7 +209,15 @@ interface ParsedJjCheckpointMetadata {
   readonly checkout: string | null;
   readonly jjConflict: boolean;
   readonly jjCommitId: string | null;
+  /**
+   * Git took it with attributes, as it did until snapshots held exact bytes, and
+   * as it does for a Git checkout, which this one may have been. It has to go
+   * back the same way, or a file would keep what Git had made of it.
+   */
+  readonly followsAttributes: boolean;
 }
+
+const EXACT_BYTES_TRAILER = "threadlines-exact-bytes: true";
 
 function formatJjCheckpointMessage(input: {
   readonly checkpointRef: CheckpointRef;
@@ -216,6 +225,7 @@ function formatJjCheckpointMessage(input: {
   readonly checkoutId: string;
   readonly jjConflict: boolean;
   readonly jjCommitId: string | null;
+  readonly followsAttributes: boolean;
 }): string {
   const lines = [`Threadlines checkpoint: ${input.checkpointRef}`];
   const trailers: string[] = [];
@@ -223,6 +233,9 @@ function formatJjCheckpointMessage(input: {
     trailers.push(`threadlines-head: ${input.headCommit}`);
   }
   trailers.push(`threadlines-checkout: ${input.checkoutId}`);
+  if (!input.followsAttributes) {
+    trailers.push(EXACT_BYTES_TRAILER);
+  }
   if (input.jjConflict) {
     trailers.push("threadlines-jj-conflict: true");
     if (input.jjCommitId !== null) {
@@ -240,6 +253,7 @@ function parseJjCheckpointMetadata(body: string): ParsedJjCheckpointMetadata {
   let checkout: string | null = null;
   let jjConflict = false;
   let jjCommitId: string | null = null;
+  let followsAttributes = /^threadlines checkpoint\b/iu.test(body);
   for (const rawLine of body.split(/\r?\n/u)) {
     const line = rawLine.trim();
     if (line.startsWith("threadlines-head:")) {
@@ -253,9 +267,11 @@ function parseJjCheckpointMetadata(body: string): ParsedJjCheckpointMetadata {
     } else if (line.startsWith("threadlines-jj-commit:")) {
       const value = line.slice("threadlines-jj-commit:".length).trim();
       if (value.length > 0) jjCommitId = value;
+    } else if (line === EXACT_BYTES_TRAILER) {
+      followsAttributes = false;
     }
   }
-  return { head, checkout, jjConflict, jjCommitId };
+  return { head, checkout, jjConflict, jjCommitId, followsAttributes };
 }
 
 function isTransientRefLockError(error: VcsError): boolean {
@@ -355,6 +371,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       readonly appendTruncationMarker?: boolean;
       readonly stdoutEncoding?: "utf8" | "base64";
       readonly includeWorkTree?: boolean;
+      readonly exactBytes?: ExactBytes | undefined;
     },
   ): Effect.Effect<VcsProcess.VcsProcessOutput, VcsError> => {
     if (layout.realBackingGitDir === null) {
@@ -372,13 +389,21 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       GIT_OPTIONAL_LOCKS: "0",
       GIT_TERMINAL_PROMPT: "0",
       ...options?.env,
+      ...options?.exactBytes?.env,
       GIT_DIR: layout.realBackingGitDir,
       ...(options?.includeWorkTree === true ? { GIT_WORK_TREE: layout.realWorkspaceRoot } : {}),
     };
     return vcsProcess.run({
       operation,
       command: "git",
-      args: ["-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args],
+      args: [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.autocrlf=false",
+        ...(options?.exactBytes?.args ?? []),
+        ...args,
+      ],
       cwd: layout.realWorkspaceRoot,
       env: gitEnv,
       ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
@@ -726,6 +751,9 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
       ),
     );
 
+  const exactBytesIn = (operation: string, layout: JjWorkspaceLayout) =>
+    makeExactBytes((args, options) => backingGitCommand(operation, layout, args, options));
+
   const withTempIndexFile = <A, E>(
     use: (indexFilePath: string) => Effect.Effect<A, E>,
   ): Effect.Effect<A, E> => {
@@ -760,13 +788,19 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
     GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
   };
   const stageCheckpointCommit = Effect.fn("JjVcsDriver.checkpoints.stageCheckpoint")(
-    function* (input: { readonly cwd: string; readonly checkpointRef: CheckpointRef }) {
+    function* (input: {
+      readonly cwd: string;
+      readonly checkpointRef: CheckpointRef;
+      readonly followsAttributes?: boolean;
+    }) {
       const operation = "JjVcsDriver.checkpoints.stageCheckpoint";
+      const followsAttributes = input.followsAttributes ?? false;
       const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
       const workspaceName = yield* resolveCurrentWorkspaceName(input.cwd, layout);
       const checkoutId = resolveJjCheckpointCheckoutId(layout, workspaceName);
       // Snapshot `@` and inspect parent + conflict state in one jj call.
       const wc = yield* inspectWorkingCopyForCheckpoint(layout.realWorkspaceRoot, false);
+      const exactBytes = followsAttributes ? undefined : yield* exactBytesIn(operation, layout);
 
       const treeOid = yield* withTempIndexFile((tempIndex) =>
         Effect.gen(function* () {
@@ -779,6 +813,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
             {
               env: { ...commitEnv, GIT_INDEX_FILE: tempIndex },
               includeWorkTree: true,
+              exactBytes,
               timeoutMs: 30_000,
             },
           );
@@ -819,6 +854,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
                   stdin: `${chunk.join("\0")}\0`,
                   env: { ...commitEnv, GIT_INDEX_FILE: tempIndex },
                   includeWorkTree: true,
+                  exactBytes,
                   timeoutMs: 30_000,
                 },
               );
@@ -848,6 +884,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         checkoutId,
         jjConflict: wc.jjConflict,
         jjCommitId: wc.workingCopyCommitId,
+        followsAttributes,
       });
 
       const commitTreeResult = yield* backingGitCommand(
@@ -964,8 +1001,14 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         ? stageCheckpointCommit(input)
         : Effect.gen(function* () {
             const operation = "JjVcsDriver.checkpoints.stageCheckpointAsOf";
-            const staged = yield* stageCheckpointCommit(input);
             const layout = yield* requireLayoutWithBackingGit(operation, input.cwd);
+            // A turn cut off by the update that made snapshots exact ends the way
+            // it began: a file Git converted would look changed next to its bytes.
+            const earlier = yield* readCheckpointMetadata(layout, asOf.earlierCommit);
+            const staged = yield* stageCheckpointCommit({
+              ...input,
+              followsAttributes: earlier?.followsAttributes ?? false,
+            });
             const asItWas = yield* withoutChangesOutside({
               cwd: input.cwd,
               toplevel: layout.realWorkspaceRoot,
@@ -1073,6 +1116,9 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
         return false;
       }
 
+      const exactBytes = metadata?.followsAttributes
+        ? undefined
+        : yield* exactBytesIn(operation, layout);
       // Restore the checkpoint tree into `workspaceRoot` using a temporary
       // index so real `.git/index` and `.git/HEAD` are never touched.
       yield* withTempIndexFile((tempIndex) =>
@@ -1085,6 +1131,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
           yield* backingGitCommand(operation, layout, ["checkout-index", "-a", "-f"], {
             env: indexEnv,
             includeWorkTree: true,
+            exactBytes,
             timeoutMs: 30_000,
           });
           // Remove any non-ignored working-tree files absent from the restored
@@ -1294,6 +1341,9 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
               );
             }
           } else {
+            const exactBytes = metadata?.followsAttributes
+              ? undefined
+              : yield* exactBytesIn(operation, layout);
             yield* withTempIndexFile((tempIndex) =>
               Effect.gen(function* () {
                 const indexEnv = { GIT_INDEX_FILE: tempIndex };
@@ -1313,6 +1363,7 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
                       stdin: `${chunk.join("\0")}\0`,
                       env: indexEnv,
                       includeWorkTree: true,
+                      exactBytes,
                     },
                   );
                 }
@@ -1402,6 +1453,10 @@ export const makeVcsDriverShape = Effect.fn("makeJjVcsDriverShape")(function* ()
           steps: input.steps,
           git: (args, options) =>
             backingGitCommand(operation, layout, args, { ...options, includeWorkTree: true }),
+          followsAttributes: (commit) =>
+            readCheckpointMetadata(layout, commit).pipe(
+              Effect.map((metadata) => metadata?.followsAttributes ?? false),
+            ),
         });
         if (nextContent === null) {
           return false;

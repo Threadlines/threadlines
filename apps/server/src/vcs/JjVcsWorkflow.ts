@@ -57,6 +57,7 @@ import type {
   GitWorktreeBaseRef,
   GitWorktreeEntry,
 } from "./GitVcsDriver.ts";
+import { type ExactBytes, makeExactBytes } from "./exactBytes.ts";
 import { jjCommand } from "./JjVcsDriver.ts";
 import {
   forgetRecordedJjWorkspaceSync,
@@ -106,6 +107,7 @@ import {
   buildWorktreeSnapshotCommitMessage,
   buildWorktreeSnapshotRefName,
   isWorktreeSnapshotRefName,
+  type ParsedWorktreeSnapshot,
   parseWorktreeSnapshotCommit,
   toPublicWorktreeSnapshot,
   WORKTREE_SNAPSHOT_REF_PREFIX,
@@ -223,6 +225,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       readonly timeoutMs?: number;
       readonly maxOutputBytes?: number;
       readonly includeWorkTree?: boolean;
+      readonly exactBytes?: ExactBytes | undefined;
     },
   ): Effect.Effect<ExecuteGitResult, GitCommandError> => {
     if (layout.realBackingGitDir === null) {
@@ -239,12 +242,13 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       .run({
         operation,
         command: "git",
-        args: ["-c", "core.fsmonitor=false", ...args],
+        args: ["-c", "core.fsmonitor=false", ...(options?.exactBytes?.args ?? []), ...args],
         cwd: layout.realWorkspaceRoot,
         env: {
           LC_ALL: "C",
           LANGUAGE: "C",
           ...options?.env,
+          ...options?.exactBytes?.env,
           GIT_DIR: layout.realBackingGitDir,
           ...(options?.includeWorkTree === true ? { GIT_WORK_TREE: layout.realWorkspaceRoot } : {}),
         },
@@ -3145,16 +3149,19 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       targetPath = NodePath.resolve(input.path.trim());
     } else {
       const managedBase = yield* resolveManagedWorktreesBaseDir(layout);
-      yield* fileSystem
-        .makeDirectory(managedBase, { recursive: true })
-        .pipe(
-          Effect.mapError((error) =>
-            mapVcsErrorToGitCommandError(operation, "mkdir", managedBase, error),
-          ),
-        );
       const slug = sanitizeBranchFragment(input.newRefName ?? input.refName) || "workspace";
       targetPath = NodePath.join(managedBase, `${slug}-${randomUUID().slice(0, 8)}`);
     }
+    // Unlike `git worktree add`, Jujutsu needs the folder around it to be there.
+    // A branch such as `threadlines/1a2b` puts one more between it and the base.
+    const parentPath = NodePath.dirname(targetPath);
+    yield* fileSystem
+      .makeDirectory(parentPath, { recursive: true })
+      .pipe(
+        Effect.mapError((error) =>
+          mapVcsErrorToGitCommandError(operation, "mkdir", parentPath, error),
+        ),
+      );
 
     const wsName = `${sanitizeBranchFragment(NodePath.basename(targetPath)) || "ws"}-${randomUUID().slice(0, 6)}`;
     const addResult = yield* runJj(
@@ -3289,11 +3296,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
         GIT_INDEX_FILE: tempIndex,
       };
+      const exactBytes = yield* makeExactBytes((args, options) =>
+        runBackingGit(operation, targetLayout, args, options),
+      );
       yield* runBackingGit(
         operation,
         targetLayout,
         ["add", "--all", "--", ".", ":!.jj", ":!.git"],
-        { env: commitEnv, includeWorkTree: true, timeoutMs: 30_000 },
+        { env: commitEnv, includeWorkTree: true, exactBytes, timeoutMs: 30_000 },
       );
       // Force-stage any jj-tracked files that match `.gitignore` so recovery
       // snapshots never lose edits to previously-tracked ignored files.
@@ -3322,6 +3332,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
               stdin: `${existingTracked.join("\0")}\0`,
               env: commitEnv,
               includeWorkTree: true,
+              exactBytes,
               timeoutMs: 30_000,
             },
           );
@@ -3351,6 +3362,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         changedFileCount,
         capturedAt,
         copyWorktreeInclude: false,
+        exactBytes: true,
       });
       const commitRes = yield* runBackingGit(
         operation,
@@ -3668,12 +3680,12 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     }
   });
 
-  const listWorktreeSnapshots: GitVcsDriverShape["listWorktreeSnapshots"] = Effect.fn(
-    "JjVcsWorkflow.listWorktreeSnapshots",
-  )(function* (input): Effect.fn.Return<VcsListWorktreeSnapshotsResult, GitCommandError> {
-    const layout = yield* resolveJjWorkspaceLayout(input.cwd);
+  const readWorktreeSnapshots = Effect.fn("JjVcsWorkflow.readWorktreeSnapshots")(function* (
+    cwd: string,
+  ): Effect.fn.Return<ReadonlyArray<ParsedWorktreeSnapshot>, GitCommandError> {
+    const layout = yield* resolveJjWorkspaceLayout(cwd);
     if (!layout?.realBackingGitDir) {
-      return { snapshots: [] };
+      return [];
     }
     const format =
       "%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e";
@@ -3684,10 +3696,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       { allowNonZeroExit: true, maxOutputBytes: 2 * 1024 * 1024 },
     );
     if (listed.exitCode !== 0) {
-      return { snapshots: [] };
+      return [];
     }
-    const snapshots = [];
-    for (const record of listed.stdout.split("\x1e")) {
+    const snapshots: ParsedWorktreeSnapshot[] = [];
+    // What follows the last separator is one that the output limit cut off, if any.
+    for (const record of listed.stdout.split("\x1e").slice(0, -1)) {
       const trimmed = record.replace(/^\r?\n+/u, "");
       if (trimmed.length === 0) continue;
       const parts = trimmed.split("\0");
@@ -3701,10 +3714,17 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         contents,
       });
       if (parsed) {
-        snapshots.push(toPublicWorktreeSnapshot(parsed));
+        snapshots.push(parsed);
       }
     }
-    return { snapshots };
+    return snapshots;
+  });
+
+  const listWorktreeSnapshots: GitVcsDriverShape["listWorktreeSnapshots"] = Effect.fn(
+    "JjVcsWorkflow.listWorktreeSnapshots",
+  )(function* (input): Effect.fn.Return<VcsListWorktreeSnapshotsResult, GitCommandError> {
+    const snapshots = yield* readWorktreeSnapshots(input.cwd);
+    return { snapshots: snapshots.map(toPublicWorktreeSnapshot) };
   });
 
   const deleteWorktreeSnapshot: GitVcsDriverShape["deleteWorktreeSnapshot"] = Effect.fn(
@@ -3736,8 +3756,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       });
     }
     yield* requireLayout(operation, input.cwd);
-    const listed = yield* listWorktreeSnapshots({ cwd: input.cwd });
-    const snapshot = listed.snapshots.find((s) => s.refName === input.refName);
+    const snapshots = yield* readWorktreeSnapshots(input.cwd);
+    const snapshot = snapshots.find((s) => s.refName === input.refName);
     if (!snapshot) {
       return yield* new GitCommandError({
         operation,
@@ -3763,6 +3783,12 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     );
     yield* Effect.gen(function* () {
       const env = { GIT_INDEX_FILE: tempIndex };
+      // Only Git's own conversions put the files of an older snapshot back.
+      const exactBytes = snapshot.exactBytes
+        ? yield* makeExactBytes((args, options) =>
+            runBackingGit(operation, targetLayout, args, options),
+          )
+        : undefined;
       yield* runBackingGit(operation, targetLayout, ["read-tree", snapshot.commitSha], {
         env,
         includeWorkTree: true,
@@ -3770,6 +3796,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       yield* runBackingGit(operation, targetLayout, ["checkout-index", "-a", "-f"], {
         env,
         includeWorkTree: true,
+        exactBytes,
         timeoutMs: 30_000,
       });
       // Remove any files from the base workspace that had been deleted before
