@@ -974,8 +974,8 @@ export const makeVerificationReactor = Effect.gen(function* () {
         return;
       }
 
-      // Authoritative turn-state check: a cancelled/interrupted turn can have a
-      // placeholder checkpoint recaptured as "ready" while preserving completesTurn.
+      // The turn as it is now decides: a stop can have reached it since this
+      // was asked for.
       if (
         current.latestTurn?.turnId !== turnId ||
         current.latestTurn.state !== "completed" ||

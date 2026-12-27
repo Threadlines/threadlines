@@ -6184,8 +6184,9 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
 /**
  * Server-internal: the provider finished a turn that no checkpoint ends. A
  * turn normally ends with its final capture (`thread.turn.diff.complete` with
- * `completesTurn`); a folder without git has no capture to take, and a failed
- * capture never lands, so this ends the turn instead.
+ * `completesTurn`); a folder without git has no capture to take, a failed
+ * capture never lands, and a stopped turn's capture can't say it was stopped,
+ * so this ends the turn instead.
  */
 const ThreadTurnCompleteCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.complete"),
