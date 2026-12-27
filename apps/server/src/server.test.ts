@@ -5,6 +5,7 @@ import {
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { storeToolPictures } from "@threadlines/shared/chatMedia";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
+import { SERVER_ADDED_VARIABLE } from "@threadlines/shared/windowsCommandLookup";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -67,7 +68,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { PtyAdapter } from "./terminal/Services/PTY.ts";
 import {
   FetchHttpClient,
@@ -107,6 +108,7 @@ import { loopbackHttpServerLayerTest } from "./loopbackHttpServer.test-helper.ts
 import {
   answerRequestsWhileStarting,
   disableLoopbackWebsocketCompression,
+  HttpServerLive,
   makeRoutesLayer,
 } from "./server.ts";
 import { suggestionRetryPresence } from "./provider/suggestionRetryPresence.ts";
@@ -1833,6 +1835,36 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               },
             );
           }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("gives everything above its HTTP server the server's own way to start programs", () =>
+    Effect.gen(function* () {
+      const before = process.env[SERVER_ADDED_VARIABLE];
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (before === undefined) delete process.env[SERVER_ADDED_VARIABLE];
+          else process.env[SERVER_ADDED_VARIABLE] = before;
+        }),
+      );
+      // The server sets this on itself on Windows and keeps it from what it starts.
+      process.env[SERVER_ADDED_VARIABLE] = "1";
+
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const seen = yield* spawner.string(
+        ChildProcess.make(process.execPath, ["-p", `process.env.${SERVER_ADDED_VARIABLE}`]),
+      );
+
+      assert.equal(seen.trim(), "undefined");
+    }).pipe(
+      Effect.provide(
+        HttpServerLive.pipe(
+          Layer.updateService(ServerConfig, (config) => ({ ...config, host: "127.0.0.1" })),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-http-server-" }),
+          ),
         ),
       ),
     ),
