@@ -5167,12 +5167,21 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     deleted_at AS "deletedAt"
   `;
 
-  // Recovery checks need only a few threads. Do not rebuild the sidebar and
-  // resolve every project's repository for each check.
+  // Recovery checks and sweeps need only a few threads. Skip the sidebar and repository lookups.
   const shellFilters = {
     openChildRequests: sql`json_array_length(child_requests, '$.open') > 0`,
     queuedFollowUps: sql`json_array_length(queued_follow_ups) > 0`,
     goal: sql`goal IS NOT NULL`,
+    // The watcher checks the switches on each link. Skip the common empty list here.
+    pullRequestCandidates: sql`
+      (pull_request_auto_fix > 0
+        OR pull_request_auto_merge IS NOT NULL
+        OR linked_pull_requests <> '[]')
+      AND EXISTS (
+        SELECT 1 FROM projection_projects p
+        WHERE p.project_id = projection_threads.project_id AND p.deleted_at IS NULL
+      )
+    `,
   };
 
   const listThreadShells: ProjectionSnapshotQueryShape["listThreadShells"] = (input) =>
