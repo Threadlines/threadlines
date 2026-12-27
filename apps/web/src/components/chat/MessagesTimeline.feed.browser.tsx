@@ -10,12 +10,13 @@ import { render } from "vitest-browser-react";
 
 import { useChatFindStore } from "../../chatFindStore";
 import { updateSettings } from "../../hooks/useSettings";
-import { nextFrames, readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
+import { nextFrames } from "../../lib/frameProbe.browser-harness";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import type { TimelineEntry } from "../../session-logic";
 import { forgetThreadScroll } from "../../threadScrollMemory";
 import type { ChatMessage } from "../../types";
 import { MessagesTimeline } from "./MessagesTimeline";
+import { TIMELINE_ENTRANCE_ANIMATION_ID } from "./timelineEntrance";
 
 const TURN_ID = "turn-active" as TurnId;
 // A chat of its own per test: opened rows are remembered by thread.
@@ -136,9 +137,12 @@ const note = (id: string) => document.querySelector<HTMLElement>(`[data-message-
 const top = (element: HTMLElement | null) => element?.getBoundingClientRect().top ?? Number.NaN;
 /** Two lines of an update's note, once the agent is past it. */
 const short = (id: string) => document.querySelector<HTMLElement>(`[data-feed-update-of="${id}"]`);
-/** What is left empty under the last row while the agent works. */
-const room = () =>
-  document.querySelector<HTMLElement>("[data-chat-end-room]")!.getBoundingClientRect().height;
+/** From the last row to the message box. */
+const emptyUnderChat = () => {
+  const rows = [...document.querySelectorAll("[data-timeline-row-id]")];
+  const last = Math.max(...rows.map((row) => row.getBoundingClientRect().bottom));
+  return list().getBoundingClientRect().bottom - last;
+};
 const feed = () => document.querySelector<HTMLElement>("[data-feed]");
 const listToggle = () => document.querySelector<HTMLElement>("[data-feed-toggle]")!;
 
@@ -176,6 +180,7 @@ describe("the Feed in the chat", () => {
     await waitForProductionStyles();
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     updateSettings({ foldProgressNotes: true });
     useChatFindStore.setState({ available: false, open: false, query: "" });
     forgetThreadScroll(threadKey);
@@ -213,52 +218,53 @@ describe("the Feed in the chat", () => {
     for (const other of others) expect(other).toBeCloseTo(moved!, 0);
   });
 
-  it("keeps its bars where they are as updates come and go", async () => {
-    const steps = turn(8);
-    const upTo = (count: number) => steps.slice(0, count);
-    const before = turn(4).length;
-    const screen = await render(chat(upTo(before)));
+  it("rests on the message box as updates shorten, and the rows above glide down", async () => {
+    // Held at its first frame: a slow computer could draw past all of it.
+    const glides: Animation[] = [];
+    const animate = Element.prototype.animate;
+    vi.spyOn(Element.prototype, "animate").mockImplementation(function (this: Element, ...how) {
+      const animation = animate.apply(this, how);
+      if (animation.id !== TIMELINE_ENTRANCE_ANIMATION_ID) {
+        animation.pause();
+        glides.push(animation);
+      }
+      return animation;
+    });
+    const steps = turn(5, FILLER.repeat(4));
+    const withoutSteps = steps.length - 2;
+    const screen = await render(chat(steps.slice(0, withoutSteps)));
     await settle();
-    // The first new note takes room at the end of the chat, like any other.
-    await screen.rerender(chat(upTo(before + 1)));
-    await settle();
-    const tops: number[] = [];
-    const stop = readAfterEachPaint(() => tops.push(top(feed())));
-    for (let count = before + 2; count <= steps.length; count += 1) {
-      await screen.rerender(chat(upTo(count)));
-      // On a slow computer the list hears of its last scroll before it has
-      // measured the room left under it, and scrolls to where that ended.
-      list().dispatchEvent(new Event("scroll"));
-      await new Promise((resolve) => setTimeout(resolve, 120));
-    }
-    await vi.waitFor(() => expect(short("note-7")).not.toBeNull(), { timeout: 10_000 });
-    stop();
-    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(1);
-    expect(room()).toBeGreaterThan(0);
+    const under = emptyUnderChat();
+    const barsAt = top(feed());
+    const olderAt = top(note("note-4"));
+    const newestAt = top(note("note-5"));
+    expect([barsAt, olderAt, newestAt].every(Number.isFinite)).toBe(true);
 
-    // Your next message folds the updates away, and leaves no room behind.
-    const asked = [...steps, message("request-2", "user", "Now the next thing.", 90)];
-    await screen.rerender(chat(asked));
-    await vi.waitFor(() => expect(short("note-7")).toBeNull(), { timeout: 10_000 });
+    await screen.rerender(chat(steps.slice(0, withoutSteps + 1)));
     await settle();
-    expect(note("note-8")).not.toBeNull();
-    expect(room()).toBe(0);
+    expect(note("note-4")).toBeNull();
+    // They leave from where they were, and are drawn there.
+    expect(Math.abs(top(feed()) - barsAt)).toBeLessThanOrEqual(1);
+    expect(Math.abs(top(short("note-4")) - olderAt)).toBeLessThanOrEqual(8);
+    const older = short("note-4")!.getBoundingClientRect();
+    const drawn = document.elementFromPoint(older.left + older.width / 2, older.top + 6);
+    expect(short("note-4")!.contains(drawn)).toBe(true);
+    // The newest one only makes way for its first step.
+    const movedUp = newestAt - top(note("note-5"));
+    expect(movedUp).toBeGreaterThanOrEqual(0);
+    expect(movedUp).toBeLessThan(40);
+
+    for (const glide of glides) glide.finish();
+    expect(top(feed())).toBeGreaterThan(barsAt + 60);
+    expect(newestAt - top(note("note-5"))).toBe(movedUp);
+    expect(emptyUnderChat()).toBeCloseTo(under, 0);
     expect(fromEnd()).toBeLessThanOrEqual(1);
-  });
 
-  it("leaves no room under your next message when none was held", async () => {
-    const screen = await render(chat(turn(2)));
+    // Your next message folds the updates away, and the chat rests there too.
+    await screen.rerender(chat([...steps, message("request-2", "user", "Next.", 90)]));
     await settle();
-    // Words alone take nothing from the chat, so no room is held under them.
-    const upTo = turn(3).slice(0, -2);
-    await screen.rerender(chat(upTo));
-    await settle();
-    expect(room()).toBe(0);
-
-    await screen.rerender(chat([...upTo, message("request-2", "user", "Next.", 90)]));
-    await settle();
-    expect(short("note-2")).toBeNull();
-    expect(room()).toBe(0);
+    expect(short("note-4")).toBeNull();
+    expect(emptyUnderChat()).toBeCloseTo(under, 0);
     expect(fromEnd()).toBeLessThanOrEqual(1);
   });
 
