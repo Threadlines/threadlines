@@ -8849,6 +8849,74 @@ describe("ProviderCommandReactor", () => {
     expect(sent.threadId).toBe(participantSessionKey(threadId, astraId));
   });
 
+  it.each([
+    { stillRunning: 1, kept: [{ kind: "command", taskId: "server" }] },
+    { stillRunning: 0, kept: [] },
+  ])(
+    "gives a room agent back the command it left running, if its runtime still runs $stillRunning",
+    async ({ stillRunning, kept }) => {
+      const { harness, threadId, astraId, dispatch, now } =
+        await startRoomWithMessageQueuedForAstra();
+      const settled = {
+        threadId,
+        status: "ready",
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: now,
+      } as const;
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-own-left-server"),
+        threadId,
+        session: {
+          ...settled,
+          pendingBackgroundTaskCount: 1,
+          awaitedBackgroundTaskCount: 0,
+          leftRunningTasks: [{ kind: "command", taskId: RuntimeTaskId.make("server") }],
+        },
+        createdAt: now,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      const own = harness.runtimeSessions.findIndex((session) => session.threadId === threadId);
+      harness.runtimeSessions[own] = {
+        ...harness.runtimeSessions[own]!,
+        pendingBackgroundTaskCount: stillRunning,
+      };
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-astra-done"),
+        threadId,
+        session: { ...settled, participantId: astraId },
+        createdAt: now,
+      });
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-back-to-own"),
+        threadId,
+        message: {
+          messageId: asMessageId("back-to-own"),
+          role: "user",
+          text: "go on",
+          attachments: [],
+        },
+        participantId: null,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access",
+        createdAt: now,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+      await harness.drain();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.session?.participantId ?? null).toBeNull();
+      expect(thread?.session).toMatchObject({
+        pendingBackgroundTaskCount: stillRunning,
+        leftRunningTasks: kept,
+      });
+    },
+  );
+
   it("sends a new message for another room agent after a failed turn once its commands let go", async () => {
     const { harness, threadId, astraId, dispatch, now } =
       await startRoomWithMessageQueuedForAstra();
@@ -13404,7 +13472,7 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.session?.activeTurnId).toBeNull();
   });
 
-  it("clears orphaned pending start rows on settled sessions during startup reconciliation", async () => {
+  it("clears orphaned pending start rows and room agents' commands on settled sessions during startup reconciliation", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = ThreadId.make("thread-orphan-pending");
     const turnId = asTurnId("turn-settled-before-restart");
@@ -13481,6 +13549,14 @@ describe("ProviderCommandReactor", () => {
             createdAt: now,
           });
           yield* engine.dispatch({
+            type: "thread.other-agent-tasks.set",
+            commandId: CommandId.make("cmd-orphan-room-server"),
+            threadId,
+            participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+            tasks: [{ kind: "command", description: "pnpm dev" }],
+            createdAt: now,
+          });
+          yield* engine.dispatch({
             type: "thread.turn.complete",
             commandId: CommandId.make("cmd-orphan-complete"),
             threadId,
@@ -13497,6 +13573,9 @@ describe("ProviderCommandReactor", () => {
     expect(turns.some((entry) => entry.turnId === turnId && entry.state === "completed")).toBe(
       true,
     );
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.status).toBe("ready");
+    expect(thread?.session?.otherAgentsLeftRunningTasks).toBeUndefined();
   });
 
   it("keeps an interrupted turn row interrupted when sendTurn acknowledgement arrives mid-interrupt", async () => {

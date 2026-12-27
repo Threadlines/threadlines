@@ -1242,22 +1242,29 @@ describe("InboxThreadRow background wait", () => {
       says: /Idle, 1\scommand still running.*Start the dev server/,
     },
     {
+      agentIs: "idle and another agent has the room",
+      awaited: [],
+      leftBy: "otherAgentsLeftRunningTasks" as const,
+      says: /Idle, 1\scommand still running.*Start the dev server/,
+    },
+    {
       agentIs: "waiting on another one",
       awaited: [{ kind: "command" as const, description: "Run the tests" }],
       says: /Waiting on 1\scommand.*Run the tests1 command still runningStart the dev server/,
     },
   ])(
     "marks a command the agent left running while it is $agentIs, and names it on hover",
-    async ({ awaited, says }) => {
+    async ({ awaited, leftBy = "leftRunningTasks" as const, says }) => {
       renderRow(null, [], {
         ...waitingThread,
         lastSeenAt: "2026-09-01T09:06:00.000Z",
         session: {
           ...waitingThread.session!,
-          pendingBackgroundTaskCount: awaited.length + 1,
+          // The counts are the slot holder's alone.
+          pendingBackgroundTaskCount: awaited.length + (leftBy === "leftRunningTasks" ? 1 : 0),
           awaitedBackgroundTaskCount: awaited.length,
           awaitedBackgroundTasks: awaited,
-          leftRunningTasks: [{ kind: "command", description: "Start the dev server" }],
+          [leftBy]: [{ kind: "command", description: "Start the dev server" }],
         },
       });
 

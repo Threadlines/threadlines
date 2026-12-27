@@ -222,6 +222,7 @@ describe("ContinueAtResetSweeper", () => {
                 awaitedBackgroundTaskCount: 0,
                 awaitedBackgroundTasks: [],
                 leftRunningTasks: [],
+                otherAgentsLeftRunningTasks: [],
                 lastError: "Usage limit",
                 updatedAt: row.lastErrorAt,
               });

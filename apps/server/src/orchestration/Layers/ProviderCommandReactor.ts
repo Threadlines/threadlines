@@ -2819,7 +2819,11 @@ const make = Effect.gen(function* () {
     // must keep an already-running turn id intact.
     const bindSessionToThread = (
       session: ProviderSession,
-      bindOptions?: { readonly adopting?: boolean; readonly preserveActiveTurn?: boolean },
+      bindOptions?: {
+        readonly adopting?: boolean;
+        readonly preserveActiveTurn?: boolean;
+        readonly keepBackgroundTasks?: boolean;
+      },
     ) =>
       Effect.gen(function* () {
         if (session.providerInstanceId === undefined) {
@@ -2909,6 +2913,9 @@ const make = Effect.gen(function* () {
                 ? (latestSession?.updatedAt ?? session.updatedAt)
                 : session.updatedAt,
           },
+          ...(bindOptions?.keepBackgroundTasks === true
+            ? { keepBackgroundTasks: true as const }
+            : {}),
           createdAt,
         });
       });
@@ -3106,7 +3113,11 @@ const make = Effect.gen(function* () {
               Effect.andThen(noteResumeFailure(adoptedEarlySession)),
             )
           : inRoom && activeSession !== undefined && slotBlankedByHandover
-            ? bindSessionToThread(activeSession)
+            ? bindSessionToThread(activeSession, {
+                // What it left running came back with the slot. The runtime
+                // knows whether any of it ended while that was recorded.
+                keepBackgroundTasks: (activeSession.pendingBackgroundTaskCount ?? 0) > 0,
+              })
             : projectedSessionDisagreesWithRuntime && activeSession !== undefined
               ? bindSessionToThread(activeSession, { preserveActiveTurn: true })
               : Effect.void;
@@ -11633,6 +11644,17 @@ const make = Effect.gen(function* () {
             .deletePendingTurnStartByThreadId({ threadId: thread.id })
             .pipe(Effect.ignoreCause({ log: true }));
           continue;
+        }
+        if ((session.otherAgentsLeftRunningTasks ?? []).length > 0) {
+          yield* orchestrationEngine
+            .dispatch({
+              type: "thread.other-agent-tasks.set",
+              commandId: serverCommandId("restart-clear-other-agent-tasks"),
+              threadId: thread.id,
+              tasks: [],
+              createdAt: yield* nowIso,
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
         }
         // Background tasks lived in the previous process's runtimes, so none
         // survive. A settled session still counting them would read as

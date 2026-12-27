@@ -6651,9 +6651,16 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
-  it.effect(
-    "archives without dispatching session stop when the thread session is already stopped",
-    () =>
+  it.effect.each([
+    { otherAgents: "nothing", tasks: undefined, stops: [] },
+    {
+      otherAgents: "a command",
+      tasks: [{ kind: "command" as const, participantId: null }],
+      stops: ["thread.session.stop"],
+    },
+  ])(
+    "archives a thread whose session is already stopped, another agent having left $otherAgents running",
+    ({ tasks, stops }) =>
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread-archive-stopped-session");
         const effects: string[] = [];
@@ -6690,6 +6697,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                         runtimeMode: "full-access",
                         activeTurnId: null,
                         lastError: null,
+                        ...(tasks !== undefined ? { otherAgentsLeftRunningTasks: tasks } : {}),
                         updatedAt: now,
                       },
                     }),
@@ -6711,10 +6719,14 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
 
         assert.equal(dispatchResult.sequence, 1);
-        assert.deepEqual(effects, ["dispatch:thread.archive", `terminal.close:${threadId}`]);
+        assert.deepEqual(effects, [
+          "dispatch:thread.archive",
+          ...stops.map((type) => `dispatch:${type}`),
+          `terminal.close:${threadId}`,
+        ]);
         assert.deepEqual(
           dispatchedCommands.map((command) => command.type),
-          ["thread.archive"],
+          ["thread.archive", ...stops],
         );
       }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );

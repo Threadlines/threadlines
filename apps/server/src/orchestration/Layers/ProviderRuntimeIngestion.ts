@@ -575,6 +575,23 @@ function maxCheckpointTurnCount(
   return maxTurnCount;
 }
 
+type SnapshotTask = Extract<
+  ProviderRuntimeEvent,
+  { readonly type: "task.snapshot.updated" }
+>["payload"]["tasks"][number];
+
+/** The tasks of a provider snapshot that count, one per id. Ambient
+ *  housekeeping (e.g. live-update watchers) is not work the user is waiting
+ *  on, so it never holds the thread in "Background". */
+const pendingSnapshotTasks = (tasks: ReadonlyArray<SnapshotTask>): ReadonlyArray<SnapshotTask> => [
+  ...new Map(
+    tasks.filter((task) => task.ambient !== true).map((task) => [task.taskId, task] as const),
+  ).values(),
+];
+
+const leftRunningTasksOf = (pendingTasks: ReadonlyArray<SnapshotTask>) =>
+  pendingTasks.filter((task) => task.awaited === false).map(toAwaitedBackgroundTask);
+
 /**
  * Whether a session update would leave `current` as it is apart from its
  * time: every field the update sets already holds the same value there.
@@ -3826,6 +3843,33 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  /** Records what a room agent without the session slot has left running. The
+   *  decider refuses it when nothing changed, or that agent holds the slot. */
+  const recordOtherAgentTasks = (
+    event: ProviderRuntimeEvent,
+    threadId: ThreadId,
+    tasks: SessionBackgroundTasks["leftRunningTasks"],
+  ) =>
+    orchestrationEngine
+      .dispatch({
+        type: "thread.other-agent-tasks.set",
+        commandId: providerCommandId(event, "other-agent-tasks-set"),
+        threadId,
+        participantId: event.participantId ?? null,
+        tasks,
+        createdAt: event.createdAt,
+      })
+      .pipe(
+        Effect.asVoid,
+        Effect.catchTag("OrchestrationCommandInvariantError", (error) =>
+          Effect.logDebug("provider runtime ingestion skipped a room agent's task update", {
+            threadId,
+            participantId: event.participantId ?? null,
+            detail: error.detail,
+          }),
+        ),
+      );
+
   const backgroundWakeGrace = yield* BackgroundWakeGrace;
   const heldBackgroundTasks = new Map<ThreadId, HeldBackgroundTasks>();
   let nextBackgroundHoldId = 0;
@@ -3876,7 +3920,14 @@ const make = Effect.gen(function* () {
         updatedAt: input.at,
       },
       createdAt: input.at,
-    }).pipe(Effect.asVoid);
+    }).pipe(
+      Effect.flatMap((applied) =>
+        // Refused when another agent took the slot in the meantime.
+        applied
+          ? Effect.void
+          : recordOtherAgentTasks(input.event, input.session.threadId, input.next.leftRunningTasks),
+      ),
+    );
   };
 
   /** Records a session's background tasks, holding back the end of the last
@@ -4149,6 +4200,14 @@ const make = Effect.gen(function* () {
           );
         if (exitThread !== undefined) {
           const participantId = event.participantId ?? null;
+          // What it left running ended with it, whoever holds the thread now.
+          if (
+            exitThread.session?.otherAgentsLeftRunningTasks?.some(
+              (task) => task.participantId === participantId,
+            )
+          ) {
+            yield* recordOtherAgentTasks(event, exitThread.id, []);
+          }
           const current = (exitThread.checkBacks ?? []).filter(
             (checkBack) => checkBack.participantId === participantId,
           );
@@ -4405,6 +4464,18 @@ const make = Effect.gen(function* () {
               createdAt: activity.createdAt,
             }),
           ).pipe(Effect.asVoid);
+          return;
+        }
+        // Commands it left running outlive its turn, so the thread keeps
+        // showing them. A runtime that just started has none.
+        if (event.type === "task.snapshot.updated" || event.type === "session.started") {
+          yield* recordOtherAgentTasks(
+            event,
+            thread.id,
+            event.type === "session.started"
+              ? []
+              : leftRunningTasksOf(pendingSnapshotTasks(event.payload.tasks)),
+          );
           return;
         }
         yield* Effect.logDebug("provider runtime ingestion ignored an idle room agent's event", {
@@ -5071,6 +5142,10 @@ const make = Effect.gen(function* () {
                 next.delete(thread.id);
                 return next;
               });
+            } else if (event.type === "session.exited") {
+              // Another agent took the slot just before, and what this one
+              // left running was listed with it as it ended.
+              yield* recordOtherAgentTasks(event, thread.id, []);
             }
           }
         }
@@ -5115,28 +5190,20 @@ const make = Effect.gen(function* () {
       // absolute count so missed or reordered task edges cannot wedge the
       // session in a stale background-work state.
       if (event.type === "task.snapshot.updated" && thread.session != null) {
-        // Ambient housekeeping (e.g. live-update watchers) is not work the
-        // user is waiting on, so it never holds the thread in "Background".
-        const pendingTasks = new Map(
-          event.payload.tasks
-            .filter((task) => task.ambient !== true)
-            .map((task) => [task.taskId, task] as const),
-        );
+        const pendingTasks = pendingSnapshotTasks(event.payload.tasks);
         // A task meant to keep running (a dev server) still holds the runtime
         // open, but the thread is not waiting on it.
-        const nextAwaitedTasks = [...pendingTasks.values()]
+        const nextAwaitedTasks = pendingTasks
           .filter((task) => task.awaited !== false)
           .map(toAwaitedBackgroundTask);
         yield* updateSessionBackgroundTasks({
           event,
           session: thread.session,
           next: {
-            pendingBackgroundTaskCount: pendingTasks.size,
+            pendingBackgroundTaskCount: pendingTasks.length,
             awaitedBackgroundTaskCount: nextAwaitedTasks.length,
             awaitedBackgroundTasks: nextAwaitedTasks,
-            leftRunningTasks: [...pendingTasks.values()]
-              .filter((task) => task.awaited === false)
-              .map(toAwaitedBackgroundTask),
+            leftRunningTasks: leftRunningTasksOf(pendingTasks),
           },
           at: now,
         });

@@ -83,6 +83,10 @@ describe("thread auto-archive rules", () => {
     ],
     ["active session turn", { session: { status: "ready", activeTurnId: "turn-active" } }],
     ["pending background task", { session: { status: "ready", pendingBackgroundTaskCount: 1 } }],
+    [
+      "command another room agent left running",
+      { session: { status: "ready", otherAgentsLeftRunningTasks: [{ kind: "command" }] } },
+    ],
   ] satisfies ReadonlyArray<readonly [string, Partial<AutoArchiveThreadFields>]>)(
     "protects a thread with %s",
     (_label, overrides) => {

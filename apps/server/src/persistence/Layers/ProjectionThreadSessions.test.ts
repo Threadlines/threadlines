@@ -38,6 +38,7 @@ const session = {
   awaitedBackgroundTaskCount: 0,
   awaitedBackgroundTasks: [],
   leftRunningTasks: [],
+  otherAgentsLeftRunningTasks: [],
   lastError: "Weekly limit reached",
   lastErrorAt,
   lastErrorUsageLimit: usageLimit,
