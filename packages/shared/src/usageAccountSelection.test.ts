@@ -1,6 +1,7 @@
 import {
   ProviderDriverKind,
   ProviderInstanceId,
+  MessageId,
   type ModelSelection,
   type ServerProvider,
   type ServerProviderAccountUsage,
@@ -13,6 +14,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   hasConfiguredUsageCaps,
   hasWeeklyReading,
+  isRetryPickCurrent,
   reportedWeeklyModelScopes,
   sameProviderAccount,
   selectUsageAccount,
@@ -125,6 +127,26 @@ function makeProvider(
 const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.slug };
 const FABLE_52 = { ...DEFAULT_MODEL, slug: "claude-fable-5-2", name: "Claude Fable 5.2" };
 const FABLE_WEEK = { ...window(0, undefined), scopeLabel: "Fable" };
+
+describe("isRetryPickCurrent", () => {
+  const message = MessageId.make("message-1");
+  const failed = { lastError: "Credits required", lastErrorAt: NOW };
+  const stopped = { lastError: null };
+  const failurePick = { instanceId: id("b"), model: "gpt-5", lastErrorAt: NOW };
+  const stopPick = { instanceId: id("b"), model: "gpt-5", stoppedMessageId: message };
+
+  it.each([
+    ["the same failure", failurePick, failed, message, true],
+    ["a later failure", failurePick, { ...failed, lastErrorAt: "later" }, message, false],
+    ["a cleared failure", failurePick, { lastError: null, lastErrorAt: NOW }, message, false],
+    ["the stopped message", stopPick, stopped, message, true],
+    ["the stopped message with an error", stopPick, failed, message, true],
+    ["another stopped message", stopPick, stopped, MessageId.make("message-2"), false],
+    ["no message to retry", stopPick, stopped, null, false],
+  ])("%s", (_, pick, session, messageId, current) => {
+    expect(isRetryPickCurrent(pick, session, messageId)).toBe(current);
+  });
+});
 
 describe("selectUsageAccount", () => {
   // Each peer advertises the same model and has the earlier plan reset.

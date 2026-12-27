@@ -9,6 +9,7 @@ import type {
   OrchestrationThread,
   ProviderInstanceId,
   RefusedMove,
+  RetryAccountPick,
   ServerProvider,
   SourceProposedPlanReference,
   OrchestrationCommand,
@@ -26,6 +27,7 @@ import {
   availableModel,
   compatibleUsageModel,
   isClaudeFable,
+  isRetryPickCurrent,
   selectUsageAccount,
   sharesUsageHistory,
   usageExhausted,
@@ -611,10 +613,6 @@ function busy(
   );
 }
 
-type RetryAccount = NonNullable<
-  Extract<OrchestrationCommand, { type: "thread.turn.retry" }>["retryAccount"]
->;
-
 /** How the last attempt at a message chose its account, from the event that asked for it. */
 export interface LastAttempt {
   readonly instanceId: ProviderInstanceId;
@@ -676,14 +674,14 @@ export function checkRetryAccount(
 }
 
 /**
- * A different account picked after a failure may run the same message, never a recap.
+ * A different account picked after a failure or Stop may run the same message, never a recap.
  * Without a `pick`, the message goes again to the account last picked for it.
  */
 export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
   thread: OrchestrationThread,
   commandType: "thread.turn.retry" | "thread.turn.resend",
   message: OrchestrationMessage,
-  pick?: RetryAccount,
+  pick?: RetryAccountPick,
   plan?: SourceProposedPlanReference,
 ): Effect.fn.Return<UsageRoute, OrchestrationCommandInvariantError> {
   const session = thread.session;
@@ -695,10 +693,7 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
   const selection = pick ? { ...sent, instanceId: pick.instanceId } : sent;
   const snapshot = yield* yield* UsageRouting;
   if (
-    (pick &&
-      (!session?.lastError ||
-        session.lastErrorAt !== pick.lastErrorAt ||
-        sent.model !== pick.model)) ||
+    (pick && (!isRetryPickCurrent(pick, session, message.id) || sent.model !== pick.model)) ||
     !ownsSlot(thread, session) ||
     isAgentOrigin(message) ||
     message.trigger !== undefined ||
@@ -716,7 +711,7 @@ export const routePickedRetry = Effect.fn("routePickedRetry")(function* (
     return yield* new OrchestrationCommandInvariantError({
       commandType,
       detail:
-        "Can't retry on that account. Check the failed turn, account limits and any pending work.",
+        "Can't retry on that account. Check the last turn, account limits and any pending work.",
     });
   }
   // The user turned it on for the account the message was sent to, which may never have started.

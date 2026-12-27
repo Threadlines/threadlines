@@ -508,6 +508,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   messagePictureRemoval: Schema.optionalKey(Schema.Boolean),
   /** A retry can name an account. Older servers could silently ignore the pick. */
   retryAccount: Schema.optionalKey(Schema.Boolean),
+  /** `retryAccount` also takes a pick made after Stop. Older servers would refuse it. */
+  retryAccountAfterStop: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

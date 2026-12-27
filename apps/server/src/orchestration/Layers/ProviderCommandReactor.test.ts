@@ -4352,6 +4352,66 @@ describe("ProviderCommandReactor", () => {
       });
     });
 
+    it("resumes the account picked after the user stops the turn", async () => {
+      const harness = await enrolled([reading(primary), reading(alternate.instanceId, 25, 40)]);
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-stopped");
+      await startTurn(harness, "retry this message", { composer: "typed" });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const session = await projectedSession(harness);
+      if (!session) throw new Error("Expected the original session.");
+      const createdAt = new Date().toISOString();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("turn-running"),
+          threadId,
+          session: { ...session, status: "running", activeTurnId: turnId },
+          createdAt,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("stop-turn"),
+          threadId,
+          turnId,
+          createdAt,
+        }),
+      );
+      await harness.drain();
+      expect(await projectedSession(harness)).toMatchObject({
+        status: "interrupted",
+        lastError: null,
+      });
+      nextStart(harness, { resumed: true });
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.retry",
+          commandId: CommandId.make("retry-after-stop"),
+          threadId,
+          retryAccount: {
+            ...alternate,
+            stoppedMessageId: asMessageId("user-message-retry this message"),
+          },
+          createdAt,
+        }),
+      );
+      await harness.drain();
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+    });
+
     it("withholds a picked retry when the account reaches its cap during startup", async () => {
       const { harness, providers, retryPicked } = await failedTypedTurn();
       const start = harness.startSession.getMockImplementation()!;

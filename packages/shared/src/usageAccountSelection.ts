@@ -1,8 +1,11 @@
 import {
   isProviderAvailable,
   LEGACY_RUNTIME_MODES,
+  type MessageId,
   type ModelSelection,
+  type OrchestrationSession,
   type ProviderInstanceId,
+  type RetryAccountPick,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderAccountUsage,
@@ -47,6 +50,17 @@ export function sameProviderAccount(left: ServerProvider, right: ServerProvider)
     ((!!email && email === right.auth.email?.trim().toLowerCase()) ||
       (!!accountId && accountId === right.auth.accountId))
   );
+}
+
+/** Whether an account was picked for the failure or stopped message that Retry would send again. */
+export function isRetryPickCurrent(
+  pick: RetryAccountPick,
+  session: Partial<Pick<OrchestrationSession, "lastError" | "lastErrorAt">> | null | undefined,
+  messageId: MessageId | null,
+): boolean {
+  return "stoppedMessageId" in pick
+    ? pick.stoppedMessageId === messageId
+    : Boolean(session?.lastError) && session?.lastErrorAt === pick.lastErrorAt;
 }
 
 /** True when the user configured an account cap below 100% or any model cap on this account. */

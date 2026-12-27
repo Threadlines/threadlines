@@ -195,6 +195,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       threadPlacement: true,
       messagePictureRemoval: true,
       retryAccount: true,
+      retryAccountAfterStop: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;
