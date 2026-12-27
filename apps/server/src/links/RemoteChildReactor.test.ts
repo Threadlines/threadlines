@@ -428,10 +428,19 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
           running: true,
         };
         // The report ends the request; then the user picks the thread up again
-        // there, and that computer says so.
+        // there, and that computer says so. It says two things in one
+        // millisecond, and the later one stands.
         yield* computer.boot({
           watch: [
             report({}),
+            {
+              type: "thread",
+              threadId: REMOTE_CHILD,
+              title: "Write the changelog",
+              status: "idle",
+              updatedAt: "2026-10-20T10:30:00.000Z",
+              filing: { ...filing, leftRunning: [{ description: "Start the dev server" }] },
+            },
             {
               type: "thread",
               threadId: REMOTE_CHILD,

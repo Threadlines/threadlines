@@ -2183,6 +2183,7 @@ const make = Effect.gen(function* () {
           archived: true,
           // Archiving stopped whatever ran in it.
           running: false,
+          leftRunning: [],
         },
       };
       return { deviceId: origin.linkDeviceId, event };

@@ -19,6 +19,7 @@ import {
   effectiveRequestCeiling,
   remoteChildrenOf,
   remoteChildStartsOf,
+  sameRemoteThreadFiling,
   stopReachOf,
 } from "./childThreads.ts";
 
@@ -222,6 +223,28 @@ describe("remoteChildStartsOf", () => {
       undefined,
     );
     expect(remoteChildrenOf(answered).map((child) => child.followed)).toEqual([false]);
+  });
+});
+
+describe("sameRemoteThreadFiling", () => {
+  it("hears a change in what is left running, and nothing new in an empty list", () => {
+    const filing = {
+      handedBackAt: null,
+      pinned: false,
+      override: null,
+      lastActivityAt: "2026-10-04T10:00:00.000Z",
+      seenAt: null,
+      unseen: false,
+      waiting: false,
+      archived: false,
+      running: true,
+    };
+    const server = { description: "Start the dev server" };
+    const one = { ...filing, leftRunning: [server] };
+    expect(sameRemoteThreadFiling(one, { ...filing, leftRunning: [{ ...server }] })).toBe(true);
+    expect(sameRemoteThreadFiling(one, { ...filing, leftRunning: [server, {}] })).toBe(false);
+    expect(sameRemoteThreadFiling(one, { ...filing, leftRunning: [{}] })).toBe(false);
+    expect(sameRemoteThreadFiling(filing, { ...filing, leftRunning: [] })).toBe(true);
   });
 });
 

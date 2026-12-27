@@ -29,6 +29,7 @@ import type {
   VcsStatusResult,
 } from "@threadlines/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import { leftRunningCommands } from "@threadlines/shared/awaitedBackgroundTasks";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import type { SidebarThreadSummary } from "../../types";
 import { cn } from "../../lib/utils";
@@ -568,7 +569,10 @@ function RowTerminalMark({ thread }: { thread: SidebarThreadSummary }) {
         scopeThreadRef(thread.environmentId, thread.id),
       ).runningTerminalIds,
   );
-  const status = resolveTerminalStatus(runningTerminalIds, thread.session);
+  const status = resolveTerminalStatus(
+    runningTerminalIds,
+    leftRunningCommands(thread.session).count,
+  );
   if (status === null) return null;
   return (
     <span
@@ -578,6 +582,49 @@ function RowTerminalMark({ thread }: { thread: SidebarThreadSummary }) {
     >
       <TerminalIcon className={cn("size-3", status.pulse && "animate-status-pulse")} />
     </span>
+  );
+}
+
+/** The tooltip has room for a few commands; past that, a count says the rest. */
+const REMOTE_COMMAND_LINE_LIMIT = 4;
+
+/**
+ * The same icon for a thread on a computer this app can't see, from what that
+ * computer says its agents left running. These rows have no hover card, so
+ * the icon names the commands itself.
+ */
+function RemoteTerminalMark({ child }: { child: InboxRemoteChild }) {
+  const commands = child.leftRunning ?? [];
+  const status = resolveTerminalStatus([], commands.length);
+  if (status === null) return null;
+  const names = commands.flatMap(({ description }) => (description ? [description] : []));
+  const hiddenCount = names.length - REMOTE_COMMAND_LINE_LIMIT;
+  const lines = [
+    ...names.slice(0, REMOTE_COMMAND_LINE_LIMIT),
+    ...(hiddenCount > 0 ? [`+${hiddenCount} more`] : []),
+  ];
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={status.label}
+            className={cn("inline-flex shrink-0 items-center justify-center", status.colorClass)}
+          />
+        }
+      >
+        <TerminalIcon className="size-3" />
+      </TooltipTrigger>
+      <TooltipPopup side="top" className="max-w-72">
+        {status.label}
+        {lines.length > 0 ? (
+          <span className="block whitespace-pre-line text-muted-foreground wrap-anywhere">
+            {lines.join("\n")}
+          </span>
+        ) : null}
+      </TooltipPopup>
+    </Tooltip>
   );
 }
 
@@ -2360,6 +2407,7 @@ export const InboxRemoteChildRow = memo(function InboxRemoteChildRow({
               <RemoteChildWrapButton child={child} onSetDone={onSetDone} />
             </span>
           ) : null}
+          <RemoteTerminalMark child={child} />
         </span>
         <Tooltip>
           <TooltipTrigger
@@ -2544,6 +2592,7 @@ export const InboxRemoteDoneRow = memo(function InboxRemoteDoneRow({
           </TooltipPopup>
         </Tooltip>
         <span className={ROW_META_SLOT_CLASS_NAME}>
+          <RemoteTerminalMark child={child} />
           <span
             role="img"
             aria-label={`On ${child.computerLabel}`}

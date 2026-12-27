@@ -232,36 +232,6 @@ export function formatAwaitedTasks(
   return parts.length === 1 ? (last ?? null) : `${parts.slice(0, -1).join(", ")} and ${last}`;
 }
 
-/**
- * The commands an agent left running on purpose, like a dev server, and in a
- * room those of every agent. Nothing waits for them, so a thread with one can
- * still be idle. `tasks` names them, short of any the server sent only as a
- * count.
- */
-export function leftRunningCommands(
-  session: Partial<
-    Pick<
-      ThreadSession,
-      | "pendingBackgroundTaskCount"
-      | "awaitedBackgroundTaskCount"
-      | "leftRunningTasks"
-      | "otherAgentsLeftRunningTasks"
-    >
-  > | null,
-): {
-  readonly count: number;
-  readonly tasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>;
-} {
-  const pending = session?.pendingBackgroundTaskCount ?? 0;
-  const count = Math.max(0, pending - (session?.awaitedBackgroundTaskCount ?? pending));
-  const tasks = session?.leftRunningTasks ?? [];
-  const others = session?.otherAgentsLeftRunningTasks ?? [];
-  return {
-    count: count + others.length,
-    tasks: [...(tasks.length === count ? tasks : []), ...others],
-  };
-}
-
 /** "1 command still running" */
 export function formatLeftRunningCommands(count: number): string {
   return `${formatTaskCount("command", count)} still running`;

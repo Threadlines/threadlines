@@ -3424,6 +3424,14 @@ export const RemoteThreadFiling = Schema.Struct({
    * is worth sending. Absent: an older computer, which doesn't say.
    */
   running: Schema.optional(Schema.Boolean),
+  /**
+   * The commands its agents left running there (a dev server), one entry each,
+   * with the agent's own words for it when known. Absent: none, or an older
+   * computer, which doesn't say.
+   */
+  leftRunning: Schema.optional(
+    Schema.Array(Schema.Struct({ description: Schema.optional(TrimmedNonEmptyString) })),
+  ),
 });
 export type RemoteThreadFiling = typeof RemoteThreadFiling.Type;
 

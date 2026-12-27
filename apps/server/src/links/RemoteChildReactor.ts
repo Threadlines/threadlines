@@ -211,6 +211,8 @@ const make = Effect.gen(function* () {
    */
   const wrapsSent = new Map<string, { readonly at: string; readonly against: string | null }>();
   const wrapLanes = new Map<string, Semaphore.Semaphore>();
+  /** Child states recorded so far: two can carry the same millisecond, and each counts. */
+  let statesRecorded = 0;
   /** Computers whose watch should start again, to ask about the children held there now. */
   const rewatch = new Set<string>();
   /** The children each open watch asked about when it connected. */
@@ -612,11 +614,12 @@ const make = Effect.gen(function* () {
             ) {
               continue;
             }
+            statesRecorded += 1;
             yield* dispatch(
               {
                 type: "thread.remote-child.update",
                 commandId: CommandId.make(
-                  `server:remote-child:${parent.id}:${environmentId}:${event.threadId}:${event.updatedAt}`,
+                  `server:remote-child:${parent.id}:${environmentId}:${event.threadId}:${event.updatedAt}:${statesRecorded}`,
                 ),
                 threadId: parent.id,
                 child: {

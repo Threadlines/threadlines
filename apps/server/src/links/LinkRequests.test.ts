@@ -1533,13 +1533,18 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
         replay(service.watch(link(), { threads: [threadId] })),
         (events) =>
           events.flatMap((event) =>
-            event.type === "thread" ? [[event.status, event.filing?.running]] : [],
+            event.type === "thread"
+              ? [[event.status, event.filing?.running, event.filing?.leftRunning]]
+              : [],
           ),
       );
-      assert.deepEqual(yield* saysRunning, [["idle", false]]);
+      assert.deepEqual(yield* saysRunning, [["idle", false, undefined]]);
       assert.equal((yield* service.stopThread(link(), threadId)).status, "not_running");
-      yield* otherAgentLeftRunning(computer, threadId, [{ kind: "command" }]);
-      assert.deepEqual(yield* saysRunning, [["idle", true]]);
+      const server = { kind: "command" as const, description: "Start the dev server" };
+      yield* otherAgentLeftRunning(computer, threadId, [server]);
+      assert.deepEqual(yield* saysRunning, [
+        ["idle", true, [{ description: "Start the dev server" }]],
+      ]);
       assert.equal((yield* service.stopThread(link(), threadId)).status, "stopped");
       assert.equal(stopsFor(yield* computer.events, threadId), 1);
 

@@ -1,6 +1,7 @@
 import { usePullRequestRecords } from "../environments/pullRequests/pullRequestRecordsStore";
 import { scopeProjectRef, scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import type { VcsStatusResult } from "@threadlines/contracts";
+import { leftRunningCommands } from "@threadlines/shared/awaitedBackgroundTasks";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { CloudIcon, TerminalIcon } from "lucide-react";
 import { useMemo } from "react";
@@ -24,7 +25,7 @@ import {
   type ThreadPullRequest,
 } from "./pull-requests/pullRequests.logic";
 import { resolveThreadStatusPill, type ThreadStatusPill } from "./Sidebar.logic";
-import { formatLeftRunningCommands, leftRunningCommands } from "../sessionShellLogic";
+import { formatLeftRunningCommands } from "../sessionShellLogic";
 import type { SidebarThreadSummary } from "../types";
 import { LiveNode } from "./ui/threadline";
 import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "./ui/tooltip";
@@ -73,10 +74,9 @@ export function prStatusIndicator(
  */
 export function resolveTerminalStatus(
   runningTerminalIds: ReadonlyArray<string>,
-  session: SidebarThreadSummary["session"],
+  leftRunningCount: number,
 ): TerminalStatusIndicator | null {
   const terminalBusy = runningTerminalIds.length > 0;
-  const leftRunningCount = leftRunningCommands(session).count;
   if (!terminalBusy && leftRunningCount === 0) {
     return null;
   }
@@ -250,7 +250,10 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? remoteEnvSavedLabel ?? "Remote")
     : null;
-  const terminalStatus = resolveTerminalStatus(runningTerminalIds, thread.session);
+  const terminalStatus = resolveTerminalStatus(
+    runningTerminalIds,
+    leftRunningCommands(thread.session).count,
+  );
 
   if (!terminalStatus && !isRemoteThread) {
     return null;
