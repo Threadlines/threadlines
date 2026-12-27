@@ -1493,6 +1493,8 @@ describe("OrchestrationEngine", () => {
       "thread.created",
       "thread.deleted",
     ]);
+    // Version 7 ids are in time order, which keeps inserts together in the id index.
+    expect(events.map((event) => event.eventId.charAt(14))).toEqual(["7", "7", "7"]);
     await system.dispose();
   });
 

@@ -4647,6 +4647,10 @@ describe("ClaudeAdapterLive", () => {
           "turn.completed",
         ],
       );
+      // Chat steps and command receipts are stored under these ids. In time order
+      // they share the newest index pages.
+      const eventIds = runtimeEvents.map((event) => event.eventId);
+      assert.deepEqual(eventIds, eventIds.toSorted());
 
       const turnStarted = runtimeEvents[3];
       assert.equal(turnStarted?.type, "turn.started");

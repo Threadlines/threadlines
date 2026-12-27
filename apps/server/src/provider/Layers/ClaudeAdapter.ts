@@ -50,7 +50,6 @@ import {
   type CanonicalRequestType,
   type ClaudeSettings,
   type ClaudeWorkflowSize,
-  EventId,
   MessageId,
   type ModelCapabilities,
   type ModelSelection,
@@ -126,6 +125,7 @@ import {
   THREADLINES_CLAUDE_MCP_SERVER_NAME,
 } from "../claudeLongRunningTool.ts";
 import { CLAUDE_PREVIEW_PANEL_INSTRUCTIONS } from "../previewPanelInstructions.ts";
+import { nextEventId } from "../../eventIds.ts";
 import { nonEmptyTrimmed } from "../providerSnapshot.ts";
 import { makeAgentProcessLedger, realProcessProbe } from "../agentProcessLedger.ts";
 import { httpStatusFailureCategory, withFailureCategory } from "../providerFailureCategory.ts";
@@ -5426,7 +5426,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-  const nextEventId = Effect.map(randomUUIDv4, (id) => EventId.make(id));
   const makeEventStamp = () => Effect.all({ eventId: nextEventId, createdAt: nowIso });
 
   const offerRuntimeEvent = (event: ProviderRuntimeEvent): Effect.Effect<void> =>

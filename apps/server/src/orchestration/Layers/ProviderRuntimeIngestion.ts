@@ -128,6 +128,7 @@ import {
 } from "../sessionBackgroundTasks.ts";
 
 const providerTurnKey = (threadId: ThreadId, turnId: TurnId) => `${threadId}:${turnId}`;
+// The event id comes first, so receipts made close together are close in their index too.
 const providerCommandId = (event: ProviderRuntimeEvent, tag: string): CommandId =>
   CommandId.make(`provider:${event.eventId}:${tag}:${crypto.randomUUID()}`);
 

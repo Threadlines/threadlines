@@ -30,7 +30,6 @@ import {
   type CanonicalRequestType,
   type ChatAttachment,
   type ChatSkillReference,
-  EventId,
   type PiSettings,
   type ProviderApprovalDecision,
   type ProviderFailureCategory,
@@ -76,6 +75,7 @@ import * as NodePath from "node:path";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
 import { ServerConfig } from "../../config.ts";
+import { nextEventId } from "../../eventIds.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
@@ -447,7 +447,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const stamp = Effect.all({
-      eventId: Effect.map(randomUUIDv4, (id) => EventId.make(id)),
+      eventId: nextEventId,
       createdAt: nowIso,
     });
     const emit = (event: ProviderRuntimeEvent) =>

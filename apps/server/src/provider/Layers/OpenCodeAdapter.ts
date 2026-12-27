@@ -84,6 +84,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { nextEventId } from "../../eventIds.ts";
 import { mergeTurnAttachments } from "../contextAttachments.ts";
 import {
   OPENCODE_SUGGESTION_PROMPT,
@@ -982,7 +983,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const stamp = Effect.all({
-      eventId: Effect.map(randomUUIDv4, (id) => EventId.make(id)),
+      eventId: nextEventId,
       createdAt: nowIso,
     });
     const emit = (event: ProviderRuntimeEvent) =>

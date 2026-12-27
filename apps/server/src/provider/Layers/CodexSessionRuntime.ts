@@ -1,4 +1,5 @@
 import { DEFAULT_CODEX_SERVICE_TIER_SELECTION } from "../../codexServiceTier.ts";
+import { nextEventId } from "../../eventIds.ts";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Fiber from "effect/Fiber";
 import {
@@ -34,7 +35,6 @@ import { projectBriefPreface } from "../projectBriefPreface.ts";
 import {
   ApprovalRequestId,
   DEFAULT_MODEL,
-  EventId,
   ProviderDriverKind,
   ProviderItemId,
   type ProviderInstanceId,
@@ -2396,9 +2396,8 @@ const makeCodexSessionRuntimeIn = (
 
     const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
       Effect.gen(function* () {
-        const id = yield* randomUUIDv4;
         return yield* offerEvent({
-          id: EventId.make(id),
+          id: yield* nextEventId,
           provider: PROVIDER,
           ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
           createdAt: yield* nowIso,
