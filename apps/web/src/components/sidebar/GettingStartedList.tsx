@@ -6,7 +6,7 @@
  * @module GettingStartedList
  */
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
-import type { GettingStartedStep } from "@threadlines/contracts";
+import type { GettingStartedStep, ScopedThreadRef } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -29,12 +29,16 @@ import {
   selectBootstrapCompleteForActiveEnvironment,
   selectSidebarThreadsAcrossEnvironments,
   selectSidebarThreadSummaryByRef,
+  selectThreadByRef,
+  selectThreadDetailLoaded,
   useStore,
 } from "../../store";
 import { isAutoArchiveProtectedThread } from "../../threadAutoArchive";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import type { SidebarThreadSummary } from "../../types";
 import { useSecondAgentDialogStore } from "../chat/secondAgentDialogStore";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
 
 const STEP_LABEL: Record<GettingStartedStep, string> = {
   answer: "Get your first answer",
@@ -47,6 +51,24 @@ const STEP_LABEL: Record<GettingStartedStep, string> = {
 function useCanConnectPhone(enabled: boolean): boolean {
   const hasOwnComputer = usePrimaryEnvironmentId() !== null;
   return usePrimarySessionAccess(enabled && hasOwnComputer).role === "owner";
+}
+
+/**
+ * Whether the thread has an answer to check. A stopped turn leaves the ones
+ * before it, which only the thread's messages tell. Until those have loaded,
+ * an answer in any thread counts.
+ */
+function hasAnswer(
+  threadRef: ScopedThreadRef,
+  { latestTurn }: SidebarThreadSummary,
+  anyThreadAnswered: boolean,
+): boolean {
+  if (latestTurn?.state === "completed") return true;
+  const state = useStore.getState();
+  return selectThreadDetailLoaded(state, threadRef)
+    ? (selectThreadByRef(state, threadRef)?.messages.some(({ role }) => role === "assistant") ??
+        false)
+    : anyThreadAnswered;
 }
 
 export function GettingStartedList({
@@ -100,15 +122,24 @@ export function GettingStartedList({
       return;
     }
     if (firstThreadRef === null) return;
-    // The thread alone while there is no answer to check, while it waits for
-    // something else, or on another computer: installs act on this one.
-    if (
-      step === "second_agent" &&
-      firstThread?.latestTurn?.state === "completed" &&
-      firstThread.environmentId === primaryEnvironmentId &&
-      !isAutoArchiveProtectedThread({ ...firstThread, pinnedAt: null })
-    ) {
-      useSecondAgentDialogStore.getState().open(scopedThreadKey(firstThreadRef));
+    // On another computer the thread opens alone: installs act on this one.
+    if (step === "second_agent" && firstThread?.environmentId === primaryEnvironmentId) {
+      // The thread may be open already, so a click that can't do more says why.
+      if (isAutoArchiveProtectedThread({ ...firstThread, pinnedAt: null })) {
+        toastManager.add({
+          type: "info",
+          title: "The thread is busy",
+          description: "Try again when this thread is ready.",
+        });
+      } else if (hasAnswer(firstThreadRef, firstThread, record.done.includes("answer"))) {
+        useSecondAgentDialogStore.getState().open(scopedThreadKey(firstThreadRef));
+      } else {
+        toastManager.add({
+          type: "info",
+          title: "Nothing to check yet",
+          description: "Get an answer in this thread first.",
+        });
+      }
     }
     void navigate({
       to: "/$environmentId/$threadId",

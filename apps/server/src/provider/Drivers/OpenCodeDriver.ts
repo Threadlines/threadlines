@@ -399,6 +399,7 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         instanceId,
         settings,
         manager,
+        environment: serverEnv,
         onSessionCommands: (sessionKey, commands) =>
           Effect.suspend(() => {
             if (commands === undefined) sessionCommands.delete(sessionKey);

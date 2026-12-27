@@ -746,6 +746,7 @@ export function projectRuntimeEventToActivities(
       const requestKind = approvalRequestKindFromRequestType(event.payload.requestType);
       const toolName = approvalToolName(event.payload.args);
       const workflowPreview = workflowApprovalPreview(event.payload.args);
+      const toolCallId = event.itemId ?? event.providerRefs?.providerItemId;
       const allowedDomains = projectApprovalAllowedDomains(event.payload.allowedDomains);
       return [
         baseActivity(event, {
@@ -766,6 +767,8 @@ export function projectRuntimeEventToActivities(
                       : "Approval requested",
           payload: {
             requestId: toApprovalRequestId(event.requestId),
+            // The step it is about, whose time leaves out the wait.
+            ...(toolCallId ? { toolCallId } : {}),
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
             ...(event.payload.environmentId ? { environmentId: event.payload.environmentId } : {}),

@@ -34,6 +34,7 @@ import {
   THREAD_ID,
   THREAD_REF,
   waitForLayout,
+  waitForThreadDetailLoaded,
   wsRequests,
 } from "./ChatView.browser-harness";
 import { resetFirstChatStepsForTests } from "./chat/firstChat";
@@ -189,6 +190,36 @@ describe("ChatView (full app): a new install's next steps", () => {
       resolveRpc: accept,
     });
     await expect.element(page.getByRole("button", { name: "Test the change" })).toBeVisible();
+  });
+
+  it.each([
+    ["says there is nothing to check in a thread stopped before its first answer", 1],
+    ["opens the second agent's window in a thread stopped after an answer", 2],
+  ])("%s", async (_name, messageCount) => {
+    // An answer in another thread also ticks the list's first step.
+    await updateClientSettingsAndPersist({ gettingStarted: started({ done: ["answer"] }) });
+    const snapshot = answeredSnapshot("What does this do?");
+    await using _mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          latestTurn: { ...thread.latestTurn!, state: "interrupted" as const },
+          messages: thread.messages.slice(0, messageCount),
+        })),
+      },
+      resolveRpc: accept,
+    });
+    await waitForThreadDetailLoaded(THREAD_ID);
+    await page.getByRole("button", { name: "Have a second agent check it" }).click();
+    await expect
+      .element(
+        messageCount === 1
+          ? page.getByText("Nothing to check yet")
+          : page.getByTestId("add-second-agent"),
+      )
+      .toBeVisible();
   });
 
   it("asks the agent that joined, and only once it is in the thread", async () => {

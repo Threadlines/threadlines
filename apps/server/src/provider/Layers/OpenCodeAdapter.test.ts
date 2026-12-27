@@ -94,6 +94,10 @@ function fakeClient(
       })),
     },
     location: { reload: call("location.reload") },
+    config: {
+      shells: call("config.shells", () => []),
+      get: call("config.get", () => []),
+    },
     file: { read: call("file.read", () => Promise.reject(new Error("not found"))) },
     model: { list: call("model.list", () => ({ data: [] })) },
     mcp: { list: call("mcp.list", () => ({ data: [] })) },
@@ -170,6 +174,8 @@ const harnessWith = (
       readonly shouldSuggest: (modelSlug: string | undefined) => Effect.Effect<boolean>;
     };
     readonly omitSessionGenerate?: boolean;
+    readonly platform?: NodeJS.Platform;
+    readonly environment?: NodeJS.ProcessEnv;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -214,6 +220,8 @@ const harnessWith = (
       ...(options.onCatalogChanged ? { onCatalogChanged: options.onCatalogChanged } : {}),
       ...(options.readUsageLimit ? { readUsageLimit: options.readUsageLimit } : {}),
       ...(options.promptSuggestions ? { promptSuggestions: options.promptSuggestions } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+      environment: options.environment ?? {},
     });
     const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
     const allEvents: Array<ProviderRuntimeEvent> = [];
@@ -249,6 +257,66 @@ const harnessWith = (
     return { adapter, calls, signals, events, allEvents, send, next, drain, threadId, cwd };
   });
 const harness = harnessWith();
+
+const waitUntil = (label: string, check: () => boolean, timeoutMs = 5_000) =>
+  Effect.gen(function* () {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+      yield* Effect.sleep(Duration.millis(5));
+    }
+  });
+
+/** Has OpenCode ask about shell commands, and tells whether each ran without the user. */
+const shellAsker = ({
+  calls,
+  allEvents,
+  send,
+}: {
+  readonly calls: ReadonlyArray<Call>;
+  readonly allEvents: ReadonlyArray<ProviderRuntimeEvent>;
+  readonly send: (type: string, data: Record<string, unknown>) => Effect.Effect<boolean>;
+}) => {
+  let asks = 0;
+  const ask = (input: Record<string, unknown> | undefined, resources = [String(input?.command)]) =>
+    Effect.gen(function* () {
+      asks += 1;
+      const permissionId = `per_${asks}`;
+      const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: `call_${asks}` };
+      if (input) {
+        yield* send("session.tool.input.started", { ...call, name: "shell" });
+        yield* send("session.tool.called", { ...call, input, executed: false });
+      }
+      yield* send("permission.asked", {
+        id: permissionId,
+        sessionID: ROOT,
+        action: "shell",
+        resources,
+        save: [],
+        source: { type: "tool", messageID: "msg_a", id: call.id },
+      });
+      const isRan = () =>
+        calls.some(
+          ({ method, input: reply }) =>
+            method === "permission.reply" &&
+            (reply as { requestID: string }).requestID === permissionId &&
+            (reply as { decision: string }).decision === "once",
+        );
+      const isAsked = () =>
+        allEvents.some(
+          (event) =>
+            event.type === "request.opened" &&
+            (event.raw as { payload?: { id?: string } } | undefined)?.payload?.id === permissionId,
+        );
+      yield* waitUntil(`permission decision for ${permissionId}`, () => isRan() || isAsked());
+      return isRan() ? "ran" : "asked";
+    });
+  const lastAsked = () => {
+    const event = allEvents.findLast((candidate) => candidate.type === "request.opened");
+    return event?.type === "request.opened" ? event.payload : undefined;
+  };
+  return { ask, lastAsked, lastCallId: () => `call_${asks}` };
+};
 
 /** Plays a shell call that OpenCode moves to the background as `shellId`. */
 const backgroundShell = (
@@ -301,6 +369,25 @@ describe("OpenCodeAdapter", () => {
     // Unreadable content is OpenCode's to report, not ours to replace.
     expect(content("{ broken")).toBe("{ broken");
   });
+
+  it.live("says a command failed when it exits with an error", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      for (const [exit, status] of [
+        [0, "completed"],
+        [2, "failed"],
+      ] as const) {
+        const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: `call_${exit}` };
+        yield* send("session.tool.input.started", { ...call, name: "shell" });
+        yield* send("session.tool.called", { ...call, input: { command: "tsc" }, executed: false });
+        // OpenCode calls both a success.
+        yield* send("session.tool.success", { ...call, metadata: { status: "completed", exit } });
+        const ended = yield* next((e) => e.type === "item.completed" && e.itemId === call.id);
+        expect(ended.payload).toMatchObject({ status, data: { item: { exitCode: exit } } });
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 
   it.live("keeps app data separate from the model output and ignores ordinary tool results", () =>
     Effect.gen(function* () {
@@ -1215,7 +1302,10 @@ describe("OpenCodeAdapter", () => {
       yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
       yield* send("permission.asked", { ...ask, id: "per_2" });
       const opened = yield* next((event) => event.type === "request.opened");
-      expect(opened.payload).toMatchObject({ requestType: "exec_command_approval" });
+      expect(opened).toMatchObject({
+        itemId: "call_9",
+        payload: { requestType: "exec_command_approval" },
+      });
       yield* adapter.respondToRequest(
         threadId,
         ApprovalRequestId.make(opened.requestId!),
@@ -1425,58 +1515,9 @@ describe("OpenCodeAdapter", () => {
           });
         },
       });
-      const waitUntil = (label: string, check: () => boolean, timeoutMs = 5_000) =>
-        Effect.gen(function* () {
-          const deadline = Date.now() + timeoutMs;
-          while (!check()) {
-            if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
-            yield* Effect.sleep(Duration.millis(5));
-          }
-        });
+      const { ask, lastAsked, lastCallId } = shellAsker({ calls, allEvents, send });
       mkdirSync(join(cwd, ".git"));
       writeFileSync(join(cwd, ".git", "config"), "");
-      let asks = 0;
-      const ask = (
-        input: Record<string, unknown> | undefined,
-        resources = [String(input?.command)],
-      ) =>
-        Effect.gen(function* () {
-          asks += 1;
-          const permissionId = `per_${asks}`;
-          const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: `call_${asks}` };
-          if (input) {
-            yield* send("session.tool.input.started", { ...call, name: "shell" });
-            yield* send("session.tool.called", { ...call, input, executed: false });
-          }
-          yield* send("permission.asked", {
-            id: permissionId,
-            sessionID: ROOT,
-            action: "shell",
-            resources,
-            save: [],
-            source: { type: "tool", messageID: "msg_a", id: call.id },
-          });
-          const isRan = () =>
-            calls.some(
-              ({ method, input: reply }) =>
-                method === "permission.reply" &&
-                (reply as { requestID: string }).requestID === permissionId &&
-                (reply as { decision: string }).decision === "once",
-            );
-          const isAsked = () =>
-            allEvents.some(
-              (event) =>
-                event.type === "request.opened" &&
-                (event.raw as { payload?: { id?: string } } | undefined)?.payload?.id ===
-                  permissionId,
-            );
-          yield* waitUntil(`permission decision for ${permissionId}`, () => isRan() || isAsked());
-          return isRan() ? "ran" : "asked";
-        });
-      const lastAsked = () => {
-        const event = allEvents.findLast((candidate) => candidate.type === "request.opened");
-        return event?.type === "request.opened" ? event.payload : undefined;
-      };
 
       yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
       // OpenCode sends this as a session starts, and the rules are then read again.
@@ -1512,7 +1553,7 @@ describe("OpenCodeAdapter", () => {
         action: "external_directory",
         resources: ["/*"],
         save: ["/*"],
-        source: { type: "tool", messageID: "msg_a", id: `call_${asks}` },
+        source: { type: "tool", messageID: "msg_a", id: lastCallId() },
       });
       yield* waitUntil("folder ask", () => allEvents.length > eventsBefore);
       expect(lastAsked()).toMatchObject({
@@ -1566,6 +1607,68 @@ describe("OpenCodeAdapter", () => {
       yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
       expect(yield* ask({ command: "ls -la" })).toBe("asked");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "runs PowerShell commands that only look around on Windows, and none in another shell",
+    () =>
+      Effect.gen(function* () {
+        const POWERSHELL = {
+          path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+          name: "powershell",
+          acceptable: true,
+        };
+        const GIT_BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
+        const asksWith = (
+          environment: NodeJS.ProcessEnv,
+          configs: ReadonlyArray<unknown>,
+          shells: ReadonlyArray<unknown>,
+        ) =>
+          Effect.gen(function* () {
+            const { adapter, calls, allEvents, send, threadId, cwd } = yield* harnessWith(
+              {
+                "agent.list": () => ({
+                  data: [
+                    {
+                      id: "build",
+                      mode: "primary",
+                      permissions: [
+                        { action: "*", resource: "*", effect: "allow" },
+                        { action: "read", resource: "*.env", effect: "ask" },
+                      ],
+                    },
+                  ],
+                }),
+                "config.shells": () => shells,
+                "config.get": () => configs,
+              },
+              { platform: "win32", environment },
+            );
+            mkdirSync(join(cwd, ".git"));
+            writeFileSync(join(cwd, ".git", "config"), "");
+            yield* adapter.startSession({ threadId, cwd, runtimeMode: "auto-accept-edits" });
+            return shellAsker({ calls, allEvents, send }).ask;
+          });
+
+        const ask = yield* asksWith({}, [{ type: "document", info: {} }], [POWERSHELL]);
+        expect(yield* ask({ command: "Get-ChildItem -Force | Select-Object Name" })).toBe("ran");
+        expect(yield* ask({ command: "Get-Content package.json" })).toBe("ran");
+        expect(yield* ask({ command: "Get-Content .env" })).toBe("asked");
+        expect(yield* ask({ command: "Remove-Item package.json" })).toBe("asked");
+        // Windows hands a program its arguments as one text, git's included.
+        expect(yield* ask({ command: "git status" })).toBe("asked");
+
+        // The same words mean something else to Git Bash, wherever it is named.
+        for (const [environment, configs, shells] of [
+          [{ Shell: GIT_BASH }, [], [POWERSHELL]],
+          [{}, [{ type: "document", info: { shell: GIT_BASH } }], [POWERSHELL]],
+          [{}, [], [{ path: GIT_BASH, name: "bash", acceptable: true }]],
+          [{}, [], []],
+        ] as const) {
+          const askElsewhere = yield* asksWith(environment, configs, shells);
+          expect(yield* askElsewhere({ command: "ls" })).toBe("asked");
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.live("ignores a stop meant for a turn that already ended", () =>

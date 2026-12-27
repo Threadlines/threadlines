@@ -1003,6 +1003,55 @@ describe("ChatMarkdown", () => {
     }
   });
 
+  it("shows a finished code block whole while its coloring is still behind", async () => {
+    // A cold worker can spend seconds on its first grammar. Holding its mail
+    // after the first piece of code stands in for that.
+    const held: Array<() => void> = [];
+    let sawCode = false;
+    const postMessage = Worker.prototype.postMessage;
+    const workerMail = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+      this: Worker,
+      ...message: unknown[]
+    ) {
+      const send = () => postMessage.apply(this, message as [unknown, StructuredSerializeOptions]);
+      const { kind } = message[0] as { kind?: string };
+      if (sawCode) {
+        held.push(send);
+        return;
+      }
+      sawCode = kind === "stream-append";
+      send();
+    });
+    const code = `const first = 1;\nconst second = 2;\nconst third = "three";`;
+    const blockText = () => document.querySelector(".chat-markdown pre")?.textContent?.trimEnd();
+    const coloredText = () =>
+      [...document.querySelectorAll(".chat-markdown-shiki .line")]
+        .map((line) => line.textContent)
+        .join("\n")
+        .trimEnd();
+    const screen = await render(
+      <ChatMarkdown text={"```ts\nconst first"} cwd="/repo/project" isStreaming />,
+    );
+
+    try {
+      await vi.waitFor(() => expect(coloredText()).toBe("const first"), { timeout: 10_000 });
+
+      await screen.rerender(
+        <ChatMarkdown text={`\`\`\`ts\n${code}\n\`\`\``} cwd="/repo/project" />,
+      );
+      await vi.waitFor(() => expect(blockText()).toBe(code));
+      expect(coloredText()).toBe("const first");
+
+      workerMail.mockRestore();
+      for (const send of held.splice(0)) send();
+      await vi.waitFor(() => expect(coloredText()).toBe(code), { timeout: 10_000 });
+      expect(blockText()).toBe(code);
+    } finally {
+      workerMail.mockRestore();
+      await screen.unmount();
+    }
+  });
+
   it("draws math the ways models write it and leaves prices and shell variables alone", async () => {
     const text = [
       "Sorting is $O(n \\log n)$ and \\(a+b\\) is short.",

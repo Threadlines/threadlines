@@ -92,6 +92,7 @@ const serverSuites = {
     "src/provider/antigravity/AntigravityUserConfig.test.ts",
     "src/provider/opencode/OpenCodeBinary.test.ts",
     "src/provider/opencode/OpenCodeDownload.test.ts",
+    "src/provider/opencode/OpenCodeReadOnlyPowerShell.test.ts",
   ],
   git: [
     "src/vcs/JjVcsDriver.test.ts",

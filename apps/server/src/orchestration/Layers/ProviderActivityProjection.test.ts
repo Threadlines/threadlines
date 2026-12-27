@@ -2,6 +2,7 @@ import {
   EventId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderItemId,
   type ProviderRuntimeEvent,
   RuntimeItemId,
   RuntimeRequestId,
@@ -58,6 +59,27 @@ describe("ProviderActivityProjection", () => {
     expect(second.id).toBe(first.id);
     expect(second.payload).toMatchObject({ toolCallId: "call-1", detail: "Scanning 2 of 10" });
     expect(progress("Scanning 1 of 10", "call-2").id).not.toBe(first.id);
+  });
+
+  it("says which call an approval is for, however its provider names the call", () => {
+    const requested = (call: Pick<ProviderRuntimeEvent, "itemId" | "providerRefs">) =>
+      projectRuntimeEventToActivities({
+        type: "request.opened",
+        eventId: EventId.make("evt-approval"),
+        provider: ProviderDriverKind.make("claudeAgent"),
+        threadId: ThreadId.make("thread-1"),
+        createdAt: "2026-12-27T00:00:00.000Z",
+        requestId: RuntimeRequestId.make("req-1"),
+        ...call,
+        payload: { requestType: "command_execution_approval", detail: "npm test" },
+      } satisfies ProviderRuntimeEvent)[0]?.payload;
+    expect(requested({ itemId: RuntimeItemId.make("call-1") })).toMatchObject({
+      toolCallId: "call-1",
+    });
+    expect(
+      requested({ providerRefs: { providerItemId: ProviderItemId.make("call-2") } }),
+    ).toMatchObject({ toolCallId: "call-2" });
+    expect(requested({})).not.toHaveProperty("toolCallId");
   });
 
   it("names the session's provider on agent tool calls and on no other tool", () => {

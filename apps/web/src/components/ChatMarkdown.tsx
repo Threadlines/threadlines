@@ -339,7 +339,6 @@ function streamTokenStyle(token: StreamToken): CSSProperties | undefined {
 }
 
 const EMPTY_STREAM_TOKENS: readonly StreamToken[] = [];
-const EMPTY_STREAM_LINES: ReactNode[] = [];
 
 /**
  * One line, shaped exactly like Shiki's `codeToHtml` output down to the newline
@@ -367,7 +366,17 @@ interface StreamLineBuild {
   lines: ReactNode[];
   /** Where the last (still growing) line starts in the token array. */
   lineStart: number;
+  /** The text of every final line, newlines included. */
+  finalText: string;
 }
+
+/** The part of a block the worker has colored so far, and the text it covers. */
+interface ColoredCode {
+  readonly lines: readonly ReactNode[];
+  readonly text: string;
+}
+
+const NOTHING_COLORED: ColoredCode = { lines: [], text: "" };
 
 /**
  * Rebuilds only the last line and whatever followed it: a recall never reaches
@@ -375,21 +384,35 @@ interface StreamLineBuild {
  * and React skips the ones it already rendered. That is what keeps a 500-line
  * block costing the same per flush as a five-line one.
  */
-function buildStreamLines(build: StreamLineBuild, tokens: readonly StreamToken[]): ReactNode[] {
+function buildStreamLines(build: StreamLineBuild, tokens: readonly StreamToken[]): ColoredCode {
   if (build.lines.length > 0) build.lines.length -= 1;
   let lineTokens: StreamToken[] = [];
+  let lineText = "";
   for (let index = build.lineStart; index < tokens.length; index += 1) {
     const token = tokens[index]!;
     if (token.content === "\n") {
       build.lines.push(renderStreamLine(lineTokens, build.lines.length));
+      build.finalText += `${lineText}\n`;
       lineTokens = [];
+      lineText = "";
       build.lineStart = index + 1;
       continue;
     }
     lineTokens.push(token);
+    lineText += token.content;
   }
   build.lines.push(renderStreamLine(lineTokens, build.lines.length));
-  return [...build.lines];
+  return { lines: [...build.lines], text: build.finalText + lineText };
+}
+
+/**
+ * A block's code as the tokenizer gets it: without the trailing newline
+ * react-markdown adds, so every delta stays a pure append, and with the one
+ * kind of line ending its tokens come back with.
+ */
+function toStreamedCode(code: string): string {
+  const unixCode = code.includes("\r") ? code.replace(/\r\n?/gu, "\n") : code;
+  return unixCode.endsWith("\n") ? unixCode.slice(0, -1) : unixCode;
 }
 
 interface CodeBlockStream {
@@ -397,7 +420,7 @@ interface CodeBlockStream {
   readonly language: string;
   readonly theme: DiffThemeName;
   readonly build: StreamLineBuild;
-  /** Code already handed to the tokenizer, without the trailing newline. */
+  /** Code already handed to the tokenizer (see {@link toStreamedCode}). */
   sent: string;
 }
 
@@ -415,8 +438,10 @@ interface ChatCodeBlockProps {
  * tokens, so the block is colored as it arrives instead of only once it closes.
  * When it settles the stream is flushed and the one-shot HTML requested, but
  * the streamed tokens stay on screen until that HTML lands: a block that has
- * color never drops back to plain. Blocks that mount already settled (history,
- * cache hits) skip the stream entirely.
+ * color never drops back to plain. Text the worker hasn't colored yet follows
+ * the tokens in plain, because a busy worker can run seconds behind and the
+ * reader needs the whole block either way. Blocks that mount already settled
+ * (history, cache hits) skip the stream entirely.
  */
 function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
   const { isStreaming, themeName } = useContext(MarkdownDocumentContext);
@@ -424,7 +449,7 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
   const language = extractFenceLanguage(className);
   const cacheKey = createHighlightCacheKey(code, language, themeName);
   const [highlighted, setHighlighted] = useState<{ cacheKey: string; html: string } | null>(null);
-  const [streamLines, setStreamLines] = useState<ReactNode[]>(EMPTY_STREAM_LINES);
+  const [colored, setColored] = useState<ColoredCode>(NOTHING_COLORED);
   const streamRef = useRef<CodeBlockStream | null>(null);
 
   // The state copy keeps the block highlighted after the shared cache evicts it.
@@ -441,10 +466,7 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
       return;
     }
 
-    // `code` carries the trailing newline react-markdown adds. The tokenizer
-    // gets the text without it so every delta stays a pure append; the blank
-    // last line it stands for is added back at render.
-    const streamed = code.endsWith("\n") ? code.slice(0, -1) : code;
+    const streamed = toStreamedCode(code);
     let stream = streamRef.current;
     if (
       stream &&
@@ -456,20 +478,20 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
       stream.handle.dispose();
       streamRef.current = null;
       stream = null;
-      setStreamLines(EMPTY_STREAM_LINES);
+      setColored(NOTHING_COLORED);
     }
     if (!stream) {
       const opened: CodeBlockStream = {
         handle: openStreamingHighlight(language, themeName),
         language,
         theme: themeName,
-        build: { lines: [], lineStart: 0 },
+        build: { lines: [], lineStart: 0, finalText: "" },
         sent: "",
       };
       streamRef.current = opened;
       stream = opened;
       opened.handle.subscribe((tokens) => {
-        setStreamLines(buildStreamLines(opened.build, tokens));
+        setColored(buildStreamLines(opened.build, tokens));
       });
     }
     if (streamed.length > stream.sent.length) {
@@ -504,7 +526,7 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
     if (highlightedHtml === null) return;
     streamRef.current?.handle.dispose();
     streamRef.current = null;
-    setStreamLines((previous) => (previous.length === 0 ? previous : EMPTY_STREAM_LINES));
+    setColored(NOTHING_COLORED);
   }, [highlightedHtml]);
 
   useEffect(
@@ -524,19 +546,22 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
       <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
     );
   }
-  if (streamLines.length === 0) {
+  const streamedCode = toStreamedCode(code);
+  // Tokens for text the block no longer holds (a retry, an edit) are stale.
+  if (colored.lines.length === 0 || !streamedCode.startsWith(colored.text)) {
     return plain;
   }
   // The settled HTML keeps the trailing newline as one more empty line;
   // matching it here is what stops the block growing a row when it swaps in.
   // The pre mirrors that HTML's own (`class="diffs"`, no inline colors).
-  const lines = code.endsWith("\n")
-    ? [...streamLines, renderStreamLine(EMPTY_STREAM_TOKENS, streamLines.length)]
-    : streamLines;
   return (
     <div className="chat-markdown-shiki">
       <pre className="diffs" tabIndex={0}>
-        <code>{lines}</code>
+        <code>
+          {colored.lines}
+          {streamedCode.slice(colored.text.length)}
+          {code.endsWith("\n") ? renderStreamLine(EMPTY_STREAM_TOKENS, colored.lines.length) : null}
+        </code>
       </pre>
     </div>
   );
