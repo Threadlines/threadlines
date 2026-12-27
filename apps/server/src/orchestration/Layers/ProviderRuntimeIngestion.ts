@@ -4874,7 +4874,9 @@ const make = Effect.gen(function* () {
         if (
           endingTurn &&
           (current === undefined ||
-            (currentTurnId !== null && !sameId(currentTurnId, eventTurnId)) ||
+            (currentTurnId !== null &&
+              currentTurnId !== activeTurnId &&
+              !sameId(currentTurnId, eventTurnId)) ||
             (current.session?.status === "starting" && thread.session?.status !== "starting"))
         ) {
           return false;
@@ -5509,7 +5511,7 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "turn.completed" || event.type === "turn.aborted") {
-        if (historyError !== undefined) yield* Effect.fail(historyError);
+        if (historyError !== undefined) return yield* Effect.fail(historyError);
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
         const proposedPlans = detailedThread?.proposedPlans ?? [];
@@ -5929,7 +5931,7 @@ const make = Effect.gen(function* () {
           createdAt: activity.createdAt,
         }),
       ).pipe(Effect.asVoid);
-    });
+    }).pipe(Effect.asVoid);
 
   const processDomainEvent = (event: TurnStartRequestedDomainEvent) =>
     orchestrationEngine.dispatch({

@@ -101,8 +101,8 @@ const emptyDatabase = Layer.build(NodeSqliteClient.layerMemory()).pipe(
 );
 
 /** A stand-in for the read worker that reads `database`. */
-const readerOn = (
-  database: Effect.Effect<SqlClient.SqlClient, unknown, Scope.Scope>,
+const readerOn = <E>(
+  database: Effect.Effect<SqlClient.SqlClient, E, Scope.Scope>,
   usable: boolean,
 ) =>
   Layer.effect(
@@ -145,7 +145,7 @@ const fileDatabase = Effect.acquireRelease(
 
 /** Runs `write` once, just before the wrapped read sends its second statement. */
 const beforeSecondStatement =
-  (write: Effect.Effect<unknown, unknown>) =>
+  <WriteError>(write: Effect.Effect<unknown, WriteError>) =>
   <A, E, R>(read: Effect.Effect<A, E, R>) => {
     // By then the first statement has fixed what a transaction sees.
     let statements = 0;
