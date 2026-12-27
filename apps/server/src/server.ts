@@ -359,7 +359,7 @@ export function disableLoopbackWebsocketCompression(
   return server;
 }
 
-const HttpServerLive = Layer.unwrap(
+const PlatformHttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig;
     const compressTransfers = shouldEnableTransferCompression(config);
@@ -411,6 +411,13 @@ const PlatformServicesLive = ChildEnvironment.layer.pipe(
     ),
   ),
 );
+
+/**
+ * Node's and Bun's HTTP server layers bring plain platform services of their
+ * own, which would hide {@link PlatformServicesLive} from every layer above.
+ * So it goes on top again: git and the agents must start through its spawner.
+ */
+export const HttpServerLive = PlatformServicesLive.pipe(Layer.provideMerge(PlatformHttpServerLive));
 
 // Computer links: this server's links to other
 // computers and what it does for computers linked to it. Each side's reactor
