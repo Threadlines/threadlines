@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  type OrchestrationAwaitedBackgroundTask,
   type OrchestrationEvent,
   type PeerStartInput,
   type PeerWatchEvent,
@@ -18,6 +19,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
@@ -347,6 +349,40 @@ const stopsFor = (events: ReadonlyArray<OrchestrationEvent>, threadId: ThreadId)
     (event) =>
       event.type === "thread.session-stop-requested" && event.payload.threadId === threadId,
   ).length;
+
+/** The thread's agent finished its turn with nothing running. */
+const idleSession = (computer: Computer, threadId: ThreadId) =>
+  computer.engine.dispatch({
+    type: "thread.session.set",
+    commandId: CommandId.make(`idle-${threadId}`),
+    threadId,
+    session: {
+      threadId,
+      status: "ready",
+      providerName: "codex",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      runtimeMode: "auto",
+      activeTurnId: null,
+      lastError: null,
+      updatedAt: AT,
+    },
+    createdAt: AT,
+  });
+
+/** What an agent that doesn't hold the thread has left running there. */
+const otherAgentLeftRunning = (
+  computer: Computer,
+  threadId: ThreadId,
+  tasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask>,
+) =>
+  computer.engine.dispatch({
+    type: "thread.other-agent-tasks.set",
+    commandId: CommandId.make(`other-agent-${tasks.length}-${threadId}`),
+    threadId,
+    participantId: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+    tasks,
+    createdAt: AT,
+  });
 
 /**
  * The thread that asked (PARENT on Windows PC) moves here and takes the
@@ -1457,6 +1493,48 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       const row = yield* computer.request("request-1");
       assert.equal(row.status, "denied");
       assert.equal(row.reportText, "Mac mini doesn't take work from Windows PC.");
+    }),
+  );
+
+  it.effect("a Stop and an unlink reach a command another agent in the thread left running", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer();
+      yield* computer.addLink(DEVICE, "allowed");
+      const { service, threadId } = yield* startedChild(computer, "request-1");
+      yield* idleSession(computer, threadId);
+      assert.equal((yield* service.stopThread(link(), threadId)).status, "not_running");
+      yield* otherAgentLeftRunning(computer, threadId, [{ kind: "command" }]);
+      assert.equal((yield* service.stopThread(link(), threadId)).status, "stopped");
+      assert.equal(stopsFor(yield* computer.events, threadId), 1);
+
+      // Still running, so an unlink owes the stop and asks again until it ends.
+      yield* service.dropLink(DEVICE, { stopRunning: true });
+      const restarted = yield* computer.boot();
+      yield* restarted.startReactor();
+      yield* eventually(
+        Effect.map(computer.events, (events) => stopsFor(events, threadId) === 2),
+        "the stop is asked for again",
+      );
+      yield* otherAgentLeftRunning(computer, threadId, []);
+      yield* TestClock.adjust(OWED_STOPS_RETRY_EVERY);
+      yield* eventually(
+        Effect.map(computer.ledger.listThreadStopsOwed, (owed) => owed.length === 0),
+        "nothing more is owed",
+      );
+      assert.equal(stopsFor(yield* computer.events, threadId), 2);
+    }),
+  );
+
+  it.effect("a release leaves a command another agent in the thread left running", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer();
+      yield* computer.addLink(DEVICE, "allowed");
+      const { service, threadId } = yield* startedChild(computer, "request-1");
+      yield* idleSession(computer, threadId);
+      yield* otherAgentLeftRunning(computer, threadId, [{ kind: "command" }]);
+      yield* service.releaseThread(DEVICE, threadId);
+      assert.equal((yield* computer.request("request-1")).status, "cancelled");
+      assert.isFalse(stopRequestedFor(yield* computer.events, threadId));
     }),
   );
 

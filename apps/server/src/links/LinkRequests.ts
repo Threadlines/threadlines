@@ -110,6 +110,7 @@ import {
 } from "../orchestration/Services/RemoteRequestTurnEnds.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { VerificationReactor } from "../orchestration/Services/VerificationReactor.ts";
+import { hasBackgroundWork } from "../orchestration/sessionBackgroundTasks.ts";
 import { readThreadState } from "../orchestration/threadState.ts";
 import { ProjectionThreadRepository } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
@@ -1267,11 +1268,12 @@ const make = Effect.gen(function* () {
     );
 
   /**
-   * Whether a thread's agent is at work: a turn, a session at work, a
-   * background task. (Unlike isWorking, messages queued for later don't
-   * count: a stop leaves those, and an unlink takes back its own.)
+   * Whether a thread is at work: a turn, a session at work, a background
+   * task, in a room any agent's (`room`) or only the one's whose turn was
+   * last (`any`). (Unlike isWorking, messages queued for later don't count:
+   * a stop leaves those, and an unlink takes back its own.)
    */
-  const isRunning = (thread: OrchestrationThread) => {
+  const isRunning = (thread: OrchestrationThread, backgroundWork: "any" | "room") => {
     const session = thread.session;
     return (
       thread.latestTurn?.state === "running" ||
@@ -1279,25 +1281,16 @@ const make = Effect.gen(function* () {
         (session.activeTurnId !== null ||
           session.status === "running" ||
           session.status === "starting" ||
-          (session.pendingBackgroundTaskCount ?? 0) > 0))
+          hasBackgroundWork(session, backgroundWork)))
     );
   };
 
   /** Whether a thread still has anything going: a turn, a session at work, a
    *  check-back that would wake it later, queued messages. */
-  const isWorking = (thread: OrchestrationThread) => {
-    const session = thread.session;
-    return (
-      thread.latestTurn?.state === "running" ||
-      (session !== null &&
-        (session.activeTurnId !== null ||
-          session.status === "running" ||
-          session.status === "starting" ||
-          (session.pendingBackgroundTaskCount ?? 0) > 0)) ||
-      hasLiveCheckBack(thread) ||
-      (thread.queuedFollowUps ?? []).length > 0
-    );
-  };
+  const isWorking = (thread: OrchestrationThread) =>
+    isRunning(thread, "room") ||
+    hasLiveCheckBack(thread) ||
+    (thread.queuedFollowUps ?? []).length > 0;
 
   /** Which turn a thread is at, for telling "still at it" from "moved on". */
   const turnKeyOf = (thread: OrchestrationThread) => thread.latestTurn?.turnId ?? "none";
@@ -1376,7 +1369,8 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const current = yield* readThreadOrFail(threadId);
-        if (current === undefined || !isRunning(current)) return;
+        // What another agent left running isn't from the request's turn.
+        if (current === undefined || !isRunning(current, "any")) return;
         const starts = yield* readTurnStarts(threadId);
         const newest = [...starts].reduce<readonly [string, number] | null>(
           (last, entry) => (last === null || entry[1] > last[1] ? entry : last),
@@ -1834,7 +1828,7 @@ const make = Effect.gen(function* () {
             if (thread === undefined || thread.deletedAt !== null) return;
             if (thread.remoteOrigin?.linkDeviceId !== deviceId) return;
             // A check-back would wake it later with nobody there to hear back.
-            if (!isRunning(thread) && !hasLiveCheckBack(thread)) return;
+            if (!isRunning(thread, "room") && !hasLiveCheckBack(thread)) return;
             // A turn asked for once the link was off is this computer's user's.
             const turnsBefore = options?.turnsBefore;
             const requestedAt = thread.latestTurn?.requestedAt;
@@ -1920,7 +1914,11 @@ const make = Effect.gen(function* () {
     for (const owed of stops.value) {
       yield* Effect.gen(function* () {
         const thread = yield* ownedThread(owed.linkDeviceId, owed.threadId);
-        if (thread === undefined || !isRunning(thread) || turnKeyOf(thread) !== owed.turnKey) {
+        if (
+          thread === undefined ||
+          !isRunning(thread, "room") ||
+          turnKeyOf(thread) !== owed.turnKey
+        ) {
           yield* ledger.clearThreadStopOwed(owed);
           yield* Effect.logInfo("link requests saw an unlinked link's thread stop", {
             threadId: owed.threadId,
