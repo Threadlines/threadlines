@@ -8,7 +8,8 @@ import { isGitRepository } from "../git/Utils.ts";
  * ends with its final capture, so a checkout without git (a general chat's
  * scratch folder, a project outside git) has its turns ended by ingestion
  * instead. Ingestion and the checkpoint reactor read this one answer, so each
- * turn is ended by exactly one of them.
+ * turn is ended by exactly one of them. A stopped turn is always ingestion's:
+ * a capture ends a turn only as completed or failed.
  */
 export function checkoutEndsTurnsWithCheckpoints(
   context: { readonly worktreePath: string | null; readonly workspaceRoot: string } | undefined,

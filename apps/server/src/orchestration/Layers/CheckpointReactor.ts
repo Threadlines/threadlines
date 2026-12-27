@@ -9,6 +9,7 @@ import {
   type OrchestrationLatestTurn,
   type OrchestrationThreadDiffStat,
   type OrchestrationThreadActivity,
+  type OrchestrationTurnEndState,
   type ProjectId,
   ThreadId,
   type ThreadParticipantId,
@@ -123,19 +124,6 @@ function sharedCheckoutFilesFromDerivedDiff(input: {
   );
 
   return onlyContainsProviderPaths ? input.derivedFiles.map((file) => ({ ...file })) : null;
-}
-
-function checkpointStatusFromRuntime(status: string | undefined): "ready" | "missing" | "error" {
-  switch (status) {
-    case "failed":
-      return "error";
-    case "cancelled":
-    case "interrupted":
-      return "missing";
-    case "completed":
-    default:
-      return "ready";
-  }
 }
 
 function targetUserMessageIdForCheckpointRewind(input: {
@@ -605,11 +593,11 @@ const make = Effect.gen(function* () {
       };
       readonly cwd: string;
       readonly turnCount: number;
-      readonly status: "ready" | "missing" | "error";
       readonly assistantMessageId: MessageId | undefined;
       readonly providerSummaryFiles: ReadonlyArray<OrchestrationCheckpointFile> | undefined;
       readonly refreshSharedCheckoutSummaryFromCheckpoint: boolean;
-      readonly completesTurn: boolean;
+      /** How the turn ended; null while it still runs. */
+      readonly turnEnd: OrchestrationTurnEndState | null;
       /** When the turn's diff window opened (turn start). Undefined falls back
        * to the instantaneous live-session check alone. */
       readonly turnWindowStartIso: string | undefined;
@@ -767,7 +755,7 @@ const make = Effect.gen(function* () {
       // Only a turn's final capture measures: the rollup adds later turns' live
       // summaries on top of the newest measurement, so a mid-turn one would
       // freeze the badge while that same turn keeps editing.
-      const threadDiffStat = input.completesTurn
+      const threadDiffStat = input.turnEnd
         ? yield* measureThreadDiffStat({
             threadId: input.threadId,
             turnId: input.turnId,
@@ -780,6 +768,7 @@ const make = Effect.gen(function* () {
           })
         : undefined;
 
+      const status = input.turnEnd === "error" ? "error" : "ready";
       yield* orchestrationEngine.dispatch({
         type: "thread.turn.diff.complete",
         commandId: serverCommandId("checkpoint-turn-diff-complete"),
@@ -787,12 +776,14 @@ const make = Effect.gen(function* () {
         turnId: input.turnId,
         completedAt: input.createdAt,
         checkpointRef: targetCheckpointRef,
-        status: input.status,
+        status,
         files,
         ...(threadDiffStat !== undefined ? { threadDiffStat } : {}),
         assistantMessageId,
         checkpointTurnCount: input.turnCount,
-        completesTurn: input.completesTurn,
+        // A capture ends a turn as completed or failed. One that was stopped is
+        // ingestion's to end (turnEnd.ts).
+        completesTurn: input.turnEnd === "completed" || input.turnEnd === "error",
         createdAt: input.createdAt,
       });
       yield* appendCheckpointFileChangeActivity({
@@ -808,10 +799,10 @@ const make = Effect.gen(function* () {
         turnId: input.turnId,
         checkpointTurnCount: input.turnCount,
         checkpointRef: targetCheckpointRef,
-        status: input.status,
+        status,
         createdAt: input.createdAt,
       });
-      if (input.completesTurn) {
+      if (input.turnEnd) {
         yield* receiptBus.publish({
           type: "turn.processing.quiesced",
           threadId: input.threadId,
@@ -832,7 +823,7 @@ const make = Effect.gen(function* () {
           summary: "Checkpoint captured",
           payload: {
             turnCount: input.turnCount,
-            status: input.status,
+            status,
           },
           turnId: input.turnId,
           createdAt: input.createdAt,
@@ -946,11 +937,10 @@ const make = Effect.gen(function* () {
         thread,
         cwd: checkpointCwd,
         turnCount: nextTurnCount,
-        status: checkpointStatusFromRuntime(event.payload.state),
         assistantMessageId: undefined,
         providerSummaryFiles,
         refreshSharedCheckoutSummaryFromCheckpoint: true,
-        completesTurn: true,
+        turnEnd: turnEndStateFromRuntime(event.payload.state),
         turnWindowStartIso: turnWindowStartIsoForThread(thread, turnId),
         createdAt: event.createdAt,
       });
@@ -1018,11 +1008,10 @@ const make = Effect.gen(function* () {
       thread,
       cwd: checkpointCwd,
       turnCount: checkpointTurnCount,
-      status: "ready",
       assistantMessageId: event.payload.assistantMessageId ?? undefined,
       providerSummaryFiles: event.payload.files,
       refreshSharedCheckoutSummaryFromCheckpoint: false,
-      completesTurn,
+      turnEnd: completesTurn ? "completed" : null,
       turnWindowStartIso: turnWindowStartIsoForThread(thread, turnId),
       createdAt: event.payload.completedAt,
     });

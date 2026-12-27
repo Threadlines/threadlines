@@ -5490,9 +5490,12 @@ const make = Effect.gen(function* () {
         const proposedPlans = detailedThread?.proposedPlans ?? [];
         const turnId = toTurnId(event.turnId);
         if (turnId) {
-          // A turn ends with its final checkpoint, and a checkout without git
-          // gets none, so its turn ends here, below, once everything the turn
-          // said has been recorded: no other reactor can promise that order.
+          const endState =
+            event.type === "turn.completed" ? turnEndStateFromRuntime(event.payload.state) : null;
+          // A turn ends with its final checkpoint, but a checkout without git
+          // gets none, and a stopped turn's can't say it was stopped. Those end
+          // here, below, once everything the turn said has been recorded: no
+          // other reactor can promise that order.
           const endsWithoutCheckpoint =
             event.type === "turn.completed" &&
             shouldApplyThreadLifecycle &&
@@ -5502,6 +5505,9 @@ const make = Effect.gen(function* () {
                 .pipe(Effect.map(Option.getOrUndefined)),
             );
           const assistantMessageIds = yield* getAssistantMessageIdsForTurn(thread.id, turnId);
+          const stopped =
+            endState === "interrupted" &&
+            (shouldApplyThreadLifecycle || assistantMessageIds.size > 0);
           yield* Effect.forEach(
             assistantMessageIds,
             (assistantMessageId) =>
@@ -5517,10 +5523,7 @@ const make = Effect.gen(function* () {
                 // The turn end below carries the turn's own state; with a
                 // checkpoint, a failed turn waits for the capture's "error"
                 // rather than settling here as completed.
-                completesTurn:
-                  event.type === "turn.completed" &&
-                  !endsWithoutCheckpoint &&
-                  normalizeRuntimeTurnState(event.payload.state) !== "failed",
+                completesTurn: endState === "completed" && !endsWithoutCheckpoint,
               }),
             { concurrency: 1 },
           ).pipe(Effect.asVoid);
@@ -5613,13 +5616,13 @@ const make = Effect.gen(function* () {
           if (shouldApplyThreadLifecycle) {
             yield* sealSubagentResultState(thread.id, `${thread.id}:${turnId}:`);
           }
-          if (endsWithoutCheckpoint && event.type === "turn.completed") {
+          if (endState !== null && (endsWithoutCheckpoint || stopped)) {
             yield* orchestrationEngine.dispatch({
               type: "thread.turn.complete",
               commandId: providerCommandId(event, "turn-complete-without-checkpoint"),
               threadId: thread.id,
               turnId,
-              state: turnEndStateFromRuntime(event.payload.state),
+              state: endState,
               completedAt: now,
               createdAt: now,
             });

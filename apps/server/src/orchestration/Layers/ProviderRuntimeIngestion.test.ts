@@ -2680,7 +2680,7 @@ describe("ProviderRuntimeIngestion", () => {
     expect(failed?.latestTurn).toMatchObject({ turnId: "turn-failed", state: "error" });
   });
 
-  it("leaves a git checkout's turn for its final checkpoint to end", async () => {
+  it("leaves a git checkout's turn for its final checkpoint to end, unless it was stopped", async () => {
     const harness = await createHarness();
     const threadId = asThreadId("thread-1");
     const provider = ProviderDriverKind.make("codex");
@@ -2706,6 +2706,31 @@ describe("ProviderRuntimeIngestion", () => {
     await harness.drain();
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
     expect(thread?.latestTurn).toMatchObject({ turnId: "turn-git", state: "running" });
+
+    // Cut short halfway through its reply, without a stop from the user.
+    const stoppedId = asTurnId("turn-git-stopped");
+    const stoppedEvent = { provider, threadId, createdAt: now, turnId: stoppedId };
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("git-stopped-start"),
+      ...stoppedEvent,
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("git-stopped-delta"),
+      ...stoppedEvent,
+      itemId: "msg-git-stopped",
+      payload: { streamKind: "assistant_text", delta: "Partial" },
+    } as never);
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("git-stopped-done"),
+      ...stoppedEvent,
+      payload: { state: "interrupted" },
+    });
+    await harness.drain();
+    const after = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(after?.latestTurn).toMatchObject({ turnId: stoppedId, state: "interrupted" });
   });
 
   it("settles a running session from a fresh provider thread idle signal", async () => {
