@@ -24,6 +24,7 @@ import type {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { getModelSelectionBooleanOptionValue } from "@threadlines/shared/model";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { numberedRoomHandle, roomAgentKey } from "@threadlines/shared/threadParticipants";
 
@@ -84,6 +85,21 @@ export function sentAgentModel(
   return (
     thread.sentModels?.[roomAgentKey(participantId)] ?? currentAgentModel(thread, participantId)
   );
+}
+
+/** Whether this pick runs with Fast Mode, which can spend usage credits. */
+export const picksFastMode = (selection: ModelSelection): boolean =>
+  getModelSelectionBooleanOptionValue(selection, "fastMode") === true;
+
+/** The pick with only Fast Mode changed, or undefined when it is off already. */
+export function turnFastModeOff(selection: ModelSelection | undefined): ModelSelection | undefined {
+  if (selection === undefined || !picksFastMode(selection)) return undefined;
+  return {
+    ...selection,
+    options: (selection.options ?? []).map((option) =>
+      option.id === "fastMode" ? { ...option, value: false } : option,
+    ),
+  };
 }
 
 /**

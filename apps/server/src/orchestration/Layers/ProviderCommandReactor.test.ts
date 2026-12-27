@@ -4593,6 +4593,37 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.modelSelection.instanceId).toBe(primary);
     });
 
+    it("retries from the Fable pick when routing kept the failed send in place", async () => {
+      const picked = { ...fable, instanceId: alternate.instanceId };
+      const providers = [claude(primary, 13), claude(picked.instanceId, 40, false)];
+      const harness = await enrolled(providers);
+      await startTurn(harness, "first", { composer: "typed", modelSelection: fable });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+
+      // The chat's account resets first, but loses its Fable reading before Retry.
+      harness.sendTurn.mockImplementationOnce(() => Effect.die(new Error("Send failed")));
+      await startTurn(harness, "retry this message", {
+        composer: "typed",
+        modelSelection: picked,
+        createdAt: new Date().toISOString(),
+      });
+      await waitFor(async () => (await projectedSession(harness))?.lastError != null);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: fable });
+      providers[0] = claude(primary, 13, false);
+      nextStart(harness, { resumed: true });
+
+      await repeat(harness, "thread.turn.retry");
+
+      expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+        input: "retry this message",
+        modelSelection: picked,
+        requireSharedHistory: true,
+      });
+    });
+
     it("still checks Fable on the automatic account after a failed return and another failed move", async () => {
       const third = ProviderInstanceId.make("codex-third");
       const providers = [claude(primary, 40), claude(alternate.instanceId, 13), claude(third, 60)];
@@ -5422,6 +5453,108 @@ describe("ProviderCommandReactor", () => {
       expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ modelSelection: alternate, input: "keep-account" }),
       );
+    });
+
+    /** Age the usage reading without changing its reset time. */
+    const hourOld = (login: ServerProvider): ServerProvider => ({
+      ...login,
+      accountUsage: {
+        ...login.accountUsage!,
+        checkedAt: new Date(Date.parse(login.checkedAt) - 3_600_000).toISOString(),
+      },
+    });
+    /** A fallback model does not prove that another account can run the same model. */
+    const manualOnly = (login: ServerProvider): ServerProvider => ({
+      ...login,
+      models: login.models.map((model) => ({ ...model, fallbackOnly: true as const })),
+    });
+    /** The same two accounts with no cap set on either. */
+    const uncapped = accounts.map(({ instanceId }) => ({ instanceId }));
+    /** Give the chat a previous account so the next pick requires a resume. */
+    const afterFirstTurn = async (
+      providers: ServerProvider[],
+      pool: typeof accounts | typeof uncapped,
+    ) => {
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: pool },
+        getProviders: () => providers,
+      });
+      await startTurn(harness, "first", { composer: "typed" });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      await endTurn(harness);
+      return harness;
+    };
+    /** Types a message with the other account picked in the message box. */
+    const typeOnPick = async (harness: Awaited<ReturnType<typeof createHarness>>) => {
+      await startTurn(harness, "second", {
+        composer: "typed",
+        modelSelection: alternate,
+        createdAt: new Date().toISOString(),
+      });
+      await harness.drain();
+    };
+
+    // Each row is one reason the same move would be refused as an automatic switch.
+    it.each([
+      {
+        scenario: "every usage reading is an hour old and no cap is set",
+        logins: () => [hourOld(reading(primary)), hourOld(reading(alternate.instanceId))],
+        pool: uncapped,
+      },
+      {
+        scenario: "the chat's own account lists the model for manual use only",
+        logins: () => [manualOnly(reading(primary)), reading(alternate.instanceId)],
+        pool: accounts,
+      },
+    ])("sends a typed message on the user's pick when $scenario", async ({ logins, pool }) => {
+      const harness = await afterFirstTurn(logins(), pool);
+      nextStart(harness, { resumed: true });
+
+      await typeOnPick(harness);
+
+      expect(harness.sendTurn.mock.calls.map(([turn]) => turn)).toMatchObject([
+        { input: "first", modelSelection: { instanceId: primary } },
+        { input: "second", modelSelection: alternate },
+      ]);
+    });
+
+    // Each row changes usage during startup, with either a 90% cap or an uncapped, stale reading.
+    it.each([
+      {
+        scenario: "it reaches its cap while its session starts",
+        pool: accounts,
+        aged: (login: ServerProvider) => login,
+        usedOnceStarted: 90,
+      },
+      {
+        scenario: "an old reading shows the uncapped account is out of usage during startup",
+        pool: uncapped,
+        aged: hourOld,
+        usedOnceStarted: 100,
+      },
+    ])("withholds the user's pick when $scenario", async ({ pool, aged, usedOnceStarted }) => {
+      const providers = [aged(reading(primary)), aged(reading(alternate.instanceId))];
+      const harness = await afterFirstTurn(providers, pool);
+      // From here the pick resets first, so no reset order can move the typed message off it.
+      providers[1] = aged(reading(alternate.instanceId, 25, 8));
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = aged(reading(alternate.instanceId, usedOnceStarted));
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+
+      await typeOnPick(harness);
+
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
     });
 
     it("refuses a target removed from the registry during checkpoint capture", async () => {
@@ -13208,6 +13341,11 @@ describe("ProviderCommandReactor", () => {
       return thread?.latestTurn?.state === "completed" && thread.session?.activeTurnId === turnId;
     });
 
+    const steerPick = (fastMode: boolean): ModelSelection => ({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5-codex",
+      options: [{ id: "fastMode", value: fastMode }],
+    });
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.follow-up.submit",
@@ -13220,6 +13358,7 @@ describe("ProviderCommandReactor", () => {
           text: "adjust the running command",
           attachments: [],
         },
+        modelSelection: steerPick(false),
         createdAt: "2026-01-01T00:00:04.000Z",
       }),
     );
@@ -13231,10 +13370,32 @@ describe("ProviderCommandReactor", () => {
       expectedTurnId: turnId,
       messageId: asMessageId("user-message-follow-up"),
       input: "adjust the running command",
+      // Sent without Fast Mode, so a turn running on it leaves it.
+      fastModeOff: true,
     });
 
     // The reactor accepts the follow-up message only after steerTurn resolves.
     await waitFor(async () => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-follow-up-fast"),
+          threadId: ThreadId.make("thread-1"),
+          turnId,
+          message: {
+            messageId: asMessageId("user-message-follow-up-fast"),
+            role: "user",
+            text: "and keep it fast",
+            attachments: [],
+          },
+          modelSelection: steerPick(true),
+          createdAt: "2026-01-01T00:00:05.000Z",
+        }),
+      );
+      await waitFor(() => harness.steerTurn.mock.calls.length === 2);
+      expect(harness.steerTurn.mock.calls[1]?.[0]).not.toHaveProperty("fastModeOff");
+      await harness.drain();
+
       const readModel = await harness.readModel();
       const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
       return (
@@ -13255,6 +13416,100 @@ describe("ProviderCommandReactor", () => {
       turnId,
     });
   });
+
+  it.each([
+    { saved: "on", fast: true },
+    { saved: "off", fast: false },
+  ])(
+    "keeps Fast Mode off after a steer turned it off, in a chat saved with it $saved",
+    async ({ fast }) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-fast");
+      const pick = (fastMode: boolean, effort: string): ModelSelection => ({
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+        options: [
+          { id: "effort", value: effort },
+          { id: "fastMode", value: fastMode },
+        ],
+      });
+      const start = (id: string, createdAt: string, modelSelection?: ModelSelection) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(`cmd-${id}`),
+            threadId,
+            message: { messageId: asMessageId(id), role: "user", text: id, attachments: [] },
+            ...(modelSelection ? { modelSelection } : {}),
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt,
+          }),
+        );
+      const session = (status: "running" | "ready", updatedAt: string) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-fast-session-${status}`),
+            threadId,
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: status === "running" ? turnId : null,
+              lastError: null,
+              updatedAt,
+            },
+            createdAt: updatedAt,
+          }),
+        );
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("cmd-fast-saved"),
+          threadId,
+          modelSelection: pick(fast, "high"),
+        }),
+      );
+      // A message that waited in the queue runs on its own pick, which the chat doesn't save.
+      await start("fast-turn", "2026-01-01T00:00:01.000Z", pick(true, "low"));
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await session("running", "2026-01-01T00:00:02.000Z");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-fast-steer"),
+          threadId,
+          turnId,
+          message: {
+            messageId: asMessageId("fast-steer"),
+            role: "user",
+            text: "go on",
+            attachments: [],
+          },
+          modelSelection: pick(false, "medium"),
+          createdAt: "2026-01-01T00:00:03.000Z",
+        }),
+      );
+      await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+      await harness.drain();
+      await session("ready", "2026-01-01T00:00:04.000Z");
+
+      // Not the user's message, so it brings no pick of its own.
+      await start("later-turn", "2026-01-01T00:00:05.000Z");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: pick(false, "low"),
+      });
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.modelSelection).toEqual(pick(false, "high"));
+      expect(thread?.sentModels?.primary).toEqual(pick(false, "low"));
+    },
+  );
 
   it("steers a queued follow-up immediately on thread.follow-up.send-now and leaves others queued", async () => {
     const harness = await createHarness();
@@ -15434,10 +15689,15 @@ describe("ProviderCommandReactor", () => {
     ).toBe(false);
   });
 
-  it("sends a steer that missed its turn as the next turn", async () => {
+  it("sends a steer that missed its turn as the next turn, on what the message box showed", async () => {
     const harness = await createHarness();
     const turnId = asTurnId("turn-stale");
     const messageId = asMessageId("user-message-stale-follow-up");
+    const pick: ModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5-codex",
+      options: [{ id: "fastMode", value: false }],
+    };
 
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -15480,6 +15740,9 @@ describe("ProviderCommandReactor", () => {
           text: "continue after the stale turn",
           attachments: [],
         },
+        modelSelection: pick,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
         createdAt: "2026-01-01T00:00:02.000Z",
       }),
     );
@@ -15491,6 +15754,8 @@ describe("ProviderCommandReactor", () => {
       threadId: ThreadId.make("thread-1"),
       messageId,
       input: "continue after the stale turn",
+      modelSelection: pick,
+      interactionMode: "plan",
     });
 
     const readModel = await harness.readModel();
@@ -15499,6 +15764,7 @@ describe("ProviderCommandReactor", () => {
       role: "user",
       text: "continue after the stale turn",
     });
+    expect(thread?.runtimeMode).toBe("full-access");
     expect(thread?.queuedFollowUps ?? []).toEqual([]);
     expect(thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed")).toBe(
       false,

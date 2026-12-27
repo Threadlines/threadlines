@@ -26,7 +26,7 @@ import { createContext, useContext, useMemo, useState, type ReactNode } from "re
 
 import { activeParticipants } from "@threadlines/shared/threadParticipants";
 
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { getPickerModelName, resolveSessionProviderDetails } from "../chat/providerIconUtils";
 import {
   describedAwaitedTasks,
@@ -453,7 +453,7 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
           <HoverCardDetailRow
             icon={
               provider || instanceId ? (
-                <ProviderGlyph
+                <ProviderInstanceIconById
                   instanceId={instanceId}
                   driverKind={provider}
                   environmentId={thread.environmentId}

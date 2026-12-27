@@ -61,7 +61,7 @@ import { formatCheckBackCountdownShort, nextCheckBack } from "../chat/checkBacks
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { getPickerModelName, resolveSessionProviderRef } from "../chat/providerIconUtils";
-import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "../chat/ProviderInstanceIcon";
 import { isRoom, roomAgentDisplayName } from "../../rooms";
 import { useServerProviders } from "../../rpc/serverState";
 import { prStatusIndicator, resolveTerminalStatus } from "../ThreadStatusIndicators";
@@ -634,7 +634,7 @@ export function ThreadProviderGlyph({ thread }: { thread: SidebarThreadSummary }
     return null;
   }
   return (
-    <ProviderGlyph
+    <ProviderInstanceIconById
       instanceId={instanceId}
       driverKind={driverKind}
       environmentId={thread.environmentId}

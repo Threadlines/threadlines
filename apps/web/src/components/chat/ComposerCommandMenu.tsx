@@ -284,15 +284,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       }}
     >
       {props.item.type === "room-agent" && props.item.entry ? (
-        <ProviderInstanceIcon
-          instanceId={props.item.entry.instanceId}
-          driverKind={props.item.entry.driverKind}
-          displayName={props.item.entry.displayName}
-          accentColor={props.item.entry.accentColor}
-          showBadge={false}
-          className="size-4"
-          iconClassName="size-4"
-        />
+        <ProviderInstanceIcon account={props.item.entry} className="size-4" />
       ) : null}
       {props.item.type === "plugin" ? (
         <PlugIcon className="size-4 shrink-0 text-muted-foreground" />

@@ -30,7 +30,7 @@ import { resolveModelPickerEmptyState } from "./modelPickerEmptyState";
 import { buildModelPickerSearchText, scoreModelPickerSearch } from "./modelPickerSearch";
 import { Combobox, ComboboxEmpty, ComboboxInput, ComboboxListVirtualized } from "../ui/combobox";
 import { ModelEsque } from "./providerIconUtils";
-import { ProviderGlyph } from "./ProviderInstanceIcon";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import {
   modelPickerJumpCommandForIndex,
   modelPickerJumpIndexFromCommand,
@@ -54,8 +54,8 @@ type ModelPickerItem = {
   promoLabel?: string;
   instanceId: ProviderInstanceId;
   driverKind: ProviderDriverKind;
-  instanceDisplayName: string;
-  instanceAccentColor?: string | undefined;
+  /** The account the model belongs to. */
+  entry: ProviderInstanceEntry;
   continuationGroupKey?: string | undefined;
   isDefault?: boolean | undefined;
 };
@@ -73,10 +73,8 @@ type ModelPickerTab = {
   kind: "favorites" | "instance";
   modelCount: number;
   models: ReadonlyArray<ModelPickerItem>;
-  /** Set on an instance tab: whose glyph it draws. */
-  instanceId?: ProviderInstanceId;
-  driverKind?: ProviderDriverKind;
-  accentColor?: string | undefined;
+  /** Set on an instance tab: whose icon it draws. */
+  entry?: ProviderInstanceEntry;
   /** For an agent with several accounts: how close this one is to its limit. */
   usage?: { readonly usedPercent: number; readonly label: string; readonly warning: boolean };
   /** This account's usage has nothing to draw right now: the tab shows no figure and says so on hover. */
@@ -91,10 +89,7 @@ type ModelPickerTab = {
  * grouped back into instance sections for display.
  */
 type ModelPickerSearchGroup = {
-  instanceId: ProviderInstanceId;
-  label: string;
-  driverKind: ProviderDriverKind;
-  accentColor?: string | undefined;
+  entry: ProviderInstanceEntry;
   models: ReadonlyArray<ModelPickerItem>;
 };
 
@@ -136,7 +131,7 @@ function rankModelPickerSearchMatches(
           ...(model.promoLabel ? { promoLabel: model.promoLabel } : {}),
           ...(model.metaLabel ? { metaLabel: model.metaLabel } : {}),
           driverKind: model.driverKind,
-          providerDisplayName: model.instanceDisplayName,
+          providerDisplayName: model.entry.displayName,
           isFavorite: favoriteModelKeys.has(providerModelKey(model.instanceId, model.slug)),
         },
         query,
@@ -148,7 +143,7 @@ function rankModelPickerSearchMatches(
         ...(model.shortName ? { shortName: model.shortName } : {}),
         ...(model.subProvider ? { subProvider: model.subProvider } : {}),
         driverKind: model.driverKind,
-        providerDisplayName: model.instanceDisplayName,
+        providerDisplayName: model.entry.displayName,
       }),
     }))
     .filter(
@@ -352,8 +347,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           ...(model.isDefault === true ? { isDefault: true } : {}),
           instanceId,
           driverKind: entry.driverKind,
-          instanceDisplayName: entry.displayName,
-          ...(entry.accentColor ? { instanceAccentColor: entry.accentColor } : {}),
+          entry,
           ...(entry.continuationGroupKey
             ? { continuationGroupKey: entry.continuationGroupKey }
             : {}),
@@ -457,9 +451,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         kind: "instance",
         id: entry.instanceId,
         label: entry.displayName,
-        instanceId: entry.instanceId,
-        driverKind: entry.driverKind,
-        ...(entry.accentColor ? { accentColor: entry.accentColor } : {}),
+        entry,
         ...(usage
           ? {
               usage: {
@@ -562,13 +554,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       if (!models || !entry) {
         continue;
       }
-      groups.push({
-        instanceId,
-        label: entry.displayName,
-        driverKind: entry.driverKind,
-        ...(entry.accentColor ? { accentColor: entry.accentColor } : {}),
-        models,
-      });
+      groups.push({ entry, models });
     }
     return groups;
   }, [
@@ -598,23 +584,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const tabModelCountLabel = (count: number) => `${count} ${count === 1 ? "model" : "models"}`;
 
   const renderTabIcon = (tab: ModelPickerTab, iconOnly: boolean) => {
-    if (tab.kind === "favorites") {
+    if (!tab.entry) {
       return <StarIcon className="size-3.5 fill-current text-yellow-500/80" />;
     }
     return (
       <>
-        <ProviderGlyph
-          instanceId={tab.instanceId}
-          driverKind={tab.driverKind}
-          className="size-3.5 opacity-70"
-        />
-        {tab.accentColor ? (
-          <span
-            aria-hidden
-            className="absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ring-1 ring-popover"
-            style={{ backgroundColor: tab.accentColor }}
-          />
-        ) : null}
+        <ProviderInstanceIcon account={tab.entry} iconClassName="opacity-70" />
         {/* Near the plan's limit, where no figure says so already. */}
         {tab.nearLimit && (iconOnly || !tab.usage) ? (
           <span
@@ -805,10 +780,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         key={modelKey}
         index={modelIndex}
         model={model}
-        instanceId={model.instanceId}
-        driverKind={model.driverKind}
-        providerDisplayName={model.instanceDisplayName}
-        providerAccentColor={model.instanceAccentColor}
+        entry={model.entry}
         isFavorite={favoritesSet.has(modelKey)}
         showProvider={!isSearching && activeTab?.kind === "favorites"}
         preferShortName={!isLocked}
@@ -931,11 +903,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   </ProviderTabStrip>
                 ) : lockedToSingleInstance && lockedHeaderEntry ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2 px-1.5">
-                    <ProviderGlyph
-                      instanceId={lockedHeaderEntry.instanceId}
-                      driverKind={lockedHeaderEntry.driverKind}
-                      className="size-4 shrink-0"
-                    />
+                    <ProviderInstanceIcon account={lockedHeaderEntry} className="size-4" />
                     <span className="truncate text-sm font-medium">
                       {lockedHeaderEntry.displayName}
                     </span>
@@ -1034,21 +1002,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       let modelIndex = -1;
                       return searchGroups.map((group) => {
                         return (
-                          <Fragment key={group.instanceId}>
+                          <Fragment key={group.entry.instanceId}>
                             <div className="flex items-center gap-1.5 px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground">
-                              <ProviderGlyph
-                                instanceId={group.instanceId}
-                                driverKind={group.driverKind}
-                                className="size-3 shrink-0 opacity-70"
+                              <ProviderInstanceIcon
+                                account={group.entry}
+                                className="size-3"
+                                iconClassName="opacity-70"
                               />
-                              {group.accentColor ? (
-                                <span
-                                  aria-hidden
-                                  className="size-1.5 shrink-0 rounded-full"
-                                  style={{ backgroundColor: group.accentColor }}
-                                />
-                              ) : null}
-                              <span className="truncate">{group.label}</span>
+                              <span className="truncate">{group.entry.displayName}</span>
                               <span className="tabular-nums text-muted-foreground/60">
                                 {group.models.length}
                               </span>

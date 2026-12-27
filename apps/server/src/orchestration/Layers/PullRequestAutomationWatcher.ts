@@ -2078,8 +2078,9 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
       }
 
-      const snapshot = yield* projectionSnapshotQuery
-        .getShellSnapshot({ includeRepositoryIdentities: false })
+      // Even a quick sweep needs all armed threads to retain their baselines.
+      const candidates = yield* projectionSnapshotQuery
+        .listThreadShells({ with: "pullRequestCandidates", order: "snapshot" })
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("pull-request.auto-fix.snapshot-query-failed", {
@@ -2087,11 +2088,10 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             }).pipe(Effect.as(null)),
           ),
         );
-      if (snapshot === null) {
+      if (candidates === null) {
         return [];
       }
 
-      const projectIds = new Set(snapshot.projects.map((project) => project.id));
       // A fixing switch that is no longer on forgets its pull request's
       // baseline, that it was just turned on, and any pull request it was to
       // put back in the merge queue. Being on is the only test: a thread that
@@ -2100,7 +2100,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       // the turn ends. A thread's own switch covers whichever pull request
       // its checkout is on, so it keeps every one of the thread's.
       const armedFixSwitches = new Set<string>(
-        snapshot.threads.flatMap((thread) => [
+        candidates.flatMap((thread) => [
           ...(thread.pullRequestAutoFix ? [fixSwitchKey(thread.id, null)] : []),
           ...thread.linkedPullRequests
             .filter((linked) => linked.autoFix)
@@ -2127,13 +2127,11 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
         return armed;
       });
-      // Deleted threads never reach the shell snapshot, and archived ones are
-      // not watched, so busy is the only one left to rule out here. A turn in
-      // progress, or a wait on the user, is also "not yet" for a merge: the
-      // agent may be about to push. Background work the agent awaits holds back only a turn of the
-      // watcher's, so such a thread is looked at where something is to merge.
+      // A linked pull request may have both switches off. A turn in progress
+      // or a wait on the user also delays a merge because the agent may push.
+      // Background work holds back only a turn of the watcher's own.
       const lookableThreadIds = new Set<string>(
-        snapshot.threads
+        candidates
           .filter(
             (thread) =>
               isWatched(thread) &&
@@ -2157,7 +2155,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
 
       // A rest ends with the watch: a thread armed again starts from a look.
       const watchedThreadIds = new Set<string>(
-        snapshot.threads.filter(isWatched).map((thread) => thread.id as string),
+        candidates.filter(isWatched).map((thread) => thread.id as string),
       );
       const resting = yield* Ref.updateAndGet(restingRef, (threads) => {
         for (const threadId of threads.keys()) {
@@ -2177,7 +2175,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       });
 
       const selectedThreads: Array<{ id: ThreadId; projectId: ProjectId }> = [];
-      for (const thread of snapshot.threads) {
+      for (const thread of candidates) {
         if (
           !lookableThreadIds.has(thread.id) ||
           (scope === "in-motion" && !inMotion.has(thread.id))
@@ -2198,9 +2196,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             return threads;
           });
         }
-        if (projectIds.has(thread.projectId)) {
-          selectedThreads.push({ id: thread.id, projectId: thread.projectId });
-        }
+        selectedThreads.push({ id: thread.id, projectId: thread.projectId });
       }
       return selectedThreads;
     });

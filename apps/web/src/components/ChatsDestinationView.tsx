@@ -13,7 +13,7 @@ import { buildThreadRouteParams } from "../threadRoutes";
 import { RelativeTimeLabel } from "./RelativeTimeLabel";
 import { cn } from "../lib/utils";
 import { PageTitlebar } from "./PageTitlebar";
-import { ProviderGlyph } from "./chat/ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "./chat/ProviderInstanceIcon";
 import { resolveSessionProviderDetails } from "./chat/providerIconUtils";
 import {
   CHAT_GROUP_LABELS,
@@ -279,7 +279,7 @@ function ChatRow({
             </span>
             <ThreadEnvironmentBadge thread={thread} />
             {provider || instanceId ? (
-              <ProviderGlyph
+              <ProviderInstanceIconById
                 instanceId={instanceId}
                 driverKind={provider}
                 environmentId={thread.environmentId}

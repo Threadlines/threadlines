@@ -88,6 +88,15 @@ threadlines computers                    # your linked computers it may use
 threadlines thread list --computer "Windows PC"
 ```
 
+`thread start` uses your default agent unless you name one with `--agent`.
+Run `threadlines agents --json` to find the instance, model and reasoning
+levels. For example, on a Claude model that supports both settings, add
+`--agent claudeAgent/claude-opus-5-6 --reasoning xhigh --option ultracode=true`.
+Use `--reasoning default` for the provider's own level. Both flags require
+`--agent`. Repeat `--option <id>=<value>` for more settings. The command
+reads `true` and `false` as switches and other values as text. A provider
+may ignore an option it doesn't support.
+
 Every command takes `--json`. `--wait` prints the thread's whole reply, however
 long. It and `threadlines thread wait` exit with:
 

@@ -10,7 +10,6 @@
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import type {
-  MessageAgentModel,
   ModelSelection,
   OrchestrationAgentRequestState,
   OrchestrationAgentRequestStatus,
@@ -45,9 +44,9 @@ import { useState } from "react";
 import { create } from "zustand";
 import { shallow } from "zustand/vanilla/shallow";
 
-import type { ProviderInstanceEntry } from "./providerInstances";
+import { entryWithoutAccount, type ProviderInstanceEntry } from "./providerInstances";
 import { getProviderModelCapabilities } from "./providerModels";
-import type { ChatMessage } from "./types";
+import type { ChatMessage, MessageAgentStamp } from "./types";
 
 export interface RoomThreadLike {
   readonly modelSelection?: ModelSelection | undefined;
@@ -425,10 +424,12 @@ function agentLabel(
     readonly role: string | null;
     readonly left: boolean;
     readonly guest: boolean;
+    readonly elsewhere?: true | undefined;
   },
   entries: ReadonlyArray<ProviderInstanceEntry>,
 ): RoomAgentLabel {
-  const entry = entries.find((candidate) => candidate.instanceId === agent.selection.instanceId);
+  const found = entries.find((candidate) => candidate.instanceId === agent.selection.instanceId);
+  const entry = found && agent.elsewhere ? entryWithoutAccount(found) : found;
   return {
     name: roomAgentDisplayName(agent.modelName, agent.role),
     modelName: agent.modelName,
@@ -448,7 +449,7 @@ function agentLabel(
  */
 export type AgentModelLabeler = (
   participantId: ThreadParticipantId | null,
-  asWritten: MessageAgentModel,
+  asWritten: MessageAgentStamp,
 ) => RoomAgentLabel;
 
 export function createAgentModelLabeler(
@@ -460,7 +461,7 @@ export function createAgentModelLabeler(
     entry: ProviderInstanceEntry,
   ) => string,
 ): AgentModelLabeler {
-  const labels = new WeakMap<MessageAgentModel, Map<string, RoomAgentLabel>>();
+  const labels = new WeakMap<MessageAgentStamp, Map<string, RoomAgentLabel>>();
   return (participantId, asWritten) => {
     const key = roomAgentKey(participantId);
     let byAgent = labels.get(asWritten);
@@ -486,6 +487,7 @@ export function createAgentModelLabeler(
         role: (participantId === null ? thread.agentRole : participant?.role) ?? null,
         left: participant !== undefined && participant.leftAt !== null,
         guest: participant?.guest === true,
+        elsewhere: asWritten.elsewhere,
       },
       entries,
     );
@@ -534,7 +536,12 @@ export interface OwnAgentLabels {
 }
 
 export function buildOwnAgentLabels(
-  thread: { readonly modelSelection: ModelSelection; readonly agentRole?: string | undefined },
+  thread: {
+    readonly modelSelection: ModelSelection;
+    readonly agentRole?: string | undefined;
+    /** It came from another computer, and so did its turns with no record. */
+    readonly movedHere: boolean;
+  },
   /** What each turn was sent with (deriveTurnDispatchedModelSelections). */
   sent: {
     readonly byTurn: ReadonlyMap<TurnId, ModelSelection>;
@@ -572,7 +579,12 @@ export function buildOwnAgentLabels(
     byTurn.set(turnId, labelOf(selection));
   }
   const latest = labelOf(sent.latest ?? thread.modelSelection);
-  return { byTurn, unrecorded: byTurn.values().next().value ?? latest, latest };
+  const oldest = byTurn.values().next().value ?? latest;
+  const unrecorded =
+    thread.movedHere && oldest.entry
+      ? { ...oldest, entry: entryWithoutAccount(oldest.entry) }
+      : oldest;
+  return { byTurn, unrecorded, latest };
 }
 
 /**

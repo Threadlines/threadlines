@@ -10,7 +10,7 @@ import type { ComponentProps, ReactNode } from "react";
 
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { cn } from "~/lib/utils";
-import { RoomAgentIcon } from "./SideBox";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 /** A caption's type and colour, for a caption that is not a ChatCaption row. */
 export const CHAT_CAPTION_TEXT_CLASS = "text-xs leading-4 text-muted-foreground";
@@ -59,11 +59,7 @@ export function CaptionAgentName({
   return (
     <span data-chat-caption-agent={agent.name}>
       {agent.entry ? (
-        <RoomAgentIcon
-          entry={agent.entry}
-          className="mr-1 inline-flex size-3 align-[-2px]"
-          iconClassName="size-3"
-        />
+        <ProviderInstanceIcon account={agent.entry} className="mr-1 size-3 align-[-2px]" />
       ) : null}
       <CaptionName>{agent.name}</CaptionName>
     </span>

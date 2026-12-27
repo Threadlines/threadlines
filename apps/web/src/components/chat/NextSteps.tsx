@@ -34,10 +34,10 @@ import { selectSidebarThreadSummaryByRef, useStore } from "../../store";
 import { isAutoArchiveProtectedThread } from "../../threadAutoArchive";
 import type { Thread } from "../../types";
 import { isProviderReady } from "../settings/agentStatus";
-import { getDriverOption } from "../settings/providerDriverMeta";
 import { hasOpenSetupChoice } from "../setup/agentSetup.logic";
 import { Button } from "../ui/button";
 import { suggestionOf } from "./firstChat";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 /** What the row offers about another agent. */
 export type SecondAgentOffer =
@@ -163,7 +163,6 @@ export function NextSteps({
     });
   }, [hasFollowUp, secondAgentKind]);
   const askEntry = secondAgent?.kind === "ask" ? secondAgent.entry : null;
-  const Icon = askEntry ? getDriverOption(askEntry.driverKind)?.icon : undefined;
   return (
     <div className="mb-2 flex items-start gap-2" data-testid="next-steps">
       <div className="min-w-0 flex-1">
@@ -191,7 +190,7 @@ export function NextSteps({
                 onAsk(askEntry.instanceId);
               }}
             >
-              {Icon ? <Icon aria-hidden /> : null}
+              <ProviderInstanceIcon account={askEntry} className="size-4" />
               {addingAgent
                 ? `Adding ${askEntry.displayName}…`
                 : `Ask ${askEntry.displayName} to check this`}

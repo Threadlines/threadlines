@@ -889,6 +889,24 @@ describe("decider continue at reset", () => {
     });
   });
 
+  it.each([
+    { by: "a typed message", command: send, pick: { pickedInstanceId: alternate } },
+    { by: "a button", command: untyped, pick: {} },
+  ])("checks for a user pick on $by while the chat is busy", async ({ command, pick }) => {
+    const thread = makeThread({ session: { ...failedSession, pendingBackgroundTaskCount: 1 } });
+    const modelSelection = { ...thread.modelSelection, instanceId: alternate };
+
+    const { events } = await run(makeReadModel(thread), { ...command, modelSelection }, routing());
+
+    const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+    expect(start?.modelSelection).toEqual(thread.modelSelection);
+    expect(start?.usageBinding).toEqual({
+      sourceInstanceId: primary,
+      fingerprint: expect.any(String),
+      ...pick,
+    });
+  });
+
   it("retries on the model the message box shows, on the same account", async () => {
     const thread = makeThread();
     const sent = thread.modelSelection;
@@ -3695,6 +3713,46 @@ describe("decider continue at reset", () => {
         const thread = readModel.threads[0]!;
         expect([thread.modelSelection, thread.sentModels?.primary]).toEqual([original, opencode]);
       });
+
+      it.each([
+        { fast: "the account it left", left: true, onBackup: false },
+        { fast: "the backup", left: false, onBackup: true },
+      ])(
+        "gives the chat back its account without Fast Mode, when $fast had it on",
+        async ({ left, onBackup }) => {
+          const withFast = (selection: ModelSelection, value: boolean) => ({
+            ...selection,
+            options: [{ id: "fastMode", value }],
+          });
+          const failed = started(await sendMoves(), refusedStart, {
+            modelSelection: withFast(backup, onBackup),
+            queuedFollowUps: [waiting("own-pick", withFast(opencode, false))],
+          });
+          const thread = failed.threads[0]!;
+          const chat = makeReadModel({
+            ...thread,
+            messages: thread.messages.map((message) => {
+              const primaryStamp = message.agentModels?.primary;
+              return primaryStamp?.automaticSwitchFromModel === undefined
+                ? message
+                : {
+                    ...message,
+                    agentModels: {
+                      primary: {
+                        ...primaryStamp,
+                        automaticSwitchFromModel: withFast(original, left),
+                      },
+                    },
+                  };
+            }),
+          });
+          const sendNow = { ...sendOvertaking, messageId: MessageId.make("own-pick") };
+
+          const { readModel } = await run(chat, sendNow, withBackup());
+
+          expect(readModel.threads[0]?.modelSelection).toEqual(withFast(original, false));
+        },
+      );
 
       it("sends a message that waited for the backup only once when it goes elsewhere", async () => {
         const moved = await sendMoves({ queuedFollowUps: [waiting("next", original)] });

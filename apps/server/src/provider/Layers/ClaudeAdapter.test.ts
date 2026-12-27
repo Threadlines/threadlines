@@ -322,13 +322,15 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     readonly env?: Readonly<Record<string, string>> | null;
   }): Promise<void> => {
     this.applyFlagSettingsCalls.push(settings);
-    if (this.refuseFlagSettings(settings)) {
+    if (await this.refuseFlagSettings(settings)) {
       throw new Error("apply_flag_settings: nothing in this request was applied");
     }
   };
 
   /** Claude Code refuses a whole call over one option in it. */
-  public refuseFlagSettings: (settings: Readonly<Record<string, unknown>>) => boolean = () => false;
+  public refuseFlagSettings: (
+    settings: Readonly<Record<string, unknown>>,
+  ) => boolean | Promise<boolean> = () => false;
 
   public readonly reloadCalls: Array<"plugins" | "skills"> = [];
   public failNextPluginReload = false;
@@ -14636,6 +14638,85 @@ describe("ClaudeAdapterLive", () => {
           readFirstPromptText(harness.getLastCreateQueryInput()),
         );
         assert.equal(sent, "third");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("turns it off in the running turn before a steer goes in", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const send = yield* startFast;
+        const { turnId } = yield* send("go", selection(true));
+        const steer = (input: string, fastModeOff?: true) =>
+          adapter.steerTurn!({
+            threadId: THREAD_ID,
+            expectedTurnId: turnId,
+            input,
+            attachments: [],
+            ...(fastModeOff ? { fastModeOff } : {}),
+          });
+        // The first turn settles the other options.
+        harness.query.applyFlagSettingsCalls.length = 0;
+        yield* steer("still fast");
+        assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
+
+        harness.query.refuseFlagSettings = () => true;
+        const error = yield* steer("refused", true).pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterRequestError");
+        harness.query.refuseFlagSettings = () => false;
+        yield* steer("slower please", true);
+        yield* steer("already off", true);
+
+        assert.deepEqual(harness.query.applyFlagSettingsCalls, [
+          { fastMode: false },
+          { fastMode: false },
+        ]);
+        const sent = yield* Effect.promise(() =>
+          readPromptMessages(harness.getLastCreateQueryInput(), 4),
+        );
+        const texts = JSON.stringify(sent.map(({ message }) => message.content));
+        assert.include(texts, "slower please");
+        assert.include(texts, "already off");
+        assert.notInclude(texts, "refused");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("hands a steer back when its turn ends while Fast Mode is turned off", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const send = yield* startFast;
+        const { turnId } = yield* send("go", selection(true));
+        const ended = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        harness.query.refuseFlagSettings = async () => {
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: "sdk-session-fast-steer",
+            uuid: "fast-steer-turn-done",
+          } as unknown as SDKMessage);
+          await Effect.runPromise(Fiber.join(ended));
+          return false;
+        };
+        const error = yield* adapter.steerTurn!({
+          threadId: THREAD_ID,
+          expectedTurnId: turnId,
+          input: "too late",
+          attachments: [],
+          fastModeOff: true,
+        }).pipe(Effect.flip);
+        assert.propertyVal(error, "code", "steer-no-active-turn");
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),

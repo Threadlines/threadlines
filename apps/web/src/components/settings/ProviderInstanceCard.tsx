@@ -59,6 +59,7 @@ import {
   formatProviderInstanceName,
   normalizeProviderAccentColor,
   PROVIDER_ACCENT_SWATCHES,
+  resolveInstanceDisplayName,
 } from "../../providerInstances";
 import { AddProviderAccountForm } from "./AddProviderAccountForm";
 import { Badge } from "../ui/badge";
@@ -1507,10 +1508,11 @@ export function ProviderInstanceCard({
     (driverKind ? PROVIDER_DISPLAY_NAMES[driverKind] : undefined) ||
     String(instance.driver);
   const isCommunityAgent = instance.driver === ACP_REGISTRY_DRIVER_KIND;
+  const isDefault = String(instanceId) === String(instance.driver);
   const displayName = formatProviderInstanceName({
     agentName,
     displayName: instance.displayName,
-    isDefault: String(instanceId) === String(instance.driver),
+    isDefault,
     ownsName: isCommunityAgent,
   });
   const [addingAccount, setAddingAccount] = useState(false);
@@ -1741,14 +1743,22 @@ export function ProviderInstanceCard({
 
   const iconNode = driverKind ? (
     <ProviderInstanceIcon
-      instanceId={instanceId}
-      driverKind={driverKind}
-      displayName={displayName}
-      accentColor={accentColor}
-      showBadge={Boolean(accentColor)}
+      account={{
+        instanceId,
+        driverKind,
+        // The name the rest of the app knows it by, also when it was given none.
+        displayName: resolveInstanceDisplayName(
+          instance.displayName,
+          instanceId,
+          driverKind,
+          isDefault,
+        ),
+        accentColor,
+        isDefault,
+      }}
+      size="lg"
       className="size-5"
       iconClassName="size-4 text-foreground/80"
-      badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 text-[7px]"
     />
   ) : FallbackIconComponent ? (
     <FallbackIconComponent className="size-4 text-foreground/80" aria-hidden />

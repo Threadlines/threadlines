@@ -105,14 +105,16 @@ export function AddProviderAccountForm(props: {
           <span className="ml-2" aria-hidden>
             <ProviderInstanceIcon
               // A preview of the account being made: there is no instance yet.
-              instanceId={null}
-              driverKind={props.driverKind}
-              displayName={trimmedName || "?"}
-              accentColor={color}
-              showBadge
+              account={{
+                instanceId: null,
+                driverKind: props.driverKind,
+                displayName: trimmedName,
+                accentColor: color,
+                isDefault: false,
+              }}
+              size="lg"
               className="size-5"
               iconClassName="size-4 text-foreground/80"
-              badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 text-[7px]"
             />
           </span>
         </div>

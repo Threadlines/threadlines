@@ -1,5 +1,4 @@
 import {
-  ACP_REGISTRY_DRIVER_KIND,
   type ProviderInstanceId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
@@ -35,7 +34,7 @@ import { getKeptModelOptionForPick } from "../../modelSelection";
 import { setModelPickerOpen } from "../../modelPickerOpenState";
 import { useOnScreenKeyboardInset } from "~/hooks/useOnScreenKeyboardInset";
 import { useIsPhoneViewport } from "~/hooks/useMediaQuery";
-import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useRoomRecipientStore } from "../../rooms";
 import { THREAD_STATUS_DOT_CLASSES } from "../Sidebar.logic";
 import { failureNotice, toastManager } from "../ui/toast";
@@ -193,13 +192,6 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     : activeModel;
   const triggerSubtitle = selectedModel?.subProvider;
   const triggerLabel = selectedModel ? getTriggerDisplayModelLabel(selectedModel) : activeModel;
-  const duplicateDriverCount = props.instanceEntries.filter(
-    (entry) => activeEntry !== null && entry.driverKind === activeEntry.driverKind,
-  ).length;
-  // Community agents share a driver but not an icon: several of them aren't "duplicates".
-  const showInstanceBadge =
-    Boolean(activeEntry?.accentColor) ||
-    (duplicateDriverCount > 1 && activeEntry?.driverKind !== ACP_REGISTRY_DRIVER_KIND);
 
   const setIsMenuOpen = (open: boolean) => {
     props.onOpenChange?.(open);
@@ -329,14 +321,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         >
           {activeEntry ? (
             <ProviderInstanceIcon
-              instanceId={activeEntry.instanceId}
-              driverKind={activeEntry.driverKind}
-              displayName={activeEntry.displayName}
-              accentColor={activeEntry.accentColor}
-              showBadge={showInstanceBadge}
-              className={showInstanceBadge ? "size-5" : "size-4"}
+              account={activeEntry}
+              size="lg"
+              className="size-4 has-data-account-mark:size-5"
               iconClassName={cn("size-4", props.activeProviderIconClassName)}
-              badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 text-[7px]"
             />
           ) : null}
           <Tooltip>
@@ -595,7 +583,8 @@ function RoomPickerTriggerContent(props: {
             data-room-trigger-agent={row.id ?? "primary"}
             className={cn(
               "relative flex size-4 shrink-0 items-center justify-center",
-              index > 0 && "-ms-[5px]",
+              // The one in front keeps its account's mark whole over the next.
+              index > 0 ? "-ms-[5px]" : "z-[1]",
               // Each faded icon costs the name 11px. Drop icons as the row
               // narrows to keep about seven characters of the name.
               index === 1 && "@max-[181px]/composer-left:hidden",
@@ -608,14 +597,7 @@ function RoomPickerTriggerContent(props: {
           >
             {row.entry ? (
               <ProviderInstanceIcon
-                instanceId={row.entry.instanceId}
-                driverKind={row.entry.driverKind}
-                displayName={row.entry.displayName}
-                accentColor={row.entry.accentColor}
-                // An extra account wears its letter, so two accounts on one
-                // model can be told apart.
-                showBadge={providerInstanceShowsBadge(row.entry)}
-                badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
+                account={row.entry}
                 // Faded behind the one in front, with a notch cut where it
                 // sits. Only the icon fades: the dot stays whole and bright.
                 className={cn(
@@ -623,14 +605,14 @@ function RoomPickerTriggerContent(props: {
                   index > 0 &&
                     "opacity-55 [mask-image:radial-gradient(circle_at_-3px_50%,transparent_9px,black_9.5px)]",
                 )}
-                iconClassName="size-4"
               />
             ) : null}
             {row.status !== null ? (
               <span
                 data-room-trigger-working="true"
                 className={cn(
-                  "absolute -right-0.5 -bottom-0.5 z-10 size-1.5 rounded-full",
+                  // The bottom corner is the account's mark's.
+                  "absolute -top-0.5 -right-0.5 z-10 size-1.5 rounded-full",
                   THREAD_STATUS_DOT_CLASSES.blue,
                 )}
               />

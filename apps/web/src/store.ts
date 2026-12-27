@@ -417,6 +417,18 @@ function resolveSessionProviderFromModelSelection(input: {
   return null;
 }
 
+/** Marks the agents of a message a move brought: their account ids are from whichever computer wrote it. */
+function agentModelsFromElsewhere(
+  agentModels: NonNullable<OrchestrationMessage["agentModels"]>,
+): NonNullable<ChatMessage["agentModels"]> {
+  return Object.fromEntries(
+    Object.entries(agentModels).map(([key, stamp]) => [
+      key,
+      { ...stamp, elsewhere: true as const },
+    ]),
+  );
+}
+
 function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage): ChatMessage {
   const attachments = message.attachments?.map((attachment): ChatAttachment =>
     attachment.type === "image"
@@ -463,7 +475,13 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.invite ? { invite: message.invite } : {}),
     ...(message.fromThread ? { fromThread: message.fromThread } : {}),
     ...(message.fromOutside ? { fromOutside: message.fromOutside } : {}),
-    ...(message.agentModels ? { agentModels: message.agentModels } : {}),
+    ...(message.agentModels
+      ? {
+          agentModels: message.imported
+            ? agentModelsFromElsewhere(message.agentModels)
+            : message.agentModels,
+        }
+      : {}),
     ...(message.sentFrom ? { sentFrom: message.sentFrom } : {}),
     ...(message.pastedRanges ? { pastedRanges: message.pastedRanges } : {}),
     ...(message.headline !== undefined ? { headline: message.headline } : {}),

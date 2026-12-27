@@ -12782,6 +12782,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   }, Effect.scoped);
 
   /**
+   * Fast Mode spends usage credits, so no message goes in on it once the user
+   * has turned it off: this fails where Claude Code can't be told so. It holds
+   * from Claude's next request on, also in the middle of a turn.
+   */
+  const turnFastModeOff = Effect.fn("turnFastModeOff")(function* (
+    context: ClaudeSessionContext,
+    threadId: ThreadId,
+  ) {
+    const applyFlagSettings = context.query.applyFlagSettings?.bind(context.query);
+    yield* Effect.tryPromise({
+      try: async () => {
+        if (applyFlagSettings === undefined) {
+          throw new Error("this Claude Code cannot change options in a running chat");
+        }
+        await applyFlagSettings({ fastMode: false });
+      },
+      catch: (cause) =>
+        toSessionError(threadId, cause) ??
+        new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/applyFlagSettings",
+          detail:
+            "Claude Code didn't turn Fast Mode off, so nothing was sent. Retry, or start a new chat.",
+          cause,
+        }),
+    });
+    context.currentFlagSettings = { ...context.currentFlagSettings, fastMode: false };
+  });
+
+  /**
    * Bring the running CLI in line with the model and options the next turn
    * should use, before its message goes in: the model, option changes, and
    * plugins or skills changed from Settings. A goal's work is such a turn too.
@@ -12928,28 +12958,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
           );
         }
-        // Fast Mode spends usage credits, so no message goes out on it once the
-        // user has turned it off. Claude Code refuses a whole call over one
-        // option in it, so this one is tried again alone.
+        // Claude Code refuses a whole call over one option in it, so Fast Mode
+        // is tried again alone.
         if (context.currentFlagSettings.fastMode && !desiredFlagSettings.fastMode) {
-          yield* Effect.tryPromise({
-            try: async () => {
-              if (applyFlagSettings === undefined) {
-                throw new Error("this Claude Code cannot change options in a running chat");
-              }
-              await applyFlagSettings({ fastMode: false });
-            },
-            catch: (cause) =>
-              toSessionError(input.threadId, cause) ??
-              new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "turn/applyFlagSettings",
-                detail:
-                  "Claude Code didn't turn Fast Mode off, so nothing was sent. Retry, or start a new chat.",
-                cause,
-              }),
-          });
-          context.currentFlagSettings = { ...context.currentFlagSettings, fastMode: false };
+          yield* turnFastModeOff(context, input.threadId);
         }
       }
     }
@@ -13198,6 +13210,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         method: "turn/steer",
         detail: `Expected active turn '${input.expectedTurnId}' but Claude is running '${activeTurn.turnId}'.`,
       });
+    }
+    if (input.fastModeOff === true && context.currentFlagSettings.fastMode) {
+      yield* turnFastModeOff(context, input.threadId);
+      // The turn ended while Claude Code answered: the message waits for the next.
+      if (context.turnState?.turnId !== activeTurn.turnId) {
+        return yield* steerRejectedError(PROVIDER, "Claude", "no-active-turn");
+      }
     }
 
     const messages = yield* buildUserMessagesEffect(input, {

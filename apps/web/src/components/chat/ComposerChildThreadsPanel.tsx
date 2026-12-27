@@ -11,7 +11,7 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { failureNotice, toastManager } from "../ui/toast";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
-import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ProviderInstanceIconById } from "./ProviderInstanceIcon";
 
 /**
  * Where a thread that gets no worktree of its own would work: another
@@ -143,17 +143,13 @@ export const ComposerChildThreadsPanel = memo(function ComposerChildThreadsPanel
                   thread.checkout !== null ? "max-w-full min-w-0" : "shrink-0",
                 )}
               >
-                {thread.entry ? (
-                  <ProviderInstanceIcon
-                    instanceId={thread.entry.instanceId}
-                    driverKind={thread.entry.driverKind}
-                    displayName={thread.entry.displayName}
-                    accentColor={thread.entry.accentColor}
-                    showBadge={false}
-                    className="size-3"
-                    iconClassName="size-3"
-                  />
-                ) : null}
+                <ProviderInstanceIconById
+                  instanceId={thread.instanceId}
+                  driverKind={null}
+                  environmentId={thread.computer?.environmentId ?? props.threadRef.environmentId}
+                  className="size-3"
+                  fallback={null}
+                />
                 <span className="max-w-40 shrink-0 truncate">{thread.modelName}</span>
                 {thread.reasoning !== null ? (
                   <>
@@ -171,7 +167,7 @@ export const ComposerChildThreadsPanel = memo(function ComposerChildThreadsPanel
                 ) : null}
                 <span className="text-muted-foreground/50">·</span>
                 {thread.computer !== null ? (
-                  <span>on {thread.computer}</span>
+                  <span>on {thread.computer.label}</span>
                 ) : thread.checkout !== null ? (
                   <ChildThreadCheckoutLabel title={thread.checkout.title} />
                 ) : (

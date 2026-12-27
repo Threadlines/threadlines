@@ -610,6 +610,92 @@ describe("threadlines thread", () => {
     );
   });
 
+  it.live("starts a thread on the reasoning level and the settings named for its agent", () => {
+    const seen = newSeen();
+    return withStandIn(defaultScript(), seen, (port) =>
+      Effect.gen(function* () {
+        const base = dataFolder(port, TOKEN);
+        const result = yield* run([
+          "thread",
+          "start",
+          "web",
+          "Fix the login bug",
+          "--base-dir",
+          base,
+          "--agent",
+          "example/model",
+          "--reasoning",
+          "high",
+          "--option",
+          "tools=true",
+          "--option",
+          "preview= false ",
+          "--option",
+          "style=brief",
+        ]).pipe(
+          Effect.ensuring(Effect.sync(() => rmSync(base, { recursive: true, maxRetries: 3 }))),
+        );
+
+        assert.equal(result.code, EXIT.done);
+        assert.deepEqual(seen.toolCalls, [
+          {
+            name: "thread_start",
+            params: {
+              project: "web",
+              prompt: "Fix the login bug",
+              agent: {
+                instanceId: "example",
+                model: "model",
+                reasoning: "high",
+                options: [
+                  { id: "tools", value: true },
+                  { id: "preview", value: false },
+                  { id: "style", value: "brief" },
+                ],
+              },
+            },
+          },
+        ]);
+      }),
+    );
+  });
+
+  const needsAgent = "Pass --agent with --reasoning or --option: they set up the agent it names.";
+  const needsPair = "Give --option a nonempty id and value.";
+  it.live.each([
+    { args: ["--reasoning", "high"], error: needsAgent },
+    { args: ["--option", "ultracode=true"], error: needsAgent },
+    { args: ["--agent", "example/model", "--reasoning", " "], error: "Give --reasoning a level." },
+    { args: ["--agent", "example/model", "--option", " =true"], error: needsPair },
+    { args: ["--agent", "example/model", "--option", "tools= "], error: needsPair },
+    {
+      args: ["--agent", "example/model", "--option", "tools =true", "--option", "tools=false"],
+      error: "Two --option names match after trimming spaces.",
+    },
+  ])("rejects $args before asking Threadlines to start a thread", ({ args, error }) => {
+    const seen = newSeen();
+    return withStandIn(defaultScript(), seen, (port) =>
+      Effect.gen(function* () {
+        const base = dataFolder(port, TOKEN);
+        const result = yield* run([
+          "thread",
+          "start",
+          "web",
+          "Fix the login bug",
+          "--base-dir",
+          base,
+          ...args,
+        ]).pipe(
+          Effect.ensuring(Effect.sync(() => rmSync(base, { recursive: true, maxRetries: 3 }))),
+        );
+
+        assert.equal(result.code, EXIT.failed);
+        assert.equal(result.stderr, error);
+        assert.deepEqual(seen.toolCalls, []);
+      }),
+    );
+  });
+
   it.live("starts a thread, waits for it, and exits with how its newest turn ended", () => {
     const script = defaultScript();
     const seen = newSeen();
