@@ -102,6 +102,7 @@ import {
   isScrollMetricsAtEnd,
 } from "../ChatView.logic";
 import { agentPageHookMiddlePx } from "./agentPageRow.logic";
+import { MCP_APP_TITLE_MIDDLE_PX } from "./mcpAppClient";
 import { LazyAgentPageRow, LazyMcpAppCard } from "./chatLazyParts";
 import { isSecretAnswerMessage, SecretAnswerRow } from "./SecretAnswerRow";
 import { QuestionReplyItems } from "./QuestionReply";
@@ -170,7 +171,11 @@ import { sentPictureRemoval } from "./sentPictureRemoval";
 import { PICTURE_TOUCH_CLASS_NAME, usePictureMenu } from "./usePictureMenu";
 import type { FilePreviewRequest } from "./FilePreviewDialog";
 import { loadChatAttachmentBlob } from "../../lib/attachmentPreviewQuery";
-import { ProposedPlanCard, type ProposedPlanCardStatus } from "./ProposedPlanCard";
+import {
+  PLAN_TITLE_MIDDLE_PX,
+  ProposedPlanCard,
+  type ProposedPlanCardStatus,
+} from "./ProposedPlanCard";
 import { ChangedFilesTree } from "./ChangedFilesTree";
 import { DiffStatLabel, hasNonZeroStat } from "./DiffStatLabel";
 import { MessageCopyButton } from "./MessageCopyButton";
@@ -308,7 +313,7 @@ import {
   type OpenSection,
   onceFoldDrawn,
 } from "./openFolds";
-import { userWrote } from "./timelineRowKinds";
+import { isAnswerPanel, userWrote } from "./timelineRowKinds";
 import { ShowLessButton } from "./ShowLessButton";
 import {
   WorkingAnchorDots,
@@ -599,7 +604,13 @@ const MAINTAIN_SCROLL_AT_END = { animated: false } as const;
 //
 // Nor does anything below a row the reader just opened or closed: when that row
 // starts above the view, holding what follows it would push its text up instead.
-const holdReadingPosition = (toggledRowId: () => string | null) => ({
+//
+// What an agent made stays where it is while its turn ends: the steps after it
+// move above it then (settledPanelInView), and the reader may be using it.
+const holdReadingPosition = (
+  toggledRowId: () => string | null,
+  settledPanelId: (rows: ReadonlyArray<MessagesTimelineRow>) => string | null,
+) => ({
   data: true,
   size: true,
   shouldRestorePosition: (
@@ -608,11 +619,33 @@ const holdReadingPosition = (toggledRowId: () => string | null) => ({
     rows: ReadonlyArray<MessagesTimelineRow>,
   ) => {
     if (row.kind === "working") return false;
+    const panelId = settledPanelId(rows);
+    if (panelId !== null) return row.id === panelId;
     const rowId = toggledRowId();
     const toggled = rowId === null ? -1 : rows.findIndex((candidate) => candidate.id === rowId);
     return toggled < 0 || index <= toggled;
   },
 });
+/** The first panel in view that was among its agent's steps and in `next`
+ *  opens the answer instead. */
+function settledPanelInView(
+  shown: ReadonlyArray<MessagesTimelineRow>,
+  next: ReadonlyArray<MessagesTimelineRow>,
+  container: HTMLElement | null,
+): string | null {
+  if (shown === next || container === null) return null;
+  const view = container.getBoundingClientRect();
+  const settled = shown.find((row) => {
+    const before = row.agentLine?.placement;
+    if (!isAnswerPanel(row) || (before !== "start" && before !== "through")) return false;
+    const placement = next.find(({ id }) => id === row.id)?.agentLine?.placement;
+    if (placement !== "end" && placement !== "past") return false;
+    const box = findTimelineRow(container, row.id)?.getBoundingClientRect();
+    return box !== undefined && box.bottom > view.top && box.top < view.bottom;
+  });
+  return settled?.id ?? null;
+}
+
 type TimelineScrollEvent = {
   readonly nativeEvent?: {
     readonly contentOffset?: {
@@ -1849,8 +1882,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     showsEnd: boolean;
   } | null>(null);
   const endFollowerRef = useRef<EndFollower | null>(null);
+  // The rows on screen, for the list to compare as it takes in the next ones.
+  const shownRowsRef = useRef(rows);
+  useLayoutEffect(() => {
+    shownRowsRef.current = rows;
+  }, [rows]);
   const [readingPosition] = useState(() =>
-    holdReadingPosition(() => toggledRef.current?.rowId ?? null),
+    holdReadingPosition(
+      () => toggledRef.current?.rowId ?? null,
+      (next) => settledPanelInView(shownRowsRef.current, next, timelineContainerRef.current),
+    ),
   );
 
   const enableAutoStickIfAtEnd = useCallback(() => {
@@ -3225,8 +3266,8 @@ type TimelineImagePreviewItem = {
 
 /**
  * Room below a row. A note sits right on top of its steps. The agent's work
- * and a page's or command card's panel leave half a gap and the row after it
- * adds the other half. Your messages and plans keep a full gap.
+ * and the panels of what it made (isAnswerPanel) leave half a gap and the row
+ * after it adds the other half. Your messages keep a full gap.
  */
 function rowBottomPadding(row: TimelineRow): string {
   if (row.kind === "review-arrival") return "";
@@ -3256,6 +3297,7 @@ function rowBottomPadding(row: TimelineRow): string {
     case "mcp-app":
     case "working":
     case "page":
+    case "proposed-plan":
     case "command-request":
       return "pb-2";
     default:
@@ -3289,7 +3331,11 @@ function agentLineOffsets(row: TimelineRow): CSSProperties {
                 [0, agentPageHookMiddlePx(row.page)]
               : row.kind === "command-request"
                 ? [0, commandRequestTitleMiddlePx(row.request)]
-                : [2, 10];
+                : row.kind === "mcp-app"
+                  ? [0, MCP_APP_TITLE_MIDDLE_PX]
+                  : row.kind === "proposed-plan"
+                    ? [0, PLAN_TITLE_MIDDLE_PX]
+                    : [2, 10];
   return {
     // Below the logo: the author line's 16px, less the logo's 1px inset.
     ["--agent-line-top" as string]: `${padTop + sectionTop + 18}px`,
@@ -5502,7 +5548,14 @@ function ProposedPlanTimelineRow({
   const isActionable = status === "actionable" && planState !== null;
 
   return (
-    <div className="min-w-0 px-1 py-0.5">
+    <div className="min-w-0 px-1">
+      {row.agentLine?.heads ? (
+        <AgentAuthorLine
+          agent={row.agentLine.agent}
+          turnId={row.agentLine.turnId}
+          asWritten={row.agentLine.asWritten}
+        />
+      ) : null}
       <ProposedPlanCard
         planMarkdown={proposedPlan.planMarkdown}
         findOpenRequest={ctx.findOpenRequests.get(row.id) ?? 0}
@@ -5715,7 +5768,7 @@ function WorkflowRunTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "wo
   );
 }
 
-/** An MCP app under the step whose tool shipped it (McpAppCard). */
+/** An MCP app a tool shipped (McpAppCard). */
 function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mcp-app" }> }) {
   const ctx = use(TimelineRowCtx);
   if (ctx.activeThreadId === null) {

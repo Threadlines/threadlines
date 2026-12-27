@@ -43,7 +43,8 @@ function toolTitle(tool: string): string {
 
 /**
  * An MCP app in the chat: the small screen a tool ships,
- * under the step that ran the tool, in a quiet panel like an agent page's.
+ * in a quiet panel like an agent page's: where the tool ran while the agent
+ * works, and above its reply once it is done.
  * The view runs sealed off in a frame with an opaque origin, under a content
  * policy built from the hosts it declared, and talks to Threadlines over the
  * MCP Apps bridge. Its tool calls go to its own server through the agent that

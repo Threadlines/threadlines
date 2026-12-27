@@ -3,6 +3,7 @@ import type { TurnId } from "@threadlines/contracts";
 import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 
+import type { TimelineEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
@@ -83,7 +84,6 @@ export function isAgentRow(row: MessagesTimelineRow): boolean {
     row.kind === "work" ||
     row.kind === "subagent-result" ||
     row.kind === "workflow-run" ||
-    row.kind === "mcp-app" ||
     row.kind === "working" ||
     row.kind === "feed" ||
     row.kind === "feed-update" ||
@@ -91,8 +91,14 @@ export function isAgentRow(row: MessagesTimelineRow): boolean {
   );
 }
 
-/** A page or a command card: part of the agent's answer, on a quiet panel of
- *  its own between the steps and the reply. */
-export function isAnswerPanel(row: MessagesTimelineRow): boolean {
-  return row.kind === "page" || row.kind === "command-request";
+/** What an agent made for you to look at, use or act on: a page, a tool's app,
+ *  a plan, a command card. Part of its answer rather than of its work, on a
+ *  panel of its own between the steps and the reply. */
+export function isAnswerPanel(row: Pick<MessagesTimelineRow | TimelineEntry, "kind">): boolean {
+  return (
+    row.kind === "page" ||
+    row.kind === "mcp-app" ||
+    row.kind === "proposed-plan" ||
+    row.kind === "command-request"
+  );
 }

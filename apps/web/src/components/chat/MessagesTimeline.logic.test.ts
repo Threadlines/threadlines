@@ -1612,6 +1612,158 @@ describe("finished turns and the live step", () => {
       expect(rows.flatMap((row) => (row.kind === "feed" ? [row.live] : []))).toEqual([false, true]);
     });
 
+    describe("what the agent made for you", () => {
+      const onTurn = { turnId: "turn-1" as never, createdAt: at(3), updatedAt: at(3) };
+      const made = [
+        {
+          id: "page",
+          kind: "page" as const,
+          createdAt: at(3),
+          page: {
+            ...onTurn,
+            pageId: "demo" as never,
+            versionId: "v1" as never,
+            version: 1,
+            participantId: null,
+            title: "Demo",
+            kind: "html" as const,
+            height: 400,
+          },
+        },
+        {
+          id: "mcp-app",
+          kind: "mcp-app" as const,
+          createdAt: at(3),
+          app: {
+            turnId: onTurn.turnId,
+            toolCallId: "call-1",
+            ref: { server: "deploys", tool: "list", resourceUri: "ui://deploys/list" },
+          },
+        },
+        {
+          id: "proposed-plan",
+          kind: "proposed-plan" as const,
+          createdAt: at(3),
+          proposedPlan: {
+            ...onTurn,
+            id: "plan-1" as never,
+            planMarkdown: "# Add saving",
+            implementedAt: null,
+            implementationThreadId: null,
+            dismissedAt: null,
+          },
+        },
+        {
+          id: "command-request",
+          kind: "command-request" as const,
+          createdAt: at(3),
+          request: {
+            ...onTurn,
+            requestId: "request-1" as never,
+            participantId: null,
+            command: "pnpm install",
+            reason: "It needs your password.",
+            dialect: "posix" as const,
+            dismissedAt: null,
+          },
+        },
+      ];
+      const lineOf = (rows: Rows, ...rowIds: string[]) =>
+        rowIds.map((id) => {
+          const row = rows.find((candidate) => candidate.id === id);
+          return [id, row?.agentLine?.placement];
+        });
+
+      it.each(made)("opens the answer with a $kind, off the line its work hangs on", (panel) => {
+        const worked = [
+          userEntry("user", at(0)),
+          assistantEntry("note-1", at(1)),
+          workEntry("read-1", at(2)),
+          panel,
+          assistantEntry("note-2", at(4)),
+          workEntry("read-2", at(5)),
+        ];
+        // Where it was shown while the agent works on.
+        const live = derive(worked, { ...working, ...feed });
+        expect(shown(live)).toEqual([
+          "user",
+          "feed",
+          "short note-1: read-1",
+          panel.id,
+          "note-2",
+          "newest read-2",
+        ]);
+        expect(lineOf(live, panel.id)).toEqual([[panel.id, "through"]]);
+
+        const answer = [...worked, assistantEntry("answer", at(6), at(7))];
+        const settled = derive(answer, feed);
+        expect(shown(settled)).toEqual([
+          "user",
+          "feed",
+          "short note-1: read-1",
+          "note-2",
+          "newest read-2",
+          panel.id,
+          "answer",
+        ]);
+        const past = [
+          [panel.id, "end"],
+          ["answer-entry", "past"],
+        ];
+        expect(lineOf(settled, panel.id, "answer-entry")).toEqual(past);
+
+        const later = derive([...answer, next], feed);
+        expect(shown(later)).toEqual(["user", "feed", panel.id, "answer", "next"]);
+        expect(lineOf(later, panel.id, "answer-entry")).toEqual(past);
+        // Nor is it one of the updates the Feed lists.
+        const listed = derive([...answer, next], opened(feedOf(later)!.id));
+        expect(shown(listed).slice(-3)).toEqual([panel.id, "answer", "next"]);
+        expect(feedOf(listed)!.listEndId).toBe(listed.at(-4)!.id);
+        expect(messageRow(listed, "answer")!.divided).toBeUndefined();
+      });
+
+      it("keeps the line running past a plan that names no turn while the agent works on", () => {
+        const plan = made[2]!;
+        const live = derive(
+          [
+            userEntry("user", at(0)),
+            workEntry("read-1", at(2)),
+            { ...plan, proposedPlan: { ...plan.proposedPlan!, turnId: null } } as typeof plan,
+          ],
+          { ...working, ...feed },
+        );
+        expect(lineOf(live, plan.id, live.at(-1)!.id)).toEqual([
+          [plan.id, "through"],
+          [live.at(-1)!.id, "end"],
+        ]);
+      });
+
+      it("leaves it above what you wrote back while the turn went on", () => {
+        const steered = derive(
+          [
+            userEntry("user", at(0)),
+            workEntry("read-1", at(2)),
+            made[0]!,
+            assistantEntry("note-1", at(4)),
+            userEntry("steer", at(5)),
+            workEntry("read-2", at(6)),
+            assistantEntry("answer", at(7), at(8)),
+          ],
+          feed,
+        );
+        expect(shown(steered)).toEqual([
+          "user",
+          "feed",
+          "page",
+          "note-1",
+          "steer",
+          "feed",
+          "newest read-2",
+          "answer",
+        ]);
+      });
+    });
+
     it("draws the work of an agent it asked, and folds the question once that is answered", () => {
       const sideTurnId = SideTurnId.make("side");
       const asked = (state: "answering" | "answered") => {

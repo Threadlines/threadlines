@@ -20,6 +20,9 @@ export const MCP_APP_INLINE_MAX_HEIGHT = 640;
 export const MCP_APP_MIN_HEIGHT = 80;
 /** A card's height before it loads: its title line and the frame. */
 export const MCP_APP_CARD_ESTIMATED_PX = 48 + MCP_APP_INITIAL_HEIGHT;
+/** From the card's top to the middle of its title line, where an agent's line
+ *  bends into an app that opens an answer. */
+export const MCP_APP_TITLE_MIDDLE_PX = 20;
 
 export interface McpAppFailure {
   readonly reason: McpAppFailureReason;

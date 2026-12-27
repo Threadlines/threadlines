@@ -113,9 +113,9 @@ export interface TurnSummary {
  * running on below; `through` carries the line past, including side exchanges
  * the agent worked through; `end` bends the line into the answer or working
  * line; `single` is a stretch of one row: the logo and name, and no line.
- * A finished answer that opens with a page or a command card bends into it
- * (`end`), and the rest of the answer, more panels and the reply, sits `past`
- * the bend.
+ * A finished answer that opens with a panel (isAnswerPanel: a page, an app, a
+ * plan, a command card) bends into it (`end`), and the rest of the answer,
+ * more panels and the reply, sits `past` the bend.
  */
 export type AgentLinePlacement = "start" | "through" | "end" | "past" | "single";
 
@@ -147,7 +147,7 @@ export interface AgentLine {
 
 export interface TimelineRowPlacement {
   /** The row's place on its agent's line (see AgentLine). Absent for rows no
-   *  agent's stretch holds: your messages, plans. */
+   *  agent's stretch holds, such as your messages. */
   readonly agentLine?: AgentLine | undefined;
   /** Room above the row, which is how an answer keeps page space above the
    *  work before it. Decided by what the row is and what sits above it, so a
@@ -265,7 +265,7 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         run: OrchestrationWorkflowRun;
       }
     | {
-        /** An MCP app, under the step whose tool shipped it (McpAppCard). */
+        /** An MCP app a tool shipped (McpAppCard). */
         kind: "mcp-app";
         id: string;
         createdAt: string;
@@ -1362,8 +1362,8 @@ function drawsNothing(row: MessagesTimelineRow, isWorking: boolean): boolean {
 /**
  * Places each row: on its agent's line (placeAgentLines), and with or without
  * room above it. Messages always keep that room, so whichever message turns
- * out to be the answer has space above it, and so do pages and command cards,
- * whose panels keep half a gap on each side. Other rows keep it where the
+ * out to be the answer has space above it, and so do panels (isAnswerPanel),
+ * which keep half a gap on each side. Other rows keep it where the
  * agent's work meets your side of the chat: the first step after your message,
  * or your next message after the agent's work or a panel. Rows that draw
  * nothing are skipped, so right after you send, the working row keeps its room
@@ -1485,13 +1485,15 @@ function placeAgentLines(
                 ? row.page.turnId
                 : row.kind === "command-request"
                   ? row.request.turnId
-                  : row.kind === "feed" || row.kind === "feed-update"
-                    ? row.turnId
-                    : null;
+                  : row.kind === "proposed-plan"
+                    ? row.proposedPlan.turnId
+                    : row.kind === "feed" || row.kind === "feed-update"
+                      ? row.turnId
+                      : null;
   // The agent whose own row this is; undefined for rows that are not one
-  // agent's own work (your messages, side exchanges, plans). A page or a
-  // command card is the agent's that showed it. A turn no message names yet is
-  // the working agent's; null names the thread's own.
+  // agent's own work (your messages, side exchanges). A page or a command card
+  // is the agent's that showed it. A turn no message names yet is the working
+  // agent's; null names the thread's own.
   const agentOf = (row: MessagesTimelineRow): ThreadParticipantId | null | undefined => {
     if (row.kind === "page") {
       return row.page.participantId;
@@ -1506,7 +1508,7 @@ function placeAgentLines(
     if (row.kind === "review-group") {
       return row.members[0]!.view.askedBy?.participantId;
     }
-    if (isSideRow(row) || !isAgentRow(row)) {
+    if (isSideRow(row) || (!isAgentRow(row) && !isAnswerPanel(row))) {
       return undefined;
     }
     if (row.kind === "message") {
@@ -1658,19 +1660,18 @@ function placeAgentLines(
 
   // One agent's stretch from `first` to `last`. The line bends into the last
   // row when it is the agent's own, and stops under a side exchange it ends on.
-  // An answer opens at the first of its turn's pages and command cards right
-  // above it (settled there by settleTurnsAboveResponse), as does a turn that
+  // An answer opens at the first of its turn's panels right above it
+  // (settled there by settleTurnsAboveResponse), as does a turn that
   // ended on them with no reply: the line bends into that panel, or, when the
   // stretch starts there (its steps are gone), the panel carries the name.
   const placeStretch = (first: number, last: number, agent: ThreadParticipantId | null) => {
     const nested = placeNested(first, last, agent);
     const closing = rows[last]!;
-    const answerTurn = isAnswer(closing) || isAnswerPanel(closing) ? turnOf(closing) : null;
+    const answered = isAnswer(closing) || isAnswerPanel(closing);
     let bend = last;
-    // A panel always names its turn, so with no answer the walk stops at once.
     for (let index = last - 1; index >= first; index -= 1) {
       const row = rows[index]!;
-      if (!isAnswerPanel(row) || turnOf(row) !== answerTurn) {
+      if (!answered || !isAnswerPanel(row) || turnOf(row) !== turnOf(closing)) {
         break;
       }
       bend = index;
@@ -2418,24 +2419,25 @@ function deriveTrackerAgentSpawnIds(
  * - Turn-end bookkeeping (the checkpoint's changed-files activity, a tool
  *   event that settles late) is recorded after the assistant message and
  *   would render below it.
- * - A page stands where the agent showed it, which is among its steps when
- *   it kept working afterwards.
+ * - A panel (isAnswerPanel: a page, an app, a plan, a command card) stands
+ *   where the agent showed it, which is among its steps when it kept working
+ *   afterwards.
  *
  * For every settled turn, work entries trailing the turn's last assistant
- * message move to just above that message, and the turn's pages move there
- * after them: the steps, then the pages, then the reply. A settled page
+ * message move to just above that message, and the turn's panels move there
+ * after them: the steps, then the panels, then the reply. A settled panel
  * stands at its reply in time as well, so what the timeline places by time (a
  * side exchange) falls where it was asked, above the pair, never between a
- * page and its reply.
+ * panel and its reply. One you wrote back to partway through the turn, or
+ * answered a question about, stays above what you wrote.
  *
  * With `inPlace` (a Feed) steps stay where they happened, under the note they
- * came with: a turn that stops keeps the steps in view that were. Only a page
- * after the reply moves, since the ones before it are between their updates.
+ * came with: a turn that stops keeps the steps in view that were.
  *
  * The turn named by `activeTurnId` keeps raw order. While it is still
  * working, activity that starts after a streamed commentary segment really
- * is the newest thing and belongs below it, a page shows where it was
- * published, and no message can be called the reply yet. A page also stays
+ * is the newest thing and belongs below it, a panel shows where it was
+ * published, and no message can be called the reply yet. A panel also stays
  * put while its turn's last message is still streaming, whatever the turn is
  * called.
  */
@@ -2445,8 +2447,15 @@ function settleTurnsAboveResponse(
   { inPlace }: { readonly inPlace: boolean },
 ): TimelineEntry[] {
   const lastAssistantIndexByTurn = new Map<TurnId, number>();
+  /** Where you last wrote, as of each entry. */
+  const wroteAt: number[] = [];
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
+    wroteAt.push(
+      entry.kind === "message" && entry.message.sideTurnId === undefined && userWrote(entry.message)
+        ? index
+        : (wroteAt.at(-1) ?? -1),
+    );
     if (entry.kind !== "message" || entry.message.role !== "assistant") {
       continue;
     }
@@ -2460,18 +2469,11 @@ function settleTurnsAboveResponse(
   }
 
   const trailingWorkByAnchorIndex = new Map<number, TimelineEntry[]>();
-  const pagesByAnchorIndex = new Map<number, TimelineEntry[]>();
+  const panelsByAnchorIndex = new Map<number, TimelineEntry[]>();
   const movedIndices = new Set<number>();
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
-    const turnId =
-      entry.kind === "work"
-        ? entry.entry.turnId
-        : entry.kind === "page"
-          ? entry.page.turnId
-          : entry.kind === "command-request"
-            ? entry.request.turnId
-            : null;
+    const turnId = entry.kind === "work" ? entry.entry.turnId : panelTurnId(entry);
     if (turnId == null) {
       continue;
     }
@@ -2479,8 +2481,7 @@ function settleTurnsAboveResponse(
     if (anchorIndex === undefined) {
       continue;
     }
-    // Pages and command cards are part of the answer: they go right above it.
-    if (entry.kind !== "page" && entry.kind !== "command-request") {
+    if (entry.kind === "work") {
       if (index > anchorIndex && !inPlace) {
         const trailing = trailingWorkByAnchorIndex.get(anchorIndex) ?? [];
         trailing.push(entry);
@@ -2490,14 +2491,17 @@ function settleTurnsAboveResponse(
       continue;
     }
     const reply = entries[anchorIndex]!;
-    if ((reply.kind === "message" && reply.message.streaming) || (inPlace && index < anchorIndex)) {
+    if (
+      (reply.kind === "message" && reply.message.streaming) ||
+      wroteAt[index] !== wroteAt[anchorIndex]
+    ) {
       continue;
     }
-    const pages = pagesByAnchorIndex.get(anchorIndex) ?? [];
-    pages.push(
+    const panels = panelsByAnchorIndex.get(anchorIndex) ?? [];
+    panels.push(
       entry.createdAt === reply.createdAt ? entry : { ...entry, createdAt: reply.createdAt },
     );
-    pagesByAnchorIndex.set(anchorIndex, pages);
+    panelsByAnchorIndex.set(anchorIndex, panels);
     movedIndices.add(index);
   }
   if (movedIndices.size === 0) {
@@ -2511,12 +2515,28 @@ function settleTurnsAboveResponse(
     }
     result.push(
       ...(trailingWorkByAnchorIndex.get(index) ?? []),
-      ...(pagesByAnchorIndex.get(index) ?? []),
+      ...(panelsByAnchorIndex.get(index) ?? []),
       entries[index]!,
     );
   }
-  // A page already at its reply, in place and in time, moved nowhere.
+  // A panel already at its reply, in place and in time, moved nowhere.
   return result.every((entry, index) => entry === entries[index]) ? entries : result;
+}
+
+/** The turn that showed a panel (isAnswerPanel); null for anything else. */
+function panelTurnId(entry: TimelineEntry): TurnId | null {
+  switch (entry.kind) {
+    case "page":
+      return entry.page.turnId;
+    case "mcp-app":
+      return entry.app.turnId;
+    case "proposed-plan":
+      return entry.proposedPlan.turnId;
+    case "command-request":
+      return entry.request.turnId;
+    default:
+      return null;
+  }
 }
 
 function deriveVisibleTimelineEntries(input: {

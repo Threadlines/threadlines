@@ -30,6 +30,11 @@ import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 
 export type ProposedPlanCardStatus = "actionable" | "implemented" | "superseded" | "dismissed";
 
+/** From the card's top to the middle of its title line, where an agent's line
+ *  bends into a plan that opens an answer. Halfway between a phone's 30px and
+ *  a wider screen's 32px. */
+export const PLAN_TITLE_MIDDLE_PX = 31;
+
 function PlanStatusChip({
   status,
   onOpenImplementationThread,

@@ -298,6 +298,46 @@ describe("the Feed in the chat", () => {
     expect(note("note-5")).not.toBeNull();
   });
 
+  it("holds a plan the reader is on still as the turn ends, while the steps after it move above it", async () => {
+    const plan: TimelineEntry = {
+      id: "plan",
+      kind: "proposed-plan",
+      createdAt: at(23),
+      proposedPlan: {
+        id: "plan" as never,
+        turnId: TURN_ID,
+        planMarkdown: "# Add saving\n\n1. Write the save file\n2. Load it on start",
+        implementedAt: null,
+        implementationThreadId: null,
+        dismissedAt: null,
+        createdAt: at(23),
+        updatedAt: at(23),
+      },
+    };
+    const entries = [
+      ...turn(2),
+      plan,
+      step("late-1", "src/late-1.ts", 24),
+      step("late-2", "src/late-2.ts", 25),
+      message("answer", "assistant", FILLER.repeat(8), 30),
+    ];
+    const planRow = () =>
+      document.querySelector<HTMLElement>('[data-timeline-row-kind="proposed-plan"]')!;
+    const lateStep = () => top(page.getByText("late-1.ts").element() as HTMLElement);
+    const screen = await render(chat(entries));
+    await settle();
+    await scrollBy(-160);
+    const readingAt = top(planRow());
+    expect(planRow().dataset.agentLine).toBe("through");
+    expect(lateStep()).toBeGreaterThan(readingAt);
+
+    await screen.rerender(chat(entries, { isWorking: false, activeTurnInProgress: false }));
+    await settle();
+    expect(planRow().dataset.agentLine).toBe("end");
+    expect(lateStep()).toBeLessThan(top(planRow()));
+    expect(Math.abs(top(planRow()) - readingAt)).toBeLessThanOrEqual(1);
+  });
+
   it("lists every update under the pointer, and keeps them open as the agent writes on", async () => {
     const screen = await render(chat(turn(4, "")));
     await settle();

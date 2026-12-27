@@ -593,13 +593,21 @@ function placeFeed(
     if (row.kind === "message" && !isSideRow(row) && hasWords(row.message)) {
       index += 1;
       const { note, steps } = shapeOf(index);
-      if (index === lastNote) listEnd = placed.length - 1;
+      // What the agent made opens its answer, under the list and with no line
+      // between the two.
+      const opensWithPanel = row.turnSummary !== null && isAnswerPanel(placed.at(-1)!);
+      if (index === lastNote) {
+        listEnd = placed.findLastIndex((above) => !opensWithPanel || !isAnswerPanel(above));
+      }
       if (note === "short") {
         placed.push(updateRow(index, { note: row.message, open: false }));
       } else if (note === "full") {
         const splits =
           listed || (!over && index <= current) || placed.at(-1)?.kind === "feed-update";
-        placed.push({ ...noteRow(row), ...(splits && divided() ? { divided: true } : {}) });
+        placed.push({
+          ...noteRow(row),
+          ...(splits && !opensWithPanel && divided() ? { divided: true } : {}),
+        });
       }
       if (steps === "open" || steps === "result") putSteps(index, steps);
       continue;
