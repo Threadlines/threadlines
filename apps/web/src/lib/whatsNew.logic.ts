@@ -1,12 +1,14 @@
 /**
  * What "What's new" shows, without fetching anything: which stable notes a
- * build can show, which nightly builds a list covers, and the line the rail's
- * update card adds for a waiting update. The fetching and the version memory
+ * build can show, which nightly builds a list covers, and what the rail's
+ * update card says about a waiting update. The fetching and the version memory
  * live in `whatsNew.ts`.
  */
 import {
   parseNightlyVersion,
+  parseReleaseNotesBlock,
   readReleaseBodyChanges,
+  readReviewedReleaseNotes,
   type ReleaseChange,
   type ReleaseFeature,
   type ReleaseNotesEntry,
@@ -140,6 +142,9 @@ export interface NightlyRange {
  * The nightly builds in a range, newest first, from releases newest first.
  * `complete` says the releases reached back to the range's start, so the
  * list (and any count of it) is the whole range rather than its newest part.
+ * A nightly's changes count from the nightly before it, so the first one after
+ * a stable release repeats some that release had; a range that starts at the
+ * stable release leaves those out.
  */
 export function selectNightlyBuilds(
   releases: ReadonlyArray<PublishedRelease>,
@@ -150,6 +155,14 @@ export function selectNightlyBuilds(
       ? version === range.upTo
       : compareSemverVersions(version, range.after) > 0 &&
         compareSemverVersions(version, range.upTo) <= 0;
+  const start = releases.find((release) => release.version === range.after);
+  const alreadyHad = new Set(
+    (start ? readReleaseBodyChanges(start.body) : []).flatMap(
+      ({ pullRequest }) => pullRequest ?? [],
+    ),
+  );
+  const isNew = ({ pullRequest }: ReleaseChange) =>
+    pullRequest === undefined || !alreadyHad.has(pullRequest);
   const builds = releases.flatMap((release) => {
     const nightly = parseNightlyVersion(release.version);
     if (!nightly || !inRange(release.version)) return [];
@@ -159,7 +172,7 @@ export function selectNightlyBuilds(
         build: nightly.build,
         publishedAt: release.publishedAt,
         url: release.url,
-        changes: readReleaseBodyChanges(release.body),
+        changes: readReleaseBodyChanges(release.body).filter(isNew),
       },
     ];
   });
@@ -238,13 +251,15 @@ export function splitNightlyBuilds(
 /**
  * The line a nightly's list opens with, about the builds new to this device.
  * `freshComplete` says the list reached back past `since`, so the count is
- * all of them rather than the newest part.
+ * all of them rather than the newest part. `waiting` is for a build the app
+ * hasn't updated to yet, counted from the one it runs.
  */
 export function describeNightlyLead(input: {
   readonly fresh: ReadonlyArray<NightlyBuildChanges>;
   readonly since: string | null;
   readonly freshComplete: boolean;
   readonly appVersion: string;
+  readonly waiting?: boolean;
 }): string {
   const { fresh, since } = input;
   if (fresh.length === 0) return "GitHub doesn't list this build's changes yet.";
@@ -262,7 +277,7 @@ export function describeNightlyLead(input: {
   }
   return count === 0
     ? `Only internal changes since ${describeBuild(since)}.`
-    : `${changeCount(count)} since ${describeBuild(since)}, the one you had before`;
+    : `${changeCount(count)} since ${describeBuild(since)}, the one you ${input.waiting ? "have" : "had before"}`;
 }
 
 /**
@@ -286,24 +301,6 @@ export function describeNightlyUpdate(input: {
   return input.since === null
     ? `${count} in this build`
     : `${count} since ${describeBuild(input.since)}`;
-}
-
-/**
- * The rail update card's line about a waiting update: a stable release's
- * title, or for a nightly how many changes it brings. Null when there is
- * nothing to say yet (still loading, GitHub unreachable, or only internal
- * changes), and the card simply leaves the line out.
- */
-export function describeWaitingUpdate(input: {
-  readonly targetVersion: string;
-  readonly stableTitle: string | null;
-  readonly nightly: { readonly count: number; readonly complete: boolean } | null;
-}): string | null {
-  if (parseNightlyVersion(input.targetVersion) === null) return input.stableTitle;
-  const nightly = input.nightly;
-  if (!nightly || nightly.count === 0) return null;
-  const changes = nightly.count === 1 ? "1 change" : `${nightly.count} changes`;
-  return nightly.complete ? `${changes} since yours` : `${changes} in the newest builds`;
 }
 
 /** The order type groups show in the nightly list: shorter sections above Fixed. */
@@ -381,4 +378,69 @@ export function releaseChangeTag(kind: ReleaseChange["kind"]): string {
     case "changed":
       return "Changed";
   }
+}
+
+/** What a waiting update brings, as the rail's update card says it before the restart. */
+export interface WaitingUpdateNote {
+  /** A stable release's title, or how many changes a nightly brings. */
+  readonly line: string;
+  /** A nightly's first few changes; a stable release's title already names its own. */
+  readonly changes: ReadonlyArray<string>;
+  /** The button that opens the rest in "What's new"; null when there is no more to read. */
+  readonly action: string | null;
+}
+
+/** A glance; the card's button opens the whole list. */
+const MAX_NOTE_CHANGES = 3;
+
+/**
+ * The nightly builds a waiting update covers, in one line and the changes
+ * "What's new" will open with. Null when it only brings internal changes.
+ */
+export function describeWaitingNightly(input: {
+  /** The nightly the update brings. */
+  readonly version: string;
+  readonly builds: ReadonlyArray<NightlyBuildChanges>;
+  /** False when GitHub's list stopped short of the running build. */
+  readonly complete: boolean;
+}): WaitingUpdateNote | null {
+  const changes = groupNightlyChanges(input.builds).flatMap(({ items }) =>
+    items.map(({ change }) => change.text),
+  );
+  if (changes.length === 0) return null;
+  // GitHub's list can also trail a build that just came out.
+  const whole = input.complete && input.builds.some((build) => build.version === input.version);
+  return {
+    line: `${changeCount(changes.length)} ${whole ? "since yours" : "in the newest builds"}`,
+    changes: changes.slice(0, MAX_NOTE_CHANGES),
+    action: changes.length > MAX_NOTE_CHANGES ? `See all ${changes.length}` : null,
+  };
+}
+
+/** A waiting stable release in one line: its title. Null for one without a title. */
+export function describeWaitingRelease(release: PublishedRelease): WaitingUpdateNote | null {
+  const title = parseReleaseNotesBlock(release.body)?.title;
+  if (!title) return null;
+  return {
+    line: title,
+    changes: [],
+    action: readPublishedReleaseNotes(release) ? "Read the notes" : null,
+  };
+}
+
+/**
+ * A stable release's notes as "What's new" shows them, from GitHub: the app
+ * only ships the notes up to its own version. Null when it has none to show.
+ */
+export function readPublishedReleaseNotes(release: PublishedRelease): ReleaseNotesEntry | null {
+  const title = parseReleaseNotesBlock(release.body)?.title;
+  const notes = readReviewedReleaseNotes(release.body);
+  if (!title || !notes) return null;
+  return {
+    version: release.version,
+    date: release.publishedAt?.slice(0, 10) ?? "",
+    title,
+    githubRelease: release.url,
+    ...notes,
+  };
 }

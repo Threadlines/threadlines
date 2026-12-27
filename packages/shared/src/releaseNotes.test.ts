@@ -23,6 +23,7 @@ describe("classifyReleaseChange", () => {
     expect(classifyReleaseChange("docs(release): prepare the 0.8.0 changelog")).toBeNull();
     expect(classifyReleaseChange("feat(telemetry): wait-time reports")).toBeNull();
     expect(classifyReleaseChange("fix(marketing): hero poster")).toBeNull();
+    expect(classifyReleaseChange("perf(lint): avoid loading unused modules")).toBeNull();
     expect(classifyReleaseChange("chore(deps): bump vite")).toBeNull();
     expect(classifyReleaseChange("Bump shiki from 3.1 to 3.2")).toBeNull();
     // A scope the app has keeps a mixed list.

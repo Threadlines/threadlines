@@ -77,7 +77,8 @@ export function WhatsNewFeatures({
               open={picked}
               // One is always open: picking the open one plays its clip again.
               onOpenChange={() => pick(index)}
-              className={cn("rounded-lg", picked && "bg-accent")}
+              // The fill marks the picked one, so a feature on its own has none.
+              className={cn("rounded-lg", picked && features.length > 1 && "bg-accent")}
               data-testid="whats-new-feature"
             >
               <CollapsibleTrigger
@@ -111,6 +112,9 @@ export function WhatsNewFeatures({
               className="size-3.5 shrink-0 transition-transform duration-150 group-data-[panel-open]:rotate-90"
             />
             More changes
+            <span className="font-mono text-[11px] font-normal tabular-nums">
+              {otherChanges.length}
+            </span>
           </CollapsibleTrigger>
           <CollapsiblePanel>
             <ul className="grid gap-1.5 pt-1.5 text-[13px]">

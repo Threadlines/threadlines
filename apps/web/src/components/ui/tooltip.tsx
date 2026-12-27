@@ -78,6 +78,7 @@ function TooltipPopup({
 }
 
 type TooltipSide = TooltipPrimitive.Positioner.Props["side"];
+type TooltipActions = TooltipPrimitive.Root.Actions;
 
 /**
  * Wraps a single interactive element in the app's styled tooltip. Prefer the
@@ -125,4 +126,4 @@ export {
   TooltipPopup,
   TooltipWrapper,
 };
-export type { TooltipSide };
+export type { TooltipActions, TooltipSide };

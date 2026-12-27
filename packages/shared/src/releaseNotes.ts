@@ -135,7 +135,7 @@ const SECURITY_WORDS =
  */
 const DEPENDENCY_SECURITY_WORDS =
   /\b(?:advisor(?:y|ies)|bypass\w*|exploit\w*|traversal|injection|spoof\w*|impersonat\w*)\b/i;
-/** Scopes that never reach the app itself: the website, the release pipeline, analytics. */
+/** Scopes that never reach the app itself: the website, the release pipeline, analytics, our own checks. */
 const INTERNAL_SCOPES = new Set([
   "telemetry",
   "marketing",
@@ -146,6 +146,10 @@ const INTERNAL_SCOPES = new Set([
   "test",
   "tests",
   "readme",
+  "dev",
+  "lint",
+  "typecheck",
+  "scripts",
 ]);
 // Run on text whose whitespace is already collapsed to single spaces, and
 // written so no two parts can match the same characters: titles and bodies
@@ -275,6 +279,42 @@ export function readReleaseBodyChanges(body: string): ReadonlyArray<ReleaseChang
     );
   }
   return changes;
+}
+
+/**
+ * The reviewed notes a stable release's body opens with, as
+ * `scripts/generate-release-notes.ts` writes them. Null for a body without
+ * them, like a nightly's.
+ */
+export function readReviewedReleaseNotes(
+  body: string,
+): Pick<ReleaseNotesEntry, "summary" | "highlights" | "alsoImproved"> | null {
+  const lines = body.replaceAll("\r\n", "\n").split("\n");
+  const start = lines.indexOf("## Highlights");
+  if (start === -1) return null;
+  const summary: Array<string> = [];
+  const highlights: Array<{ title: string; description: string }> = [];
+  const alsoImproved: Array<{ description: string }> = [];
+  let smaller = false;
+  for (const line of lines.slice(start + 1)) {
+    if (line.startsWith("<") || line.startsWith("## ")) break;
+    if (line === "### Also improved") {
+      smaller = true;
+    } else if (smaller) {
+      if (line.startsWith("- ")) alsoImproved.push({ description: line.slice(2) });
+    } else if (line.startsWith("- **")) {
+      const end = line.indexOf("** ", 4);
+      if (end === -1) continue;
+      highlights.push({
+        // The generator ends a title with a period; on its own line it needs none.
+        title: line.slice(4, end).replace(/\.$/, ""),
+        description: line.slice(end + 3),
+      });
+    } else if (line.length > 0 && highlights.length === 0) {
+      summary.push(line);
+    }
+  }
+  return highlights.length > 0 ? { summary: summary.join(" "), highlights, alsoImproved } : null;
 }
 
 /** "0.8.0-nightly.20261028.354": the stable version it leads to, its day, and its build. */

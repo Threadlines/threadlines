@@ -1,4 +1,8 @@
-import { parseReleaseNotesBlock, readReleaseBodyChanges } from "@threadlines/shared/releaseNotes";
+import {
+  parseReleaseNotesBlock,
+  readReleaseBodyChanges,
+  readReviewedReleaseNotes,
+} from "@threadlines/shared/releaseNotes";
 import { assert, it } from "vite-plus/test";
 
 import {
@@ -289,7 +293,10 @@ summary: Fleet is here.
 highlights:
   - title: Fleet
     description: Every computer in one place.
-alsoImproved: []
+  - title: Ready for more?
+    description: "**Threads** move between computers."
+alsoImproved:
+  - description: "**Bold** words in a smaller change."
 ---
 `);
   const commit = (hash: string, subject: string) => ({
@@ -332,4 +339,10 @@ alsoImproved: []
     { kind: "fixed", text: "Rename computers from the Fleet list", pullRequest: 581 },
     { kind: "changed", text: "Cache diagnostics reads" },
   ]);
+  // What the app shows for a release it hasn't updated to yet.
+  assert.deepEqual(readReviewedReleaseNotes(body), {
+    summary: curated.summary,
+    highlights: curated.highlights,
+    alsoImproved: curated.alsoImproved,
+  });
 });

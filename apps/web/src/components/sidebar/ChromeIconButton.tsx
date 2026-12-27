@@ -1,7 +1,7 @@
-import type { MouseEvent, ReactNode } from "react";
+import type { MouseEvent, ReactNode, RefObject } from "react";
 
 import { cn } from "../../lib/utils";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Tooltip, type TooltipActions, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /**
  * A plain icon button for the window's frame: the rail (34px) and the title
@@ -21,6 +21,7 @@ export function ChromeIconButton({
   side,
   keepTooltipOnClick = false,
   tooltipFollowsContent = false,
+  tooltipActionsRef,
   onClick,
   children,
   testId,
@@ -49,13 +50,15 @@ export function ChromeIconButton({
    * words change in place. Others keep the size they opened at.
    */
   readonly tooltipFollowsContent?: boolean;
+  /** For a tooltip with a button of its own, which closes it. */
+  readonly tooltipActionsRef?: RefObject<TooltipActions | null>;
   readonly onClick: (event: MouseEvent<HTMLButtonElement>) => void;
   readonly children: ReactNode;
   readonly testId?: string;
   readonly className?: string;
 }) {
   return (
-    <Tooltip>
+    <Tooltip actionsRef={tooltipActionsRef}>
       <TooltipTrigger
         // Labels come up at once: the rail is icons only, so its names are
         // read by hovering, often across several buttons in a row.
