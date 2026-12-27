@@ -1,4 +1,9 @@
-import type { EnvironmentId, NewWorktreeBaseSettings, ProjectId } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  NewWorktreeBaseSettings,
+  ProjectId,
+  VcsStatusResult,
+} from "@threadlines/contracts";
 import {
   findRefForBranchName,
   predictNewWorktreeBaseBranch,
@@ -100,6 +105,30 @@ export async function fetchNewWorktreeBaseBranch(input: {
     refs: [...listedRefs, ...(named?.pages.flatMap((page) => page.refs) ?? [])],
     currentBranch: listedRefs.find((candidate) => candidate.current)?.name ?? null,
   });
+}
+
+/**
+ * Whether the repository at `cwd` has no commits yet, as a project just made
+ * with Git does: a new worktree has nothing to start from there, so its
+ * threads work in the project's folder until the first commit. A checkout on
+ * a branch without commits, in a repository whose other branches have some,
+ * doesn't count.
+ */
+export function useHasNoCommits(input: {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string | null;
+  readonly status: Pick<VcsStatusResult, "isRepo" | "headSha"> | null;
+}): boolean {
+  const branchHasNoCommits = input.status?.isRepo === true && input.status.headSha === null;
+  const listed = useInfiniteQuery(
+    gitBranchSearchInfiniteQueryOptions({
+      environmentId: input.environmentId,
+      cwd: input.cwd,
+      query: "",
+      enabled: branchHasNoCommits,
+    }),
+  );
+  return branchHasNoCommits && (listed.data?.pages[0]?.totalCount ?? 0) === 0;
 }
 
 /**

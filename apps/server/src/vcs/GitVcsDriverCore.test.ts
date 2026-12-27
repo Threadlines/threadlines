@@ -2271,6 +2271,26 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
       );
 
+      it.effect("says what a repository without commits needs", () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* git(cwd, ["init", "--initial-branch=trunk"]);
+          const pathService = yield* Path.Path;
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const cutFrom = (refName: string) =>
+            Effect.gen(function* () {
+              const path = pathService.join(yield* makeTmpDir("git-worktrees-"), "first");
+              return yield* Effect.flip(
+                driver.createWorktree({ cwd, path, refName, newRefName: "feature/first" }),
+              );
+            });
+
+          assert.include((yield* cutFrom("trunk")).detail, "Make a first commit");
+          // A branch that isn't there is still git's to explain.
+          assert.include((yield* cutFrom("missing")).detail, "invalid reference: missing");
+        }),
+      );
+
       it.effect("leaves a folder that was already there, and a branch that was", () =>
         Effect.gen(function* () {
           const cwd = yield* makeTmpDir();

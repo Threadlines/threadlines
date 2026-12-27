@@ -35,6 +35,8 @@ interface BranchToolbarEnvModeSelectorProps {
    */
   sharedWorktreeOwner?: string | null | undefined;
   onEnvModeChange: (mode: EnvMode) => void;
+  /** The repository has no commits yet, so a new worktree can't be picked. */
+  worktreeNeedsCommit?: boolean;
   /**
    * The repository's worktrees made outside Threadlines that no thread works
    * in: the third choice, listed under its own heading.
@@ -68,6 +70,7 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
   activeWorktreePath,
   sharedWorktreeOwner,
   onEnvModeChange,
+  worktreeNeedsCommit = false,
   existingWorktrees,
   projectCwd,
   onExistingWorktreeSelect,
@@ -172,9 +175,17 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
               label={resolveCurrentWorkspaceLabel(activeWorktreePath)}
             />
           </SelectItem>
-          <SelectItem className="items-start py-1.5" value="worktree">
+          <SelectItem
+            className="items-start py-1.5"
+            disabled={worktreeNeedsCommit}
+            value="worktree"
+          >
             <WorkspaceOption
-              description={resolveWorkspaceDescription("worktree", activeWorktreePath)}
+              description={resolveWorkspaceDescription(
+                "worktree",
+                activeWorktreePath,
+                worktreeNeedsCommit,
+              )}
               icon={<FolderGit2Icon className="size-3" />}
               label={resolveEnvModeLabel("worktree")}
             />

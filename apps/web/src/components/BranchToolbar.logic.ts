@@ -96,13 +96,19 @@ export function resolveWorkspacePhrase(mode: EnvMode, activeWorktreePath: string
   return activeWorktreePath ? "the current worktree" : "the current checkout";
 }
 
+/** Under "New worktree" while it can't be picked: the repository has no commits. */
+export const WORKTREE_NEEDS_COMMIT_DESCRIPTION = "Needs a first commit";
+
 /** What picking each workspace does, for the line under its name in the menu. */
 export function resolveWorkspaceDescription(
   mode: EnvMode,
   activeWorktreePath: string | null,
+  worktreeNeedsCommit = false,
 ): string {
   if (mode === "worktree") {
-    return "Its own copy of the project and a new branch";
+    return worktreeNeedsCommit
+      ? WORKTREE_NEEDS_COMMIT_DESCRIPTION
+      : "Its own copy of the project and a new branch";
   }
   return activeWorktreePath ? "Keeps working in this worktree" : "Works in the project folder";
 }

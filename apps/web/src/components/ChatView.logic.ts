@@ -1839,11 +1839,13 @@ export function desktopCapturedScreenshotToFile(
   }
 }
 
+/** A new worktree needs a repository with a commit to start from. */
 export function resolveSendEnvMode(input: {
   requestedEnvMode: DraftThreadEnvMode;
   isGitRepo: boolean;
+  hasNoCommits: boolean;
 }): DraftThreadEnvMode {
-  return input.isGitRepo ? input.requestedEnvMode : "local";
+  return input.isGitRepo && !input.hasNoCommits ? input.requestedEnvMode : "local";
 }
 
 /**
