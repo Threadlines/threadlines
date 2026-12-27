@@ -64,6 +64,7 @@ import {
 import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { CheckpointReactor, type CheckpointReactorShape } from "../Services/CheckpointReactor.ts";
+import type { CutTurn } from "../Services/ProviderCommandReactor.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
@@ -85,7 +86,16 @@ type ReactorInput =
   | {
       readonly source: "domain";
       readonly event: OrchestrationEvent;
+    }
+  | {
+      readonly source: "restart";
+      readonly turn: CutTurnToCapture;
     };
+
+interface CutTurnToCapture extends CutTurn {
+  readonly turnId: TurnId;
+  readonly stoppedAt: string;
+}
 
 function toTurnId(value: string | undefined): TurnId | null {
   return value === undefined ? null : TurnId.make(String(value));
@@ -372,8 +382,12 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly cwd: string;
       readonly turnWindowStartIso: string | undefined;
+      /** When the window closed, for a capture taken after a restart. */
+      readonly turnWindowEndIso: string | undefined;
     }): Effect.fn.Return<boolean, ProjectionRepositoryError> {
-      const sessions = yield* providerService.listSessions();
+      // None of the sessions running after a restart was there before it.
+      const sessions =
+        input.turnWindowEndIso === undefined ? yield* providerService.listSessions() : [];
       const targetCwd = normalizeWorkspacePath(input.cwd);
       const liveConcurrent = sessions.some((session) => {
         // A room's other agents are the same thread, not another writer.
@@ -392,6 +406,7 @@ const make = Effect.gen(function* () {
       const overlaps = yield* projectionSnapshotQuery.listThreadTurnOverlapsSince({
         excludeThreadId: input.threadId,
         sinceIso: input.turnWindowStartIso,
+        ...(input.turnWindowEndIso !== undefined ? { untilIso: input.turnWindowEndIso } : {}),
       });
       return overlaps.some(
         (overlap) =>
@@ -580,6 +595,46 @@ const make = Effect.gen(function* () {
     return estimateThreadUncommittedDiffStat({ turnFiles, uncommittedFiles });
   });
 
+  /**
+   * False when nothing was captured: there is no earlier snapshot to tell other
+   * changes by, or the next turn went ahead meanwhile.
+   */
+  const captureCheckpointAsOf = Effect.fn("captureCheckpointAsOf")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly turnId: TurnId;
+    readonly cwd: string;
+    readonly checkpointRef: CheckpointRef;
+    readonly since: string | undefined;
+    readonly asOf: string;
+    readonly earlierRef: CheckpointRef;
+  }) {
+    const { cwd, checkpointRef } = input;
+    const { stageCheckpoint, publishCheckpointRefs } = checkpointStore;
+    const earlierCommit = yield* checkpointStore.resolveCheckpointCommit({
+      cwd,
+      checkpointRef: input.earlierRef,
+    });
+    if (!earlierCommit || input.since === undefined || !stageCheckpoint || !publishCheckpointRefs) {
+      return false;
+    }
+    const { commitOid } = yield* stageCheckpoint({
+      cwd,
+      checkpointRef,
+      asOf: {
+        // Some disks keep times in whole seconds.
+        sinceMs: Date.parse(input.since) - 1_000,
+        timeMs: Date.parse(input.asOf),
+        earlierCommit,
+      },
+    });
+    // That turn's own starting snapshot can have replaced this one's.
+    if (yield* checkpointHandover.isClosed(input.threadId, input.turnId)) {
+      return false;
+    }
+    yield* publishCheckpointRefs({ cwd, commitOid, checkpointRef });
+    return true;
+  });
+
   // Shared tail for both capture paths: creates the git checkpoint ref, diffs
   // it against the previous turn, then dispatches the domain events to update
   // the orchestration read model.
@@ -601,6 +656,8 @@ const make = Effect.gen(function* () {
       /** When the turn's diff window opened (turn start). Undefined falls back
        * to the instantaneous live-session check alone. */
       readonly turnWindowStartIso: string | undefined;
+      /** Captured after a restart: leaves out what changed in the checkout after this. */
+      readonly asOf?: string;
       readonly createdAt: string;
     }) {
       // Looked up before the checkpoint is taken: a read that fails afterwards
@@ -639,15 +696,6 @@ const make = Effect.gen(function* () {
         });
       }
 
-      yield* checkpointStore.captureCheckpoint({
-        cwd: input.cwd,
-        checkpointRef: targetCheckpointRef,
-      });
-
-      // Invalidate the workspace entry cache so the @-mention file picker
-      // reflects files created or deleted during this turn.
-      yield* workspaceEntries.invalidate(input.cwd);
-
       // Prefer `pre/<turnId>` when present: `turn.started` only writes it when
       // `pre/turn/<N+1>` was missing or stale (for example after an earlier
       // failed attempt or failed publish), so it is strictly fresher for this turn.
@@ -656,10 +704,40 @@ const make = Effect.gen(function* () {
         : preTurnCountCheckpointExists
           ? preTurnCountCheckpointRef
           : fromCheckpointRef;
+      if (input.asOf === undefined) {
+        yield* checkpointStore.captureCheckpoint({
+          cwd: input.cwd,
+          checkpointRef: targetCheckpointRef,
+        });
+      } else if (
+        !(yield* captureCheckpointAsOf({
+          threadId: input.threadId,
+          turnId: input.turnId,
+          cwd: input.cwd,
+          checkpointRef: targetCheckpointRef,
+          since: input.turnWindowStartIso,
+          asOf: input.asOf,
+          // One taken partway through the turn is closer to its end.
+          earlierRef: input.thread.checkpoints.some(
+            (checkpoint) =>
+              sameId(checkpoint.turnId, input.turnId) && checkpoint.status !== "missing",
+          )
+            ? targetCheckpointRef
+            : summaryFromCheckpointRef,
+        }))
+      ) {
+        return;
+      }
+
+      // Invalidate the workspace entry cache so the @-mention file picker
+      // reflects files created or deleted during this turn.
+      yield* workspaceEntries.invalidate(input.cwd);
+
       const hasConcurrentSession = yield* hasConcurrentSessionInWorkspace({
         threadId: input.threadId,
         cwd: input.cwd,
         turnWindowStartIso: input.turnWindowStartIso,
+        turnWindowEndIso: input.asOf,
       });
       const files = yield* checkpointStore
         .diffCheckpoints({
@@ -955,6 +1033,47 @@ const make = Effect.gen(function* () {
       }
     },
   );
+
+  /**
+   * The final capture of a turn a restart cut off. Its agent may have stopped
+   * long ago, so only what the checkout held by then counts.
+   */
+  const captureCheckpointOfCutTurn = Effect.fn("captureCheckpointOfCutTurn")(function* (
+    turn: CutTurnToCapture,
+  ) {
+    const { threadId, turnId, stoppedAt } = turn;
+    const thread = yield* resolveThreadForCapture(threadId);
+    if (!thread || !sameId(thread.latestTurn?.turnId, turnId)) {
+      return;
+    }
+    const cwd = yield* resolveCheckpointCwd({
+      threadId,
+      // The runtime that knew where it worked is gone; the thread still says.
+      thread: { ...thread, worktreePath: thread.effectiveCwd ?? thread.worktreePath },
+      projects: yield* resolveThreadProjects(thread.projectId),
+      preferSessionRuntime: false,
+    });
+    if (!cwd) {
+      return;
+    }
+    const existing = thread.checkpoints.find((checkpoint) => sameId(checkpoint.turnId, turnId));
+    yield* captureAndDispatchCheckpoint({
+      threadId,
+      turnId,
+      thread,
+      cwd,
+      turnCount:
+        existing?.checkpointTurnCount ??
+        Math.max(0, ...thread.checkpoints.map((entry) => entry.checkpointTurnCount)) + 1,
+      assistantMessageId: undefined,
+      providerSummaryFiles: existing?.files,
+      refreshSharedCheckoutSummaryFromCheckpoint: true,
+      turnEnd: "interrupted",
+      turnWindowStartIso: turnWindowStartIsoForThread(thread, turnId),
+      asOf: stoppedAt,
+      createdAt: turn.cutAt,
+    });
+  });
 
   // Captures a real git checkpoint when a placeholder checkpoint (status "missing")
   // is detected via a domain event. This replaces the placeholder with a real
@@ -1783,8 +1902,25 @@ const make = Effect.gen(function* () {
     void,
     CheckpointStoreError | OrchestrationDispatchError | SnapshotWaitError,
     never
-  > =>
-    input.source === "domain" ? processDomainEvent(input.event) : processRuntimeEvent(input.event);
+  > => {
+    switch (input.source) {
+      case "domain":
+        return processDomainEvent(input.event);
+      case "runtime":
+        return processRuntimeEvent(input.event);
+      case "restart": {
+        const { threadId, turnId } = input.turn;
+        return captureCheckpointOfCutTurn(input.turn).pipe(
+          Effect.catch((error) =>
+            Effect.flatMap(nowIso, (createdAt) =>
+              appendCaptureFailureActivity({ threadId, turnId, detail: error.message, createdAt }),
+            ),
+          ),
+          Effect.ensuring(checkpointHandover.finalCaptureFinished(threadId, turnId)),
+        );
+      }
+    }
+  };
 
   const processInputSafely = (input: ReactorInput) =>
     processInput(input).pipe(
@@ -1794,18 +1930,32 @@ const make = Effect.gen(function* () {
         }
         return Effect.logWarning("checkpoint reactor failed to process input", {
           source: input.source,
-          eventType: input.event.type,
+          ...(input.source === "restart"
+            ? { threadId: input.turn.threadId, turnId: input.turn.turnId }
+            : { eventType: input.event.type }),
           cause: Cause.pretty(cause),
         });
       }),
     );
 
   const worker = yield* makeKeyedDrainableWorker(processInputSafely, {
-    keyOf: (input) => (input.source === "domain" ? input.event.aggregateId : input.event.threadId),
+    keyOf: (input) =>
+      input.source === "domain"
+        ? input.event.aggregateId
+        : input.source === "runtime"
+          ? input.event.threadId
+          : input.turn.threadId,
     maxConcurrency: 4,
   });
 
-  const start: CheckpointReactorShape["start"] = Effect.fn("start")(function* () {
+  const start: CheckpointReactorShape["start"] = Effect.fn("start")(function* (options) {
+    for (const turn of options?.cutTurns ?? []) {
+      const { threadId, turnId, stoppedAt } = turn;
+      if (turnId === null || stoppedAt === undefined) continue;
+      yield* checkpointHandover.finalCaptureDue(threadId, turnId);
+      yield* worker.enqueue({ source: "restart", turn: { ...turn, turnId, stoppedAt } });
+    }
+
     yield* Effect.forkScoped(
       Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
         if (

@@ -40,7 +40,10 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { CheckpointRevertLive } from "../../checkpointing/Layers/CheckpointRevert.ts";
 import { CheckpointRevert } from "../../checkpointing/Services/CheckpointRevert.ts";
 import { CheckpointStoreLive } from "../../checkpointing/Layers/CheckpointStore.ts";
-import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
+import {
+  CheckpointStore,
+  type CheckpointStoreShape,
+} from "../../checkpointing/Services/CheckpointStore.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
@@ -58,6 +61,7 @@ import {
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 import { CheckpointReactor } from "../Services/CheckpointReactor.ts";
+import type { CutTurn } from "../Services/ProviderCommandReactor.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
   ProviderService,
@@ -484,6 +488,13 @@ describe("CheckpointReactor", () => {
     scope = await Effect.runPromise(Scope.make("sequential"));
     await Effect.runPromise(reactor.start().pipe(Scope.provide(scope)));
     const drain = () => Effect.runPromise(reactor.drain);
+    /** Starts the reactor again, as the server does after a restart. */
+    const restart = async (cutTurns: ReadonlyArray<CutTurn>) => {
+      await Effect.runPromise(Scope.close(scope!, Exit.void));
+      scope = await Effect.runPromise(Scope.make("sequential"));
+      await Effect.runPromise(reactor.start({ cutTurns }).pipe(Scope.provide(scope)));
+      await drain();
+    };
 
     const createdAt = now;
     await Effect.runPromise(
@@ -549,6 +560,8 @@ describe("CheckpointReactor", () => {
       provider,
       cwd,
       drain,
+      restart,
+      liveCheckpointStore: checkpointStore,
       checkpointStore: {
         captureCheckpoint: (input: { cwd: string; checkpointRef: CheckpointRef }) =>
           runtime === null
@@ -2184,6 +2197,173 @@ describe("CheckpointReactor", () => {
     await waitForThread(harness.readModel, (entry) => entry.checkpoints[1]?.status === "ready");
     fs.writeFileSync(path.join(harness.cwd, "second.md"), "second\n", "utf8");
     await stop(midway, ["first.md", "second.md"]);
+  });
+
+  it("adds what a cut-off turn did after its last snapshot, unless the thread went on", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-cut");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const save = (name: string, text: string) =>
+      fs.writeFileSync(path.join(harness.cwd, name), text, "utf8");
+    const setSession = (status: "running" | "interrupted", activeTurnId: TurnId | null) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-session-${status}-${activeTurnId}`),
+          threadId,
+          session: {
+            threadId,
+            status,
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+    const readThread = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+
+    await setSession("running", turnId);
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("evt-started-cut"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId,
+    });
+    await waitForGitRefExists(harness.cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+    save("first.md", "agent\n");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-cut-placeholder"),
+        threadId,
+        turnId,
+        completedAt: createdAt,
+        checkpointRef: asCheckpointRef("provider-diff:cut"),
+        status: "missing",
+        files: [],
+        checkpointTurnCount: 1,
+        completesTurn: false,
+        createdAt,
+      }),
+    );
+    await waitForThread(harness.readModel, (entry) => entry.checkpoints[0]?.status === "ready");
+    save("second.md", "agent\n");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const cut = { threadId, turnId, cutAt: createdAt, stoppedAt: new Date().toISOString() };
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    save("first.md", "user\n");
+    save("mine.md", "user\n");
+    await setSession("interrupted", null);
+    // At work in the same checkout by the time of the capture, but not before.
+    const otherThreadId = ThreadId.make("thread-2");
+    const since = new Date().toISOString();
+    await Effect.runPromise(
+      harness.engine
+        .dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-create-since"),
+          threadId: otherThreadId,
+          projectId: asProjectId("project-1"),
+          title: "Since",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: harness.cwd,
+          createdAt: since,
+        })
+        .pipe(
+          Effect.andThen(
+            harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-session-since"),
+              threadId: otherThreadId,
+              session: {
+                threadId: otherThreadId,
+                status: "running",
+                providerName: "codex",
+                runtimeMode: "approval-required",
+                activeTurnId: asTurnId("turn-other-since"),
+                lastError: null,
+                updatedAt: since,
+              },
+              createdAt: since,
+            }),
+          ),
+        ),
+    );
+
+    await harness.restart([cut]);
+    const thread = await readThread();
+    expect(thread.latestTurn).toMatchObject({ turnId, state: "interrupted" });
+    expect(thread.checkpoints).toHaveLength(1);
+    expect(thread.checkpoints[0]?.files.map((file) => file.path)).toEqual([
+      "first.md",
+      "second.md",
+    ]);
+    const ref = checkpointRefForThreadTurn(threadId, 1);
+    expect(gitShowFileAtRef(harness.cwd, ref, "first.md")).toBe("agent\n");
+
+    // Not once another turn has run.
+    await setSession("running", asTurnId("turn-since"));
+    save("third.md", "agent\n");
+    await harness.restart([{ ...cut, stoppedAt: new Date(Date.now() + 1_000).toISOString() }]);
+    expect((await readThread()).checkpoints).toEqual(thread.checkpoints);
+  });
+
+  it("drops a cut-off turn's snapshot once the next message went ahead", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-cut-overtaken");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-overtaken"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("evt-started-overtaken"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId,
+    });
+    await waitForGitRefExists(harness.cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+    fs.writeFileSync(path.join(harness.cwd, "agent.md"), "agent\n", "utf8");
+    // The next message gives up on it while its files are being read.
+    const stage = harness.liveCheckpointStore.stageCheckpoint!;
+    const staged = vi
+      .spyOn(harness.liveCheckpointStore as Required<CheckpointStoreShape>, "stageCheckpoint")
+      .mockImplementation((input) =>
+        stage(input).pipe(Effect.tap(() => checkpointHandover.waitForDueCaptures(threadId, 0))),
+      );
+    await harness.restart([
+      { threadId, turnId, cutAt: createdAt, stoppedAt: new Date(Date.now() + 1_000).toISOString() },
+    ]);
+    expect(staged).toHaveBeenCalledOnce();
+    expect(gitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 1))).toBe(false);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.checkpoints).toEqual([]);
   });
 
   it("ends a failed turn whose snapshot the next message stopped waiting for", async () => {

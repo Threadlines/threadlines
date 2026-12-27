@@ -983,6 +983,7 @@ describe("ProviderCommandReactor", () => {
       await Effect.runPromise(input.beforeStart(engine, sql).pipe(Effect.orDie));
     }
     await Effect.runPromise(reactor.start().pipe(Scope.provide(scope)));
+    const cutTurns = await Effect.runPromise(reactor.turnsCutByRestart);
     if (input?.beforeContinue) {
       await Effect.runPromise(input.beforeContinue(engine).pipe(Effect.orDie));
       await Effect.runPromise(reactor.drain);
@@ -1027,6 +1028,7 @@ describe("ProviderCommandReactor", () => {
     const serverSettings = await managedRuntime.runPromise(Effect.service(ServerSettingsService));
     return {
       engine,
+      cutTurns,
       sql: await managedRuntime.runPromise(Effect.service(SqlClient.SqlClient)),
       updateServerSettings: (patch: ServerSettingsPatch) =>
         Effect.runPromise(serverSettings.updateSettings(patch)),
@@ -14640,7 +14642,53 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
+  it("takes a cut turn's last sign of work for its end after a crash", async () => {
+    let lastSign = "";
+    const { harness, threadId } = await restartHarness({
+      settingOn: false,
+      whileCut: ({ engine, sql, threadId, turnId, now }) => {
+        const after = (ms: number) => new Date(Date.parse(now) + ms).toISOString();
+        lastSign = after(2);
+        return Effect.forEach(
+          [
+            { id: "edited", turnId, createdAt: lastSign },
+            { id: "started", turnId, createdAt: after(1) },
+            { id: "unrelated", turnId: null, createdAt: after(3) },
+          ],
+          ({ id, ...rest }) =>
+            engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(`cmd-${id}`),
+              threadId,
+              activity: {
+                id: EventId.make(id),
+                tone: "tool",
+                kind: "tool.completed",
+                summary: "Edited a file",
+                payload: {},
+                ...rest,
+              },
+              createdAt: rest.createdAt,
+            }),
+          { discard: true },
+        ).pipe(
+          // Startup notes on the turn that this one was interrupted.
+          Effect.andThen(sql`
+            INSERT INTO projection_thread_subagents (
+              thread_id, subagent_id, agent_thread_id, turn_id, status, created_at, updated_at
+            ) VALUES (${threadId}, 'helper', 'helper', ${turnId}, 'running', ${now}, ${now})
+          `),
+          Effect.andThen(Effect.sleep("10 millis")),
+        );
+      },
+    });
+    expect(harness.cutTurns).toMatchObject([{ stoppedAt: lastSign }]);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.activities.map((activity) => activity.kind)).toContain("subagent.metadata");
+  });
+
   it("tells the agent what a clean quit stopped", async () => {
+    const allStoppedAt = "2099-01-01T00:00:05.000Z";
     const { harness, threadId } = await restartHarness({
       settingOn: true,
       whileCut: ({ engine, sql, threadId, turnId, now }) =>
@@ -14665,12 +14713,14 @@ describe("ProviderCommandReactor", () => {
               thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status,
               last_seen_at, resume_cursor_json, runtime_payload_json
             ) VALUES (
-              ${threadId}, 'codex', 'codex', 'codex', 'approval-required', 'stopped', ${now}, NULL,
+              ${threadId}, 'codex', 'codex', 'codex', 'approval-required', 'stopped',
+              ${allStoppedAt}, NULL,
               ${JSON.stringify({ lastRuntimeEvent: "provider.stopAll", lastRuntimeEventAt: now })}
             )
           `;
         }),
     });
+    expect(harness.cutTurns).toMatchObject([{ stoppedAt: allStoppedAt }]);
     await waitFor(() => harness.sendTurn.mock.calls.length === 1);
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
     expect(thread?.messages.at(-1)?.text).toContain("- `vp test --watch`");

@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -605,6 +606,128 @@ it.effect(
       assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "add").length, 1);
       assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "commit-tree").length, 1);
     }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.live("stages a checkout as it was at an earlier moment", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    // A project can be a folder inside its repository.
+    const cwd = path.join(root, "repo", "project");
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const checkpoints = (yield* VcsDriverService.VcsDriver).checkpoints!;
+    const git = (...args: ReadonlyArray<string>) =>
+      driver
+        .execute({ operation: "GitVcsDriver.test.asOf", cwd, args })
+        .pipe(Effect.map((result) => result.stdout));
+    const put = (name: string, contents: string) =>
+      fs
+        .makeDirectory(path.dirname(path.join(cwd, name)), { recursive: true })
+        .pipe(Effect.andThen(fs.writeFileString(path.join(cwd, name), contents)));
+
+    const before = [
+      "turn.txt",
+      "both.txt",
+      "later.txt",
+      "a/turn-deletes.txt",
+      "b/later-deletes.txt",
+    ];
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    yield* git("init", "..");
+    yield* Effect.forEach(before, (name) => put(name, "before"));
+    yield* put("old/inner/file.txt", "before");
+    yield* fs.rename(path.join(cwd, "old"), path.join(root, "old"));
+    yield* fs.writeFileString(path.join(root, "old.txt"), "before");
+    yield* put(".gitignore", "secret.env");
+    yield* put("secret.env", "secret");
+    yield* put("made/secret.env", "secret");
+    yield* put("folder-to-file/file.txt", "before");
+    yield* put("folder-to-link/file.txt", "before");
+    yield* put("notes.txt", "before");
+    yield* put("swapped/file.txt", "before");
+    yield* put("named/file.txt", "before");
+    yield* put("Case.txt", "before");
+    yield* put("swapped-by-turn/file.txt", "before");
+    for (const name of ["swapped", "swapped-by-turn"]) {
+      yield* fs.makeDirectory(path.join(root, name));
+      yield* fs.writeFileString(path.join(root, name, "file.txt"), "another");
+    }
+    // Windows may refuse to make one.
+    const hasLinks = process.platform !== "win32";
+    const swap = (name: string) =>
+      fs
+        .rename(path.join(cwd, name), path.join(root, `${name}-out`))
+        .pipe(Effect.andThen(fs.rename(path.join(root, name), path.join(cwd, name))));
+    const checkpointRef = CheckpointRef.make("refs/threadlines/checkpoints/as-of/turn/1");
+    const earlier = yield* checkpoints.stageCheckpoint!({ cwd, checkpointRef });
+
+    yield* Effect.sleep("20 millis");
+    const sinceMs = yield* Clock.currentTimeMillis;
+    yield* Effect.sleep("20 millis");
+    yield* put("turn.txt", "turn");
+    yield* put("both.txt", "turn");
+    yield* put("made/by-turn.txt", "turn");
+    yield* put("notes.txt", "turn");
+    // Neither leaves a time on the file inside.
+    yield* fs.rename(path.join(cwd, "named"), path.join(cwd, "renamed-by-turn"));
+    yield* swap("swapped-by-turn");
+    if (hasLinks) {
+      // The name of the file that was in it still finds one.
+      yield* fs.remove(path.join(cwd, "folder-to-link"), { recursive: true });
+      yield* fs.symlink("swapped", path.join(cwd, "folder-to-link"));
+    }
+    yield* fs.rename(path.join(cwd, "Case.txt"), path.join(cwd, "case.txt"));
+    yield* fs.remove(path.join(cwd, "a/turn-deletes.txt"));
+    yield* Effect.sleep("20 millis");
+    const timeMs = yield* Clock.currentTimeMillis;
+    yield* Effect.sleep("20 millis");
+    yield* put("both.txt", "later");
+    yield* put("later.txt", "later");
+    yield* put("added-later.txt", "later");
+    // Taken for the turn's: nothing says when a file was removed.
+    yield* fs.remove(path.join(cwd, "b/later-deletes.txt"));
+    // Both keep the modification times they had long before.
+    yield* fs.rename(path.join(root, "old.txt"), path.join(cwd, "moved-in.txt"));
+    yield* fs.rename(path.join(root, "old"), path.join(cwd, "moved-in"));
+    yield* swap("swapped");
+    yield* fs.remove(path.join(cwd, "folder-to-file"), { recursive: true });
+    yield* put("folder-to-file", "later");
+    // Shows files that were there all along, and hides another.
+    yield* put(".gitignore", "notes.txt");
+
+    const staged = yield* checkpoints.stageCheckpoint!({
+      cwd,
+      checkpointRef,
+      asOf: { sinceMs, timeMs, earlierCommit: earlier.commitOid },
+    });
+    const names = (yield* git("ls-tree", "-r", "--name-only", staged.commitOid)).trim().split("\n");
+    const contents = yield* Effect.forEach(names, (name) =>
+      git("show", `${staged.commitOid}:./${name}`).pipe(
+        Effect.map((text) => [name, text] as const),
+      ),
+    );
+    assert.deepEqual(Object.fromEntries(contents), {
+      ".gitignore": "secret.env",
+      "both.txt": "before",
+      "case.txt": "before",
+      "folder-to-file/file.txt": "before",
+      ...(hasLinks ? { "folder-to-link": "swapped" } : { "folder-to-link/file.txt": "before" }),
+      "later.txt": "before",
+      "made/by-turn.txt": "turn",
+      "notes.txt": "before",
+      "renamed-by-turn/file.txt": "before",
+      "swapped-by-turn/file.txt": "another",
+      "swapped/file.txt": "before",
+      "turn.txt": "turn",
+    });
+    // Still says where it was taken, which Undo checks.
+    yield* checkpoints.publishCheckpointRefs!({ cwd, commitOid: staged.commitOid, checkpointRef });
+    assert.deepEqual(
+      yield* checkpoints.checkpointCheckouts({ cwd, checkpointRefs: [checkpointRef] }),
+      ["here"],
+    );
+  }).pipe(Effect.scoped, Effect.provide(GitContractLayer)),
 );
 
 it.live(

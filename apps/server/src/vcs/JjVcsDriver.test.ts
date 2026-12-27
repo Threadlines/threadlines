@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CheckpointRef } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 import { afterEach, describe, expect, it } from "vitest";
@@ -183,7 +184,7 @@ describe("JjVcsDriver", () => {
   });
 
   it("captures, diffs, isolates workspace ownership, and restores clean and conflicted checkpoints", async () => {
-    const { root, jjRepoDir, parentCommitSha } = createPureJjFixture();
+    const { root, jjRepoDir, backingGitDir, parentCommitSha } = createPureJjFixture();
     const secondaryRoot = createSecondaryWorkspace(jjRepoDir);
     const jjCalls: string[][] = [];
 
@@ -242,6 +243,23 @@ describe("JjVcsDriver", () => {
     NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "line 1\nline 2 edited\nline 3\n", "utf8");
     NodeFS.writeFileSync(NodePath.join(root, "added.ts"), "export const x = 1;\n", "utf8");
     await Effect.runPromise(cp.captureCheckpoint({ cwd: root, checkpointRef: ref1 }));
+
+    // As of a moment before all of that, it is the first snapshot again.
+    const asOf = await Effect.runPromise(
+      Effect.gen(function* () {
+        const earlierCommit = yield* cp.resolveCheckpointCommit({ cwd: root, checkpointRef: ref0 });
+        return yield* cp.stageCheckpoint!({
+          cwd: root,
+          checkpointRef: ref1,
+          asOf: { sinceMs: 0, timeMs: 0, earlierCommit: earlierCommit! },
+        });
+      }),
+    );
+    expect(
+      execFileSync("git", ["--git-dir", backingGitDir, "diff-tree", "-r", ref0, asOf.commitOid], {
+        encoding: "utf8",
+      }),
+    ).toBe("");
 
     // Add a leading-space file " app.ts" after ref0 capture; restoring ref0 must remove " app.ts" WITHOUT deleting "app.ts".
     NodeFS.writeFileSync(NodePath.join(root, " app.ts"), "leading space file\n", "utf8");
@@ -352,6 +370,22 @@ describe("JjVcsDriver", () => {
           args.includes("@"),
       ),
     ).toBe(true);
+
+    // That commit holds later changes too, so one cannot be taken without them.
+    const conflictedAsOf = await Effect.runPromiseExit(
+      cp.stageCheckpoint!({
+        cwd: root,
+        checkpointRef: refConflictedWc,
+        asOf: {
+          sinceMs: 0,
+          timeMs: 0,
+          earlierCommit: (await Effect.runPromise(
+            cp.resolveCheckpointCommit({ cwd: root, checkpointRef: ref0 }),
+          ))!,
+        },
+      }),
+    );
+    expect(Exit.isFailure(conflictedAsOf)).toBe(true);
 
     // Selective path restore on conflicted checkpoint ALSO preserves conflict sides via `jj restore --from`
     const conflictedOid = (await Effect.runPromise(

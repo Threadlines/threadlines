@@ -10,6 +10,8 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
+import type { CutTurn } from "./ProviderCommandReactor.ts";
+
 /**
  * CheckpointReactorShape - Service API for checkpoint reactor lifecycle.
  */
@@ -22,8 +24,13 @@ export interface CheckpointReactorShape {
    *
    * Consumes both orchestration-domain and provider-runtime events via an
    * internal queue.
+   *
+   * `cutTurns`: turns a restart cut off. Nothing says that they ended, so
+   * their final captures are queued here; a thread's next turn waits for its own.
    */
-  readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+  readonly start: (options?: {
+    readonly cutTurns?: ReadonlyArray<CutTurn>;
+  }) => Effect.Effect<void, never, Scope.Scope>;
 
   /**
    * Resolves when the internal processing queue is empty and idle.

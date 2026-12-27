@@ -15,6 +15,7 @@ import type * as Effect from "effect/Effect";
 
 import type { CheckpointStoreError } from "../Errors.ts";
 import type {
+  VcsCheckpointAsOf,
   VcsCheckpointCheckout,
   VcsReadRevisionFileInput,
   VcsRevisionFile,
@@ -172,10 +173,12 @@ export interface CheckpointStoreShape {
   /**
    * Stage a checkpoint commit in the repository without publishing its ref yet.
    * Optional so test stubs and non-Git drivers keep working unchanged.
+   * With `asOf`, only what changed in the checkout during that turn is added.
    */
   readonly stageCheckpoint?: (input: {
     readonly cwd: string;
     readonly checkpointRef: CheckpointRef;
+    readonly asOf?: VcsCheckpointAsOf;
   }) => Effect.Effect<VcsStagedCheckpoint, CheckpointStoreError>;
 
   /**
