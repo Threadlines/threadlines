@@ -339,6 +339,23 @@ describe("JjVcsDriver", () => {
     ).toEqual([{ path: "moved.ts", previousPath: "app.ts" }]);
     NodeFS.renameSync(NodePath.join(root, "moved.ts"), NodePath.join(root, "app.ts"));
 
+    // An edit to a deleted file can be checked against the snapshot that still has it.
+    NodeFS.rmSync(NodePath.join(root, "app.ts"));
+    const undoEdit = {
+      cwd: root,
+      path: "app.ts",
+      steps: [{ fromCommit: await commitOf(ref1), toCommit: await commitOf(ref0) }],
+      dryRun: true,
+    };
+    expect(await Effect.runPromise(cp.restoreCheckpointFileEdits(undoEdit))).toBe(false);
+    expect(
+      await Effect.runPromise(
+        cp.restoreCheckpointFileEdits({ ...undoEdit, startFrom: await commitOf(ref1) }),
+      ),
+    ).toBe(true);
+    expect(NodeFS.existsSync(NodePath.join(root, "app.ts"))).toBe(false);
+    NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "line 1\nline 2\nline 3\n", "utf8");
+
     // To macOS and Windows, a name that only changed case still leads to the restored file.
     NodeFS.renameSync(NodePath.join(root, "app.ts"), NodePath.join(root, "App.ts"));
     await Effect.runPromise(

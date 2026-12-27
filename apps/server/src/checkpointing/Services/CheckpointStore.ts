@@ -104,6 +104,9 @@ export interface CheckpointEntry {
   readonly toOid: string | null;
   /** True when either side is not a regular file blob (symlink, submodule, ...). */
   readonly hasUnsupportedMode: boolean;
+  /** Git's file modes, which say whether a file is executable. */
+  readonly fromMode?: string;
+  readonly toMode?: string;
 }
 
 export interface CheckpointRename {
@@ -157,6 +160,11 @@ export interface RestoreCheckpointFileEditsInput {
   readonly steps: ReadonlyArray<CheckpointFileEditStep>;
   /** When true, verify the merge without writing anything to the worktree. */
   readonly dryRun?: boolean;
+  /**
+   * With `dryRun`: a commit to take the file from, for one that is only put back
+   * from there afterwards.
+   */
+  readonly startFrom?: string;
 }
 
 /**

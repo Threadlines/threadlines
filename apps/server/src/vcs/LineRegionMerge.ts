@@ -153,6 +153,10 @@ export function mergeRegionEditsIntoCurrent(input: MergeRegionEditsInput): strin
   const sortedEdits = input.editRegions.toSorted((left, right) => left.baseStart - right.baseStart);
 
   const result: string[] = [];
+  // One at a time: spreading a large file into one call overflows the stack.
+  const append = (lines: ReadonlyArray<string>) => {
+    for (const line of lines) result.push(line);
+  };
   let currentCursor = 0;
   for (const edit of sortedEdits) {
     // Offset by every drift region that sits fully before this edit in base
@@ -176,11 +180,11 @@ export function mergeRegionEditsIntoCurrent(input: MergeRegionEditsInput): strin
       }
     }
 
-    result.push(...input.currentLines.slice(currentCursor, currentStart));
-    result.push(...edit.newLines);
+    append(input.currentLines.slice(currentCursor, currentStart));
+    append(edit.newLines);
     currentCursor = currentStart + edit.baseLines.length;
   }
-  result.push(...input.currentLines.slice(currentCursor));
+  append(input.currentLines.slice(currentCursor));
 
   return result;
 }
