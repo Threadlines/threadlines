@@ -20,6 +20,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type MessageComposer,
+  type ModelHandoffSource,
   type ModelSelection,
   type ProjectScript,
   type ProjectId,
@@ -1380,10 +1381,17 @@ export default function ChatView(props: ChatViewProps) {
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
   const suppressCrossProviderWarning = settings.suppressCrossProviderSwitchWarning ?? false;
+  // A restored draft can show another provider without a pick in this chat.
+  const pickedHandoff = useRef<{
+    threadKey: string;
+    from: ModelHandoffSource;
+    to: ModelSelection;
+  } | null>(null);
   // Kept after closing (`open: false`) so the dialog's text holds while it
   // animates out.
   const [pendingModelHandoff, setPendingModelHandoff] = useState<{
     open: boolean;
+    from: ModelHandoffSource;
     instanceId: ProviderInstanceId;
     model: string;
     copy: ReturnType<typeof buildModelHandoffConfirmCopy>;
@@ -5857,6 +5865,7 @@ export default function ChatView(props: ChatViewProps) {
     setRevertDialogState(null);
     setForkDialogState(null);
     setPendingModelHandoff(null);
+    pickedHandoff.current = null;
     setPullRequestDialogState(null);
   }, [draftId, environmentId, threadId]);
 
@@ -6821,6 +6830,27 @@ export default function ChatView(props: ChatViewProps) {
     // The thread's own agent uses the composer's pick, which can differ
     // from its last saved model even while another agent works.
     const sendModelSelection = roomSend.modelSelection ?? ctxSelectedModelSelection;
+    const handoff =
+      pickedHandoff.current?.threadKey === sendThreadKey ? pickedHandoff.current : null;
+    // A disabled account can leave a fallback in the composer. Never send a handoff there.
+    if (
+      handoff &&
+      (roomsActive ||
+        handoff.to.instanceId !== sendModelSelection.instanceId ||
+        handoff.to.model !== sendModelSelection.model ||
+        !providerStatusesRef.current.some(
+          (p) => p.instanceId === handoff.to.instanceId && p.enabled,
+        ))
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: "Pick the provider again",
+          description: "The chat or selected account changed. Your message is still here.",
+        }),
+      );
+      return;
+    }
     const roomHolderId = activeThread.session?.participantId ?? null;
     const roomDelivery = roomsActive
       ? resolveRoomDelivery({
@@ -7245,6 +7275,7 @@ export default function ChatView(props: ChatViewProps) {
       onAccepted: () => Promise<void> | void,
     ) => {
       const accepted = () => {
+        if (pickedHandoff.current === handoff) pickedHandoff.current = null;
         if (startsInstall) void startGettingStarted(threadRefForSend);
         toastManager.closeFailure("Couldn't send the message", threadRefForSend);
         return onAccepted();
@@ -7415,6 +7446,7 @@ export default function ChatView(props: ChatViewProps) {
           },
           modelSelection: sendModelSelection,
           ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
+          ...(handoff ? { handoffFrom: handoff.from } : {}),
           composer,
           ...pastedFields,
           titleSeed: title,
@@ -8229,6 +8261,7 @@ export default function ChatView(props: ChatViewProps) {
       // path does, or the goal's session starts on the thread's stale model.
       const goalModelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
+      const handoff = pickedHandoff.current;
       const optimisticObjective = input.objective ?? currentGoal?.objective;
       if (optimisticObjective !== undefined) {
         const nowIso = new Date().toISOString();
@@ -8343,7 +8376,7 @@ export default function ChatView(props: ChatViewProps) {
           : undefined;
         // The thread's own agent takes the composer's pick when it is saved; an
         // added agent's was saved as it was picked.
-        if (
+        const savesModelPick =
           isServerThread &&
           targetParticipantId === null &&
           goalSavesModelPick({
@@ -8354,8 +8387,8 @@ export default function ChatView(props: ChatViewProps) {
               ownSessionInstanceId ??
               currentGoal?.providerInstanceId ??
               activeThread.modelSelection.instanceId,
-          })
-        ) {
+          });
+        if (savesModelPick) {
           await persistThreadSettingsForNextTurn({
             threadId,
             createdAt: new Date().toISOString(),
@@ -8376,6 +8409,13 @@ export default function ChatView(props: ChatViewProps) {
           ...(bootstrap !== undefined ? { bootstrap } : {}),
           createdAt: new Date().toISOString(),
         });
+        if (
+          savesModelPick &&
+          pickedHandoff.current === handoff &&
+          handoff?.to.instanceId === goalModelSelection.instanceId
+        ) {
+          pickedHandoff.current = null;
+        }
       } catch (error) {
         dropOptimisticGoal();
         toastManager.add(
@@ -8575,6 +8615,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       const threadId = activeThread.id;
       const messageId = newMessageId();
+      const handoff = pickedHandoff.current;
       setUsageLimitSwitchingThreadId(threadId);
       try {
         const createdAt = new Date().toISOString();
@@ -8605,6 +8646,7 @@ export default function ChatView(props: ChatViewProps) {
           trigger: "accountSwitch",
           createdAt,
         });
+        if (pickedHandoff.current === handoff) pickedHandoff.current = null;
         // A room turn saves the participant's selection itself. The draft and
         // the thread's saved agent belong to the thread's original agent.
         if (activeSessionParticipantId === null) {
@@ -9677,6 +9719,7 @@ export default function ChatView(props: ChatViewProps) {
         ownModelSelection: ctxSelectedModelSelection,
       });
       const roomRecipientId = roomSend.recipient?.id ?? null;
+      const handoff = pickedHandoff.current;
 
       const threadIdForSend = activeThread.id;
       const messageIdForSend = newMessageId();
@@ -9739,6 +9782,7 @@ export default function ChatView(props: ChatViewProps) {
             : {}),
           createdAt: messageCreatedAt,
         });
+        if (pickedHandoff.current === handoff) pickedHandoff.current = null;
         markLocalDispatchAccepted(threadRefForSend, sendId);
         if (roomSend.active) {
           const store = useRoomRecipientStore.getState();
@@ -10553,7 +10597,12 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeProposedPlan, activeThread, environmentId]);
 
   const applyModelSelection = useCallback(
-    (instanceId: ProviderInstanceId, model: string, switchingAccount = false) => {
+    (
+      instanceId: ProviderInstanceId,
+      model: string,
+      switchingAccount = false,
+      from?: ModelHandoffSource,
+    ) => {
       if (!activeThread) return;
       const resolvedModel = resolveAppModelSelectionForInstance(
         instanceId,
@@ -10569,6 +10618,10 @@ export default function ChatView(props: ChatViewProps) {
         instanceId,
         model: resolvedModel,
       };
+      pickedHandoff.current =
+        activeThreadKey && from && !hasRoomHistory(activeThread)
+          ? { threadKey: activeThreadKey, from, to: nextModelSelection }
+          : null;
       setComposerDraftModelSelection(
         scopeThreadRef(activeThread.environmentId, activeThread.id),
         nextModelSelection,
@@ -10674,6 +10727,10 @@ export default function ChatView(props: ChatViewProps) {
       // deliberate, lossy handoff (the new instance gets a recap + the working
       // tree, not the outgoing model's full state): confirm once unless the
       // user has opted out.
+      const from = {
+        instanceId: boundInstanceId,
+        turnId: activeThread.latestTurn?.turnId ?? null,
+      };
       if (
         classification === "confirm-handoff" &&
         !suppressCrossProviderWarning &&
@@ -10693,6 +10750,7 @@ export default function ChatView(props: ChatViewProps) {
         setCrossProviderDontAskAgain(false);
         setPendingModelHandoff({
           open: true,
+          from,
           instanceId,
           model,
           copy: buildModelHandoffConfirmCopy({
@@ -10708,6 +10766,7 @@ export default function ChatView(props: ChatViewProps) {
         model,
         (instanceId !== boundInstanceId || instanceId !== activeThread.modelSelection.instanceId) &&
           sharesUsageHistory(currentEntry, entry),
+        classification === "confirm-handoff" ? from : undefined,
       );
     },
     [
@@ -10728,7 +10787,12 @@ export default function ChatView(props: ChatViewProps) {
     if (crossProviderDontAskAgain) {
       updateSettings({ suppressCrossProviderSwitchWarning: true });
     }
-    applyModelSelection(pendingModelHandoff.instanceId, pendingModelHandoff.model);
+    applyModelSelection(
+      pendingModelHandoff.instanceId,
+      pendingModelHandoff.model,
+      false,
+      pendingModelHandoff.from,
+    );
     closeModelHandoffDialog();
   }, [
     pendingModelHandoff,
@@ -11082,6 +11146,7 @@ export default function ChatView(props: ChatViewProps) {
       const modelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
       const createdAt = new Date().toISOString();
+      const handoff = pickedHandoff.current;
       const text = buildManualVerificationFixPrompt(run);
       const pastedRanges = findPastedRanges(text, manualVerificationFixPastes(run));
       void api.orchestration
@@ -11101,6 +11166,9 @@ export default function ChatView(props: ChatViewProps) {
           runtimeMode,
           interactionMode: "default",
           createdAt,
+        })
+        .then(() => {
+          if (pickedHandoff.current === handoff) pickedHandoff.current = null;
         })
         .catch((error) => {
           toastManager.add(

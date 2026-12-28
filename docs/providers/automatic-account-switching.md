@@ -64,6 +64,14 @@ will spend before the next usage reading.
   spent blindly. A stale-usage refusal triggers a background refresh automatically so you can
   retry in a moment, or pick another account manually.
 
+## Choose another provider for this chat
+
+In a single-agent chat, pick the new account and model in the message box, confirm the
+switch if asked, then send your message. The new provider gets a recap (described below).
+That send goes only to your pick, even when both accounts are in **Switch accounts
+automatically** and your backup list is empty. The account's caps still apply. If the chat
+has moved on or you reloaded it before sending, pick the provider again.
+
 ## Continue on another provider
 
 The accounts a thread can switch to above keep its model and conversation. When its own account
