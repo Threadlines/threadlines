@@ -353,10 +353,15 @@ const stopsFor = (events: ReadonlyArray<OrchestrationEvent>, threadId: ThreadId)
   ).length;
 
 /** The thread's agent finished its turn with nothing running. */
-const idleSession = (computer: Computer, threadId: ThreadId) =>
+const idleSession = (
+  computer: Computer,
+  threadId: ThreadId,
+  after = "",
+  awaitedBackgroundTaskCount = 0,
+) =>
   computer.engine.dispatch({
     type: "thread.session.set",
-    commandId: CommandId.make(`idle-${threadId}`),
+    commandId: CommandId.make(`idle-${threadId}${after}`),
     threadId,
     session: {
       threadId,
@@ -365,6 +370,7 @@ const idleSession = (computer: Computer, threadId: ThreadId) =>
       providerInstanceId: ProviderInstanceId.make("codex"),
       runtimeMode: "auto",
       activeTurnId: null,
+      awaitedBackgroundTaskCount,
       lastError: null,
       updatedAt: AT,
     },
@@ -430,12 +436,18 @@ const takenBack = (
   });
 
 /** The user here starts a turn in the thread, and its agent is at work on it. */
-const userTurnRunning = (computer: Computer, threadId: ThreadId, turnId = "user-turn") =>
+const userTurnRunning = (
+  computer: Computer,
+  threadId: ThreadId,
+  turnId = "user-turn",
+  startedBy?: MessageId,
+) =>
   Effect.gen(function* () {
     yield* computer.engine.dispatch({
       type: "thread.session.set",
       commandId: CommandId.make(`running-${turnId}`),
       threadId,
+      ...(startedBy !== undefined ? { turnStartedBy: { messageId: startedBy } } : {}),
       session: {
         threadId,
         status: "running",
@@ -448,6 +460,18 @@ const userTurnRunning = (computer: Computer, threadId: ThreadId, turnId = "user-
       },
       createdAt: AT,
     });
+  });
+
+/** The turn is recorded as over, which its session going idle doesn't do. */
+const turnOver = (computer: Computer, threadId: ThreadId, turnId: string) =>
+  computer.engine.dispatch({
+    type: "thread.turn.complete",
+    commandId: CommandId.make(`over-${turnId}`),
+    threadId,
+    turnId: TurnId.make(turnId),
+    state: "completed",
+    completedAt: AT,
+    createdAt: AT,
   });
 
 /** A check of `turnId` that failed. */
@@ -464,6 +488,39 @@ const failedCheck = (turnId: string): OrchestrationVerificationRun => ({
   maxRetries: 2,
   startedAt: AT,
 });
+
+/** The check of `turnId` runs and fails, and `retryMessageId` is to start its retry. */
+const checkFails = (
+  computer: Computer,
+  threadId: ThreadId,
+  turnId: string,
+  retryMessageId: MessageId,
+) =>
+  Effect.gen(function* () {
+    const run = failedCheck(turnId);
+    yield* computer.engine.dispatch({
+      type: "thread.verification.start",
+      commandId: CommandId.make(`check-starts-${turnId}`),
+      threadId,
+      run: { ...run, status: "running" },
+      createdAt: AT,
+    });
+    yield* computer.engine.dispatch({
+      type: "thread.verification.finish",
+      commandId: CommandId.make(`check-fails-${turnId}`),
+      threadId,
+      runId: run.runId,
+      status: "failed",
+      finishedAt: AT,
+      durationMs: 1,
+      exitCode: 1,
+      timedOut: false,
+      outputTail: null,
+      willRetry: true,
+      retryMessageId,
+      createdAt: AT,
+    });
+  });
 
 /**
  * The link sends a message into the turn running there, and that turn takes
@@ -515,6 +572,77 @@ const sentIntoTurn = (
       createdAt: AT,
     });
   });
+
+/**
+ * A request whose turn answered (turn-1) and left work running, and what a
+ * test plays out in its thread from there. The agent's session goes idle
+ * first, then the turn's end is told, then the turn is recorded as over: the
+ * order in a project without checkpoints.
+ */
+const waitingAnswer = Effect.gen(function* () {
+  const computer = yield* makeComputer();
+  yield* computer.addLink(DEVICE, "allowed");
+  const { service, threadId } = yield* startedChild(computer, "request-1");
+  yield* service.startReactor();
+  const says = (turnId: string, startedBy: MessageId | null, reply: string) =>
+    Effect.gen(function* () {
+      yield* userTurnRunning(computer, threadId, turnId, startedBy ?? undefined);
+      yield* computer.engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make(`reply-${turnId}`),
+        threadId,
+        messageId: MessageId.make(`reply-${turnId}`),
+        delta: reply,
+        turnId: TurnId.make(turnId),
+        createdAt: AT,
+      });
+    });
+  const goesIdle = (after: string, backgroundTasks = 0) =>
+    idleSession(computer, threadId, after, backgroundTasks);
+  const endIsTold = (turnId: string, startedBy: MessageId | null) =>
+    Effect.gen(function* () {
+      yield* service.onTurnEnd({
+        child: (yield* computer.thread(threadId))!,
+        end: { turnId: TurnId.make(turnId), outcome: "completed" },
+        pendingMessageId: startedBy,
+        createdAt: AT,
+      });
+    });
+  const isOver = (turnId: string) => turnOver(computer, threadId, turnId);
+  const runs = (turnId: string, startedBy: MessageId | null, reply: string, backgroundTasks = 0) =>
+    Effect.gen(function* () {
+      yield* says(turnId, startedBy, reply);
+      yield* goesIdle(turnId, backgroundTasks);
+      yield* endIsTold(turnId, startedBy);
+      yield* isOver(turnId);
+    });
+  const userAsks = (id: string) =>
+    Effect.gen(function* () {
+      const messageId = MessageId.make(id);
+      yield* computer.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`start-${id}`),
+        threadId,
+        message: { messageId, role: "user", text: "Also check the docs.", attachments: [] },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        createdAt: AT,
+      });
+      return messageId;
+    });
+  /** The thread is left alone for that long. */
+  const passes = (seconds: number) =>
+    Effect.gen(function* () {
+      yield* wallClockSleep(100);
+      yield* TestClock.adjust(Duration.seconds(seconds));
+      yield* wallClockSleep(100);
+    });
+  const heard = Effect.map(computer.request("request-1"), (row) => [row.status, row.reportText]);
+
+  yield* runs("turn-1", linkMessageId(DEVICE, "request-1"), "The tests are running.", 1);
+  assert.deepEqual(yield* heard, ["awaiting_background", null]);
+  return { computer, threadId, says, goesIdle, endIsTold, isOver, runs, userAsks, passes, heard };
+});
 
 /**
  * request-1's own turn (turn-1), which took three more messages while it ran:
@@ -2043,6 +2171,85 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
         yield* second.service.releaseThread(DEVICE, second.threadId);
         assert.equal(stopsFor(yield* mine.events, second.threadId), mineBefore);
         assert.equal((yield* mine.request("request-1")).status, "cancelled");
+
+        // A turn still starting has no id yet, and the request's own, which left
+        // work running, is still the thread's latest: its message tells whose it is.
+        const stopsWhileStarting = (
+          started: "the user's turn" | "the retry of its check",
+          when: "before" | "before its end is all recorded" | "as the stop goes out" = "before",
+        ) =>
+          Effect.gen(function* () {
+            const computer = yield* makeComputer();
+            yield* computer.addLink(DEVICE, "allowed", "active", WINDOWS);
+            const { service, threadId } = yield* startedChild(computer, "request-1");
+            yield* userTurnRunning(computer, threadId, "turn-asked");
+            yield* service.onTurnEnd({
+              child: (yield* computer.thread(threadId))!,
+              end: { turnId: TurnId.make("turn-asked"), outcome: "completed" },
+              pendingMessageId: linkMessageId(DEVICE, "request-1"),
+              holdForVerification: true,
+              createdAt: AT,
+            });
+            assert.equal((yield* computer.request("request-1")).status, "awaiting_background");
+            if (when === "before its end is all recorded") {
+              yield* computer.ledger.progress({
+                linkDeviceId: DEVICE,
+                requestId: ChildRequestId.make("request-1"),
+                status: "running",
+                from: ["awaiting_background"],
+                candidateTurnId: null,
+                now: AT,
+              });
+            }
+            yield* idleSession(computer, threadId, "", 1);
+            yield* turnOver(computer, threadId, "turn-asked");
+            const messageId = MessageId.make("m-next");
+            if (started === "the retry of its check") {
+              yield* checkFails(computer, threadId, "turn-asked", messageId);
+            }
+            const starts = Effect.gen(function* () {
+              yield* computer.engine.dispatch({
+                type: "thread.turn.start",
+                commandId: CommandId.make("next-turn"),
+                threadId,
+                message: {
+                  messageId,
+                  role: "user",
+                  text: "Also check the docs.",
+                  attachments: [],
+                },
+                ...(started === "the retry of its check"
+                  ? { trigger: "verificationRetry" as const }
+                  : {}),
+                runtimeMode: "auto",
+                interactionMode: "default",
+                createdAt: AT,
+              });
+              const starting = (yield* computer.thread(threadId))!;
+              assert.equal(starting.latestTurn?.turnId, "turn-asked");
+              assert.equal(starting.session?.status, "starting");
+            });
+            if (when !== "as the stop goes out") yield* starts;
+            const already = stopsFor(yield* computer.events, threadId);
+            const releasing = yield* computer.boot({
+              engine: {
+                dispatch: (command) =>
+                  command.type === "thread.session.stop" && when === "as the stop goes out"
+                    ? starts.pipe(Effect.orDie, Effect.andThen(computer.engine.dispatch(command)))
+                    : computer.engine.dispatch(command),
+              },
+            });
+            yield* releasing.releaseThread(DEVICE, threadId);
+            assert.equal((yield* computer.thread(threadId))?.messages.at(-1)?.id, messageId);
+            return stopsFor(yield* computer.events, threadId) - already;
+          });
+        assert.equal(yield* stopsWhileStarting("the user's turn"), 0);
+        assert.equal(yield* stopsWhileStarting("the user's turn", "as the stop goes out"), 0);
+        assert.equal(yield* stopsWhileStarting("the retry of its check"), 1);
+        assert.equal(
+          yield* stopsWhileStarting("the retry of its check", "before its end is all recorded"),
+          1,
+        );
       }),
   );
 
@@ -2426,6 +2633,98 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
   );
 
   it.effect(
+    "an answer waiting on background work goes out once that is over, though another message's turn ran since",
+    () =>
+      Effect.gen(function* () {
+        const thread = yield* waitingAnswer;
+        // Its work came back in a turn of its own, whose end hasn't been told yet.
+        yield* thread.says("turn-2", null, "Still running.");
+        yield* thread.isOver("turn-2");
+        yield* thread.goesIdle("turn-2");
+        yield* thread.passes(20);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+        yield* thread.goesIdle("more-work", 1);
+        yield* thread.endIsTold("turn-2", null);
+        yield* thread.passes(20);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+
+        const asked = yield* thread.userAsks("m-user");
+        yield* thread.says("turn-3", asked, "The docs are fine.");
+        yield* thread.passes(20);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+        yield* thread.goesIdle("turn-3");
+        yield* thread.endIsTold("turn-3", asked);
+        yield* thread.passes(20);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+        yield* thread.isOver("turn-3");
+        yield* thread.passes(20);
+        assert.deepEqual(yield* thread.heard, ["answered", "Still running."]);
+      }),
+  );
+
+  it.effect(
+    "background work that ends during other messages' turns still gets its time to answer",
+    () =>
+      Effect.gen(function* () {
+        const thread = yield* waitingAnswer;
+        yield* thread.runs("turn-2", yield* thread.userAsks("m-first"), "The docs are fine.");
+        yield* thread.passes(1);
+        // That turn's check has nothing to say about the answer waiting.
+        yield* thread.computer.engine.dispatch({
+          type: "thread.verification.skip",
+          commandId: CommandId.make("check-skipped"),
+          threadId: thread.threadId,
+          runId: VerificationRunId.make("check-turn-2"),
+          turnId: TurnId.make("turn-2"),
+          scriptId: "test",
+          scriptName: "Test",
+          command: "vp test",
+          skipReason: "Nothing changed.",
+          createdAt: AT,
+        });
+        yield* thread.passes(9);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+        yield* thread.runs("turn-3", yield* thread.userAsks("m-second"), "So is the readme.");
+        yield* thread.passes(10);
+        assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+        yield* thread.runs("turn-4", null, "The tests pass.");
+        assert.deepEqual(yield* thread.heard, ["answered", "The tests pass."]);
+      }),
+  );
+
+  it.effect("a waiting answer goes out once the last queued message is taken back", () =>
+    Effect.gen(function* () {
+      const thread = yield* waitingAnswer;
+      const { computer, threadId } = thread;
+      const messageId = MessageId.make("m-queued");
+      yield* thread.says("turn-2", yield* thread.userAsks("m-user"), "The docs are fine.");
+      yield* computer.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("queue-it"),
+        threadId,
+        turnId: TurnId.make("turn-2"),
+        message: { messageId, role: "user", text: "And the readme.", attachments: [] },
+        delivery: "queue",
+        createdAt: AT,
+      });
+      yield* thread.goesIdle("turn-2");
+      yield* thread.endIsTold("turn-2", MessageId.make("m-user"));
+      yield* thread.isOver("turn-2");
+      yield* thread.passes(20);
+      assert.deepEqual(yield* thread.heard, ["awaiting_background", null]);
+      yield* computer.engine.dispatch({
+        type: "thread.follow-up.unqueue",
+        commandId: CommandId.make("take-it-back"),
+        threadId,
+        messageId,
+        createdAt: AT,
+      });
+      yield* thread.passes(20);
+      assert.deepEqual(yield* thread.heard, ["answered", "The tests are running."]);
+    }),
+  );
+
+  it.effect(
     "a request in the user's own turn is at work, and giving the thread back leaves that turn and its retry running",
     () =>
       Effect.gen(function* () {
@@ -2463,30 +2762,8 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
               });
               assert.equal((yield* computer.request("send-1")).status, "awaiting_background");
               yield* idleSession(computer, threadId);
-              const run = failedCheck("user-turn");
               const retryMessageId = MessageId.make("check-retry");
-              yield* computer.engine.dispatch({
-                type: "thread.verification.start",
-                commandId: CommandId.make("check-starts"),
-                threadId,
-                run: { ...run, status: "running" },
-                createdAt: AT,
-              });
-              yield* computer.engine.dispatch({
-                type: "thread.verification.finish",
-                commandId: CommandId.make("check-fails"),
-                threadId,
-                runId: run.runId,
-                status: "failed",
-                finishedAt: AT,
-                durationMs: 1,
-                exitCode: 1,
-                timedOut: false,
-                outputTail: null,
-                willRetry: true,
-                retryMessageId,
-                createdAt: AT,
-              });
+              yield* checkFails(computer, threadId, "user-turn", retryMessageId);
               yield* starts(retryMessageId, "verificationRetry");
               yield* userTurnRunning(computer, threadId, "retry-turn");
               yield* eventually(

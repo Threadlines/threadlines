@@ -5435,6 +5435,12 @@ const ThreadSessionStopCommand = Schema.Struct({
    */
   expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
   /**
+   * Server only: the message the newest turn was asked for with as it decided
+   * (null: none). A turn still starting has no id for `expectedTurnId` to
+   * miss, so a stop is refused once another message has asked for one.
+   */
+  expectedStartMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  /**
    * Server only: why the session stops, which decides whether it leaves the
    * Stop hold (docs/design/agent-autonomy-no-limits.md, "Stop"). `family`:
    * stopped with a thread above it (its starter's Stop, "Stop N working

@@ -270,6 +270,7 @@ import {
   isAutomaticContinue,
   startingTurnId,
   latestTurnStartFor,
+  newestTurnStart,
   restartContinueMessage,
   restartContinueVerdict,
   restartedMessage,
@@ -7521,8 +7522,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // A stop meant for one turn never ends the next.
       if (
-        command.expectedTurnId !== undefined &&
-        (turnBeingStopped(thread) ?? null) !== command.expectedTurnId
+        (command.expectedTurnId !== undefined &&
+          (turnBeingStopped(thread) ?? null) !== command.expectedTurnId) ||
+        (command.expectedStartMessageId !== undefined &&
+          (newestTurnStart(thread)?.id ?? null) !== command.expectedStartMessageId)
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
