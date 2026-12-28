@@ -1486,6 +1486,15 @@ describe("thread tools across linked computers", () => {
       expect(unreached.outcome).toBe("queued");
       expect(unreached.detail).toContain("Mac mini hasn't answered yet");
 
+      // Refused there, or the user stopped the thread: no reply is promised.
+      const over = yield* asking;
+      const refused = yield* over.steer(() => {
+        const caller = over.tools.caller();
+        over.tools.setCaller({ ...caller, childRequests: { ...caller.childRequests, open: [] } });
+      });
+      expect(refused.outcome).toBe("sent");
+      expect(refused.detail).toContain("Its reply, or why it didn't run");
+
       // Sent without `steer` first: the same words keep their place there.
       const waiting = yield* asking;
       const plain = yield* waiting.tools.handlers.thread_send(mainCaller(), correction);

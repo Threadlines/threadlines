@@ -2395,6 +2395,26 @@ describe("decider child threads on a linked computer", () => {
       fromThread: { environmentId: origin.environmentId },
     });
 
+    // A long turn pushed it out of the messages kept here: which turn took it is still written.
+    const pushedOut = await run(
+      {
+        ...sent,
+        threads: sent.threads.map((entry) =>
+          entry.id === CHILD ? { ...entry, messages: [] } : entry,
+        ),
+      },
+      recordSteer,
+    );
+    expect(threadIn(pushedOut.model, CHILD).messages).toMatchObject([
+      {
+        id: MESSAGE,
+        text: "Stop, wrong approach.",
+        turnId: "turn-1",
+        fromThread: { requestId: "send-1", environmentId: origin.environmentId },
+        requestCeiling: { runtimeMode: "auto" },
+      },
+    ]);
+
     const steers = async (patch: (child: OrchestrationThread) => Partial<OrchestrationThread>) =>
       !(await refused(
         {

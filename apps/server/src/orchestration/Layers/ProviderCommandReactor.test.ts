@@ -16809,9 +16809,17 @@ describe("ProviderCommandReactor", () => {
 
     it("steers a linked computer's message into the running turn, never one taken back or past its sender's access", async () => {
       const verdicts = new Map<string, "run" | "taken-back" | "unknown">();
+      /** What happens while the ledger is asked about a message. */
+      const meanwhile = new Map<string, () => Promise<unknown>>();
       const harness = await createHarness({
         remoteRequestGate: {
-          messageVerdict: ({ messageId }) => Effect.succeed(verdicts.get(messageId) ?? "run"),
+          messageVerdict: ({ messageId }) =>
+            Effect.promise(async () => {
+              const happens = meanwhile.get(messageId);
+              meanwhile.delete(messageId);
+              await happens?.();
+              return verdicts.get(messageId) ?? "run";
+            }),
         },
       });
       const remoteThread = ThreadId.make("remote-thread-steered");
@@ -16897,6 +16905,20 @@ describe("ProviderCommandReactor", () => {
       await sends("cancelled");
       verdicts.set("unreadable", "unknown");
       await sends("unreadable");
+      // Its computer takes it back after the ledger said it may run.
+      let asked = false;
+      meanwhile.set("cancelled-meanwhile", async () => {
+        asked = true;
+        await dispatch({
+          type: "thread.follow-up.unqueue",
+          commandId: CommandId.make("cmd-take-back-meanwhile"),
+          threadId: remoteThread,
+          messageId: asMessageId("cancelled-meanwhile"),
+          createdAt,
+        });
+      });
+      await sends("cancelled-meanwhile");
+      expect(asked).toBe(true);
       // The runtime still has more access than the sender, whatever the thread says.
       const runtime = harness.runtimeSessions.findIndex((entry) => entry.threadId === remoteThread);
       harness.runtimeSessions[runtime] = {

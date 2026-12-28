@@ -9413,8 +9413,24 @@ const make = Effect.gen(function* () {
     if (input === undefined) {
       return;
     }
-    // Building it read other threads: check once more that it is still queued
-    // and its turn still running.
+    const isRequest = queued.fromThread?.kind === "request";
+    // One a linked computer took back, or whose record can't be read now,
+    // isn't steered: sending the queue asks again.
+    const verdict = isRequest
+      ? yield* remoteRequestVerdict(threadId, messageId, queued.fromThread)
+      : "none";
+    if (verdict !== "run" && verdict !== "none") {
+      return;
+    }
+    const parent =
+      isRequest && queued.fromThread !== undefined
+        ? yield* resolveThread(queued.fromThread.threadId)
+        : undefined;
+    const runtime = isRequest
+      ? yield* resolveActiveSession(participantSessionKey(thread.id, agentId))
+      : undefined;
+    // All of that took a while: check last that it is still queued, its turn
+    // still running, and with no more access than its sender has.
     const latest = yield* resolveThread(threadId);
     if (
       latest?.session?.activeTurnId !== turnId ||
@@ -9422,15 +9438,14 @@ const make = Effect.gen(function* () {
     ) {
       return;
     }
-    if (queued.fromThread?.kind === "request") {
+    if (isRequest) {
       const plan = planSteeredRequest({
-        parent: yield* resolveThread(queued.fromThread.threadId),
+        parent,
         child: latest,
         queued,
         turnId,
         live: {
-          runtimeMode: (yield* resolveActiveSession(participantSessionKey(thread.id, agentId)))
-            ?.runtimeMode,
+          runtimeMode: runtime?.runtimeMode,
           // One the provider began by itself runs in a mode nobody recorded:
           // taken as the widest, so work from a parent in plan mode waits.
           interactionMode: taken?.turnId === turnId ? taken.interactionMode : "default",
@@ -9442,12 +9457,6 @@ const make = Effect.gen(function* () {
           messageId,
           detail: plan.refusal,
         });
-        return;
-      }
-      // One a linked computer took back, or whose record can't be read now,
-      // isn't steered: sending the queue asks again.
-      const verdict = yield* remoteRequestVerdict(threadId, messageId, queued.fromThread);
-      if (verdict !== "run" && verdict !== "none") {
         return;
       }
     }

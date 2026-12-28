@@ -2428,15 +2428,15 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
   /**
    * What became of a message sent to go into the running turn of a child on
    * another computer, by what that computer said of the request: at work on it
-   * (in the running turn, or in one of its own if that had just ended), done
-   * with it, still holding it, or not reached yet.
+   * (in the running turn, or in one of its own if that had just ended), over
+   * already, still holding it, or not reached yet.
    */
   const remoteSteerOutcome = (parentId: ThreadId, requestId: ChildRequestId) =>
     Effect.gen(function* () {
       for (let waitedMs = 0; ; waitedMs += REMOTE_STEER_POLL_MS) {
         const parent = yield* deps.readThreadState(parentId);
         const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
-        if (request === undefined) return "sent" as const;
+        if (request === undefined) return "over" as const;
         if (request.status === "running" || request.status === "awaiting_background") {
           return "steered" as const;
         }
@@ -2505,14 +2505,20 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         sent: `Sent to ${computer.label}. Its reply comes back to you as a message when it finishes; end your turn if you have nothing else to do.`,
         queued: `Sent to ${computer.label}; it's busy, so it takes your message after its current turn. ${replyComes}`,
         steered:
-          "It has your message in its running turn. The reply that ends that turn comes back to you as a message and covers this one too; end your turn if you have nothing else to do.",
+          "It's working on your message now, in the turn it was running, or in a new one if that had just ended. The reply that ends that turn comes back to you as a message; end your turn if you have nothing else to do.",
+        over: `${computer.label} is already done with your message. Its reply, or why it didn't run, comes to you as a message. If the user stopped the thread, nothing comes.`,
         missed: `Sent to ${computer.label}, but it couldn't take your message into its running turn, so it takes it after that turn. ${replyComes}`,
         unsent: `${computer.label} hasn't answered yet. Your message goes there once it does, into the turn it's running then if it can. ${replyComes}`,
         waiting: `${computer.label} already has this message, and takes it after its current turn. To get something into that turn, send it in other words with \`steer\`. ${replyComes}`,
       } as const;
       const answer = (detail: keyof typeof details) =>
         ({
-          outcome: detail === "sent" || detail === "steered" ? detail : "queued",
+          outcome:
+            detail === "steered"
+              ? "steered"
+              : detail === "sent" || detail === "over"
+                ? "sent"
+                : "queued",
           detail: details[detail],
           threadId: child.threadId,
         }) satisfies ThreadSendResult;

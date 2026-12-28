@@ -12,6 +12,7 @@ import {
   MessageId,
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationEvent,
+  type OrchestrationVerificationRun,
   type PeerStartInput,
   type PeerWatchEvent,
   ProjectId,
@@ -21,6 +22,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  VerificationRunId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -448,6 +450,21 @@ const userTurnRunning = (computer: Computer, threadId: ThreadId, turnId = "user-
     });
   });
 
+/** A check of `turnId` that failed. */
+const failedCheck = (turnId: string): OrchestrationVerificationRun => ({
+  runId: VerificationRunId.make(`check-${turnId}`),
+  turnId: TurnId.make(turnId),
+  rootTurnId: TurnId.make(turnId),
+  scriptId: "test",
+  scriptName: "Test",
+  command: "vp test",
+  trigger: "auto",
+  status: "failed",
+  attempt: 0,
+  maxRetries: 2,
+  startedAt: AT,
+});
+
 /**
  * The link sends a message into the turn running there, and that turn takes
  * it: recorded the way the provider reactor does once the agent has it.
@@ -457,7 +474,12 @@ const sentIntoTurn = (
   service: Effect.Success<ReturnType<Computer["boot"]>>,
   threadId: ThreadId,
   requestId: string,
-  options: { readonly turnId?: string; readonly askedBy?: ThreadParticipantId | null } = {},
+  options: {
+    readonly turnId?: string;
+    readonly askedBy?: ThreadParticipantId | null;
+    /** From an older computer, which can't ask for that: the user here presses Steer now. */
+    readonly byUserHere?: boolean;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const turnId = TurnId.make(options.turnId ?? "user-turn");
@@ -466,10 +488,19 @@ const sentIntoTurn = (
       requestId: ChildRequestId.make(requestId),
       threadId,
       text: `Do ${requestId}.`,
-      steer: true,
+      ...(options.byUserHere === true ? {} : { steer: true as const }),
       ...(options.askedBy !== undefined ? { askedBy: options.askedBy } : {}),
     });
     assert.equal(sent.status, "queued");
+    if (options.byUserHere === true) {
+      yield* computer.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make(`steer-now-${requestId}`),
+        threadId,
+        messageId,
+        createdAt: AT,
+      });
+    }
     const queued = (yield* computer.thread(threadId))?.queuedFollowUps?.find(
       (entry) => entry.messageId === messageId,
     );
@@ -484,6 +515,69 @@ const sentIntoTurn = (
       createdAt: AT,
     });
   });
+
+/**
+ * request-1's own turn (turn-1), which took three more messages while it ran:
+ * one from the agent that asked first, one from another agent, and one from an
+ * older computer. No reactor runs, so the ledger hears of those only as a
+ * turn ends.
+ */
+const sharedTurn = Effect.gen(function* () {
+  const computer = yield* makeComputer();
+  yield* computer.addLink(DEVICE, "allowed");
+  const { service, threadId } = yield* startedChild(computer, "request-1", { askedBy: null });
+  yield* userTurnRunning(computer, threadId, "turn-1");
+  const turnId = "turn-1";
+  yield* sentIntoTurn(computer, service, threadId, "same-agent", { turnId, askedBy: null });
+  yield* sentIntoTurn(computer, service, threadId, "another-agent", {
+    turnId,
+    askedBy: ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+  });
+  yield* sentIntoTurn(computer, service, threadId, "older-computer", { turnId, byUserHere: true });
+  assert.equal((yield* computer.request("same-agent")).status, "queued");
+
+  const child = (yield* computer.thread(threadId))!;
+  const ends = (
+    input: Partial<Parameters<typeof service.onTurnEnd>[0]> & {
+      readonly turn: string;
+      readonly reply: string;
+      readonly error?: string;
+    },
+  ) =>
+    service.onTurnEnd({
+      pendingMessageId: null,
+      createdAt: AT,
+      ...input,
+      child: {
+        ...child,
+        ...input.child,
+        messages: [
+          ...(input.child ?? child).messages,
+          {
+            id: MessageId.make(`answer-${input.turn}`),
+            role: "assistant",
+            text: input.reply,
+            turnId: TurnId.make(input.turn),
+            streaming: false,
+            createdAt: AT,
+            updatedAt: AT,
+          },
+        ],
+      },
+      end: {
+        turnId: TurnId.make(input.turn),
+        outcome: input.error === undefined ? "completed" : "failed",
+        error: input.error,
+      },
+    });
+  /** What each request's status is, and what its agent was told. */
+  const heard = Effect.forEach(
+    ["request-1", "same-agent", "another-agent", "older-computer"],
+    (requestId) =>
+      Effect.map(computer.request(requestId), (row) => [row.status, row.reportText] as const),
+  );
+  return { child, ends, heard, firstMessage: linkMessageId(DEVICE, "request-1") };
+});
 
 /** A service whose reads of `threadId` return `stale`: it read the thread just before it changed. */
 const bootReadingStale = (computer: Computer, threadId: ThreadId, stale: unknown) =>
@@ -1453,9 +1547,27 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       const computer = yield* makeComputer();
       yield* computer.addLink(DEVICE, "allowed");
       const { service, threadId } = yield* startedChild(computer, "request-1");
+      const requestId = ChildRequestId.make("request-1");
       const firstMessage = linkMessageId(DEVICE, "request-1");
       assert.equal(yield* service.messageVerdict({ threadId, messageId: firstMessage }), "run");
-      yield* service.cancel(link(), ChildRequestId.make("request-1"));
+      // The cancel lands after the gate read the request, while it checks the link.
+      let reads = 0;
+      const overtaken = yield* computer.boot({
+        ledger: {
+          listByThread: (id) =>
+            computer.ledger.listByThread(id).pipe(
+              Effect.tap(() => {
+                reads += 1;
+                return reads === 1 ? service.cancel(link(), requestId) : Effect.void;
+              }),
+              Effect.orDie,
+            ),
+        },
+      });
+      assert.equal(
+        yield* overtaken.messageVerdict({ threadId, messageId: firstMessage }),
+        "taken-back",
+      );
       // The provider reactor asks right before the turn goes (its own test
       // covers that side): this one never reaches the provider.
       assert.equal(
@@ -2177,94 +2289,166 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
     "a turn answers every message it took while it ran, once per agent, even if it ends before the ledger hears",
     () =>
       Effect.gen(function* () {
-        const computer = yield* makeComputer();
-        yield* computer.addLink(DEVICE, "allowed");
-        // No reactor runs: the ledger hears of the steers only from the turn's end.
-        const { service, threadId } = yield* startedChild(computer, "request-1", {
-          askedBy: null,
-        });
-        yield* userTurnRunning(computer, threadId, "turn-1");
-        const take = (requestId: string, askedBy?: ThreadParticipantId | null) =>
-          sentIntoTurn(computer, service, threadId, requestId, {
-            turnId: "turn-1",
-            ...(askedBy !== undefined ? { askedBy } : {}),
-          });
-        yield* take("same-agent", null);
-        yield* take(
-          "another-agent",
-          ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
-        );
-        yield* take("older-computer");
-        assert.equal((yield* computer.request("same-agent")).status, "queued");
-
-        const child = (yield* computer.thread(threadId))!;
-        yield* service.onTurnEnd({
+        const { child, ends, heard, firstMessage } = yield* sharedTurn;
+        yield* ends({
+          turn: "turn-1",
+          reply: "Used the merged PRs only.",
+          pendingMessageId: firstMessage,
+          // A long turn has pushed one of them out of the messages a thread keeps.
           child: {
             ...child,
-            messages: [
-              ...child.messages,
-              {
-                id: MessageId.make("answer"),
-                role: "assistant",
-                text: "Used the merged PRs only.",
-                turnId: TurnId.make("turn-1"),
-                streaming: false,
-                createdAt: AT,
-                updatedAt: AT,
-              },
-            ],
+            messages: child.messages.filter(
+              (message) => message.id !== linkMessageId(DEVICE, "another-agent"),
+            ),
           },
-          end: { turnId: TurnId.make("turn-1"), outcome: "completed" },
-          pendingMessageId: (yield* computer.request("request-1")).messageId,
-          createdAt: AT,
         });
-        const heard = (requestId: string) =>
-          Effect.map(computer.request(requestId), (row) => [row.status, row.reportText]);
-        assert.deepEqual(yield* heard("request-1"), ["answered", "Used the merged PRs only."]);
-        // The agent that asked first already has that reply: nothing is said twice.
-        assert.deepEqual(yield* heard("same-agent"), ["answered", ""]);
-        assert.deepEqual(yield* heard("another-agent"), ["answered", "Used the merged PRs only."]);
-        assert.deepEqual(yield* heard("older-computer"), ["answered", "Used the merged PRs only."]);
+        assert.deepEqual(yield* heard, [
+          ["answered", "Used the merged PRs only."],
+          // The agent that asked first already has that reply: nothing is said twice.
+          ["answered", ""],
+          ["answered", "Used the merged PRs only."],
+          ["answered", "Used the merged PRs only."],
+        ]);
       }),
   );
 
   it.effect(
-    "a request in the user's own turn is at work, and giving the thread back leaves it running",
+    "messages that shared a turn all hear how it ends once its background work or its retried check is over",
     () =>
       Effect.gen(function* () {
-        const computer = yield* makeComputer();
-        yield* computer.addLink(DEVICE, "allowed", "active", WINDOWS);
-        const { service, threadId } = yield* startedChild(computer, "request-1");
-        yield* service.startReactor();
-        yield* computer.engine.dispatch({
-          type: "thread.turn.start",
-          commandId: CommandId.make("user-turn"),
-          threadId,
-          message: {
-            messageId: MessageId.make("m-user"),
-            role: "user",
-            text: "Also check the docs.",
-            attachments: [],
+        const background = yield* sharedTurn;
+        yield* background.ends({
+          turn: "turn-1",
+          reply: "The tests are running.",
+          pendingMessageId: background.firstMessage,
+          child: {
+            ...background.child,
+            session: { ...background.child.session!, awaitedBackgroundTaskCount: 1 },
           },
-          runtimeMode: "auto",
-          interactionMode: "default",
-          createdAt: AT,
         });
-        yield* userTurnRunning(computer, threadId);
-        yield* sentIntoTurn(computer, service, threadId, "send-1");
-        yield* eventually(
-          Effect.map(computer.request("send-1"), (row) => row.status === "running"),
-          "the ledger hears the running turn has it",
-        );
-        const before = stopsFor(yield* computer.events, threadId);
-        yield* service.releaseThread(DEVICE, threadId);
-        assert.equal(stopsFor(yield* computer.events, threadId), before);
-        assert.equal((yield* computer.request("send-1")).status, "cancelled");
+        const waiting = Array.from({ length: 4 }, () => ["awaiting_background", null] as const);
+        assert.deepEqual(yield* background.heard, waiting);
+        yield* background.ends({ turn: "turn-2", reply: "The tests pass." });
+        assert.deepEqual(yield* background.heard, [
+          ["answered", "The tests pass."],
+          ["answered", ""],
+          ["answered", "The tests pass."],
+          ["answered", "The tests pass."],
+        ]);
+
+        const checked = yield* sharedTurn;
+        yield* checked.ends({
+          turn: "turn-1",
+          reply: "Done.",
+          pendingMessageId: checked.firstMessage,
+          holdForVerification: true,
+        });
+        assert.deepEqual(yield* checked.heard, waiting);
+        const retryMessageId = MessageId.make("check-retry");
+        yield* checked.ends({
+          turn: "turn-2",
+          reply: "Fixing the check.",
+          error: "The provider went away.",
+          pendingMessageId: retryMessageId,
+          child: {
+            ...checked.child,
+            verification: {
+              paused: false,
+              runs: [{ ...failedCheck("turn-1"), willRetry: true, retryMessageId }],
+            },
+          },
+        });
+        const failed = "'Write the changelog' failed: The provider went away.";
+        assert.deepEqual(yield* checked.heard, [
+          ["failed", failed],
+          ["failed", ""],
+          ["failed", failed],
+          ["failed", failed],
+        ]);
       }),
   );
 
   it.effect(
-    "after a restart, a message a running turn took gets that turn's answer or its end",
+    "a request in the user's own turn is at work, and giving the thread back leaves that turn and its retry running",
+    () =>
+      Effect.gen(function* () {
+        const releasedDuring = (turn: "its turn" | "the retry of its turn") =>
+          Effect.gen(function* () {
+            const computer = yield* makeComputer();
+            yield* computer.addLink(DEVICE, "allowed", "active", WINDOWS);
+            const { service, threadId } = yield* startedChild(computer, "request-1");
+            yield* service.startReactor();
+            const starts = (messageId: MessageId, trigger?: "verificationRetry") =>
+              computer.engine.dispatch({
+                type: "thread.turn.start",
+                commandId: CommandId.make(`start-${messageId}`),
+                threadId,
+                message: { messageId, role: "user", text: "Also check the docs.", attachments: [] },
+                ...(trigger !== undefined ? { trigger } : {}),
+                runtimeMode: "auto",
+                interactionMode: "default",
+                createdAt: AT,
+              });
+            yield* starts(MessageId.make("m-user"));
+            yield* userTurnRunning(computer, threadId);
+            yield* sentIntoTurn(computer, service, threadId, "send-1");
+            yield* eventually(
+              Effect.map(computer.request("send-1"), (row) => row.status === "running"),
+              "the ledger hears the running turn has it",
+            );
+            if (turn === "the retry of its turn") {
+              yield* service.onTurnEnd({
+                child: (yield* computer.thread(threadId))!,
+                end: { turnId: TurnId.make("user-turn"), outcome: "completed" },
+                pendingMessageId: MessageId.make("m-user"),
+                holdForVerification: true,
+                createdAt: AT,
+              });
+              assert.equal((yield* computer.request("send-1")).status, "awaiting_background");
+              yield* idleSession(computer, threadId);
+              const run = failedCheck("user-turn");
+              const retryMessageId = MessageId.make("check-retry");
+              yield* computer.engine.dispatch({
+                type: "thread.verification.start",
+                commandId: CommandId.make("check-starts"),
+                threadId,
+                run: { ...run, status: "running" },
+                createdAt: AT,
+              });
+              yield* computer.engine.dispatch({
+                type: "thread.verification.finish",
+                commandId: CommandId.make("check-fails"),
+                threadId,
+                runId: run.runId,
+                status: "failed",
+                finishedAt: AT,
+                durationMs: 1,
+                exitCode: 1,
+                timedOut: false,
+                outputTail: null,
+                willRetry: true,
+                retryMessageId,
+                createdAt: AT,
+              });
+              yield* starts(retryMessageId, "verificationRetry");
+              yield* userTurnRunning(computer, threadId, "retry-turn");
+              yield* eventually(
+                Effect.map(computer.request("send-1"), (row) => row.messageId === retryMessageId),
+                "the request follows the retry",
+              );
+            }
+            const before = stopsFor(yield* computer.events, threadId);
+            yield* service.releaseThread(DEVICE, threadId);
+            assert.equal(stopsFor(yield* computer.events, threadId), before, turn);
+            assert.equal((yield* computer.request("send-1")).status, "cancelled");
+          });
+        yield* releasedDuring("its turn");
+        yield* releasedDuring("the retry of its turn");
+      }),
+  );
+
+  it.effect(
+    "after a restart, messages a running turn took get its answer once, or its end with what it had said",
     () =>
       Effect.gen(function* () {
         const restartedWith = (finished: boolean) =>
@@ -2273,18 +2457,19 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
             yield* computer.addLink(DEVICE, "allowed");
             const { service, threadId } = yield* startedChild(computer, "request-1");
             yield* userTurnRunning(computer, threadId);
-            // The process dies before its ledger hears the turn took the message.
-            yield* sentIntoTurn(computer, service, threadId, "send-1");
+            // The process dies before its ledger hears the turn took them.
+            yield* sentIntoTurn(computer, service, threadId, "send-1", { askedBy: null });
+            yield* sentIntoTurn(computer, service, threadId, "send-2", { askedBy: null });
+            yield* computer.engine.dispatch({
+              type: "thread.message.assistant.delta",
+              commandId: CommandId.make("answer-text"),
+              threadId,
+              messageId: MessageId.make("answer"),
+              delta: "Used the merged PRs only.",
+              turnId: TurnId.make("user-turn"),
+              createdAt: AT,
+            });
             if (finished) {
-              yield* computer.engine.dispatch({
-                type: "thread.message.assistant.delta",
-                commandId: CommandId.make("answer-text"),
-                threadId,
-                messageId: MessageId.make("answer"),
-                delta: "Used the merged PRs only.",
-                turnId: TurnId.make("user-turn"),
-                createdAt: AT,
-              });
               yield* computer.engine.dispatch({
                 type: "thread.turn.complete",
                 commandId: CommandId.make("user-turn-ends"),
@@ -2297,16 +2482,22 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
             }
             assert.equal((yield* computer.request("send-1")).status, "queued");
             yield* (yield* computer.boot()).startReactor();
-            return yield* computer.request("send-1");
+            return [yield* computer.request("send-1"), yield* computer.request("send-2")] as const;
           });
 
         const answered = yield* restartedWith(true);
-        assert.equal(answered.status, "answered");
-        assert.equal(answered.reportText, "Used the merged PRs only.");
+        assert.deepEqual(
+          answered.map((row) => [row.status, row.reportText]),
+          [
+            ["answered", "Used the merged PRs only."],
+            ["answered", ""],
+          ],
+        );
 
-        const cutOff = yield* restartedWith(false);
+        const [cutOff] = yield* restartedWith(false);
         assert.equal(cutOff.status, "failed");
         assert.include(cutOff.reportText ?? "", "interrupted by a restart on Mac mini");
+        assert.include(cutOff.reportText ?? "", "Used the merged PRs only.");
       }),
   );
 });

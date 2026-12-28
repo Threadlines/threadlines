@@ -6657,7 +6657,26 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             detail: requestEvents.refusal,
           });
         }
-        const written = targetThread.messages.find((message) => message.id === queued.messageId);
+        // A long turn can push it out of the messages kept here. A request's is
+        // written from the queue then: which turn took it decides who answers.
+        const written: OrchestrationMessage | undefined =
+          targetThread.messages.find((message) => message.id === queued.messageId) ??
+          (fromThread?.kind === "request"
+            ? {
+                id: queued.messageId,
+                role: "user",
+                text: queued.text,
+                ...(queued.participantId != null ? { participantId: queued.participantId } : {}),
+                fromThread,
+                ...(queued.requestCeiling !== undefined
+                  ? { requestCeiling: queued.requestCeiling }
+                  : {}),
+                turnId: null,
+                streaming: false,
+                createdAt: queued.createdAt,
+                updatedAt: queued.createdAt,
+              }
+            : undefined);
         return [
           unqueuedEvent,
           ...(written === undefined
