@@ -695,7 +695,7 @@
   "dependencies": {
     "@threadlines/contracts": "workspace:*",
     "decode-named-character-reference": "^1.3.0",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "effect": "catalog:",
     "micromark": "^4.0.3",
     "micromark-extension-gfm": "^3.0.0",
