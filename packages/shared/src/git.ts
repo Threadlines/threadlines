@@ -763,7 +763,7 @@ export const GITHUB_WORKFLOW_PERMISSION_REASON =
   "GitHub needs your permission to push GitHub Actions files. Sign out of GitHub and sign in again in Settings, under Source Control, then try again.";
 
 const REPOSITORY_NOT_FOUND_PATTERN =
-  /repository not found|repository ['"][^\n]*['"] (?:not found|does not exist)|does not appear to be a git repository|project you were looking for could not be found/iu;
+  /repository not found|repository ['"][^\n'"]*['"] (?:not found|does not exist)|does not appear to be a git repository|project you were looking for could not be found/iu;
 const HOST_UNREACHABLE_PATTERN =
   /could not resolve host(?:name)?:? ['"]?([a-z0-9.-]+)|failed to connect to ([a-z0-9.-]+)|connect to host ([a-z0-9.-]+)|connection (?:refused|reset|timed out)|network is unreachable|operation timed out/iu;
 

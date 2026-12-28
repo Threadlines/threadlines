@@ -463,14 +463,17 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         const driver = yield* GitVcsDriver.GitVcsDriver;
         assert.isNull(yield* driver.readUntrustedRepository!(cwd));
 
-        // Git's own switch for testing this without a second account.
+        // Git's own switch for testing this without a second account. GitHub's
+        // runners trust every folder in the system config, so that stays out.
         yield* Effect.acquireRelease(
           Effect.sync(() => {
             process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+            process.env.GIT_CONFIG_NOSYSTEM = "1";
           }),
           () =>
             Effect.sync(() => {
               delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+              delete process.env.GIT_CONFIG_NOSYSTEM;
             }),
         );
         assert.match(

@@ -78,7 +78,13 @@ export const makeWorkspacePaths = Effect.gen(function* () {
           try {
             await fsPromises.mkdir(normalizedWorkspaceRoot).catch(async (error: unknown) => {
               if (getErrnoCode(error) !== "ENOENT") throw error;
-              await fsPromises.mkdir(parentDirectory, { recursive: true });
+              await fsPromises.mkdir(parentDirectory, { recursive: true }).catch((cause) => {
+                // Windows gets here when a parent is a file. The new folder doesn't exist then.
+                if (getErrnoCode(cause) !== "EEXIST") throw cause;
+                throw Object.assign(new Error("A parent is a file.", { cause }), {
+                  code: "ENOTDIR",
+                });
+              });
               await fsPromises.mkdir(normalizedWorkspaceRoot);
             });
             return "created";
