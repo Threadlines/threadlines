@@ -10,7 +10,7 @@ import type {
   ServerProviderUsageLimit,
   ServerProviderUsageWindow,
 } from "@threadlines/contracts";
-import { usageStillSpent } from "@threadlines/shared/usageAccountSelection";
+import { isExtraUsageOpen, usageStillSpent } from "@threadlines/shared/usageAccountSelection";
 import { type UsageScope, usageScopeHoldsModel } from "@threadlines/shared/usageLimits";
 
 /**
@@ -1504,11 +1504,8 @@ export function modelRowUsageLimit(
   // A full limit that doesn't stop the model has reset since, or is another account's.
   const room = own?.reachedLimit ? null : ownLabel;
   // Claude's extra usage carries chats on past the plan's limits until it is spent too.
-  const isPaidFor =
-    provider.accountUsage?.source === "claude-oauth-usage" &&
-    usage.extraUsage !== undefined &&
-    !usage.extraUsage.reachedLimit;
-  if (isPaidFor || !usageStillSpent(provider, model, nowMs)) return room;
+  if (isExtraUsageOpen(provider.accountUsage) || !usageStillSpent(provider, model, nowMs))
+    return room;
 
   const { applicableWindows } = composerUsageRings(usage, [model.name, model.slug]);
   // Of an account refused with room, only a scoped window tells whether it is spent itself.

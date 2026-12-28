@@ -1157,23 +1157,84 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
         refusals: ["20:47:07", "20:50:07"],
         at: "20:50:09",
       },
-    ])("ignores $name", ({ refusals, at }) => {
+      {
+        name: "a reply from just before a refusal that names no reset",
+        refusals: ["20:47:07"],
+        at: "20:47:09",
+        reply: { rateLimitType: "seven_day_overage_included", utilization: 0.98 },
+      },
+    ])("ignores $name", ({ refusals, at, reply = lateReply }) => {
       expect(
         applyClaudeRateLimitInfoToAccountUsage(
           refusedOn(...refusals),
-          lateReply,
+          reply,
           `2026-12-27T${at}.000Z`,
         ),
       ).toBeUndefined();
     });
 
-    it("keeps a repeated refusal over a check asked just before it", () => {
-      const check = normalizeClaudeAccountUsage(
-        { limits: [weekRow("Fable", 98)] },
-        "2026-12-27T20:50:05.000Z",
+    it.each(["Fable", "Claude Fable"])(
+      "keeps a repeated refusal over a check asked just before it that says %s",
+      (label) => {
+        const check = normalizeClaudeAccountUsage(
+          { limits: [weekRow(label, 98)] },
+          "2026-12-27T20:50:05.000Z",
+        );
+        const published = preferNewerClaudeUsageReadings(refusedOn("20:47:07", "20:50:07"), check);
+        expect(usedPercents(published)).toEqual(["Fable 100%"]);
+      },
+    );
+
+    it.each([
+      { model: "Fable", info: refusedFable },
+      { model: "Opus", info: { status: "rejected", rateLimitType: "seven_day_opus", resetsAt } },
+    ])("records a refusal for $model when the reading doesn't list it", ({ model, info }) => {
+      const refused = applyClaudeRateLimitInfoToAccountUsage(usageWith(), info, refusedAt);
+      expect(usedPercents(refused)).toEqual([`${model} 100%`]);
+
+      const afterCheck = (at: string) =>
+        usedPercents(
+          preferNewerClaudeUsageReadings(
+            refused,
+            normalizeClaudeAccountUsage({ seven_day: { utilization: 56 }, limits: [] }, at),
+          ),
+        );
+      expect(afterCheck("2026-12-27T20:47:05.000Z")).toEqual([`${model} 100%`]);
+      expect(afterCheck("2026-12-27T20:55:00.000Z")).toBeUndefined();
+    });
+
+    it("doesn't list a refused model whose reset is unknown", () => {
+      const info = { status: "rejected", rateLimitType: "seven_day_opus" };
+      expect(applyClaudeRateLimitInfoToAccountUsage(usageWith(), info, refusedAt)).toBeUndefined();
+    });
+
+    it("knows extra usage pays for a refused model until a request is refused", () => {
+      const allowedAt = (usage: ReturnType<typeof usageWith> | undefined) =>
+        usage?.limits[0]?.extraUsageAllowedAt;
+      const paid = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 83)),
+        { ...refusedFable, overageStatus: "allowed", overageInUse: true },
+        refusedAt,
       );
-      const published = preferNewerClaudeUsageReadings(refusedOn("20:47:07", "20:50:07"), check);
-      expect(usedPercents(published)).toEqual(["Fable 100%"]);
+      expect(allowedAt(paid)).toBe(refusedAt);
+
+      // The endpoint has the last word on a balance it read later.
+      const check = (at: string) =>
+        normalizeClaudeAccountUsage({ limits: [weekRow("Fable", 100)] }, at);
+      expect(
+        allowedAt(preferNewerClaudeUsageReadings(paid, check("2026-12-27T20:47:05.000Z"))),
+      ).toBe(refusedAt);
+      expect(
+        allowedAt(preferNewerClaudeUsageReadings(paid, check("2026-12-27T20:55:00.000Z"))),
+      ).toBeUndefined();
+
+      const refused = applyClaudeRateLimitInfoToAccountUsage(
+        paid,
+        { ...refusedFable, overageStatus: "rejected" },
+        "2026-12-27T20:48:00.000Z",
+      );
+      expect(refused).toBeDefined();
+      expect(allowedAt(refused)).toBeUndefined();
     });
 
     it("doesn't date the new week again when a refusal of the week before is repeated", () => {
@@ -1556,7 +1617,7 @@ describe("claudeUsageCheckFromGetUsage", () => {
     const updated = applyClaudeRateLimitInfoToAccountUsage(
       merged,
       { rateLimitType: "seven_day_opus", utilization: 0.8 },
-      "2026-11-06T04:15:02.000Z",
+      "2026-11-06T04:20:02.000Z",
     );
     expect(preferNewerClaudeUsageReadings(updated, merged)?.limits[0]?.scoped).toEqual([
       expect.objectContaining({ scopeLabel: "Opus", usedPercent: 80 }),

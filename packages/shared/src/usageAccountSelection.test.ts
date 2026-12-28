@@ -138,6 +138,18 @@ describe("wasOutWhenLastRead", () => {
     checkedAt: NOW,
     limits: [{ limitId: "claude", secondary: window(40, 48), rateLimitReachedType: "weekly" }],
   };
+  const withExtraUsage = (remainingPercent: number): ServerProviderAccountUsage => ({
+    source: "claude-oauth-usage",
+    checkedAt: NOW,
+    limits: [
+      {
+        limitId: "claude",
+        secondary: window(40, 48),
+        scoped: fableSpent.scoped,
+        extraUsage: { limit: "$50", used: "$1", remainingPercent },
+      },
+    ],
+  });
 
   it.each([
     ["the model's own week is spent", FABLE_52, fableSpent, true],
@@ -147,6 +159,8 @@ describe("wasOutWhenLastRead", () => {
     ["the session is spent", OPUS, { session: window(100, 1, 300), models }, true],
     ["it was refused with room on every window", OPUS, { accountUsage: refused, models }, false],
     ["there is no reading", FABLE_52, { accountUsage: undefined, models }, false],
+    ["extra usage has room", FABLE_52, { accountUsage: withExtraUsage(98), models }, false],
+    ["extra usage is spent too", FABLE_52, { accountUsage: withExtraUsage(0), models }, true],
   ])("%s", (_, model, options, out) => {
     expect(wasOutWhenLastRead(makeProvider("a", options), model.slug)).toBe(out);
   });

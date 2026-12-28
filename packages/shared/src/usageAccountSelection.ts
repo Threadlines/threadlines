@@ -518,21 +518,40 @@ export function usageStillSpent(provider: UsageReading, model: ModelNames, nowMs
   ) {
     return true;
   }
-  const resetSince = usage.limits.some((limit) =>
-    [limit.primary, limit.secondary].some((window) => {
-      const reset = usageResetTimeMs(window?.resetsAt);
-      return reset !== undefined && reset <= nowMs;
-    }),
+  // Another feature's limit resets on its own clock and says nothing of the refusal.
+  const plan = planLimit(usage);
+  const resetSince = usage.limits.some(
+    (limit) =>
+      (plan === undefined || limit === plan || limit.rateLimitReachedType !== undefined) &&
+      [limit.primary, limit.secondary].some((window) => {
+        const reset = usageResetTimeMs(window?.resetsAt);
+        return reset !== undefined && reset <= nowMs;
+      }),
   );
   return !resetSince && fresh(usage.checkedAt, nowMs) && usageSpent(provider, model, nowMs);
 }
 
+/** Whether Claude's extra usage carries chats on past the plan's limits, until it is spent too. */
+export function isExtraUsageOpen(usage: ServerProviderAccountUsage | undefined): boolean {
+  return (
+    usage?.source === "claude-oauth-usage" &&
+    usage.limits.some(
+      ({ extraUsage, extraUsageAllowedAt }) =>
+        extraUsageAllowedAt !== undefined ||
+        (extraUsage !== undefined &&
+          extraUsage.reached !== true &&
+          (extraUsage.unlimited === true || extraUsage.remainingPercent > 0)),
+    )
+  );
+}
+
 /**
  * Whether an account was out for this model as of its last reading, on the plan's limit or the
- * model's own. Judged at the time of that reading, so only a newer one clears it.
+ * model's own. Judged at the time of that reading, so only a newer one clears it. One whose extra
+ * usage has room can still be picked.
  */
 export function wasOutWhenLastRead(provider: ServerProvider, modelSlug: string): boolean {
-  if (readsAnotherLogin(provider)) return false;
+  if (readsAnotherLogin(provider) || isExtraUsageOpen(provider.accountUsage)) return false;
   const usage = provider.accountUsage;
   const readAtMs = Date.parse(usage?.checkedAt ?? "") || 0;
   const name = listedModel(provider, modelSlug)?.name ?? modelSlug;
