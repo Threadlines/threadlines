@@ -25,6 +25,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
 
 import {
@@ -3045,11 +3046,22 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   });
 
   it("opens all of a queued message, yours or an agent's, over the chat on a phone", async () => {
-    const longText = [
-      "First, rebase onto main",
-      ...Array.from({ length: 60 }, (_, index) => `Step ${index + 1} of the plan`),
-      "Last, open the pull request",
-    ].join("\n");
+    const longText = appendTerminalContextBlockToPrompt(
+      [
+        "First, rebase onto main",
+        ...Array.from({ length: 60 }, (_, index) => `Step ${index + 1} of the plan`),
+        "Last, open the pull request",
+      ].join("\n"),
+      [
+        {
+          terminalId: "terminal-1",
+          terminalLabel: "Terminal 1",
+          lineStart: 1,
+          lineEnd: 1,
+          text: "error: merge conflict",
+        },
+      ],
+    );
     const baseSnapshot = createSnapshotForTargetUser({
       targetMessageId: "msg-user-queue-detail" as MessageId,
       targetText: "queue detail target",
@@ -3100,6 +3112,8 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         "the whole message",
       );
       expect(own.textContent).toContain("Last, open the pull request");
+      // Its chip opens on hover only, so the panel writes the snippet out.
+      expect(own.querySelector("pre")?.textContent).toContain("error: merge conflict");
       // Too long for the screen: it scrolls in its panel, and nothing under it moves.
       expect(own.scrollHeight).toBeGreaterThan(own.clientHeight);
       await vi.waitFor(() => {
@@ -3124,6 +3138,65 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await vi.waitFor(() =>
         expect(fromAgent.querySelector("li strong")?.textContent).toBe("Skip"),
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens a steer's drawing and file before the server has them", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-steer-detail" as MessageId,
+        targetText: "steer detail target",
+        sessionStatus: "running",
+        sessionActiveTurnId: TurnId.make("turn-running"),
+      }),
+      // Still on its way: the server never answers this send.
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+        body.type === "thread.follow-up.submit"
+          ? Effect.never
+          : undefined,
+    });
+    try {
+      const file = new File(["buy milk"], "notes.txt", { type: "text/plain" });
+      const drawing = document.createElement("canvas").toDataURL("image/png");
+      const drafts = useComposerDraftStore.getState();
+      drafts.setPrompt(THREAD_REF, "look at this");
+      drafts.addAttachments(THREAD_REF, [
+        {
+          type: "file",
+          kind: "text",
+          id: "draft-notes",
+          name: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          file,
+        },
+      ]);
+      drafts.setDrawingContexts(THREAD_REF, [
+        {
+          id: "drawing-steer",
+          threadId: THREAD_ID,
+          createdAt: NOW_ISO,
+          note: null,
+          imageDataUrl: drawing,
+          url: "https://example.com/",
+          elements: [],
+        },
+      ]);
+      await waitForComposerText("look at this");
+      await page.getByLabelText("Steer active turn").click({ timeout: 5_000 });
+
+      await page.getByRole("button", { name: "Steering look at this" }).click({ timeout: 5_000 });
+      const picture = await waitForElement(
+        () => document.querySelector<HTMLImageElement>("[data-queued-message-detail] img"),
+        "the steer's drawing",
+      );
+      expect(picture.src).toBe(drawing);
+      await page.getByRole("button", { name: "Preview notes.txt" }).click({ timeout: 5_000 });
+      await expect.element(page.getByText("buy milk")).toBeVisible();
     } finally {
       await mounted.cleanup();
     }

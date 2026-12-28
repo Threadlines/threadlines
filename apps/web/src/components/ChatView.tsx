@@ -911,7 +911,6 @@ type SteeringMessageHandoff = {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   /** See ChatMessage.pastedRanges. */
   readonly pastedRanges?: ChatMessage["pastedRanges"];
-  readonly includesDrawingImages?: boolean | undefined;
   readonly createdAt: string;
   readonly status: "queued" | "read";
   readonly fromQueue?: boolean | undefined;
@@ -7145,6 +7144,7 @@ export default function ChatView(props: ChatViewProps) {
             name: attachment.name,
             mimeType: attachment.mimeType,
             sizeBytes: attachment.sizeBytes,
+            localFile: attachment.file.slice(0, attachment.file.size, attachment.mimeType),
           };
     const optimisticAttachments = composerAttachmentsSnapshot.map(toOptimisticAttachment);
     const draftIdForSend = draftId;
@@ -7181,7 +7181,14 @@ export default function ChatView(props: ChatViewProps) {
               id: message.id,
               threadKey: steeringThreadKey,
               text: message.text,
-              attachments: message.attachments ?? [],
+              attachments: [
+                ...(message.attachments ?? []),
+                ...drawingAttachments.map(({ dataUrl, ...drawing }, index) => ({
+                  ...drawing,
+                  id: `${message.id}:drawing:${index}`,
+                  previewUrl: dataUrl,
+                })),
+              ],
               ...pastedFields,
               createdAt: message.createdAt,
               status: "queued",
@@ -7946,7 +7953,6 @@ export default function ChatView(props: ChatViewProps) {
           threadKey: threadKeyAtStart,
           text: followUp.text,
           attachments: followUp.attachments,
-          includesDrawingImages: true,
           createdAt,
           status: "queued",
           fromQueue: true,

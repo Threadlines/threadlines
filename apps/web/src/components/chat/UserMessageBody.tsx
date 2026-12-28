@@ -75,7 +75,10 @@ export function MessageFileChips(props: {
               props.onPreviewFile({
                 name: file.name,
                 kind,
-                loadBlob: () => loadChatAttachmentBlob({ environmentId, attachmentId: file.id }),
+                loadBlob: () =>
+                  file.localFile
+                    ? Promise.resolve(file.localFile)
+                    : loadChatAttachmentBlob({ environmentId, attachmentId: file.id }),
               })
             }
           >

@@ -44,7 +44,7 @@ export function QueuedMessageDetail({
   text,
   attachments,
   questionReply,
-  usersWords,
+  writtenBy,
 }: {
   readonly title: string;
   /** When it goes, and what takes it back. */
@@ -54,8 +54,11 @@ export function QueuedMessageDetail({
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly questionReply?: QuestionReply | undefined;
-  /** False for what an agent or Threadlines wrote, which reads as markdown, as it does in the chat. */
-  readonly usersWords: boolean;
+  /**
+   * Whose words they are, drawn as the chat draws them. An agent's (and
+   * Threadlines') are markdown. Another thread's paths are not this thread's files.
+   */
+  readonly writtenBy: "user" | "agent" | "otherThread";
 }) {
   const { environmentId, threadRef, skills } = chat;
   const pictures = attachments.filter((attachment) => attachment.type === "image");
@@ -97,7 +100,7 @@ export function QueuedMessageDetail({
             searchHighlightQuery={undefined}
           />
         ) : null}
-        {usersWords ? (
+        {writtenBy === "user" ? (
           <UsersWords
             id={id}
             text={questionReply ? (questionReply.chatReply ?? "") : text}
@@ -105,7 +108,12 @@ export function QueuedMessageDetail({
             chat={chat}
           />
         ) : (
-          <ChatMarkdown text={text} cwd={chat.cwd} environmentId={environmentId} skills={skills} />
+          <ChatMarkdown
+            text={text}
+            cwd={writtenBy === "agent" ? chat.cwd : undefined}
+            environmentId={writtenBy === "agent" ? environmentId : undefined}
+            skills={skills}
+          />
         )}
       </div>
       <PopoverDescription className="text-xs leading-4 select-none">{note}</PopoverDescription>
@@ -136,6 +144,18 @@ function UsersWords({
         transcriptHighlights={displayed.transcriptHighlights}
         skills={chat.skills}
       />
+      {/* A snippet's chip shows its output on hover only, which a phone can't do. */}
+      {displayed.contexts.map((context, index) =>
+        context.body.length > 0 ? (
+          <pre
+            key={`${id}:terminal:${index}`}
+            aria-label={context.header}
+            className="whitespace-pre-wrap wrap-anywhere rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 font-mono text-[11px] leading-snug text-muted-foreground"
+          >
+            {context.body}
+          </pre>
+        ) : null,
+      )}
       {elements.length > 0 || displayed.drawings.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
           {elements.map((group, index) => {

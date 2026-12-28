@@ -29,13 +29,11 @@ export interface ComposerPendingSteer {
   readonly id: string;
   readonly text: string;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
-  /** Optimistic steers carry only user attachments (no synthetic drawing PNGs). */
-  readonly includesDrawingImages?: boolean | undefined;
 }
 
 /**
  * Count attachments the user added themselves, excluding the synthetic
- * `drawing-N.png` images appended at the tail for attached drawings.
+ * `drawing-N` images appended at the tail for attached drawings.
  */
 function countUserAttachments(
   attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>,
@@ -49,7 +47,9 @@ function countUserAttachments(
     .slice(tailStart)
     .every(
       (attachment, index) =>
-        attachment.type === "image" && attachment.name === `drawing-${index + 1}.png`,
+        attachment.type === "image" &&
+        (attachment.name === `drawing-${index + 1}.png` ||
+          attachment.name === `drawing-${index + 1}.jpg`),
     );
   return tailIsDrawingImages ? tailStart : attachments.length;
 }
@@ -61,7 +61,6 @@ function countUserAttachments(
 export function describeQueuedFollowUp(followUp: {
   readonly text: string;
   readonly attachments?: ReadonlyArray<Pick<ChatAttachment, "type" | "name">> | undefined;
-  readonly includesDrawingImages?: boolean | undefined;
 }): string {
   const attachments = followUp.attachments ?? [];
   const displayed = deriveDisplayedUserMessageState(followUp.text, {
@@ -103,10 +102,7 @@ export function describeQueuedFollowUp(followUp: {
     parts.push(`${displayed.transcriptHighlights.length} highlights`);
   }
 
-  const attachmentCount =
-    followUp.includesDrawingImages === false
-      ? attachments.length
-      : countUserAttachments(attachments, displayed.drawings.length);
+  const attachmentCount = countUserAttachments(attachments, displayed.drawings.length);
   if (attachmentCount === 1) {
     parts.push("1 attachment");
   } else if (attachmentCount > 1) {
@@ -219,17 +215,14 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
                 id={message.id}
                 text={message.text}
                 attachments={message.attachments ?? []}
-                usersWords
+                writtenBy="user"
               />
             }
           >
             <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
             <span className="shrink-0 text-muted-foreground">Steering</span>
             <span className="min-w-0 truncate text-foreground/80">
-              {describeQueuedFollowUp({
-                ...message,
-                includesDrawingImages: message.includesDrawingImages ?? false,
-              })}
+              {describeQueuedFollowUp(message)}
             </span>
           </MessageLine>
         </li>
@@ -342,7 +335,7 @@ function QueuedFollowUpLine({
   const note = paused
     ? "The last reply stopped, so this waits until the next reply finishes."
     : followUp.steer
-      ? "An agent asked for this to join the reply in progress. It goes in as soon as it can; Stop cancels it."
+      ? "This joins the reply in progress as soon as it can; Stop cancels it."
       : fromOutside
         ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
         : afterMove
@@ -366,7 +359,7 @@ function QueuedFollowUpLine({
             text={followUp.text}
             attachments={followUp.attachments}
             questionReply={questionReply}
-            usersWords={!notUsers}
+            writtenBy={fromThread ? "otherThread" : notUsers ? "agent" : "user"}
           />
         }
       >
