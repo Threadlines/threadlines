@@ -975,6 +975,26 @@ const make = Effect.gen(function* () {
       // edits. The handover barrier (checkpointHandover) covers the capture
       // that is already under way when the thread changes hands.
       if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
+        // A turn that a rejected steer or a handover cleared still ends, without a
+        // capture. Ingestion ends a stopped one, and all of them in a checkout without git.
+        const cleared = yield* projectionTurns.getByTurnId({ threadId: thread.id, turnId });
+        if (
+          Option.isSome(cleared) &&
+          cleared.value.state === "running" &&
+          turnEndStateFromRuntime(event.payload.state) !== "interrupted" &&
+          checkoutEndsTurnsWithCheckpoints(
+            yield* projectionSnapshotQuery
+              .getThreadCheckpointContext(thread.id)
+              .pipe(Effect.map(Option.getOrUndefined)),
+          )
+        ) {
+          yield* settleTurnWithoutCheckpoint({
+            threadId: thread.id,
+            turnId,
+            runtimeState: event.payload.state,
+            createdAt: event.createdAt,
+          });
+        }
         return;
       }
 

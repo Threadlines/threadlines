@@ -2423,6 +2423,51 @@ describe("CheckpointReactor", () => {
     );
   });
 
+  it("ends a cleared turn that fails once the next one is running, without a snapshot", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const [oldTurn, newTurn] = [asTurnId("turn-cleared"), asTurnId("turn-next")];
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    // A rejected steer clears the turn without ending it.
+    for (const activeTurnId of [oldTurn, null, newTurn]) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-session-cleared-${activeTurnId}`),
+          threadId,
+          session: {
+            threadId,
+            status: activeTurnId === null ? "ready" : "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+    }
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("evt-cleared-failed"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt,
+      threadId,
+      turnId: oldTurn,
+      payload: { state: "failed" },
+    });
+    await harness.drain();
+
+    const states = (await harness.turns(threadId)).map((turn) => [turn.turnId, turn.state]);
+    expect(states).toEqual([
+      [oldTurn, "error"],
+      [newTurn, "running"],
+    ]);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.checkpoints).toEqual([]);
+  });
+
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = fs.mkdtempSync(
       path.join(os.tmpdir(), "t3-checkpoint-runtime-non-repo-"),

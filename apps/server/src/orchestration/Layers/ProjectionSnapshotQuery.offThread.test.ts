@@ -159,6 +159,21 @@ const beforeSecondStatement =
     );
   };
 
+/** What an open chat's feed brings while its history loads, or never needs to. */
+const FEED_EVENTS = [
+  "thread.message-sent",
+  "thread.activity-appended",
+  "thread.workflow-run-recorded",
+  "thread.turn-diff-summary-updated",
+  "thread.proposed-plan-upserted",
+  "thread.page-published",
+  "thread.command-requested",
+  "thread.command-request-dismissed",
+  "thread.command-run-started",
+  "thread.command-run-updated",
+  "thread.command-run-output-recorded",
+];
+
 /** Commit a reply and tool step after the worker has fixed its read transaction. */
 const streamingChat = Effect.gen(function* () {
   const { dbPath, persistence } = yield* fileDatabase;
@@ -173,19 +188,20 @@ const streamingChat = Effect.gen(function* () {
   yield* seedChat(main, "before", 1);
   const write = main.withTransaction(
     Effect.all([
-      main`UPDATE projection_state SET last_applied_sequence = 5`,
+      main`UPDATE projection_state SET last_applied_sequence = ${FEED_EVENTS.length + 1}`,
       main`UPDATE projection_thread_messages SET text = 'before more', is_streaming = 1`,
       main`UPDATE projection_thread_activities SET summary = 'done' WHERE activity_id = 'step-1'`,
-      main`
-        INSERT INTO orchestration_events (
-          sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json
-        ) VALUES
-          (2, 'delta', 'thread', ${THREAD}, 2, 'thread.message-sent', ${AT}, 'provider', '{}', '{}'),
-          (3, 'step', 'thread', ${THREAD}, 3, 'thread.activity-appended', ${AT}, 'provider', '{}', '{}'),
-          (4, 'run', 'thread', ${THREAD}, 4, 'thread.workflow-run-recorded', ${AT}, 'provider', '{}', '{}'),
-          (5, 'files', 'thread', ${THREAD}, 5, 'thread.turn-diff-summary-updated', ${AT}, 'provider', '{}', '{}')
-      `,
+      ...FEED_EVENTS.map(
+        (type, index) => main`
+          INSERT INTO orchestration_events (
+            sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json
+          ) VALUES (
+            ${index + 2}, ${type}, 'thread', ${THREAD}, ${index + 2}, ${type},
+            ${AT}, 'provider', '{}', '{}'
+          )
+        `,
+      ),
     ]),
   );
   return {
