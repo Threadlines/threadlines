@@ -30,8 +30,8 @@ export interface ReadOnlyShellCommand {
   readonly reads: ReadonlyArray<string>;
   /** Text searched for through whole folders. */
   readonly searches: ReadonlyArray<string>;
-  /** Ripgrep also takes options from a file the user may have. */
-  readonly usesRipgrep: boolean;
+  /** Environment variables its commands take more options from, if the user has set them. */
+  readonly optionVariables: ReadonlyArray<string>;
   /** Git runs programs its config names, so the adapter checks who can edit that. */
   readonly usesGit: boolean;
 }
@@ -133,6 +133,8 @@ function readWord(
       value += character;
       index += 1;
     } else if (/[ \t\n;|>&]/.test(character)) {
+      // `3>/dev/null` is all redirect, so the 3 is no word the command gets.
+      if (character === ">" && /^\d+$/.test(text.slice(start, index))) return null;
       break;
     } else {
       return null;
@@ -196,9 +198,18 @@ interface Options {
   readonly whole?: ReadonlyArray<string>;
   /** A count written as an option (`-20`). */
   readonly count?: boolean;
+  /** Every version of the tool also reads options after its first file. */
+  readonly optionsAnywhere?: boolean;
 }
 
 interface ParsedArguments {
+  /**
+   * The words that may be files. After the first one, macOS's tools take every
+   * word for a file, options and their values too: `cut -c 1- a -d .env` prints
+   * `.env`, and `uniq a -c` writes to a file named `-c`. Linux's tools go on
+   * reading options there. So those words count as files, and also have to be
+   * options the tool may be given.
+   */
   readonly operands: ReadonlyArray<string>;
   readonly values: ReadonlyArray<string>;
   /** The options that were given a value, with it. */
@@ -208,6 +219,7 @@ interface ParsedArguments {
 function parseArguments(args: ReadonlyArray<string>, options: Options): ParsedArguments | null {
   const operands: Array<string> = [];
   const given: Array<{ readonly name: string; readonly value: string }> = [];
+  let firstOperand = args.length;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--") {
@@ -215,12 +227,14 @@ function parseArguments(args: ReadonlyArray<string>, options: Options): ParsedAr
       // Old versions of some tools go on reading options here.
       if (rest.some((word) => /^[-+]/.test(word))) return null;
       operands.push(...rest);
+      firstOperand = Math.min(firstOperand, index + 1);
       break;
     }
     if (arg === "-" || !arg.startsWith("-")) {
       // `tail +1f` is an old way to write an option.
       if (arg.startsWith("+")) return null;
       operands.push(arg);
+      firstOperand = Math.min(firstOperand, index);
       continue;
     }
     if (arg.startsWith("--")) {
@@ -260,11 +274,15 @@ function parseArguments(args: ReadonlyArray<string>, options: Options): ParsedAr
       break;
     }
   }
-  return { operands, values: given.map((option) => option.value), options: given };
+  return {
+    operands: options.optionsAnywhere ? operands : args.slice(firstOperand),
+    values: given.map((option) => option.value),
+    options: given,
+  };
 }
 
-type Uses = Omit<ReadOnlyShellCommand, "folder" | "usesGit" | "usesRipgrep"> &
-  Partial<Pick<ReadOnlyShellCommand, "usesGit" | "usesRipgrep">>;
+type Uses = Omit<ReadOnlyShellCommand, "folder" | "usesGit" | "optionVariables"> &
+  Partial<Pick<ReadOnlyShellCommand, "usesGit" | "optionVariables">>;
 type Reader = (args: ReadonlyArray<string>) => Uses | null;
 
 const NOTHING: Uses = { paths: [], reads: [], searches: [] };
@@ -314,7 +332,8 @@ const grep: Reader = (args) => {
   const parsed = parseArguments(args, GREP_OPTIONS);
   if (parsed === null) return null;
   const files = searchedFiles(args, parsed);
-  return { ...NOTHING, paths: files, reads: files };
+  // macOS's grep still reads this one.
+  return { ...NOTHING, paths: files, reads: files, optionVariables: ["GREP_OPTIONS"] };
 };
 
 const RG_OPTIONS: Options = {
@@ -340,6 +359,7 @@ const RG_OPTIONS: Options = {
   ],
   longWithNextValue: ["--glob", "--type", "--type-not", "--max-count", "--max-depth", "--context"],
   longWithValue: ["--color", "--sort"],
+  optionsAnywhere: true,
 };
 
 /**
@@ -368,7 +388,7 @@ const ripgrep: Reader = (args) => {
     paths: files,
     reads: files,
     searches: [...parsed.operands, ...parsed.values],
-    usesRipgrep: true,
+    optionVariables: ["RIPGREP_CONFIG_PATH"],
   };
 };
 
@@ -470,13 +490,17 @@ const GIT_LOG_OPTIONS: Options = {
   ],
 };
 
+/** `%G?` and `%(signature)` have git start gpg to check who signed a commit. */
+const GIT_FORMAT_CHECKS_SIGNATURE = /%(?:[-+ ]?G|\(\*?signature)/;
+
 const git =
   (options: Options, rules: { readonly operands: boolean }): Reader =>
   (args) => {
-    const parsed = parseArguments(args, options);
+    const parsed = parseArguments(args, { ...options, optionsAnywhere: true });
     if (parsed === null || (!rules.operands && parsed.operands.length > 0)) return null;
     // `HEAD:.env` names a file inside a commit, which no path check sees.
     if (parsed.operands.some((operand) => operand.includes(":"))) return null;
+    if (parsed.values.some((value) => GIT_FORMAT_CHECKS_SIGNATURE.test(value))) return null;
     return { ...NOTHING, paths: parsed.operands, reads: parsed.operands, usesGit: true };
   };
 
@@ -603,7 +627,7 @@ export function parseReadOnlyShellCommand(command: string): ReadOnlyShellCommand
   const contents: Array<string> = [];
   const searches: Array<string> = [];
   let usesGit = false;
-  let usesRipgrep = false;
+  const optionVariables: Array<string> = [];
   // Any other `cd` isn't on the list, so it asks.
   for (const [program, ...args] of parsed.commands.slice(folder === null ? 0 : 1)) {
     const uses = COMMANDS.get(program!)?.(args) ?? null;
@@ -612,9 +636,9 @@ export function parseReadOnlyShellCommand(command: string): ReadOnlyShellCommand
     contents.push(...uses.reads);
     searches.push(...uses.searches);
     usesGit ||= uses.usesGit === true;
-    usesRipgrep ||= uses.usesRipgrep === true;
+    optionVariables.push(...(uses.optionVariables ?? []));
   }
-  return { folder, paths, reads: contents, searches, usesGit, usesRipgrep };
+  return { folder, paths, reads: contents, searches, usesGit, optionVariables };
 }
 
 function isInside(root: string, path: string): boolean {

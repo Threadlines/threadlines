@@ -1503,18 +1503,22 @@ describe("OpenCodeAdapter", () => {
       let sessionUpdateStarted = 0;
       let sessionUpdateSettled = 0;
       let updateArrives = Promise.resolve();
-      const { adapter, calls, allEvents, send, next, threadId, cwd } = yield* harnessWith({
-        "agent.list": () => {
-          agentListCalls += 1;
-          return { data: [{ id: "build", mode: "primary", permissions }] };
+      const environment: NodeJS.ProcessEnv = {};
+      const { adapter, calls, allEvents, send, next, threadId, cwd } = yield* harnessWith(
+        {
+          "agent.list": () => {
+            agentListCalls += 1;
+            return { data: [{ id: "build", mode: "primary", permissions }] };
+          },
+          "session.update": () => {
+            sessionUpdateStarted += 1;
+            return updateArrives.finally(() => {
+              sessionUpdateSettled += 1;
+            });
+          },
         },
-        "session.update": () => {
-          sessionUpdateStarted += 1;
-          return updateArrives.finally(() => {
-            sessionUpdateSettled += 1;
-          });
-        },
-      });
+        { environment },
+      );
       const { ask, lastAsked, lastCallId } = shellAsker({ calls, allEvents, send });
       mkdirSync(join(cwd, ".git"));
       writeFileSync(join(cwd, ".git", "config"), "");
@@ -1543,6 +1547,11 @@ describe("OpenCodeAdapter", () => {
       // The user's own rules still ask, for a command and for a file.
       expect(yield* ask({ command: "du -sh ." })).toBe("asked");
       expect(yield* ask({ command: "cat .env" })).toBe("asked");
+      expect(yield* ask({ command: "cut -c 1- a.ts -d .env" })).toBe("asked");
+      // Options the account sets for ripgrep can reach any file.
+      expect(yield* ask({ command: "rg KEY src" })).toBe("ran");
+      environment.RIPGREP_CONFIG_PATH = "/tmp/ripgreprc";
+      expect(yield* ask({ command: "rg KEY src" })).toBe("asked");
       expect(yield* ask({ command: "ls", workdir: "/" })).toBe("asked");
       expect(lastAsked()).toMatchObject({ detail: "ls", description: "Runs in /" });
       // The folder it needs is a question of its own, and can be the only one.

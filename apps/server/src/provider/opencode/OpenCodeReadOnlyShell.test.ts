@@ -18,6 +18,8 @@ describe("parseReadOnlyShellCommand", () => {
     "rg todo -g '*.{ts,tsx}' -g 'src/**/*.css'",
     "find . -type f \\( -name '*.ts' -o -name '*.md' \\) -not -path './node_modules/*'",
     "ls missing 2>/dev/null || true",
+    "ls>/dev/null; echo a3>/dev/null",
+    "git log --format='%h %an %s' -5",
     "tree -L 2 2>&1 | sort | uniq -c",
     "git status --short && git --no-pager log --oneline -5 -- src",
     "git diff HEAD~1 --stat",
@@ -36,11 +38,15 @@ describe("parseReadOnlyShellCommand", () => {
     "ls >> files.txt",
     "cat a 2>errors.txt",
     "ls >/dev/null/../x",
+    // The shell takes the 3 away, so grep reads the file.
+    "grep -v -e 3>/dev/null -e /etc/a",
     "find . -name '*.log' -delete",
     "find . -exec rm {} +",
     "find . -fprint out.txt",
     "sort -o package.json package.json",
     "uniq a.txt b.txt",
+    // macOS takes the option for the file to write to.
+    "uniq a.txt -c",
     "sed -i 's/a/b/' a.ts",
     "sed -n 'w out.txt' a.ts",
     "sed -n '1e rm x' a.ts",
@@ -61,6 +67,9 @@ describe("parseReadOnlyShellCommand", () => {
     "git show -U HEAD:.env",
     "git log -S --output=x",
     "git log -n --output=x",
+    "git log -1 --format=%h%G?",
+    "git log --pretty='%h %-GS'",
+    "git branch --format='%(signature:grade)'",
     "tree -Lo 1 out.txt",
     "tree -Ll 2 .",
     "tree -I --output x",
@@ -139,7 +148,14 @@ describe("parseReadOnlyShellCommand", () => {
     ]);
     // A pattern is text, unless another option holds it or there is none.
     expect(parseReadOnlyShellCommand("rg -n '/api/users' src")?.paths).toEqual(["src"]);
-    expect(parseReadOnlyShellCommand("grep /etc/a -ne /x")?.paths).toEqual(["/etc/a"]);
+    // After the first file, macOS takes every word for one, also an option's value.
+    expect(parseReadOnlyShellCommand("cut -c 1- a.ts -d .env")?.reads).toContain(".env");
+    expect(parseReadOnlyShellCommand("sort a.ts -t /etc/a")?.paths).toContain("/etc/a");
+    expect(parseReadOnlyShellCommand("grep KEY a.ts -e /etc/a")?.paths).toContain("/etc/a");
+    expect(parseReadOnlyShellCommand("ls src -la")?.paths).toContain("src");
+    // Git and rg read options there everywhere.
+    expect(parseReadOnlyShellCommand("rg /etc/a src -n -C 2")?.paths).toEqual(["src"]);
+    expect(parseReadOnlyShellCommand("git diff HEAD --stat")?.paths).toEqual(["HEAD"]);
     expect(parseReadOnlyShellCommand("rg --files /etc")?.paths).toEqual(["/etc"]);
     expect(parseReadOnlyShellCommand("git diff -- '.e'nv")).toMatchObject({
       reads: [".env"],

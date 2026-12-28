@@ -392,5 +392,5 @@ export function parseReadOnlyPowerShellCommand(source: string): ReadOnlyShellCom
       else if (piped === "nothing") piped = "objects";
     }
   }
-  return { folder: null, paths, reads, searches: [], usesGit: false, usesRipgrep: false };
+  return { folder: null, paths, reads, searches: [], usesGit: false, optionVariables: [] };
 }
