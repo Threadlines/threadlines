@@ -25,7 +25,7 @@
     "@threadlines/ssh": "workspace:*",
     "@threadlines/tailscale": "workspace:*",
     "effect": "catalog:",
-    "electron": "45.2.3",
+    "electron": "45.8.0",
     "electron-updater": "^6.8.11",
     "tldts": "7.6.9"
   },
