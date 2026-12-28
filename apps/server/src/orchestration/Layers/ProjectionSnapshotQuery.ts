@@ -6265,14 +6265,19 @@ export const OrchestrationProjectionSnapshotQueryLive = Layer.effect(
           );
           if (Option.isNone(result) || Option.isNone(result.value)) break;
           const snapshot = result.value;
-          // subscribeThread buffers text, steps, workflow progress and file summaries.
+          // subscribeThread buffers text, steps, workflow progress, file summaries, plans, pages and
+          // suggested commands. A command's output is never part of a snapshot.
           // Keep the original cursor so it sends each delta exactly once. Check
           // the whole gap for changes the feed can miss, such as a rename or Stop.
           const filter =
             consumer === "subscriber"
               ? main`AND event_type NOT IN (
                   'thread.message-sent', 'thread.activity-appended',
-                  'thread.workflow-run-recorded', 'thread.turn-diff-summary-updated'
+                  'thread.workflow-run-recorded', 'thread.turn-diff-summary-updated',
+                  'thread.proposed-plan-upserted', 'thread.page-published',
+                  'thread.command-requested', 'thread.command-request-dismissed',
+                  'thread.command-run-started', 'thread.command-run-updated',
+                  'thread.command-run-output-recorded'
                 )`
               : main``;
           const current = yield* main`

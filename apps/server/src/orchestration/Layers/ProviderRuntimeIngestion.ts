@@ -4869,6 +4869,32 @@ const make = Effect.gen(function* () {
       // previous turn must not mark a replacement turn ready.
       const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
       const currentTurnId = current?.session?.activeTurnId ?? null;
+      // The next turn can also be pending or running before this event is read at all. Then only the
+      // stored turn tells the previous one's end from one reported for the turn now starting.
+      const storedTurn =
+        endingTurn && eventTurnId !== undefined && !sameId(activeTurnId, eventTurnId)
+          ? yield* projectionTurnRepository
+              .getByTurnId({ threadId: thread.id, turnId: eventTurnId })
+              .pipe(
+                Effect.map(Option.getOrUndefined),
+                Effect.orElseSucceed(() => undefined),
+              )
+          : undefined;
+      const pendingStart =
+        storedTurn?.state === "running" && current?.session?.status === "starting"
+          ? yield* projectionTurnRepository
+              .getPendingTurnStartByThreadId({ threadId: thread.id })
+              .pipe(
+                Effect.map(Option.getOrUndefined),
+                Effect.orElseSucceed(() => undefined),
+              )
+          : undefined;
+      const endsBeforePendingStart =
+        current?.session?.status === "starting" &&
+        storedTurn !== undefined &&
+        (storedTurn.state !== "running" ||
+          (pendingStart !== undefined &&
+            Date.parse(storedTurn.requestedAt) < Date.parse(pendingStart.requestedAt)));
       const shouldApplyThreadLifecycle = (() => {
         // Stop and rejected steering can clear the turn without replacing it.
         // Still settle its subagents, activities and failure in that case.
@@ -4878,7 +4904,8 @@ const make = Effect.gen(function* () {
             (currentTurnId !== null &&
               currentTurnId !== activeTurnId &&
               !sameId(currentTurnId, eventTurnId)) ||
-            (current.session?.status === "starting" && thread.session?.status !== "starting"))
+            (current.session?.status === "starting" && thread.session?.status !== "starting") ||
+            endsBeforePendingStart)
         ) {
           return false;
         }
@@ -4912,10 +4939,12 @@ const make = Effect.gen(function* () {
       // A replacement owns the session. Stop or a rejected steer may already
       // have cleared the old id, so identify its buffers and agents from
       // the latest turn at the start of the read. Stop also records the end.
+      // Once the replacement is the latest, the stored turn says whose end this is.
       const ownsPreviousTurn =
         endingTurn &&
         current !== undefined &&
-        sameId(activeTurnId ?? thread.latestTurn?.turnId, eventTurnId);
+        (sameId(activeTurnId ?? thread.latestTurn?.turnId, eventTurnId) ||
+          storedTurn !== undefined);
       const shouldCleanUpTurn = shouldApplyThreadLifecycle || ownsPreviousTurn;
       const completedTurnState =
         event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
