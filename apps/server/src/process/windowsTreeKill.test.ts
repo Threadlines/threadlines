@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { timeTaskkillLaunches } from "../observability/taskkillLaunchTime.ts";
+import { timeProcessLaunches } from "../observability/processLaunchTime.ts";
 import * as ChildEnvironment from "./childEnvironment.ts";
 import { type KillTree, makeKillTree, withWindowsTreeKill } from "./windowsTreeKill.ts";
 
@@ -117,8 +117,8 @@ it.layer(ChildEnvironment.layer.pipe(Layer.provideMerge(NodeServices.layer)), {
 })("a command the server started", (it) => {
   it.effect("is ended with what it started, with no taskkill launch on this thread", () =>
     Effect.gen(function* () {
-      const launches: number[] = [];
-      yield* timeTaskkillLaunches((startedAt) => launches.push(startedAt));
+      const launches: string[] = [];
+      yield* timeProcessLaunches((op) => launches.push(op));
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
       const pids = yield* Effect.scoped(
@@ -195,8 +195,8 @@ it.layer(ChildEnvironment.layer.pipe(Layer.provideMerge(NodeServices.layer)), {
 
   it.effect("is ended alone, with no second launch, when taskkill fails", () =>
     Effect.gen(function* () {
-      const launches: number[] = [];
-      yield* timeTaskkillLaunches((startedAt) => launches.push(startedAt));
+      const launches: string[] = [];
+      yield* timeProcessLaunches((op) => launches.push(op));
       const spawner = withWindowsTreeKill(
         yield* ChildProcessSpawner.ChildProcessSpawner,
         async () => ({ gone: false, launchMs: 0 }),

@@ -71,7 +71,7 @@ import {
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import { readDatabaseCallMs } from "./databaseCallTime.ts";
 import { makeMachineCpuMeter } from "./machineCpuMeter.ts";
-import { timeTaskkillLaunches } from "./taskkillLaunchTime.ts";
+import { timeProcessLaunches } from "./processLaunchTime.ts";
 
 /** How often the clocks are read. */
 export const STALL_SAMPLE_INTERVAL_MS = 500;
@@ -402,7 +402,7 @@ export const logStall = (
 const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
   const onWindows = process.platform === "win32";
-  if (onWindows) yield* timeTaskkillLaunches();
+  if (onWindows) yield* timeProcessLaunches();
   const cpuMeter = onWindows ? makeMachineCpuMeter() : null;
   const stallCounter = yield* makeDailyAnalyticsCounter<{
     readonly cause: ServerStallCause;
