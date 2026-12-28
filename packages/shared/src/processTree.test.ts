@@ -156,6 +156,11 @@ describe("Windows process snapshot parsing and cycle-safe tree walking", () => {
 });
 
 describe.runIf(process.platform === "win32")("Windows async process tree queries", () => {
+  // The first query starts PowerShell and compiles the Toolhelp32 helper, which
+  // has taken over 10 seconds on a busy CI runner. This test is about the
+  // answers, not the speed, so it waits longer than the app does.
+  const WAIT_MS = 30_000;
+
   it("finds transitive child and grandchild PIDs on Windows", async () => {
     const childScript = [
       'const { spawn } = require("node:child_process");',
@@ -173,7 +178,7 @@ describe.runIf(process.platform === "win32")("Windows async process tree queries
       grandchildPid = await new Promise<number>((resolve, reject) => {
         const timer = setTimeout(
           () => reject(new Error("timed out waiting for grandchild")),
-          5_000,
+          WAIT_MS,
         );
         parent.stdout!.once("data", (chunk: Buffer) => {
           clearTimeout(timer);
@@ -181,19 +186,19 @@ describe.runIf(process.platform === "win32")("Windows async process tree queries
         });
       });
 
-      const descendants = await listDescendantProcessIdsAsync(parentPid, 5_000);
-      const tree = await listProcessTreesAsync([parentPid], 5_000);
-
+      const descendants = await listDescendantProcessIdsAsync(parentPid, WAIT_MS);
       expect(descendants).toContain(grandchildPid);
+
+      const tree = await listProcessTreesAsync([parentPid], WAIT_MS);
       expect(tree).toContain(parentPid);
       expect(tree).toContain(grandchildPid);
 
       // Verify Toolhelp32 P/Invoke compiled cleanly (not silently falling back to WMI).
-      const procName = await readWindowsProcessNameFast(process.pid, 5_000);
+      const procName = await readWindowsProcessNameFast(process.pid, WAIT_MS);
       expect(procName?.toLowerCase()).toBe("node.exe");
       const directToolhelp = await runWindowsPowerShellQuery(
         `[TlProcSnap]::ReadName(${process.pid})`,
-        5_000,
+        WAIT_MS,
       );
       expect(directToolhelp?.trim().toLowerCase()).toBe("node.exe");
     } finally {
@@ -201,5 +206,7 @@ describe.runIf(process.platform === "win32")("Windows async process tree queries
       signalProcessSilently(parentPid, "SIGKILL");
       teardownWindowsPowerShellWorker();
     }
-  });
+    // Eight waits: a query that can't compile the helper in time waits again
+    // for its fallback.
+  }, 240_000);
 });
