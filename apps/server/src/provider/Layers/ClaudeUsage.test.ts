@@ -1027,6 +1027,12 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
         expected: ["Fable 100%", "Opus 40%"],
       },
       {
+        name: "reads an unnamed limit beside a family with an event of its own",
+        rows: [weekRow("Fable", 80), weekRow("Opus", 100)],
+        info: { usageScopes: { claimed: scope(1, true), others: {} } },
+        expected: ["Fable 100%", "Opus 100%"],
+      },
+      {
         name: "doesn't round a limit with room up to spent",
         rows: [weekRow("Fable", 83)],
         info: { usageScopes: { claimed: scope(0.996, false), others: {} } },
@@ -1266,9 +1272,12 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
         at(48),
       );
       expect(isExtraUsageOpen(refused)).toBe(false);
-      expect(isExtraUsageOpen(applyClaudeRateLimitInfoToAccountUsage(refused, paid, at(49)))).toBe(
-        true,
-      );
+      const paying = applyClaudeRateLimitInfoToAccountUsage(refused, paid, at(49));
+      expect(isExtraUsageOpen(paying)).toBe(true);
+      expect(paying?.limits[0]?.extraUsage?.reached).toBeUndefined();
+      // Claude can repeat the refusal of the week before beside the new week's figure.
+      const repeated = applyClaudeRateLimitInfoToAccountUsage(usage, heldRefusal, at(50));
+      expect(isExtraUsageOpen(repeated)).toBe(true);
     });
 
     it("doesn't date the new week again when a refusal of the week before is repeated", () => {

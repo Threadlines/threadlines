@@ -687,6 +687,11 @@ function refusesClaudeRequest(info: ClaudeRateLimitEventInfo): boolean {
   return info.status === "rejected" && !isClaudeOverageCovering(info);
 }
 
+/** Whether it refused one in the period under way. Claude Code can repeat an earlier refusal. */
+function refusesClaudeRequestNow(info: ClaudeRateLimitEventInfo, checkedAt: string): boolean {
+  return refusesClaudeRequest(info) && !hasUsageWindowReset(info, Date.parse(checkedAt));
+}
+
 type ClaudeUsageLimit = ServerProviderAccountUsage["limits"][number];
 
 function claudeUsageLimitIndex(usage: ServerProviderAccountUsage): number {
@@ -835,7 +840,7 @@ function applyClaudeExtraUsageAllowed(
     checkedAt,
     limits: current.limits.map((entry, index) => (index === limitIndex ? next : entry)),
   });
-  if (info.overageStatus === "rejected" || refusesClaudeRequest(info)) {
+  if (info.overageStatus === "rejected" || refusesClaudeRequestNow(info, checkedAt)) {
     return allowedAt === undefined ? undefined : withLimit(limit);
   }
   if (!isClaudeOverageCovering(info) || !isReadingDueForConfirmation(allowedAt, checkedAt)) {
@@ -861,8 +866,8 @@ function applyClaudeRateLimitOverage(
   const resetsAt = normalizeClaudeUsageResetsAt(info.overageResetsAt);
   const status = info.overageStatus;
   // A refused request is one extra usage didn't pay for, whatever balance it still shows.
-  const isRejected = status === "rejected" || refusesClaudeRequest(info);
-  const isAllowed = status === "allowed" || status === "allowed_warning";
+  const isRejected = status === "rejected" || refusesClaudeRequestNow(info, checkedAt);
+  const isAllowed = isClaudeOverageCovering(info);
   if (!isRejected && !isAllowed && resetsAt === undefined) return undefined;
 
   const limitIndex = claudeUsageLimitIndex(current);
@@ -946,9 +951,8 @@ const claudeModelLabel = (label: string) =>
 
 /**
  * The one weekly row a model limit's event belongs to. Some event types name a
- * family, and a refusal can name the model. The rest name neither, so only a
- * reading with a single model week can take them, and not a family that has an
- * event type of its own.
+ * family, and a refusal can name the model. The rest name neither, so they go
+ * to the only model week that isn't a family with an event type of its own.
  */
 function findClaudeModelWeek(
   scoped: ReadonlyArray<ServerProviderScopedUsageWindow>,
@@ -958,19 +962,15 @@ function findClaudeModelWeek(
   // A session can share the same family label and must keep its own reading.
   const weeks = scoped.filter((row) => row.windowDurationMins === SEVEN_DAY_WINDOW_MINS);
   const isModelWeek = rateLimitType === CLAUDE_MODEL_WEEK_EVENT_TYPE;
-  const model =
-    CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType] ??
-    (isModelWeek ? limitModel : undefined);
-  const [week, ...others] =
-    model === undefined
-      ? weeks
-      : weeks.filter((row) => claudeModelLabel(row.scopeLabel) === claudeModelLabel(model));
-  if (!week || others.length > 0) return undefined;
-  if (model !== undefined) return week;
-  const hasOwnEvent = Object.values(CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS).includes(
-    claudeModelLabel(week.scopeLabel),
-  );
-  return isModelWeek && !hasOwnEvent ? week : undefined;
+  const family = CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType];
+  if (family === undefined && !isModelWeek) return undefined;
+  const model = family ?? limitModel;
+  const ownEvents = Object.values(CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS);
+  const [week, ...others] = weeks.filter((row) => {
+    const label = claudeModelLabel(row.scopeLabel);
+    return model === undefined ? !ownEvents.includes(label) : label === claudeModelLabel(model);
+  });
+  return others.length > 0 ? undefined : week;
 }
 
 /** The week of a model that refused a request before the reading listed it, when the event names it. */
