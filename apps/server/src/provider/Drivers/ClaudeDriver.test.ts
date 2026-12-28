@@ -209,16 +209,19 @@ describe("Claude live limit reports", () => {
       return { calls, used: scoped?.map((row) => row.usedPercent) };
     });
 
-  it.effect("shows a refused model as spent without another check", () =>
+  it.effect.each([
+    { listed: "with room", scoped: [{ ...week, scopeLabel: "Fable" }], used: [100] },
+    { listed: "not at all", scoped: [opusSpent], used: [100, 100] },
+  ])("shows a refused model listed $listed as spent without another check", ({ scoped, used }) =>
     Effect.gen(function* () {
-      const provider = claudeWith([{ ...week, scopeLabel: "Fable" }]);
-      expect(yield* report(provider, [refusal])).toEqual({ calls: [], used: [100] });
+      expect(yield* report(claudeWith(scoped), [refusal])).toEqual({ calls: [], used });
     }),
   );
 
   it.effect("reads usage again, once, when a refusal fits no window it knows", () =>
     Effect.gen(function* () {
-      expect(yield* report(claudeWith([opusSpent]), [refusal, refusal])).toEqual({
+      const { limitModel: _, ...unnamed } = refusal;
+      expect(yield* report(claudeWith([opusSpent]), [unnamed, unnamed])).toEqual({
         calls: ["invalidate", "refresh"],
         used: [100],
       });

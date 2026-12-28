@@ -518,11 +518,14 @@ export function usageStillSpent(provider: UsageReading, model: ModelNames, nowMs
   ) {
     return true;
   }
-  // Another feature's limit resets on its own clock and says nothing of the refusal.
-  const plan = planLimit(usage);
+  // Another feature's limit resets on its own clock and says nothing of the account's refusal.
+  // Codex can leave out the plan's name beside the features it names.
+  const plan = planLimit(usage) ?? usage.limits.find((limit) => limit.limitId === undefined);
   const resetSince = usage.limits.some(
     (limit) =>
-      (plan === undefined || limit === plan || limit.rateLimitReachedType !== undefined) &&
+      (plan === undefined ||
+        limit === plan ||
+        (usage.ordinaryUsageAllowed !== false && limit.rateLimitReachedType !== undefined)) &&
       [limit.primary, limit.secondary].some((window) => {
         const reset = usageResetTimeMs(window?.resetsAt);
         return reset !== undefined && reset <= nowMs;

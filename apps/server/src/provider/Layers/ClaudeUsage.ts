@@ -860,7 +860,8 @@ function applyClaudeRateLimitOverage(
 
   const resetsAt = normalizeClaudeUsageResetsAt(info.overageResetsAt);
   const status = info.overageStatus;
-  const isRejected = status === "rejected";
+  // A refused request is one extra usage didn't pay for, whatever balance it still shows.
+  const isRejected = status === "rejected" || refusesClaudeRequest(info);
   const isAllowed = status === "allowed" || status === "allowed_warning";
   if (!isRejected && !isAllowed && resetsAt === undefined) return undefined;
 
@@ -879,7 +880,7 @@ function applyClaudeRateLimitOverage(
   if (
     existing.resetsAt === nextExtraUsage.resetsAt &&
     Boolean(existing.reached) === Boolean(nextExtraUsage.reached) &&
-    !(isRejected && refusesClaudeRequest(info)) &&
+    !(status === "rejected" && refusesClaudeRequest(info)) &&
     !isReadingDueForConfirmation(existing.checkedAt, checkedAt)
   ) {
     return undefined;
@@ -1089,26 +1090,33 @@ function applyClaudeRateLimitWindow(
     };
   }
 
-  if (!current) return undefined;
-
-  const limitIndex = claudeUsageLimitIndex(current);
-  const existingLimit = current.limits[limitIndex];
-  if (!existingLimit) return undefined;
-  const scoped = existingLimit.scoped ?? [];
+  const limitIndex = current ? claudeUsageLimitIndex(current) : -1;
+  const existingLimit = current?.limits[limitIndex];
+  const scoped = existingLimit?.scoped ?? [];
 
   // The named model's limit is the one that refused, not each window listed beside it.
   const limitModel = rateLimitType === info.rateLimitType ? info.limitModel : undefined;
   const existingScoped = findClaudeModelWeek(scoped, rateLimitType, limitModel);
-  if (!existingScoped) {
-    // Without a reset nothing would end it, so that one waits for the next check.
+  if (!current || !existingLimit || !existingScoped) {
+    // Recorded also when extra usage paid, or automatic switching would take the account for one
+    // with room. Without a reset nothing would end it, so that one waits for the next check.
     const week =
-      isRefusal &&
+      rateLimitType === info.rateLimitType &&
+      window.status === "rejected" &&
       resetsAt !== undefined &&
       !hasUsageWindowReset({ resetsAt }, Date.parse(checkedAt))
         ? unlistedClaudeModelWeek(scoped, rateLimitType, limitModel)
         : undefined;
     if (!week) return undefined;
     const refused = { ...week, usedPercent, remainingPercent, resetsAt, checkedAt };
+    if (!current || !existingLimit) {
+      return {
+        ...(current ?? { source: "claude-oauth-usage", primaryLimitId: "claude" }),
+        checkedAt,
+        pendingPlanRead: true,
+        limits: [...(current?.limits ?? []), { limitId: "claude", scoped: [refused] }],
+      };
+    }
     return {
       ...current,
       checkedAt,

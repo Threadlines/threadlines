@@ -19,6 +19,7 @@ import {
   sameProviderAccount,
   selectUsageAccount,
   usageExhausted,
+  usageStillSpent,
   wasOutWhenLastRead,
   weeklyPlanSummary,
 } from "./usageAccountSelection.ts";
@@ -128,6 +129,33 @@ function makeProvider(
 const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.slug };
 const FABLE_52 = { ...DEFAULT_MODEL, slug: "claude-fable-5-2", name: "Claude Fable 5.2" };
 const FABLE_WEEK = { ...window(0, undefined), scopeLabel: "Fable" };
+
+describe("usageStillSpent", () => {
+  const plan = (resetHours: number) => ({ secondary: window(40, resetHours) });
+  const feature = { limitId: "feature", primary: window(10, -1, 300) };
+  // Codex can leave out the plan's own name while it names the features.
+  it.each([
+    ["an unnamed plan beside a feature that reset", undefined, plan(48), feature, true],
+    ["an unnamed plan that reset", undefined, plan(-1), feature, false],
+    [
+      "a plan beside a feature that refused too and reset",
+      "codex",
+      { limitId: "codex", ...plan(48) },
+      { ...feature, rateLimitReachedType: "session" },
+      true,
+    ],
+  ])("follows the account's refusal on %s", (_, primaryLimitId, planLimit, other, spent) => {
+    const accountUsage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: NOW,
+      ordinaryUsageAllowed: false,
+      ...(primaryLimitId ? { primaryLimitId } : {}),
+      limits: [planLimit, other],
+    };
+    const provider = makeProvider("a", { driver: "codex", accountUsage });
+    expect(usageStillSpent(provider, DEFAULT_MODEL, NOW_MS)).toBe(spent);
+  });
+});
 
 describe("wasOutWhenLastRead", () => {
   const OPUS = { ...DEFAULT_MODEL, slug: "claude-opus-5-5", name: "Claude Opus 5.5" };

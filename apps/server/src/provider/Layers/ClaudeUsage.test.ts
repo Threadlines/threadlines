@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import { isExtraUsageOpen } from "@threadlines/shared/usageAccountSelection";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -1188,8 +1189,20 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
     it.each([
       { model: "Fable", info: refusedFable },
       { model: "Opus", info: { status: "rejected", rateLimitType: "seven_day_opus", resetsAt } },
-    ])("records a refusal for $model when the reading doesn't list it", ({ model, info }) => {
-      const refused = applyClaudeRateLimitInfoToAccountUsage(usageWith(), info, refusedAt);
+      // Automatic switching must not move a chat here to spend extra usage.
+      { model: "Fable", by: "extra usage", info: { ...refusedFable, overageInUse: true } },
+      // An account whose first check hasn't answered, with and without its local token counts.
+      { model: "Fable", by: "no reading", usage: undefined, info: refusedFable },
+      {
+        model: "Fable",
+        by: "token counts",
+        usage: { source: "claude-oauth-usage" as const, checkedAt: readAt, limits: [] },
+        info: refusedFable,
+      },
+    ])("records $model as spent when the reading doesn't list it: $by", (refusal) => {
+      const { model, info } = refusal;
+      const usage = "usage" in refusal ? refusal.usage : usageWith();
+      const refused = applyClaudeRateLimitInfoToAccountUsage(usage, info, refusedAt);
       expect(usedPercents(refused)).toEqual([`${model} 100%`]);
 
       const afterCheck = (at: string) =>
@@ -1235,6 +1248,27 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
       );
       expect(refused).toBeDefined();
       expect(allowedAt(refused)).toBeUndefined();
+    });
+
+    it("closes extra usage with a balance once a request is refused, until it pays again", () => {
+      const paid = { ...refusedFable, overageInUse: true };
+      const usage = normalizeClaudeAccountUsage(
+        {
+          limits: [weekRow("Fable", 100)],
+          extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 500 },
+        },
+        readAt,
+      );
+      const at = (minute: number) => `2026-12-27T20:${minute}:00.000Z`;
+      const refused = applyClaudeRateLimitInfoToAccountUsage(
+        applyClaudeRateLimitInfoToAccountUsage(usage, paid, at(47)),
+        refusedFable,
+        at(48),
+      );
+      expect(isExtraUsageOpen(refused)).toBe(false);
+      expect(isExtraUsageOpen(applyClaudeRateLimitInfoToAccountUsage(refused, paid, at(49)))).toBe(
+        true,
+      );
     });
 
     it("doesn't date the new week again when a refusal of the week before is repeated", () => {
