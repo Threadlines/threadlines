@@ -19,6 +19,7 @@ import {
   sameProviderAccount,
   selectUsageAccount,
   usageExhausted,
+  wasOutWhenLastRead,
   weeklyPlanSummary,
 } from "./usageAccountSelection.ts";
 
@@ -127,6 +128,29 @@ function makeProvider(
 const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.slug };
 const FABLE_52 = { ...DEFAULT_MODEL, slug: "claude-fable-5-2", name: "Claude Fable 5.2" };
 const FABLE_WEEK = { ...window(0, undefined), scopeLabel: "Fable" };
+
+describe("wasOutWhenLastRead", () => {
+  const OPUS = { ...DEFAULT_MODEL, slug: "claude-opus-5-5", name: "Claude Opus 5.5" };
+  const models = [FABLE_52, OPUS];
+  const fableSpent = { scoped: [{ ...window(100, 88), scopeLabel: "Fable" }], models };
+  const refused: ServerProviderAccountUsage = {
+    source: "claude-oauth-usage",
+    checkedAt: NOW,
+    limits: [{ limitId: "claude", secondary: window(40, 48), rateLimitReachedType: "weekly" }],
+  };
+
+  it.each([
+    ["the model's own week is spent", FABLE_52, fableSpent, true],
+    ["another model's week is spent", OPUS, fableSpent, false],
+    ["the plan's week is spent", OPUS, { weeklyUsed: 100, models }, true],
+    ["both have room", FABLE_52, { scoped: [FABLE_WEEK], models }, false],
+    ["the session is spent", OPUS, { session: window(100, 1, 300), models }, true],
+    ["it was refused with room on every window", OPUS, { accountUsage: refused, models }, false],
+    ["there is no reading", FABLE_52, { accountUsage: undefined, models }, false],
+  ])("%s", (_, model, options, out) => {
+    expect(wasOutWhenLastRead(makeProvider("a", options), model.slug)).toBe(out);
+  });
+});
 
 describe("isRetryPickCurrent", () => {
   const message = MessageId.make("message-1");

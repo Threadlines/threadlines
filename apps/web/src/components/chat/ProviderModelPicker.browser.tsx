@@ -1036,9 +1036,9 @@ describe("ProviderModelPicker", () => {
 });
 
 describe("plan limits", () => {
-  it("dots a provider near its plan's limit, and says a model's own limit on its row", async () => {
+  /** Claude with its weekly plan limit and Fable's own week this full, both resetting in 3d 16h. */
+  const claudeAt = (weekly: number, fable: number): ServerProvider => {
     const now = Date.now();
-    const resetsAt = now + 3 * 86_400_000 + 16 * 3_600_000 + 30 * 60_000;
     const effort = selectDescriptor("effort", "Reasoning", [
       { id: "high", label: "high", isDefault: true },
     ]);
@@ -1048,7 +1048,13 @@ describe("plan limits", () => {
       isCustom: false,
       capabilities: createModelCapabilities({ optionDescriptors: [effort] }),
     });
-    const claude: ServerProvider = {
+    const week = (usedPercent: number) => ({
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      resetsAt: now + 3 * 86_400_000 + 16 * 3_600_000 + 30 * 60_000,
+      windowDurationMins: 10_080,
+    });
+    return {
       ...TEST_PROVIDERS[1]!,
       models: [
         claudeModel("claude-opus-5-5", "Claude Opus 5.5"),
@@ -1061,42 +1067,46 @@ describe("plan limits", () => {
         limits: [
           {
             limitId: "claude",
-            secondary: {
-              usedPercent: 84,
-              remainingPercent: 16,
-              resetsAt,
-              windowDurationMins: 10_080,
-            },
-            scoped: [
-              {
-                scopeLabel: "Fable",
-                usedPercent: 100,
-                remainingPercent: 0,
-                resetsAt,
-                windowDurationMins: 10_080,
-              },
-            ],
+            secondary: week(weekly),
+            scoped: [{ scopeLabel: "Fable", ...week(fable) }],
           },
         ],
       },
     };
-    const mounted = await mountPicker({
+  };
+  const mountClaude = (claude: ServerProvider) =>
+    mountPicker({
       activeInstanceId: CLAUDE_INSTANCE_ID,
       model: "claude-opus-5-5",
       lockedProvider: null,
       providers: [claude, TEST_PROVIDERS[0]!],
     });
+  const rowLimits = () =>
+    Array.from(
+      getModelPickerListElement().querySelectorAll<HTMLElement>("[data-model-usage-limit]"),
+    ).map((element) => [element.dataset.modelUsageLimit, element.textContent]);
+
+  it("dots a provider near its plan's limit, and says a model's own limit on its row", async () => {
+    const mounted = await mountClaude(claudeAt(84, 100));
     try {
       await openModelPicker();
       const tab = (id: string) =>
         document.querySelector<HTMLElement>(`[data-model-picker-tab="${id}"]`)!;
       expect(tab("claudeAgent").querySelector("[data-model-picker-near-limit]")).not.toBeNull();
       expect(tab("codex").querySelector("[data-model-picker-near-limit]")).toBeNull();
-      const limits = Array.from(
-        getModelPickerListElement().querySelectorAll<HTMLElement>("[data-model-usage-limit]"),
-      ).map((element) => [element.dataset.modelUsageLimit, element.textContent]);
       // Only Fable has a limit of its own; Opus's row stays as it was.
-      expect(limits).toEqual([["reached", "Limit · resets in 3d 16h"]]);
+      expect(rowLimits()).toEqual([["reached", "Limit · resets in 3d 16h"]]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("says on every model's row that the account is out", async () => {
+    const mounted = await mountClaude(claudeAt(100, 24));
+    try {
+      await openModelPicker();
+      const out = ["reached", "Limit · resets in 3d 16h"];
+      expect(rowLimits()).toEqual([out, out]);
     } finally {
       await mounted.cleanup();
     }

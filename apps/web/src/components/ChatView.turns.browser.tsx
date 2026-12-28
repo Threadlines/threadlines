@@ -8,6 +8,7 @@ import {
   OutsideAgentConnectionId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProviderAccountUsage,
   ThreadId,
   ThreadParticipantId,
   TurnId,
@@ -2315,9 +2316,11 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   function mountRoomLimit({
     leftAt = null,
     modelSelection = limitedModel,
+    teamUsage,
   }: {
     leftAt?: string | null;
     modelSelection?: typeof limitedModel;
+    teamUsage?: ServerProviderAccountUsage;
   } = {}) {
     const message = createUserMessage({
       id: MessageId.make("msg-user-room-limit"),
@@ -2347,7 +2350,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           providers: [
             own,
             account,
-            { ...account, instanceId: ProviderInstanceId.make("codex-team"), displayName: "Team" },
+            {
+              ...account,
+              instanceId: ProviderInstanceId.make("codex-team"),
+              displayName: "Team",
+              ...(teamUsage ? { accountUsage: teamUsage } : {}),
+            },
             {
               ...account,
               instanceId: ProviderInstanceId.make("codex-restricted"),
@@ -2453,6 +2461,28 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         .element(
           page.getByRole("button", { name: /Use .*(Team|Basic|Restricted)|Use another account/ }),
         )
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not offer an account whose own limit for the model is used up", async () => {
+    const teamUsage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: NOW_ISO,
+      limits: [
+        {
+          limitId: "codex",
+          scoped: [{ scopeLabel: "GPT-5", usedPercent: 100, remainingPercent: 0 }],
+        },
+      ],
+    };
+    const mounted = await mountRoomLimit({ teamUsage });
+    try {
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: /Use .*Team|Use another account/ }))
         .not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();

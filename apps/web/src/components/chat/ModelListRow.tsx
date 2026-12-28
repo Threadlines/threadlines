@@ -25,8 +25,8 @@ export const ModelListRow = memo(function ModelListRow(props: {
   useTriggerLabel?: boolean;
   jumpLabel?: string | null;
   /**
-   * The model's own usage limit, when its account reports one (modelUsageLimitLabel):
-   * in the row's grey slot, amber near it, red with a grey name once reached.
+   * The limit that stops the model, else its own one, when its account reports either
+   * (modelRowUsageLimit): in the row's grey slot, amber near it, red with a grey name once reached.
    */
   usageLimit?: {
     readonly text: string;
@@ -76,7 +76,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
           <div
             className={cn(
               "text-xs font-medium leading-snug flex items-center gap-1.5 min-w-0",
-              // A model at its own limit reads grey, picked or not; the
+              // A model at a limit reads grey, picked or not; the
               // picked row keeps its fill.
               props.usageLimit?.tone === "reached"
                 ? "text-muted-foreground"

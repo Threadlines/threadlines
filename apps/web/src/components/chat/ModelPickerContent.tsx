@@ -22,8 +22,7 @@ import {
   deriveProviderAccountUsagePresentationForProvider,
   headlineUsageMeter,
   isProviderUsageNearLimit,
-  modelOwnUsageLimit,
-  modelUsageLimitLabel,
+  modelRowUsageLimit,
 } from "~/lib/providerUsage";
 import { ModelListRow } from "./ModelListRow";
 import { resolveModelPickerEmptyState } from "./modelPickerEmptyState";
@@ -767,10 +766,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     };
   }, [handleModelSelect, keybindings, modelJumpModelKeys, modelJumpShortcutContext]);
 
-  /** The model's own limit, as its row says it, when its account reports one. */
-  const ownLimitLabel = (model: ModelPickerItem) => {
-    const limit = modelOwnUsageLimit(usageByInstance.get(model.instanceId), model.name);
-    return limit ? modelUsageLimitLabel(limit) : null;
+  /** What the row says about usage: its account being out, else the model's own limit. */
+  const rowUsageLimit = (model: ModelPickerItem) => {
+    const snapshot = entryByInstanceId.get(model.instanceId)?.snapshot;
+    return snapshot
+      ? modelRowUsageLimit(snapshot, usageByInstance.get(model.instanceId), model)
+      : null;
   };
 
   const renderModelRow = (model: ModelPickerItem, modelIndex: number) => {
@@ -787,7 +788,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         useProviderScopedLabel
         useTriggerLabel={lockedToSingleInstance}
         jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
-        usageLimit={ownLimitLabel(model)}
+        usageLimit={rowUsageLimit(model)}
         action={props.rowAction ?? null}
         disabledReason={props.rowsDisabledReason ?? null}
         onToggleFavorite={() => toggleFavorite(model.instanceId, model.slug)}

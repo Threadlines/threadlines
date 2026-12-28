@@ -56,16 +56,13 @@ import {
 } from "@threadlines/shared/pastedText";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
-import {
-  CONTINUE_AT_RESET_MESSAGE,
-  readProviderUsageBlock,
-  usageContinuation,
-} from "@threadlines/shared/usageLimits";
+import { CONTINUE_AT_RESET_MESSAGE, usageContinuation } from "@threadlines/shared/usageLimits";
 import {
   compatibleUsageModel,
   isRetryPickCurrent,
   selectUsageAccount,
   sharesUsageHistory,
+  wasOutWhenLastRead,
 } from "@threadlines/shared/usageAccountSelection";
 import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
@@ -9105,9 +9102,8 @@ export default function ChatView(props: ChatViewProps) {
             nowMs: usageClock,
             onlyCurrent: true,
           }).kind === "unavailable") ||
-        // Out of room as of its last reading; a newer one shows it again.
-        readProviderUsageBlock(candidate, Date.parse(candidate.accountUsage?.checkedAt ?? "") || 0)
-          .state === "blocked"
+        // A newer reading shows it again.
+        wasOutWhenLastRead(candidate, usageLimitModel.model)
       ) {
         return [];
       }

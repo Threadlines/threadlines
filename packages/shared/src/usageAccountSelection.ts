@@ -474,8 +474,11 @@ function evaluateEligibility(
   return { ok: true, reset: activeResets.length > 0 ? Math.min(...activeResets) : Infinity };
 }
 
+type UsageReading = Pick<ServerProvider, "accountUsage" | "auth">;
+type ModelNames = Pick<ServerProviderModel, "name" | "slug">;
+
 /** A reading that says this model is out of room. An old one counts until its reset passes. */
-function usageSpent(provider: ServerProvider, model: ServerProviderModel, nowMs: number): boolean {
+function usageSpent(provider: UsageReading, model: ModelNames, nowMs: number): boolean {
   const usage = provider.accountUsage;
   return (
     usage !== undefined &&
@@ -503,11 +506,7 @@ function refusedUntilReset(usage: ServerProviderAccountUsage, nowMs: number): bo
 }
 
 /** `usageSpent` for leaving a login: a refusal lapses with age, or once a window beside it resets. */
-export function usageStillSpent(
-  provider: ServerProvider,
-  model: ServerProviderModel,
-  nowMs: number,
-): boolean {
+export function usageStillSpent(provider: UsageReading, model: ModelNames, nowMs: number): boolean {
   const usage = provider.accountUsage;
   if (!usage || readsAnotherLogin(provider)) return false;
   // A window carries its own reset, so an old reading of a full one still counts.
@@ -526,6 +525,18 @@ export function usageStillSpent(
     }),
   );
   return !resetSince && fresh(usage.checkedAt, nowMs) && usageSpent(provider, model, nowMs);
+}
+
+/**
+ * Whether an account was out for this model as of its last reading, on the plan's limit or the
+ * model's own. Judged at the time of that reading, so only a newer one clears it.
+ */
+export function wasOutWhenLastRead(provider: ServerProvider, modelSlug: string): boolean {
+  if (readsAnotherLogin(provider)) return false;
+  const usage = provider.accountUsage;
+  const readAtMs = Date.parse(usage?.checkedAt ?? "") || 0;
+  const name = listedModel(provider, modelSlug)?.name ?? modelSlug;
+  return [name, modelSlug].some((model) => isModelUsageNearLimit(usage, model, readAtMs, 100));
 }
 
 /** Claude Fast Mode spends additional usage credits instead of the plan's allowance. */

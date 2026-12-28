@@ -2,6 +2,7 @@ import type {
   ServerProvider,
   ServerProviderAccountUsage,
   ServerProviderAccountTokenUsage,
+  ServerProviderModel,
   ServerProviderRateLimitResetCredit,
   ServerProviderScopedUsageWindow,
   ServerProviderSpendControlLimit,
@@ -9,6 +10,7 @@ import type {
   ServerProviderUsageLimit,
   ServerProviderUsageWindow,
 } from "@threadlines/contracts";
+import { usageStillSpent } from "@threadlines/shared/usageAccountSelection";
 import { type UsageScope, usageScopeHoldsModel } from "@threadlines/shared/usageLimits";
 
 /**
@@ -43,6 +45,8 @@ export interface ProviderAccountUsageWindowPresentation {
   readonly paceDetail?: string;
   /** How long the window is, when the provider says. Orders the composer's usage rings. */
   readonly windowDurationMins?: number;
+  /** When the window resets (epoch ms), when the provider says. */
+  readonly resetsAtMs?: number;
   /**
    * Set on a window that caps one model, not the whole account (Claude's
    * per-model weekly limits): the name the provider gives it ("Fable"), its
@@ -62,6 +66,8 @@ export interface ProviderAccountUsageSpendControlPresentation {
   readonly reachedLimit: boolean;
   readonly warning: boolean;
   readonly unlimited?: boolean;
+  /** When the period resets (epoch ms), when the provider says. */
+  readonly resetsAtMs?: number;
 }
 
 export interface ProviderAccountUsageBalancePresentation {
@@ -227,6 +233,11 @@ export interface ProviderAccountUsagePresentation {
   readonly tokenUsage?: ProviderAccountTokenUsagePresentation;
   readonly windows: ReadonlyArray<ProviderAccountUsageWindowPresentation>;
   readonly reachedLimit: boolean;
+  /**
+   * The account is refused though its 5-hour, weekly and spending limits have room. They show as
+   * reached all the same, and no reset of theirs ends it.
+   */
+  readonly refusedWithRoom?: true;
 }
 
 type ProviderAccountUsagePresentationProvider = Pick<
@@ -775,7 +786,13 @@ function formatUsageWindowPresentation(
     warning: windowReachedLimit || usedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
     ...usagePaceFields(window, elapsedPercent),
     ...usageWindowDurationField(window),
+    ...resetField(window.resetsAt),
   };
+}
+
+function resetField(resetsAt: number | undefined): { readonly resetsAtMs?: number } {
+  const resetsAtMs = normalizeResetTimestampMs(resetsAt);
+  return resetsAtMs === null ? {} : { resetsAtMs };
 }
 
 function usageWindowDurationField(
@@ -823,6 +840,7 @@ function formatScopedUsageWindowPresentation(
     warning: reachedLimit || severityWarning || usedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
     ...usagePaceFields(window, elapsedPercent),
     ...usageWindowDurationField(window),
+    ...resetField(window.resetsAt),
     scope: {
       name: window.scopeLabel,
       ...(window.scopeModels ? { models: window.scopeModels } : {}),
@@ -866,6 +884,7 @@ function formatSpendControlPresentation(
       reachedLimit: spendControlReachedLimit,
       warning: spendControlReachedLimit,
       unlimited: true,
+      ...resetField(limit.resetsAt),
     };
   }
 
@@ -893,6 +912,7 @@ function formatSpendControlPresentation(
     remainingPercent,
     reachedLimit: spendControlReachedLimit,
     warning: spendControlReachedLimit || displayUsedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
+    ...resetField(limit.resetsAt),
   };
 }
 
@@ -1249,6 +1269,7 @@ export function deriveProviderAccountUsagePresentation(
       spendControlReachedLimit ||
       Boolean(spendControl?.reachedLimit) ||
       windows.some((window) => window.reachedLimit),
+    ...(useProviderLevelLimitFallback ? { refusedWithRoom: true as const } : {}),
   };
 }
 
@@ -1441,6 +1462,13 @@ export function providerUsageNearLimitColor(
   return usageMeterColor(hottestPercent, true);
 }
 
+/** A limit as a model's row shows it, with the whole reading for the hover. */
+export interface ModelUsageLimitLabel {
+  readonly text: string;
+  readonly tone: "normal" | "warning" | "reached";
+  readonly title: string;
+}
+
 /**
  * The limit a model has of its own, if the account reports one: a window
  * whose scope holds the model's name (`usageScopeHoldsModel`). The fullest
@@ -1459,6 +1487,66 @@ export function modelOwnUsageLimit(
   }, null);
 }
 
+/**
+ * What a model's row says about usage. While the account is out for this model, that comes first,
+ * whichever limit it is. Otherwise it is the model's own limit, when that has room.
+ */
+export function modelRowUsageLimit(
+  provider: Pick<ServerProvider, "accountUsage" | "auth">,
+  usage: ProviderAccountUsagePresentation | null | undefined,
+  model: Pick<ServerProviderModel, "name" | "slug" | "subProvider">,
+  nowMs: number = Date.now(),
+): ModelUsageLimitLabel | null {
+  const own = modelOwnUsageLimit(usage, model.name);
+  const ownLabel = own ? modelUsageLimitLabel(own) : null;
+  // One account's plan needn't cover the models an agent lists from other providers.
+  if (!usage || model.subProvider !== undefined) return ownLabel;
+  // A full limit that doesn't stop the model has reset since, or is another account's.
+  const room = own?.reachedLimit ? null : ownLabel;
+  // Claude's extra usage carries chats on past the plan's limits until it is spent too.
+  const isPaidFor =
+    provider.accountUsage?.source === "claude-oauth-usage" &&
+    usage.extraUsage !== undefined &&
+    !usage.extraUsage.reachedLimit;
+  if (isPaidFor || !usageStillSpent(provider, model, nowMs)) return room;
+
+  const { applicableWindows } = composerUsageRings(usage, [model.name, model.slug]);
+  // Of an account refused with room, only a scoped window tells whether it is spent itself.
+  const limits = usage.refusedWithRoom
+    ? applicableWindows.filter((window) => window.scope !== undefined)
+    : [...(usage.spendControl ? [usage.spendControl] : []), ...applicableWindows];
+  const spent = limits.filter(
+    (limit) => limit.reachedLimit && (limit.resetsAtMs ?? Infinity) > nowMs,
+  );
+  if (spent.length === 0) {
+    // A refusal can name no limit, or a budget whose reset has passed. Otherwise only a separate
+    // pool is spent.
+    const isRefused =
+      usage.refusedWithRoom === true ||
+      usage.spendControl?.reachedLimit === true ||
+      provider.accountUsage?.ordinaryUsageAllowed === false;
+    return isRefused ? limitReachedLabel(null) : room;
+  }
+  // The model runs again once the last of them resets, so one with no known reset leaves it open.
+  const resetsAtMs = Math.max(...spent.map((limit) => limit.resetsAtMs ?? Infinity));
+  const reset = Number.isFinite(resetsAtMs) ? formatResetDetail(resetsAtMs, nowMs) : null;
+  return limitReachedLabel(
+    reset,
+    spent.map((limit) => `${limit.label} · ${limit.detail}`),
+  );
+}
+
+function limitReachedLabel(
+  reset: string | null,
+  limits: ReadonlyArray<string> = [],
+): ModelUsageLimitLabel {
+  return {
+    text: reset ? `Limit · ${reset}` : "Limit reached",
+    tone: "reached",
+    title: limits.join("\n") || "Limit reached",
+  };
+}
+
 /** "Weekly" → "week", for "64% of week". Periods with no such word stay as they are. */
 const PERIOD_NOUNS: Readonly<Record<string, string>> = {
   Weekly: "week",
@@ -1471,23 +1559,16 @@ const PERIOD_NOUNS: Readonly<Record<string, string>> = {
  * grey until the warning threshold, then amber; "Limit · resets in 3d 16h",
  * in red, once it is reached. The hover has the whole reading.
  */
-export function modelUsageLimitLabel(window: ProviderAccountUsageWindowPresentation): {
-  readonly text: string;
-  readonly tone: "normal" | "warning" | "reached";
-  readonly title: string;
-} {
+export function modelUsageLimitLabel(
+  window: ProviderAccountUsageWindowPresentation,
+): ModelUsageLimitLabel {
+  const title = `${window.label} · ${window.detail}`;
+  if (window.reachedLimit) return limitReachedLabel(window.scope?.resetDetail ?? null, [title]);
   const percent = Math.round(window.usedPercent);
   const period = window.scope?.period ?? null;
-  const reset = window.scope?.resetDetail ?? null;
   return {
-    text: window.reachedLimit
-      ? reset
-        ? `Limit · ${reset}`
-        : "Limit reached"
-      : period
-        ? `${percent}% of ${PERIOD_NOUNS[period] ?? period}`
-        : `${percent}% used`,
-    tone: window.reachedLimit ? "reached" : window.warning ? "warning" : "normal",
-    title: `${window.label} · ${window.detail}`,
+    text: period ? `${percent}% of ${PERIOD_NOUNS[period] ?? period}` : `${percent}% used`,
+    tone: window.warning ? "warning" : "normal",
+    title,
   };
 }
