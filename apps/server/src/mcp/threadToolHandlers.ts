@@ -10,9 +10,10 @@
  * `thread.child.start` and `thread.child.send`, where the decider applies
  * the rules (the caller's turn, depth, Stop, the per-message limits). The
  * same rules are read here first (@threadlines/shared/childThreads) so a
- * refused call gets a precise outcome. Nothing here waits for a child:
+ * refused call gets a precise outcome. Nothing here waits for a child's work:
  * `thread_start` returns once its requests are recorded, and the reactor
- * sets the children up (ThreadBootstrap.startChild).
+ * sets the children up (ThreadBootstrap.startChild). A `thread_send` with
+ * `steer` waits a few seconds to hear whether the running turn took it.
  *
  * A provider may retry a call. Each one is keyed on the caller's thread and
  * turn, the tool and its normalized input; every id it uses derives from
@@ -149,6 +150,9 @@ export const THREAD_LIST_PROJECT_LIMIT = 30;
 /** `thread_wrap` wraps up at most this many threads per call. */
 const THREAD_WRAP_PER_CALL = 20;
 const GIT_TIMEOUT_MS = 15_000;
+/** How long a send with `steer` waits to say whether the running turn took the message. */
+const STEER_WAIT_MS = 5_000;
+const STEER_POLL_MS = 100;
 
 export interface ThreadToolDeps {
   readonly engine: Pick<OrchestrationEngineShape, "dispatch">;
@@ -1844,11 +1848,39 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       return { child };
     });
 
+  /**
+   * What became of a message sent to go into a child's running turn: the turn
+   * took it, it started a turn of its own (the running one had just ended), a
+   * Stop took it back, or it still waits in the queue.
+   */
+  const steerOutcome = (childThreadId: ThreadId, messageId: MessageId, waitMs: number) =>
+    Effect.gen(function* () {
+      for (let waitedMs = 0; ; waitedMs += STEER_POLL_MS) {
+        const shell = yield* deps.readThreadShell(childThreadId);
+        if (
+          shell !== undefined &&
+          !(shell.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId)
+        ) {
+          const child = yield* deps.readThread(childThreadId);
+          const message = child?.messages.find((entry) => entry.id === messageId);
+          if (message !== undefined) {
+            if (message.turnId !== null) return "steered" as const;
+            return message.requestOutcome === "cancelled"
+              ? ("refused" as const)
+              : ("sent" as const);
+          }
+        }
+        if (waitedMs >= waitMs) return "queued" as const;
+        yield* Effect.sleep(STEER_POLL_MS);
+      }
+    });
+
   const threadSend = (
     scope: McpInvocationScope,
     input: {
       readonly threadId: string;
       readonly message: string;
+      readonly steer?: boolean | undefined;
       readonly checkout?: string | undefined;
     },
   ): Effect.Effect<ThreadSendResult> =>
@@ -1869,7 +1901,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             threadId: input.threadId.trim(),
           } satisfies ThreadSendResult;
         }
-        return yield* remoteSend(scope, thread, remoteChild, input.message);
+        return yield* remoteSend(scope, thread, remoteChild, input.message, input.steer === true);
       }
       if (pendingChildRequest(thread, ThreadId.make(input.threadId.trim())) !== undefined) {
         return {
@@ -1969,8 +2001,14 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       const childMessageId = MessageId.make(derivedUuid(key, "message"));
       const sentDetail = {
         sent: "Sent. Its reply comes back to you as a message when it finishes; end your turn if you have nothing else to do.",
+        steered:
+          "It has your message in its running turn. The reply that ends that turn comes back to you as a message and covers this one too; end your turn if you have nothing else to do.",
+        refused:
+          "It was stopped before it took your message, so nothing runs for it and no reply comes back.",
         queued:
-          "It's busy, so it takes your message after its current turn. Its reply comes back to you as a message; end your turn if you have nothing else to do.",
+          input.steer === true
+            ? "It couldn't take your message into its running turn, so it takes it after that turn. Its reply comes back to you as a message; end your turn if you have nothing else to do."
+            : "It's busy, so it takes your message after its current turn. Its reply comes back to you as a message; end your turn if you have nothing else to do.",
       } as const;
 
       return yield* deps.requests.join(key, () =>
@@ -1987,7 +2025,33 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             (request) => request.requestId === requestId,
           );
           if (earlier !== undefined || child?.messages.some((m) => m.id === childMessageId)) {
-            const outcome = earlier?.status === "queued" ? "queued" : "sent";
+            // Sent again to go in now after all: the waiting one does.
+            let refusedNow: ReturnType<typeof dispatchOutcome> | undefined;
+            if (
+              input.steer === true &&
+              earlier?.status === "queued" &&
+              child?.session?.status === "running"
+            ) {
+              // A fresh command each time, so a refusal (the thread waited for an
+              // approval, say) doesn't stand in the way of the next try.
+              refusedNow = yield* dispatch({
+                type: "thread.follow-up.send-now",
+                commandId: childRequestCommandId(requestId, `steer:${crypto.randomUUID()}`),
+                threadId: childThreadId,
+                messageId: childMessageId,
+                createdAt: yield* nowIso,
+              });
+            }
+            const outcome =
+              input.steer === true
+                ? yield* steerOutcome(
+                    childThreadId,
+                    childMessageId,
+                    refusedNow === undefined ? STEER_WAIT_MS : 0,
+                  )
+                : earlier?.status === "queued"
+                  ? "queued"
+                  : "sent";
             return {
               outcome,
               detail: sentDetail[outcome],
@@ -2029,10 +2093,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
               checkout = resolved.checkout;
             }
           }
-          const outcome =
-            child !== undefined && childIsBusy(child, caller)
-              ? ("queued" as const)
-              : ("sent" as const);
+          const busy = child !== undefined && childIsBusy(child, caller);
           const rejected = yield* dispatch({
             type: "thread.child.send",
             commandId: childRequestCommandId(requestId, "send"),
@@ -2044,11 +2105,17 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             childMessageId,
             text,
             ...(checkout !== undefined ? { checkout } : {}),
+            ...(input.steer === true ? { steer: true as const } : {}),
             createdAt: yield* nowIso,
           });
           if (rejected !== undefined) {
             return rejected satisfies ThreadSendResult;
           }
+          const outcome = !busy
+            ? ("sent" as const)
+            : input.steer === true
+              ? yield* steerOutcome(childThreadId, childMessageId, STEER_WAIT_MS)
+              : ("queued" as const);
           return {
             outcome,
             detail:
@@ -2357,6 +2424,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     thread: OrchestrationThread,
     child: RemoteChild,
     message: string,
+    steer: boolean,
   ): Effect.Effect<ThreadSendResult> =>
     Effect.gen(function* () {
       if (isAttachedChild(thread)) {
@@ -2406,7 +2474,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       const outcome = busy ? ("queued" as const) : ("sent" as const);
       const detail = {
         sent: `Sent to ${computer.label}. Its reply comes back to you as a message when it finishes; end your turn if you have nothing else to do.`,
-        queued: `Sent to ${computer.label}; it's busy, so it takes your message after its current turn. Its reply comes back to you as a message; end your turn if you have nothing else to do.`,
+        queued: `Sent to ${computer.label}; it's busy, so it takes your message after its current turn${steer ? " (a thread on another computer can't be steered)" : ""}. Its reply comes back to you as a message; end your turn if you have nothing else to do.`,
       } as const;
       return yield* deps.requests.join(key, () =>
         Effect.gen(function* () {

@@ -36,7 +36,10 @@ import {
 } from "@threadlines/shared/git";
 import { isEmptiedMessage } from "@threadlines/shared/removedPictures";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
-import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
+import {
+  isSteerableThreadMessage,
+  isUserQueuedFollowUp,
+} from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
@@ -2755,6 +2758,8 @@ export function resolveQueuedFollowUpSendNowMode(input: {
     | "participantId"
   >;
   readonly supported: boolean;
+  /** The server also takes a message another thread's agent queued. */
+  readonly threadMessagesSupported: boolean;
   readonly blocked: boolean;
   readonly sessionStatus: ThreadSession["orchestrationStatus"] | null | undefined;
   readonly activeTurnId: TurnId | null | undefined;
@@ -2765,7 +2770,10 @@ export function resolveQueuedFollowUpSendNowMode(input: {
   readonly sideAnswerBlocksFollowUpAgent: boolean;
 }): QueuedFollowUpSendNowMode | null {
   if (!input.supported || input.blocked) return null;
-  if (!isUserQueuedFollowUp(input.followUp)) {
+  if (
+    !isUserQueuedFollowUp(input.followUp) &&
+    !(input.threadMessagesSupported && isSteerableThreadMessage(input.followUp))
+  ) {
     return null;
   }
   const followUpAgentId = input.followUp.participantId ?? null;

@@ -908,10 +908,9 @@ type SteeringMessageHandoff = {
   readonly id: MessageId;
   readonly threadKey: string;
   readonly text: string;
-  readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
   /** See ChatMessage.pastedRanges. */
   readonly pastedRanges?: ChatMessage["pastedRanges"];
-  readonly includesDrawingImages?: boolean | undefined;
   readonly createdAt: string;
   readonly status: "queued" | "read";
   readonly fromQueue?: boolean | undefined;
@@ -7145,6 +7144,7 @@ export default function ChatView(props: ChatViewProps) {
             name: attachment.name,
             mimeType: attachment.mimeType,
             sizeBytes: attachment.sizeBytes,
+            localFile: attachment.file.slice(0, attachment.file.size, attachment.mimeType),
           };
     const optimisticAttachments = composerAttachmentsSnapshot.map(toOptimisticAttachment);
     const draftIdForSend = draftId;
@@ -7181,7 +7181,14 @@ export default function ChatView(props: ChatViewProps) {
               id: message.id,
               threadKey: steeringThreadKey,
               text: message.text,
-              attachments: message.attachments ?? [],
+              attachments: [
+                ...(message.attachments ?? []),
+                ...drawingAttachments.map(({ dataUrl, ...drawing }, index) => ({
+                  ...drawing,
+                  id: `${message.id}:drawing:${index}`,
+                  previewUrl: dataUrl,
+                })),
+              ],
               ...pastedFields,
               createdAt: message.createdAt,
               status: "queued",
@@ -7868,6 +7875,10 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     "sendQueuedFollowUpNow",
   );
+  const canSendQueuedThreadMessageNow = useConnectedComputerCapability(
+    environmentId,
+    "sendQueuedThreadMessageNow",
+  );
   const hasBlockingPendingUserInput = pendingUserInputs.some(isBlockingUserInput);
   const queuedSendNowBlocked =
     !activeThread ||
@@ -7886,6 +7897,7 @@ export default function ChatView(props: ChatViewProps) {
       resolveQueuedFollowUpSendNowMode({
         followUp,
         supported: canSendQueuedFollowUpNow,
+        threadMessagesSupported: canSendQueuedThreadMessageNow,
         blocked: queuedSendNowBlocked,
         sessionStatus: activeThread?.session?.orchestrationStatus,
         activeTurnId: activeThread?.session?.activeTurnId,
@@ -7900,6 +7912,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeThread,
       canSendQueuedFollowUpNow,
+      canSendQueuedThreadMessageNow,
       isWorking,
       queuedSendNowBlocked,
       waitingOnBackgroundTasks,
@@ -7931,7 +7944,8 @@ export default function ChatView(props: ChatViewProps) {
     if (activeThreadKeyRef.current === threadKeyAtStart) {
       void requestTimelineStickToBottom(false);
     }
-    if (mode === "steer") {
+    // Another thread's message stays on its own line until the turn has it.
+    if (mode === "steer" && !isAgentOrigin(followUp)) {
       setSteeringMessagesById((existing) => ({
         ...existing,
         [followUp.messageId]: {
@@ -7939,7 +7953,6 @@ export default function ChatView(props: ChatViewProps) {
           threadKey: threadKeyAtStart,
           text: followUp.text,
           attachments: followUp.attachments,
-          includesDrawingImages: true,
           createdAt,
           status: "queued",
           fromQueue: true,
@@ -11417,6 +11430,16 @@ export default function ChatView(props: ChatViewProps) {
       void returnQueuedFollowUpsToComposer([followUp]),
     onRemoveQueuedFollowUp: removeQueuedFollowUp,
   });
+  const composerFollowUpQueueChat = useMemo(
+    () => ({
+      environmentId,
+      threadRef: activeThreadRef,
+      cwd: gitCwd ?? undefined,
+      skills: activeProviderStatus?.skills ?? EMPTY_PROVIDER_SKILLS,
+      onPreviewFile,
+    }),
+    [activeProviderStatus?.skills, activeThreadRef, environmentId, gitCwd, onPreviewFile],
+  );
   const composerFollowUpQueue = useMemo(
     () => (
       <ComposerFollowUpQueue
@@ -11426,7 +11449,7 @@ export default function ChatView(props: ChatViewProps) {
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
-        environmentId={environmentId}
+        chat={composerFollowUpQueueChat}
         sendNowMode={getQueuedFollowUpSendNowMode}
         sendingMessageIds={sendingQueuedFollowUpIds}
         onSendNow={composerHandlers.onSendQueuedFollowUpNow}
@@ -11435,8 +11458,8 @@ export default function ChatView(props: ChatViewProps) {
       />
     ),
     [
+      composerFollowUpQueueChat,
       composerHandlers,
-      environmentId,
       getQueuedFollowUpSendNowMode,
       isWorking,
       visibleQueuedFollowUps,

@@ -192,6 +192,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       roomReviews: true,
       roomQueueOnRemoval: true,
       sendQueuedFollowUpNow: true,
+      sendQueuedThreadMessageNow: true,
       threadPlacement: true,
       messagePictureRemoval: true,
       retryAccount: true,

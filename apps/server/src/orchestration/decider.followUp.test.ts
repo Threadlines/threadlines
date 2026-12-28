@@ -501,7 +501,7 @@ describe("decider follow-up flows", () => {
           }),
           MessageId.make("msg-outside"),
         ),
-      ).rejects.toThrow(/Only your own queued messages/);
+      ).rejects.toThrow(/waits for a turn of its own/);
 
       await expect(
         runSendNow(
@@ -516,7 +516,7 @@ describe("decider follow-up flows", () => {
           }),
           MessageId.make("msg-scheduled"),
         ),
-      ).rejects.toThrow(/Only your own queued messages/);
+      ).rejects.toThrow(/waits for a turn of its own/);
 
       await expect(
         runSendNow(
@@ -527,7 +527,7 @@ describe("decider follow-up flows", () => {
           }),
           MessageId.make("msg-after-move"),
         ),
-      ).rejects.toThrow(/Only your own queued messages/);
+      ).rejects.toThrow(/waits for a turn of its own/);
 
       for (const systemMessageId of [
         commandOutputMessageId("run-1"),
@@ -541,7 +541,7 @@ describe("decider follow-up flows", () => {
             }),
             systemMessageId,
           ),
-        ).rejects.toThrow(/Only your own queued messages/);
+        ).rejects.toThrow(/waits for a turn of its own/);
       }
 
       await expect(

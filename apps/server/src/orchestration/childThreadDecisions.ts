@@ -249,7 +249,8 @@ const isPresent = (thread: OrchestrationThread, agent: { readonly participantId:
 const requestsFor = (parent: OrchestrationThread, childThreadId: ThreadId) =>
   parent.childRequests.open.filter((request) => request.childThreadId === childThreadId);
 
-const settledEvent = (
+/** A request leaves its parent's open ones, with no word of its own to the agent that asked. */
+export const settledEvent = (
   baseFor: ChildEventBase,
   parent: OrchestrationThread,
   request: OrchestrationChildRequest,
@@ -758,6 +759,14 @@ export function decideChildSend(
           attachments: [],
           fromThread,
           ...accessFields,
+          ...(command.steer === true
+            ? {
+                steer: true as const,
+                ...(child.session?.status === "running" && child.session.activeTurnId !== null
+                  ? { steerTurnId: child.session.activeTurnId }
+                  : {}),
+              }
+            : {}),
           runtimeMode: child.runtimeMode,
           interactionMode: child.interactionMode,
           createdAt: command.createdAt,

@@ -130,6 +130,8 @@ export const ThreadSendResult = Schema.Struct({
   /** A lead's one-way pass may require a decision before it enters the target's queue. */
   outcome: Schema.Literals([
     "sent",
+    /** In the thread's running turn, with `steer`. */
+    "steered",
     "queued",
     "asked_user",
     "denied",
@@ -357,10 +359,16 @@ export const ThreadSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_send", {
       description:
-        "Message a reporting thread you started (wakes if idle, queues if busy; replies wake you). `checkout` moves an idle child before reading. To contact an independent project thread, use thread_peer_send. End your turn when done.",
+        "Message a reporting thread you started (wakes if idle; if busy, queues until its turn ends unless you `steer`; replies wake you). `checkout` moves an idle child before reading. To contact an independent project thread, use thread_peer_send. End your turn when done.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
         message: Schema.String.annotate({ description: "Message to send." }),
+        steer: Schema.optionalKey(
+          Schema.Boolean.annotate({
+            description:
+              "True puts it into the running turn now: use it to correct or stop work in progress. Leave it out for the next task.",
+          }),
+        ),
         checkout: Schema.optionalKey(
           checkoutParameter("Move the idle thread into another checkout first:"),
         ),

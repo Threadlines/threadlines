@@ -92,6 +92,20 @@ export function LazyThreadActivityPanel(
   );
 }
 
+const queuedMessageDetail = lazyWithPreload(() =>
+  import("./QueuedMessageDetail").then((module) => module.QueuedMessageDetail),
+);
+
+export function LazyQueuedMessageDetail(
+  props: ComponentProps<typeof queuedMessageDetail.Component>,
+) {
+  return (
+    <Suspense fallback={<PartLoading className="h-20 w-56" />}>
+      <queuedMessageDetail.Component {...props} />
+    </Suspense>
+  );
+}
+
 // Dialogs --------------------------------------------------------------------
 
 const addSecondAgentDialog = lazyWithPreload(() =>
@@ -290,6 +304,7 @@ export async function preloadChatParts(): Promise<void> {
     computerApprovalCard,
     threadActionRequestCard,
     settingsChangePanel,
+    queuedMessageDetail,
     agentPageRow,
     mcpAppCard,
     codexInlineVisualization,

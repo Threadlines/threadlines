@@ -24,7 +24,7 @@ interface StoredPicture {
  */
 export function useStoredPicture(input: {
   readonly environmentId: EnvironmentId;
-  readonly picture: StoredPictureRef | undefined;
+  readonly picture: Pick<StoredPictureRef, "id"> | undefined;
 }): StoredPicture {
   const { environmentId } = input;
   const id = input.picture?.id;
@@ -54,7 +54,7 @@ export function useStoredPicture(input: {
 export async function loadStoredPicture(input: {
   readonly queryClient: QueryClient;
   readonly environmentId: EnvironmentId;
-  readonly picture: StoredPictureRef;
+  readonly picture: Pick<StoredPictureRef, "id">;
 }): Promise<string | null> {
   const attachment = { environmentId: input.environmentId, attachmentId: input.picture.id };
   if (environmentRequiresRpcAssetTransport(input.environmentId)) {

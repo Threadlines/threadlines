@@ -1,4 +1,5 @@
 import {
+  ChildRequestId,
   ApprovalRequestId,
   EventId,
   ORCHESTRATION_WS_METHODS,
@@ -24,6 +25,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
 
 import {
@@ -2977,6 +2979,224 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       // Optimistically transitions the row into Steering while leaving the rest queued.
       await expect.element(page.getByText("Steering", { exact: true })).toBeVisible();
       await expect.element(page.getByText("review the migration later")).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("steers a message another thread's agent queued, which can't be edited or removed", async () => {
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-parent-steer" as MessageId,
+      targetText: "parent steer target",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("turn-running"),
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (next) =>
+        withPrimaryCapabilities(next, {
+          sendQueuedFollowUpNow: true,
+          sendQueuedThreadMessageNow: true,
+        }),
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  {
+                    messageId: "msg-queued-parent" as MessageId,
+                    text: "stop, use the merged PRs only",
+                    attachments: [],
+                    fromThread: {
+                      threadId: ThreadId.make("thread-parent"),
+                      requestId: ChildRequestId.make("request-parent"),
+                      kind: "request" as const,
+                    },
+                    runtimeMode: "full-access" as const,
+                    interactionMode: "default" as const,
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      await expect
+        .element(page.getByText("stop, use the merged PRs only"), { timeout: 5_000 })
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Remove queued message" }).elements()).toEqual([]);
+      expect(page.getByRole("button", { name: "Edit queued message" }).elements()).toEqual([]);
+      await page.getByRole("button", { name: "Steer now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, messageId: "msg-queued-parent" });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens all of a queued message, yours or an agent's, over the chat on a phone", async () => {
+    const longText = appendTerminalContextBlockToPrompt(
+      [
+        "First, rebase onto main",
+        ...Array.from({ length: 60 }, (_, index) => `Step ${index + 1} of the plan`),
+        "Last, open the pull request",
+      ].join("\n"),
+      [
+        {
+          terminalId: "terminal-1",
+          terminalLabel: "Terminal 1",
+          lineStart: 1,
+          lineEnd: 1,
+          text: "error: merge conflict",
+        },
+      ],
+    );
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-queue-detail" as MessageId,
+      targetText: "queue detail target",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("turn-running"),
+    });
+    const queuedFields = {
+      attachments: [],
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      createdAt: NOW_ISO,
+    };
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  { ...queuedFields, messageId: "msg-queued-own" as MessageId, text: longText },
+                  {
+                    ...queuedFields,
+                    messageId: "msg-queued-agent" as MessageId,
+                    text: "Use the merged PRs only.\n\n- **Skip** the drafts",
+                    fromThread: {
+                      threadId: ThreadId.make("thread-parent"),
+                      requestId: ChildRequestId.make("request-parent"),
+                      kind: "request" as const,
+                    },
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      const queue = await waitForElement(
+        () => document.querySelector<HTMLElement>("[data-chat-follow-up-queue]"),
+        "queue",
+      );
+      const queueTop = queue.getBoundingClientRect().top;
+      await page.getByRole("button", { name: "First, rebase onto main" }).click({ timeout: 5_000 });
+      const own = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-queued-message-detail="msg-queued-own"]'),
+        "the whole message",
+      );
+      expect(own.textContent).toContain("Last, open the pull request");
+      // Its chip opens on hover only, so the panel writes the snippet out.
+      expect(own.querySelector("pre")?.textContent).toContain("error: merge conflict");
+      // Too long for the screen: it scrolls in its panel, and nothing under it moves.
+      expect(own.scrollHeight).toBeGreaterThan(own.clientHeight);
+      await vi.waitFor(() => {
+        const panel = own.closest('[data-slot="popover-popup"]')!.getBoundingClientRect();
+        expect(panel.top).toBeGreaterThanOrEqual(0);
+        expect(panel.right).toBeLessThanOrEqual(window.innerWidth);
+        expect(panel.bottom).toBeLessThanOrEqual(queue.getBoundingClientRect().bottom);
+      });
+      expect(queue.getBoundingClientRect().top).toBe(queueTop);
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(own.isConnected).toBe(false));
+
+      await page
+        .getByRole("button", { name: "Use the merged PRs only." })
+        .click({ timeout: 5_000 });
+      const fromAgent = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-queued-message-detail="msg-queued-agent"]'),
+        "the agent's whole message",
+      );
+      // An agent's words read as they do in the chat, as markdown.
+      await vi.waitFor(() =>
+        expect(fromAgent.querySelector("li strong")?.textContent).toBe("Skip"),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens a steer's drawing and file before the server has them", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-steer-detail" as MessageId,
+        targetText: "steer detail target",
+        sessionStatus: "running",
+        sessionActiveTurnId: TurnId.make("turn-running"),
+      }),
+      // Still on its way: the server never answers this send.
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+        body.type === "thread.follow-up.submit"
+          ? Effect.never
+          : undefined,
+    });
+    try {
+      const file = new File(["buy milk"], "notes.txt", { type: "text/plain" });
+      const drawing = document.createElement("canvas").toDataURL("image/png");
+      const drafts = useComposerDraftStore.getState();
+      drafts.setPrompt(THREAD_REF, "look at this");
+      drafts.addAttachments(THREAD_REF, [
+        {
+          type: "file",
+          kind: "text",
+          id: "draft-notes",
+          name: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          file,
+        },
+      ]);
+      drafts.setDrawingContexts(THREAD_REF, [
+        {
+          id: "drawing-steer",
+          threadId: THREAD_ID,
+          createdAt: NOW_ISO,
+          note: null,
+          imageDataUrl: drawing,
+          url: "https://example.com/",
+          elements: [],
+        },
+      ]);
+      await waitForComposerText("look at this");
+      await page.getByLabelText("Steer active turn").click({ timeout: 5_000 });
+
+      await page.getByRole("button", { name: "Steering look at this" }).click({ timeout: 5_000 });
+      const picture = await waitForElement(
+        () => document.querySelector<HTMLImageElement>("[data-queued-message-detail] img"),
+        "the steer's drawing",
+      );
+      expect(picture.src).toBe(drawing);
+      await page.getByRole("button", { name: "Preview notes.txt" }).click({ timeout: 5_000 });
+      await expect.element(page.getByText("buy milk")).toBeVisible();
     } finally {
       await mounted.cleanup();
     }

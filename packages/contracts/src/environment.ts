@@ -496,6 +496,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sendQueuedFollowUpNow: Schema.optionalKey(Schema.Boolean),
   /**
+   * `thread.follow-up.send-now` also takes a message another thread's agent
+   * queued. Older servers omit it; clients show the control only on the
+   * user's own messages there.
+   */
+  sendQueuedThreadMessageNow: Schema.optionalKey(Schema.Boolean),
+  /**
    * The user can put a thread under another one and order the threads under it
    * (`thread.place`, `thread.child-order.set`). Older servers omit it and
    * would refuse both, so clients don't offer either for them.

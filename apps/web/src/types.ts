@@ -105,6 +105,8 @@ export interface ChatFileAttachment {
   name: string;
   mimeType: string;
   sizeBytes: number;
+  /** Its bytes, while the message is on its way and the server has no copy yet. */
+  localFile?: Blob;
 }
 
 export type ChatAttachment = ChatImageAttachment | ChatFileAttachment;
