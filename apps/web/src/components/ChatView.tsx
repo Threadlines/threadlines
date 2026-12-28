@@ -603,6 +603,7 @@ import {
   goalSavesModelPick,
   followAutomaticSwitches,
   type FollowedSwitches,
+  type PendingRetry,
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
@@ -1724,6 +1725,8 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey !== null && revertingCheckpointThreadKeys.has(activeThreadKey);
   // Lets async work started on one thread tell whether the user is still on it.
   const activeThreadKeyRef = useRef(activeThreadKey);
+  // A different visit may have missed the end of this Retry.
+  const pendingRetryRef = useRef<PendingRetry | undefined>(undefined);
   // Increments on every thread or draft switch so async callbacks started on an
   // earlier visit to thread A still bail out if the user switches A -> B -> A.
   const threadVisitStateRef = useRef<{ key: string; seq: number }>({
@@ -1733,6 +1736,7 @@ export default function ChatView(props: ChatViewProps) {
   useLayoutEffect(() => {
     const nextKey = `${activeThreadKey ?? ""}\0${activeComposerDraftTargetKey}`;
     if (threadVisitStateRef.current.key !== nextKey) {
+      pendingRetryRef.current = undefined;
       threadVisitStateRef.current = {
         key: nextKey,
         seq: threadVisitStateRef.current.seq + 1,
@@ -8721,6 +8725,7 @@ export default function ChatView(props: ChatViewProps) {
     // Retry follows the message box, as a send does. Undefined until it is up.
     const shown = composerRef.current?.getSendContext().selectedModelSelection;
     const sent = lastAttemptModel(activeThread, failedTurnMessageId);
+    let pending: PendingRetry | undefined;
     setTurnRetryDispatchingThreadId(threadId);
     try {
       // The failed message can't go again as it was to another agent, or to another
@@ -8781,6 +8786,23 @@ export default function ChatView(props: ChatViewProps) {
           "Update Threadlines on the computer running this chat to retry on another model.",
         );
       }
+      // Record the local pick before dispatch. The account update can arrive before the reply.
+      const draft = composerActiveModelSelection ?? shown;
+      if (
+        canPickRetryAccount &&
+        failedTurnMessageId &&
+        draft?.instanceId === activeThread.modelSelection.instanceId &&
+        activeThread.messages.find((message) => message.id === failedTurnMessageId)?.agentModels
+          ?.primary?.automaticSwitchFrom
+      ) {
+        pending = {
+          messageId: failedTurnMessageId,
+          draft,
+          implicit: composerActiveModelSelection === null,
+          progress: { turnId: activeThread.latestTurn?.turnId, session: activeThread.session },
+        };
+      }
+      pendingRetryRef.current = pending;
       await api.orchestration.dispatchCommand({
         type: "thread.turn.retry",
         commandId: newCommandId(),
@@ -8792,6 +8814,10 @@ export default function ChatView(props: ChatViewProps) {
         retryPicks.delete(activeThreadKey);
       }
     } catch (error) {
+      // Leave any newer switch alone if this command failed.
+      if (pendingRetryRef.current === pending) {
+        pendingRetryRef.current = undefined;
+      }
       toastManager.add(
         failureNotice({
           title: "Couldn't retry",
@@ -9163,11 +9189,19 @@ export default function ChatView(props: ChatViewProps) {
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
     const before = syncedAutoSwitchByThread.get(threadKey);
+    const retry = pendingRetryRef.current;
     const followed = followAutomaticSwitches(
       activeThread,
       composerDraftActiveModelSelection(draft),
       before,
+      retry,
+      cancelsSwitch,
     );
+    if (retry && followed?.progress) {
+      retry.progress = followed.progress;
+    } else {
+      pendingRetryRef.current = undefined;
+    }
     if (!followed) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
       const oldestKey = syncedAutoSwitchByThread.keys().next().value;
@@ -9189,7 +9223,13 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     setComposerDraftModelSelection(threadRef, followed.moved);
-  }, [activeThread, setComposerDraftModelSelection]);
+    if (retry && followed.progress) {
+      // The store can retain options saved on the new account.
+      const saved = useComposerDraftStore.getState().getComposerDraft(threadRef);
+      retry.draft = composerDraftActiveModelSelection(saved) ?? followed.moved;
+      retry.implicit = false;
+    }
+  }, [activeThread, cancelsSwitch, setComposerDraftModelSelection]);
   const usageLimitAccountSwitch = useMemo<UsageLimitAccountSwitch | null>(
     () =>
       usageLimitAccounts.length === 0

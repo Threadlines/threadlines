@@ -27,6 +27,7 @@ import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
+import { selectThreadByRef, useStore } from "../store";
 
 import {
   THREAD_ID,
@@ -1885,6 +1886,480 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await mounted.cleanup();
     }
   });
+
+  const current = gpt5On("codex");
+  /** A first Retry already moved the same message off the original switch account. */
+  function mountRetriedSwitch(
+    threadId: ThreadId,
+    { saved = true, firstSwitch = alternate, stoppedTurn = false } = {},
+  ) {
+    const ref = threadRefFor(threadId);
+    const history = attempts(firstSwitch, current);
+    if (saved) useComposerDraftStore.getState().setModelSelection(ref, current);
+    return mountFailedTurnWithTwoAccounts({
+      ...history,
+      id: threadId,
+      latestTurn: stoppedTurn ? turnOf(threadId, "interrupted").latestTurn : null,
+      messages: [
+        {
+          ...createUserMessage({ id: MessageId.make("switched"), text: "Check", offsetSeconds: 0 }),
+          agentModels: {
+            primary: {
+              modelSelection: firstSwitch,
+              nameIndex: 1,
+              automaticSwitchFrom: ProviderInstanceId.make("third"),
+            },
+          },
+        },
+      ],
+    });
+  }
+
+  async function retryCurrentAccount(name = "Retry last message") {
+    await page.getByRole("button", { name }).click();
+    await vi.waitFor(() =>
+      expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+        retryModel: current,
+      }),
+    );
+  }
+
+  it("uses the new account on the next Retry even without a saved pick or a new session", async () => {
+    const threadId = ThreadId.make("retry-default");
+    const mounted = await mountRetriedSwitch(threadId, { saved: false });
+    try {
+      await retryCurrentAccount();
+      await reportRetryTargets(threadId, [alternate]);
+      emitSession(2, {
+        ...turnOf(threadId, "interrupted").session,
+        providerInstanceId: current.instanceId,
+        status: "error",
+        lastError: "Could not start",
+        lastErrorAt: isoAt(2),
+      });
+      await vi.waitFor(() =>
+        expect(
+          selectThreadByRef(useStore.getState(), threadRefFor(threadId))?.session?.lastError,
+        ).toBe("Could not start"),
+      );
+      await page.getByRole("button", { name: "Retry last message" }).click();
+      await vi.waitFor(() =>
+        expect(
+          wsRequests.filter((request) => request.type === "thread.turn.retry")[1],
+        ).toMatchObject({
+          retryModel: alternate,
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { when: "during", expected: current },
+    { when: "after", expected: alternate },
+  ])(
+    "handles a return to the previous account $when the same Retry",
+    async ({ when, expected }) => {
+      const threadId = ThreadId.make(`retry-return-${when}`);
+      const ref = threadRefFor(threadId);
+      const mounted = await mountRetriedSwitch(threadId, { firstSwitch: gpt5On("earlier") });
+      try {
+        await retryCurrentAccount();
+        await reportRetryTargets(threadId, [alternate]);
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          alternate.instanceId,
+        );
+        if (when === "after") {
+          emitSession(2, {
+            ...turnOf(threadId, "interrupted").session,
+            providerInstanceId: alternate.instanceId,
+          });
+          await vi.waitFor(() =>
+            expect(selectThreadByRef(useStore.getState(), ref)?.session?.orchestrationStatus).toBe(
+              "interrupted",
+            ),
+          );
+          await waitForLayout();
+        }
+        await reportRetryTargets(threadId, [current], when === "after" ? 2 : 1);
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          expected.instanceId,
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("follows a Retry switch when Stop clears the active turn before we see it run", async () => {
+    const threadId = ThreadId.make("retry-settled-stop");
+    const ref = threadRefFor(threadId);
+    const mounted = await mountRetriedSwitch(threadId);
+    try {
+      await retryCurrentAccount();
+      const attempt = turnOf(threadId, "interrupted");
+      emitSession(1, {
+        ...attempt.session,
+        status: "starting",
+        lastError: "Limit reached",
+        lastErrorAt: isoAt(1),
+        updatedAt: isoAt(2),
+      });
+      await vi.waitFor(() =>
+        expect(selectThreadByRef(useStore.getState(), ref)?.session?.updatedAt).toBe(isoAt(2)),
+      );
+      await reportRetryTargets(threadId, [alternate], 1);
+      const pick = () => useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider;
+      expect(pick()).toBe(current.instanceId);
+
+      fixture.snapshot = {
+        ...fixture.snapshot,
+        snapshotSequence: fixture.snapshot.snapshotSequence + 3,
+        threads: fixture.snapshot.threads.map((thread) =>
+          thread.id !== threadId
+            ? thread
+            : {
+                ...thread,
+                modelSelection: alternate,
+                latestTurn: { ...attempt.latestTurn, startedAt: isoAt(3), completedAt: isoAt(4) },
+                session: {
+                  ...attempt.session,
+                  providerInstanceId: alternate.instanceId,
+                  status: "ready",
+                  activeTurnId: null,
+                  updatedAt: isoAt(4),
+                },
+              },
+        ),
+      };
+      sendShellThreadUpsert(threadId);
+      await vi.waitFor(() => expect(pick()).toBe(alternate.instanceId));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { notice: "session", next: "pending", expected: alternate },
+    { notice: "with turn", next: "startup", expected: alternate },
+    { notice: "missed", next: "startup", expected: alternate },
+    { notice: "missed", next: "previous error", expected: alternate },
+    { notice: "missed", next: "new error", expected: current },
+    { notice: "missed", next: "previous error before turn", expected: alternate },
+    { notice: "missed", next: "new error before turn", expected: current },
+    { notice: "session", next: "startup", expected: alternate },
+    { notice: "session", next: "startup before turn", expected: alternate },
+    { notice: "with turn", next: "previous error", expected: alternate },
+    { notice: "with turn", next: "replay then startup", expected: alternate },
+    { notice: "session", next: "cancelled", expected: current },
+  ] as const)(
+    "handles an automatic switch after Retry hits a limit ($notice, $next)",
+    async ({ notice, next, expected }) => {
+      const threadId = ThreadId.make(`retry-limit-${notice}-${next}`);
+      const ref = threadRefFor(threadId);
+      const mounted = await mountRetriedSwitch(threadId);
+      try {
+        await retryCurrentAccount();
+        const attempt = turnOf(threadId, "interrupted");
+        const limit = {
+          ...attempt.session,
+          status: "error" as const,
+          updatedAt: isoAt(1),
+          lastError: "You've hit your weekly limit",
+          lastErrorAt: isoAt(1),
+          lastErrorUsageLimit: {
+            window: "weekly",
+            resetsAt: isoAt(3600),
+            pendingSwitch: "orReset",
+          } as const,
+        };
+        let events = 0;
+        const showAttempt = async (
+          session: Parameters<typeof emitSession>[1],
+          turnId = attempt.latestTurn.turnId,
+        ) => {
+          const latestTurn = { ...attempt.latestTurn, turnId, state: "error" as const };
+          fixture.snapshot = {
+            ...fixture.snapshot,
+            snapshotSequence: fixture.snapshot.snapshotSequence + events + 1,
+            threads: fixture.snapshot.threads.map((thread) =>
+              thread.id === threadId ? { ...thread, session, latestTurn } : thread,
+            ),
+          };
+          events = 0;
+          sendShellThreadUpsert(threadId);
+          await vi.waitFor(() => {
+            const thread = selectThreadByRef(useStore.getState(), ref);
+            expect(thread?.latestTurn?.turnId).toBe(turnId);
+            expect(thread?.session?.updatedAt).toBe(session.updatedAt);
+          });
+          await waitForLayout();
+        };
+        const cancel = page.getByRole("button", { name: "Cancel automatic switch" });
+        if (notice !== "missed") {
+          if (notice === "with turn") {
+            await showAttempt(limit);
+          } else {
+            emitSession(++events, limit);
+          }
+          await expect.element(cancel).toBeVisible();
+        }
+        if (next !== "pending" && next !== "cancelled") {
+          const starting = {
+            ...attempt.session,
+            status: "starting" as const,
+            updatedAt: isoAt(2),
+            ...(next.startsWith("previous error")
+              ? { lastError: limit.lastError, lastErrorAt: limit.lastErrorAt }
+              : {}),
+            ...(next.startsWith("new error")
+              ? { lastError: "Could not start", lastErrorAt: isoAt(2) }
+              : {}),
+          };
+          if (next === "replay then startup") {
+            await showAttempt({ ...limit, updatedAt: isoAt(0) }, TurnId.make("earlier"));
+            await showAttempt(starting);
+          } else if (notice !== "with turn") {
+            if (next.endsWith("before turn")) {
+              emitSession(++events, starting);
+              await vi.waitFor(() => {
+                const thread = selectThreadByRef(useStore.getState(), ref);
+                expect(thread?.session?.updatedAt).toBe(starting.updatedAt);
+                expect(thread?.latestTurn).toBeNull();
+              });
+              await expect.element(cancel).not.toBeInTheDocument();
+              await waitForLayout();
+            }
+            await showAttempt(starting);
+          } else {
+            emitSession(++events, starting);
+          }
+          await expect.element(cancel).not.toBeInTheDocument();
+          expect(selectThreadByRef(useStore.getState(), ref)?.latestTurn?.state).toBe("error");
+          await waitForLayout();
+        }
+        if (next === "cancelled") {
+          emitThreadEvent(++events, "thread.continue-at-reset-set", {
+            threadId,
+            lastErrorAt: isoAt(1),
+            continueAtReset: null,
+            updatedAt: isoAt(2),
+          });
+          await expect.element(cancel).not.toBeInTheDocument();
+        }
+        await reportRetryTargets(threadId, [alternate], events);
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          expected.instanceId,
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "follows a second Retry back to the account on the original switch",
+      visit: waitForLayout,
+      expected: alternate,
+    },
+    {
+      name: "does not follow a later account change after leaving the chat during Retry",
+      visit: visitUsage,
+      expected: current,
+    },
+  ])("$name", async ({ visit, expected }) => {
+    const threadId = ThreadId.make(`retry-back-${expected.instanceId}`);
+    const ref = threadRefFor(threadId);
+    const mounted = await mountRetriedSwitch(threadId);
+    try {
+      await retryCurrentAccount();
+
+      await visit(mounted);
+      await vi.waitFor(() => expect(findComposerProviderModelPicker()).not.toBeNull());
+      await reportRetryTargets(threadId, [alternate]);
+
+      await vi.waitFor(() =>
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          expected.instanceId,
+        ),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { states: ["starting", "interrupted"] },
+    { states: ["starting", "stopped"] },
+    { states: ["stopped"] },
+    { states: ["starting", "error"] },
+    { states: ["error"] },
+    { states: ["error"], repeatError: true },
+  ] as const)(
+    "ignores later account changes when Retry ends during startup (%j)",
+    async (outcome) => {
+      const { states } = outcome;
+      const repeat = "repeatError" in outcome;
+      const threadId = ThreadId.make(`retry-${states.join("-")}${repeat ? "-again" : ""}`);
+      const ref = threadRefFor(threadId);
+      const mounted = await mountRetriedSwitch(threadId);
+      try {
+        const currentSession = () => selectThreadByRef(useStore.getState(), ref)?.session;
+        const error = repeat ? currentSession()?.lastError : "Could not start";
+        expect(error).toBeTruthy();
+        expect(currentSession()?.lastErrorAt).toBe(NOW_ISO);
+        await retryCurrentAccount();
+        const { session } = turnOf(threadId, "interrupted");
+        for (const [index, status] of states.entries()) {
+          emitSession(index + 1, {
+            ...session,
+            status,
+            lastError: status === "error" ? (error ?? null) : null,
+          });
+          await vi.waitFor(() => {
+            expect(currentSession()?.orchestrationStatus).toBe(status);
+            expect(currentSession()?.lastErrorAt ?? null).toBeNull();
+          });
+          await waitForLayout();
+        }
+
+        await reportRetryTargets(threadId, [gpt5On("other")], states.length);
+
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          current.instanceId,
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    { status: "error", update: "unchanged", expected: alternate },
+    { status: "error", update: "newer", expected: current },
+    { status: "interrupted", update: "unchanged", expected: alternate },
+    { status: "interrupted", update: "replayed", expected: alternate },
+    { status: "interrupted", update: "newer", expected: current },
+    { status: "stopped", update: "unchanged", expected: alternate },
+    { status: "stopped", update: "newer", expected: current },
+  ] as const)(
+    "handles repeated $status when the session is $update after Retry",
+    async ({ status, update, expected }) => {
+      const threadId = ThreadId.make(`retry-${status}-${update}`);
+      const ref = threadRefFor(threadId);
+      const mounted = await mountRetriedSwitch(threadId, { stoppedTurn: status === "stopped" });
+      try {
+        const session = () => selectThreadByRef(useStore.getState(), ref)?.session;
+        const initial = {
+          ...turnOf(threadId, "interrupted").session,
+          status,
+          lastError: status === "error" ? "Could not start" : null,
+          updatedAt: isoAt(1),
+        };
+        emitSession(1, initial);
+        await vi.waitFor(() => expect(session()?.updatedAt).toBe(initial.updatedAt));
+        expect(session()?.orchestrationStatus).toBe(status);
+        expect(session()?.lastErrorAt ?? null).toBeNull();
+        await retryCurrentAccount("Retry this message");
+
+        const step = update === "replayed" ? 3 : 2;
+        if (update === "replayed") {
+          emitSession(2, { ...initial, updatedAt: isoAt(0) });
+          await waitForLayout();
+        }
+        const updatedAt = update === "newer" ? isoAt(2) : initial.updatedAt;
+        emitSession(step, { ...initial, updatedAt });
+        await vi.waitFor(() => expect(session()?.updatedAt).toBe(updatedAt));
+        await waitForLayout();
+        await reportRetryTargets(threadId, [alternate], step);
+
+        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
+          expected.instanceId,
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  const picked = { ...alternate, model: "gpt-5.5" };
+  const retried = { ...picked, instanceId: ProviderInstanceId.make("codex") };
+  it.each([
+    { order: "together", updates: [retried] },
+    { order: "separately", updates: [picked, retried] },
+  ])(
+    "follows a switched message when Retry changes model and account $order",
+    async ({ order, updates }) => {
+      const threadId = ThreadId.make(`retry-moves-${order}`);
+      const ref = threadRefFor(threadId);
+      const draft = () => useComposerDraftStore.getState().getComposerDraft(ref);
+      const original = gpt5On("codex");
+      // The draft keeps a saved effort even though the new model doesn't send it.
+      useComposerDraftStore.getState().setModelSelection(ref, {
+        ...alternate,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      useComposerDraftStore.getState().setModelSelection(ref, original);
+      const mounted = await mountFailedTurnWithTwoAccounts({
+        id: threadId,
+        modelSelection: alternate,
+        messages: [
+          {
+            ...createUserMessage({ id: MessageId.make("moved"), text: "Check", offsetSeconds: 0 }),
+            agentModels: {
+              primary: {
+                modelSelection: alternate,
+                nameIndex: 1,
+                automaticSwitchFrom: original.instanceId,
+              },
+            },
+          },
+        ],
+      });
+      try {
+        await vi.waitFor(() => expect(draft()?.activeProvider).toBe(alternate.instanceId));
+        await pickModel("GPT-5.5", /Team/);
+        await page.getByRole("button", { name: "Retry last message" }).click();
+        await vi.waitFor(() =>
+          expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+            retryModel: picked,
+          }),
+        );
+
+        await reportRetryTargets(threadId, updates);
+
+        await vi.waitFor(() => {
+          expect(draft()?.activeProvider).toBe(retried.instanceId);
+          expect(draft()?.modelSelectionByProvider[retried.instanceId]).toMatchObject(retried);
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  /** The view may observe the model update before the server switches accounts. */
+  async function reportRetryTargets(
+    threadId: ThreadId,
+    updates: readonly ModelSelection[],
+    priorEvents = 0,
+  ) {
+    for (const [index, modelSelection] of updates.entries()) {
+      emitThreadEvent(priorEvents + index + 1, "thread.meta-updated", {
+        threadId,
+        modelSelection,
+        updatedAt: isoAt(priorEvents + index + 1),
+      });
+      await vi.waitFor(() =>
+        expect(
+          selectThreadByRef(useStore.getState(), threadRefFor(threadId))?.modelSelection,
+        ).toMatchObject(modelSelection),
+      );
+      await waitForLayout();
+    }
+  }
 
   it.each(["running", "completed"] as const)(
     "keeps the picked account when reopening a %s retry",
