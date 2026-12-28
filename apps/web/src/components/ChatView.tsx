@@ -7868,6 +7868,10 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     "sendQueuedFollowUpNow",
   );
+  const canSendQueuedThreadMessageNow = useConnectedComputerCapability(
+    environmentId,
+    "sendQueuedThreadMessageNow",
+  );
   const hasBlockingPendingUserInput = pendingUserInputs.some(isBlockingUserInput);
   const queuedSendNowBlocked =
     !activeThread ||
@@ -7886,6 +7890,7 @@ export default function ChatView(props: ChatViewProps) {
       resolveQueuedFollowUpSendNowMode({
         followUp,
         supported: canSendQueuedFollowUpNow,
+        threadMessagesSupported: canSendQueuedThreadMessageNow,
         blocked: queuedSendNowBlocked,
         sessionStatus: activeThread?.session?.orchestrationStatus,
         activeTurnId: activeThread?.session?.activeTurnId,
@@ -7900,6 +7905,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeThread,
       canSendQueuedFollowUpNow,
+      canSendQueuedThreadMessageNow,
       isWorking,
       queuedSendNowBlocked,
       waitingOnBackgroundTasks,
@@ -7931,7 +7937,8 @@ export default function ChatView(props: ChatViewProps) {
     if (activeThreadKeyRef.current === threadKeyAtStart) {
       void requestTimelineStickToBottom(false);
     }
-    if (mode === "steer") {
+    // Another thread's message stays on its own line until the turn has it.
+    if (mode === "steer" && !isAgentOrigin(followUp)) {
       setSteeringMessagesById((existing) => ({
         ...existing,
         [followUp.messageId]: {

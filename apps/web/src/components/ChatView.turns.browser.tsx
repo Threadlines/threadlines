@@ -1,4 +1,5 @@
 import {
+  ChildRequestId,
   ApprovalRequestId,
   EventId,
   ORCHESTRATION_WS_METHODS,
@@ -2977,6 +2978,67 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       // Optimistically transitions the row into Steering while leaving the rest queued.
       await expect.element(page.getByText("Steering", { exact: true })).toBeVisible();
       await expect.element(page.getByText("review the migration later")).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("steers a message another thread's agent queued, which can't be edited or removed", async () => {
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-parent-steer" as MessageId,
+      targetText: "parent steer target",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("turn-running"),
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (next) =>
+        withPrimaryCapabilities(next, {
+          sendQueuedFollowUpNow: true,
+          sendQueuedThreadMessageNow: true,
+        }),
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  {
+                    messageId: "msg-queued-parent" as MessageId,
+                    text: "stop, use the merged PRs only",
+                    attachments: [],
+                    fromThread: {
+                      threadId: ThreadId.make("thread-parent"),
+                      requestId: ChildRequestId.make("request-parent"),
+                      kind: "request" as const,
+                    },
+                    runtimeMode: "full-access" as const,
+                    interactionMode: "default" as const,
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      await expect
+        .element(page.getByText("stop, use the merged PRs only"), { timeout: 5_000 })
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Remove queued message" }).elements()).toEqual([]);
+      expect(page.getByRole("button", { name: "Edit queued message" }).elements()).toEqual([]);
+      await page.getByRole("button", { name: "Steer now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, messageId: "msg-queued-parent" });
+      });
     } finally {
       await mounted.cleanup();
     }

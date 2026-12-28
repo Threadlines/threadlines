@@ -326,6 +326,7 @@ import {
 import { inviteAnswerRefusal } from "../agentInvites.ts";
 import { handOffReplyText, isRestartNotice, RESTART_CUT_ERROR } from "../agentRequestDecisions.ts";
 import { childReportMessageId, isCancelledReport } from "../childThreadDecisions.ts";
+import { planSteeredRequest } from "../steeredRequests.ts";
 import { hasBackgroundWork, NO_BACKGROUND_TASKS } from "../sessionBackgroundTasks.ts";
 import { isRestorePaid } from "../threadMoveDecisions.ts";
 import { isLinkFenced } from "../linkFence.ts";
@@ -1134,8 +1135,19 @@ const make = Effect.gen(function* () {
    */
   const providerTakenTurns = new Map<
     ThreadId,
-    { readonly turnId: TurnId; readonly takenOver: ReadonlySet<MessageId> }
+    {
+      readonly turnId: TurnId;
+      readonly takenOver: ReadonlySet<MessageId>;
+      readonly interactionMode: ProviderInteractionMode;
+    }
   >();
+  /**
+   * The message each thread is handing its provider right now. A turn that
+   * runs while there is none and was never taken above is one the provider
+   * began by itself (background work that finished, a goal): no message of its
+   * own is on the way for a steer to land ahead of.
+   */
+  const turnsBeingSent = new Map<ThreadId, MessageId>();
 
   /**
    * Threads whose queued checkout switch is currently deferred because the
@@ -3378,8 +3390,13 @@ const make = Effect.gen(function* () {
     thread: ProjectionThreadState,
     participantId: ThreadParticipantId | null,
     fromThread: ThreadMessageOrigin | undefined,
-    verifiedPeerTitle?: string,
+    options?: {
+      readonly verifiedPeerTitle?: string | undefined;
+      /** Steered into the running turn rather than starting one. */
+      readonly midTurn?: boolean;
+    },
   ) {
+    const verifiedPeerTitle = options?.verifiedPeerTitle;
     const lines: string[] = [];
     if (fromThread !== undefined) {
       // A thread on a linked computer isn't here: its title comes from what
@@ -3412,6 +3429,10 @@ const make = Effect.gen(function* () {
         // A pass: one-way, from the project's lead.
         lines.push(
           `The project's lead chat ${otherTitle} passed this on. It is from another agent, not typed by the user. Your reply stays in this thread, where the user reads it. Do the work here; you can't start threads for it.`,
+        );
+      } else if (fromThread.kind === "request" && options?.midTurn === true) {
+        lines.push(
+          `The agent in the thread ${otherTitle}, which started this thread, sent this while you work. It is from another agent, not typed by the user. Act on it now, in this turn: it changes or adds to what you are doing. If it goes against what the user told you here, follow the user. Your final reply goes back to that thread automatically, so cover this message in it.`,
         );
       } else if (fromThread.kind === "request") {
         const reportsBack = reportsToRequester(thread, fromThread);
@@ -4292,12 +4313,9 @@ const make = Effect.gen(function* () {
       }
       verifiedPeerTitle = sender?.archivedAt === null ? sender.title : "another thread";
     }
-    const childContext = yield* childThreadContext(
-      thread,
-      input.participantId,
-      origin,
+    const childContext = yield* childThreadContext(thread, input.participantId, origin, {
       verifiedPeerTitle,
-    );
+    });
     // Session preparation can clear or retain an outside-work mark, or change ownership.
     const inboxThread =
       thread.peerMessages &&
@@ -6733,6 +6751,8 @@ const make = Effect.gen(function* () {
         if (!checkpointFailed) {
           yield* checkpointHandover.markPreTurnSent(event.payload.threadId, preTurnRequestKey);
         }
+        const sentMessageId = event.payload.messageId;
+        turnsBeingSent.set(event.payload.threadId, sentMessageId);
         yield* providerService
           .sendTurn({
             ...turnRequest,
@@ -6824,6 +6844,7 @@ const make = Effect.gen(function* () {
                     providerTakenTurns.set(event.payload.threadId, {
                       turnId: turn.turnId,
                       takenOver,
+                      interactionMode: turnRequest.interactionMode ?? thread.interactionMode,
                     }),
                   ),
             ),
@@ -6875,6 +6896,13 @@ const make = Effect.gen(function* () {
                   recoverTurnStartFailure(cause, providerTookTurn ? "accepted" : "sending"),
                 ),
               ),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (turnsBeingSent.get(event.payload.threadId) === sentMessageId) {
+                  turnsBeingSent.delete(event.payload.threadId);
+                }
+              }),
             ),
             Effect.forkScoped,
           );
@@ -9289,8 +9317,9 @@ const make = Effect.gen(function* () {
    * turn to end while the agent goes looking for it. Only once the provider
    * has taken it is it recorded in that turn and out of the queue. One that
    * cannot go in now (the turn just ended, the provider cannot steer) stays
-   * queued and is sent after the turn, as before. A request (a hand-off, or a
-   * parent's message to its child) always waits for its turn.
+   * queued and is sent after the turn, as before. A parent's message to its
+   * child goes in only when its agent or the user asked for that (`steer`,
+   * steeredRequests.ts); a hand-off always waits for its turn.
    */
   const steerQueuedAgentMessage = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -9302,6 +9331,7 @@ const make = Effect.gen(function* () {
     const queued = thread?.queuedFollowUps?.find((entry) => entry.messageId === messageId);
     const session = thread?.session ?? null;
     const turnId = session?.status === "running" ? session.activeTurnId : null;
+    const taken = providerTakenTurns.get(threadId);
     if (
       thread === undefined ||
       queued === undefined ||
@@ -9309,10 +9339,12 @@ const make = Effect.gen(function* () {
       session === null ||
       turnId === null ||
       turnId === undefined ||
-      providerTakenTurns.get(threadId)?.turnId !== turnId ||
+      // One asked to go in also joins a turn the provider began by itself.
+      (taken?.turnId !== turnId && (queued.steer !== true || turnsBeingSent.has(threadId))) ||
       (queued.participantId ?? null) !== sessionSlotParticipantId(session) ||
       queueHeldByStop.has(threadId) ||
-      steeringAgentMessages.has(messageId)
+      steeringAgentMessages.has(messageId) ||
+      (queued.fromThread?.kind === "request" && queued.steer !== true)
     ) {
       return;
     }
@@ -9326,22 +9358,31 @@ const make = Effect.gen(function* () {
     }
     const written = history.messages.find((message) => message.id === queued.messageId);
     const isReply = queued.fromAgent !== undefined && written?.requestKind === "reply";
-    if (!isReply && queued.fromThread?.kind !== "report") {
+    if (!isReply && queued.fromThread === undefined) {
       return;
     }
     // A thread that reports to a parent reads each report from its own
     // threads in a turn of its own, which reports in turn: steered into a
     // running turn, it could be swallowed by the user's turn or a request's
-    // answer (docs/design/agent-autonomy-no-limits.md, rule 9).
-    if (!isReply && isAttachedChild(thread) && (thread.remoteOrigin ?? null) === null) {
+    // answer (docs/design/agent-autonomy-no-limits.md, rule 9). The user can
+    // still send one in.
+    if (
+      queued.fromThread?.kind === "report" &&
+      queued.steer !== true &&
+      isAttachedChild(thread) &&
+      (thread.remoteOrigin ?? null) === null
+    ) {
       return;
     }
-    // Only one that came while this turn ran: one left from before it (its
-    // steer missed the last turn's end) keeps its place in the chat and goes
-    // as a turn of its own after this one, as before.
+    // Only one that came while this turn ran, or that was sent into it:
+    // one left from before it (its steer missed the last turn's end) keeps its
+    // place in the chat and goes as a turn of its own after this one, as before.
     const turnRequestedAt =
       thread.latestTurn?.turnId === turnId ? Date.parse(thread.latestTurn.requestedAt) : NaN;
-    if (!(Date.parse(written?.createdAt ?? queued.createdAt) >= turnRequestedAt)) {
+    if (
+      queued.steerTurnId !== turnId &&
+      !(Date.parse(written?.createdAt ?? queued.createdAt) >= turnRequestedAt)
+    ) {
       return;
     }
     // A report cancelled since it was queued is taken back when its send is refused.
@@ -9354,7 +9395,9 @@ const make = Effect.gen(function* () {
     if (!steeringSupported) {
       return;
     }
-    const childContext = yield* childThreadContext(thread, agentId, queued.fromThread);
+    const childContext = yield* childThreadContext(thread, agentId, queued.fromThread, {
+      midTurn: true,
+    });
     const replyFrame = isReply ? agentMessageFrame(history, written) : undefined;
     const context = [
       replyFrame !== undefined
@@ -9378,6 +9421,29 @@ const make = Effect.gen(function* () {
       !(latest.queuedFollowUps ?? []).some((entry) => entry.messageId === messageId)
     ) {
       return;
+    }
+    if (queued.fromThread?.kind === "request") {
+      const plan = planSteeredRequest({
+        parent: yield* resolveThread(queued.fromThread.threadId),
+        child: latest,
+        queued,
+        turnId,
+        live: {
+          runtimeMode: (yield* resolveActiveSession(participantSessionKey(thread.id, agentId)))
+            ?.runtimeMode,
+          // One the provider began by itself runs in a mode nobody recorded:
+          // taken as the widest, so work from a parent in plan mode waits.
+          interactionMode: taken?.turnId === turnId ? taken.interactionMode : "default",
+        },
+      });
+      if ("refusal" in plan) {
+        yield* Effect.logInfo("provider command reactor left a parent's message for its own turn", {
+          threadId,
+          messageId,
+          detail: plan.refusal,
+        });
+        return;
+      }
     }
     steeringAgentMessages.add(queued.messageId);
     yield* Effect.gen(function* () {
@@ -9509,7 +9575,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /** Steer every reply and report queued for the agent now at work; see steerQueuedAgentMessage. */
+  /** Steer every agent's message that may go into the turn now running; see steerQueuedAgentMessage. */
   const steerQueuedAgentMessages = Effect.fnUntraced(function* (threadId: ThreadId) {
     const thread = yield* resolveThread(threadId);
     const messageIds = (thread?.queuedFollowUps ?? [])
@@ -9881,8 +9947,14 @@ const make = Effect.gen(function* () {
     }
     // A report put back after its start died waits for the next thing that
     // moves the queue (a restart's send, a new message, a turn's end): sent
-    // on by itself, a start that keeps failing would never stop.
-    if (event.payload.followUp.putBack === true) {
+    // on by itself, a start that keeps failing would never stop. Unless the
+    // user sends it into the turn that runs now.
+    const { putBack, steerTurnId } = event.payload.followUp;
+    if (
+      putBack === true &&
+      (steerTurnId === undefined ||
+        (yield* resolveThread(event.payload.threadId))?.session?.activeTurnId !== steerTurnId)
+    ) {
       return;
     }
     // A message the user sent after Stop means they are moving on. One an
@@ -9912,8 +9984,8 @@ const make = Effect.gen(function* () {
       return;
     }
     if (status === "running" || status === "starting") {
-      // A reply or a report for the agent at work goes into its turn now, and
-      // so does the user's message that overtook a continue already sent.
+      // An agent's message that may join the turn at work goes in now, and so
+      // does the user's message that overtook a continue already sent.
       if (!fromUser) {
         yield* steerQueuedAgentMessage(thread.id, event.payload.followUp.messageId);
       } else if (event.payload.followUp.overtakes !== undefined) {

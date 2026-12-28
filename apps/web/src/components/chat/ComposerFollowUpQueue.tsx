@@ -128,7 +128,7 @@ const SEND_NOW_ACTION_CLASS =
  * finish. A waiting message can be sent or steered immediately, moved back
  * into the box to edit, or removed.
  * One an agent queued (a hand-off, or the reply to one) names that agent and
- * stays as it is: Stop is the way to cancel it.
+ * can't be edited or removed: Stop is the way to cancel it.
  * `paused` means nothing is running to wait on (no turn, no background work
  * the agent will wake up for): the last turn was stopped or failed, so the
  * queue holds until the next turn finishes.
@@ -210,10 +210,10 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
  * One queued message. The user's own can be sent or steered right away, moved
  * back to the box, or removed.
  * One an agent queued (a room hand-off, a reply, or another thread's request
- * or answer) names who queued it and stays as it is: Stop cancels it. An
- * outside agent's names it too and can be removed, but not edited: the words
- * are its, not the user's. So is the one Threadlines wrote for the agent
- * after a move (`afterMove`).
+ * or answer) names who queued it and stays as it is: Stop cancels it. Another
+ * thread's can still be sent or steered right away. An outside agent's names it
+ * too and can be removed, but not edited: the words are its, not the user's. So
+ * is the one Threadlines wrote for the agent after a move (`afterMove`).
  */
 function QueuedFollowUpLine({
   followUp,
@@ -255,6 +255,8 @@ function QueuedFollowUpLine({
   const afterMove = followUp.afterMove === true;
   // Words that aren't the user's: removable at most, never edited.
   const notUsers = byAgent || afterMove;
+  const canRemove = !byAgent || fromOutside !== undefined;
+  const canSendNow = immediateMode !== null && onSendNow !== undefined;
   // A message to the original agent keeps the model selected at send time.
   // Other agents use their current model when the message leaves the queue.
   const destination =
@@ -328,9 +330,9 @@ function QueuedFollowUpLine({
           renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)
         )}
       </span>
-      {byAgent && !fromOutside ? null : (
+      {canSendNow || canRemove ? (
         <div className="flex shrink-0 items-center gap-0.5">
-          {immediateMode !== null && onSendNow ? (
+          {canSendNow ? (
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -379,24 +381,26 @@ function QueuedFollowUpLine({
               <TooltipPopup side="top">Move back to the message box</TooltipPopup>
             </Tooltip>
           )}
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  className={ACTION_CLASS}
-                  aria-label="Remove queued message"
-                  disabled={isSending}
-                  onClick={() => onRemove(followUp)}
-                >
-                  <XIcon className="size-3" aria-hidden="true" />
-                </button>
-              }
-            />
-            <TooltipPopup side="top">Remove</TooltipPopup>
-          </Tooltip>
+          {canRemove ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className={ACTION_CLASS}
+                    aria-label="Remove queued message"
+                    disabled={isSending}
+                    onClick={() => onRemove(followUp)}
+                  >
+                    <XIcon className="size-3" aria-hidden="true" />
+                  </button>
+                }
+              />
+              <TooltipPopup side="top">Remove</TooltipPopup>
+            </Tooltip>
+          ) : null}
         </div>
-      )}
+      ) : null}
     </li>
   );
 }

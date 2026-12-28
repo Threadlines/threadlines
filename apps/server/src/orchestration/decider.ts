@@ -29,7 +29,11 @@ import {
   PROVIDER_SEND_TURN_MAX_SKILLS,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import {
+  isSteerableThreadMessage,
+  isUserQueuedFollowUp,
+  queuedUserMessagesFor,
+} from "@threadlines/shared/queuedFollowUps";
 import { isEmptiedMessage } from "@threadlines/shared/removedPictures";
 import { pictureRemovalRefusal } from "./pictureRemoval.ts";
 import {
@@ -212,6 +216,7 @@ import {
   heldRequestEnded,
   isHeldByContinueAtReset,
 } from "./childThreadDelivery.ts";
+import { decideSteeredRequest, planSteeredRequest } from "./steeredRequests.ts";
 import { NOT_THE_LINKS_THREAD, stillLinksThread, turnLiftsMoveFence } from "./linkFence.ts";
 import { decideThreadActionReview, expireThreadActionReview } from "./threadActionDecisions.ts";
 import { projectEvent } from "./projector.ts";
@@ -599,16 +604,31 @@ function continuedMessageAccess(
       ? (thread.messages.find((entry) => entry.id === originMessageId) ??
         continuedTurnMessage(thread, participantId, excludeMessageId))
       : continuedTurnMessage(thread, participantId, excludeMessageId);
-  if (origin === undefined) {
-    return { requestCeiling: undefined, passBlocked: undefined };
-  }
-  const requestCeiling =
-    origin.requestCeiling ??
-    origin.fromThread?.ceiling ??
-    storedRequestCeiling(readModel, thread, origin);
+  // A parent's message steered into the turn (steeredRequests.ts) limits what
+  // goes on from it too, through every continue: the agent still acts on it.
+  const originIndex = origin === undefined ? -1 : thread.messages.indexOf(origin);
+  const requestCeiling = thread.messages
+    .filter(
+      (message, index) =>
+        (message.participantId ?? null) === participantId &&
+        (message.fromThread?.kind === "request" && message.turnId !== null
+          ? index > originIndex || message.turnId === thread.latestTurn?.turnId
+          : index > originIndex && triggerHere(message) !== undefined),
+    )
+    .reduce(
+      (narrowest, message) => {
+        const ceiling = storedRequestCeiling(readModel, thread, message);
+        return ceiling === undefined ? narrowest : narrowerModeCeiling(narrowest, ceiling);
+      },
+      origin === undefined
+        ? undefined
+        : (origin.requestCeiling ??
+            origin.fromThread?.ceiling ??
+            storedRequestCeiling(readModel, thread, origin)),
+    );
   return {
     requestCeiling,
-    passBlocked: origin.passBlocked === true ? (true as const) : undefined,
+    passBlocked: origin?.passBlocked === true ? (true as const) : undefined,
   };
 }
 
@@ -6277,10 +6297,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Message '${command.messageId}' is not queued on thread '${command.threadId}'; it may already have been sent.`,
         });
       }
-      if (!isUserQueuedFollowUp(queued)) {
+      const fromThread = isSteerableThreadMessage(queued);
+      if (!fromThread && !isUserQueuedFollowUp(queued)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
-          detail: "Only your own queued messages can be sent now.",
+          detail: "That message waits for a turn of its own.",
         });
       }
       if (collectOpenPendingRequests(targetThread.activities, APPROVAL_ACTIVITY_KINDS).length > 0) {
@@ -6312,8 +6333,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               "Wait for the current agent to finish before sending a message to another agent.",
           });
         }
-        // It waits again under this pick if it misses the turn.
-        const picked = yield* waitingPick(targetThread, queued);
         const sendBase = () =>
           withEventBase({
             aggregateKind: "thread",
@@ -6321,6 +6340,36 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             occurredAt: command.createdAt,
             commandId: command.commandId,
           });
+        // Another thread's message keeps its place in the queue, marked to go
+        // in: the reactor steers it the way it steers one its agent asked to.
+        if (fromThread) {
+          if (queued.fromThread?.kind === "request") {
+            const plan = planSteeredRequest({
+              parent: readModel.threads.find((entry) => entry.id === queued.fromThread?.threadId),
+              child: targetThread,
+              queued,
+              turnId: activeTurnId,
+            });
+            if ("refusal" in plan) {
+              return yield* new OrchestrationCommandInvariantError({
+                commandType: command.type,
+                detail: plan.refusal,
+              });
+            }
+          }
+          return [
+            {
+              ...sendBase(),
+              type: "thread.follow-up-queued",
+              payload: {
+                threadId: command.threadId,
+                followUp: { ...queued, steer: true, steerTurnId: activeTurnId },
+              },
+            },
+          ];
+        }
+        // It waits again under this pick if it misses the turn.
+        const picked = yield* waitingPick(targetThread, queued);
         return [
           {
             ...sendBase(),
@@ -6578,15 +6627,34 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         ];
       }
-      // A reply or a report the server already steered into the running turn
-      // of the agent it was for (it checked first what a send checks): it is
-      // part of that turn now, recorded there like a steer, with who wrote it
-      // and its place in the chat kept.
+      // An agent's message the server already steered into the running turn of
+      // the agent it was for (it checked first what a send checks): it is part
+      // of that turn now, recorded there like a steer, with who wrote it and
+      // its place in the chat kept. That turn answers a parent's request. One
+      // whose turn ended meanwhile stays queued and goes again as its own:
+      // twice rather than never answered.
       if (command.steeredTurnId !== undefined) {
         if (!agentQueued) {
           return yield* new OrchestrationCommandInvariantError({
             commandType: command.type,
             detail: "Only a message an agent queued is steered into a running turn.",
+          });
+        }
+        const requestEvents =
+          fromThread?.kind === "request"
+            ? decideSteeredRequest(
+                readModel,
+                targetThread,
+                queued,
+                command.steeredTurnId,
+                childEventBase(command, command.createdAt),
+                command.createdAt,
+              )
+            : [];
+        if ("refusal" in requestEvents) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: requestEvents.refusal,
           });
         }
         const written = targetThread.messages.find((message) => message.id === queued.messageId);
@@ -6613,6 +6681,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                       ? { requestKind: written.requestKind }
                       : {}),
                     ...(written.fromThread !== undefined ? { fromThread: written.fromThread } : {}),
+                    ...(written.requestCeiling !== undefined
+                      ? { requestCeiling: written.requestCeiling }
+                      : {}),
                     turnId: command.steeredTurnId,
                     streaming: false,
                     createdAt: written.createdAt,
@@ -6620,6 +6691,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   },
                 },
               ]),
+          ...requestEvents,
         ];
       }
       // A child's report whose delivery was cancelled after it was queued

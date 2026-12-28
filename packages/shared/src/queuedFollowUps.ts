@@ -30,6 +30,25 @@ export function isUserQueuedFollowUp(
   );
 }
 
+/**
+ * Whether another thread's queued message can go into a running turn: a
+ * parent's request or a child's report on this computer. The rest wait for a
+ * turn of their own. A peer's message or a lead chat's pass has its limits set
+ * as its turn starts, and a linked computer keeps track of its requests by the
+ * turn each one starts.
+ */
+export const isSteerableThreadMessage = (
+  item: Pick<OrchestrationQueuedFollowUp, "fromThread">,
+): boolean => {
+  const origin = item.fromThread;
+  return (
+    origin !== undefined &&
+    origin.peer !== true &&
+    origin.ceiling === undefined &&
+    (origin.kind === "report" || origin.environmentId === undefined)
+  );
+};
+
 /** The user's own messages that need a decision when an agent leaves. */
 export function queuedUserMessagesFor(
   queue: ReadonlyArray<OrchestrationQueuedFollowUp> | undefined,

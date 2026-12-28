@@ -13722,6 +13722,277 @@ describe("ProviderCommandReactor", () => {
     ]);
   });
 
+  describe("a parent's message for the turn its child runs", () => {
+    const parent = ThreadId.make("thread-1");
+    const child = ThreadId.make("child-steered");
+    const createdAt = "2026-01-01T00:00:01.000Z";
+
+    async function familyWithIdleChild() {
+      const harness = await createHarness();
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-child-steered-create"),
+        threadId: child,
+        projectId: asProjectId("project-1"),
+        title: "Write the changelog",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        parentThreadId: parent,
+        attachedToParent: true,
+        createdAt,
+      });
+      let sessions = 0;
+      /** A turn the provider reports running. */
+      const runs = (
+        threadId: ThreadId,
+        turn: string,
+        runtimeMode: "approval-required" | "full-access" = "approval-required",
+      ) =>
+        dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`cmd-steered-session-${++sessions}`),
+          threadId,
+          turnStartedBy: { provider: true },
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode,
+            activeTurnId: asTurnId(turn),
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        });
+      await runs(parent, "parent-turn");
+      const userStarts = () =>
+        dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-user-starts-child"),
+          threadId: child,
+          message: {
+            messageId: asMessageId("user-asks-child"),
+            role: "user",
+            text: "Write it.",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          composer: "typed",
+          createdAt,
+        });
+      const parentSends = async (id: string, steer: boolean) => {
+        await dispatch({
+          type: "thread.child.send",
+          commandId: CommandId.make(`cmd-${id}`),
+          threadId: parent,
+          requestId: ChildRequestId.make(id),
+          from: { participantId: null },
+          callerTurnId: asTurnId("parent-turn"),
+          childThreadId: child,
+          childMessageId: asMessageId(id),
+          text: `Do ${id}.`,
+          ...(steer ? { steer: true as const } : {}),
+          createdAt,
+        });
+        await harness.drain();
+      };
+      const thread = async (id: ThreadId) =>
+        (await harness.readModel()).threads.find((entry) => entry.id === id);
+      const queued = async () =>
+        ((await thread(child))?.queuedFollowUps ?? []).map((entry) => entry.messageId);
+      const steered = () =>
+        harness.steerTurn.mock.calls.map(
+          ([call]) => call as unknown as { messageId: string; input: string },
+        );
+      return { harness, dispatch, runs, userStarts, parentSends, thread, queued, steered };
+    }
+
+    it("goes in when its agent or the user says so, and waits for its own turn otherwise", async () => {
+      const { harness, dispatch, runs, userStarts, parentSends, thread, queued, steered } =
+        await familyWithIdleChild();
+      await userStarts();
+      await waitFor(async () => (await thread(child))?.session?.status === "running");
+
+      // Not asked to go in: it waits, until the user presses Steer now.
+      await parentSends("next-task", false);
+      expect(await queued()).toEqual(["next-task"]);
+      expect(steered()).toEqual([]);
+      await dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-user-steers-next-task"),
+        threadId: child,
+        messageId: asMessageId("next-task"),
+        createdAt,
+      });
+      await waitFor(async () => (await queued()).length === 0);
+      expect(steered()).toMatchObject([
+        { threadId: child, expectedTurnId: "turn-1", messageId: "next-task" },
+      ]);
+      expect(steered()[0]?.input).toContain("sent this while you work. It is from another agent");
+      expect(steered()[0]?.input.endsWith("Do next-task.")).toBe(true);
+      // The user started that turn: its reply now goes back to the parent.
+      expect((await thread(parent))?.childRequests.open).toMatchObject([
+        { requestId: "next-task", status: "running", answeringTurnId: "turn-1" },
+      ]);
+
+      // Asked to go in: it does, at once, and the same reply covers it.
+      await parentSends("correction", true);
+      await waitFor(async () => (await queued()).length === 0);
+      expect(steered().map((call) => call.messageId)).toEqual(["next-task", "correction"]);
+      expect((await thread(parent))?.childRequests.open).toHaveLength(1);
+
+      // The parent and the child are planning now, but the turn runs in build mode: it waits.
+      const setMode = async (threadId: ThreadId, interactionMode: "plan" | "default") => {
+        await dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make(`cmd-${interactionMode}-${threadId}`),
+          threadId,
+          interactionMode,
+          createdAt,
+        });
+      };
+      await setMode(parent, "plan");
+      await setMode(child, "plan");
+      await parentSends("only-plan", true);
+      expect(await queued()).toEqual(["only-plan"]);
+      await setMode(parent, "default");
+      await setMode(child, "default");
+
+      // The user gave the running turn more access than the parent has: it waits.
+      await runs(child, "turn-1", "full-access");
+      await parentSends("too-much-access", true);
+      // So it does while only the runtime still has it, whatever the thread says.
+      await runs(child, "turn-1");
+      const runtime = harness.runtimeSessions.findIndex((entry) => entry.threadId === child);
+      harness.runtimeSessions[runtime] = {
+        ...harness.runtimeSessions[runtime]!,
+        runtimeMode: "full-access",
+      };
+      await parentSends("runtime-has-more", true);
+      expect(await queued()).toEqual(["only-plan", "too-much-access", "runtime-has-more"]);
+      expect(steered()).toHaveLength(2);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("never joins a later turn than the one it was sent for, unless the user sends it in", async () => {
+      const { harness, dispatch, userStarts, parentSends, thread, queued, steered } =
+        await familyWithIdleChild();
+      await userStarts();
+      await waitFor(async () => (await thread(child))?.session?.status === "running");
+      await dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-user-queues"),
+        threadId: child,
+        turnId: asTurnId("turn-1"),
+        message: {
+          messageId: asMessageId("user-next"),
+          role: "user",
+          text: "Then the README.",
+          attachments: [],
+        },
+        delivery: "queue",
+        createdAt,
+      });
+      harness.steerTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "turn/steer",
+            detail: "no active turn to steer",
+          }),
+        ),
+      );
+      await parentSends("missed", true);
+      expect(await queued()).toEqual(["user-next", "missed"]);
+
+      // The turn ends, and the user's own message starts the next one.
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId: child, turnId: asTurnId("turn-2") }),
+      );
+      const later = "2026-01-01T00:01:00.000Z";
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-first-turn-done"),
+        threadId: child,
+        session: {
+          threadId: child,
+          status: "ready",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: later,
+        },
+        createdAt: later,
+      });
+      await waitFor(async () => (await thread(child))?.session?.activeTurnId === "turn-2");
+      await harness.drain();
+      expect(await queued()).toEqual(["missed"]);
+      expect(steered()).toHaveLength(1);
+
+      await dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-user-sends-missed"),
+        threadId: child,
+        messageId: asMessageId("missed"),
+        createdAt: later,
+      });
+      await waitFor(async () => (await queued()).length === 0);
+      expect(steered()[1]).toMatchObject({ expectedTurnId: "turn-2", messageId: "missed" });
+    });
+
+    it("joins a turn the agent began by itself, and never lands ahead of a turn's own message", async () => {
+      const { harness, runs, userStarts, parentSends, queued, steered } =
+        await familyWithIdleChild();
+      await runs(child, "woke-by-itself");
+      await parentSends("while-awake", true);
+      await waitFor(async () => (await queued()).length === 0);
+      expect(steered()).toMatchObject([
+        { expectedTurnId: "woke-by-itself", messageId: "while-awake" },
+      ]);
+
+      await harness.engine
+        .dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-steered-child-idle"),
+          threadId: child,
+          session: {
+            threadId: child,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        })
+        .pipe(Effect.runPromise);
+      // The provider says the turn runs before it has taken the user's message.
+      const taken = await Effect.runPromise(Deferred.make<void>());
+      harness.sendTurn.mockImplementationOnce(() =>
+        Deferred.await(taken).pipe(Effect.as({ threadId: child, turnId: asTurnId("turn-1") })),
+      );
+      await userStarts();
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await runs(child, "turn-1");
+      await parentSends("too-early", true);
+      expect(await queued()).toEqual(["too-early"]);
+      expect(steered()).toHaveLength(1);
+      await Effect.runPromise(Deferred.succeed(taken, undefined));
+      await waitFor(async () => (await queued()).length === 0);
+      expect(steered()[1]).toMatchObject({ expectedTurnId: "turn-1", messageId: "too-early" });
+    });
+  });
+
   it("starts a paused queued follow-up immediately on thread.follow-up.send-now", async () => {
     const harness = await createHarness();
     const turnId = asTurnId("turn-paused");

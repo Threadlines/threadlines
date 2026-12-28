@@ -1,5 +1,6 @@
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
+  ChildRequestId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -2937,6 +2938,7 @@ describe("resolveQueuedFollowUpSendNowMode", () => {
   const baseInput = {
     followUp: { messageId: MessageId.make("msg-queued-user") },
     supported: true,
+    threadMessagesSupported: true,
     blocked: false,
     sessionStatus: "running" as const,
     activeTurnId: TurnId.make("turn-1"),
@@ -2974,6 +2976,28 @@ describe("resolveQueuedFollowUpSendNowMode", () => {
     ).toBeNull();
     expect(resolveQueuedFollowUpSendNowMode({ ...baseInput, supported: false })).toBeNull();
     expect(resolveQueuedFollowUpSendNowMode({ ...baseInput, blocked: true })).toBeNull();
+  });
+
+  it("offers it on another thread's message, where the server takes that", () => {
+    const fromThread = {
+      threadId: ThreadId.make("thread-parent"),
+      requestId: ChildRequestId.make("request-1"),
+      kind: "request" as const,
+    };
+    const modeFor = (followUp: object, threadMessagesSupported = true) =>
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        threadMessagesSupported,
+        followUp: { ...baseInput.followUp, ...followUp },
+      });
+    expect(modeFor({ fromThread })).toBe("steer");
+    expect(modeFor({ fromThread: { ...fromThread, kind: "report" } })).toBe("steer");
+    expect(modeFor({ fromThread }, false)).toBeNull();
+    // A linked computer's request and an independent thread's message wait for their own turn.
+    expect(
+      modeFor({ fromThread: { ...fromThread, environmentId: EnvironmentId.make("mini") } }),
+    ).toBeNull();
+    expect(modeFor({ fromThread: { ...fromThread, peer: true } })).toBeNull();
   });
 
   it("returns null for non-user, afterMove, scheduled, and system-generated queued messages", () => {

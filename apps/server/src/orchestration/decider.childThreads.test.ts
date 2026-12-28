@@ -33,6 +33,7 @@ import {
   childRevertRefusal,
   isCancelledReport,
 } from "./childThreadDecisions.ts";
+import { childDeliveryForEndedTurn } from "./childThreadDelivery.ts";
 import { reportRecipient } from "./childReports.ts";
 import { decideOrchestrationCommand } from "./decider.ts";
 import { projectEvent } from "./projector.ts";
@@ -2986,6 +2987,196 @@ describe("decider child reports", () => {
     expect(threadIn(separated.model, CHILD).childRequests.owedReports).toBeUndefined();
   });
 
+  describe("a parent's message steered into the running turn", () => {
+    const SENT = ChildRequestId.make("send-1");
+    const SENT_MESSAGE = MessageId.make("send-message");
+    const send = (
+      extra: Partial<Extract<OrchestrationCommand, { type: "thread.child.send" }>> = {},
+    ): OrchestrationCommand => ({
+      type: "thread.child.send",
+      commandId: CommandId.make("send"),
+      threadId: PARENT,
+      requestId: SENT,
+      from: PRIMARY,
+      callerTurnId: CALLER_TURN,
+      childThreadId: CHILD,
+      childMessageId: SENT_MESSAGE,
+      text: "Stop, wrong approach. Use the merged PRs only.",
+      steer: true,
+      createdAt: at(31),
+      ...extra,
+    });
+    const recordSteer = (turnId: string): OrchestrationCommand => ({
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make("record-steer"),
+      threadId: CHILD,
+      messageId: SENT_MESSAGE,
+      steeredTurnId: TurnId.make(turnId),
+      createdAt: at(32),
+    });
+    const patchThread = (
+      current: OrchestrationReadModel,
+      id: ThreadId,
+      patch: (entry: OrchestrationThread) => Partial<OrchestrationThread>,
+    ): OrchestrationReadModel => ({
+      ...current,
+      threads: current.threads.map((entry) =>
+        entry.id === id ? { ...entry, ...patch(entry) } : entry,
+      ),
+    });
+    /** The child works on the parent's first request in `child-turn-1`. */
+    const answering = async () =>
+      (
+        await run(await familyWithRunningChild(), {
+          ...providerTurn("child-turn-1", at(5)),
+          turnStartedBy: { messageId: CHILD_MESSAGE, turnId: TurnId.make("child-turn-1") },
+        })
+      ).model;
+
+    it("joins a turn that already answers the parent, so one reply covers both", async () => {
+      const sent = await run(await answering(), send());
+      expect(threadIn(sent.model, CHILD).queuedFollowUps).toMatchObject([
+        { messageId: SENT_MESSAGE, steer: true, steerTurnId: "child-turn-1" },
+      ]);
+      const steered = await run(sent.model, recordSteer("child-turn-1"));
+      expect(steered.events.map((event) => event.type)).toEqual([
+        "thread.follow-up-unqueued",
+        "thread.message-sent",
+        "thread.child-request-settled",
+      ]);
+      expect(threadIn(steered.model, CHILD).queuedFollowUps).toEqual([]);
+      expect(
+        threadIn(steered.model, CHILD).messages.find((message) => message.id === SENT_MESSAGE),
+      ).toMatchObject({ turnId: "child-turn-1", fromThread: { requestId: SENT } });
+      const parent = threadIn(steered.model, PARENT);
+      expect(parent.childRequests.open.map((request) => request.requestId)).toEqual([REQUEST]);
+      expect(parent.childRequests.pendingNotes).toEqual([]);
+
+      const answered = await run(steered.model, settleAnswered(at(40)));
+      expect(threadIn(answered.model, PARENT).childRequests.open).toEqual([]);
+      expect(
+        threadIn(answered.model, PARENT).queuedFollowUps?.map((queued) => queued.messageId),
+      ).toEqual([childReportMessageId(REQUEST)]);
+    });
+
+    it("makes a turn nobody asked for answer it, in place of the report that turn owed", async () => {
+      const working = await run(await answeredFamily(), providerTurn("child-turn-2"));
+      expect(threadIn(working.model, CHILD).childRequests.owedReports).toHaveLength(1);
+      const sent = await run(working.model, send());
+      const steered = await run(sent.model, recordSteer("child-turn-2"));
+      expect(threadIn(steered.model, PARENT).childRequests.open).toMatchObject([
+        { requestId: SENT, status: "running", answeringTurnId: "child-turn-2" },
+      ]);
+      expect(threadIn(steered.model, CHILD).childRequests.owedReports).toBeUndefined();
+
+      // No message started that turn, and its reply still goes back as the answer.
+      expect(
+        childDeliveryForEndedTurn({
+          owned: threadIn(steered.model, PARENT).childRequests.open,
+          child: threadIn(steered.model, CHILD),
+          end: { turnId: TurnId.make("child-turn-2"), outcome: "completed" },
+          pendingMessageId: null,
+          awaitedBackgroundTaskCount: 0,
+        }),
+      ).toMatchObject({
+        type: "thread.child-request.settle",
+        requestId: SENT,
+        outcome: "answered",
+      });
+    });
+
+    it("stays queued when the running turn may not take it", async () => {
+      const sent = (await run(await answering(), send())).model;
+      const steers = async (current: OrchestrationReadModel, turnId = "child-turn-1") =>
+        !(await refused(current, recordSteer(turnId)));
+      expect(await steers(sent)).toBe(true);
+      // The turn ended, and another one runs.
+      expect(await steers(sent, "child-turn-0")).toBe(false);
+      // The user gave the child more access than the parent has, for this turn or from now on.
+      expect(
+        await steers(
+          patchThread(sent, CHILD, (entry) => ({
+            session: { ...entry.session!, runtimeMode: "full-access" },
+          })),
+        ),
+      ).toBe(false);
+      expect(await steers(patchThread(sent, CHILD, () => ({ runtimeMode: "full-access" })))).toBe(
+        false,
+      );
+      // A lead's pass that may start no threads.
+      expect(
+        await steers(
+          patchThread(sent, CHILD, (entry) => ({
+            queuedFollowUps: (entry.queuedFollowUps ?? []).map((queued) => ({
+              ...queued,
+              passBlocked: true as const,
+            })),
+          })),
+        ),
+      ).toBe(false);
+      // The first request's own turn is still on its way: this one won't answer it.
+      expect(
+        await steers(
+          patchThread(sent, PARENT, (entry) => ({
+            childRequests: {
+              ...entry.childRequests,
+              open: entry.childRequests.open.map(
+                ({ answeringTurnId: _turn, ...request }) => request,
+              ),
+            },
+          })),
+        ),
+      ).toBe(false);
+      // The turn answers another agent of the parent's room, which gets its reply.
+      expect(
+        await steers(
+          patchThread(sent, PARENT, (entry) => ({
+            childRequests: {
+              ...entry.childRequests,
+              open: entry.childRequests.open.map((request) =>
+                request.requestId === REQUEST
+                  ? { ...request, from: { participantId: ThreadParticipantId.make("agent-astra") } }
+                  : request,
+              ),
+            },
+          })),
+        ),
+      ).toBe(false);
+      // The parent's Stop took the request back.
+      expect(
+        await steers(
+          patchThread(sent, PARENT, (entry) => ({
+            childRequests: { ...entry.childRequests, open: [] },
+          })),
+        ),
+      ).toBe(false);
+    });
+
+    it("takes the user's Steer now for one that waits, and refuses where the turn may not take it", async () => {
+      const waiting = (await run(await answering(), send({ steer: undefined }))).model;
+      expect(threadIn(waiting, CHILD).queuedFollowUps?.[0]?.steer).toBeUndefined();
+      const steerNow: OrchestrationCommand = {
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("steer-now"),
+        threadId: CHILD,
+        messageId: SENT_MESSAGE,
+        createdAt: at(32),
+      };
+      const marked = await run(waiting, steerNow);
+      expect(threadIn(marked.model, CHILD).queuedFollowUps).toMatchObject([
+        { messageId: SENT_MESSAGE, steer: true, fromThread: { requestId: SENT } },
+      ]);
+      expect(
+        await refused(
+          patchThread(waiting, CHILD, (entry) => ({
+            session: { ...entry.session!, runtimeMode: "full-access" },
+          })),
+          steerNow,
+        ),
+      ).toBe(true);
+    });
+  });
+
   it("settles a request waiting on background work when a turn the provider started begins (sequence 5)", async () => {
     const family = await familyWithRunningChild();
     const waiting = {
@@ -4357,6 +4548,75 @@ describe("child thread access ceilings (stage 1 step 3)", () => {
         runtimeMode: "full-access",
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         createdAt: at(6),
+      }),
+    ).toBe(true);
+
+    // A parent's message steered into the user's own turn limits what continues it just the same.
+    const steeredInto = (current: OrchestrationReadModel): OrchestrationReadModel => ({
+      ...current,
+      threads: current.threads.map((entry) =>
+        entry.id === CHILD
+          ? {
+              ...entry,
+              messages: [
+                {
+                  ...entry.messages[0]!,
+                  id: MessageId.make("m-steered"),
+                  passBlocked: undefined,
+                  turnId: origTurnId,
+                },
+                {
+                  id: MessageId.make("m-user"),
+                  role: "user" as const,
+                  text: "Write the changelog",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: at(1),
+                  updatedAt: at(1),
+                },
+              ],
+            }
+          : entry,
+      ),
+    });
+    const continueTurn = (runtimeMode: "auto-accept-edits" | "full-access") => ({
+      type: "thread.turn.start" as const,
+      commandId: CommandId.make("acct-switch-steered"),
+      threadId: CHILD,
+      message: {
+        messageId: MessageId.make("m-acct-switch-steered"),
+        role: "user" as const,
+        text: "Continue after account switch",
+        attachments: [],
+      },
+      trigger: "accountSwitch" as const,
+      runtimeMode,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt: at(6),
+    });
+    const kept = await run(steeredInto(base), continueTurn("auto-accept-edits"));
+    expect(threadIn(kept.model, CHILD).messages.at(-1)?.requestCeiling).toEqual(narrowCeiling);
+    expect(await refused(steeredInto(widened), continueTurn("full-access"))).toBe(true);
+    // And a continue of that continue, whose turn the message was never in.
+    const continuedAndWidened: OrchestrationReadModel = {
+      ...kept.model,
+      threads: kept.model.threads.map((entry) =>
+        entry.id === CHILD
+          ? {
+              ...entry,
+              runtimeMode: "full-access",
+              latestTurn: { ...entry.latestTurn!, turnId: TurnId.make("t-continued") },
+              session: session(CHILD, { status: "error", activeTurnId: null }),
+            }
+          : entry,
+      ),
+    };
+    const second = continueTurn("full-access");
+    expect(
+      await refused(continuedAndWidened, {
+        ...second,
+        commandId: CommandId.make("acct-switch-second"),
+        message: { ...second.message, messageId: MessageId.make("m-acct-switch-second") },
       }),
     ).toBe(true);
   });

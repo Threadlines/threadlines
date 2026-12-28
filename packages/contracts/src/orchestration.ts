@@ -3070,6 +3070,16 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
    */
   putBack: Schema.optional(Schema.Literal(true)),
   /**
+   * Another thread's message that goes into the running turn as soon as the
+   * provider can take it, instead of waiting for a turn of its own: the agent
+   * that sent it asked for that (thread_send `steer`), or the user pressed
+   * Steer now on it. It stays queued until the turn has it, and goes as its
+   * own turn if that turn ends first. Absent: it waits.
+   */
+  steer: Schema.optional(Schema.Literal(true)),
+  /** With `steer`: the turn it goes into. Absent: one that was still starting. */
+  steerTurnId: Schema.optional(TurnId),
+  /**
    * Carried from another computer by a move:
    * written by the user there, not here, so sending it doesn't lift the
    * thread's fence (ThreadMovedFrom.fenced).
@@ -5010,8 +5020,10 @@ const ThreadFollowUpUnqueueCommand = Schema.Struct({
 });
 
 /**
- * Send a queued user message immediately: steers it into the running turn of
- * the agent it is for, or starts its turn right away when nothing is running.
+ * Send a queued message immediately: steers it into the running turn of the
+ * agent it is for, or starts its turn right away when nothing is running. For
+ * the user's own messages, and another thread's on this computer
+ * (`isSteerableThreadMessage`).
  */
 const ThreadFollowUpSendNowCommand = Schema.Struct({
   type: Schema.Literal("thread.follow-up.send-now"),
@@ -6345,9 +6357,9 @@ const ThreadFollowUpSendQueuedCommand = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
   /**
-   * An agent's reply or a thread's report the server already steered into
-   * this running turn of the agent it was for: it is taken out of the queue
-   * and recorded in that turn instead of starting one.
+   * An agent's reply, or another thread's report or request, that the server
+   * already steered into this running turn of the agent it was for: it is
+   * taken out of the queue and recorded in that turn instead of starting one.
    */
   steeredTurnId: Schema.optional(TurnId),
   /**
@@ -6569,6 +6581,8 @@ const ThreadChildSendCommand = Schema.Struct({
    * (ChildThreadCheckout): it keeps its conversation. Only an idle child moves.
    */
   checkout: Schema.optional(ChildThreadCheckout),
+  /** Into the child's running turn, if it has one (OrchestrationQueuedFollowUp.steer). */
+  steer: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 

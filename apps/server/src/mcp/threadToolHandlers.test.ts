@@ -25,6 +25,8 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
@@ -331,6 +333,9 @@ const makeTools = (options: {
       caller: () => caller,
       setCaller: (next: OrchestrationThread) => {
         caller = next;
+      },
+      setOther: (next: OrchestrationThread) => {
+        others.set(next.id, next);
       },
     };
   });
@@ -721,6 +726,97 @@ describe("thread_send", () => {
         message: "Now the tests.",
       });
       expect(queued.outcome).toBe("queued");
+    }),
+  );
+
+  it.effect("steers a busy child, and says whether its running turn took the message", () =>
+    Effect.gen(function* () {
+      const childTurn = TurnId.make("child-turn");
+      const running = makeChild({
+        session: { ...makeThread().session!, threadId: CHILD, activeTurnId: childTurn },
+      });
+      const holding = (messageId: MessageId) =>
+        ({ ...running, queuedFollowUps: [{ messageId }] }) as unknown as OrchestrationThread;
+      const correction = { threadId: CHILD, message: "Stop, wrong approach." };
+
+      // It goes in a moment after the send.
+      const taken = yield* makeTools({ others: [running] });
+      const steering = yield* taken.handlers
+        .thread_send(mainCaller(), { ...correction, steer: true })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("100 millis");
+      const [send] = ofType(taken.dispatched, "thread.child.send");
+      expect(send).toMatchObject({ text: correction.message, steer: true });
+      taken.setOther(holding(send!.childMessageId));
+      yield* TestClock.adjust("1 second");
+      taken.setOther({
+        ...running,
+        messages: [{ id: send!.childMessageId, turnId: childTurn } as OrchestrationMessage],
+      });
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(steering)).outcome).toBe("steered");
+
+      // Without `steer` it waits. The same message sent again with it goes in after all.
+      const waiting = yield* makeTools({ others: [running] });
+      expect((yield* waiting.handlers.thread_send(mainCaller(), correction)).outcome).toBe(
+        "queued",
+      );
+      const [first] = ofType(waiting.dispatched, "thread.child.send");
+      expect(first).not.toHaveProperty("steer");
+      waiting.setOther(holding(first!.childMessageId));
+      waiting.setCaller({
+        ...waiting.caller(),
+        childRequests: {
+          ...EMPTY_CHILD_REQUEST_STATE,
+          open: [
+            {
+              requestId: first!.requestId,
+              childThreadId: CHILD,
+              childMessageId: first!.childMessageId,
+              status: "queued",
+            } as OrchestrationChildRequest,
+          ],
+        },
+      });
+      const again = yield* waiting.handlers
+        .thread_send(mainCaller(), { ...correction, steer: true })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      // The turn never took it: the agent hears that it still waits.
+      const left = yield* Fiber.join(again);
+      expect(left.outcome).toBe("queued");
+      expect(left.detail).toContain("couldn't take your message into its running turn");
+      // And it can try again: an earlier refusal never stands in the way.
+      const third = yield* waiting.handlers
+        .thread_send(mainCaller(), { ...correction, steer: true })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(third);
+      expect(waiting.dispatched.map((command) => command.type)).toEqual([
+        "thread.child.send",
+        "thread.follow-up.send-now",
+        "thread.follow-up.send-now",
+      ]);
+      expect(new Set(waiting.dispatched.map((command) => command.commandId)).size).toBe(3);
+
+      // Stopped while it waited: no reply is promised.
+      const stopped = yield* makeTools({ others: [running] });
+      const lost = yield* stopped.handlers
+        .thread_send(mainCaller(), { ...correction, steer: true })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("100 millis");
+      stopped.setOther({
+        ...running,
+        messages: [
+          {
+            id: ofType(stopped.dispatched, "thread.child.send")[0]!.childMessageId,
+            turnId: null,
+            requestOutcome: "cancelled",
+          } as OrchestrationMessage,
+        ],
+      });
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(lost)).outcome).toBe("refused");
     }),
   );
 });
