@@ -67,7 +67,6 @@ import { type ClaudeReportedModel, withClaudeModelDefaults } from "./ClaudeModel
 import {
   carryClaudeAccountUsageForward,
   CLAUDE_CODE_OAUTH_TOKEN_ENV,
-  type ClaudeGetUsageAnswer,
   type ClaudeStoredSignIn,
   type ClaudeUsageCheck,
   type ClaudeUsageUnavailableReason,
@@ -1657,24 +1656,26 @@ function optionalAnswerTimeoutMs(
 /**
  * Claude Code's own answer about the plan's usage, read with its own sign-in.
  * `skipBehaviors` leaves out the slow scan of local transcripts since only the
- * plan limits are needed. Undefined when there is no answer in time, or the
+ * plan limits are needed. `unreachable` when there is no answer in time, or the
  * CLI does not know the request. Never rejects.
  */
 async function askClaudePlanUsage(
   q: ClaudeQuery,
   session: { readonly startedAtMs: number; readonly timeoutMs: number },
-): Promise<ClaudeGetUsageAnswer | undefined> {
+): Promise<ClaudeUsageCheck> {
   if (typeof q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET !== "function") {
-    return undefined;
+    return claudeUsageUnavailable("unreachable");
   }
   const timeoutMs = optionalAnswerTimeoutMs(session, PLAN_USAGE_REQUEST_TIMEOUT_MS);
-  if (timeoutMs <= 0) return undefined;
+  if (timeoutMs <= 0) return claudeUsageUnavailable("unreachable");
+  // Dated when asked: a limit that refuses a request before the session ends is newer.
+  const askedAt = new Date().toISOString();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), timeoutMs);
   });
   try {
-    return await Promise.race([
+    const answer = await Promise.race([
       q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }).then(
         (answer) => ({
           rate_limits_available: answer.rate_limits_available,
@@ -1684,6 +1685,7 @@ async function askClaudePlanUsage(
       ),
       deadline,
     ]);
+    return claudeUsageCheckFromGetUsage(answer, askedAt);
   } finally {
     clearTimeout(timer);
   }
@@ -1737,7 +1739,7 @@ const probeClaudeCapabilities = (
       settingSources: ["user", "project", "local"],
       timeoutMs: CAPABILITIES_PROBE_TIMEOUT_MS,
     },
-    async (q) => {
+    async (q): Promise<ClaudeCapabilitiesProbe> => {
       const session = { startedAtMs: Date.now(), timeoutMs: CAPABILITIES_PROBE_TIMEOUT_MS };
       const init = await q.initializationResult();
       // Before the usage request, whose answer can take seconds to arrive.
@@ -1761,23 +1763,9 @@ const probeClaudeCapabilities = (
         apiKeySource: account?.apiKeySource,
         models,
         slashCommands: parseClaudeInitializationCommands(init.commands),
-        planUsage: readsPlanUsage ? { answer: await askClaudePlanUsage(q, session) } : undefined,
+        ...(readsPlanUsage ? { usage: await askClaudePlanUsage(q, session) } : {}),
       };
     },
-  ).pipe(
-    Effect.flatMap((reply) =>
-      reply === undefined
-        ? Effect.succeed(undefined)
-        : Effect.map(DateTime.now, (now): ClaudeCapabilitiesProbe => {
-            const { planUsage, ...probe } = reply;
-            return planUsage
-              ? {
-                  ...probe,
-                  usage: claudeUsageCheckFromGetUsage(planUsage.answer, DateTime.formatIso(now)),
-                }
-              : probe;
-          }),
-    ),
   );
 };
 
@@ -1817,18 +1805,15 @@ export const readClaudeNormalSignInUsage = (
         const init = await q.initializationResult();
         const account = init.account;
         if (account?.tokenSource === "none") return { signedOut: true } as const;
-        const answer = await askClaudePlanUsage(q, {
+        const check = await askClaudePlanUsage(q, {
           startedAtMs,
           timeoutMs: NORMAL_SIGN_IN_USAGE_TIMEOUT_MS,
         });
-        return { signedOut: false, answer, email: account?.email } as const;
+        return { signedOut: false, check, email: account?.email } as const;
       },
     );
     if (reply?.signedOut) return claudeUsageUnavailable("signed_out");
-    const check = claudeUsageCheckFromGetUsage(
-      reply?.answer,
-      DateTime.formatIso(yield* DateTime.now),
-    );
+    const check = reply?.check ?? claudeUsageUnavailable("unreachable");
     const ownerEmail = claudeEmailKey(reply?.email);
     return check._tag === "Fresh" && ownerEmail ? { ...check, ownerEmail } : check;
   });

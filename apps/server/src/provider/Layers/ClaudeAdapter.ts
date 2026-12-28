@@ -330,6 +330,7 @@ import {
   estimatePartialFileChangeStat,
   supportsPartialFileChangeStat,
 } from "./claudePartialToolInput.ts";
+import { isClaudeOverageCovering } from "./ClaudeUsage.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -1078,11 +1079,12 @@ export interface ClaudeAdapterLiveOptions {
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
   /**
-   * Invoked whenever the SDK reports changed rate-limit info mid-turn. The
-   * driver folds these into the instance's provider snapshot so account
-   * usage updates live instead of waiting for the next probe.
+   * Invoked whenever the SDK reports changed rate-limit info mid-turn, or a
+   * refused request brings its own. The driver folds these into the instance's
+   * provider snapshot so account usage updates live instead of waiting for the
+   * next probe.
    */
-  readonly onAccountRateLimitsUpdated?: (rateLimitInfo: SDKRateLimitInfo) => Effect.Effect<void>;
+  readonly onAccountRateLimitsUpdated?: (report: ClaudeRateLimitReport) => Effect.Effect<void>;
   /**
    * The usage limit this instance's account is stopped on, from the driver's
    * usage reading, for a limit Claude reported without its reset time.
@@ -1978,15 +1980,11 @@ export function isClaudeSharedCallResult(result: SDKResultMessage): boolean {
   );
 }
 
-/** Whether extra usage (overage) is currently covering Claude sends. */
-function isClaudeOverageCovering(info: SDKRateLimitInfo): boolean {
-  return (
-    info.overageStatus === "allowed" ||
-    info.overageStatus === "allowed_warning" ||
-    info.isUsingOverage === true ||
-    info.overageInUse === true
-  );
-}
+/** Claude's word on the account's limits, from a stream event or a refused request's error note. */
+export type ClaudeRateLimitReport = SDKRateLimitInfo & {
+  /** The model whose own weekly limit refused the request ("Fable"). Only the error note names it. */
+  readonly limitModel?: string | undefined;
+};
 
 /**
  * Whether a rate-limit report refuses the plan's ordinary usage for one of its
@@ -1994,7 +1992,7 @@ function isClaudeOverageCovering(info: SDKRateLimitInfo): boolean {
  * spend pool, and not carried on by extra usage the account pays for. Spent
  * extra usage and pooled team caps have no personal plan window to reset.
  */
-function isBlockingClaudeRateLimit(info: SDKRateLimitInfo): boolean {
+export function isBlockingClaudeRateLimit(info: SDKRateLimitInfo): boolean {
   return (
     info.status === "rejected" &&
     info.rateLimitType !== undefined &&
@@ -2052,15 +2050,22 @@ function withClaudeGroupPoolNote(
  * The rate-limit report the CLI attaches to a refused request's error note.
  * The SDK doesn't declare it, so it is read defensively.
  */
-function apiErrorRateLimitInfo(message: SDKMessage): SDKRateLimitInfo | undefined {
+function apiErrorRateLimitInfo(message: SDKMessage): ClaudeRateLimitReport | undefined {
   const params = (message as { readonly api_error_params?: unknown }).api_error_params;
   if (typeof params !== "object" || params === null) return undefined;
-  const info = (params as { readonly rate_limit_info?: unknown }).rate_limit_info;
+  const { rate_limit_info: info, limit_model: limitModel } = params as {
+    readonly rate_limit_info?: unknown;
+    readonly limit_model?: unknown;
+  };
   if (typeof info !== "object" || info === null) return undefined;
   const status = (info as { readonly status?: unknown }).status;
-  return status === "allowed" || status === "allowed_warning" || status === "rejected"
-    ? (info as SDKRateLimitInfo)
-    : undefined;
+  if (status !== "allowed" && status !== "allowed_warning" && status !== "rejected") {
+    return undefined;
+  }
+  return {
+    ...(info as SDKRateLimitInfo),
+    ...(typeof limitModel === "string" ? { limitModel } : {}),
+  };
 }
 
 /**
@@ -6178,6 +6183,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  /** Hands Claude's word on the account's limits to the driver. A failure there never ends the turn. */
+  const reportAccountRateLimits = (report: ClaudeRateLimitReport) =>
+    options?.onAccountRateLimitsUpdated
+      ? options.onAccountRateLimitsUpdated(report).pipe(Effect.ignoreCause({ log: true }))
+      : Effect.void;
+
   /**
    * The plan usage limit a failed turn stopped on, on Claude's own word: its
    * rate-limit report refused the turn, or its error is one of the CLI's
@@ -10122,11 +10133,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           rateLimits: message,
         },
       });
-      if (options?.onAccountRateLimitsUpdated) {
-        yield* options
-          .onAccountRateLimitsUpdated(message.rate_limit_info)
-          .pipe(Effect.ignoreCause({ log: true }));
-      }
+      yield* reportAccountRateLimits(message.rate_limit_info);
       return;
     }
   });
@@ -10301,6 +10308,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (goalReply !== undefined && (yield* handleGoalCommandReply(context, goalReply))) {
       return;
     }
+
+    // Some refusals, a subagent's too, come with no rate_limit_event, and only the note names the model.
+    const refusal = message.type === "assistant" ? apiErrorRateLimitInfo(message) : undefined;
+    if (refusal !== undefined) yield* reportAccountRateLimits(refusal);
 
     // Forwarded subagent conversation (`forwardSubagentText`) must never
     // reach the main-transcript handlers below. Scoped to the conversation

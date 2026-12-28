@@ -4,6 +4,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerProviderScopedUsageWindow,
   ServerSettingsError,
 } from "@threadlines/contracts";
 import { hasWeeklyReading } from "@threadlines/shared/usageAccountSelection";
@@ -35,9 +36,9 @@ import { type ClaudeUsageCheck, claudeUsageCheckFromGetUsage } from "../Layers/C
 import { mergeProviderSnapshot } from "../Layers/ProviderRegistry.ts";
 import {
   ClaudeDriver,
-  makeCachedClaudeProbe,
   makeCachedClaudeProbeHandle,
   makeClaudeChatAuthStateHandler,
+  makeClaudeRateLimitHandler,
   makeClaudeScopedWindowResolver,
   patchClaudeChatAuthState,
 } from "./ClaudeDriver.ts";
@@ -62,7 +63,7 @@ describe("Claude usage probe cache", () => {
   it.effect("shortens Windows reuse only while this account can switch", () =>
     Effect.gen(function* () {
       const settings = yield* ServerSettingsService;
-      const check = yield* makeCachedClaudeProbe({
+      const { read: check } = yield* makeCachedClaudeProbeHandle({
         instanceId,
         readStored: settings.readStored,
         platform: "win32",
@@ -99,7 +100,7 @@ describe("Claude usage probe cache", () => {
     "retains ordinary %s probe timing when opt-in cannot be read",
     (platform) =>
       Effect.gen(function* () {
-        const check = yield* makeCachedClaudeProbe({
+        const { read: check } = yield* makeCachedClaudeProbeHandle({
           instanceId,
           readStored: Effect.fail(
             new ServerSettingsError({ settingsPath: "<memory>", detail: "Unavailable" }),
@@ -118,7 +119,7 @@ describe("Claude usage probe cache", () => {
   it.effect("retries a failed probe after 30 seconds even with switching enabled", () =>
     Effect.gen(function* () {
       let attempts = 0;
-      const check = yield* makeCachedClaudeProbe({
+      const { read: check } = yield* makeCachedClaudeProbeHandle({
         instanceId,
         readStored: (yield* ServerSettingsService).readStored,
         platform: "win32",
@@ -134,6 +135,112 @@ describe("Claude usage probe cache", () => {
     }).pipe(
       Effect.provide(ServerSettingsService.layerTest({ usageSwitchAccounts: [{ instanceId }] })),
     ),
+  );
+});
+
+describe("Claude live limit reports", () => {
+  const nowMs = Date.parse(checkedAt);
+  const resetsAtSeconds = Date.parse(resetsAt) / 1000;
+  const refusal = {
+    status: "rejected",
+    rateLimitType: "seven_day_overage_included",
+    resetsAt: resetsAtSeconds,
+    limitModel: "Fable",
+  } as const;
+  const week = { usedPercent: 56, remainingPercent: 44, windowDurationMins: 10_080 };
+  /** Opus's own week, used up. */
+  const opusSpent = {
+    scopeLabel: "Opus",
+    usedPercent: 100,
+    remainingPercent: 0,
+    resetsAt: resetsAtSeconds,
+    windowDurationMins: 10_080,
+  };
+  const claudeWith = (
+    scoped: ReadonlyArray<ServerProviderScopedUsageWindow>,
+    usageEmail = first,
+  ): ServerProvider => ({
+    instanceId: ProviderInstanceId.make("claude-work"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version: "2.1.330",
+    status: "ready",
+    auth: { status: "authenticated", type: "max", email: first, usageEmail },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    accountUsage: {
+      source: "claude-oauth-usage",
+      checkedAt,
+      primaryLimitId: "claude",
+      limits: [
+        {
+          limitId: "claude",
+          secondary: week,
+          scoped,
+        },
+      ],
+    },
+  });
+  /** Sends the reports in order and says what the snapshot and the probes saw. */
+  const report = (
+    provider: ServerProvider,
+    reports: ReadonlyArray<Parameters<ReturnType<typeof makeClaudeRateLimitHandler>>[0]>,
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const current = yield* Ref.make(provider);
+      const calls: Array<string> = [];
+      const probeScope = yield* Scope.make("sequential");
+      const handle = makeClaudeRateLimitHandler({
+        getSnapshot: Ref.get(current),
+        patchSnapshot: (patch) => Ref.update(current, (value) => patch(value) ?? value),
+        invalidateUsageCaches: Effect.sync(() => void calls.push("invalidate")),
+        refresh: Effect.sync(() => void calls.push("refresh")),
+        lastProbeMsRef: yield* Ref.make(0),
+        probeScope,
+      });
+      yield* Effect.forEach(reports, handle);
+      yield* Effect.yieldNow;
+      yield* Scope.close(probeScope, Exit.void);
+      const scoped = (yield* Ref.get(current)).accountUsage?.limits[0]?.scoped;
+      return { calls, used: scoped?.map((row) => row.usedPercent) };
+    });
+
+  it.effect("shows a refused model as spent without another check", () =>
+    Effect.gen(function* () {
+      const provider = claudeWith([{ ...week, scopeLabel: "Fable" }]);
+      expect(yield* report(provider, [refusal])).toEqual({ calls: [], used: [100] });
+    }),
+  );
+
+  it.effect("reads usage again, once, when a refusal fits no window it knows", () =>
+    Effect.gen(function* () {
+      expect(yield* report(claudeWith([opusSpent]), [refusal, refusal])).toEqual({
+        calls: ["invalidate", "refresh"],
+        used: [100],
+      });
+    }),
+  );
+
+  it.effect.each([
+    { name: "another account's reading", provider: claudeWith([], second), info: refusal },
+    {
+      name: "a refusal that extra usage covers",
+      provider: claudeWith([]),
+      info: { ...refusal, overageStatus: "allowed" as const },
+    },
+    {
+      name: "a reply that was let through",
+      provider: claudeWith([]),
+      info: { ...refusal, status: "allowed" as const },
+    },
+  ])("starts no check for $name", ({ provider, info }) =>
+    Effect.gen(function* () {
+      expect((yield* report(provider, [info])).calls).toEqual([]);
+    }),
   );
 });
 
@@ -290,6 +397,28 @@ function expectNoFable(check: ClaudeUsageCheck) {
 }
 
 describe("Claude capabilities probe", () => {
+  it.effect("dates the plan's usage by when it asked, not by when the answer came", () =>
+    Effect.gen(function* () {
+      query.mockReturnValueOnce({
+        initializationResult: async () => ({ account: { email: first } }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+          vi.setSystemTime(later);
+          return {
+            rate_limits_available: true,
+            rate_limits: { seven_day: { utilization: 25, resets_at: resetsAt } },
+          };
+        },
+      });
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(checkedAt) });
+      const probe = yield* probeClaudeCapabilities(
+        { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+        {},
+      );
+      const askedAt = new Date(checkedAt).toISOString();
+      expect(probe?.usage).toMatchObject({ _tag: "Fresh", usage: { checkedAt: askedAt } });
+    }).pipe(Effect.ensuring(Effect.sync(() => vi.useRealTimers())), Effect.provide(Path.layer)),
+  );
+
   it.effect("reads each model's default before it asks for the plan's usage", () =>
     Effect.gen(function* () {
       const asked: string[] = [];
