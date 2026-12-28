@@ -150,7 +150,13 @@ export interface AgentLine {
    *  a side answer's, or the message's own for one agent writing to another.
    *  Null when nothing it wrote here carries one. */
   readonly asWritten: MessageAgentModel | null;
+  /** It came with the chat from another computer, whose accounts are not
+   *  this one's: an imported message, or a row above the line a move left. */
+  readonly brought?: true | undefined;
 }
+
+/** What says who a row's agent is, and which account it ran on. */
+export type AgentLineAuthor = Pick<AgentLine, "agent" | "turnId" | "asWritten" | "brought">;
 
 export interface TimelineRowPlacement {
   /** The row's place on its agent's line (see AgentLine). Absent for rows no
@@ -1389,6 +1395,18 @@ function placeRows(
         modelChanges,
       )
     : placeAgentLines(rows, visible, workingParticipantId, modelChanges);
+  // A later line that says a carried session was lost (`fell_back`) is this
+  // computer's own, and so is the work above it.
+  const startsHereAt = rows.findLastIndex(
+    (row) => row.kind === "moved-in" && row.movedIn.agentGot !== "fell_back",
+  );
+  const place = (row: MessagesTimelineRow, index: number, line: AgentLine | undefined) =>
+    withAgentLine(
+      row,
+      line && (index < startsHereAt || (row.kind === "message" && row.message.imported))
+        ? { ...line, brought: true }
+        : line,
+    );
   let position = 0;
   let arrival: AgentLine | undefined;
 
@@ -1400,7 +1418,7 @@ function placeRows(
     if ((row.kind === "work" || row.kind === "message") && row.sideDetail) {
       const placement =
         row.kind === "message" || !rows[index + 1] || !detail(rows[index + 1]!) ? "end" : "through";
-      return withAgentLine(row, {
+      return place(row, index, {
         placement: arrival?.placement === "through" ? "through" : arrival ? "past" : placement,
         nested: arrival ? placement : null,
         heads: false,
@@ -1416,7 +1434,7 @@ function placeRows(
       if (row.kind !== "review-arrival" && visible[index]) {
         above = row;
       }
-      return withAgentLine(row, agentLine);
+      return place(row, index, agentLine);
     }
     const padTop =
       (row.kind === "message" && row.message.role === "assistant") || isAnswerPanel(row)
@@ -1432,7 +1450,7 @@ function placeRows(
     if (visible[index]) {
       above = row;
     }
-    return withAgentLine(row.padTop === padTop ? row : { ...row, padTop }, agentLine);
+    return place(row.padTop === padTop ? row : { ...row, padTop }, index, agentLine);
   });
 }
 
@@ -1451,7 +1469,8 @@ function sameAgentLine(a: AgentLine | undefined, b: AgentLine | undefined): bool
       a.heads === b.heads &&
       a.nested === b.nested &&
       a.echoesAnswer === b.echoesAnswer &&
-      a.asWritten === b.asWritten)
+      a.asWritten === b.asWritten &&
+      a.brought === b.brought)
   );
 }
 
@@ -1875,6 +1894,18 @@ function placeAgentLines(
     first = last;
   }
   return lines;
+}
+
+/** Who wrote a message: as its whole stretch is named, or, on no agent's line, by itself. */
+export function messageAuthor(
+  row: Extract<MessagesTimelineRow, { kind: "message" }>,
+): AgentLineAuthor {
+  return {
+    agent: row.message.participantId ?? null,
+    turnId: row.agentLine?.turnId ?? row.message.turnId ?? null,
+    asWritten: row.agentLine?.asWritten ?? authorStamp(row.message),
+    brought: row.agentLine?.brought ?? row.message.imported,
+  };
 }
 
 /** How an assistant message's author was when it wrote the message. */

@@ -2,7 +2,6 @@ import { visiblePluginMentions } from "~/composerMentionPath";
 import {
   type EnvironmentId,
   type ScopedThreadRef,
-  type MessageAgentModel,
   type MessageSentFrom,
   type MessageTrigger,
   type MessageId,
@@ -217,6 +216,7 @@ import { useConnectedComputerCapability } from "../../environments/computerCapab
 import { ThreadStatusText, threadWorkingClockStartedAt } from "../sidebar/InboxRows";
 import { resolveSessionProviderRef } from "./providerIconUtils";
 import {
+  type AgentLineAuthor,
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
   deriveFindTimelineRows,
@@ -224,6 +224,7 @@ import {
   deriveRememberedMessagesTimelineRows,
   estimateTimelineRowHeight,
   hasAnswerFooter,
+  messageAuthor,
   resolveAssistantMessageCopyState,
   foldsAgentMessage,
   movedInBroughtLine,
@@ -323,6 +324,7 @@ import {
   describeRoomAgentMessage,
   describeRoomInvite,
   messageAgentLabels,
+  roomAgentLabelsFromElsewhere,
   type OwnAgentLabels,
   type RoomAgentLabel,
   type RoomAgentNames,
@@ -535,18 +537,17 @@ const TimelineRowActivityCtx = createContext<TimelineRowActivityState>(null!);
 const TimelineTurnAgentsCtx = createContext<TimelineTurnAgentsState | null>(null);
 
 /**
- * The name an author line gives an agent: `agent` is a room agent, or null for
- * the thread's own; `turnId` is the turn the stretch belongs to, null for the
- * live one; `asWritten` is how the agent was when it wrote there (AgentLine),
- * which wins when known. Its own context, since labels follow every model the
- * thread's agent is sent with, and only author lines need to hear about it.
+ * The name an author line gives an agent (AgentLineAuthor): `agent` is a room
+ * agent, or null for the thread's own; `turnId` is the turn the stretch belongs
+ * to, null for the live one; `asWritten` is how the agent was when it wrote
+ * there, which wins when known. Its own context, since labels follow every
+ * model the thread's agent is sent with, and only author lines need to hear
+ * about it.
  */
-type AgentLabelResolver = (
-  agent: ThreadParticipantId | null,
-  turnId: TurnId | null,
-  asWritten: MessageAgentModel | null,
-) => RoomAgentLabel | undefined;
+type AgentLabelResolver = (author: AgentLineAuthor) => RoomAgentLabel | undefined;
 const TimelineAgentLabelCtx = createContext<AgentLabelResolver>(() => undefined);
+/** For a row on no agent's line. */
+const THREADS_AGENT_NOW: AgentLineAuthor = { agent: null, turnId: null, asWritten: null };
 const TIMELINE_LIST_HEADER = <div className="h-3 sm:h-4" />;
 const TIMELINE_LIST_FOOTER = <div className="h-3 sm:h-4" />;
 const EMPTY_TIMELINE_SKILLS: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">> = [];
@@ -1348,14 +1349,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [roomAgents],
   );
   const resolveAgentLabel = useCallback<AgentLabelResolver>(
-    (agent, turnId, asWritten) =>
+    ({ agent, turnId, asWritten, brought }) =>
       asWritten !== null && agentModelLabeler !== null
         ? agentModelLabeler(agent, asWritten)
         : agent === null && !hasTeammates && ownAgentLabels !== null
-          ? turnId === null
-            ? ownAgentLabels.latest
-            : (ownAgentLabels.byTurn.get(turnId) ?? ownAgentLabels.unrecorded)
-          : roomAgents?.get(roomAgentKey(agent)),
+          ? brought
+            ? ownAgentLabels.unrecorded
+            : turnId === null
+              ? ownAgentLabels.latest
+              : (ownAgentLabels.byTurn.get(turnId) ?? ownAgentLabels.unrecorded)
+          : (roomAgents && brought ? roomAgentLabelsFromElsewhere(roomAgents) : roomAgents)?.get(
+              roomAgentKey(agent),
+            ),
     [agentModelLabeler, hasTeammates, ownAgentLabels, roomAgents],
   );
   const openAgentRequestByMessageId = useMemo(
@@ -1618,23 +1623,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       let hasAuthorLine = false;
       if (row.kind === "message" && row.message.role === "assistant") {
         if (authorLineMessageIds.has(row.message.id)) {
-          const agent = row.message.participantId ?? null;
-          const turnId = row.agentLine?.turnId ?? row.message.turnId ?? null;
-          const asWritten =
-            row.agentLine?.asWritten ??
-            row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
-            null;
-          hasAuthorLine =
-            agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
+          const author = messageAuthor(row);
+          hasAuthorLine = author.agent !== null || resolveAgentLabel(author) !== undefined;
         }
       } else if (
         (row.kind === "work" || row.kind === "feed" || row.kind === "review-group") &&
         row.agentLine?.heads
       ) {
         hasAuthorLine =
-          row.agentLine.agent !== null ||
-          resolveAgentLabel(row.agentLine.agent, row.agentLine.turnId, row.agentLine.asWritten) !==
-            undefined;
+          row.agentLine.agent !== null || resolveAgentLabel(row.agentLine) !== undefined;
       }
       return estimateTimelineRowHeight(row, timelineWidthRef.current, { hasAuthorLine });
     },
@@ -4334,11 +4331,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
         data-room-agent-message={message.requestKind ?? "message"}
         title={ctx.formatTimestamp(message.createdAt)}
       >
-        <AgentAuthorLine
-          agent={agentLine.agent}
-          turnId={agentLine.turnId}
-          asWritten={agentLine.asWritten}
-        >
+        <AgentAuthorLine author={agentLine}>
           <span
             className="min-w-0 truncate text-muted-foreground"
             data-room-agent-message-to=""
@@ -5242,15 +5235,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           title={showFooter ? undefined : ctx.formatTimestamp(row.message.createdAt)}
         >
           {ctx.authorLineMessageIds.has(row.message.id) ? (
-            <AgentAuthorLine
-              agent={row.message.participantId ?? null}
-              turnId={row.agentLine?.turnId ?? row.message.turnId ?? null}
-              asWritten={
-                row.agentLine?.asWritten ??
-                row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
-                null
-              }
-            />
+            <AgentAuthorLine author={messageAuthor(row)} />
           ) : null}
           {row.sideReview && (
             <RoomReviewTag request={row.sideReview} timestampFormat={ctx.timestampFormat} />
@@ -5310,13 +5295,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
  */
 function TurnChecks({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
-  const agent = use(TimelineAgentLabelCtx)(
-    row.message.participantId ?? null,
-    row.agentLine?.turnId ?? row.message.turnId ?? null,
-    row.agentLine?.asWritten ??
-      row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
-      null,
-  );
+  const agent = use(TimelineAgentLabelCtx)(messageAuthor(row));
   const actions = ctx.verificationActions;
   const agentName = agent?.name ?? actions?.agentName ?? null;
   const agentChecks =
@@ -5502,13 +5481,7 @@ function ProposedPlanTimelineRow({
 
   return (
     <div className="min-w-0 px-1">
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
+      {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
       <ProposedPlanCard
         planMarkdown={proposedPlan.planMarkdown}
         findOpenRequest={ctx.findOpenRequests.get(row.id) ?? 0}
@@ -5551,11 +5524,10 @@ function SubagentReceiptTimelineRow({
   const ctx = use(TimelineRowCtx);
   // The agent whose turn spawned this one lends its mark when nothing on
   // record says who ran it.
-  const spawner = use(TimelineAgentLabelCtx)(
-    row.agentLine?.agent ?? null,
-    row.result.turnId,
-    row.agentLine?.asWritten ?? null,
-  )?.entry;
+  const spawner = use(TimelineAgentLabelCtx)({
+    ...(row.agentLine ?? THREADS_AGENT_NOW),
+    turnId: row.result.turnId,
+  })?.entry;
   // Named as its live line named it, so the agent keeps one name as it lands.
   const displayName = formatSubagentListName(row.result);
   const summary = formatSubagentReceiptSummary(row.result.body);
@@ -5625,11 +5597,7 @@ function SubagentReceiptTimelineRow({
           the receipt names the agent; px-1 lines the name up with the text. */}
       {row.agentLine?.heads ? (
         <div className="px-1">
-          <AgentAuthorLine
-            agent={row.agentLine.agent}
-            turnId={row.agentLine.turnId}
-            asWritten={row.agentLine.asWritten}
-          />
+          <AgentAuthorLine author={row.agentLine} />
         </div>
       ) : null}
       {interactive ? (
@@ -5667,11 +5635,7 @@ function PageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "page" }> 
     <>
       {row.agentLine?.heads ? (
         <div className="px-1">
-          <AgentAuthorLine
-            agent={row.agentLine.agent}
-            turnId={row.agentLine.turnId}
-            asWritten={row.agentLine.asWritten}
-          />
+          <AgentAuthorLine author={row.agentLine} />
         </div>
       ) : null}
       <LazyAgentPageRow
@@ -5693,13 +5657,7 @@ function CommandRequestTimelineRow({
 }) {
   return (
     <div className="mx-auto max-w-4xl px-1">
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
+      {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
       <CommandRequestRow request={row.request} />
     </div>
   );
@@ -5709,13 +5667,7 @@ function WorkflowRunTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "wo
   const ctx = use(TimelineRowCtx);
   return (
     <div className="min-w-0 px-1">
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
+      {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
       <WorkflowRunCard run={row.run} actions={ctx.workflowRunActions} />
     </div>
   );
@@ -5729,13 +5681,7 @@ function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mcp-app
   }
   return (
     <div className="min-w-0 px-1">
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
+      {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
       <LazyMcpAppCard
         environmentId={ctx.activeThreadEnvironmentId}
         threadId={ctx.activeThreadId}
@@ -5776,11 +5722,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   // With live lines the count heads them on its own line; without, it stays
   // on this row.
   const countHeadsLines = onOpenAgentsPanel !== null && liveAgentRoster.rows.length > 0;
-  const spawner = use(TimelineAgentLabelCtx)(
-    row.agentLine?.agent ?? null,
-    row.agentLine?.turnId ?? null,
-    row.agentLine?.asWritten ?? null,
-  )?.entry;
+  const spawner = use(TimelineAgentLabelCtx)(row.agentLine ?? THREADS_AGENT_NOW)?.entry;
   const liveAgentCount = liveSubagents.filter((item) => isActiveSubagentStatus(item.status)).length;
   const dotsState = workingDotsStateForLabel(row.label, liveAgentCount);
   const waitingOnUser = isWaitingOnUserState(dotsState);
@@ -5801,13 +5743,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     // below keeps the word centered on the line's bend.
     <div className="py-1" data-turn-working-anchor="true">
       <div className="min-w-0 pl-1">
-        {row.agentLine?.heads ? (
-          <AgentAuthorLine
-            agent={row.agentLine.agent}
-            turnId={row.agentLine.turnId}
-            asWritten={row.agentLine.asWritten}
-          />
-        ) : null}
+        {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
         <p className="flex min-w-0 items-center gap-1.5 text-xs leading-4 text-muted-foreground/70">
           <span className="flex min-w-0 items-center gap-1 tabular-nums">
             <span
@@ -6135,13 +6071,7 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
         data-open-fold={open ? "header" : undefined}
         className="px-1 pt-1 text-[13px] leading-5 text-muted-foreground"
       >
-        {row.agentLine?.heads ? (
-          <AgentAuthorLine
-            agent={row.agentLine.agent}
-            turnId={row.agentLine.turnId}
-            asWritten={row.agentLine.asWritten}
-          />
-        ) : null}
+        {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
         <button
           type="button"
           aria-expanded={open}
@@ -6445,11 +6375,7 @@ const WorkGroupSection = memo(function WorkGroupSection({
     [entriesById],
   );
   const turnAgentTracker = useTurnAgentTracker(row.trackerTurnIds, row.trackerAgentSpawnIds);
-  const groupSpawner = use(TimelineAgentLabelCtx)(
-    row.agentLine?.agent ?? null,
-    row.agentLine?.turnId ?? null,
-    row.agentLine?.asWritten ?? null,
-  )?.entry;
+  const groupSpawner = use(TimelineAgentLabelCtx)(row.agentLine ?? THREADS_AGENT_NOW)?.entry;
   // While the turn is live, the working row at the tail carries its agents.
   const showTracker =
     turnAgentTracker.summary !== null &&
@@ -6469,13 +6395,7 @@ const WorkGroupSection = memo(function WorkGroupSection({
   return (
     <div className="min-w-0 px-1 pt-0.5" data-work-group="true">
       {/* Heading its agent's stretch, the group names the agent. */}
-      {row.agentLine?.heads ? (
-        <AgentAuthorLine
-          agent={row.agentLine.agent}
-          turnId={row.agentLine.turnId}
-          asWritten={row.agentLine.asWritten}
-        />
-      ) : null}
+      {row.agentLine?.heads ? <AgentAuthorLine author={row.agentLine} /> : null}
       {showTracker && onOpenAgentsPanel ? (
         <LiveAgentLines
           roster={anchorOwnsLiveAgents ? NO_LIVE_AGENT_LINES : turnAgentTracker.liveRoster}
@@ -6537,19 +6457,21 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
   const own = row.groups.filter(({ review }) => review === null);
   const logoOf = (label: RoomAgentLabel | undefined) =>
     label?.entry ? <ProviderInstanceIcon account={label.entry} className="size-[13px]" /> : null;
-  const ownLabel = labelOf(
-    row.participantId,
-    row.agentLine?.turnId ?? row.turnId,
-    row.agentLine?.asWritten ?? row.asWritten,
-  );
+  const author: AgentLineAuthor = {
+    agent: row.participantId,
+    turnId: row.agentLine?.turnId ?? row.turnId,
+    asWritten: row.agentLine?.asWritten ?? row.asWritten,
+    brought: row.agentLine?.brought,
+  };
+  const ownLabel = labelOf(author);
   let updateNumber = 0;
   const groups = row.groups.map(({ id, entries, review }): FeedBarGroup => {
     if (review !== null) {
-      const label = labelOf(
-        review.participantId,
-        null,
-        review.answer?.agentModels?.[roomAgentKey(review.participantId)] ?? null,
-      );
+      const label = labelOf({
+        agent: review.participantId,
+        turnId: null,
+        asWritten: review.answer?.agentModels?.[roomAgentKey(review.participantId)] ?? null,
+      });
       return {
         id,
         label: label ? `${label.name}'s answer` : "Another agent's answer",
@@ -6583,9 +6505,7 @@ function FeedTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "feed" }> 
   return (
     <div className="min-w-0 px-1 pt-0.5" data-feed={row.id}>
       <AgentAuthorLine
-        agent={row.participantId}
-        turnId={row.agentLine?.turnId ?? turnId}
-        asWritten={row.agentLine?.asWritten ?? row.asWritten}
+        author={author}
         named={row.agentLine?.heads ?? false}
         end={
           <button
@@ -8050,19 +7970,12 @@ const McpAuthReconnectCard = memo(function McpAuthReconnectCard({
  * and the name lines up with the text below.
  */
 function AgentAuthorLine({
-  agent,
-  turnId,
-  asWritten,
+  author,
   named = true,
   children,
   end,
 }: {
-  /** A room agent, or null for the thread's own. */
-  agent: ThreadParticipantId | null;
-  /** The turn the stretch belongs to; null for the live one. */
-  turnId: TurnId | null;
-  /** How the agent was when it wrote here; null when nothing says. */
-  asWritten: MessageAgentModel | null;
+  author: AgentLineAuthor;
   /** False where the rows above already name it, and only `end` shows. */
   named?: boolean;
   /** More about the message after the name: who it went to, and why. */
@@ -8070,7 +7983,8 @@ function AgentAuthorLine({
   /** What stands at the far end of the line, which then never wraps. */
   end?: ReactNode;
 }) {
-  const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
+  const { agent } = author;
+  const label = use(TimelineAgentLabelCtx)(author);
   if (end !== undefined) {
     return (
       <div className="relative mb-1 flex min-w-0 items-center gap-x-1.5 text-xs">
