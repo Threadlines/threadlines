@@ -16807,6 +16807,129 @@ describe("ProviderCommandReactor", () => {
       expect(thread?.queuedFollowUps ?? []).toEqual([]);
     });
 
+    it("steers a linked computer's message into the running turn, never one taken back or past its sender's access", async () => {
+      const verdicts = new Map<string, "run" | "taken-back" | "unknown">();
+      /** What happens while the ledger is asked about a message. */
+      const meanwhile = new Map<string, () => Promise<unknown>>();
+      const harness = await createHarness({
+        remoteRequestGate: {
+          messageVerdict: ({ messageId }) =>
+            Effect.promise(async () => {
+              const happens = meanwhile.get(messageId);
+              meanwhile.delete(messageId);
+              await happens?.();
+              return verdicts.get(messageId) ?? "run";
+            }),
+        },
+      });
+      const remoteThread = ThreadId.make("remote-thread-steered");
+      const origin = {
+        linkDeviceId: "device-windows",
+        environmentId: EnvironmentId.make("env-windows"),
+        environmentLabel: "Windows PC",
+        threadId: ThreadId.make("windows-parent"),
+        threadTitle: "Ship the release",
+      };
+      const createdAt = "2026-01-01T00:00:02.000Z";
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      const thread = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === remoteThread);
+      const queued = async () =>
+        ((await thread())?.queuedFollowUps ?? []).map((entry) => entry.messageId);
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-steered-remote-create"),
+        threadId: remoteThread,
+        projectId: asProjectId("project-1"),
+        title: "Write the changelog",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        remoteOrigin: origin,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      // The user on this computer has it at work.
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-user-starts-remote"),
+        threadId: remoteThread,
+        message: {
+          messageId: asMessageId("user-asks-remote"),
+          role: "user",
+          text: "Write it.",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      });
+      await waitFor(async () => (await thread())?.session?.status === "running");
+      const sends = async (id: string) => {
+        await dispatch({
+          type: "thread.remote-request.queue",
+          commandId: CommandId.make(`cmd-${id}`),
+          threadId: remoteThread,
+          messageId: asMessageId(id),
+          text: `Do ${id}.`,
+          fromThread: {
+            threadId: origin.threadId,
+            requestId: ChildRequestId.make(`request-${id}`),
+            kind: "request",
+            environmentId: origin.environmentId,
+          },
+          requestCeiling: { runtimeMode: "approval-required", interactionMode: "default" },
+          steer: true,
+          createdAt,
+        });
+        await harness.drain();
+      };
+
+      await sends("correction");
+      await waitFor(async () => (await queued()).length === 0);
+      expect(harness.steerTurn.mock.calls.map(([call]) => call)).toMatchObject([
+        { threadId: remoteThread, expectedTurnId: "turn-1", messageId: "correction" },
+      ]);
+      const { input } = harness.steerTurn.mock.calls[0]![0] as unknown as { input: string };
+      expect(input).toContain('"Ship the release" on "Windows PC"');
+      expect(input).toContain("sent this while you work. It is from another agent");
+      expect(
+        (await thread())?.messages.find((message) => message.id === "correction"),
+      ).toMatchObject({ turnId: "turn-1" });
+
+      // Its computer took it back, or the record can't be read just now.
+      verdicts.set("cancelled", "taken-back");
+      await sends("cancelled");
+      verdicts.set("unreadable", "unknown");
+      await sends("unreadable");
+      // Its computer takes it back after the ledger said it may run.
+      let asked = false;
+      meanwhile.set("cancelled-meanwhile", async () => {
+        asked = true;
+        await dispatch({
+          type: "thread.follow-up.unqueue",
+          commandId: CommandId.make("cmd-take-back-meanwhile"),
+          threadId: remoteThread,
+          messageId: asMessageId("cancelled-meanwhile"),
+          createdAt,
+        });
+      });
+      await sends("cancelled-meanwhile");
+      expect(asked).toBe(true);
+      // The runtime still has more access than the sender, whatever the thread says.
+      const runtime = harness.runtimeSessions.findIndex((entry) => entry.threadId === remoteThread);
+      harness.runtimeSessions[runtime] = {
+        ...harness.runtimeSessions[runtime]!,
+        runtimeMode: "full-access",
+      };
+      await sends("runtime-has-more");
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(await queued()).toEqual(["cancelled", "unreadable", "runtime-has-more"]);
+    });
+
     it("after a failed turn, sends the oldest message an agent queued when a newer one arrives (sequence 7)", async () => {
       const harness = await createHarness({
         remoteRequestGate: { messageVerdict: () => Effect.succeed("run") },

@@ -153,10 +153,16 @@ const GIT_TIMEOUT_MS = 15_000;
 /** How long a send with `steer` waits to say whether the running turn took the message. */
 const STEER_WAIT_MS = 5_000;
 const STEER_POLL_MS = 100;
+/** The same for a child on another computer, whose word on it takes a round trip. */
+const REMOTE_STEER_POLL_MS = 250;
 
 export interface ThreadToolDeps {
   readonly engine: Pick<OrchestrationEngineShape, "dispatch">;
   readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
+  /** A thread without its messages and activities. */
+  readonly readThreadState: (
+    threadId: ThreadId,
+  ) => Effect.Effect<Pick<OrchestrationThread, "childRequests"> | undefined>;
   /** The sidebar summary of an open thread: its status flags. */
   readonly readThreadShell: (
     threadId: ThreadId,
@@ -2419,6 +2425,28 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
 
   type RemoteChild = NonNullable<ReturnType<typeof remoteChildOf>>;
 
+  /**
+   * What became of a message sent to go into the running turn of a child on
+   * another computer, by what that computer said of the request: at work on it
+   * (in the running turn, or in one of its own if that had just ended), over
+   * already, still holding it, or not reached yet.
+   */
+  const remoteSteerOutcome = (parentId: ThreadId, requestId: ChildRequestId) =>
+    Effect.gen(function* () {
+      for (let waitedMs = 0; ; waitedMs += REMOTE_STEER_POLL_MS) {
+        const parent = yield* deps.readThreadState(parentId);
+        const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
+        if (request === undefined) return "over" as const;
+        if (request.status === "running" || request.status === "awaiting_background") {
+          return "steered" as const;
+        }
+        if (waitedMs >= STEER_WAIT_MS) {
+          return request.remote?.status === "sending" ? ("unsent" as const) : ("missed" as const);
+        }
+        yield* Effect.sleep(REMOTE_STEER_POLL_MS);
+      }
+    });
+
   const remoteSend = (
     scope: McpInvocationScope,
     thread: OrchestrationThread,
@@ -2471,16 +2499,42 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       ].join("\u0000");
       const requestId = ChildRequestId.make(derivedUuid(key, "request"));
       const busy = child.cachedStatus === "working" || child.cachedStatus === "needs the user";
-      const outcome = busy ? ("queued" as const) : ("sent" as const);
-      const detail = {
+      const replyComes =
+        "Its reply comes back to you as a message; end your turn if you have nothing else to do.";
+      const details = {
         sent: `Sent to ${computer.label}. Its reply comes back to you as a message when it finishes; end your turn if you have nothing else to do.`,
-        queued: `Sent to ${computer.label}; it's busy, so it takes your message after its current turn${steer ? " (a thread on another computer can't be steered)" : ""}. Its reply comes back to you as a message; end your turn if you have nothing else to do.`,
+        queued: `Sent to ${computer.label}; it's busy, so it takes your message after its current turn. ${replyComes}`,
+        steered:
+          "It's working on your message now, in the turn it was running, or in a new one if that had just ended. The reply that ends that turn comes back to you as a message; end your turn if you have nothing else to do.",
+        over: `${computer.label} is already done with your message. Its reply, or why it didn't run, comes to you as a message. If the user stopped the thread, nothing comes.`,
+        missed: `Sent to ${computer.label}, but it couldn't take your message into its running turn, so it takes it after that turn. ${replyComes}`,
+        unsent: `${computer.label} hasn't answered yet. Your message goes there once it does, into the turn it's running then if it can. ${replyComes}`,
+        waiting: `${computer.label} already has this message, and takes it after its current turn. To get something into that turn, send it in other words with \`steer\`. ${replyComes}`,
       } as const;
+      const answer = (detail: keyof typeof details) =>
+        ({
+          outcome:
+            detail === "steered"
+              ? "steered"
+              : detail === "sent" || detail === "over"
+                ? "sent"
+                : "queued",
+          detail: details[detail],
+          threadId: child.threadId,
+        }) satisfies ThreadSendResult;
       return yield* deps.requests.join(key, () =>
         Effect.gen(function* () {
           const current = (yield* deps.readThread(scope.threadId)) ?? thread;
-          if (current.childRequests.open.some((request) => request.requestId === requestId)) {
-            return { outcome, detail: detail[outcome], threadId: child.threadId };
+          const earlier = current.childRequests.open.find(
+            (request) => request.requestId === requestId,
+          );
+          if (earlier !== undefined) {
+            if (!steer) return answer(busy ? "queued" : "sent");
+            return answer(
+              earlier.steer !== true && earlier.status === "queued"
+                ? "waiting"
+                : yield* remoteSteerOutcome(scope.threadId, requestId),
+            );
           }
           const rejected = yield* dispatch({
             type: "thread.child.send",
@@ -2492,16 +2546,14 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             childThreadId: child.threadId,
             childMessageId: linkMessageId(computer.deviceId, requestId),
             text,
+            ...(steer ? { steer: true as const } : {}),
             createdAt: yield* nowIso,
           });
           if (rejected !== undefined) {
             return rejected satisfies ThreadSendResult;
           }
-          return {
-            outcome,
-            detail: detail[outcome],
-            threadId: child.threadId,
-          } satisfies ThreadSendResult;
+          if (!busy) return answer("sent");
+          return answer(steer ? yield* remoteSteerOutcome(scope.threadId, requestId) : "queued");
         }),
       );
     });

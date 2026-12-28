@@ -611,6 +611,20 @@ export function movingChildRefusal(
     : `That thread is moving to ${move.target.label}. Send it the message once it's there.`;
 }
 
+/** How a parent's message queued in `child` with `steer` is marked: for the turn running there now. */
+const steerFields = (
+  child: Pick<OrchestrationThread, "session">,
+  command: { readonly steer?: true | undefined },
+) =>
+  command.steer !== true
+    ? {}
+    : {
+        steer: true as const,
+        ...(child.session?.status === "running" && child.session.activeTurnId !== null
+          ? { steerTurnId: child.session.activeTurnId }
+          : {}),
+      };
+
 /** A message from an agent to one of its children (`thread.child.send`). */
 export function decideChildSend(
   readModel: OrchestrationReadModel,
@@ -759,14 +773,7 @@ export function decideChildSend(
           attachments: [],
           fromThread,
           ...accessFields,
-          ...(command.steer === true
-            ? {
-                steer: true as const,
-                ...(child.session?.status === "running" && child.session.activeTurnId !== null
-                  ? { steerTurnId: child.session.activeTurnId }
-                  : {}),
-              }
-            : {}),
+          ...steerFields(child, command),
           runtimeMode: child.runtimeMode,
           interactionMode: child.interactionMode,
           createdAt: command.createdAt,
@@ -921,6 +928,7 @@ function decideRemoteChildSend(
           childThreadId: remoteChild.threadId,
           childMessageId: command.childMessageId,
           text: command.text,
+          ...(command.steer === true ? { steer: true as const } : {}),
           ...accessFields,
           remote: {
             environmentId: remoteChild.environmentId,
@@ -1418,6 +1426,7 @@ export function decideRemoteRequestQueue(
           attachments: [],
           fromThread: command.fromThread,
           ...accessFields,
+          ...steerFields(thread, command),
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
           createdAt: command.createdAt,

@@ -115,6 +115,7 @@ describe("peer messages between independent local threads", () => {
           const handlers = makeThreadToolHandlers({
             engine: harness.engine,
             readThread,
+            readThreadState: readThread,
             readThreadShell: (id) =>
               harness.snapshotQuery
                 .getThreadShellById(id)

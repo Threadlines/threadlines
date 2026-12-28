@@ -3582,6 +3582,8 @@ export const OrchestrationChildRequest = Schema.Struct({
    * into the child instead).
    */
   text: Schema.optional(Schema.String),
+  /** With `text`: into the child's running turn there, if it has one. */
+  steer: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 export type OrchestrationChildRequest = typeof OrchestrationChildRequest.Type;
@@ -5022,8 +5024,7 @@ const ThreadFollowUpUnqueueCommand = Schema.Struct({
 /**
  * Send a queued message immediately: steers it into the running turn of the
  * agent it is for, or starts its turn right away when nothing is running. For
- * the user's own messages, and another thread's on this computer
- * (`isSteerableThreadMessage`).
+ * the user's own messages, and another thread's (`isSteerableThreadMessage`).
  */
 const ThreadFollowUpSendNowCommand = Schema.Struct({
   type: Schema.Literal("thread.follow-up.send-now"),
@@ -6686,6 +6687,8 @@ const ThreadRemoteRequestQueueCommand = Schema.Struct({
    * See MessageAccessFields.
    */
   ...MessageAccessFields,
+  /** Into the thread's running turn, if it has one (OrchestrationQueuedFollowUp.steer). */
+  steer: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 

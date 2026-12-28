@@ -41,8 +41,9 @@ export type ChildDeliveryRequest = Pick<
 /**
  * Whether a running request is answered by the ended turn: the turn it
  * recorded when it started ("Restart and turn binding", rule B). A request
- * from before that was kept (and a linked computer's ledger, which keeps
- * none) goes by the message that started the ended turn.
+ * from before that was kept (and a linked computer's ledger, which names one
+ * only for a message a running turn took) goes by the message that started
+ * the ended turn.
  */
 const answersRequest = (
   request: ChildDeliveryRequest,
