@@ -4439,6 +4439,123 @@ const make = Effect.gen(function* () {
       // Exception: the agent that owns the thread's goal may still report
       // goal updates or clears after another agent takes the slot.
       const eventParticipantId = event.participantId ?? null;
+      // As they stood before this event settled any.
+      let loadedSubagents: NonNullable<OrchestrationThread["subagents"]> | undefined;
+      const settleLiveSubagents = Effect.fn("settleLiveSubagents")(function* (options: {
+        readonly commandTag: string;
+        readonly summary: string;
+        readonly status: "completed" | "interrupted";
+        readonly belongsToLifecycle: (
+          subagent: NonNullable<OrchestrationThread["subagents"]>[number],
+        ) => boolean;
+      }) {
+        loadedSubagents ??= yield* readThreadSubagents(projectionSnapshotQuery, thread.id);
+        const liveSubagents = loadedSubagents.filter(
+          (subagent) =>
+            (subagent.status === "starting" ||
+              subagent.status === "running" ||
+              subagent.status === "waiting") &&
+            (subagent.agentThreadId !== null || subagent.spawnCallId !== null) &&
+            options.belongsToLifecycle(subagent),
+        );
+        for (const [index, subagent] of liveSubagents.entries()) {
+          yield* orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(event, `${options.commandTag}-${index}`),
+            threadId: thread.id,
+            activity: {
+              id: EventId.make(`${event.eventId}:${options.commandTag}:${index}`),
+              tone: "info",
+              kind: "subagent.metadata",
+              summary: options.summary,
+              payload: {
+                ...(subagent.agentThreadId ? { agentThreadId: subagent.agentThreadId } : {}),
+                ...(subagent.spawnCallId ? { callId: subagent.spawnCallId } : {}),
+                status: options.status,
+              },
+              turnId: subagent.turnId,
+              createdAt: event.createdAt,
+            },
+            createdAt: event.createdAt,
+          });
+        }
+      });
+
+      const completedTurnState =
+        event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
+      const turnWasInterrupted =
+        event.type === "turn.aborted" ||
+        completedTurnState === "interrupted" ||
+        completedTurnState === "cancelled";
+      // An interrupted turn takes every agent of the turn down with it. A
+      // turn that ended on its own can only have outlived a foreground
+      // agent by losing its stop event, because a foreground spawn blocks
+      // the turn until it returns. Background agents (spawned in the
+      // background, or moved there mid-run) legitimately keep working after
+      // the turn that spawned them, and Codex never says which is which, so
+      // only agents the provider marked foreground are settled here.
+      const settleSubagentsOfTurn = (turnId: TurnId) =>
+        settleLiveSubagents(
+          turnWasInterrupted
+            ? {
+                commandTag: "subagent-turn-aborted",
+                summary: "Subagent interrupted with its parent turn",
+                status: "interrupted",
+                belongsToLifecycle: (subagent) => sameId(subagent.turnId, turnId),
+              }
+            : {
+                commandTag: "subagent-turn-settled",
+                summary: "Subagent settled with its parent turn",
+                status: completedTurnState === "completed" ? "completed" : "interrupted",
+                belongsToLifecycle: (subagent) =>
+                  subagent.isBackgrounded === false && sameId(subagent.turnId, turnId),
+              },
+        );
+      // The session can go to another agent or login before a turn's end is
+      // read. That session is no longer this event's to change, but the turn
+      // and the agents it was waiting for still end.
+      const endTurnOfReplacedSession = Effect.fn("endTurnOfReplacedSession")(function* () {
+        const turnId = toTurnId(event.turnId);
+        if ((event.type !== "turn.completed" && event.type !== "turn.aborted") || !turnId) return;
+        const stored = yield* projectionTurnRepository.getByTurnId({ threadId: thread.id, turnId });
+        if (Option.isNone(stored)) return;
+        yield* flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.sideTurnId === undefined &&
+            sameId(pending.event.turnId, turnId),
+        );
+        yield* flushPendingSubagentResultActivities(
+          (_key, pending) => pending.threadId === thread.id && sameId(pending.event.turnId, turnId),
+        );
+        yield* settleSubagentsOfTurn(turnId);
+        yield* sealSubagentResultState(thread.id, `${thread.id}:${turnId}:`);
+        if (stored.value.state !== "running") return;
+        const state =
+          event.type === "turn.completed"
+            ? turnEndStateFromRuntime(event.payload.state)
+            : "interrupted";
+        // In a git checkout the checkpoint reactor ends the others.
+        if (
+          state !== "interrupted" &&
+          checkoutEndsTurnsWithCheckpoints(
+            yield* projectionSnapshotQuery
+              .getThreadCheckpointContext(thread.id)
+              .pipe(Effect.map(Option.getOrUndefined)),
+          )
+        ) {
+          return;
+        }
+        yield* orchestrationEngine.dispatch({
+          type: "thread.turn.complete",
+          commandId: providerCommandId(event, "turn-complete-replaced-session"),
+          threadId: thread.id,
+          turnId,
+          state,
+          completedAt: event.createdAt,
+          createdAt: event.createdAt,
+        });
+      });
       const isGoalOwnerUpdate =
         (event.type === "goal.updated" || event.type === "goal.cleared") &&
         thread.goal !== null &&
@@ -4485,6 +4602,7 @@ const make = Effect.gen(function* () {
           threadId: thread.id,
           participantId: event.participantId ?? null,
         });
+        yield* endTurnOfReplacedSession();
         // An idle agent starting a turn by itself means background work it
         // left running (a dev server that exited) woke it up. It would work
         // unseen beside the agent at work, so stop it; the report stays in
@@ -4577,6 +4695,7 @@ const make = Effect.gen(function* () {
           sessionProvider: thread.session?.providerName,
           sessionProviderInstanceId: thread.session?.providerInstanceId,
         });
+        yield* endTurnOfReplacedSession();
         return;
       }
 
@@ -4721,48 +4840,6 @@ const make = Effect.gen(function* () {
           ? yield* resolveAttribution(thread)
           : thread;
 
-      // As they stood before this event settled any.
-      let loadedSubagents: NonNullable<OrchestrationThread["subagents"]> | undefined;
-      const settleLiveSubagents = Effect.fn("settleLiveSubagents")(function* (options: {
-        readonly commandTag: string;
-        readonly summary: string;
-        readonly status: "completed" | "interrupted";
-        readonly belongsToLifecycle: (
-          subagent: NonNullable<OrchestrationThread["subagents"]>[number],
-        ) => boolean;
-      }) {
-        loadedSubagents ??= yield* readThreadSubagents(projectionSnapshotQuery, thread.id);
-        const liveSubagents = loadedSubagents.filter(
-          (subagent) =>
-            (subagent.status === "starting" ||
-              subagent.status === "running" ||
-              subagent.status === "waiting") &&
-            (subagent.agentThreadId !== null || subagent.spawnCallId !== null) &&
-            options.belongsToLifecycle(subagent),
-        );
-        for (const [index, subagent] of liveSubagents.entries()) {
-          yield* orchestrationEngine.dispatch({
-            type: "thread.activity.append",
-            commandId: providerCommandId(event, `${options.commandTag}-${index}`),
-            threadId: thread.id,
-            activity: {
-              id: EventId.make(`${event.eventId}:${options.commandTag}:${index}`),
-              tone: "info",
-              kind: "subagent.metadata",
-              summary: options.summary,
-              payload: {
-                ...(subagent.agentThreadId ? { agentThreadId: subagent.agentThreadId } : {}),
-                ...(subagent.spawnCallId ? { callId: subagent.spawnCallId } : {}),
-                status: options.status,
-              },
-              turnId: subagent.turnId,
-              createdAt: event.createdAt,
-            },
-            createdAt: event.createdAt,
-          });
-        }
-      });
-
       const now = event.createdAt;
       const eventTurnId = toTurnId(event.turnId);
       const activeTurnId = thread.session?.activeTurnId ?? null;
@@ -4865,10 +4942,6 @@ const make = Effect.gen(function* () {
             Effect.match({ onFailure: (error) => error, onSuccess: () => undefined }),
           )
         : undefined;
-      // A rejected steer can release the queue while the worker reads. The
-      // previous turn must not mark a replacement turn ready.
-      const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
-      const currentTurnId = current?.session?.activeTurnId ?? null;
       // The next turn can also be pending or running before this event is read at all. Then only the
       // stored turn tells the previous one's end from one reported for the turn now starting.
       const storedTurn =
@@ -4881,7 +4954,7 @@ const make = Effect.gen(function* () {
               )
           : undefined;
       const pendingStart =
-        storedTurn?.state === "running" && current?.session?.status === "starting"
+        storedTurn !== undefined
           ? yield* projectionTurnRepository
               .getPendingTurnStartByThreadId({ threadId: thread.id })
               .pipe(
@@ -4889,12 +4962,20 @@ const make = Effect.gen(function* () {
                 Effect.orElseSucceed(() => undefined),
               )
           : undefined;
+      // A rejected steer can release the queue while the worker reads. The
+      // previous turn must not mark a replacement turn ready. Read last, so a
+      // start accepted since the pending one was read shows as running.
+      const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
+      const currentTurnId = current?.session?.activeTurnId ?? null;
+      // The turn of the pending start is stored without its message until the provider's answer to
+      // it arrives. One with another message, or that the provider started, came before.
       const endsBeforePendingStart =
         current?.session?.status === "starting" &&
+        pendingStart !== undefined &&
         storedTurn !== undefined &&
-        (storedTurn.state !== "running" ||
-          (pendingStart !== undefined &&
-            Date.parse(storedTurn.requestedAt) < Date.parse(pendingStart.requestedAt)));
+        (storedTurn.pendingMessageId === null
+          ? storedTurn.providerInitiated === true
+          : storedTurn.pendingMessageId !== pendingStart.messageId);
       const shouldApplyThreadLifecycle = (() => {
         // Stop and rejected steering can clear the turn without replacing it.
         // Still settle its subagents, activities and failure in that case.
@@ -4946,12 +5027,6 @@ const make = Effect.gen(function* () {
         (sameId(activeTurnId ?? thread.latestTurn?.turnId, eventTurnId) ||
           storedTurn !== undefined);
       const shouldCleanUpTurn = shouldApplyThreadLifecycle || ownsPreviousTurn;
-      const completedTurnState =
-        event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
-      const turnWasInterrupted =
-        event.type === "turn.aborted" ||
-        completedTurnState === "interrupted" ||
-        completedTurnState === "cancelled";
       if (endingTurn && shouldCleanUpTurn) {
         yield* flushPendingActivityStreams(
           (_key, pending) =>
@@ -4965,29 +5040,7 @@ const make = Effect.gen(function* () {
           (_key, pending) =>
             pending.threadId === thread.id && sameId(pending.event.turnId, eventTurnId),
         );
-        // An interrupted turn takes every agent of the turn down with it. A
-        // turn that ended on its own can only have outlived a foreground
-        // agent by losing its stop event, because a foreground spawn blocks
-        // the turn until it returns. Background agents (spawned in the
-        // background, or moved there mid-run) legitimately keep working after
-        // the turn that spawned them, and Codex never says which is which, so
-        // only agents the provider marked foreground are settled here.
-        yield* settleLiveSubagents(
-          turnWasInterrupted
-            ? {
-                commandTag: "subagent-turn-aborted",
-                summary: "Subagent interrupted with its parent turn",
-                status: "interrupted",
-                belongsToLifecycle: (subagent) => sameId(subagent.turnId, eventTurnId),
-              }
-            : {
-                commandTag: "subagent-turn-settled",
-                summary: "Subagent settled with its parent turn",
-                status: completedTurnState === "completed" ? "completed" : "interrupted",
-                belongsToLifecycle: (subagent) =>
-                  subagent.isBackgrounded === false && sameId(subagent.turnId, eventTurnId),
-              },
-        );
+        yield* settleSubagentsOfTurn(eventTurnId);
       }
 
       if (
