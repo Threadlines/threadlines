@@ -50,6 +50,7 @@ import {
   reduceDesktopUpdateStateOnDownloadComplete,
   reduceDesktopUpdateStateOnDownloadFailure,
   classifyUpdaterRequestFailure,
+  describeInstallFailure,
   describeUpdaterRequestFailure,
   reduceDesktopUpdateStateOnDownloadProgress,
   reduceDesktopUpdateStateOnDownloadStart,
@@ -784,7 +785,11 @@ const make = Effect.gen(function* () {
     // the backend again for a file that no longer exists.
     const missing = cause instanceof Error && "code" in cause && cause.code === "ENOENT";
     yield* updateState((current) =>
-      reduceDesktopUpdateStateOnInstallFailure(current, message, missing),
+      reduceDesktopUpdateStateOnInstallFailure(
+        current,
+        Option.isSome(config.appImagePath) ? describeInstallFailure(cause, message) : message,
+        missing,
+      ),
     );
     yield* backendManager.start;
     yield* launchScripts.start;

@@ -191,10 +191,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
               args: [],
               lockKey: "pi-runtime",
               run: Effect.gen(function* () {
-                const latest = yield* resolveLatestProviderVersion(NO_MAINTENANCE);
+                const latest = yield* resolveLatestProviderVersion(NO_MAINTENANCE, {
+                  retryFailed: true,
+                });
                 if (!latest) {
                   return yield* Effect.fail({
-                    message: "Threadlines couldn't reach npm to find Pi's newest version.",
+                    message:
+                      "Couldn't get Pi's newest version from npm. Check your internet connection, then try again.",
                   });
                 }
                 const version = yield* managed

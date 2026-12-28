@@ -4372,6 +4372,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                       status: "active",
                       limit: { context: 200_000, output: 16_000 },
                       cost: [{ input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }],
+                      capabilities: { tools: true, input: ["text", "image", "pdf"], output: [] },
                       variants: [{ id: "high" }],
                     },
                     {
@@ -4382,6 +4383,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                       status: "active",
                       limit: { context: 131_072, output: 8_192 },
                       cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+                      capabilities: { tools: true, input: ["text"], output: ["text"] },
                       variants: [],
                     },
                     // Without a price, it's no sign that an account is connected.
@@ -4486,6 +4488,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             assert.strictEqual(zen?.isDefault, undefined);
             assert.strictEqual(zen?.metaLabel, "128K ctx");
             assert.strictEqual(zen?.promoLabel, "Free");
+
+            // What each model takes, and nothing for one OpenCode doesn't say it about.
+            assert.deepStrictEqual(
+              catalog.models.map((model) => model.capabilities?.inputModalities),
+              [["text", "image"], ["text"], undefined],
+            );
 
             // Non-Zen zero-cost model (e.g. local Ollama) omits the "Free" promo chip.
             assert.deepStrictEqual(

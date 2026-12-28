@@ -89,6 +89,7 @@ import {
   isVerificationRunning,
   verificationFixMessageId,
 } from "@threadlines/shared/threadVerification";
+import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
@@ -251,6 +252,7 @@ import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
 import { useChatFindStore } from "../chatFindStore";
 import { installFindRegionTracking, resolveFindShortcutOwner } from "../lib/findShortcutOwner";
 import { selectedChatText } from "./chat/chatFind/chatFindSelection";
+import { MIN_CHAT_WIDTH_BESIDE_BROWSER_PX, usePublishBrowserBesideChat } from "../mainAreaLayout";
 import {
   RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY,
   draftRightPanelStateKey,
@@ -3901,6 +3903,7 @@ export default function ChatView(props: ChatViewProps) {
   // screen but a phone's (a small touch screen); narrow desktop windows keep it.
   const isPhoneLayout = useIsMobile() && isCoarsePointer;
   const browserFullWidth = browserExpanded || isPhoneLayout;
+  usePublishBrowserBesideChat(browserOpen && !browserFullWidth);
   const canFindInChat = isServerThread && !(browserOpen && browserFullWidth) && !isPhoneLayout;
   useEffect(() => {
     useChatFindStore.getState().setAvailable(canFindInChat);
@@ -6158,7 +6161,7 @@ export default function ChatView(props: ChatViewProps) {
   });
 
   const onRevertToTurnCount = useCallback(
-    async (turnCount: number, revertedMessage?: RevertedMessage) => {
+    async (turnCount: number, keepsEarlierMessages: boolean, revertedMessage?: RevertedMessage) => {
       const api = readEnvironmentApi(environmentId);
       if (!api || !activeThread || isRevertingCheckpoint) return;
 
@@ -6197,6 +6200,7 @@ export default function ChatView(props: ChatViewProps) {
         revertedMessage,
         view: buildRevertConfirmView({
           turnCount,
+          keepsEarlierMessages,
           isWorktreeThread: activeThread.worktreePath !== null,
           plan,
         }),
@@ -7235,6 +7239,7 @@ export default function ChatView(props: ChatViewProps) {
     ) => {
       const accepted = () => {
         if (startsInstall) void startGettingStarted(threadRefForSend);
+        toastManager.closeFailure("Couldn't send the message", threadRefForSend);
         return onAccepted();
       };
       dispatchedSend = { command, onAccepted: accepted };
@@ -10792,6 +10797,9 @@ export default function ChatView(props: ChatViewProps) {
       : undefined;
     void onRevertToTurnCountRef.current(
       targetTurnCount,
+      activeThreadMessagesRef.current?.find(
+        (message) => message.role === "user" && !isTurnAside(message),
+      )?.id !== messageId,
       revertedMessage && revertedMessageText && revertedMessageText.trim().length > 0
         ? {
             text: revertedMessageText,
@@ -11307,6 +11315,7 @@ export default function ChatView(props: ChatViewProps) {
       isGeneralChat={isGeneralChatThread}
       isGitRepo={isGitRepo}
       gitMissing={gitStatusQuery.data?.gitMissing === true}
+      gitUntrusted={gitStatusQuery.data?.untrustedRepository !== undefined}
       openInCwd={isGeneralChatThread ? (isServerThread ? gitCwd : null) : gitCwd}
       projectCwd={
         isGeneralChatThread ? (isServerThread ? gitCwd : null) : (activeProject?.cwd ?? null)
@@ -11783,7 +11792,14 @@ export default function ChatView(props: ChatViewProps) {
               "@container/side-chat relative flex min-h-0 min-w-0 flex-col",
               browserOpen && browserFullWidth && "hidden",
             )}
-            style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
+            style={
+              browserOpen
+                ? {
+                    flex: `${splitChatFraction} 1 0%`,
+                    minWidth: `min(${MIN_CHAT_WIDTH_BESIDE_BROWSER_PX}px, 60%)`,
+                  }
+                : { flex: "1 1 0%" }
+            }
           >
             {/* Messages Wrapper */}
             <div className="relative flex min-h-0 flex-1 flex-col">

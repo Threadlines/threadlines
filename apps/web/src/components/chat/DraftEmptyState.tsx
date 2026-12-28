@@ -63,7 +63,7 @@ import { THREAD_MAP_MIN_DRAWN_WIDTH } from "./ProjectThreadMap.logic";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { DraftLiveLine } from "./DraftLiveLine";
 import { PickUp, WhatChangedPrompt } from "./PickUp";
-import { recordFirstChatStep, starterPrompts } from "./firstChat";
+import { recordFirstChatStep, starterPrompts, useIsEmptyProject } from "./firstChat";
 import {
   useDraftScreenNoticeLifetime,
   useDraftScreenNoticeStore,
@@ -520,10 +520,11 @@ function StarterPrompts({
       : null,
   );
   const status = useGitStatus({ environmentId, cwd: projectCwd, localOnly: true });
+  const isEmpty = useIsEmptyProject(environmentId, projectCwd);
   if (!isOffered) return null;
   return (
     <div className={STARTER_ROW_CLASS} data-testid="starter-prompts">
-      {starterPrompts(isGeneralChat, status.data?.isRepo !== false).map(({ id, text }) => (
+      {starterPrompts(isGeneralChat, status.data?.isRepo !== false, isEmpty).map(({ id, text }) => (
         <Button
           key={id}
           size="sm"

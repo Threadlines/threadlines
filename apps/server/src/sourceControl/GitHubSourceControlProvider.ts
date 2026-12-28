@@ -264,8 +264,7 @@ export const discovery = {
   // means there is one, not that anyone is signed out.
   authTimedOutDetail: tooSlowDetail("GitHub"),
   refineUnknownRemote: refineUnknownGitHubRemote,
-  installHint:
-    "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).",
+  installHint: "Install GitHub CLI from https://cli.github.com or with your package manager.",
 } satisfies SourceControlProviderDiscovery.SourceControlCliDiscoverySpec;
 
 // Match gh pr list's creation order. GitManager ranks the resulting candidates by update time.

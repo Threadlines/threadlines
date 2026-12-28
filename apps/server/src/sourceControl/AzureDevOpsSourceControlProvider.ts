@@ -110,7 +110,7 @@ export const discovery = {
           detail:
             "Azure CLI is installed, but the `azure-devops` extension is missing. Run `az extension add --name azure-devops`.",
           installHint:
-            "Install the Azure DevOps CLI extension with `az extension add --name azure-devops`.",
+            "Run az extension add --name azure-devops in a terminal to add Azure DevOps.",
         };
       }
       return {
@@ -128,7 +128,7 @@ export const discovery = {
   authArgs: ["account", "show", "--query", "user.name", "-o", "tsv"],
   parseAuth: parseAzureAuth,
   installHint:
-    "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.",
+    "Install Azure CLI from https://aka.ms/azure-cli, then run az extension add --name azure-devops in a terminal.",
 } satisfies SourceControlProviderDiscovery.SourceControlCliDiscoverySpec;
 
 export const makeDiscovery = Effect.fn("makeAzureDevOpsDiscovery")(function* (options?: {

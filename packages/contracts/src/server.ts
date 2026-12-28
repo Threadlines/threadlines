@@ -1288,6 +1288,10 @@ export class ServerProviderDataSharingError extends Schema.TaggedError<ServerPro
 export const ServerProviderMaintenanceAction = Schema.Literals(["update", "install", "repair"]);
 export type ServerProviderMaintenanceAction = typeof ServerProviderMaintenanceAction.Type;
 
+/** `updateState.message` of a run that is still going long after most have finished. */
+export const PROVIDER_MAINTENANCE_SLOW_MESSAGE =
+  "This is taking longer than usual. A slow connection can do that.";
+
 export const ServerProviderUpdateInput = Schema.Struct({
   provider: ProviderDriverKind,
   instanceId: Schema.optionalKey(ProviderInstanceId),

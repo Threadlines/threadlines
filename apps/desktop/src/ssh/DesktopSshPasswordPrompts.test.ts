@@ -70,6 +70,8 @@ function makeElectronWindowLayer(window: ReturnType<typeof makeTestWindow>["wind
     ElectronWindow.ElectronWindow,
     ElectronWindow.ElectronWindow.of({
       workAreaSize: Effect.succeed({ width: 1920, height: 1080 }),
+      workAreaOf: () => Effect.die("unexpected workAreaOf"),
+      onDisplaysChanged: () => Effect.die("unexpected onDisplaysChanged"),
       create: () => Effect.die("unexpected BrowserWindow creation"),
       main: Effect.succeed(Option.some(window as Electron.BrowserWindow)),
       currentMainOrFirst: Effect.succeed(Option.some(window as Electron.BrowserWindow)),

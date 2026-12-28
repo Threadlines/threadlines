@@ -175,6 +175,29 @@ export function describeUpdaterRequestFailure(cause: unknown, fallback: string):
   }
 }
 
+/**
+ * What the user reads when Restart couldn't install the update. An AppImage
+ * is replaced where it lies: the old file is deleted first (`unlink`), which
+ * fails when it was moved since it was opened, or its folder is read-only.
+ */
+export function describeInstallFailure(cause: unknown, fallback: string): string {
+  const { code, syscall } = (cause ?? {}) as {
+    readonly code?: unknown;
+    readonly syscall?: unknown;
+  };
+  if (syscall !== "unlink") return fallback;
+  switch (code) {
+    case "ENOENT":
+      return "Threadlines can't find its own file, which may have been moved. Quit it, open it from where it is now, then update again.";
+    case "EACCES":
+    case "EPERM":
+    case "EROFS":
+      return "Threadlines can't update itself in this folder. Quit it, move its file to your home folder, open it there, then update again.";
+    default:
+      return fallback;
+  }
+}
+
 export function reduceDesktopUpdateStateOnDownloadFailure(
   state: DesktopUpdateState,
   message: string,

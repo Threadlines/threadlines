@@ -44,6 +44,7 @@ import {
   nodeSatisfiesRange,
   runNode,
 } from "../acpRegistry/NpmPackage.ts";
+import { downloadProxyEnv } from "../managedRuntime/downloadProxy.ts";
 import {
   type ManagedNode,
   type ManagedNodePaths,
@@ -89,7 +90,7 @@ const CURSOR_SDK_PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
 
 const PAYLOAD_DIR = "payload";
 const NEEDED_DISK_BYTES = 160 * 1024 * 1024;
-const NPM_INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
+const NPM_INSTALL_TIMEOUT_MS = 60 * 60 * 1000;
 const NPM_VIEW_TIMEOUT_MS = 2 * 60 * 1000;
 const LOCK_WAIT_MS = 10_000;
 const LOCK_POLL_MS = 100;
@@ -403,7 +404,11 @@ export function makeCursorSdkRuntime(options: CursorSdkRuntimeOptions): CursorSd
               node: node.node,
               args: [node.npmCli, ...args],
               cwd,
-              env: managedNodeEnvironment(options.env ?? process.env, node.binDir, platform),
+              env: managedNodeEnvironment(
+                { ...(options.env ?? process.env), ...downloadProxyEnv(options.env) },
+                node.binDir,
+                platform,
+              ),
               signal,
               timeoutMs,
               ...(onLine ? { onLine } : {}),

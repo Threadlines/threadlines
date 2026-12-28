@@ -929,6 +929,15 @@ const VcsStatusLocalShape = {
    * Absent on statuses from servers that predate it.
    */
   gitMissing: Schema.optional(Schema.Boolean),
+  /**
+   * The directory holds a repository, but another account owns it and Git
+   * won't open it: `isRepo` is false and `git init` can't help. Carries the
+   * command Git gives for trusting the folder. Absent on statuses from servers
+   * that predate it.
+   */
+  untrustedRepository: Schema.optional(
+    Schema.Struct({ trustCommand: TrimmedNonEmptyStringSchema }),
+  ),
   storedWorktreeThreadId: Schema.optional(Schema.String),
   /** Resolved repository root used for status and source-control actions. */
   repositoryRoot: Schema.optional(TrimmedNonEmptyStringSchema),
@@ -987,6 +996,11 @@ const VcsStatusRemoteShape = {
   pushAheadCount: Schema.optional(NonNegativeInt),
   /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
   pushBehindCount: Schema.optional(NonNegativeInt),
+  /**
+   * True when the remote has no branches yet, so the next push makes its
+   * first one. Absent otherwise, and on statuses from servers that predate it.
+   */
+  awaitsFirstPush: Schema.optional(Schema.Boolean),
   pr: Schema.NullOr(VcsStatusChangeRequest),
 };
 

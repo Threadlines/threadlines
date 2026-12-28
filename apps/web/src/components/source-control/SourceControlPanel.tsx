@@ -184,6 +184,7 @@ import { GitIdentityDialog } from "./GitIdentityDialog";
 import { GitPullDialogs, type GitPullTarget, refreshGitCheckout, useGitPull } from "./GitPullFlow";
 import { useParentRepositoryApproval } from "./parentRepositoryApproval";
 import { ProviderReviewDialog } from "./ProviderReviewDialog";
+import { CopyButton } from "../CopyButton";
 import { SourceControlIcon } from "../Icons";
 import { SourceControlLinksMenu } from "./SourceControlLinksMenu";
 import { deriveSourceControlQuickLinks } from "~/lib/sourceControlQuickLinks";
@@ -240,6 +241,7 @@ import { Skeleton } from "../ui/skeleton";
 import { Textarea } from "../ui/textarea";
 import { GraphNodeHalo, SectionLabel } from "../ui/threadline";
 import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
+import { describeFailureReason } from "../ui/toast.logic";
 import { copyWithNotice } from "../ui/copyWithNotice";
 import {
   type FileActionTarget,
@@ -1608,7 +1610,7 @@ function DelayedSourceControlNameTooltip({
 }
 
 function toGitActionErrorMessage(error: unknown): string {
-  return formatGitErrorMessage(error);
+  return describeFailureReason(formatGitErrorMessage(error));
 }
 
 /** Nothing was committed: the agent that writes the message couldn't. */
@@ -2566,6 +2568,42 @@ function GitMissingCard({
   );
 }
 
+/** Git refuses to read a folder another account owns until someone allows it. */
+function UntrustedRepositoryCard({
+  trustCommand,
+  isChecking,
+  onCheckAgain,
+}: {
+  readonly trustCommand: string;
+  readonly isChecking: boolean;
+  readonly onCheckAgain: () => void;
+}) {
+  return (
+    <section className="mb-3 rounded-md border border-border/70 bg-background/40 px-3 py-3 text-xs">
+      <p className="font-medium text-foreground">Another account owns this folder</p>
+      <p className="mt-1 text-muted-foreground">
+        Git won't open this repository because another account on this computer owns the folder. If
+        you trust the folder, run this command in a terminal, then check again.
+      </p>
+      <code className="mt-2 block rounded bg-muted px-2 py-1 font-mono break-all select-text">
+        {trustCommand}
+      </code>
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <CopyButton value={trustCommand} label="Copy command" />
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          disabled={isChecking}
+          onClick={onCheckAgain}
+        >
+          {isChecking ? "Checking" : "Check again"}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 export function SourceControlPanel({
   target,
   activeThreadRef,
@@ -3432,10 +3470,11 @@ export function SourceControlPanel({
         if (defaultBranchPushPolicy === "feature_branch") {
           createFeatureBranch = true;
         } else if (
-          defaultBranchPushPolicy === "allow" &&
+          (defaultBranchPushPolicy === "allow" || status?.awaitsFirstPush) &&
           (action === "push" || action === "commit_push")
         ) {
-          // Proceed directly on the default branch as configured.
+          // Allowed by the setting, or the remote has no branches yet: the first
+          // commits of a repository belong on its default branch.
         } else if (
           action === "push" ||
           action === "create_pr" ||
@@ -3751,6 +3790,7 @@ export function SourceControlPanel({
       sourceControlPresentation.terminology,
       stagedChangeFiles,
       status?.aheadCount,
+      status?.awaitsFirstPush,
       status?.hasUpstream,
       status?.hasWorkingTreeChanges,
       status?.isDefaultRef,
@@ -4878,11 +4918,47 @@ export function SourceControlPanel({
   const hasCommitMessage = commitMessage.trim().length > 0;
   const showCommitMessageEditor = commitMessageEditorOpen || hasCommitMessage;
   const renderCommitMessageEditor = showCommitMessageEditor || commitMessageEditorMounted;
+  const commitMessageRef = useRef(commitMessage);
+  commitMessageRef.current = commitMessage;
+  const pointerHeldRef = useRef(false);
+  const closeEditorOnReleaseRef = useRef(false);
   const closeEmptyCommitMessageEditor = useCallback(() => {
-    if (commitMessage.trim().length === 0) {
+    if (pointerHeldRef.current) {
+      closeEditorOnReleaseRef.current = true;
+      return;
+    }
+    if (commitMessageRef.current.trim().length === 0) {
       setCommitMessageEditorOpen(false);
     }
-  }, [commitMessage]);
+  }, []);
+
+  // Folding the empty box moves the buttons below it. A press that starts on one
+  // of them must also end on it, or the click is lost, so the fold waits for it.
+  useEffect(() => {
+    if (!commitMessageEditorOpen) return;
+    let closeTimeoutId: number | undefined;
+    const press = () => {
+      pointerHeldRef.current = true;
+      closeEditorOnReleaseRef.current = false;
+    };
+    const release = () => {
+      pointerHeldRef.current = false;
+      if (!closeEditorOnReleaseRef.current) return;
+      closeEditorOnReleaseRef.current = false;
+      // The click comes right after the release.
+      closeTimeoutId = window.setTimeout(closeEmptyCommitMessageEditor, 0);
+    };
+    window.addEventListener("pointerdown", press, true);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    return () => {
+      window.clearTimeout(closeTimeoutId);
+      window.removeEventListener("pointerdown", press, true);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+      pointerHeldRef.current = false;
+    };
+  }, [closeEmptyCommitMessageEditor, commitMessageEditorOpen]);
 
   useEffect(() => {
     if (showCommitMessageEditor) {
@@ -5575,6 +5651,12 @@ export function SourceControlPanel({
             }
             onCheckAgain={checkForGit}
           />
+        ) : status?.untrustedRepository ? (
+          <UntrustedRepositoryCard
+            trustCommand={status.untrustedRepository.trustCommand}
+            isChecking={isManualRefreshPending}
+            onCheckAgain={checkForGit}
+          />
         ) : status?.isRepo === false && !checkoutRecoveryView.recovery ? (
           <NoRepoInitCard
             environmentId={environmentId}
@@ -6123,7 +6205,11 @@ export function SourceControlPanel({
                 <CommitGraphSkeleton />
               ) : !status.isRepo ? (
                 <CommitGraphMessage>
-                  {status.gitMissing ? "Git isn't installed" : "No Git repository"}
+                  {status.gitMissing
+                    ? "Git isn't installed"
+                    : status.untrustedRepository
+                      ? "Another account owns this folder"
+                      : "No Git repository"}
                 </CommitGraphMessage>
               ) : isCommitGraphInitialLoading ? (
                 <CommitGraphSkeleton />

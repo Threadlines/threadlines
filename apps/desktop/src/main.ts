@@ -24,6 +24,7 @@ import * as ElectronApp from "./electron/ElectronApp.ts";
 import * as ElectronDialog from "./electron/ElectronDialog.ts";
 import * as ElectronMenu from "./electron/ElectronMenu.ts";
 import * as ElectronProtocol from "./electron/ElectronProtocol.ts";
+import * as ElectronProxy from "./electron/ElectronProxy.ts";
 import * as DesktopSecretStorage from "./electron/ElectronSafeStorage.ts";
 import * as ElectronGlobalShortcut from "./electron/ElectronGlobalShortcut.ts";
 import * as ElectronShell from "./electron/ElectronShell.ts";
@@ -346,6 +347,7 @@ const electronLayer = Layer.mergeAll(
   ElectronTheme.layer,
   ElectronTray.layer,
   ElectronPowerSaveBlocker.layer,
+  ElectronProxy.layer,
   ElectronUpdater.layer,
   ElectronWindow.layer,
   Layer.succeed(DesktopIpc.DesktopIpc, DesktopIpc.make(Electron.ipcMain)),

@@ -61,6 +61,7 @@ import {
 import {
   canonicalHostFromUrl,
   detectSourceControlProviderFromRemoteUrl,
+  describeSourceControlToolFailure,
   getChangeRequestTerminologyForKind,
   parseChangeRequestUrl,
   type ChangeRequestTerminology,
@@ -1434,6 +1435,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       ...(details.pushBehindCount !== undefined
         ? { pushBehindCount: details.pushBehindCount }
         : {}),
+      ...(details.awaitsFirstPush ? { awaitsFirstPush: true } : {}),
       pr,
     } satisfies VcsStatusRemoteResult;
   });
@@ -2778,6 +2780,52 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     return `${stripped[0]?.toUpperCase() ?? ""}${stripped.slice(1)}`;
   };
 
+  /** Says a missing or signed-out host tool in plain words and leaves other errors alone. */
+  const explainToolFailure = (operation: string) => (error: GitManagerServiceError) => {
+    const reason =
+      error._tag === "SourceControlProviderError"
+        ? describeSourceControlToolFailure(error.provider, error.detail)
+        : null;
+    return reason === null ? error : gitManagerError(operation, reason, error);
+  };
+
+  /**
+   * Fails when the host's tool is missing or signed out, so nothing is branched,
+   * committed or pushed for a pull request that can't be opened. Any other
+   * trouble is left for the step it belongs to.
+   */
+  const requireChangeRequestTool = Effect.fn("requireChangeRequestTool")(function* (
+    operation: string,
+    cwd: string,
+  ) {
+    yield* Effect.gen(function* () {
+      const vcs = yield* resolveVcsCore(cwd);
+      const details = yield* vcs.core.statusDetails(cwd);
+      const targetContext = details.branch
+        ? (yield* resolveBranchHeadContext(cwd, {
+            branch: details.branch,
+            upstreamRef: details.upstreamRef,
+            ...(details.pushRef !== undefined ? { pushRef: details.pushRef } : {}),
+            ...(details.pushRemoteName !== undefined
+              ? { pushRemoteName: details.pushRemoteName }
+              : {}),
+          })).targetContext
+        : null;
+      const provider = yield* sourceControlProviderForContext(cwd, targetContext);
+      yield* provider.getDefaultBranch({
+        cwd,
+        ...(targetContext ? { context: targetContext } : {}),
+      });
+    }).pipe(
+      Effect.mapError(explainToolFailure(operation)),
+      Effect.catch((error) =>
+        error._tag === "GitManagerError" && error.operation === operation
+          ? Effect.fail(error)
+          : Effect.void,
+      ),
+    );
+  });
+
   const runPrStep = Effect.fn("runPrStep")(function* (
     textGenerationSelections: TextGenerationSelections,
     cwd: string,
@@ -2824,7 +2872,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const provider = yield* sourceControlProviderForContext(cwd, headContext.targetContext);
     const terms = getChangeRequestTerminologyForKind(provider.kind);
 
-    const existing = yield* findOpenPr(cwd, headContext);
+    const existing = yield* findOpenPr(cwd, headContext).pipe(
+      Effect.mapError(explainToolFailure("runPrStep")),
+    );
     if (existing) {
       return {
         status: "opened_existing" as const,
@@ -3046,7 +3096,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       }),
       readLatestCommitSubject(input.cwd),
       featureBranchMode
-        ? Effect.succeed(null)
+        ? requireChangeRequestTool("preparePullRequestDraft", input.cwd).pipe(Effect.as(null))
         : findOpenPr(input.cwd, headContext).pipe(
             Effect.map((pr) =>
               pr
@@ -3060,7 +3110,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                   }
                 : null,
             ),
-            Effect.catch(() => Effect.succeed(null)),
+            Effect.mapError(explainToolFailure("preparePullRequestDraft")),
+            Effect.catch((error) =>
+              error._tag === "GitManagerError" ? Effect.fail(error) : Effect.succeed(null),
+            ),
           ),
     ]);
 
@@ -3540,14 +3593,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       branchPrefix,
     );
 
-    if (vcs.kind === "jj") {
-      // On Jujutsu, create and select the bookmark without running `jj new`
-      // so uncommitted edits in `@` stay ready for the commit step.
-      yield* vcs.core.createRef({ cwd, refName: resolvedBranch, switchRef: true });
-    } else {
-      yield* gitCore.createRef({ cwd, refName: resolvedBranch });
-      yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));
-    }
+    // On Jujutsu this selects the bookmark without running `jj new`, so
+    // uncommitted edits in `@` stay ready for the commit step.
+    yield* vcs.core.createRef({ cwd, refName: resolvedBranch, switchRef: true });
     if (sourcePushRemote) {
       yield* gitCore
         .execute({
@@ -3690,6 +3738,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             "runStackedAction",
             "Cannot create a pull request from detached HEAD.",
           );
+        }
+
+        if (wantsPr && (effectiveFeatureBranch || wantsCommit || wantsPush)) {
+          yield* requireChangeRequestTool("runStackedAction", input.cwd);
         }
 
         let branchStep: { status: "created" | "skipped_not_requested"; name?: string };

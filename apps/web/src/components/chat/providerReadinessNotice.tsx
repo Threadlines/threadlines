@@ -78,16 +78,17 @@ export function buildProviderSignInNotice({
 }
 
 /**
- * Same shape for a provider whose CLI is missing. There is nothing to sign in
- * to yet, so the action routes to the place that lists install and sign-in
- * steps. On a computer Settings doesn't show (`elsewhere`), that place is
+ * Same shape for a provider whose CLI is missing (there is nothing to sign in
+ * to yet), or that is signed out and can't be signed in from here: the action
+ * routes to the place that lists install and sign-in steps. On a computer Settings doesn't show (`elsewhere`), that place is
  * the computer itself, so the row says so instead of linking to the wrong
  * computer's settings.
  */
-export function buildProviderNotInstalledNotice({
+function buildProviderSettingsNotice({
   id,
   severity = "error",
   providerLabel,
+  signedOut,
   elsewhere = null,
   extraActions,
   onDismiss,
@@ -95,17 +96,22 @@ export function buildProviderNotInstalledNotice({
   id: string;
   severity?: ComposerNotice["severity"];
   providerLabel: string;
+  /** Installed, so all it needs is a sign-in. */
+  signedOut: boolean;
   elsewhere?: ProviderSignInElsewhere | null;
   extraActions?: ReactNode;
   onDismiss?: (() => void) | undefined;
 }): ComposerNotice {
+  const computer = elsewhere?.computerLabel ?? "the computer this thread runs on";
   return {
     id,
     severity,
-    lead: `${providerLabel} isn't installed.`,
-    detail: elsewhere
-      ? `Install it and sign in on ${elsewhere.computerLabel ?? "the computer this thread runs on"}.`
-      : "Install it and sign in from Settings.",
+    lead: signedOut ? `${providerLabel} is signed out.` : `${providerLabel} isn't installed.`,
+    detail: signedOut
+      ? `${elsewhere ? `Sign in to it on ${computer}` : "Settings shows how to sign in"}. Then click "I've signed in" to send your held message.`
+      : elsewhere
+        ? `Install it and sign in on ${computer}.`
+        : "Install it and sign in from Settings.",
     actions: (
       <>
         {elsewhere ? null : (
@@ -117,7 +123,7 @@ export function buildProviderNotInstalledNotice({
         {extraActions}
       </>
     ),
-    dismissLabel: `Dismiss ${providerLabel} install notice`,
+    dismissLabel: `Dismiss ${providerLabel} ${signedOut ? "sign-in" : "install"} notice`,
     ...(onDismiss ? { onDismiss } : {}),
   };
 }
@@ -155,20 +161,6 @@ export function buildProviderSendPreflightNotice({
         Open setup
       </Button>
     ) : null;
-  // A provider that isn't installed has nothing to sign in to yet, and one
-  // whose sign-in Threadlines can't run has no flow we can start, so both fall
-  // back to the install-and-connect notice.
-  if (prompt.reason === "notInstalled" || !prompt.canSignIn) {
-    return buildProviderNotInstalledNotice({
-      id: "provider-send-preflight",
-      severity: "warning",
-      providerLabel: prompt.providerLabel,
-      elsewhere: signIn.elsewhere,
-      extraActions: setupAction,
-      onDismiss,
-    });
-  }
-
   const confirmSignedIn = (
     <Button
       size="xs"
@@ -180,6 +172,28 @@ export function buildProviderSendPreflightNotice({
       {isRechecking ? "Checking" : "I've signed in"}
     </Button>
   );
+
+  // A provider that isn't installed has nothing to sign in to yet, and one
+  // whose sign-in Threadlines can't run has no flow we can start, so both lead
+  // to Settings.
+  if (prompt.reason === "notInstalled" || !prompt.canSignIn) {
+    const signedOut = prompt.reason === "notAuthenticated";
+    const notice = buildProviderSettingsNotice({
+      id: "provider-send-preflight",
+      severity: "warning",
+      providerLabel: prompt.providerLabel,
+      signedOut,
+      elsewhere: signIn.elsewhere,
+      extraActions: (
+        <>
+          {signedOut ? confirmSignedIn : null}
+          {setupAction}
+        </>
+      ),
+      onDismiss,
+    });
+    return signedOut && recheckFailed ? { ...notice, lead: "Still signed out." } : notice;
+  }
 
   const notice = buildProviderSignInNotice({
     id: "provider-send-preflight",

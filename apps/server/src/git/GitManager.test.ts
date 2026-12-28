@@ -2569,6 +2569,33 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
     }),
   );
 
+  it.effect("starts a feature branch with the first commit of a repository", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* runGit(repoDir, ["init", "--initial-branch=main"]);
+      yield* runGit(repoDir, ["config", "user.email", "test@example.com"]);
+      yield* runGit(repoDir, ["config", "user.name", "Test User"]);
+      yield* runGit(repoDir, ["config", "commit.gpgsign", "false"]);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      fs.writeFileSync(path.join(repoDir, "first.txt"), "first\n");
+
+      const { manager } = yield* makeManager();
+      const result = yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit_push",
+        featureBranch: true,
+        commitMessage: "First commit",
+      });
+
+      expect(result.branch.status).toBe("created");
+      expect(result.push.status).toBe("pushed");
+      expect(
+        (yield* runGit(remoteDir, ["log", "-1", "--pretty=%s", result.branch.name!])).stdout.trim(),
+      ).toBe("First commit");
+    }),
+  );
+
   it.effect("create_pr pushes a clean branch before creating the PR when needed", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("threadlines-git-manager-");
@@ -3306,36 +3333,55 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
     }),
   );
 
-  it.effect("surfaces missing gh binary errors", () =>
+  it.effect("asks for GitHub CLI before it branches, commits or pushes, then works on retry", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("threadlines-git-manager-");
       yield* initRepo(repoDir);
-      yield* runGit(repoDir, ["checkout", "-b", "feature/gh-missing"]);
       const remoteDir = yield* createBareRemote();
       yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
-      yield* runGit(repoDir, ["push", "-u", "origin", "feature/gh-missing"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      const head = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      fs.writeFileSync(path.join(repoDir, "README.md"), "changed\n");
 
-      const { manager } = yield* makeManager({
-        ghScenario: {
-          failWith: new GitHubCliError({
-            operation: "execute",
-            detail: "GitHub CLI (`gh`) is required but not available on PATH.",
-          }),
-        },
-      });
+      const ghScenario: FakeGhScenario = {
+        failWith: new GitHubCliError({
+          operation: "execute",
+          detail: "GitHub CLI (`gh`) is required but not available on PATH.",
+        }),
+      };
+      const { manager } = yield* makeManager({ ghScenario });
+      const reason =
+        "GitHub CLI isn't installed. Set it up in Settings, under Source Control, then try again.";
 
-      const errorMessage = yield* runStackedAction(manager, {
+      const prepareError = yield* manager
+        .preparePullRequestDraft({ cwd: repoDir, featureBranch: true })
+        .pipe(Effect.flip);
+      expect(prepareError).toMatchObject({ detail: reason });
+
+      const createPr = runStackedAction(manager, {
         cwd: repoDir,
         action: "commit_push_pr",
-      }).pipe(
-        Effect.flip,
-        Effect.map((error) => error.message),
-      );
-      expect(errorMessage).toContain("GitHub CLI (`gh`) is required");
+        featureBranch: true,
+        expectedBranch: "main",
+        expectedHeadSha: head,
+      });
+      expect(yield* createPr.pipe(Effect.flip)).toMatchObject({ detail: reason });
+      expect((yield* runGit(repoDir, ["branch", "--show-current"])).stdout.trim()).toBe("main");
+      expect((yield* runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+      expect(
+        (yield* runGit(remoteDir, ["branch", "--list"])).stdout.trim().split("\n"),
+      ).toHaveLength(1);
+
+      delete ghScenario.failWith;
+      ghScenario.prListSequence = [];
+      const result = yield* createPr;
+      expect(result.branch.status).toBe("created");
+      expect(result.push.status).toBe("pushed");
+      expect(result.pr.status).toBe("created");
     }),
   );
 
-  it.effect("surfaces gh auth errors with guidance", () =>
+  it.effect("says to sign in when GitHub CLI is signed out", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("threadlines-git-manager-");
       yield* initRepo(repoDir);
@@ -3360,7 +3406,9 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         Effect.flip,
         Effect.map((error) => error.message),
       );
-      expect(errorMessage).toContain("gh auth login");
+      expect(errorMessage).toContain(
+        "You aren't signed in to GitHub. Sign in from Settings, under Source Control, then try again.",
+      );
     }),
   );
 

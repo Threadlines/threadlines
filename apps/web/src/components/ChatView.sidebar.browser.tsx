@@ -1227,6 +1227,14 @@ describe("ChatView (full app): sidebar", () => {
       expect(document.querySelector(`[data-testid="thread-row-${workingChatId}"]`)).toBeNull();
 
       // The count is part of the button: clicking it goes where the icon does.
+      // Settings stays on screen on a small laptop with large text.
+      await mounted.setViewport({ ...DEFAULT_VIEWPORT, width: 854, height: 480 });
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-testid="rail-settings"]')!.getBoundingClientRect().bottom,
+        ).toBeLessThanOrEqual(480),
+      );
+      await mounted.setViewport(DEFAULT_VIEWPORT);
       await page.getByTestId("rail-chats-working").click();
       await waitForURL(
         mounted.router,

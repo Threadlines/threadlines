@@ -32,10 +32,10 @@ export const makeProjectNotesUndo = Effect.gen(function* () {
   const context = yield* ProjectContext;
 
   /**
-   * The thread's turns that survive a revert to `turnCount`: the same set
+   * The thread's turns that survive a revert: the same set
    * whether or not the turn projection has applied the revert yet.
    */
-  const keptTurns = (threadId: ThreadId, turnCount: number | undefined) =>
+  const keptTurns = (threadId: ThreadId, reverted: ThreadReverted["payload"] | undefined) =>
     turns
       .listByThreadId({ threadId })
       .pipe(
@@ -44,8 +44,10 @@ export const makeProjectNotesUndo = Effect.gen(function* () {
             new Set(
               rows.flatMap((row): ReadonlyArray<TurnId> =>
                 row.turnId !== null &&
-                (turnCount === undefined ||
-                  (row.checkpointTurnCount !== null && row.checkpointTurnCount <= turnCount))
+                (reverted === undefined ||
+                  (row.checkpointTurnCount !== null
+                    ? row.checkpointTurnCount <= reverted.turnCount
+                    : (reverted.earlierTurnIds ?? []).includes(row.turnId)))
                   ? [row.turnId]
                   : [],
               ),
@@ -54,7 +56,7 @@ export const makeProjectNotesUndo = Effect.gen(function* () {
       );
 
   const onReverted = (event: ThreadReverted) =>
-    keptTurns(event.payload.threadId, event.payload.turnCount).pipe(
+    keptTurns(event.payload.threadId, event.payload).pipe(
       Effect.flatMap((kept) => context.dropUndoneSuggestions(event.payload.threadId, kept)),
       Effect.catchCause((cause) =>
         Effect.logWarning("project notes: an undone turn's suggestions weren't checked", {

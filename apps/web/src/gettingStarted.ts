@@ -98,6 +98,10 @@ export function followUpFor(input: {
         label: "Plan the first step",
         prompt: "Plan the first step. Ask me anything you need to know.",
       };
+    case "plan_new_project":
+      return { label: "Build the first step", prompt: "Build the first step." };
+    case "make_web_page":
+      return { label: "Build it now", prompt: "Build it now." };
   }
 }
 

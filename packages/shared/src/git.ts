@@ -751,6 +751,60 @@ export function describeGitRemoteAuthFailure(failure: GitRemoteAuthFailure): str
   }
 }
 
+/**
+ * GitHub refuses a push that adds or changes a workflow file when the sign-in
+ * was never given the `workflow` permission.
+ */
+export function isGitHubWorkflowPermissionFailure(message: string): boolean {
+  return /without [`'"]?workflow[`'"]? scope/iu.test(message);
+}
+
+export const GITHUB_WORKFLOW_PERMISSION_REASON =
+  "GitHub needs your permission to push GitHub Actions files. Sign out of GitHub and sign in again in Settings, under Source Control, then try again.";
+
+const REPOSITORY_NOT_FOUND_PATTERN =
+  /repository not found|repository ['"][^\n'"]*['"] (?:not found|does not exist)|does not appear to be a git repository|project you were looking for could not be found/iu;
+const HOST_UNREACHABLE_PATTERN =
+  /could not resolve host(?:name)?:? ['"]?([a-z0-9.-]+)|failed to connect to ([a-z0-9.-]+)|connect to host ([a-z0-9.-]+)|connection (?:refused|reset|timed out)|network is unreachable|operation timed out/iu;
+
+export const isGitRepositoryNotFound = (message: string) =>
+  REPOSITORY_NOT_FOUND_PATTERN.test(message);
+
+/**
+ * Why Git couldn't reach or open a remote repository, in plain words, for a
+ * clone or a first push. Null when the message says something else.
+ */
+export function describeGitRemoteFailure(message: string): string | null {
+  const auth = classifyGitRemoteAuthFailure(message);
+  if (auth !== null) {
+    const host = auth.host ?? "The host";
+    // Only GitHub's sign-in in Settings also signs Git itself in.
+    const signIn =
+      auth.host === "github.com"
+        ? "sign in to GitHub in Settings, under Source Control"
+        : `sign in to ${auth.host ?? "it"} with Git in a terminal`;
+    switch (auth.kind) {
+      case "https_credentials_unavailable":
+        return `${host} asked for a sign-in, so the repository is private or the address is wrong. Check the address, or ${signIn}, then try again.`;
+      case "https_credentials_rejected":
+        return `${host} didn't accept the sign-in saved on this computer. Check it, or ${signIn} again, then try again.`;
+      case "ssh_permission_denied":
+        return `${host} didn't accept an SSH key from this computer. Add this computer's key to your account there, or use HTTPS instead.`;
+      case "ssh_host_key_verification_failed":
+        return `Git can't confirm over SSH that this is the real ${auth.host ?? "host"}. Connect to it once in a terminal to confirm it, or use HTTPS instead.`;
+    }
+  }
+  if (isGitRepositoryNotFound(message)) {
+    return "There is no repository at this address, or your account can't open it. Check the address and your sign-in, then try again.";
+  }
+  const unreachable = HOST_UNREACHABLE_PATTERN.exec(message);
+  if (unreachable !== null) {
+    const host = unreachable[1] ?? unreachable[2] ?? unreachable[3];
+    return `This computer couldn't reach ${host ?? "the host"}. Check the address and your internet connection, then try again.`;
+  }
+  return isGitHubWorkflowPermissionFailure(message) ? GITHUB_WORKFLOW_PERMISSION_REASON : null;
+}
+
 const FULL_COMMIT_SHA_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
 
 /**
@@ -1054,6 +1108,9 @@ export function formatGitErrorMessage(error: unknown): string {
   const authFailure = classifyGitRemoteAuthFailure(message);
   if (authFailure) {
     return describeGitRemoteAuthFailure(authFailure);
+  }
+  if (isGitHubWorkflowPermissionFailure(message)) {
+    return GITHUB_WORKFLOW_PERMISSION_REASON;
   }
 
   return (error instanceof Error ? gitErrorDetail(error) : null) ?? message;
@@ -1483,6 +1540,7 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
     ...(status.pushRef === undefined ? {} : { pushRef: status.pushRef }),
     ...(status.pushAheadCount === undefined ? {} : { pushAheadCount: status.pushAheadCount }),
     ...(status.pushBehindCount === undefined ? {} : { pushBehindCount: status.pushBehindCount }),
+    ...(status.awaitsFirstPush === undefined ? {} : { awaitsFirstPush: status.awaitsFirstPush }),
     pr: status.pr,
   };
 }
@@ -1496,6 +1554,9 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
     // plain "not a repo", collapsing the recovery UI moments after it appeared.
     ...(status.pathMissing === undefined ? {} : { pathMissing: status.pathMissing }),
     ...(status.gitMissing === undefined ? {} : { gitMissing: status.gitMissing }),
+    ...(status.untrustedRepository === undefined
+      ? {}
+      : { untrustedRepository: status.untrustedRepository }),
     ...(status.storedWorktreeThreadId === undefined
       ? {}
       : { storedWorktreeThreadId: status.storedWorktreeThreadId }),

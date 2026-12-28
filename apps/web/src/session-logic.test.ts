@@ -2158,7 +2158,7 @@ describe("deriveWorkLogEntries", () => {
         tone: "warning",
         turnId: "turn-1",
         payload: {
-          message: `Claude API connection issue, retrying in 2s (attempt ${attempt}/10)`,
+          message: `Claude can't reach its model. Check your internet connection. Trying again in 2s (attempt ${attempt}/10).`,
           warningKind: "api-retry",
         },
       });
@@ -2204,8 +2204,8 @@ describe("deriveWorkLogEntries", () => {
 
     expect(entry).toMatchObject({
       id: "codex-retry",
-      label: "Codex stream reconnecting 1/5",
-      detail: "Network error while connecting to the Codex responses endpoint.",
+      label: "Codex lost its connection. Reconnecting (1/5)",
+      detail: "Codex can't reach OpenAI. Check your internet connection.",
       tone: "warning",
     });
   });
@@ -2228,7 +2228,7 @@ describe("deriveWorkLogEntries", () => {
       id: "codex-fallback",
       label: "Codex switched to HTTPS transport",
       detail:
-        "After repeated stream disconnects, Codex continued the turn over HTTPS. Last error: TLS stream error (BadRecordMac) interrupted the provider connection.",
+        "After repeated stream disconnects, Codex continued the turn over HTTPS. Last error: Something on the network interrupted the connection to OpenAI.",
       tone: "warning",
     });
   });

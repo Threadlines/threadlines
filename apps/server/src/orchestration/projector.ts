@@ -53,6 +53,7 @@ import {
   applyCommandRunStarted,
 } from "@threadlines/shared/commandRuns";
 import {
+  type RecordedRevertCut,
   retainTurnItemsAfterRevert,
   revertMessages,
   revertOwesHistorySeed,
@@ -385,12 +386,14 @@ function revertThreadMessages(
   messages: ReadonlyArray<OrchestrationMessage>,
   retainedTurnIds: ReadonlySet<string>,
   turnCount: number,
+  cut: RecordedRevertCut,
 ) {
   return revertMessages({
     messages,
     idOf: (message) => message.id,
     retainedTurnIds,
     turnCount,
+    cut,
   });
 }
 
@@ -2659,11 +2662,15 @@ export function projectEvent(
             .filter((entry) => entry.checkpointTurnCount <= payload.turnCount)
             .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount)
             .slice(-MAX_THREAD_CHECKPOINTS);
-          const retainedTurnIds = new Set(checkpoints.map((checkpoint) => checkpoint.turnId));
+          const retainedTurnIds = new Set([
+            ...checkpoints.map((checkpoint) => checkpoint.turnId),
+            ...(payload.earlierTurnIds ?? []),
+          ]);
           const reverted = revertThreadMessages(
             thread.messages,
             retainedTurnIds,
             payload.turnCount,
+            payload,
           );
           const messages = reverted.messages.slice(-MAX_THREAD_MESSAGES);
           // Pages go with the messages of the turns that showed them, and so

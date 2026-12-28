@@ -936,11 +936,17 @@ export function sourceControlPublishRepositoryMutationOptions(input: {
 export function gitCloneRepositoryMutationOptions(input: { environmentId: EnvironmentId | null }) {
   return mutationOptions({
     mutationKey: gitMutationKeys.cloneRepository(input.environmentId),
-    mutationFn: (args: SourceControlCloneRepositoryInput) => {
+    mutationFn: ({
+      signal,
+      ...args
+    }: SourceControlCloneRepositoryInput & { readonly signal?: AbortSignal }) => {
       if (!input.environmentId) {
         throw new Error("Cloning is unavailable.");
       }
-      return ensureEnvironmentApi(input.environmentId).sourceControl.cloneRepository(args);
+      return ensureEnvironmentApi(input.environmentId).sourceControl.cloneRepository(
+        args,
+        signal ? { signal } : undefined,
+      );
     },
   });
 }

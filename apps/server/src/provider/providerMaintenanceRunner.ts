@@ -10,11 +10,13 @@ import {
   type ServerProviderUpdatedPayload,
   type ServerProviderUpdateState,
   PROVIDER_DISPLAY_NAMES,
+  PROVIDER_MAINTENANCE_SLOW_MESSAGE,
 } from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import { clearCommandPathCache, refreshWindowsPath } from "@threadlines/shared/shell";
 import { describeWslLaunchFailure, WSL_SETUP_HINT } from "@threadlines/shared/wsl";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -26,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -33,6 +36,7 @@ import { ProviderInstanceRegistry } from "./Services/ProviderInstanceRegistry.ts
 import { ProviderRegistry } from "./Services/ProviderRegistry.ts";
 import { analyticsAgentProperties } from "../telemetry/AnalyticsProperties.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
+import { downloadProxyEnv } from "./managedRuntime/downloadProxy.ts";
 import { makeProviderMaintenanceCommandCoordinator } from "./providerMaintenanceCommandCoordinator.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -46,7 +50,16 @@ import { collectUint8StreamText } from "../stream/collectUint8StreamText.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 
-const UPDATE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * How long a command may print nothing before it counts as stuck. Vendor
+ * installers stay silent for a whole download, which takes many minutes on a
+ * slow connection, so this is long; anything they print starts it over.
+ */
+const COMMAND_SILENCE_LIMIT_MS = 30 * 60_000;
+/** Asking Windows about running processes takes seconds, or never answers. */
+const WINDOWS_PROCESS_SCRIPT_LIMIT_MS = 5 * 60_000;
+/** Past this, a running command says it is slow instead of looking stuck. */
+const SLOW_COMMAND_AFTER_MS = 2 * 60_000;
 const UPDATE_OUTPUT_MAX_BYTES = 10_000;
 const POWERSHELL_EXECUTABLE = "powershell.exe";
 const WINDOWS_CLAUDE_PROCESS_QUERY_SCRIPT = `
@@ -83,6 +96,8 @@ export interface ProviderMaintenanceCommandResult {
   readonly timedOut: boolean;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
+  /** Why it failed, already in plain words: an install Threadlines does itself says so. */
+  readonly reason?: string;
 }
 
 export interface ProviderMaintenanceRunnerShape {
@@ -162,10 +177,24 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
     readonly command: string;
     readonly args: ReadonlyArray<string>;
     readonly environmentPatch?: Readonly<Record<string, string>>;
+    readonly silenceLimitMs?: number;
   }) {
+    const silenceLimitMs = input.silenceLimitMs ?? COMMAND_SILENCE_LIMIT_MS;
+    const lastOutputAtRef = yield* Ref.make(yield* Clock.currentTimeMillis);
+    const noteOutput = Clock.currentTimeMillis.pipe(
+      Effect.flatMap((nowMs) => Ref.set(lastOutputAtRef, nowMs)),
+    );
+    const goneSilent = Effect.gen(function* () {
+      for (;;) {
+        const silentMs = (yield* Clock.currentTimeMillis) - (yield* Ref.get(lastOutputAtRef));
+        if (silentMs >= silenceLimitMs) return;
+        yield* Effect.sleep(Duration.millis(silenceLimitMs - silentMs));
+      }
+    });
     const collectCommandResult = Effect.fn("ProviderMaintenanceRunner.collectCommandResult")(
       function* () {
-        const commandEnvironment = { ...process.env, ...input.environmentPatch };
+        const environmentPatch = { ...downloadProxyEnv(), ...input.environmentPatch };
+        const commandEnvironment = { ...process.env, ...environmentPatch };
         const spawnPlan = planCliSpawn(input.command, input.args, commandEnvironment);
         const child = yield* input.spawner
           .spawn(
@@ -174,8 +203,8 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
               [...spawnPlan.args],
               hideWindowsConsole({
                 ...spawnPlan.options,
-                ...(input.environmentPatch
-                  ? { env: input.environmentPatch, extendEnv: true as const }
+                ...(Object.keys(environmentPatch).length > 0
+                  ? { env: environmentPatch, extendEnv: true as const }
                   : {}),
               }),
             ),
@@ -198,11 +227,11 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
             collectUint8StreamText({
-              stream: child.stdout,
+              stream: child.stdout.pipe(Stream.tap(() => noteOutput)),
               maxBytes: UPDATE_OUTPUT_MAX_BYTES,
             }),
             collectUint8StreamText({
-              stream: child.stderr,
+              stream: child.stderr.pipe(Stream.tap(() => noteOutput)),
               maxBytes: UPDATE_OUTPUT_MAX_BYTES,
             }),
             child.exitCode,
@@ -231,7 +260,8 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
 
     return yield* collectCommandResult().pipe(
       Effect.scoped,
-      Effect.timeoutOption(Duration.millis(UPDATE_TIMEOUT_MS)),
+      Effect.map(Option.some),
+      Effect.raceFirst(goneSilent.pipe(Effect.as(Option.none()))),
       Effect.map((result) =>
         Option.match(result, {
           onSome: (value) => value,
@@ -269,8 +299,34 @@ function truncateText(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : value.slice(0, maxLength);
 }
 
+/**
+ * What Windows PowerShell meant to say. With its output captured it writes
+ * errors as XML ("#< CLIXML"), which nobody can read.
+ */
+function withoutClixml(text: string): string {
+  const start = text.indexOf("#< CLIXML");
+  if (start === -1) return text;
+  const lines = [...text.slice(start).matchAll(/<S S="(?:Error|Warning)">([^<]*)/gu)].map(
+    ([, line]) => line ?? "",
+  );
+  const decoded = lines
+    .join("")
+    .replace(/_x([0-9A-F]{4})_/gu, (_match, code: string) =>
+      String.fromCharCode(Number.parseInt(code, 16)),
+    )
+    .replaceAll("\r\n", "\n")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+  return `${text.slice(0, start)}${decoded}`;
+}
+
 function commandOutput(result: ProviderMaintenanceCommandResult): string | null {
-  const output = trimNullable([result.stderr, result.stdout].filter(Boolean).join("\n\n"));
+  const output = trimNullable(
+    [withoutClixml(result.stderr), result.stdout].filter(Boolean).join("\n\n"),
+  );
   if (!output) {
     return null;
   }
@@ -280,7 +336,7 @@ function commandOutput(result: ProviderMaintenanceCommandResult): string | null 
 /**
  * A command's output with one closing line after it (why the CLI still cannot
  * start), kept inside the size the wire allows by trimming the output, never
- * the closing line: surfaces show the last line as the reason.
+ * the closing line.
  */
 function outputEndingWith(output: string | null, closing: string | undefined): string | null {
   const lastLine = trimNullable(closing ?? "");
@@ -422,11 +478,13 @@ interface ProviderMaintenanceActionCopy {
   readonly unverified: string;
   readonly incomplete: string;
   readonly timedOut: string;
+  /** Said when nothing known explains the failure; the output has the details. */
   readonly failed: string;
+  /** The command itself couldn't be started. */
+  readonly notStarted: string;
   readonly unsupported: string;
   /** The command exited cleanly and left a CLI that cannot start. */
   readonly cannotStart: string;
-  readonly exitCode: (exitCode: number) => string;
 }
 
 const PROVIDER_MAINTENANCE_ACTION_COPY: Record<
@@ -439,33 +497,36 @@ const PROVIDER_MAINTENANCE_ACTION_COPY: Record<
     unverified: "Update command completed, but Threadlines could not verify the provider version.",
     incomplete:
       "Update command completed, but Threadlines still detects an outdated provider version.",
-    timedOut: "Update timed out.",
-    failed: "Update command failed.",
+    timedOut:
+      "The update made no progress for 30 minutes, so Threadlines stopped it. Check your internet connection, then try again.",
+    failed: "The update stopped before it finished. Try again in a few minutes.",
+    notStarted: "Threadlines couldn't start the update. Restart Threadlines, then try again.",
     unsupported: "This provider does not support one-click updates.",
     cannotStart: "Update command completed, but the provider cannot start. Reinstall it.",
-    exitCode: (exitCode) => `Update command exited with code ${exitCode}.`,
   },
   install: {
     running: "Installing provider.",
     succeeded: "Provider installed.",
     unverified: "Install command completed, but Threadlines could not verify the provider.",
     incomplete: "Install command completed, but Threadlines still cannot find the provider CLI.",
-    timedOut: "Install timed out.",
-    failed: "Install command failed.",
+    timedOut:
+      "The installer made no progress for 30 minutes, so Threadlines stopped it. Check your internet connection, then try again.",
+    failed: "The installer stopped before it finished. Try again in a few minutes.",
+    notStarted: "Threadlines couldn't start the installer. Restart Threadlines, then try again.",
     unsupported: "Threadlines cannot install this provider for you.",
     cannotStart: "Install command completed, but the provider cannot start.",
-    exitCode: (exitCode) => `Install command exited with code ${exitCode}.`,
   },
   repair: {
     running: "Reinstalling provider.",
     succeeded: "Provider reinstalled.",
     unverified: "Reinstall command completed, but Threadlines could not verify the provider.",
     incomplete: "Reinstall command completed, but Threadlines still cannot find the provider CLI.",
-    timedOut: "Reinstall timed out.",
-    failed: "Reinstall command failed.",
+    timedOut:
+      "The reinstall made no progress for 30 minutes, so Threadlines stopped it. Check your internet connection, then try again.",
+    failed: "The reinstall stopped before it finished. Try again in a few minutes.",
+    notStarted: "Threadlines couldn't start the reinstall. Restart Threadlines, then try again.",
     unsupported: "Threadlines cannot reinstall this provider for you.",
     cannotStart: "Reinstall command completed, but the provider still cannot start.",
-    exitCode: (exitCode) => `Reinstall command exited with code ${exitCode}.`,
   },
 };
 
@@ -526,6 +587,58 @@ function isFolderPermissionFailure(output: string): boolean {
   );
 }
 
+// "Couldn't download" is the installer's own line for wget, which stays quiet.
+const NO_CONNECTION_PATTERN =
+  /couldn't download https:|could not resolve|couldn't resolve|unable to resolve (?!dependency)|could not be resolved|no such host|unable to connect|failed to connect|couldn't connect|connection (?:timed out|refused|reset)|network is unreachable|\b(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ERR_SOCKET_TIMEOUT)\b|\bsyscall (?:connect|getaddrinfo)\b|curl: \((?:5|6|7|18|28|52|55|56)\)/iu;
+const CERTIFICATE_PATTERN =
+  /SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_(?:VERIFY_LEAF_SIGNATURE|GET_ISSUER_CERT)|CERT_(?:HAS_EXPIRED|NOT_YET_VALID)|trust relationship for the SSL|curl: \((?:35|60)\)/iu;
+const DISK_FULL_PATTERN =
+  /\b(?:ENOSPC|EDQUOT)\b|no space left on device|not enough space on the disk/iu;
+
+/** The HTTP status a download was answered with, when the output says one. */
+function refusedDownloadStatus(output: string): number | null {
+  const status =
+    /requested URL returned error: (\d{3})/iu.exec(output)?.[1] ??
+    /\bnpm (?:error|ERR!) code E([45]\d{2})\b/u.exec(output)?.[1] ??
+    // Windows PowerShell translates its words, not the number in brackets.
+    (output.includes("WebCmdletWebResponseException")
+      ? /\(([45]\d{2})\)/u.exec(output)?.[1]
+      : undefined);
+  return status === undefined ? null : Number(status);
+}
+
+/**
+ * The likely cause, in plain words, when the output of a failed install or
+ * update shows a known one. The output itself stays in the details and the log.
+ */
+function knownFailureCause(rawOutput: string): string | null {
+  // PowerShell breaks its lines at 80 characters, in the middle of a phrase.
+  const output = rawOutput.replace(/\s+/gu, " ");
+  if (DISK_FULL_PATTERN.test(output)) {
+    return "This computer is out of disk space. Free some up, then try again.";
+  }
+  const status = refusedDownloadStatus(output);
+  if (status !== null) {
+    if (status === 407) {
+      return "Your network's proxy asked for a sign-in and blocked the download. Check your proxy settings, then try again.";
+    }
+    return status === 401 || status === 403 || status === 451
+      ? "The download site blocked this computer. A VPN, a work network or your region can cause that. Try another network."
+      : "The download site isn't working right now. Try again in a few minutes.";
+  }
+  if (output.includes("The download site refused https:")) {
+    return "The download site refused the request. Try again in a few minutes, or on another network.";
+  }
+  if (CERTIFICATE_PATTERN.test(output)) {
+    return "This computer doesn't trust the download site's certificate. Check your antivirus or work network settings, then try again.";
+  }
+  // Without a status, PowerShell's web error means no answer came at all.
+  if (NO_CONNECTION_PATTERN.test(output) || output.includes("WebCmdletWebResponseException")) {
+    return "Couldn't reach the download site. Check your internet connection, then try again.";
+  }
+  return null;
+}
+
 function failureMessage(
   provider: ProviderDriverKind,
   result: ProviderMaintenanceCommandResult,
@@ -533,6 +646,9 @@ function failureMessage(
   options?: { readonly canAutoStopBlockers?: boolean },
 ): string {
   const copy = PROVIDER_MAINTENANCE_ACTION_COPY[action];
+  if (result.reason) {
+    return result.reason;
+  }
   if (result.timedOut) {
     return copy.timedOut;
   }
@@ -543,7 +659,7 @@ function failureMessage(
   }
   // Commands run through WSL (fx on Windows) fail before reaching Linux when
   // WSL isn't set up; its own reason beats a bare exit code of 4294967295.
-  const output = `${result.stdout}\n${result.stderr}`;
+  const output = `${result.stdout}\n${withoutClixml(result.stderr)}`;
   const wslFailure = describeWslLaunchFailure(output);
   if (wslFailure) {
     return `WSL isn't ready: ${wslFailure} ${WSL_SETUP_HINT}`;
@@ -551,10 +667,7 @@ function failureMessage(
   if (isFolderPermissionFailure(output)) {
     return "Permission denied. Check that Threadlines can write to the agent's install folder, then try again.";
   }
-  if (result.exitCode !== null && result.exitCode !== 0) {
-    return copy.exitCode(result.exitCode);
-  }
-  return copy.failed;
+  return knownFailureCause(output) ?? copy.failed;
 }
 
 function isOutdatedProvider(provider: ServerProvider | undefined): boolean {
@@ -619,13 +732,17 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   const runMaintenanceCommand = (
     command: string,
     args: ReadonlyArray<string>,
-    environmentPatch?: Readonly<Record<string, string>>,
+    options?: {
+      readonly environmentPatch?: Readonly<Record<string, string>> | undefined;
+      readonly silenceLimitMs?: number;
+    },
   ) =>
     runProviderMaintenanceCommandWithSpawner({
       spawner,
       command,
       args,
-      ...(environmentPatch ? { environmentPatch } : {}),
+      ...(options?.environmentPatch ? { environmentPatch: options.environmentPatch } : {}),
+      ...(options?.silenceLimitMs ? { silenceLimitMs: options.silenceLimitMs } : {}),
     });
   /** Runs one maintenance action, in-process when it brings its own `run`. */
   const runMaintenanceAction = (
@@ -649,10 +766,13 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               timedOut: false,
               stdoutTruncated: false,
               stderrTruncated: false,
+              reason: failure.message,
             }),
           ),
         )
-      : runMaintenanceCommand(action.executable, action.args, action.environmentPatch);
+      : runMaintenanceCommand(action.executable, action.args, {
+          environmentPatch: action.environmentPatch,
+        });
   const commandCoordinator = yield* makeProviderMaintenanceCommandCoordinator({
     makeAlreadyRunningError: () =>
       new ServerProviderUpdateError({
@@ -732,6 +852,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const result = yield* runMaintenanceCommand(
       POWERSHELL_EXECUTABLE,
       powershellEncodedArgs(WINDOWS_CLAUDE_PROCESS_QUERY_SCRIPT),
+      { silenceLimitMs: WINDOWS_PROCESS_SCRIPT_LIMIT_MS },
     );
     if (result.timedOut || result.exitCode !== 0) {
       return {
@@ -765,6 +886,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const result = yield* runMaintenanceCommand(
       POWERSHELL_EXECUTABLE,
       powershellEncodedArgs(WINDOWS_CLAUDE_PROCESS_STOP_SCRIPT),
+      { silenceLimitMs: WINDOWS_PROCESS_SCRIPT_LIMIT_MS },
     );
     if (result.timedOut || result.exitCode !== 0) {
       return yield* Effect.fail(
@@ -913,8 +1035,33 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               );
             }
 
-            const firstResult = yield* runMaintenanceAction(update);
+            const sayWhenSlow = Effect.sleep(Duration.millis(SLOW_COMMAND_AFTER_MS)).pipe(
+              Effect.andThen(
+                setUpdateState(
+                  makeUpdateState({
+                    status: "running",
+                    startedAt,
+                    finishedAt: null,
+                    message: PROVIDER_MAINTENANCE_SLOW_MESSAGE,
+                  }),
+                ),
+              ),
+            );
+            const runVisibly = (command: ProviderMaintenanceCommandAction) =>
+              Effect.forkScoped(sayWhenSlow).pipe(
+                Effect.andThen(runMaintenanceAction(command)),
+                Effect.scoped,
+              );
+
+            const firstResult = yield* runVisibly(update);
             if (firstResult.timedOut || firstResult.exitCode !== 0) {
+              yield* Effect.logWarning("Provider maintenance command failed", {
+                provider,
+                instanceId,
+                action,
+                exitCode: firstResult.exitCode,
+                timedOut: firstResult.timedOut,
+              });
               return yield* finish(
                 makeUpdateState({
                   status: "failed",
@@ -946,7 +1093,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 ? yield* Effect.logWarning(
                     "Provider cannot start after maintenance; reinstalling once",
                     { provider, instanceId, action },
-                  ).pipe(Effect.andThen(runMaintenanceAction(repair)))
+                  ).pipe(Effect.andThen(runVisibly(repair)))
                 : null;
             // What the reinstall printed is the story from here on, whether
             // or not it worked, and the check after it is the current state.
@@ -964,7 +1111,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   status: "failed",
                   startedAt,
                   finishedAt,
-                  message: copy.cannotStart,
+                  message: trimNullable(broken.message ?? "") ?? copy.cannotStart,
                   output: outputEndingWith(commandOutput(result), broken.message),
                 }),
               );
@@ -1001,8 +1148,11 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 status: "failed",
                 startedAt,
                 finishedAt: yield* nowIso,
-                message: failure instanceof Error ? failure.message : copy.failed,
-                output: null,
+                message:
+                  failure instanceof ProviderMaintenanceCommandError
+                    ? copy.notStarted
+                    : copy.failed,
+                output: failure instanceof Error ? trimNullable(failure.message) : null,
               }),
             );
           },

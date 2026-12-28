@@ -23,6 +23,16 @@ export interface ElectronWindowShape {
    * sizing stays testable without a display attached.
    */
   readonly workAreaSize: Effect.Effect<{ width: number; height: number }>;
+  /**
+   * The usable area of the display a window is on; for one that spans several,
+   * the area they cover together.
+   */
+  readonly workAreaOf: (window: Electron.BrowserWindow) => Effect.Effect<Electron.Rectangle>;
+  /**
+   * Calls the listener when a display comes, goes, or changes its size or
+   * scale. Gives back what ends it.
+   */
+  readonly onDisplaysChanged: (listener: () => void) => Effect.Effect<() => void>;
   readonly create: (
     options: Electron.BrowserWindowConstructorOptions,
   ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
@@ -65,6 +75,30 @@ export function isAppWindow(window: Electron.BrowserWindow): boolean {
   return !window.isDestroyed() && window.webContents.session === Electron.session.defaultSession;
 }
 
+function overlaps(a: Electron.Rectangle, b: Electron.Rectangle): boolean {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+/** Exported for its test; everything else goes through `workAreaOf`. */
+export function workAreaFor(
+  bounds: Electron.Rectangle,
+  displays: ReadonlyArray<Pick<Electron.Display, "bounds" | "workArea">>,
+  nearest: Pick<Electron.Display, "workArea">,
+): Electron.Rectangle {
+  const on = displays.filter((display) => overlaps(display.bounds, bounds));
+  const areas = (on.length > 0 ? on : [nearest]).map(({ workArea }) => workArea);
+  const x = Math.min(...areas.map((area) => area.x));
+  const y = Math.min(...areas.map((area) => area.y));
+  return {
+    x,
+    y,
+    width: Math.max(...areas.map((area) => area.x + area.width)) - x,
+    height: Math.max(...areas.map((area) => area.y + area.height)) - y,
+  };
+}
+
+const DISPLAY_EVENTS = ["display-added", "display-removed", "display-metrics-changed"] as const;
+
 const appWindows = () => Electron.BrowserWindow.getAllWindows().filter(isAppWindow);
 
 const make = Effect.gen(function* () {
@@ -97,6 +131,24 @@ const make = Effect.gen(function* () {
 
   return ElectronWindow.of({
     workAreaSize: Effect.sync(() => Electron.screen.getPrimaryDisplay().workAreaSize),
+    workAreaOf: (window) =>
+      Effect.sync(() => {
+        const bounds = window.getBounds();
+        return workAreaFor(
+          bounds,
+          Electron.screen.getAllDisplays(),
+          Electron.screen.getDisplayMatching(bounds),
+        );
+      }),
+    onDisplaysChanged: (listener) =>
+      Effect.sync(() => {
+        // One name at a time: Electron types each event's listener on its own.
+        const screen: NodeJS.EventEmitter = Electron.screen;
+        for (const event of DISPLAY_EVENTS) screen.on(event, listener);
+        return () => {
+          for (const event of DISPLAY_EVENTS) screen.removeListener(event, listener);
+        };
+      }),
     create: (options) =>
       Effect.try({
         try: () => new Electron.BrowserWindow(options),

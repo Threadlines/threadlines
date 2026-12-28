@@ -3140,6 +3140,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catch(() => Effect.succeed({ ahead: 0, behind: 0 })),
     );
 
+  /**
+   * A checkout Git leaves alone because another account owns its folder, with
+   * the command Git gives for trusting it. Null for every other folder.
+   */
+  const readUntrustedRepository: NonNullable<
+    GitVcsDriver.GitVcsDriverShape["readUntrustedRepository"]
+  > = (cwd) =>
+    Effect.gen(function* () {
+      if ((yield* readCheckoutHeadContents(cwd)) === null) return null;
+      const result = yield* executeGit(
+        "GitVcsDriver.readUntrustedRepository",
+        cwd,
+        ["rev-parse", "--git-dir"],
+        { allowNonZeroExit: true, timeoutMs: 5_000 },
+      );
+      if (result.exitCode === 0) return null;
+      const trustCommand = /^\s*(git config --global --add safe\.directory \S.*?)\s*$/mu.exec(
+        result.stderr,
+      )?.[1];
+      return trustCommand === undefined ? null : { trustCommand };
+    }).pipe(Effect.orElseSucceed(() => null));
+
   const resolvePushRemoteName = Effect.fn("resolvePushRemoteName")(function* (
     cwd: string,
     refName: string,
@@ -3162,6 +3184,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ).pipe(Effect.map((stdout) => stdout.trim()));
     if (pushDefaultRemote.length > 0) {
       return pushDefaultRemote;
+    }
+
+    // Set for a branch whose copy on the remote isn't there: a clone of an
+    // empty repository, or a branch deleted on the remote.
+    const branchRemote = yield* runGitStdout(
+      "GitVcsDriver.resolvePushRemoteName.branchRemote",
+      cwd,
+      ["config", "--get", `branch.${refName}.remote`],
+      true,
+    ).pipe(Effect.map((stdout) => stdout.trim()));
+    // An address can stand here in place of a remote's name.
+    const isNamedRemote =
+      branchRemote.length > 0 &&
+      (yield* runGitStdout(
+        "GitVcsDriver.resolvePushRemoteName.branchRemoteUrl",
+        cwd,
+        ["config", "--get", `remote.${branchRemote}.url`],
+        true,
+      ).pipe(Effect.map((stdout) => stdout.trim().length > 0)));
+    if (isNamedRemote) {
+      return branchRemote;
     }
 
     return yield* resolvePrimaryRemoteName(cwd).pipe(Effect.catch(() => Effect.succeed(null)));
@@ -3289,6 +3332,65 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
   });
 
+  /**
+   * How far a branch is ahead when it isn't on the remote. The default branch,
+   * and a branch with nothing to compare against, count the commits the remote
+   * doesn't have: after a clone of an empty repository or a failed first push,
+   * that is all of them.
+   */
+  const readDivergenceWithoutUpstream = Effect.fn("readDivergenceWithoutUpstream")(
+    function* (input: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly isDefaultBranch: boolean;
+      readonly reads: StatusReads;
+    }) {
+      const { cwd, branch, isDefaultBranch, reads } = input;
+      if (!isDefaultBranch && (yield* resolveBaseBranchForNoUpstream(cwd, branch, reads))) {
+        const aheadCount = yield* computeAheadCountAgainstBase(cwd, branch, reads);
+        return { aheadCount, aheadOfDefaultCount: aheadCount, awaitsFirstPush: false };
+      }
+      const remoteName = yield* reads.primaryRemoteName;
+      if (remoteName === null) {
+        return { aheadCount: 0, aheadOfDefaultCount: 0, awaitsFirstPush: false };
+      }
+      const [unpushed, remoteRef] = yield* Effect.all(
+        [
+          executeGit(
+            "GitVcsDriver.readDivergenceWithoutUpstream.count",
+            cwd,
+            ["rev-list", "--count", "HEAD", "--not", `--remotes=${remoteName}`],
+            { allowNonZeroExit: true },
+          ),
+          executeGit(
+            "GitVcsDriver.readDivergenceWithoutUpstream.remoteRefs",
+            cwd,
+            [
+              ...WINDOWS_NO_LAZY_FETCH,
+              "for-each-ref",
+              "--count=1",
+              "--format=%(refname)",
+              `refs/remotes/${remoteName}/`,
+            ],
+            { allowNonZeroExit: true },
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const parsed = unpushed.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) : 0;
+      return {
+        aheadCount: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
+        aheadOfDefaultCount: 0,
+        awaitsFirstPush: remoteRef.exitCode === 0 && remoteRef.stdout.trim().length === 0,
+      };
+    },
+    Effect.orElseSucceed(() => ({
+      aheadCount: 0,
+      aheadOfDefaultCount: 0,
+      awaitsFirstPush: false,
+    })),
+  );
+
   // Remote-only status for background pollers: branch identity and upstream /
   // default-branch divergence via rev-parse + rev-list, never `git status` or
   // numstat working-tree scans.
@@ -3361,10 +3463,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         aheadCount = Number.isFinite(parsedAhead) ? Math.max(0, parsedAhead) : 0;
         behindCount = Number.isFinite(parsedBehind) ? Math.max(0, parsedBehind) : 0;
       }
-    } else if (branch) {
-      aheadCount = yield* computeAheadCountAgainstBase(cwd, branch, reads).pipe(
-        Effect.catch(() => Effect.succeed(0)),
-      );
+    }
+
+    const defaultBranch = yield* reads
+      .defaultBranch("origin")
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    const isDefaultBranch =
+      branch !== null &&
+      (branch === defaultBranch ||
+        (defaultBranch === null && (branch === "main" || branch === "master")));
+    const withoutUpstream =
+      branch !== null && upstreamRef === null
+        ? yield* readDivergenceWithoutUpstream({ cwd, branch, isDefaultBranch, reads })
+        : null;
+    if (withoutUpstream !== null) {
+      aheadCount = withoutUpstream.aheadCount;
     }
 
     const pushDestination = yield* resolveBranchPushDestination({
@@ -3390,17 +3503,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
     }
 
-    const defaultBranch = yield* reads
-      .defaultBranch("origin")
-      .pipe(Effect.catch(() => Effect.succeed(null)));
-    const isDefaultBranch =
-      branch !== null &&
-      (branch === defaultBranch ||
-        (defaultBranch === null && (branch === "main" || branch === "master")));
     const aheadOfDefaultCount =
       branch && !isDefaultBranch
-        ? upstreamRef === null
-          ? aheadCount
+        ? withoutUpstream !== null
+          ? withoutUpstream.aheadOfDefaultCount
           : yield* computeAheadCountAgainstBase(cwd, branch, reads).pipe(
               Effect.catch(() => Effect.succeed(0)),
             )
@@ -3423,6 +3529,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       aheadCount,
       behindCount,
       aheadOfDefaultCount,
+      ...(withoutUpstream?.awaitsFirstPush ? { awaitsFirstPush: true } : {}),
       ...(configSnapshot ? { configSnapshot } : {}),
     } satisfies GitVcsDriver.GitRemoteStatusDetails;
   });
@@ -3469,6 +3576,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     let aheadCount = 0;
     let behindCount = 0;
     let aheadOfDefaultCount = 0;
+    let sawUpstreamDivergence = false;
     let hasWorkingTreeChanges = false;
     let sawStatusEntry = false;
     const changedFilesByPath = new Map<string, ParsedPorcelainChange>();
@@ -3494,6 +3602,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const parsed = parseBranchAb(value);
         aheadCount = parsed.ahead;
         behindCount = parsed.behind;
+        sawUpstreamDivergence = true;
         continue;
       }
       if (line.trim().length > 0 && !line.startsWith("#")) {
@@ -3504,6 +3613,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           changedFilesByPath.set(change.path, change);
         }
       }
+    }
+
+    // Git names an upstream the remote doesn't have ("[gone]"), but can't
+    // compare with it. The branch isn't on the remote: it still needs a push.
+    if (headSha !== null && !sawUpstreamDivergence) {
+      upstreamRef = null;
     }
 
     // A single diff against HEAD produces accurate totals and can be
@@ -3597,13 +3712,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       pushRemoteName = pushDestination.remoteName;
       pushHeadSha = pushDestination.pushHeadSha;
 
-      const fallbackAheadCount = !upstreamRef
-        ? yield* computeAheadCountAgainstBase(cwd, refName, reads).pipe(
-            Effect.catch(() => Effect.succeed(0)),
-          )
+      const withoutUpstream = !upstreamRef
+        ? yield* readDivergenceWithoutUpstream({ cwd, branch: refName, isDefaultBranch, reads })
         : null;
-      if (fallbackAheadCount !== null) {
-        aheadCount = fallbackAheadCount;
+      if (withoutUpstream !== null) {
+        aheadCount = withoutUpstream.aheadCount;
         behindCount = 0;
       }
       if (pushDestination.hasDistinctPushRemote) {
@@ -3621,7 +3734,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
       if (!isDefaultBranch) {
         aheadOfDefaultCount =
-          fallbackAheadCount ??
+          withoutUpstream?.aheadOfDefaultCount ??
           (yield* computeAheadCountAgainstBase(cwd, refName, reads).pipe(
             Effect.catch(() => Effect.succeed(0)),
           ));
@@ -5197,13 +5310,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Push the exact confirmed commit SHA (never mutable `HEAD`) directly to
       // the verified push endpoint URL (never re-resolving mutable remote
       // config), scrubbing any embedded URL credentials if the push fails.
-      yield* runGit("GitVcsDriver.pushCurrentBranch.pushForceWithLease", cwd, [
-        "push",
-        `--force-with-lease=${lease.remoteRef}:${lease.expectedRemoteSha}`,
-        "--",
-        endpoint.pushUrl,
-        `${lease.expectedLocalSha}:${lease.remoteRef}`,
-      ]).pipe(
+      yield* executeGit(
+        "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+        cwd,
+        [
+          "push",
+          `--force-with-lease=${lease.remoteRef}:${lease.expectedRemoteSha}`,
+          "--",
+          endpoint.pushUrl,
+          `${lease.expectedLocalSha}:${lease.remoteRef}`,
+        ],
+        { timeoutMs: GitVcsDriver.PUSH_TIMEOUT_MS },
+      ).pipe(
         Effect.mapError(
           (error) =>
             new GitCommandError({
@@ -5257,7 +5375,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     const runPushWithEnrichment = (operation: string, args: ReadonlyArray<string>) =>
-      runGit(operation, cwd, args).pipe(
+      executeGit(operation, cwd, args, { timeoutMs: GitVcsDriver.PUSH_TIMEOUT_MS }).pipe(
+        Effect.asVoid,
         Effect.tap(() =>
           resolvedTarget
             ? reads.gitCommonDir.pipe(
@@ -10414,6 +10533,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const createRef: GitVcsDriver.GitVcsDriverShape["createRef"] = Effect.fn("createRef")(
     function* (input) {
+      if (!(yield* hasHeadCommit(input.cwd))) {
+        // Before the first commit there is nothing for a branch to point at.
+        // The checkout can still move to the new name, and the first commit
+        // then starts that branch.
+        yield* executeGit(
+          "GitVcsDriver.createRef.unborn",
+          input.cwd,
+          ["checkout", "-b", input.refName, "--"],
+          { timeoutMs: 10_000, fallbackErrorMessage: "git branch create failed" },
+        );
+        return { refName: input.refName };
+      }
       yield* executeGit("GitVcsDriver.createRef", input.cwd, ["branch", input.refName], {
         timeoutMs: 10_000,
         fallbackErrorMessage: "git branch create failed",
@@ -11502,6 +11633,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     withWorktreeMutationPermit: withGitMutationPermitForCwd,
     releaseUnusedStoredWorktrees: storedWorktrees.releaseUnused,
     storedWorktreeOwner: storedWorktrees.owner,
+    readUntrustedRepository,
     restoreStoredWorktree: (input) =>
       withListRefsInvalidation(
         input.cwd,

@@ -89,6 +89,13 @@ function ProviderUpdateRows({
   );
 }
 
+/** An agent a failed run left behind, as it was then. */
+interface SettledGroup {
+  readonly wasUpdateCandidate: boolean;
+  /** Its program was missing, so the run was its install. */
+  readonly wasMissing: boolean;
+}
+
 function describeNotice(view: ProviderUpdateRunView): ReactNode {
   return view.items.length === 1 ? (
     view.detail
@@ -188,7 +195,8 @@ function noticeForRun(
  * Closing the notice while it runs leaves the run going; a failure still
  * comes back as a new notice, a success finishes quietly. Over the setup
  * screen and the "Add a second agent" dialog, which show their own progress,
- * only failures appear.
+ * only failures appear, and a failed install doesn't: the agent's own row says
+ * why and has the Retry a notice would cover. The same goes for Settings.
  */
 export function ProviderUpdateProgress() {
   const navigate = useNavigate();
@@ -203,6 +211,10 @@ export function ProviderUpdateProgress() {
   });
   const inSecondAgentDialog = useSecondAgentDialogStore((state) => state.isOnScreen);
   const progressIsShown = onSetupScreen || inSecondAgentDialog;
+  const onAgentSettings = useLocation({
+    select: (location) => location.pathname.startsWith("/settings/providers"),
+  });
+  const rowsShowInstalls = progressIsShown || onAgentSettings;
   /** The running run's notice; `closed` once the user put it away. */
   const noticeRef = useRef<{
     id: string | null;
@@ -214,16 +226,18 @@ export function ProviderUpdateProgress() {
   const shownRef = useRef(new Map<string, string>());
   /**
    * Settled failure/warning notices still on screen, keyed by toast id, with
-   * each unresolved agent and whether it was an update candidate when shown.
-   * Used to retire stale notices once every unresolved agent is retried or up
-   * to date without dismissing another agent's recovery action.
+   * each unresolved agent and whether it was an update candidate or missing
+   * when shown. Used to retire stale notices once every unresolved agent is
+   * retried or up to date without dismissing another agent's recovery action.
+   * `redraw` shows the notice again for just the agents still unresolved.
    */
   const settledNoticesRef = useRef(
     new Map<
       string,
       {
         readonly environmentId: string;
-        readonly groups: ReadonlyMap<string, { readonly wasUpdateCandidate: boolean }>;
+        readonly groups: ReadonlyMap<string, SettledGroup>;
+        readonly redraw?: (groups: ReadonlySet<string>) => void;
       }
     >(),
   );
@@ -263,22 +277,32 @@ export function ProviderUpdateProgress() {
     // it reported has been retried, is stopping blockers, or is now up to date
     // (so retrying another agent never drops Claude's recovery action).
     if (environmentId !== null) {
-      const isGroupResolved = (group: string, entry: { readonly wasUpdateCandidate: boolean }) => {
-        if (activeResolvingGroups.has(group) || activeRunGroups.has(group)) return true;
+      const isFixed = (group: string, entry: SettledGroup) => {
         const live = groupsByKey.get(group);
         if (!live) return false;
         if (live.updateState?.status === "succeeded") return true;
+        if (entry.wasMissing) return live.installed && live.runnable !== false;
         return entry.wasUpdateCandidate && !isProviderUpdateCandidate(live);
       };
       for (const [id, settled] of settledNoticesRef.current) {
-        if (settled.environmentId !== environmentId) continue;
+        if (settled.environmentId !== environmentId || settled.groups.size === 0) continue;
+        const unresolved = new Map(
+          [...settled.groups].filter(([group, entry]) => !isFixed(group, entry)),
+        );
         if (
-          settled.groups.size > 0 &&
-          [...settled.groups.entries()].every(([group, entry]) => isGroupResolved(group, entry))
+          [...unresolved].every(
+            ([group, entry]) =>
+              activeResolvingGroups.has(group) ||
+              activeRunGroups.has(group) ||
+              (entry.wasMissing && rowsShowInstalls),
+          )
         ) {
           toastManager.close(id);
           settledNoticesRef.current.delete(id);
           shownRef.current.delete(id);
+        } else if (unresolved.size < settled.groups.size && settled.redraw) {
+          settledNoticesRef.current.set(id, { ...settled, groups: unresolved });
+          settled.redraw(new Set(unresolved.keys()));
         }
       }
     }
@@ -353,6 +377,24 @@ export function ProviderUpdateProgress() {
       toastManager.close(adoptedId);
       shownRef.current.delete(adoptedId);
     }
+    // Installs that failed are left to the rows on screen.
+    const reportedMembers =
+      rowsShowInstalls && view.phase !== "succeeded"
+        ? run.members.filter((member) => !member.installing)
+        : run.members;
+    if (reportedMembers.length === 0) {
+      if (openNoticeId !== null) {
+        toastManager.close(openNoticeId);
+        shownRef.current.delete(openNoticeId);
+      }
+      noticeRef.current = null;
+      endProviderUpdateRun();
+      return;
+    }
+    const result =
+      reportedMembers.length === run.members.length
+        ? view
+        : describeProviderUpdateRun({ ...run, members: reportedMembers }, providers);
     let settledToastId: string | null = openNoticeId;
     const clearSettled = () => {
       if (settledToastId !== null) {
@@ -361,7 +403,7 @@ export function ProviderUpdateProgress() {
       }
     };
     const openSettings = () => closeAndOpenSettings(settledToastId);
-    const processLockCandidate = view.processLockCandidate;
+    const processLockCandidate = result.processLockCandidate;
     const onStopAndUpdate = processLockCandidate
       ? () => {
           const candidateGroup = providerUpdateGroupKey(processLockCandidate);
@@ -445,7 +487,9 @@ export function ProviderUpdateProgress() {
                 }
                 settledNoticesRef.current.set(activeToastId, {
                   environmentId: run.environmentId,
-                  groups: new Map([[candidateGroup, { wasUpdateCandidate: true }]]),
+                  groups: new Map([
+                    [candidateGroup, { wasUpdateCandidate: true, wasMissing: false }],
+                  ]),
                 });
               },
               onError: (error) => {
@@ -475,7 +519,9 @@ export function ProviderUpdateProgress() {
                 }
                 settledNoticesRef.current.set(activeToastId, {
                   environmentId: run.environmentId,
-                  groups: new Map([[candidateGroup, { wasUpdateCandidate: true }]]),
+                  groups: new Map([
+                    [candidateGroup, { wasUpdateCandidate: true, wasMissing: false }],
+                  ]),
                 });
               },
             });
@@ -484,37 +530,63 @@ export function ProviderUpdateProgress() {
         }
       : undefined;
 
-    const options = noticeForRun(view, {
-      onClose: view.phase === "succeeded" ? undefined : clearSettled,
-      openSettings,
-      onStopAndUpdate,
-    });
+    const optionsFor = (shown: ProviderUpdateRunView) =>
+      noticeForRun(shown, {
+        onClose: shown.phase === "succeeded" ? undefined : clearSettled,
+        openSettings,
+        onStopAndUpdate: shown.processLockCandidate ? onStopAndUpdate : undefined,
+      });
+    const options = optionsFor(result);
     if (openNoticeId !== null) {
       toastManager.update(openNoticeId, options);
       settledToastId = remember(openNoticeId);
-    } else if (view.phase !== "succeeded") {
+    } else if (result.phase !== "succeeded") {
       settledToastId = remember(toastManager.add(options));
     }
-    if (view.phase !== "succeeded" && settledToastId !== null) {
+    if (result.phase !== "succeeded" && settledToastId !== null) {
+      const noticeId = settledToastId;
       const unresolvedGroups = new Map(
-        view.items
+        result.items
           .filter((item) => item.status === "failed" || item.status === "unchanged")
           .map((item) => {
             const live = groupsByKey.get(item.key);
             return [
               item.key,
-              { wasUpdateCandidate: live !== undefined && isProviderUpdateCandidate(live) },
+              {
+                wasUpdateCandidate: live !== undefined && isProviderUpdateCandidate(live),
+                wasMissing: run.members.some(
+                  (member) => member.key === item.key && member.installing,
+                ),
+              },
             ] as const;
           }),
       );
       settledNoticesRef.current.set(settledToastId, {
         environmentId: run.environmentId,
         groups: unresolvedGroups,
+        redraw: (groups) =>
+          toastManager.update(
+            noticeId,
+            optionsFor(
+              describeProviderUpdateRun(
+                { ...run, members: run.members.filter((member) => groups.has(member.key)) },
+                providers,
+              ),
+            ),
+          ),
       });
     }
     noticeRef.current = null;
     endProviderUpdateRun();
-  }, [environmentId, navigate, progressIsShown, providers, resolvingBlockers, storedRun]);
+  }, [
+    environmentId,
+    navigate,
+    progressIsShown,
+    providers,
+    resolvingBlockers,
+    rowsShowInstalls,
+    storedRun,
+  ]);
 
   return null;
 }

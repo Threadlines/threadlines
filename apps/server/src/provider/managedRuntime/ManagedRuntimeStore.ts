@@ -378,9 +378,16 @@ const isTransientRenameError = (cause: unknown) => {
   return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 };
 
+interface ManagedRenameOptions {
+  readonly replacesFile?: boolean;
+  /** Give up on a lock after a second: the move can be made another time. */
+  readonly brief?: boolean;
+}
+
 /**
- * Atomic rename. Windows virus scanners and indexers briefly lock new files,
- * so a lock error is retried. Windows also reports a directory rename onto an
+ * Atomic rename. Windows virus scanners and indexers lock new files, for many
+ * seconds after a large download, so a lock error is retried for 30 seconds
+ * there and for one anywhere else. Windows also reports a directory rename onto an
  * existing one as EPERM, so unless `to` is a file being replaced, that is
  * only retried while the target is still free.
  */
@@ -388,15 +395,24 @@ export const managedRename = (
   label: string,
   from: string,
   to: string,
-  options?: { readonly replacesFile?: boolean },
+  options?: ManagedRenameOptions,
 ) =>
   managedFsTry(label, `move ${label}'s files`, () => NodeFS.rename(from, to)).pipe(
     Effect.retry({
-      times: 10,
+      times: process.platform === "win32" && options?.brief !== true ? 300 : 10,
       schedule: Schedule.spaced("100 millis"),
       while: (error) =>
         isTransientRenameError(error.cause) && (options?.replacesFile === true || !existsSync(to)),
     }),
+    Effect.mapError((error) =>
+      process.platform === "win32" && isTransientRenameError(error.cause)
+        ? managedRuntimeError(
+            "io",
+            `Windows kept ${label}'s files locked. Wait a minute, then try again.`,
+            { cause: error.cause },
+          )
+        : error,
+    ),
   );
 
 const removeQuietly = (path: string) =>
@@ -429,11 +445,8 @@ export function makeManagedRuntimeStore<Marker extends ManagedVersionMarker>(
   } as const;
   const fsTry = <A>(action: string, run: () => Promise<A>) => managedFsTry(label, action, run);
 
-  const renamePath = (
-    from: string,
-    to: string,
-    renameOptions?: { readonly replacesFile?: boolean },
-  ) => managedRename(label, from, to, renameOptions);
+  const renamePath = (from: string, to: string, renameOptions?: ManagedRenameOptions) =>
+    managedRename(label, from, to, renameOptions);
 
   /** The version in `versionDir` if its marker is there and its files are intact. */
   const readCompleteVersion = async (
@@ -607,7 +620,8 @@ export function makeManagedRuntimeStore<Marker extends ManagedVersionMarker>(
           if (active === undefined || active.releaseId === id) return undefined;
           if ((yield* liveLeases(versionDir)) > 0) return undefined;
           const trash = NodePath.join(versionsDir, `${TRASH_PREFIX}${randomSuffix()}`);
-          yield* renamePath(versionDir, trash);
+          // An install waits for this: a locked old version is left for next time.
+          yield* renamePath(versionDir, trash, { brief: true });
           // A lease written just before the rename is inside `trash` now, and
           // its owner may already be using the paths: put the version back.
           const activeAfter = yield* readActive;

@@ -3116,12 +3116,26 @@ function permissionDenialToolUseId(activity: OrchestrationThreadActivity): strin
     : null;
 }
 
-/** Steps a provider reviewer turned down, by tool call id. */
+/** Steps the user or a provider's reviewer turned down, by tool call id. */
 function collectPermissionDenials(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): ReadonlyMap<string, WorkLogStepBlock> {
   const denials = new Map<string, WorkLogStepBlock>();
+  const askedAbout = new Map<string, string>();
   for (const activity of activities) {
+    if (activity.kind === "approval.requested" || activity.kind === "approval.resolved") {
+      const payload = asRecord(activity.payload);
+      const requestId = asTrimmedString(payload?.requestId);
+      const toolCallId = asTrimmedString(payload?.toolCallId);
+      if (!requestId) continue;
+      if (activity.kind === "approval.requested") {
+        if (toolCallId) askedAbout.set(requestId, toolCallId);
+      } else if (payload?.decision === "decline") {
+        const declined = askedAbout.get(requestId);
+        if (declined) denials.set(declined, { by: "user" });
+      }
+      continue;
+    }
     const toolUseId = permissionDenialToolUseId(activity);
     if (!toolUseId) {
       continue;
@@ -4464,7 +4478,9 @@ function deriveRuntimeWarningDisplay(
     }
 
     const attempt = extractReconnectAttempt(message);
-    const label = attempt ? `Codex stream reconnecting ${attempt}` : "Codex stream reconnecting";
+    const label = attempt
+      ? `Codex lost its connection. Reconnecting (${attempt})`
+      : "Codex lost its connection. Reconnecting";
     const retryDetail = summarizeCodexStreamDisconnect(additionalDetails);
     return retryDetail ? { label, detail: retryDetail } : { label };
   }
@@ -4530,13 +4546,13 @@ function summarizeCodexStreamDisconnect(detail: string | null): string | null {
   const normalized = detail.replace(/^stream disconnected before completion:\s*/i, "").trim();
   const lower = normalized.toLowerCase();
   if (lower.includes("badrecordmac")) {
-    return "TLS stream error (BadRecordMac) interrupted the provider connection.";
+    return "Something on the network interrupted the connection to OpenAI.";
   }
   if (lower.includes("websocket closed by server before response.completed")) {
-    return "The upstream provider WebSocket closed before the model response completed.";
+    return "OpenAI closed the connection before the answer finished.";
   }
   if (lower.includes("error sending request for url")) {
-    return "Network error while connecting to the Codex responses endpoint.";
+    return "Codex can't reach OpenAI. Check your internet connection.";
   }
   return normalized;
 }

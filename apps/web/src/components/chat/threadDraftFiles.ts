@@ -12,7 +12,7 @@ import {
 } from "../../composerDraftStore";
 import { type DroppedFiles, loadDroppedFiles } from "../../lib/pictureDrag";
 import { readComputerConfig } from "../../newThreadDefaults";
-import { providerModelSupportsInputModality } from "../../providerModels";
+import { providerModelAcceptsImages } from "../../providerModels";
 import { selectEnvironmentState, useStore } from "../../store";
 import { failureNotice, toastManager } from "../ui/toast";
 import { composerAttachmentsFromFiles } from "./composerAttachmentFiles";
@@ -40,7 +40,7 @@ function threadAcceptsImages(threadRef: ScopedThreadRef): boolean {
   );
   return (
     provider === undefined ||
-    providerModelSupportsInputModality(provider.models, model?.model, provider.driver, "image")
+    providerModelAcceptsImages(provider.models, model?.model, provider.driver)
   );
 }
 

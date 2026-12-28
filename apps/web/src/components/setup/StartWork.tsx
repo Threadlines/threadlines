@@ -22,7 +22,7 @@ import { useGitStatus } from "../../lib/gitStatusState";
 import type { Project } from "../../types";
 import { ComposerSendButton } from "../chat/ComposerSendButton";
 import { COMPOSER_SURFACE_CLASS_NAME } from "../chat/composerSurface";
-import { starterPrompts } from "../chat/firstChat";
+import { starterPrompts, useIsEmptyProject } from "../chat/firstChat";
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
 import { ProjectFavicon, ProjectLetter } from "../ProjectFavicon";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
@@ -215,12 +215,14 @@ export function StartWork({
     chosen !== null && (chosen.project !== null || chosen.from === "picked")
       ? (chosen.project?.cwd ?? chosen.path)
       : null;
+  const readableEnvironmentId = chosen?.project?.environmentId ?? environmentId;
   const gitStatus = useGitStatus({
-    environmentId: chosen?.project?.environmentId ?? environmentId,
+    environmentId: readableEnvironmentId,
     cwd: readableCwd,
     localOnly: true,
   });
   const mayHaveRepository = readableCwd === null || gitStatus.data?.isRepo === true;
+  const isEmpty = useIsEmptyProject(readableEnvironmentId, readableCwd);
 
   if (choice === null) {
     return (
@@ -311,24 +313,26 @@ export function StartWork({
       <section className="mt-7">
         <SectionLabel className="mb-2">First message</SectionLabel>
         <div className="flex flex-wrap gap-2" data-testid="start-suggestions">
-          {starterPrompts(choice === WITHOUT_PROJECT, mayHaveRepository).map(({ id, text }) => (
-            <Button
-              key={id}
-              size="sm"
-              variant="outline"
-              className="max-w-full"
-              // Someone who began to write is not asking for a suggestion.
-              disabled={!canStart || hasWords}
-              onClick={() => onStart({ kind: "suggestion", id, text })}
-            >
-              <span className="truncate">{text}</span>
-              {starting?.kind === "suggestion" && starting.id === id ? (
-                <LoaderIcon className="animate-spin" aria-hidden />
-              ) : (
-                <ArrowUpIcon aria-hidden />
-              )}
-            </Button>
-          ))}
+          {starterPrompts(choice === WITHOUT_PROJECT, mayHaveRepository, isEmpty).map(
+            ({ id, text }) => (
+              <Button
+                key={id}
+                size="sm"
+                variant="outline"
+                className="max-w-full"
+                // Someone who began to write is not asking for a suggestion.
+                disabled={!canStart || hasWords}
+                onClick={() => onStart({ kind: "suggestion", id, text })}
+              >
+                <span className="truncate">{text}</span>
+                {starting?.kind === "suggestion" && starting.id === id ? (
+                  <LoaderIcon className="animate-spin" aria-hidden />
+                ) : (
+                  <ArrowUpIcon aria-hidden />
+                )}
+              </Button>
+            ),
+          )}
         </div>
         <div className={cn(COMPOSER_SURFACE_CLASS_NAME, "mt-2.5 border-border")}>
           {/* The chat composer's text, edges and row, so the words look the same once sent. */}

@@ -31,6 +31,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import { resolveRevertCut } from "../revertCut.ts";
 import { settingsChangeTurnsRevertKeeps } from "../settingsChangeDecisions.ts";
 import { turnAdmission } from "../turnAdmission.ts";
 import { checkpointHandover } from "../checkpointHandover.ts";
@@ -68,6 +69,7 @@ import type { CutTurn } from "../Services/ProviderCommandReactor.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
+import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { RuntimeReceiptBus } from "../Services/RuntimeReceiptBus.ts";
 import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import type { OrchestrationDispatchError } from "../Errors.ts";
@@ -150,6 +152,7 @@ function targetUserMessageIdForCheckpointRewind(input: {
     }>;
   };
   readonly targetTurnCount: number;
+  readonly fromMessageId: MessageId | undefined;
 }): MessageId | undefined {
   // What sits beside a turn (an invite, an invited review, anything steered
   // into it while it ran) never starts one.
@@ -158,8 +161,13 @@ function targetUserMessageIdForCheckpointRewind(input: {
     .toSorted(compareTranscriptOrder);
 
   // Native provider file checkpointing rewinds to the state at a user message.
-  // To keep turns 0..N, target the first user message being removed: N + 1.
-  return userMessages[input.targetTurnCount]?.id;
+  // To keep turns 0..N, target the first user message being removed: N + 1,
+  // or the first from the cut on when it is known (turns without a checkpoint
+  // are in no count).
+  const from = input.thread.messages.find((message) => message.id === input.fromMessageId);
+  return from === undefined
+    ? userMessages[input.targetTurnCount]?.id
+    : userMessages.find((message) => compareTranscriptOrder(message, from) >= 0)?.id;
 }
 
 const serverCommandId = (tag: string): CommandId =>
@@ -193,6 +201,7 @@ function selectiveRevertSummary(outcome: SelectiveRevertOutcome): string {
 const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+  const projectionTurns = yield* ProjectionTurnRepository;
   const providerService = yield* ProviderService;
   const checkpointStore = yield* CheckpointStore;
   const checkpointRevert = yield* CheckpointRevert;
@@ -1579,10 +1588,19 @@ const make = Effect.gen(function* () {
       }
       const context = contextResult.context;
 
-      const rolledBackTurns = Math.max(0, context.currentTurnCount - event.payload.turnCount);
+      const cut = resolveRevertCut({
+        turns: yield* projectionTurns.listByThreadId({ threadId: event.payload.threadId }),
+        messages: context.thread.messages,
+        turnCount: event.payload.turnCount,
+      });
+      // Asked for twice (two windows): the first already undid it. Going on
+      // would restore files over anything changed since.
+      if (cut === null) return;
+      const rolledBackTurns = cut.undoneTurnCount;
       const targetUserMessageId = targetUserMessageIdForCheckpointRewind({
         thread: context.thread,
         targetTurnCount: event.payload.turnCount,
+        fromMessageId: cut.fromMessageId,
       });
       // An agent that forgets by starting over (Antigravity) is stopped, and
       // its conversation forgotten, before any file is restored: a command it
@@ -1647,6 +1665,10 @@ const make = Effect.gen(function* () {
       // Invalidate the workspace entry cache so the @-mention file picker
       // reflects the reverted filesystem state.
       yield* workspaceEntries.invalidate(context.cwd);
+      // The Source panel would list the undone files until its next own look.
+      yield* vcsStatusBroadcaster
+        .refreshLocalStatus(context.cwd)
+        .pipe(Effect.ignoreCause({ log: true }));
 
       yield* appendRevertOutcomeActivity({
         threadId: event.payload.threadId,
@@ -1740,7 +1762,11 @@ const make = Effect.gen(function* () {
           commandId: serverCommandId("checkpoint-revert-complete"),
           threadId: event.payload.threadId,
           turnCount: event.payload.turnCount,
-          keptTurnIds: settingsChangeTurnsRevertKeeps(context.thread, event.payload.turnCount),
+          keptTurnIds: settingsChangeTurnsRevertKeeps(context.thread, event.payload.turnCount, cut),
+          ...(cut.fromMessageId !== undefined ? { fromMessageId: cut.fromMessageId } : {}),
+          ...(cut.earlierTurnIds.length > 0 ? { earlierTurnIds: cut.earlierTurnIds } : {}),
+          ...(cut.keptMessageIds.length > 0 ? { keptMessageIds: cut.keptMessageIds } : {}),
+          ...(cut.removedMessageIds.length > 0 ? { removedMessageIds: cut.removedMessageIds } : {}),
           createdAt: now,
         })
         .pipe(

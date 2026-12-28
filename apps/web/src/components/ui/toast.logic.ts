@@ -24,6 +24,7 @@ export const ATTENTION_NOTICE_VISIBLE_MS = 10_000;
 const STICKY_REASON_MIN_CHARS = 100;
 
 type NoticeForStack = {
+  id: string;
   type?: string | undefined;
   limited?: boolean | undefined;
   transitionStatus?: "starting" | "ending" | undefined;
@@ -33,20 +34,56 @@ function isAttentionNotice(type: string | undefined): boolean {
   return type === "error" || type === "warning";
 }
 
+/** A notice that turns into another kind (work in progress that fails) is news again. */
+export function noticeKey(notice: { readonly id: string; readonly type?: string | undefined }) {
+  return `${notice.id}:${notice.type ?? ""}`;
+}
+
+/**
+ * When each notice became what it is now, as a running number per
+ * `noticeKey`. Returns `known` itself while nothing changed.
+ */
+export function noteNoticeArrivals(
+  known: ReadonlyMap<string, number>,
+  newestFirst: readonly { readonly id: string; readonly type?: string | undefined }[],
+): ReadonlyMap<string, number> {
+  const keys = newestFirst.map(noticeKey);
+  if (keys.length === known.size && keys.every((key) => known.has(key))) return known;
+  let latest = Math.max(0, ...known.values());
+  return new Map(keys.toReversed().map((key) => [key, known.get(key) ?? ++latest]));
+}
+
 /**
  * The notices the stack draws, front first: the ones Base UI hasn't held back,
- * with errors, warnings and work in progress ahead of everything else (newest
- * first within each group), so a "Path copied" never lands on top of an error.
- * Closing notices stay, so their exit animation can finish.
+ * newest news in front. The collapsed stack shows the words of the front one
+ * only, so a notice that stays until closed ("Update available") must not keep
+ * a failure or a "Committed" from being read. Those leave again, and the older
+ * one is back in front. Closing notices stay, so their exit animation can
+ * finish.
  */
 export function selectStackNotices<TNotice extends NoticeForStack>(
   newestFirst: readonly TNotice[],
+  arrivals: ReadonlyMap<string, number>,
 ): TNotice[] {
-  const drawn = newestFirst.filter(
-    (notice) => notice.transitionStatus === "ending" || !notice.limited,
-  );
-  const inFront = (notice: TNotice) => isAttentionNotice(notice.type) || notice.type === "loading";
-  return [...drawn.filter(inFront), ...drawn.filter((notice) => !inFront(notice))];
+  const arrivedAt = (notice: TNotice) => arrivals.get(noticeKey(notice)) ?? 0;
+  return newestFirst
+    .filter((notice) => notice.transitionStatus === "ending" || !notice.limited)
+    .toSorted((a, b) => arrivedAt(b) - arrivedAt(a));
+}
+
+/**
+ * Names a failure, so the same action failing again replaces its notice, and
+ * its success can put it away: by its title, and the thread it is about.
+ */
+export function failureKeyOf(
+  title: string,
+  data?: {
+    readonly threadRef?: ScopedThreadRef | null | undefined;
+    readonly aboutThread?: { readonly threadRef: ScopedThreadRef } | undefined;
+  },
+): string {
+  const thread = data?.aboutThread?.threadRef ?? data?.threadRef;
+  return thread ? `${title}:${thread.environmentId}:${thread.threadId}` : title;
 }
 
 /**

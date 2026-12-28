@@ -1,13 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import {
   GitCommandError,
@@ -56,6 +60,14 @@ function makeProvider(
     checkoutChangeRequest: () => unsupported("checkoutChangeRequest"),
     ...overrides,
   };
+}
+
+/** Does what `git clone` does to the disk: makes the folder named last. */
+function cloneOnDisk(input: Pick<GitVcsDriver.ExecuteGitInput, "cwd" | "args">) {
+  const folder = NodePath.join(input.cwd, input.args.at(-1)!);
+  NodeFS.mkdirSync(folder, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(folder, "README.md"), "cloned\n");
+  return processOutput();
 }
 
 function processOutput(): GitVcsDriver.ExecuteGitResult {
@@ -119,7 +131,10 @@ function makeLayer(input: {
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
-        execute: () => Effect.succeed(processOutput()),
+        execute: (request) =>
+          Effect.sync(() =>
+            request.args.includes("clone") ? cloneOnDisk(request) : processOutput(),
+          ),
         statusDetails: () =>
           Effect.succeed({
             isRepo: true,
@@ -157,7 +172,10 @@ function assertCloneDestinationConflict(error: unknown) {
     assert.fail(`Expected SourceControlRepositoryError, received ${String(error)}`);
   }
   assert.equal(error.provider, "github");
-  assert.equal(error.detail, "Destination path already exists and is not empty.");
+  assert.equal(
+    error.detail,
+    "The destination folder already has files in it. Choose another folder, then try again.",
+  );
 }
 
 it.effect("clones into a repository-named child when the destination is a non-empty parent", () =>
@@ -184,12 +202,14 @@ it.effect("clones into a repository-named child when the destination is a non-em
         remoteUrl: CLONE_URLS.sshUrl,
         repository: null,
       });
-      assert.deepStrictEqual(cloneCalls, [
-        {
-          cwd: parent,
-          args: ["clone", CLONE_URLS.sshUrl, "t3code"],
-        },
+      assert.lengthOf(cloneCalls, 1);
+      assert.equal(cloneCalls[0]!.cwd, parent);
+      assert.include(cloneCalls[0]!.args, CLONE_URLS.sshUrl);
+      assert.deepStrictEqual((yield* fs.readDirectory(parent)).toSorted(), [
+        "existing-project.txt",
+        "t3code",
       ]);
+      assert.deepStrictEqual(yield* fs.readDirectory(destinationPath), ["README.md"]);
     }).pipe(
       Effect.provide(
         makeLayer({
@@ -197,7 +217,7 @@ it.effect("clones into a repository-named child when the destination is a non-em
             execute: (input) =>
               Effect.sync(() => {
                 cloneCalls.push({ cwd: input.cwd, args: input.args });
-                return processOutput();
+                return cloneOnDisk(input);
               }),
           },
         }),
@@ -238,6 +258,258 @@ it.effect("reports the clone provider when the inferred destination child is not
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("removes what a failed or cancelled clone made, and nothing else", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-clone-" });
+    yield* fs.makeDirectory(path.join(parent, "empty"));
+    yield* fs.writeFileString(path.join(parent, "notes.txt"), "mine\n");
+    const clone = (name: string, execute: GitVcsDriver.GitVcsDriverShape["execute"]) =>
+      Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          remoteUrl: CLONE_URLS.url,
+          destinationPath: path.join(parent, name),
+        });
+      }).pipe(Effect.provide(makeLayer({ git: { execute } })));
+    const refused: GitVcsDriver.GitVcsDriverShape["execute"] = (input) =>
+      Effect.suspend(() => {
+        cloneOnDisk(input);
+        return Effect.fail(
+          new GitCommandError({
+            operation: input.operation,
+            command: "git clone",
+            cwd: input.cwd,
+            detail: "git clone failed: fatal: early EOF",
+          }),
+        );
+      });
+    const before = ["empty", "notes.txt"];
+
+    for (const name of ["app", "empty"]) {
+      yield* clone(name, refused).pipe(Effect.flip);
+      assert.deepStrictEqual((yield* fs.readDirectory(parent)).toSorted(), before);
+    }
+
+    const started = yield* Deferred.make<void>();
+    const cancelled = yield* clone("app", (input) =>
+      Effect.sync(() => cloneOnDisk(input)).pipe(
+        Effect.andThen(Deferred.succeed(started, undefined)),
+        Effect.andThen(Effect.never),
+      ),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    assert.lengthOf(yield* fs.readDirectory(parent), 3);
+    yield* Fiber.interrupt(cancelled);
+    assert.deepStrictEqual((yield* fs.readDirectory(parent)).toSorted(), before);
+
+    // A link to an empty folder somewhere else stays a link.
+    const elsewhere = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-elsewhere-" });
+    yield* fs.makeDirectory(path.join(elsewhere, "target"));
+    yield* fs.symlink(path.join(elsewhere, "target"), path.join(parent, "link"));
+    let clonedFrom = "";
+    yield* clone("link", (input) =>
+      Effect.sync(() => {
+        clonedFrom = input.cwd;
+        return cloneOnDisk(input);
+      }),
+    );
+    assert.equal(clonedFrom, yield* fs.realPath(elsewhere));
+    assert.equal(yield* fs.readLink(path.join(parent, "link")), path.join(elsewhere, "target"));
+    assert.deepStrictEqual(yield* fs.readDirectory(path.join(parent, "link")), ["README.md"]);
+    yield* fs.remove(path.join(parent, "link"));
+
+    // Someone saves a file in the empty destination while the clone runs.
+    const late = path.join(parent, "empty", "late.txt");
+    const conflict = yield* clone("empty", (input) =>
+      Effect.sync(() => {
+        NodeFS.writeFileSync(late, "keep me\n");
+        return cloneOnDisk(input);
+      }),
+    ).pipe(Effect.flip);
+    assert.match(conflict.message, /already has files in it/u);
+    assert.equal(yield* fs.readFileString(late), "keep me\n");
+    assert.deepStrictEqual((yield* fs.readDirectory(parent)).toSorted(), before);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("says in plain words why a clone failed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-clone-" });
+    const missingGit = Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" });
+    const cases = [
+      {
+        detail: "spawn git ENOENT - failed to spawn.",
+        cause: missingGit,
+        says: "Git isn't installed on this computer. Set it up in Settings, under Source Control, then try again.",
+      },
+      {
+        detail:
+          "git clone failed: fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        says: "github.com asked for a sign-in, so the repository is private or the address is wrong. Check the address, or sign in to GitHub in Settings, under Source Control, then try again.",
+      },
+      {
+        // Signing in to GitLab in Settings doesn't sign Git in.
+        detail:
+          "git clone failed: fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled",
+        says: "gitlab.com asked for a sign-in, so the repository is private or the address is wrong. Check the address, or sign in to gitlab.com with Git in a terminal, then try again.",
+      },
+      {
+        detail:
+          "git clone failed: remote: Repository not found.\nfatal: repository 'https://github.com/a/b/' not found",
+        says: "There is no repository at this address, or your account can't open it. Check the address and your sign-in, then try again.",
+      },
+      {
+        detail:
+          "git clone failed: fatal: unable to access 'https://nope.example/a.git/': Could not resolve host: nope.example",
+        says: "This computer couldn't reach nope.example. Check the address and your internet connection, then try again.",
+      },
+      {
+        detail: "git clone failed: fatal: early EOF",
+        says: "The connection dropped before the clone finished. Check your internet connection, then try again.",
+      },
+      {
+        detail: "git clone failed: fatal: something else",
+        says: "Git couldn't clone this repository. Check the address, then try again.",
+      },
+    ];
+    for (const [index, { detail, cause, says }] of cases.entries()) {
+      const error = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          remoteUrl: CLONE_URLS.url,
+          destinationPath: path.join(parent, `app-${index}`),
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            git: {
+              execute: (input) =>
+                Effect.fail(
+                  new GitCommandError({
+                    operation: input.operation,
+                    command: "git clone",
+                    cwd: input.cwd,
+                    detail,
+                    ...(cause ? { cause } : {}),
+                  }),
+                ),
+            },
+          }),
+        ),
+        Effect.flip,
+      );
+      assert.equal(error.message, says);
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("goes on with the repository it created when the first push failed", () => {
+  let creates = 0;
+  let pushes = 0;
+  let remoteBranches = "";
+  const setUrls: Array<string | undefined> = [];
+  const nameTaken = new GitCommandError({
+    operation: "createRepository",
+    command: "gh repo create",
+    cwd: "/workspace",
+    detail: "GraphQL: Name already exists on this account (createRepository)",
+  }) as unknown as SourceControlProviderError;
+  return Effect.gen(function* () {
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const publish = (overrides: { visibility?: "public" | "private"; repository?: string } = {}) =>
+      service.publishRepository({
+        cwd: "/workspace",
+        provider: "github",
+        repository: "octocat/t3code",
+        visibility: "private",
+        protocol: "https",
+        ...overrides,
+      });
+
+    const first = yield* publish().pipe(Effect.flip);
+    assert.equal(
+      first.message,
+      "Created octocat/t3code on GitHub, but couldn't push your commits. github.com didn't accept an SSH key from this computer. Add this computer's key to your account there, or use HTTPS instead.",
+    );
+
+    // Never into a repository with another visibility than the one asked for.
+    const madePublic = yield* publish({ visibility: "public" }).pipe(Effect.flip);
+    assert.equal(
+      madePublic.message,
+      "octocat/t3code already exists as private. Choose private to finish publishing, or choose another name.",
+    );
+
+    remoteBranches = "abc123\trefs/heads/main\n";
+    const someoneElses = yield* publish().pipe(Effect.flip);
+    assert.equal(
+      someoneElses.message,
+      "octocat/t3code already exists on GitHub. Choose another name, then try again.",
+    );
+    assert.equal(pushes, 1);
+
+    remoteBranches = "";
+    assert.equal((yield* publish()).status, "pushed");
+    assert.equal(pushes, 2);
+    assert.deepStrictEqual(setUrls, [CLONE_URLS.url]);
+
+    // Finished: the name is simply taken now.
+    assert.match((yield* publish().pipe(Effect.flip)).message, /already exists on GitHub/u);
+    assert.equal(pushes, 2);
+  }).pipe(
+    Effect.provide(
+      makeLayer({
+        provider: makeProvider({
+          createRepository: () =>
+            Effect.suspend(() => {
+              creates += 1;
+              return creates === 1
+                ? Effect.succeed({ ...CLONE_URLS, defaultBranch: "main" })
+                : Effect.fail(nameTaken);
+            }),
+        }),
+        git: {
+          execute: (input) =>
+            Effect.sync(() => {
+              if (input.args[1] === "set-url") setUrls.push(input.args.at(-1));
+              return {
+                ...processOutput(),
+                stdout:
+                  input.args[0] === "ls-remote"
+                    ? remoteBranches
+                    : input.args[1] === "get-url"
+                      ? `${CLONE_URLS.sshUrl}\n`
+                      : "",
+              };
+            }),
+          pushCurrentBranch: () =>
+            Effect.suspend(() => {
+              pushes += 1;
+              return pushes === 1
+                ? Effect.fail(
+                    new GitCommandError({
+                      operation: "push",
+                      command: "git push",
+                      cwd: "/workspace",
+                      detail: "git@github.com: Permission denied (publickey).",
+                    }),
+                  )
+                : Effect.succeed({
+                    status: "pushed" as const,
+                    branch: "feature/remote-v1",
+                    upstreamBranch: "origin/feature/remote-v1",
+                    setUpstream: true,
+                  });
+            }),
+        },
+      }),
+    ),
+  );
+});
 
 it.effect("publish succeeds with status remote_added when the local repo has no commits", () => {
   let pushCalls = 0;

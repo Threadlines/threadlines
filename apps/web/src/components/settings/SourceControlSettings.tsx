@@ -446,6 +446,36 @@ function SourceControlItemMark({
   );
 }
 
+/** How to install a tool, with its web addresses as links and its commands as code. */
+function InstallHint({ text }: { readonly text: string }) {
+  return (
+    <span>
+      {text.split(/(https:\/\/[^\s,)]*[^\s,).]|`[^`]+`)/u).map((part, index) => {
+        if (part.startsWith("https://")) {
+          return (
+            <a
+              key={index}
+              href={part}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-2 hover:text-foreground"
+            >
+              {part.replace("https://", "")}
+            </a>
+          );
+        }
+        return part.startsWith("`") ? (
+          <code key={index} className="rounded bg-muted px-1 py-px text-[11px]">
+            {part.slice(1, -1)}
+          </code>
+        ) : (
+          part
+        );
+      })}
+    </span>
+  );
+}
+
 function itemSummary({
   item,
   auth,
@@ -462,7 +492,7 @@ function itemSummary({
   readonly azureDevOpsHostAuthSupported: boolean;
 }) {
   if (item.status !== "available") {
-    return <span>{item.installHint}</span>;
+    return <InstallHint text={item.installHint} />;
   }
 
   if (auth) {
@@ -581,7 +611,7 @@ function itemSummary({
           </span>
         );
       }
-      return <span>{item.installHint}</span>;
+      return <InstallHint text={item.installHint} />;
     }
 
     if (auth.status === "unauthenticated") {
@@ -616,7 +646,7 @@ function itemSummary({
     }
     return (
       <span>
-        Could not verify {item.label}. {item.installHint}
+        Could not verify {item.label}. <InstallHint text={item.installHint} />
       </span>
     );
   }

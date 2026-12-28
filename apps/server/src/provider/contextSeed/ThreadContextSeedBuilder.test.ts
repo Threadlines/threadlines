@@ -131,6 +131,7 @@ function build(input: {
   readonly maxAttachments?: number;
   readonly budget?: { maxChars: number; recencyWindow: number };
   readonly excludeMessageId?: string;
+  readonly alsoExcludeMessageIds?: ReadonlyArray<string>;
   readonly snapshotQuery?: ProjectionSnapshotQueryShape;
 }) {
   const builder = makeThreadContextSeedBuilder({
@@ -147,6 +148,9 @@ function build(input: {
       ...(input.budget ? { budget: input.budget } : {}),
       ...(input.maxAttachments !== undefined ? { maxAttachments: input.maxAttachments } : {}),
       ...(input.excludeMessageId ? { excludeMessageId: input.excludeMessageId } : {}),
+      ...(input.alsoExcludeMessageIds
+        ? { alsoExcludeMessageIds: input.alsoExcludeMessageIds }
+        : {}),
     }),
   );
 }
@@ -306,10 +310,21 @@ describe("ThreadContextSeedBuilder", () => {
           text: "switch providers now",
           createdAt: "2026-01-01T00:00:01Z",
         },
+        // Added while that turn ran: a retry sends both.
+        {
+          id: "sent-along",
+          role: "user",
+          text: "and keep the tests",
+          createdAt: "2026-01-01T00:00:02Z",
+        },
       ],
       [],
     );
-    const seed = await build({ thread, excludeMessageId: "current-message" });
+    const seed = await build({
+      thread,
+      excludeMessageId: "current-message",
+      alsoExcludeMessageIds: ["sent-along"],
+    });
     const value = Option.getOrThrow(seed);
     expect(value.entries.map((entry) => entry.text)).toEqual(["previous context"]);
   });

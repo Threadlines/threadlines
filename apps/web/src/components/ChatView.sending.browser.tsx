@@ -3091,4 +3091,81 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       await mounted.cleanup();
     }
   });
+
+  it("says by the picture that the model can't see images, and still sends it", async () => {
+    const openCode = ProviderInstanceId.make("opencode");
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-unseen-picture" as MessageId,
+      targetText: "initial",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          modelSelection: { instanceId: openCode, model: "opencode/big-pickle" },
+          session: { ...thread.session!, providerName: "opencode", providerInstanceId: openCode },
+        })),
+      },
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...nextFixture.serverConfig.providers[0]!,
+              driver: ProviderDriverKind.make("opencode"),
+              instanceId: openCode,
+              models: [
+                {
+                  slug: "opencode/big-pickle",
+                  name: "Big Pickle",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({
+                    optionDescriptors: [],
+                    inputModalities: ["text"],
+                  }),
+                },
+              ],
+            },
+          ],
+        };
+      },
+    });
+
+    try {
+      await waitForComposerEditor();
+      const hint = page.getByText("Big Pickle can't see images.", { exact: false });
+      expect(hint.query()).toBeNull();
+      const file = new File(["png"], "policy.png", { type: "image/png" });
+      useComposerDraftStore.getState().addAttachments(THREAD_REF, [
+        {
+          type: "image",
+          id: "img-unseen",
+          name: "policy.png",
+          mimeType: "image/png",
+          sizeBytes: file.size,
+          previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+          file,
+        },
+      ]);
+      await expect.element(hint).toBeVisible();
+
+      (await waitForSendButton()).click();
+      await vi.waitFor(
+        () =>
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.turn.start",
+            ),
+          ).toMatchObject({ message: { attachments: [{ name: "policy.png" }] } }),
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

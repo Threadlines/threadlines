@@ -599,6 +599,18 @@ describe("formatGitErrorMessage", () => {
     );
   });
 
+  it("says to sign in again when GitHub refuses a workflow file", () => {
+    expect(
+      formatGitErrorMessage(
+        new Error(
+          "! [remote rejected] main -> main (refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)",
+        ),
+      ),
+    ).toBe(
+      "GitHub needs your permission to push GitHub Actions files. Sign out of GitHub and sign in again in Settings, under Source Control, then try again.",
+    );
+  });
+
   it("leaves out the step name a server error's message is logged with", () => {
     const error = Object.assign(
       new Error("Git manager failed in GitManager.runStackedAction: Nothing to commit."),

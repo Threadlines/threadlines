@@ -26,6 +26,7 @@ import {
   selectSourceControlToolPackageManager,
   sourceControlToolLabel,
   sourceControlToolPackageRecipe,
+  TOOL_RELEASE_URLS,
 } from "./SourceControlToolPackages.ts";
 import {
   parseGitHubCliVersion,
@@ -123,8 +124,17 @@ function packageManagerFailureReason(input: {
     return `The ${label} on this server was not installed with Homebrew, so \`brew upgrade\` cannot update it. Update it with the tool that installed it, or use the official release link.`;
   }
 
-  const managerLabel = input.manager === "winget" ? "WinGet" : "Homebrew";
-  return `The verified ${managerLabel} ${input.operation} failed: ${input.cause.message || "unknown process error"}`;
+  return toolFailureReason(input.target, input.operation);
+}
+
+/** For a failure with no better explanation. What the installer printed goes to the log. */
+function toolFailureReason(
+  target: SourceControlToolUpdateTarget,
+  operation: "install" | "update",
+): string {
+  // The notice's title and the tool's row already name the tool.
+  const run = operation === "install" ? "installer" : "update";
+  return `The ${run} didn't finish. Check your internet connection and try again, or get it from ${TOOL_RELEASE_URLS[target]}.`;
 }
 
 export function currentSourceControlToolVersion(
@@ -313,12 +323,16 @@ export const make = Effect.fn("makeSourceControlToolMaintenance")(function* (
                 ...(useGitForWindowsUpdater ? { allowNonZeroExit: true } : {}),
               })
               .pipe(
+                Effect.tapError((cause) =>
+                  Effect.logWarning("source control tool maintenance failed", {
+                    target,
+                    operation,
+                    error: cause.message,
+                  }),
+                ),
                 Effect.mapError((cause) =>
                   useGitForWindowsUpdater
-                    ? updateError(
-                        target,
-                        `The official Git for Windows updater failed: ${cause.message || "unknown process error"}`,
-                      )
+                    ? updateError(target, toolFailureReason(target, operation))
                     : updateError(
                         target,
                         packageManagerFailureReason({
@@ -333,11 +347,13 @@ export const make = Effect.fn("makeSourceControlToolMaintenance")(function* (
 
             if (useGitForWindowsUpdater) {
               if (output.exitCode !== 0 && output.exitCode !== 2) {
-                const detail = output.stderr.trim() || output.stdout.trim();
-                return yield* updateError(
+                yield* Effect.logWarning("source control tool maintenance failed", {
                   target,
-                  `The official Git for Windows updater exited with code ${output.exitCode}${detail ? `: ${detail}` : "."}`,
-                );
+                  operation,
+                  exitCode: output.exitCode,
+                  error: output.stderr.trim() || output.stdout.trim(),
+                });
+                return yield* updateError(target, toolFailureReason(target, operation));
               }
               updaterStarted ||= output.exitCode === 2;
             }

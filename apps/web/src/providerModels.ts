@@ -20,6 +20,7 @@ const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
+const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
 
 export function formatProviderDriverKindLabel(provider: ProviderDriverKind): string {
   return (
@@ -140,6 +141,22 @@ export function providerModelSupportsInputModality(
 ): boolean {
   const modalities = getProviderModelInputModalities(models, model, provider);
   return modalities ? modalities.includes(modality) : true;
+}
+
+/**
+ * Whether a message to this model may hold pictures. OpenCode swaps one its
+ * model can't see for a note and answers the rest, so there the message box
+ * says so by the picture and still sends.
+ */
+export function providerModelAcceptsImages(
+  models: ReadonlyArray<ServerProviderModel>,
+  model: string | null | undefined,
+  provider: ProviderDriverKind,
+): boolean {
+  return (
+    provider === OPENCODE_DRIVER_KIND ||
+    providerModelSupportsInputModality(models, model, provider, "image")
+  );
 }
 
 /** Our own picks for a provider that hasn't said its default model, best first. */

@@ -22,6 +22,8 @@ import { isOpenSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { checkEdits } from "@threadlines/shared/settingsEdits";
 import { revertMessages } from "@threadlines/shared/transcriptRevert";
 
+import type { RevertCut } from "./revertCut.ts";
+
 type PlannedEvent = Omit<OrchestrationEvent, "sequence">;
 type EventBase = (threadId: ThreadId) => Omit<OrchestrationEvent, "sequence" | "type" | "payload">;
 type CommandOf<Type extends OrchestrationCommand["type"]> = Extract<
@@ -282,7 +284,7 @@ export function cancelWaitingSettingsChanges(
  * loaded it (the engine's own read model has no checkpoints after a restart):
  * the turns with a checkpoint it keeps and any a kept message is stamped with.
  * Naming what stays means a card from a turn this read never saw (asked for
- * while the revert ran, or a turn with no checkpoint) goes with what is
+ * while the revert ran, or a later turn with no checkpoint) goes with what is
  * removed. That holds even when this read saw nothing to remove: new work can
  * arrive before the revert ends, and the transcript cut will take it. A card
  * wrongly cancelled can simply be asked for again.
@@ -290,16 +292,19 @@ export function cancelWaitingSettingsChanges(
 export function settingsChangeTurnsRevertKeeps(
   thread: Pick<OrchestrationThread, "checkpoints" | "messages">,
   turnCount: number,
+  cut?: RevertCut,
 ): ReadonlyArray<TurnId> {
   const { keptTurnIds } = revertMessages({
     messages: thread.messages,
     idOf: (message) => message.id,
-    retainedTurnIds: new Set(
-      thread.checkpoints
+    retainedTurnIds: new Set([
+      ...thread.checkpoints
         .filter((checkpoint) => checkpoint.checkpointTurnCount <= turnCount)
         .map((checkpoint) => checkpoint.turnId),
-    ),
+      ...(cut?.earlierTurnIds ?? []),
+    ]),
     turnCount,
+    cut,
   });
   return [...keptTurnIds].map((turnId) => TurnId.make(turnId));
 }

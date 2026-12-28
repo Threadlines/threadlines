@@ -3009,6 +3009,70 @@ describe("incremental orchestration updates", () => {
     ]);
   });
 
+  it("keeps the turns from before the folder had Git when a later turn is reverted", () => {
+    const threadId = ThreadId.make("thread-1");
+    const message = (
+      id: string,
+      role: "user" | "assistant",
+      turnId: string | null,
+      at: number,
+    ) => ({
+      id: MessageId.make(id),
+      role,
+      text: id,
+      turnId: turnId === null ? null : TurnId.make(turnId),
+      createdAt: `2026-02-27T00:00:0${at}.000Z`,
+      completedAt: `2026-02-27T00:00:0${at}.000Z`,
+      eventSequence: at,
+      streaming: false,
+    });
+    const step = (turnId: string, at: number) => ({
+      id: EventId.make(`step-${turnId}`),
+      tone: "tool" as const,
+      kind: "tool.completed",
+      summary: turnId,
+      payload: {},
+      turnId: TurnId.make(turnId),
+      createdAt: `2026-02-27T00:00:0${at}.000Z`,
+    });
+    const next = applyOrchestrationEvent(
+      makeState(
+        makeThread({
+          id: threadId,
+          messages: [
+            message("user-1", "user", null, 1),
+            message("assistant-1", "assistant", "turn-1", 2),
+            message("user-2", "user", null, 3),
+            message("assistant-2", "assistant", "turn-2", 4),
+          ],
+          activities: [step("turn-1", 2), step("turn-2", 4)],
+          turnDiffSummaries: [
+            {
+              turnId: TurnId.make("turn-2"),
+              completedAt: "2026-02-27T00:00:04.000Z",
+              status: "ready",
+              checkpointTurnCount: 1,
+              checkpointRef: CheckpointRef.make("ref-1"),
+              files: [],
+            },
+          ],
+        }),
+      ),
+      makeEvent("thread.reverted", {
+        threadId,
+        turnCount: 0,
+        fromMessageId: MessageId.make("user-2"),
+        earlierTurnIds: [TurnId.make("turn-1")],
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(next)[0]?.messages.map((entry) => entry.id)).toEqual([
+      "user-1",
+      "assistant-1",
+    ]);
+    expect(threadsOf(next)[0]?.activities.map((entry) => entry.id)).toEqual(["step-turn-1"]);
+  });
+
   it("shows a page a turn published, and drops the pages of turns a revert took back", () => {
     const message = (
       id: string,

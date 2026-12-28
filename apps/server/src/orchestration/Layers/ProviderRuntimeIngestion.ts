@@ -58,6 +58,7 @@ import {
 import { turnAdmission } from "../turnAdmission.ts";
 
 import { metricAttributes, providerFirstOutputDuration } from "../../observability/Metrics.ts";
+import { withPlainConnectionFailure } from "../../provider/modelConnection.ts";
 import { isAgentOutputEvent } from "../../provider/turnLatency.ts";
 import {
   possibleGoalMarkerStart,
@@ -6094,7 +6095,12 @@ const make = Effect.gen(function* () {
       yield* Effect.forkScoped(
         Stream.runForEach(providerService.streamEvents, (event) =>
           trackFirstOutputLatency(event).pipe(
-            Effect.andThen(worker.enqueue(event.threadId, { source: "runtime", event })),
+            Effect.andThen(
+              worker.enqueue(event.threadId, {
+                source: "runtime",
+                event: withPlainConnectionFailure(event),
+              }),
+            ),
           ),
         ),
       );

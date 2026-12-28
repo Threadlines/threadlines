@@ -2907,12 +2907,16 @@ const UNDO_NOTE = "This action cannot be undone.";
  */
 export function buildRevertConfirmView(input: {
   readonly turnCount: number;
+  /** Messages come before the one reverted to: turns from before the folder had Git are in no count. */
+  readonly keepsEarlierMessages: boolean;
   readonly isWorktreeThread: boolean;
   readonly plan: OrchestrationRevertPlan | null;
 }): RevertConfirmView {
   const title =
     input.turnCount === 0
-      ? "Revert this thread back to its start?"
+      ? input.keepsEarlierMessages
+        ? "Revert this thread to before this message?"
+        : "Revert this thread back to its start?"
       : `Revert this thread to checkpoint ${input.turnCount}?`;
   const fileCount = (count: number): string => `${count} file${count === 1 ? "" : "s"}`;
   const empty = {

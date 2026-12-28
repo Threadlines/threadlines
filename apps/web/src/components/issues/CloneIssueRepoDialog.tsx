@@ -22,7 +22,7 @@ import {
 } from "@threadlines/shared/sourceControl";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, CopyIcon, FolderGit2Icon, GitBranchPlusIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { readEnvironmentApi } from "../../environmentApi";
@@ -107,6 +107,8 @@ export function CloneIssueRepoDialog({
   const [selectedExistingProjectId, setSelectedExistingProjectId] = useState<ProjectId | "">("");
   const [destinationPath, setDestinationPath] = useState("");
   const [isWorking, setIsWorking] = useState(false);
+  const [isCloning, setIsCloning] = useState(false);
+  const cloneAbortRef = useRef<AbortController | null>(null);
 
   const selectedRepo: IssueRepositoryTarget | null =
     repositories[selectedRepoIndex] ?? repositories[0] ?? null;
@@ -207,7 +209,10 @@ export function CloneIssueRepoDialog({
       return;
     }
 
+    const abort = new AbortController();
+    cloneAbortRef.current = abort;
     setIsWorking(true);
+    setIsCloning(true);
     try {
       const cloned = await runGitMutation(
         queryClient,
@@ -217,8 +222,10 @@ export function CloneIssueRepoDialog({
           destinationPath: destinationPath.trim(),
           provider: cloneProvider,
           host: issue.host,
+          signal: abort.signal,
         },
       );
+      setIsCloning(false);
       const projectId = newProjectId();
       const title = inferProjectTitleFromPath(cloned.cwd);
       await api.orchestration.dispatchCommand({
@@ -236,6 +243,7 @@ export function CloneIssueRepoDialog({
       await handleNewThread(createdProjectRef, threadStart);
       onOpenChange(false);
     } catch (error) {
+      if (abort.signal.aborted) return;
       toastManager.add(
         failureNotice({
           title: "Couldn't clone and start thread",
@@ -243,6 +251,7 @@ export function CloneIssueRepoDialog({
         }),
       );
     } finally {
+      setIsCloning(false);
       setIsWorking(false);
     }
   };
@@ -254,7 +263,14 @@ export function CloneIssueRepoDialog({
     destinationPath.trim().length > 0;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        // A clone ends with Cancel clone. Closed and opened for another issue,
+        // the dialog would mix the two up.
+        if (next || !isCloning) onOpenChange(next);
+      }}
+    >
       <DialogPopup className="max-w-lg" data-testid="clone-issue-repo-dialog">
         <DialogHeader>
           <DialogTitle>Start a thread for {issueKey}</DialogTitle>
@@ -343,6 +359,12 @@ export function CloneIssueRepoDialog({
                     onChange={(event) => setDestinationPath(event.target.value)}
                   />
                 </div>
+                {isCloning ? (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Cloning. A large repository can take several minutes. If Git opens a sign-in
+                    window, finish signing in there.
+                  </p>
+                ) : null}
               </div>
             ) : null}
 
@@ -392,9 +414,20 @@ export function CloneIssueRepoDialog({
             <CopyIcon className="size-3.5" />
             {isCopied ? "Prompt copied" : "Copy prompt"}
           </Button>
-          <DialogClose render={<Button variant="ghost" size="sm" disabled={isWorking} />}>
-            Cancel
-          </DialogClose>
+          {isCloning ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => cloneAbortRef.current?.abort()}
+            >
+              Cancel clone
+            </Button>
+          ) : (
+            <DialogClose render={<Button variant="ghost" size="sm" disabled={isWorking} />}>
+              Cancel
+            </DialogClose>
+          )}
           {selectedExistingProjectId ? (
             <Button
               size="sm"

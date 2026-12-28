@@ -1,17 +1,23 @@
 import { useNavigate } from "@tanstack/react-router";
 import { DownloadIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef } from "react";
-import { ACP_REGISTRY_DRIVER_KIND, type ProviderDriverKind } from "@threadlines/contracts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ProviderDriverKind, ProviderInstanceId } from "@threadlines/contracts";
 
 import { ensureLocalApi } from "../localApi";
-import { useDismissedProviderUpdateNotificationKeys } from "../providerUpdateDismissal";
+import { usePrimaryEnvironmentId } from "../environments/primary";
+import { useGettingStarted } from "../gettingStarted";
+import { useLocalDayStartMs } from "../hooks/useLocalDayStartMs";
+import { formatLocalCalendarDay } from "../lib/githubStarPrompt.logic";
+import { useDismissedProviderUpdates } from "../providerUpdateDismissal";
 import { trackProviderUpdates, useProviderUpdateRunStore } from "../providerUpdateRunStore";
 import { useServerProviders } from "../rpc/serverState";
+import { useStore } from "../store";
 import { PROVIDER_ICON_BY_PROVIDER } from "./chat/providerIconUtils";
 import {
   canOneClickUpdateProviderCandidate,
-  collectProviderUpdateCandidates,
+  collectProviderUpdatesToAnnounce,
   getProviderUpdatePromptView,
+  providerUpdateCandidateKey,
   providerUpdateGroupKey,
   providerUpdateNotificationKey,
   shouldOpenProviderUpdatePrompt,
@@ -92,6 +98,37 @@ function ProviderUpdateToastIconStack({
   );
 }
 
+const NO_AGENTS: ReadonlySet<ProviderInstanceId> = new Set();
+
+/**
+ * The agents this computer's threads use, as they were when its threads loaded
+ * and again each day. An agent used for the first time right now is left out:
+ * its first answer is no moment to offer an update.
+ */
+function useAgentsInUse(): ReadonlySet<ProviderInstanceId> {
+  const environmentId = usePrimaryEnvironmentId();
+  const dayStartMs = useLocalDayStartMs();
+  const loaded = useStore(
+    (state) =>
+      environmentId !== null &&
+      state.environmentStateById[environmentId]?.bootstrapComplete === true,
+  );
+  const [agents, setAgents] = useState(NO_AGENTS);
+  useEffect(() => {
+    if (!loaded || environmentId === null) return;
+    const threads = useStore.getState().environmentStateById[environmentId]?.threadShellById ?? {};
+    setAgents(
+      new Set(
+        Object.values(threads).flatMap((thread) => [
+          thread.modelSelection.instanceId,
+          ...(thread.participants ?? []).map((agent) => agent.modelSelection.instanceId),
+        ]),
+      ),
+    );
+  }, [dayStartMs, environmentId, loaded]);
+  return agents;
+}
+
 /**
  * The launch prompt: "Updates available" with one-click Update for agents
  * Threadlines can update itself. Clicking Update hands this notice to
@@ -104,24 +141,25 @@ export function ProviderUpdateLaunchNotification() {
     readonly key: string;
     readonly toastId: ProviderUpdateToastId;
   } | null>(null);
-  const { dismissedNotificationKeys, dismissNotificationKey } =
-    useDismissedProviderUpdateNotificationKeys();
+  const { dismissed, dismiss } = useDismissedProviderUpdates();
+  const agentsInUse = useAgentsInUse();
   // Setup owns the screen while it is pending or open, and an update already
-  // running (started anywhere) has its own notice: this prompt waits for both.
+  // running (started anywhere) has its own notice: this prompt waits for both,
+  // and leaves a new install's first day alone.
   const heldForSetup = useHoldLaunchPromptsForSetup();
   const updateRunning = useProviderUpdateRunStore(
     (state) => state.run !== null || state.resolvingBlockers.length > 0,
   );
-  const held = heldForSetup || updateRunning;
+  const today = formatLocalCalendarDay(new Date(useLocalDayStartMs()));
+  const isFirstDay = useGettingStarted()?.startedDay === today;
+  const held = heldForSetup || updateRunning || isFirstDay || dismissed === null;
 
-  // Community agents are left out of this prompt: a version Threadlines
-  // hasn't reviewed is offered on the agent's own row, where that is said.
   const updateProviders = useMemo(
     () =>
-      collectProviderUpdateCandidates(providers).filter(
-        (provider) => provider.driver !== ACP_REGISTRY_DRIVER_KIND,
+      collectProviderUpdatesToAnnounce(providers, agentsInUse).filter(
+        (provider) => dismissed?.has(providerUpdateCandidateKey(provider)) !== true,
       ),
-    [providers],
+    [agentsInUse, dismissed, providers],
   );
   const notificationKey = useMemo(
     () => providerUpdateNotificationKey(updateProviders),
@@ -136,9 +174,6 @@ export function ProviderUpdateLaunchNotification() {
   const openProviderSettings = useCallback(
     (toastId: ProviderUpdateToastId) => {
       toastManager.close(toastId);
-      if (activePromptRef.current?.toastId === toastId) {
-        activePromptRef.current = null;
-      }
       void navigate({ to: "/settings/providers" });
     },
     [navigate],
@@ -147,8 +182,8 @@ export function ProviderUpdateLaunchNotification() {
   useEffect(() => {
     const activePrompt = activePromptRef.current;
     if (activePrompt && (activePrompt.key !== notificationKey || held)) {
-      toastManager.close(activePrompt.toastId);
       activePromptRef.current = null;
+      toastManager.close(activePrompt.toastId);
       // Put away without dismissing it: it comes back once setup or the
       // update is out of the way, if there is still something to offer.
       if (held) seenProviderUpdateNotificationKeys.delete(activePrompt.key);
@@ -160,7 +195,6 @@ export function ProviderUpdateLaunchNotification() {
     if (
       !shouldOpenProviderUpdatePrompt({
         notificationKey,
-        isDismissed: dismissedNotificationKeys.has(notificationKey),
         isAlreadySeen: seenProviderUpdateNotificationKeys.has(notificationKey),
         hasActiveToast: activePromptRef.current !== null,
         isHeldForSetup: held,
@@ -176,8 +210,11 @@ export function ProviderUpdateLaunchNotification() {
     let toastId!: ProviderUpdateToastId;
     let updateStarted = false;
     const openSettings = () => openProviderSettings(toastId);
+    // However the user closes it: the cross, a swipe, or a look at Settings.
     const dismissPrompt = () => {
-      dismissNotificationKey(notificationKey);
+      if (activePromptRef.current?.toastId !== toastId) return;
+      activePromptRef.current = null;
+      dismiss(updateProviders.map(providerUpdateCandidateKey));
     };
 
     const runUpdates = () => {
@@ -199,8 +236,8 @@ export function ProviderUpdateLaunchNotification() {
       }
     };
 
-    toastId = toastManager.add(
-      stackedThreadToast({
+    toastId = toastManager.add({
+      ...stackedThreadToast({
         type: "warning",
         title: view.title,
         description: view.description,
@@ -222,7 +259,6 @@ export function ProviderUpdateLaunchNotification() {
               <ProviderUpdateToastIconStack providers={updateProviders} />
             ) : undefined,
           hideCopyButton: true,
-          onClose: dismissPrompt,
           ...(oneClickProviders.length > 0
             ? {
                 secondaryActionProps: {
@@ -234,17 +270,10 @@ export function ProviderUpdateLaunchNotification() {
             : {}),
         },
       }),
-    );
+      onClose: dismissPrompt,
+    });
     activePromptRef.current = { key: notificationKey, toastId };
-  }, [
-    dismissNotificationKey,
-    dismissedNotificationKeys,
-    held,
-    notificationKey,
-    oneClickProviders,
-    openProviderSettings,
-    updateProviders,
-  ]);
+  }, [dismiss, held, notificationKey, oneClickProviders, openProviderSettings, updateProviders]);
 
   return null;
 }

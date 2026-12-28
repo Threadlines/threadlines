@@ -42,12 +42,22 @@ export function hasGitHubStarAskLeft(
   return state.githubStarPromptStatus === "pending" || state.githubStarPromptStatus === "shown";
 }
 
-/** Whether it may ask on this local calendar day: an ask is left, and none was used today. */
+/**
+ * Whether it may ask on this local calendar day: an ask is left, none was used
+ * today, and it isn't the day of the install's first message.
+ */
 export function canAskForGitHubStarOn(
-  state: Pick<ClientSettings, "githubStarPromptStatus" | "githubStarPromptLastDay">,
+  state: Pick<
+    ClientSettings,
+    "githubStarPromptStatus" | "githubStarPromptLastDay" | "gettingStarted"
+  >,
   day: string,
 ): boolean {
-  return hasGitHubStarAskLeft(state) && state.githubStarPromptLastDay !== day;
+  return (
+    hasGitHubStarAskLeft(state) &&
+    state.githubStarPromptLastDay !== day &&
+    state.gettingStarted?.startedDay !== day
+  );
 }
 
 /**

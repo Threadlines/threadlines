@@ -176,6 +176,7 @@ export function AddProviderInstanceDialog({ open, onOpenChange }: AddProviderIns
         failureNotice({
           title: `Couldn't add the ${driverOption.label} account`,
           error,
+          data: { closesWithDialog: true },
         }),
       );
     }

@@ -59,6 +59,7 @@ import type {
   GitWorktreeBaseRef,
   GitWorktreeEntry,
 } from "./GitVcsDriver.ts";
+import { PUSH_TIMEOUT_MS } from "./GitVcsDriver.ts";
 import { type ExactBytes, makeExactBytes } from "./exactBytes.ts";
 import { jjCommand } from "./JjVcsDriver.ts";
 import {
@@ -1690,7 +1691,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const pushArgs = ["git", "push", "--remote", remoteName, "--bookmark", branch];
     let pushResult = yield* runJj(operation, layout.realWorkspaceRoot, pushArgs, {
       allowNonZeroExit: true,
-      timeoutMs: 60_000,
+      timeoutMs: PUSH_TIMEOUT_MS,
     });
     let setUpstream = remoteEntry === null;
 
@@ -1712,7 +1713,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         if (trackModern.exitCode === 0) {
           pushResult = yield* runJj(operation, layout.realWorkspaceRoot, pushArgs, {
             allowNonZeroExit: true,
-            timeoutMs: 60_000,
+            timeoutMs: PUSH_TIMEOUT_MS,
           });
           setUpstream = true;
         } else {
@@ -1721,7 +1722,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
             operation,
             layout.realWorkspaceRoot,
             [...pushArgs, "--allow-new"],
-            { allowNonZeroExit: true, timeoutMs: 60_000 },
+            { allowNonZeroExit: true, timeoutMs: PUSH_TIMEOUT_MS },
           );
           setUpstream = true;
         }
@@ -2565,7 +2566,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       const pushArgs = ["git", "push", "--remote", input.remoteName, "--bookmark", input.bookmark];
       let pushRes = yield* runJj(operation, layout.realWorkspaceRoot, pushArgs, {
         allowNonZeroExit: true,
-        timeoutMs: 60_000,
+        timeoutMs: PUSH_TIMEOUT_MS,
       });
       if (
         pushRes.exitCode !== 0 &&
@@ -2580,14 +2581,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         if (trackModern.exitCode === 0) {
           pushRes = yield* runJj(`${operation}.retryPush`, layout.realWorkspaceRoot, pushArgs, {
             allowNonZeroExit: true,
-            timeoutMs: 60_000,
+            timeoutMs: PUSH_TIMEOUT_MS,
           });
         } else {
           pushRes = yield* runJj(
             `${operation}.legacyAllowNew`,
             layout.realWorkspaceRoot,
             [...pushArgs, "--allow-new"],
-            { allowNonZeroExit: true, timeoutMs: 60_000 },
+            { allowNonZeroExit: true, timeoutMs: PUSH_TIMEOUT_MS },
           );
         }
       }

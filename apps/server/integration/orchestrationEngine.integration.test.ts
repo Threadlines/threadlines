@@ -14,6 +14,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ThreadId,
+  TurnId,
   ModelSelection,
   ProviderInstanceId,
 } from "@threadlines/contracts";
@@ -980,6 +981,20 @@ it.live("completes a checkpoint revert without an active provider session", () =
   withHarness((harness) =>
     Effect.gen(function* () {
       yield* seedProjectAndThread(harness);
+      // A turn to undo, from a session that has since ended.
+      yield* harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-checkpoint-revert-no-session-turn"),
+        threadId: THREAD_ID,
+        turnId: TurnId.make("turn-no-session"),
+        completedAt: nowIso(),
+        checkpointRef: checkpointRefForThreadTurn(THREAD_ID, 1),
+        status: "ready",
+        files: [],
+        checkpointTurnCount: 1,
+        completesTurn: true,
+        createdAt: nowIso(),
+      });
 
       yield* harness.engine.dispatch({
         type: "thread.checkpoint.revert",

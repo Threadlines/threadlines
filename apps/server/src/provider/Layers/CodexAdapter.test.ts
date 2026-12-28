@@ -1900,7 +1900,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("removes the session from the map when the codex child exits unexpectedly", () =>
+  it.effect("ends the turn and removes the session when the codex child exits unexpectedly", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
       const threadId = asThreadId("thread-dead-child");
@@ -1912,10 +1912,28 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       const runtime = lifecycleRuntimeFactory.lastRuntime;
       assert.ok(runtime);
       assert.equal(yield* adapter.hasSession(threadId), true);
-      const exitEventFiber = yield* Stream.runHead(
-        adapter.streamEvents.pipe(Stream.filter((event) => event.type === "session.exited")),
-      ).pipe(Effect.forkChild);
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter(
+          (event) => event.type === "turn.completed" || event.type === "session.exited",
+        ),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
 
+      yield* runtime.emit({
+        id: asEventId("evt-turn-started"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-07-10T00:00:00.000Z",
+        method: "turn/started",
+        threadId,
+        turnId: asTurnId("turn-dead-child"),
+        payload: {
+          threadId: "provider-thread-1",
+          turn: { id: "turn-dead-child", status: "inProgress", items: [] },
+        },
+      } satisfies ProviderEvent);
       yield* runtime.emit({
         id: asEventId("evt-child-died"),
         kind: "notification",
@@ -1928,8 +1946,20 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         },
       } satisfies ProviderEvent);
 
-      const exitEvent = yield* Fiber.join(exitEventFiber).pipe(Effect.timeout("1 second"));
-      assert.equal(exitEvent._tag, "Some");
+      const [turnEnd, exit] = Array.from(
+        yield* Fiber.join(eventsFiber).pipe(Effect.timeout("1 second")),
+      );
+      // The turn ends as failed, which the chat shows with Retry.
+      assert.equal(turnEnd?.type, "turn.completed");
+      assert.equal(turnEnd?.turnId, "turn-dead-child");
+      if (turnEnd?.type === "turn.completed") {
+        assert.equal(turnEnd.payload.state, "failed");
+        assert.equal(
+          turnEnd.payload.errorMessage,
+          "Codex stopped before it finished. Try again to restart it.",
+        );
+      }
+      assert.equal(exit?.type, "session.exited");
 
       // Cleanup runs just after the exit event is offered downstream.
       let stillHasSession = true;

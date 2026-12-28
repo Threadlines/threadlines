@@ -56,15 +56,16 @@ export function withWslForwardedEnv(
 
 /** What to tell someone whose WSL can't run Linux commands yet. */
 export const WSL_SETUP_HINT =
-  "Run `wsl --install` in an administrator terminal, restart Windows, then try again.";
+  "Run wsl --install in an administrator terminal, restart Windows, then try again.";
 
 const WSL_LAUNCH_FAILURE =
-  /Error code: Wsl\/|WSL_E_[A-Z_]+|no installed distributions|Subsystem for Linux (?:is not|has not been) (?:installed|enabled)/iu;
+  /:\s*Wsl\/|WSL_E_[A-Z_]+|wsl(?:\.exe)? --install|no installed distributions|Subsystem for Linux (?:is not|has not been) (?:installed|enabled)/iu;
 
 /**
  * wsl.exe reports its own failures (WSL not installed, no Linux distro) in
  * UTF-16 text ending with an `Error code: Wsl/...` line, and the requested
- * command never runs. Returns wsl.exe's first line for those, so callers can
+ * command never runs. The words are in the Windows display language; the code
+ * and the `wsl.exe --install` it suggests are not. Returns wsl.exe's first line for those, so callers can
  * say "WSL isn't ready" instead of misreading the output as the command's.
  */
 export function describeWslLaunchFailure(output: string): string | undefined {

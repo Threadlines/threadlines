@@ -18,19 +18,43 @@ export class WorkspaceRootNotExistsError extends Schema.TaggedError<WorkspaceRoo
   },
 ) {
   override get message(): string {
-    return `Workspace root does not exist: ${this.normalizedWorkspaceRoot}`;
+    return `The folder ${this.normalizedWorkspaceRoot} doesn't exist. It may have been moved, renamed or deleted.`;
   }
 }
+
+/** Why a folder couldn't be made, as far as the system said. */
+export const WorkspaceRootCreateFailure = Schema.Literals([
+  "noAccess",
+  "diskFull",
+  "fileInTheWay",
+  "nameTooLong",
+  "unknown",
+]);
+export type WorkspaceRootCreateFailure = typeof WorkspaceRootCreateFailure.Type;
 
 export class WorkspaceRootCreateFailedError extends Schema.TaggedError<WorkspaceRootCreateFailedError>()(
   "WorkspaceRootCreateFailedError",
   {
     workspaceRoot: Schema.String,
     normalizedWorkspaceRoot: Schema.String,
+    /** The folder the new one was to go in. */
+    parentDirectory: Schema.String,
+    failure: WorkspaceRootCreateFailure,
   },
 ) {
   override get message(): string {
-    return `Failed to create workspace root: ${this.normalizedWorkspaceRoot}`;
+    switch (this.failure) {
+      case "noAccess":
+        return `You don't have permission to create a folder in ${this.parentDirectory}. Pick another folder.`;
+      case "diskFull":
+        return "The disk is full. Free up some space, or pick a folder on another disk.";
+      case "fileInTheWay":
+        return `Part of ${this.parentDirectory} is a file, not a folder. Pick another folder.`;
+      case "nameTooLong":
+        return "The folder's name or path is too long. Pick a shorter one.";
+      case "unknown":
+        return `Threadlines couldn't create a folder in ${this.parentDirectory}. Check the path, or pick another folder.`;
+    }
   }
 }
 
@@ -42,7 +66,7 @@ export class WorkspaceRootNotDirectoryError extends Schema.TaggedError<Workspace
   },
 ) {
   override get message(): string {
-    return `Workspace root is not a directory: ${this.normalizedWorkspaceRoot}`;
+    return `${this.normalizedWorkspaceRoot} is a file, not a folder. Pick another name or folder.`;
   }
 }
 

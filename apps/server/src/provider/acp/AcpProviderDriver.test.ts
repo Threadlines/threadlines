@@ -277,6 +277,7 @@ it.skipIf(process.platform === "win32")(
     const addTool = (name: string) =>
       writeFileSync(path.join(dir, name), "#!/bin/sh\n", { mode: 0o755 });
     addTool("bash");
+    let foundMissing: string | undefined;
     const driver = makeAcpProviderDriver({
       ...FX_ACP_DESCRIPTOR,
       probe: () =>
@@ -286,6 +287,7 @@ it.skipIf(process.platform === "win32")(
           status: "error" as const,
           auth: { status: "unknown" as const },
           message: "fx is not installed.",
+          ...(foundMissing ? { installBlocker: foundMissing } : {}),
         }),
     });
     await Effect.runPromise(
@@ -317,6 +319,18 @@ it.skipIf(process.platform === "win32")(
         const realNow = Date.now;
         vi.spyOn(Date, "now").mockImplementation(() => realNow() + 5_000);
         expect((yield* checkAgain)?.canInstall).toBe(true);
+
+        // What the check itself finds missing (WSL, for fx on Windows) holds it back too.
+        foundMissing = "Needs WSL.";
+        yield* snapshot.refresh;
+        const blocked = yield* snapshot.getSnapshot.pipe(
+          Effect.map(({ versionAdvisory }) => versionAdvisory),
+          Effect.repeat({
+            until: (advisory) => advisory?.installBlocker !== undefined,
+            schedule: Schedule.spaced("5 millis"),
+          }),
+        );
+        expect(blocked).toMatchObject({ canInstall: false, installBlocker: "Needs WSL." });
       }).pipe(
         Effect.ensuring(Effect.sync(() => vi.restoreAllMocks())),
         Effect.scoped,

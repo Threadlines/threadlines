@@ -360,6 +360,36 @@ function getWindowTitleBarOptions(
   };
 }
 
+/** The smallest the window may be on a screen: never larger than the screen itself. */
+export function minimumMainWindowSize(workArea: { width: number; height: number }): {
+  width: number;
+  height: number;
+} {
+  return {
+    width: Math.min(MIN_MAIN_WINDOW_WIDTH, workArea.width),
+    height: Math.min(MIN_MAIN_WINDOW_HEIGHT, workArea.height),
+  };
+}
+
+/**
+ * Where a window goes when it is larger than the screen it is on: shrunk to
+ * fit, and moved only as far as that takes. Null when it already fits.
+ */
+export function boundsWithinWorkArea(
+  bounds: Electron.Rectangle,
+  workArea: Electron.Rectangle,
+): Electron.Rectangle | null {
+  if (bounds.width <= workArea.width && bounds.height <= workArea.height) return null;
+  const width = Math.min(bounds.width, workArea.width);
+  const height = Math.min(bounds.height, workArea.height);
+  return {
+    x: Math.min(Math.max(bounds.x, workArea.x), workArea.x + workArea.width - width),
+    y: Math.min(Math.max(bounds.y, workArea.y), workArea.y + workArea.height - height),
+    width,
+    height,
+  };
+}
+
 /**
  * The opening size for a given screen.
  *
@@ -371,23 +401,24 @@ export function defaultMainWindowSize(workArea: { width: number; height: number 
   width: number;
   height: number;
 } {
+  const minimum = minimumMainWindowSize(workArea);
   const fit = (available: number, fraction: number, minimum: number, maximum: number): number => {
     const scaled = Math.round(available * fraction);
-    // The minimum wins over the cap and over the screen: a window smaller than
-    // its own minimum size is one Electron will silently enlarge anyway.
+    // The minimum wins over the cap: a window smaller than its own minimum
+    // size is one Electron will silently enlarge anyway.
     return Math.max(minimum, Math.min(maximum, scaled));
   };
   return {
     width: fit(
       workArea.width,
       DEFAULT_MAIN_WINDOW_SCREEN_FRACTION,
-      MIN_MAIN_WINDOW_WIDTH,
+      minimum.width,
       MAX_DEFAULT_MAIN_WINDOW_WIDTH,
     ),
     height: fit(
       workArea.height,
       DEFAULT_MAIN_WINDOW_SCREEN_FRACTION,
-      MIN_MAIN_WINDOW_HEIGHT,
+      minimum.height,
       MAX_DEFAULT_MAIN_WINDOW_HEIGHT,
     ),
   };
@@ -436,16 +467,19 @@ function normalizeRestoredDimension(value: unknown, minimum: number): number | n
 
 function normalizePersistedMainWindowState(
   rawState: PersistedMainWindowStateDocument,
+  workArea: { readonly width: number; readonly height: number },
 ): Option.Option<PersistedMainWindowState> {
-  const width = normalizeRestoredDimension(rawState.width, MIN_MAIN_WINDOW_WIDTH);
-  const height = normalizeRestoredDimension(rawState.height, MIN_MAIN_WINDOW_HEIGHT);
+  const minimum = minimumMainWindowSize(workArea);
+  const width = normalizeRestoredDimension(rawState.width, minimum.width);
+  const height = normalizeRestoredDimension(rawState.height, minimum.height);
   if (width === null || height === null) {
     return Option.none();
   }
 
   return Option.some({
-    width,
-    height,
+    // Saved on a larger screen, or before this one was scaled up.
+    width: Math.min(width, workArea.width),
+    height: Math.min(height, workArea.height),
     isMaximized: rawState.isMaximized === true,
   });
 }
@@ -475,10 +509,11 @@ export function getPersistableMainWindowBounds(
 function loadPersistedMainWindowState(
   fileSystem: FileSystem.FileSystem,
   filePath: string,
+  workArea: { readonly width: number; readonly height: number },
 ): Effect.Effect<Option.Option<PersistedMainWindowState>> {
   return fileSystem.readFileString(filePath, "utf-8").pipe(
     Effect.flatMap(decodePersistedMainWindowStateJson),
-    Effect.map(normalizePersistedMainWindowState),
+    Effect.map((state) => normalizePersistedMainWindowState(state, workArea)),
     Effect.catch(() => Effect.succeed(Option.none())),
   );
 }
@@ -686,9 +721,10 @@ const make = Effect.gen(function* () {
       environment.stateDir,
       MAIN_WINDOW_STATE_FILE_NAME,
     );
+    const openingWorkArea = yield* electronWindow.workAreaSize;
     const persistedWindowState = environment.marketingCaptureMode
       ? Option.none<PersistedMainWindowState>()
-      : yield* loadPersistedMainWindowState(fileSystem, windowStatePath);
+      : yield* loadPersistedMainWindowState(fileSystem, windowStatePath, openingWorkArea);
     const persistedWindowOptions = environment.marketingCaptureMode
       ? {
           ...MARKETING_CAPTURE_CONTENT_SIZE,
@@ -699,11 +735,12 @@ const make = Effect.gen(function* () {
             width: persistedWindowState.value.width,
             height: persistedWindowState.value.height,
           }
-        : defaultMainWindowSize(yield* electronWindow.workAreaSize);
+        : defaultMainWindowSize(openingWorkArea);
+    let minimumSize = minimumMainWindowSize(openingWorkArea);
     const window = yield* electronWindow.create({
       ...persistedWindowOptions,
-      minWidth: MIN_MAIN_WINDOW_WIDTH,
-      minHeight: MIN_MAIN_WINDOW_HEIGHT,
+      minWidth: minimumSize.width,
+      minHeight: minimumSize.height,
       show: false,
       autoHideMenuBar: true,
       backgroundColor: windowColors.windowBackground,
@@ -742,6 +779,32 @@ const make = Effect.gen(function* () {
       if (environment.platform === "darwin") {
         window.setWindowButtonVisibility(false);
       }
+    }
+
+    // The window can move to a smaller screen, and its screen can shrink under
+    // it (a new resolution or scale, a monitor unplugged). The minimum follows
+    // the screen it is on, or its bottom edge could not be reached.
+    const followWorkArea = (options: { readonly shrink: boolean }) => {
+      if (window.isDestroyed()) return;
+      const workArea = Effect.runSync(electronWindow.workAreaOf(window));
+      const minimum = minimumMainWindowSize(workArea);
+      if (minimum.width !== minimumSize.width || minimum.height !== minimumSize.height) {
+        minimumSize = minimum;
+        window.setMinimumSize(minimum.width, minimum.height);
+      }
+      if (!options.shrink || window.isMaximized() || window.isFullScreen()) return;
+      const fitted = boundsWithinWorkArea(window.getBounds(), workArea);
+      if (fitted !== null) window.setBounds(fitted);
+    };
+    if (!environment.marketingCaptureMode) {
+      // Dragging across screens only changes the minimum: the size stays theirs.
+      window.on("move", () => followWorkArea({ shrink: false }));
+      // Its size from before it filled the screen may be from a larger one.
+      window.on("unmaximize", () => followWorkArea({ shrink: true }));
+      const stopFollowingDisplays = yield* electronWindow.onDisplaysChanged(() =>
+        followWorkArea({ shrink: true }),
+      );
+      window.once("closed", stopFollowingDisplays);
     }
 
     // Preview content is untrusted: no Node, no custom preload, and it must run
@@ -913,8 +976,8 @@ const make = Effect.gen(function* () {
         void runPromise(electronApp.quit);
       }
       const bounds = getPersistableMainWindowBounds(window);
-      const width = normalizeRestoredDimension(bounds.width, MIN_MAIN_WINDOW_WIDTH);
-      const height = normalizeRestoredDimension(bounds.height, MIN_MAIN_WINDOW_HEIGHT);
+      const width = normalizeRestoredDimension(bounds.width, minimumSize.width);
+      const height = normalizeRestoredDimension(bounds.height, minimumSize.height);
       if (width === null || height === null) {
         return;
       }

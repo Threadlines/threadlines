@@ -9,6 +9,7 @@ import { expandHomePath } from "../homePath.ts";
 import {
   WorkspacePaths,
   WorkspacePathOutsideRootError,
+  type WorkspaceRootCreateFailure,
   WorkspaceRootCreateFailedError,
   WorkspaceRootNotDirectoryError,
   WorkspaceRootNotExistsError,
@@ -27,6 +28,25 @@ function getErrnoCode(cause: unknown): string | undefined {
   return undefined;
 }
 
+function createFailureOf(cause: unknown): WorkspaceRootCreateFailure {
+  switch (getErrnoCode(cause)) {
+    case "EACCES":
+    case "EPERM":
+    case "EROFS":
+      return "noAccess";
+    case "ENOSPC":
+    case "EDQUOT":
+      return "diskFull";
+    case "EEXIST":
+    case "ENOTDIR":
+      return "fileInTheWay";
+    case "ENAMETOOLONG":
+      return "nameTooLong";
+    default:
+      return "unknown";
+  }
+}
+
 export const makeWorkspacePaths = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -40,6 +60,8 @@ export const makeWorkspacePaths = Effect.gen(function* () {
         new WorkspaceRootCreateFailedError({
           workspaceRoot,
           normalizedWorkspaceRoot: workspaceRoot.trim(),
+          parentDirectory: path.dirname(workspaceRoot.trim()),
+          failure: "unknown",
         }),
     });
     const normalizedWorkspaceRoot = path.resolve(expandedWorkspaceRoot);
@@ -49,23 +71,22 @@ export const makeWorkspacePaths = Effect.gen(function* () {
     let created = false;
     if (!workspaceStat && options?.createIfMissing) {
       const parentDirectory = path.dirname(normalizedWorkspaceRoot);
-      if (parentDirectory !== normalizedWorkspaceRoot) {
-        yield* fileSystem.makeDirectory(parentDirectory, { recursive: true }).pipe(
-          Effect.mapError(
-            () =>
-              new WorkspaceRootCreateFailedError({
-                workspaceRoot,
-                normalizedWorkspaceRoot,
-              }),
-          ),
-        );
-      }
       // Create the leaf directory non-recursively so EEXIST atomically tells us
       // whether another caller already created it before we did.
       const createOutcome = yield* Effect.tryPromise({
         try: async (): Promise<"created" | "exists"> => {
           try {
-            await fsPromises.mkdir(normalizedWorkspaceRoot);
+            await fsPromises.mkdir(normalizedWorkspaceRoot).catch(async (error: unknown) => {
+              if (getErrnoCode(error) !== "ENOENT") throw error;
+              await fsPromises.mkdir(parentDirectory, { recursive: true }).catch((cause) => {
+                // Windows gets here when a parent is a file. The new folder doesn't exist then.
+                if (getErrnoCode(cause) !== "EEXIST") throw cause;
+                throw Object.assign(new Error("A parent is a file.", { cause }), {
+                  code: "ENOTDIR",
+                });
+              });
+              await fsPromises.mkdir(normalizedWorkspaceRoot);
+            });
             return "created";
           } catch (error) {
             if (getErrnoCode(error) === "EEXIST") {
@@ -74,12 +95,21 @@ export const makeWorkspacePaths = Effect.gen(function* () {
             throw error;
           }
         },
-        catch: () =>
-          new WorkspaceRootCreateFailedError({
-            workspaceRoot,
-            normalizedWorkspaceRoot,
-          }),
-      });
+        catch: (cause) => ({ cause }),
+      }).pipe(
+        Effect.tapError(({ cause }) =>
+          Effect.logWarning("creating a project folder failed", { normalizedWorkspaceRoot, cause }),
+        ),
+        Effect.mapError(
+          ({ cause }) =>
+            new WorkspaceRootCreateFailedError({
+              workspaceRoot,
+              normalizedWorkspaceRoot,
+              parentDirectory,
+              failure: createFailureOf(cause),
+            }),
+        ),
+      );
       created = createOutcome === "created";
       workspaceStat = yield* fileSystem
         .stat(normalizedWorkspaceRoot)

@@ -77,7 +77,9 @@ function ProjectCheckSwitches({
     setPicked(next);
     onSetChecks(next).catch((error) => {
       setPicked(null);
-      toastManager.add(failureNotice({ title: "Couldn't save checks", error }));
+      toastManager.add(
+        failureNotice({ title: "Couldn't save checks", error, data: { closesWithDialog: true } }),
+      );
     });
   };
 

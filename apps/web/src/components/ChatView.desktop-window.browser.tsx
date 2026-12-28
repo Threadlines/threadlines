@@ -24,6 +24,7 @@ import {
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { ensureLocalApi } from "../localApi";
+import { RIGHT_PANEL_INLINE_SIDEBAR_WIDTH_STORAGE_KEY } from "../rightPanelLayout";
 
 // The desktop app: `isElectron` is read when modules load, so this whole file
 // runs as the app's own window would (the other ChatView suites are a browser).
@@ -110,6 +111,43 @@ describe("ChatView (full app): the desktop app's window", () => {
     } finally {
       await mounted.cleanup();
       useBrowserPanelStore.setState(previousBrowserState);
+    }
+  });
+
+  it("keeps the chat readable with the browser and the right panel open, and a set panel width where it fits", async () => {
+    const previousBrowserState = useBrowserPanelStore.getState();
+    // Wider than fits here: shown narrower, and back once there is room.
+    localStorage.setItem(RIGHT_PANEL_INLINE_SIDEBAR_WIDTH_STORAGE_KEY, "420");
+    useBrowserPanelStore.getState().setBrowserOpen(THREAD_REF, true);
+    // What the default window comes to on a 1280 px wide screen.
+    const mounted = await mountChatView({
+      viewport: { ...DEFAULT_VIEWPORT, width: 1_152, height: 760 },
+      snapshot: createSnapshotWithSecondaryProject(),
+      initialPath: `/${LOCAL_ENVIRONMENT_ID}/${THREAD_REF.threadId}?sourceControl=1`,
+    });
+    const width = (selector: string) =>
+      document.querySelector(selector)?.getBoundingClientRect().width ?? 0;
+    const rightPanel = () =>
+      width("[data-chat-right-panel='true']") ||
+      width("[data-side='right'] [data-slot='sidebar-container']");
+    try {
+      await vi.waitFor(
+        () => {
+          expect(rightPanel()).toBeGreaterThan(200);
+          expect(rightPanel()).toBeLessThan(420);
+          expect(width("[data-chat-column]")).toBeGreaterThanOrEqual(339);
+          expect(width("[data-testid='browser-panel-address']")).toBeGreaterThanOrEqual(80);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      await mounted.setViewport({ ...DEFAULT_VIEWPORT, width: 1_600, height: 760 });
+      // The panel's border is on the outside.
+      await vi.waitFor(() => expect(rightPanel()).toBeGreaterThanOrEqual(419));
+      expect(width("[data-chat-column]")).toBeGreaterThanOrEqual(339);
+    } finally {
+      await mounted.cleanup();
+      useBrowserPanelStore.setState(previousBrowserState);
+      localStorage.removeItem(RIGHT_PANEL_INLINE_SIDEBAR_WIDTH_STORAGE_KEY);
     }
   });
 

@@ -92,6 +92,14 @@ export function openCodeErrorClientReason(cause: unknown): string | undefined {
  */
 export const DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS = 15_000;
 
+/**
+ * The first requests for a folder wait while OpenCode loads the project, which
+ * takes longer than the default on a slow or busy computer.
+ */
+export const OPENCODE_FIRST_REQUEST_TIMEOUT_MS = 60_000;
+
+const OPENCODE_NO_ANSWER_MESSAGE = "OpenCode didn't answer in time. Try again.";
+
 export const runOpenCode = <A>(
   operation: string,
   fn: (signal: AbortSignal) => Promise<A>,
@@ -99,8 +107,10 @@ export const runOpenCode = <A>(
 ): Effect.Effect<A, OpenCodeError> => {
   const timeoutMs =
     options?.timeoutMs === undefined ? DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS : options.timeoutMs;
+  let timedOut = false;
   return Effect.tryPromise({
     try: async (signal) => {
+      timedOut = false;
       if (timeoutMs === null || timeoutMs <= 0) {
         return await fn(signal);
       }
@@ -114,6 +124,7 @@ export const runOpenCode = <A>(
         signal.addEventListener("abort", onOuterAbort, { once: true });
       }
       const timer = setTimeout(() => {
+        timedOut = true;
         controller.abort(new Error(`OpenCode request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
@@ -124,7 +135,12 @@ export const runOpenCode = <A>(
         signal.removeEventListener("abort", onOuterAbort);
       }
     },
-    catch: (cause) => new OpenCodeError({ operation, detail: openCodeErrorDetail(cause), cause }),
+    catch: (cause) =>
+      new OpenCodeError({
+        operation,
+        detail: timedOut ? OPENCODE_NO_ANSWER_MESSAGE : openCodeErrorDetail(cause),
+        cause,
+      }),
   });
 };
 

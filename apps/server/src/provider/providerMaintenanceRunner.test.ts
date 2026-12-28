@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, assert } from "@effect/vitest";
 import {
+  PROVIDER_MAINTENANCE_SLOW_MESSAGE,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -7,6 +8,7 @@ import {
 } from "@threadlines/contracts";
 import { ServerProviderUpdateError } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -18,6 +20,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { vi } from "vite-plus/test";
 
 import {
@@ -499,12 +502,15 @@ describe("providerMaintenanceRunner", () => {
       const updateState = result.providers[0]?.updateState;
 
       assert.strictEqual(updateState?.status, "failed");
-      assert.strictEqual(updateState?.message, "Update command exited with code 1.");
+      assert.strictEqual(
+        updateState?.message,
+        "The update stopped before it finished. Try again in a few minutes.",
+      );
       assert.include(updateState?.output ?? "", "permission denied");
       assert.isTrue(
         warnings.some(
           (warning) =>
-            warning.includes("Update command exited with code 1.") &&
+            warning.includes("The update stopped before it finished.") &&
             warning.includes("permission denied"),
         ),
       );
@@ -519,36 +525,95 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
-  for (const { name, output, folderError } of [
+  const UNKNOWN_FAILURE = "The update stopped before it finished. Try again in a few minutes.";
+  const FOLDER_FAILURE =
+    "Permission denied. Check that Threadlines can write to the agent's install folder, then try again.";
+  const CONNECTION_FAILURE =
+    "Couldn't reach the download site. Check your internet connection, then try again.";
+  // Captured from `irm ... | iex` run with -EncodedCommand on an offline PC.
+  const powershellClixml = (message: string) =>
+    [
+      "#< CLIXML",
+      `<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">irm : ${message}_x000D__x000A_</S><S S="Error">At line:1 char:75_x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : WebCmdletWebResponseException,Microsoft.PowerShell.Comman _x000D__x000A_</S><S S="Error">   ds.InvokeRestMethodCommand_x000D__x000A_</S></Objs>`,
+    ].join("\r\n");
+  for (const { name, output, message, details } of [
     {
       name: "explains npm failing to rename an agent in a protected folder",
       output: {
         stderr:
           "npm error code EACCES\nnpm error syscall rename\nnpm error path /private/tools/codex",
       },
-      folderError: true,
+      message: FOLDER_FAILURE,
     },
     {
       name: "recognizes a file permission error on stdout",
       output: { stdout: "npm ERR! EPERM: operation not permitted, unlink 'C:\\tools\\codex.exe'" },
-      folderError: true,
+      message: FOLDER_FAILURE,
     },
     {
       name: "explains a read-only installation folder",
       output: { stderr: "EROFS: read-only file system, mkdir '/opt/tools'" },
-      folderError: true,
+      message: FOLDER_FAILURE,
     },
     {
       name: "does not infer folder permissions from the exit code alone",
       output: { stderr: "Registry request failed" },
-      folderError: false,
+      message: UNKNOWN_FAILURE,
     },
     {
       name: "does not mistake a refused connection for a folder error",
       output: { stderr: "npm error code EACCES\nnpm error syscall connect" },
-      folderError: false,
+      message: CONNECTION_FAILURE,
     },
-  ]) {
+    {
+      name: "says a PC is offline instead of showing PowerShell's XML",
+      output: { stderr: powershellClixml("The remote name could _x000D__x000A_not be resolved") },
+      message: CONNECTION_FAILURE,
+      details: /^irm : The remote name could \nnot be resolved\nAt line:1 char:75\n/u,
+    },
+    {
+      name: "names no connection from the error's id when Windows speaks another language",
+      output: {
+        stderr:
+          "irm : Der Remotename konnte nicht aufgelöst werden\r\n+ FullyQualifiedErrorId : WebCmdletWebResponseException,Microsoft",
+      },
+      message: CONNECTION_FAILURE,
+    },
+    {
+      name: "says the download site is down when it answers with an error",
+      output: {
+        stderr: powershellClixml("The remote server returned an error: (503) Server Unavailable."),
+      },
+      message: "The download site isn't working right now. Try again in a few minutes.",
+      details: /503/u,
+    },
+    {
+      name: "explains a download that wget couldn't make",
+      output: {
+        stderr:
+          "Couldn't download https://claude.ai/install.sh. Check your internet connection and try again.",
+      },
+      message: CONNECTION_FAILURE,
+    },
+    {
+      name: "blames no connection when npm can't fit packages together",
+      output: {
+        stderr: "npm error code ERESOLVE\nnpm error ERESOLVE unable to resolve dependency tree",
+      },
+      message: UNKNOWN_FAILURE,
+    },
+    {
+      name: "says a full disk stopped the update",
+      output: { stderr: "npm error code ENOSPC\nnpm error syscall write" },
+      message: "This computer is out of disk space. Free some up, then try again.",
+    },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly output: { readonly stderr?: string; readonly stdout?: string };
+    readonly message: string;
+    /** What the details show, where it isn't the output as it came. */
+    readonly details?: RegExp;
+  }>) {
     it.effect(name, () =>
       Effect.gen(function* () {
         const { registry } = yield* makeRegistry();
@@ -557,13 +622,13 @@ describe("providerMaintenanceRunner", () => {
         const state = result.providers[0]?.updateState;
 
         assert.strictEqual(state?.status, "failed");
-        assert.strictEqual(
-          state?.message,
-          folderError
-            ? "Permission denied. Check that Threadlines can write to the agent's install folder, then try again."
-            : "Update command exited with code 243.",
-        );
-        assert.strictEqual(state?.output, output.stderr ?? output.stdout);
+        assert.strictEqual(state?.message, message);
+        if (details) {
+          assert.match(state?.output ?? "", details);
+          assert.notInclude(state?.output ?? "", "CLIXML");
+        } else {
+          assert.strictEqual(state?.output, output.stderr ?? output.stdout);
+        }
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -576,6 +641,72 @@ describe("providerMaintenanceRunner", () => {
     );
   }
 
+  it.effect("lets a slow install run past five minutes and says that it is slow", () =>
+    Effect.gen(function* () {
+      const finished = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const started = yield* Deferred.make<void>();
+      const { registry, updateStatesRef } = yield* makeRegistry(missingCodexProvider, {
+        onRefreshInstance: () => [{ ...baseProvider, version: "1.0.0" }],
+      });
+      const runner = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: () =>
+          Effect.succeed(codexInstallCapabilities()),
+      }).pipe(
+        Effect.provide(
+          mockSpawnerLayer(() => ({
+            exitCode: Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(finished)),
+            ),
+          })),
+        ),
+      );
+      const install = () => runner.updateProvider({ provider: CODEX_DRIVER, action: "install" });
+
+      const run = yield* Effect.forkChild(install());
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("20 minutes");
+      const whileSlow = (yield* Ref.get(updateStatesRef)).at(-1);
+      assert.strictEqual(whileSlow?.status, "running");
+      assert.strictEqual(whileSlow?.message, PROVIDER_MAINTENANCE_SLOW_MESSAGE);
+      yield* Deferred.succeed(finished, ChildProcessSpawner.ExitCode(0));
+      assert.strictEqual(
+        (yield* Fiber.join(run)).providers[0]?.updateState?.message,
+        "Provider installed.",
+      );
+    }).pipe(Effect.provide(latestVersionHttpClient("1.0.0"))),
+  );
+
+  it.effect("stops an install that has printed nothing for half an hour", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const { registry } = yield* makeRegistry(missingCodexProvider);
+      const runner = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: () =>
+          Effect.succeed(codexInstallCapabilities()),
+      }).pipe(
+        Effect.provide(
+          mockSpawnerLayer(() => ({
+            exitCode: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+          })),
+        ),
+      );
+
+      const run = yield* Effect.forkChild(
+        runner.updateProvider({ provider: CODEX_DRIVER, action: "install" }),
+      );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("31 minutes");
+      const state = (yield* Fiber.join(run)).providers[0]?.updateState;
+      assert.strictEqual(state?.status, "failed");
+      assert.strictEqual(
+        state?.message,
+        "The installer made no progress for 30 minutes, so Threadlines stopped it. Check your internet connection, then try again.",
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(latestVersionHttpClient("1.0.0"), Logger.layer([])))),
+  );
+
   it.effect("explains a command that WSL refused to start", () =>
     Effect.gen(function* () {
       const { registry } = yield* makeRegistry();
@@ -585,7 +716,7 @@ describe("providerMaintenanceRunner", () => {
 
       assert.strictEqual(
         result.providers[0]?.updateState?.message,
-        "WSL isn't ready: Windows Subsystem for Linux has no installed distributions. Run `wsl --install` in an administrator terminal, restart Windows, then try again.",
+        "WSL isn't ready: Windows Subsystem for Linux has no installed distributions. Run wsl --install in an administrator terminal, restart Windows, then try again.",
       );
     }).pipe(
       Effect.provide(
@@ -1162,7 +1293,7 @@ describe("providerMaintenanceRunner", () => {
 
       assert.strictEqual(commandRuns, 1);
       assert.strictEqual(result.providers[0]?.updateState?.status, "failed");
-      assert.include(result.providers[0]?.updateState?.message ?? "", "still cannot start");
+      assert.strictEqual(result.providers[0]?.updateState?.message, brokenMessage);
       assert.include(result.providers[0]?.updateState?.output ?? "", brokenMessage);
     }).pipe(
       Effect.provide(

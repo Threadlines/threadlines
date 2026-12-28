@@ -436,6 +436,7 @@ export class SourceControlRepositoryError extends Schema.TaggedError<SourceContr
   },
 ) {
   override get message(): string {
-    return `Source control repository operation ${this.operation} failed for ${this.provider}: ${this.detail}`;
+    // Shown to people as it is; the step and provider are fields of their own.
+    return this.detail;
   }
 }

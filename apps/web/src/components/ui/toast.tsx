@@ -10,6 +10,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
   useState,
   type CSSProperties,
@@ -41,9 +42,13 @@ import { useNoticePlacement } from "~/mainAreaLayout";
 import { useCollisionPadding } from "~/sideStrips";
 import { resolveThreadRouteTarget } from "~/threadRoutes";
 import { useNoticesBehindBackdrops } from "./noticeLayer";
+import type { FailureTitle } from "./toastHelpers";
 import {
   buildVisibleToastLayout,
+  failureKeyOf,
   isAnotherThread,
+  noteNoticeArrivals,
+  noticeKey,
   NOTICE_STACK_LIMIT,
   resolveHiddenNoticeVisibleMs,
   resolveNoticeVisibleMs,
@@ -71,6 +76,8 @@ export type ThreadToastData = {
   onClose?: (() => void) | undefined;
   /** How long the notice stays once on screen; overrides the default for its type. */
   dismissAfterVisibleMs?: number;
+  /** Raised from a dialog, and of no use without it: goes when the dialogs close. */
+  closesWithDialog?: boolean;
   hideCopyButton?: boolean;
   secondaryActionProps?: ComponentPropsWithoutRef<"button">;
   secondaryActionVariant?:
@@ -133,9 +140,21 @@ interface NoticeManager {
       readonly error: NoticePromiseOption<unknown>;
     },
   ) => Promise<Value>;
+  /**
+   * Puts away the failure notice with this title, once the action worked after
+   * all. Name the thread when the notice did.
+   */
+  readonly closeFailure: (title: FailureTitle, threadRef?: ScopedThreadRef) => void;
 }
 
 type BaseToastManager = ReturnType<typeof Toast.createToastManager<ThreadToastData>>;
+
+let lastFailureNoticeAtMs: number | null = null;
+
+/** When a failure notice last went up, for prompts that wait for a calm moment. */
+export function readLastFailureNoticeAtMs(): number | null {
+  return lastFailureNoticeAtMs;
+}
 
 /**
  * Base UI's manager drops anything sent before its provider subscribes, and
@@ -144,11 +163,26 @@ type BaseToastManager = ReturnType<typeof Toast.createToastManager<ThreadToastDa
  * window opens) vanished. Calls made before the provider listens wait, and
  * replay in order once it does.
  */
-function createNoticeManager(): BaseToastManager {
+function createNoticeManager(): BaseToastManager & Pick<NoticeManager, "closeFailure"> {
   const base = Toast.createToastManager<ThreadToastData>();
   let subscribers = 0;
   let waiting: Array<() => void> = [];
   let nextId = 1;
+  /** The last notice of each failure, by `failureKeyOf`; it may be closed already. */
+  const failureNoticeIds = new Map<string, string>();
+  /** An action that fails again replaces its notice instead of adding another. */
+  const replaceFailure = (
+    id: string,
+    notice: { type?: string | undefined; title?: ReactNode; data?: ThreadToastData | undefined },
+  ) => {
+    if (notice.type !== "error") return;
+    lastFailureNoticeAtMs = Date.now();
+    if (typeof notice.title !== "string") return;
+    const key = failureKeyOf(notice.title, notice.data);
+    const earlierId = failureNoticeIds.get(key);
+    if (earlierId !== undefined && earlierId !== id) base.close(earlierId);
+    failureNoticeIds.set(key, id);
+  };
   const whenListening = (call: () => void) => {
     if (subscribers > 0) call();
     else waiting.push(call);
@@ -168,12 +202,33 @@ function createNoticeManager(): BaseToastManager {
     add: (options) => {
       // Known now, though the notice may only be sent later.
       const id = options.id ?? `notice-${nextId++}`;
-      whenListening(() => base.add({ ...options, id }));
+      whenListening(() => {
+        replaceFailure(id, options);
+        base.add({ ...options, id });
+      });
       return id;
     },
     close: (id) => whenListening(() => base.close(id)),
-    update: (id, updates) => whenListening(() => base.update(id, updates)),
+    closeFailure: (title, threadRef) =>
+      whenListening(() => {
+        const id = failureNoticeIds.get(failureKeyOf(title, { threadRef }));
+        if (id !== undefined) base.close(id);
+      }),
+    update: (id, updates) =>
+      whenListening(() =>
+        base.update(id, (previous) => {
+          const next =
+            typeof updates === "function"
+              ? updates(previous as Parameters<typeof updates>[0])
+              : updates;
+          replaceFailure(id, { ...previous, ...next });
+          return next;
+        }),
+      ),
     promise: (promiseValue, options) => {
+      promiseValue.catch(() => {
+        lastFailureNoticeAtMs = Date.now();
+      });
       if (subscribers > 0) return base.promise(promiseValue, options);
       // The caller holds `promiseValue`; this copy only drives the notice.
       whenListening(() => {
@@ -761,14 +816,26 @@ function ToastProvider({ children, position = "top-right", ...props }: ToastProv
 function Toasts({ position: restingPosition }: { position: ToastPosition }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const activeThreadRef = useActiveThreadRefFromRoute();
+  const [knownArrivals, setKnownArrivals] = useState<ReadonlyMap<string, number>>(new Map());
+  const arrivals = noteNoticeArrivals(knownArrivals, toasts);
+  if (arrivals !== knownArrivals) setKnownArrivals(arrivals);
   const stackToasts = selectStackNotices(
     toasts.filter((toast) => shouldRenderThreadScopedToast(toast.data, activeThreadRef)),
+    arrivals,
   );
-  const noticeKey = (toast: (typeof toasts)[number]) => `${toast.id}:${toast.type ?? ""}`;
   const backdrops = useNoticesBehindBackdrops({
     shown: stackToasts.map(noticeKey),
     all: toasts.map(noticeKey),
   });
+  const closeWithDialog = useEffectEvent(() => {
+    for (const toast of toasts) {
+      if (toast.data?.closesWithDialog) baseToastManager.close(toast.id);
+    }
+  });
+  useEffect(() => {
+    if (!backdrops.open) return;
+    return () => closeWithDialog();
+  }, [backdrops.open]);
   const visibleToasts = stackToasts.filter((toast) => !backdrops.leftBehind?.has(noticeKey(toast)));
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
   const placement = useNoticePlacement(backdrops.leftBehind !== null);

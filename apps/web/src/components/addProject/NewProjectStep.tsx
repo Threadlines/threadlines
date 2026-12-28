@@ -4,6 +4,7 @@ import { ArrowLeftIcon, FolderIcon } from "lucide-react";
 import { useId, type FormEvent } from "react";
 
 import { editorLabel } from "../../editorLabels";
+import { cn } from "../../lib/utils";
 import { GitIcon } from "../Icons";
 import { JujutsuIcon } from "../ToolIcons";
 import { Button } from "../ui/button";
@@ -21,6 +22,8 @@ interface NewProjectStepProps {
   readonly initializeGit: boolean;
   readonly vcsKind?: NewProjectVcsKind;
   readonly canUseJujutsu?: boolean;
+  /** The computer has no Git, so there is no repository to set up. */
+  readonly gitMissing?: boolean;
   readonly previewPath: string | null;
   readonly validationError: string | null;
   readonly submitError: string | null;
@@ -119,7 +122,7 @@ export function NewProjectStep(props: NewProjectStepProps) {
             spellCheck={false}
             placeholder="my-app"
             value={props.name}
-            aria-invalid={props.validationError !== null || props.submitError !== null || undefined}
+            aria-invalid={props.validationError !== null || undefined}
             disabled={props.isSubmitting}
             onChange={(event) => props.onNameChange(event.target.value)}
           />
@@ -130,14 +133,6 @@ export function NewProjectStep(props: NewProjectStepProps) {
               data-testid="new-project-validation-error"
             >
               {props.validationError}
-            </p>
-          ) : props.submitError ? (
-            <p
-              role="alert"
-              className="text-[12px] leading-4.5 text-destructive-foreground"
-              data-testid="new-project-submit-error"
-            >
-              {props.submitError}
             </p>
           ) : props.alreadyAddedProjectName ? (
             <p className="text-[12px] leading-4.5 text-warning-foreground">
@@ -175,6 +170,7 @@ export function NewProjectStep(props: NewProjectStepProps) {
               spellCheck={false}
               placeholder={props.locationPlaceholder}
               value={props.location}
+              aria-invalid={props.submitError !== null || undefined}
               disabled={props.isSubmitting}
               onChange={(event) => props.onLocationChange(event.target.value)}
             />
@@ -188,6 +184,15 @@ export function NewProjectStep(props: NewProjectStepProps) {
               <span>Browse</span>
             </Button>
           </div>
+          {props.submitError ? (
+            <p
+              role="alert"
+              className="text-[12px] leading-4.5 wrap-anywhere text-destructive-foreground"
+              data-testid="new-project-submit-error"
+            >
+              {props.submitError}
+            </p>
+          ) : null}
         </div>
 
         {!hasExistingFolder ? (
@@ -195,23 +200,31 @@ export function NewProjectStep(props: NewProjectStepProps) {
             <div className="flex items-center justify-between gap-3">
               <label
                 htmlFor={gitSwitchId}
-                className="flex min-w-0 flex-1 cursor-pointer select-none flex-col gap-0.5"
+                className={cn(
+                  "flex min-w-0 flex-1 select-none flex-col gap-0.5",
+                  !props.gitMissing && "cursor-pointer",
+                )}
               >
                 <span className="text-[13px] font-medium leading-4.5 text-foreground">
                   {props.canUseJujutsu ? "Initialize repository" : "Initialize Git repository"}
                 </span>
                 <span className="text-[12px] leading-4.5 text-muted-foreground">
-                  Enables turn diffs, checkpoints, and publishing.
+                  {props.gitMissing
+                    ? "Git isn't installed on this computer. You can create the project without it and add Git later."
+                    : "Enables turn diffs, checkpoints, and publishing."}
                 </span>
               </label>
               <Switch
                 id={gitSwitchId}
-                checked={props.initializeGit}
-                disabled={props.isSubmitting}
+                checked={props.initializeGit && !props.gitMissing}
+                disabled={props.isSubmitting || props.gitMissing === true}
                 onCheckedChange={(checked) => props.onInitializeGitChange(checked === true)}
               />
             </div>
-            {props.canUseJujutsu && props.initializeGit && props.onVcsKindChange ? (
+            {props.canUseJujutsu &&
+            !props.gitMissing &&
+            props.initializeGit &&
+            props.onVcsKindChange ? (
               <div className="flex items-center justify-between gap-3 border-t border-border/50 pt-2">
                 <span className="select-none text-[12px] text-muted-foreground">
                   Version control

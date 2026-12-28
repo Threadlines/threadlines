@@ -2,9 +2,13 @@ import {
   ACP_REGISTRY_DRIVER_KIND,
   defaultInstanceIdForDriver,
   PROVIDER_DISPLAY_NAMES,
+  PROVIDER_MAINTENANCE_SLOW_MESSAGE,
+  type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUpdateStatus,
 } from "@threadlines/contracts";
+
+import { getModelPickerProviderAvailability } from "./chat/modelPickerEmptyState";
 
 export type ProviderUpdateCandidate = ServerProvider & {
   readonly versionAdvisory: NonNullable<ServerProvider["versionAdvisory"]> & {
@@ -215,7 +219,6 @@ export function providerUpdateNotificationKey(
  */
 export function shouldOpenProviderUpdatePrompt(input: {
   readonly notificationKey: string | null;
-  readonly isDismissed: boolean;
   /** Already shown once this session, whether or not it is still on screen. */
   readonly isAlreadySeen: boolean;
   readonly hasActiveToast: boolean;
@@ -223,10 +226,29 @@ export function shouldOpenProviderUpdatePrompt(input: {
 }): boolean {
   return (
     input.notificationKey !== null &&
-    !input.isDismissed &&
     !input.isAlreadySeen &&
     !input.hasActiveToast &&
     !input.isHeldForSetup
+  );
+}
+
+/**
+ * The updates worth a notice of their own: for agents that are signed in and
+ * have a thread already. The rest are on the agent's row in Settings.
+ * Community agents are always left to their row, which says that Threadlines
+ * hasn't reviewed the new version.
+ */
+export function collectProviderUpdatesToAnnounce(
+  providers: ReadonlyArray<ServerProvider>,
+  agentsInUse: ReadonlySet<ProviderInstanceId>,
+): ProviderUpdateCandidate[] {
+  return collectProviderUpdateCandidates(
+    providers.filter(
+      (provider) =>
+        provider.driver !== ACP_REGISTRY_DRIVER_KIND &&
+        agentsInUse.has(provider.instanceId) &&
+        getModelPickerProviderAvailability(provider) === "available",
+    ),
   );
 }
 
@@ -615,9 +637,11 @@ export function describeProviderUpdateRun(
         ? null
         : !running
           ? "Waiting for another update to finish."
-          : target && !single.member.installing
-            ? `Getting ${formatVersion(target)}.`
-            : "This can take a minute.",
+          : single.provider?.updateState?.message === PROVIDER_MAINTENANCE_SLOW_MESSAGE
+            ? PROVIDER_MAINTENANCE_SLOW_MESSAGE
+            : target && !single.member.installing
+              ? `Getting ${formatVersion(target)}.`
+              : "This can take a minute.",
       items,
     };
   }
@@ -634,8 +658,11 @@ export function describeProviderUpdateRun(
       phase: "failed",
       title: only
         ? `Couldn't ${only.member.installing ? "install" : "update"} ${only.item.label}`
-        : `Couldn't update ${failed.length} agents`,
-      detail: single ? (singleMessage ?? "The update stopped before it finished.") : null,
+        : `Couldn't ${failed.every(({ member }) => member.installing) ? "install" : "update"} ${failed.length} agents`,
+      detail: single
+        ? (singleMessage ??
+          `The ${single.member.installing ? "installer" : "update"} stopped before it finished.`)
+        : null,
       items,
       ...(processLockCandidate ? { processLockCandidate } : {}),
     };
@@ -651,7 +678,9 @@ export function describeProviderUpdateRun(
           : only.member.installing
             ? `${only.item.label} isn't installed yet`
             : `${only.item.label} still needs an update`
-        : `${unchanged.length} agents still need an update`,
+        : unchanged.every(({ member }) => member.installing)
+          ? `${unchanged.length} agents aren't installed yet`
+          : `${unchanged.length} agents still need an update`,
       detail: single
         ? unconfirmed
           ? `${singleMessage ?? "Lost the connection."} It may still finish; Settings shows where it stands.`

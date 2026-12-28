@@ -177,8 +177,17 @@ const retryCommand: Extract<OrchestrationCommand, { type: "thread.turn.retry" }>
 };
 
 describe("decider turn retry", () => {
-  it("retries the turn's own message, not an invite or a steer that came during it", async () => {
+  it("retries the turn's own message, and with it what the user added that the agent never got to", async () => {
     const thread = makeThread();
+    const added = (id: string, second: string) => ({
+      id: MessageId.make(id),
+      role: "user" as const,
+      text: id,
+      turnId: TurnId.make("turn-failed"),
+      streaming: false,
+      createdAt: `2026-01-01T00:00:03.${second}Z`,
+      updatedAt: `2026-01-01T00:00:03.${second}Z`,
+    });
     const decided = await Effect.runPromise(
       decideOrchestrationCommand({
         command: retryCommand,
@@ -197,16 +206,23 @@ describe("decider turn retry", () => {
               createdAt: "2026-01-01T00:00:03.500Z",
               updatedAt: "2026-01-01T00:00:03.500Z",
             },
-            // The user steered this into the turn before it failed.
+            // The user steered these into the turn before it failed; the agent
+            // wrote on after the first only.
+            added("message-steer-answered", "600"),
             {
-              id: MessageId.make("message-steer"),
-              role: "user",
-              text: "also update the docs",
-              turnId: TurnId.make("turn-failed"),
-              streaming: false,
-              createdAt: "2026-01-01T00:00:03.700Z",
-              updatedAt: "2026-01-01T00:00:03.700Z",
+              ...added("message-assistant-2", "650"),
+              role: "assistant" as const,
             },
+            {
+              ...added("message-steer", "700"),
+              skills: Array.from({ length: 33 }, (_, index) => ({
+                name: `skill-${index}`,
+                path: `/skills/${index}`,
+              })),
+            },
+            // More than one message to an agent can hold.
+            { ...added("message-too-long", "750"), text: "x".repeat(120_000) },
+            { ...added("message-report", "800"), fromAgent: { participantId: null } },
           ],
         }),
       }),
@@ -214,7 +230,11 @@ describe("decider turn retry", () => {
     const events = Array.isArray(decided) ? decided : [decided];
     expect(
       events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-    ).toMatchObject({ messageId: MessageId.make("message-user-2") });
+    ).toMatchObject({
+      messageId: MessageId.make("message-user-2"),
+      followUpMessageIds: [MessageId.make("message-steer")],
+      skills: expect.objectContaining({ length: 32 }),
+    });
   });
 
   it("re-requests the last user message without appending a new one", async () => {

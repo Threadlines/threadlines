@@ -132,6 +132,60 @@ describe("retainTurnItemsAfterRevert", () => {
     ]);
   });
 
+  it("keeps the turns before the named message, whatever the count says of them", () => {
+    // Turn 1 ran before the folder had Git, so the count of kept checkpoints is 0.
+    const messages = [
+      message("u1", "user"),
+      message("a1", "assistant", { turnId: "t1" }),
+      message("invite", "user", { requestKind: "invite" }),
+      message("u2", "user"),
+      // Turn 1's late words, behind the message that starts turn 2.
+      message("a1-late", "assistant", { turnId: "t1" }),
+      message("steer", "user", { turnId: "t2" }),
+      message("a2", "assistant", { turnId: "t2" }),
+    ];
+    const reverted = (fromMessageId: string | undefined) =>
+      revertMessages({
+        messages,
+        idOf: (entry) => entry.id,
+        retainedTurnIds: new Set(["t1"]),
+        turnCount: 0,
+        cut: { fromMessageId },
+      });
+    expect(reverted("u2").messages.map((entry) => entry.id)).toEqual([
+      "u1",
+      "a1",
+      "invite",
+      "a1-late",
+    ]);
+    expect(reverted("u2").cut?.id).toBe("u2");
+    // A message that isn't here falls back to the count.
+    expect(reverted("gone").messages).toEqual(reverted(undefined).messages);
+  });
+
+  it("goes by the turns that ran, not where messages that waited in the queue sit", () => {
+    // Written as u1, report, u2, u3; run as u1, u3, u2, report. Undoing u2.
+    const messages = [
+      message("u1", "user"),
+      message("report", "user"),
+      message("u2", "user"),
+      message("u3", "user"),
+      message("a1", "assistant", { turnId: "t1" }),
+      message("a3", "assistant", { turnId: "t3" }),
+      message("a2", "assistant", { turnId: "t2" }),
+      message("a-report", "assistant", { turnId: "t4" }),
+    ];
+    expect(
+      retainMessagesAfterRevert({
+        messages,
+        idOf: (entry) => entry.id,
+        retainedTurnIds: new Set(["t1", "t3"]),
+        turnCount: 2,
+        cut: { fromMessageId: "u2", keptMessageIds: ["u3"], removedMessageIds: ["report"] },
+      }).map((entry) => entry.id),
+    ).toEqual(["u1", "u3", "a1", "a3"]);
+  });
+
   it("keeps everything when a revert removes no message", () => {
     const messages = [message("u1", "user"), message("a1", "assistant", { turnId: "t1" })];
     const reverted = revertMessages({

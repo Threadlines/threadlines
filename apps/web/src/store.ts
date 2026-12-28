@@ -138,7 +138,11 @@ import {
   applyCommandRunProgress,
   applyCommandRunStarted,
 } from "@threadlines/shared/commandRuns";
-import { retainTurnItemsAfterRevert, revertMessages } from "@threadlines/shared/transcriptRevert";
+import {
+  type RecordedRevertCut,
+  retainTurnItemsAfterRevert,
+  revertMessages,
+} from "@threadlines/shared/transcriptRevert";
 import {
   projectSubagentActivity,
   retainSubagentsAfterRevert,
@@ -2659,12 +2663,14 @@ function revertThreadMessages(
   messages: ReadonlyArray<ChatMessage>,
   retainedTurnIds: ReadonlySet<string>,
   turnCount: number,
+  cut: RecordedRevertCut,
 ) {
   return revertMessages({
     messages,
     idOf: (message) => message.id,
     retainedTurnIds,
     turnCount,
+    cut,
   });
 }
 
@@ -4043,11 +4049,15 @@ function applyEnvironmentOrchestrationEvent(
               (right.checkpointTurnCount ?? Number.MAX_SAFE_INTEGER),
           )
           .slice(-MAX_THREAD_CHECKPOINTS);
-        const retainedTurnIds = new Set(turnDiffSummaries.map((entry) => entry.turnId));
+        const retainedTurnIds = new Set([
+          ...turnDiffSummaries.map((entry) => entry.turnId),
+          ...(event.payload.earlierTurnIds ?? []),
+        ]);
         const reverted = revertThreadMessages(
           thread.messages,
           retainedTurnIds,
           event.payload.turnCount,
+          event.payload,
         );
         const messages = reverted.messages.slice(-MAX_THREAD_MESSAGES);
         // Pages go with the messages after the cut (agentPages.ts).

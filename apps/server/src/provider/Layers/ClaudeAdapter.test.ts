@@ -11482,6 +11482,18 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-api-retry",
         uuid: "api-retry-1",
       } as unknown as SDKMessage);
+      // No connection: there is no HTTP status to report.
+      harness.query.emit({
+        type: "system",
+        subtype: "api_retry",
+        attempt: 3,
+        max_retries: 10,
+        retry_delay_ms: 8_000,
+        error_status: null,
+        error: { type: "unknown" },
+        session_id: "sdk-session-api-retry",
+        uuid: "api-retry-2",
+      } as unknown as SDKMessage);
 
       // Internal bookkeeping subtypes stay silent.
       harness.query.emit({
@@ -11511,6 +11523,7 @@ describe("ClaudeAdapterLive", () => {
               `Claude reached its ${name} limit. It resets at Fri, 15 Jan 2027 08:00:00 GMT. Claude will retry in 1m (attempt 1/10).`,
           ),
           "Claude API rate limited, retrying in 4s (attempt 2/10)",
+          "Claude can't reach its model. Check your internet connection. Trying again in 8s (attempt 3/10).",
         ],
       );
       for (const warning of warnings) assert.equal(warning.payload.warningKind, "api-retry");

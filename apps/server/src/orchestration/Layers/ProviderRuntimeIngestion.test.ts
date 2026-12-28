@@ -2410,6 +2410,30 @@ describe("ProviderRuntimeIngestion", () => {
     );
     expect(thread.session?.status).toBe("error");
     expect(thread.session?.lastError).toBe("turn failed");
+
+    // Without a connection, the agent's own words are its HTTP client's.
+    const failed = (type: "started" | "completed") => ({
+      eventId: asEventId(`evt-offline-${type}`),
+      provider: ProviderDriverKind.make("codex"),
+      threadId: asThreadId("thread-1"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+      turnId: asTurnId("turn-2"),
+    });
+    harness.emit({ ...failed("started"), type: "turn.started", payload: {} });
+    harness.emit({
+      ...failed("completed"),
+      type: "turn.completed",
+      payload: {
+        state: "failed",
+        errorMessage: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+      },
+    });
+    await waitForThread(
+      harness.readModel,
+      (entry) =>
+        entry.session?.lastError ===
+        "Codex couldn't reach its model. Check your internet connection, then try again.",
+    );
   });
 
   it("a carried session proves itself by a turn that succeeds, and falls back only on a refusal of its contents", async () => {

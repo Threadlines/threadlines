@@ -123,6 +123,9 @@ export function CreatePullRequestDialog({
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Set when a failed attempt already made the new branch, so the next one uses it.
+  const [branchAlreadyCreated, setBranchAlreadyCreated] = useState(false);
+  const createsBranch = featureBranch && !branchAlreadyCreated;
 
   const [rememberedDraft, setRememberedDraft] = useRememberedPullRequestDraft({
     providerKind: prepared?.provider?.kind ?? provider?.kind,
@@ -163,7 +166,7 @@ export function CreatePullRequestDialog({
       setGenerateError(null);
 
       void generateDraftAsync({
-        featureBranch,
+        featureBranch: createsBranch,
         ...(input.preparedDraft.expectedBranch
           ? { expectedBranch: input.preparedDraft.expectedBranch }
           : {}),
@@ -195,7 +198,7 @@ export function CreatePullRequestDialog({
         },
       );
     },
-    [featureBranch, generateDraftAsync],
+    [createsBranch, generateDraftAsync],
   );
 
   const runPrepare = useCallback(() => {
@@ -264,6 +267,7 @@ export function CreatePullRequestDialog({
     setDraft(rememberedDraft);
     setIsSubmitting(false);
     setSubmitError(null);
+    setBranchAlreadyCreated(false);
     runPrepare();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset and load once per dialog open/target
   }, [open, environmentId, cwd, featureBranch]);
@@ -359,26 +363,44 @@ export function CreatePullRequestDialog({
       body,
       draft,
       baseBranch: prepared.baseBranch,
-      featureBranch,
+      featureBranch: createsBranch,
       ...(prepared.expectedBranch ? { expectedBranch: prepared.expectedBranch } : {}),
       ...(prepared.expectedHeadSha ? { expectedHeadSha: prepared.expectedHeadSha } : {}),
     });
+    // A push or pull request that fails after its new branch was made leaves the
+    // checkout on that branch, at the same commit. Trying again goes on from there.
+    const moved =
+      !result.ok && prepared.expectedBranch && prepared.expectedBranch !== prepared.headBranch
+        ? await prepareDraftAsync({ featureBranch: false }).then(
+            (next) =>
+              next.expectedBranch !== prepared.expectedBranch &&
+              next.expectedHeadSha === prepared.expectedHeadSha
+                ? { ...next, baseBranch: prepared.baseBranch }
+                : null,
+            () => null,
+          )
+        : null;
     if (!openRef.current) {
       return;
     }
     setIsSubmitting(false);
     if (result.ok) {
       onOpenChange(false);
-    } else {
-      setSubmitError(result.error);
+      return;
     }
+    if (moved) {
+      setPrepared(moved);
+      setBranchAlreadyCreated(true);
+    }
+    setSubmitError(result.error);
   }, [
     body,
     canSubmit,
+    createsBranch,
     draft,
-    featureBranch,
     onOpenChange,
     onSubmit,
+    prepareDraftAsync,
     prepared,
     setRememberedDraft,
     title,
@@ -397,7 +419,7 @@ export function CreatePullRequestDialog({
 
   const existingPr = prepared?.existingPr ?? null;
   const willCreateFeatureBranch =
-    featureBranch && prepared !== null && prepared.expectedBranch !== prepared.headBranch;
+    createsBranch && prepared !== null && prepared.expectedBranch !== prepared.headBranch;
   const submitLabel = isSubmitting
     ? `Creating ${shortLabel}...`
     : draft

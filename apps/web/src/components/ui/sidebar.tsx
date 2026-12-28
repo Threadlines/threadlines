@@ -614,10 +614,14 @@ function SidebarRail({
       resizeState.transitionTargets.forEach((element) => {
         element.style.removeProperty("transition-duration");
       });
-      if (resolvedResizable?.storageKey && typeof window !== "undefined") {
-        setLocalStorageItem(resolvedResizable.storageKey, resizeState.width, Schema.Finite);
+      // A click or a drag that changed nothing is no new width: the sidebar can
+      // be shown narrower than its own (ChatRightPanelInlineSidebar).
+      if (resizeState.width !== resizeState.startWidth) {
+        if (resolvedResizable?.storageKey && typeof window !== "undefined") {
+          setLocalStorageItem(resolvedResizable.storageKey, resizeState.width, Schema.Finite);
+        }
+        resolvedResizable?.onResize?.(resizeState.width);
       }
-      resolvedResizable?.onResize?.(resizeState.width);
       delete resizeState.wrapper.dataset.sidebarResizing;
       resizeStateRef.current = null;
       if (resizeState.rail.hasPointerCapture(pointerId)) {
@@ -674,7 +678,6 @@ function SidebarRail({
         width: initialWidth,
         wrapper,
       };
-      wrapper.style.setProperty("--sidebar-width", `${initialWidth}px`);
       // Anything that follows the width with its own transition (the title
       // row's page slot) follows a drag at once instead.
       wrapper.dataset.sidebarResizing = "";

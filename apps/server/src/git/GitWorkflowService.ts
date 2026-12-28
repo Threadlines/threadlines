@@ -527,7 +527,13 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       if (handle === "git-missing") return { ...build(false), gitMissing: true };
       const missing = yield* isPathMissing(cwd);
       const owner = missing && git.storedWorktreeOwner ? yield* git.storedWorktreeOwner(cwd) : null;
-      return { ...build(missing), ...(owner ? { storedWorktreeThreadId: owner } : {}) };
+      const untrusted =
+        !missing && git.readUntrustedRepository ? yield* git.readUntrustedRepository(cwd) : null;
+      return {
+        ...build(missing),
+        ...(owner ? { storedWorktreeThreadId: owner } : {}),
+        ...(untrusted ? { untrustedRepository: untrusted } : {}),
+      };
     });
   return GitWorkflowService.of({
     status: (input) =>
