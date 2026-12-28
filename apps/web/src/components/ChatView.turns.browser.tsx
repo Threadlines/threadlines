@@ -3044,6 +3044,91 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("opens all of a queued message, yours or an agent's, over the chat on a phone", async () => {
+    const longText = [
+      "First, rebase onto main",
+      ...Array.from({ length: 60 }, (_, index) => `Step ${index + 1} of the plan`),
+      "Last, open the pull request",
+    ].join("\n");
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-queue-detail" as MessageId,
+      targetText: "queue detail target",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("turn-running"),
+    });
+    const queuedFields = {
+      attachments: [],
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      createdAt: NOW_ISO,
+    };
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  { ...queuedFields, messageId: "msg-queued-own" as MessageId, text: longText },
+                  {
+                    ...queuedFields,
+                    messageId: "msg-queued-agent" as MessageId,
+                    text: "Use the merged PRs only.\n\n- **Skip** the drafts",
+                    fromThread: {
+                      threadId: ThreadId.make("thread-parent"),
+                      requestId: ChildRequestId.make("request-parent"),
+                      kind: "request" as const,
+                    },
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      const queue = await waitForElement(
+        () => document.querySelector<HTMLElement>("[data-chat-follow-up-queue]"),
+        "queue",
+      );
+      const queueTop = queue.getBoundingClientRect().top;
+      await page.getByRole("button", { name: "First, rebase onto main" }).click({ timeout: 5_000 });
+      const own = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-queued-message-detail="msg-queued-own"]'),
+        "the whole message",
+      );
+      expect(own.textContent).toContain("Last, open the pull request");
+      // Too long for the screen: it scrolls in its panel, and nothing under it moves.
+      expect(own.scrollHeight).toBeGreaterThan(own.clientHeight);
+      await vi.waitFor(() => {
+        const panel = own.closest('[data-slot="popover-popup"]')!.getBoundingClientRect();
+        expect(panel.top).toBeGreaterThanOrEqual(0);
+        expect(panel.right).toBeLessThanOrEqual(window.innerWidth);
+        expect(panel.bottom).toBeLessThanOrEqual(queue.getBoundingClientRect().bottom);
+      });
+      expect(queue.getBoundingClientRect().top).toBe(queueTop);
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(own.isConnected).toBe(false));
+
+      await page
+        .getByRole("button", { name: "Use the merged PRs only." })
+        .click({ timeout: 5_000 });
+      const fromAgent = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-queued-message-detail="msg-queued-agent"]'),
+        "the agent's whole message",
+      );
+      // An agent's words read as they do in the chat, as markdown.
+      await vi.waitFor(() =>
+        expect(fromAgent.querySelector("li strong")?.textContent).toBe("Skip"),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("sends a paused queued message immediately when Send now is clicked", async () => {
     const baseSnapshot = createSnapshotForTargetUser({
       targetMessageId: "msg-user-paused-send-now" as MessageId,

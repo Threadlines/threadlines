@@ -1,12 +1,9 @@
 import { renderPeerDestinations } from "./PeerDestination";
-import type {
-  ChatAttachment,
-  EnvironmentId,
-  OrchestrationQueuedFollowUp,
-} from "@threadlines/contracts";
+import type { OrchestrationQueuedFollowUp } from "@threadlines/contracts";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { ArrowUpIcon, CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { QueuedFollowUpSendNowMode } from "../ChatView.logic";
 
@@ -22,13 +19,16 @@ import { formatTranscriptHighlightContextLabel } from "~/lib/transcriptHighlight
 import { cn } from "~/lib/utils";
 import type { QuestionReply } from "../../questionReply";
 import { type AgentModelLabeler, type RoomAgentLabel, roomAgentKey } from "../../rooms";
+import type { ChatAttachment } from "../../types";
+import { LazyQueuedMessageDetail } from "./chatLazyParts";
+import type { QueuedMessageChat } from "./QueuedMessageDetail";
 import { QuestionReplyLine } from "./QuestionReply";
 
 /** A steer on its way into the running turn, shown until the turn takes it. */
 export interface ComposerPendingSteer {
   readonly id: string;
   readonly text: string;
-  readonly attachments?: ReadonlyArray<Pick<ChatAttachment, "type" | "name">> | undefined;
+  readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   /** Optimistic steers carry only user attachments (no synthetic drawing PNGs). */
   readonly includesDrawingImages?: boolean | undefined;
 }
@@ -123,10 +123,46 @@ const SEND_NOW_ACTION_CLASS =
   "inline-flex h-5 shrink-0 cursor-pointer select-none items-center gap-1 rounded px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:bg-muted/70 focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
 
 /**
+ * The line itself, up to its buttons: pressing it opens all of the message in
+ * a panel over the chat, so nothing below it moves. Its backing starts a
+ * little before the icon, which stays in line with the message box's text.
+ */
+function MessageLine({
+  children,
+  detail,
+}: {
+  readonly children: ReactNode;
+  readonly detail: ReactNode;
+}) {
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            className="-ms-1.5 flex min-h-6 min-w-0 flex-1 cursor-pointer select-none items-center gap-2 rounded px-1.5 text-start outline-none transition-colors hover:bg-muted/50 data-popup-open:bg-muted focus-ring"
+          />
+        }
+      >
+        {children}
+      </PopoverTrigger>
+      <PopoverPopup
+        side="top"
+        align="start"
+        className="w-fit min-w-56 max-w-[min(28rem,calc(100vw-1.5rem))]"
+        viewportClassName="py-3 [--viewport-inline-padding:--spacing(3.5)]"
+      >
+        {detail}
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+/**
  * Messages sent while a turn runs, listed just above the composer: steers
  * still on their way into the running turn, then messages waiting for it to
- * finish. A waiting message can be sent or steered immediately, moved back
- * into the box to edit, or removed.
+ * finish. Pressing one shows all of it. A waiting message can be sent or
+ * steered immediately, moved back into the box to edit, or removed.
  * One an agent queued (a hand-off, or the reply to one) names that agent and
  * can't be edited or removed: Stop is the way to cancel it.
  * `paused` means nothing is running to wait on (no turn, no background work
@@ -140,7 +176,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   paused,
   roomAgents = null,
   modelLabeler,
-  environmentId = null,
+  chat,
   sendNowMode,
   sendingMessageIds,
   onSendNow,
@@ -155,8 +191,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   /** In a room, who each queued message is for. */
   readonly roomAgents?: ReadonlyMap<string, RoomAgentLabel> | null;
   readonly modelLabeler?: AgentModelLabeler;
-  /** The thread's environment, to name another thread that queued a message. */
-  readonly environmentId?: EnvironmentId | null;
+  readonly chat: QueuedMessageChat;
   readonly sendNowMode?:
     | ((followUp: OrchestrationQueuedFollowUp) => QueuedFollowUpSendNowMode | null)
     | undefined;
@@ -174,15 +209,29 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   return (
     <ul className="mx-auto mb-1.5 flex max-w-4xl flex-col px-3" data-chat-follow-up-queue="true">
       {steering.map((message) => (
-        <li key={message.id} className="flex min-w-0 items-center gap-2 py-0.5 text-xs">
-          <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
-          <span className="shrink-0 select-none text-muted-foreground">Steering</span>
-          <span className="min-w-0 truncate text-foreground/80">
-            {describeQueuedFollowUp({
-              ...message,
-              includesDrawingImages: message.includesDrawingImages ?? false,
-            })}
-          </span>
+        <li key={message.id} className="flex min-w-0 items-center text-xs">
+          <MessageLine
+            detail={
+              <LazyQueuedMessageDetail
+                title="Steering"
+                note="On its way into the reply in progress."
+                chat={chat}
+                id={message.id}
+                text={message.text}
+                attachments={message.attachments ?? []}
+                usersWords
+              />
+            }
+          >
+            <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
+            <span className="shrink-0 text-muted-foreground">Steering</span>
+            <span className="min-w-0 truncate text-foreground/80">
+              {describeQueuedFollowUp({
+                ...message,
+                includesDrawingImages: message.includesDrawingImages ?? false,
+              })}
+            </span>
+          </MessageLine>
         </li>
       ))}
       {queued.map((followUp) => (
@@ -193,7 +242,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
           paused={paused}
           roomAgents={roomAgents}
           modelLabeler={modelLabeler}
-          environmentId={environmentId}
+          chat={chat}
           immediateMode={onSendNow ? (sendNowMode?.(followUp) ?? null) : null}
           isSending={sendingMessageIds?.has(followUp.messageId) === true}
           anySending={anySending}
@@ -221,7 +270,7 @@ function QueuedFollowUpLine({
   paused,
   roomAgents,
   modelLabeler,
-  environmentId,
+  chat,
   immediateMode,
   isSending,
   anySending,
@@ -234,7 +283,7 @@ function QueuedFollowUpLine({
   readonly paused: boolean;
   readonly roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
   readonly modelLabeler: AgentModelLabeler | undefined;
-  readonly environmentId: EnvironmentId | null;
+  readonly chat: QueuedMessageChat;
   readonly immediateMode: QueuedFollowUpSendNowMode | null;
   readonly isSending: boolean;
   readonly anySending: boolean;
@@ -249,7 +298,7 @@ function QueuedFollowUpLine({
   const fromAgent = followUp.fromAgent;
   const fromThread = followUp.fromThread;
   const fromOutside = followUp.fromOutside;
-  const fromThreadTitle = useThreadTitle(environmentId, fromThread?.threadId);
+  const fromThreadTitle = useThreadTitle(chat.environmentId, fromThread?.threadId);
   const senderProject = fromThread?.crossProject?.senderProjectTitle;
   const byAgent = isAgentOrigin(followUp);
   const afterMove = followUp.afterMove === true;
@@ -289,47 +338,64 @@ function QueuedFollowUpLine({
           : roomAgents !== null
             ? ` for ${addressedTo}`
             : null;
+  const label = `${paused ? "Paused" : "Queued"}${queuedBy ?? ""}`;
+  const note = paused
+    ? "The last reply stopped, so this waits until the next reply finishes."
+    : followUp.steer
+      ? "An agent asked for this to join the reply in progress. It goes in as soon as it can; Stop cancels it."
+      : fromOutside
+        ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
+        : afterMove
+          ? "Threadlines wrote this for the agent about the move. It sends when the current work finishes; Remove cancels it."
+          : byAgent
+            ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
+            : "Sends when the current work finishes.";
   return (
     <li
-      className="flex min-w-0 items-center gap-2 py-0.5 text-xs"
+      className="flex min-w-0 items-center gap-2 text-xs"
       data-chat-follow-up-queued={followUp.messageId}
       data-chat-follow-up-from-agent={byAgent ? "true" : undefined}
     >
-      <ListEndIcon className="size-3 shrink-0 text-muted-foreground/70" />
-      <span
-        className={cn(
-          "min-w-0 max-w-[50%] shrink-0 select-none text-muted-foreground",
-          !notUsers && roomAgents ? "wrap-anywhere" : "truncate",
-        )}
-        title={
-          !notUsers && roomAgents
-            ? `For ${addressedTo}. ${paused ? "Waiting for the next reply to finish." : "Sends when the current work finishes."}`
-            : paused
-              ? "The last reply stopped, so this waits until the next reply finishes."
-              : fromOutside
-                ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
-                : afterMove
-                  ? "Threadlines wrote this for the agent about the move. It sends when the current work finishes; Remove cancels it."
-                  : byAgent
-                    ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
-                    : "Sends when the current work finishes."
+      <MessageLine
+        detail={
+          <LazyQueuedMessageDetail
+            title={label}
+            note={note}
+            chat={chat}
+            id={followUp.messageId}
+            text={followUp.text}
+            attachments={followUp.attachments}
+            questionReply={questionReply}
+            usersWords={!notUsers}
+          />
         }
       >
-        {paused ? "Paused" : "Queued"}
-        {queuedBy}
-      </span>
-      <span
-        className={cn(
-          "min-w-0 flex-1 truncate",
-          notUsers ? "text-muted-foreground" : "text-foreground/80",
-        )}
-      >
-        {questionReply ? (
-          <QuestionReplyLine reply={questionReply} />
-        ) : (
-          renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)
-        )}
-      </span>
+        <ListEndIcon className="size-3 shrink-0 text-muted-foreground/70" />
+        <span
+          className={cn(
+            "min-w-0 max-w-[50%] shrink-0 text-muted-foreground",
+            !notUsers && roomAgents ? "wrap-anywhere" : "truncate",
+          )}
+        >
+          {label}
+        </span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            notUsers ? "text-muted-foreground" : "text-foreground/80",
+          )}
+        >
+          {questionReply ? (
+            <QuestionReplyLine reply={questionReply} />
+          ) : (
+            renderPeerDestinations(
+              describeQueuedFollowUp(followUp),
+              chat.environmentId,
+              (text) => text,
+            )
+          )}
+        </span>
+      </MessageLine>
       {canSendNow || canRemove ? (
         <div className="flex shrink-0 items-center gap-0.5">
           {canSendNow ? (

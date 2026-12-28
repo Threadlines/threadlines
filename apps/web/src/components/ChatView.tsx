@@ -908,7 +908,7 @@ type SteeringMessageHandoff = {
   readonly id: MessageId;
   readonly threadKey: string;
   readonly text: string;
-  readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
   /** See ChatMessage.pastedRanges. */
   readonly pastedRanges?: ChatMessage["pastedRanges"];
   readonly includesDrawingImages?: boolean | undefined;
@@ -11424,6 +11424,16 @@ export default function ChatView(props: ChatViewProps) {
       void returnQueuedFollowUpsToComposer([followUp]),
     onRemoveQueuedFollowUp: removeQueuedFollowUp,
   });
+  const composerFollowUpQueueChat = useMemo(
+    () => ({
+      environmentId,
+      threadRef: activeThreadRef,
+      cwd: gitCwd ?? undefined,
+      skills: activeProviderStatus?.skills ?? EMPTY_PROVIDER_SKILLS,
+      onPreviewFile,
+    }),
+    [activeProviderStatus?.skills, activeThreadRef, environmentId, gitCwd, onPreviewFile],
+  );
   const composerFollowUpQueue = useMemo(
     () => (
       <ComposerFollowUpQueue
@@ -11433,7 +11443,7 @@ export default function ChatView(props: ChatViewProps) {
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
-        environmentId={environmentId}
+        chat={composerFollowUpQueueChat}
         sendNowMode={getQueuedFollowUpSendNowMode}
         sendingMessageIds={sendingQueuedFollowUpIds}
         onSendNow={composerHandlers.onSendQueuedFollowUpNow}
@@ -11442,8 +11452,8 @@ export default function ChatView(props: ChatViewProps) {
       />
     ),
     [
+      composerFollowUpQueueChat,
       composerHandlers,
-      environmentId,
       getQueuedFollowUpSendNowMode,
       isWorking,
       visibleQueuedFollowUps,
