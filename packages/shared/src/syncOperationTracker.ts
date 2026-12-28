@@ -16,7 +16,15 @@ export type DatabaseOperation =
   | "sqlite.get"
   | "sqlite.run";
 
+/** Fixed names for synchronous child launches observed on the server thread. */
+export type ProcessLaunchOperation =
+  | "process.taskkill"
+  | "process.git"
+  | "process.chrome"
+  | "process.chromeHeadlessShell";
+
 type SyncOperation =
+  | ProcessLaunchOperation
   | DatabaseOperation
   | "pty.spawn"
   | "pty.write"
@@ -34,7 +42,6 @@ type SyncOperation =
   | "process.spawnPowerShell"
   | "process.spawnPs"
   | "process.ps"
-  | "process.taskkill"
   | "process.xcodeSelect";
 
 interface SlowSyncOperation {

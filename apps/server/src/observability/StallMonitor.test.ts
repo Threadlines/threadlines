@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { performance } from "node:perf_hooks";
 
 import { describe, expect, it } from "@effect/vitest";
 import { readEnvironmentFromLoginShell } from "@threadlines/shared/shell";
+import { readSlowSyncOperationsBetween } from "@threadlines/shared/syncOperationTracker";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
@@ -19,7 +21,7 @@ import {
   STALL_REPORT_WINDOW_MS,
   type StallSample,
 } from "./StallMonitor.ts";
-import { timeTaskkillLaunches } from "./taskkillLaunchTime.ts";
+import { timeProcessLaunches } from "./processLaunchTime.ts";
 
 const START: StallSample = {
   wallMs: 1_000_000,
@@ -342,31 +344,91 @@ describe("stall warnings", () => {
     });
   }
 
+  it.effect("stores only fixed labels and synchronous launch times for Git and Chrome", () =>
+    Effect.gen(function* () {
+      yield* timeProcessLaunches();
+      const start = channel("tracing:child_process.spawn:start");
+      const end = channel("tracing:child_process.spawn:end");
+      const error = channel("tracing:child_process.spawn:error");
+      const git = { spawnfile: "C:\\private\\Git\\GIT.EXE", spawnargs: ["private argument"] };
+      const preview = { spawnfile: "C:/private/chrome-headless-shell.exe" };
+      const chrome = { spawnfile: "chrome" };
+      const other = { spawnfile: "not-git.exe" };
+
+      const clock = vi.spyOn(performance, "now");
+      try {
+        // A nested launch must not replace the outer command's start time.
+        clock.mockReturnValue(100_000);
+        start.publish({ process: git });
+        clock.mockReturnValue(100_010);
+        start.publish({ process: other });
+        clock.mockReturnValue(100_050);
+        end.publish({ process: other });
+        clock.mockReturnValue(100_080);
+        end.publish({ process: git });
+        start.publish({ process: preview });
+        clock.mockReturnValue(100_120);
+        error.publish({ process: preview, error: new Error("private path") });
+        start.publish({ process: chrome });
+        clock.mockReturnValue(100_145);
+        end.publish({ process: chrome });
+      } finally {
+        clock.mockRestore();
+      }
+
+      expect(readSlowSyncOperationsBetween(100_000, 100_150)).toEqual([
+        {
+          category: "process",
+          op: "process.git",
+          startedAtMonoMs: 100_000,
+          endedAtMonoMs: 100_080,
+          durationMs: 80,
+        },
+        {
+          category: "process",
+          op: "process.chromeHeadlessShell",
+          startedAtMonoMs: 100_080,
+          endedAtMonoMs: 100_120,
+          durationMs: 40,
+        },
+        {
+          category: "process",
+          op: "process.chrome",
+          startedAtMonoMs: 100_120,
+          endedAtMonoMs: 100_145,
+          durationMs: 25,
+        },
+      ]);
+    }),
+  );
+
   // Node 22 doesn't report its launches.
   const reportsLaunches = !process.versions.node.startsWith("22.");
-  it.effect.skipIf(!reportsLaunches)("times taskkill launches, and no other program's", () =>
-    Effect.gen(function* () {
-      const startedAt: number[] = [];
-      const launch = (file: string, args: ReadonlyArray<string>) =>
-        Effect.callback<void>((resume) => {
-          execFile(file, args, { windowsHide: true }, () => resume(Effect.void));
-        });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          yield* timeTaskkillLaunches((at) => startedAt.push(at));
-          yield* launch(process.execPath, ["--version"]);
-          expect(startedAt).toEqual([]);
-          // Where there is no taskkill, its failed launch counts the same.
-          const before = performance.now();
-          yield* launch("taskkill", ["/?"]);
-          expect(startedAt).toHaveLength(1);
-          expect(startedAt[0]).toBeGreaterThanOrEqual(before);
-          expect(startedAt[0]).toBeLessThanOrEqual(performance.now());
-        }),
-      );
-      yield* launch("taskkill", ["/?"]);
-      expect(startedAt).toHaveLength(1);
-    }),
+  it.effect.skipIf(!reportsLaunches)(
+    "times taskkill launches, ignores Node and stops listening when the scope closes",
+    () =>
+      Effect.gen(function* () {
+        const launches: Array<{ op: string; at: number }> = [];
+        const launch = (file: string, args: ReadonlyArray<string>) =>
+          Effect.callback<void>((resume) => {
+            execFile(file, args, { windowsHide: true }, () => resume(Effect.void));
+          });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* timeProcessLaunches((op, at) => launches.push({ op, at }));
+            yield* launch(process.execPath, ["--version"]);
+            expect(launches).toEqual([]);
+            // Where there is no taskkill, its failed launch counts the same.
+            const before = performance.now();
+            yield* launch("taskkill", ["/?"]);
+            expect(launches).toEqual([{ op: "process.taskkill", at: expect.any(Number) }]);
+            expect(launches[0]?.at).toBeGreaterThanOrEqual(before);
+            expect(launches[0]?.at).toBeLessThanOrEqual(performance.now());
+          }),
+        );
+        yield* launch("taskkill", ["/?"]);
+        expect(launches).toHaveLength(1);
+      }),
   );
 
   it.effect("keeps databaseMs and only logs safe metadata even for failed calls", () => {
