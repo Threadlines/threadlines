@@ -1735,6 +1735,7 @@ describe("deriveWorkLogEntries", () => {
     expect(entries[0]).toMatchObject({
       command: "pnpm test",
       executionState: "failed",
+      backgroundedAt: "2026-02-23T00:00:01.000Z",
       completedAt: "2026-02-23T00:00:40.000Z",
     });
   });

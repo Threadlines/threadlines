@@ -9,7 +9,7 @@ import {
 } from "@threadlines/contracts";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
-import { feedTailEntries } from "./feed";
+import { feedTailSteps } from "./feed";
 import { feedPartId, type FeedView } from "./feedView";
 import {
   computeStableMessagesTimelineRows,
@@ -1297,11 +1297,9 @@ describe("finished turns and the live step", () => {
           return [`${row.open ? "open" : "short"} ${words}${ids(row.entries)}`];
         }
         if (row.kind === "work") {
-          return [
-            row.feedTail
-              ? `newest ${ids(feedTailEntries(row.groupedEntries, row.feedTail))}`
-              : ids(row.groupedEntries),
-          ];
+          if (!row.feedTail) return [ids(row.groupedEntries)];
+          const { listed, behind } = feedTailSteps(row.groupedEntries, row.feedTail);
+          return [`newest ${ids(listed)}${behind.length === 0 ? "" : `, behind ${ids(behind)}`}`];
         }
         return [row.kind === "feed" ? "feed" : row.id.replace(/-entry$/u, "")];
       });
@@ -1456,6 +1454,35 @@ describe("finished turns and the live step", () => {
         ...shown(derive(answered, feed)),
         "next",
       ]);
+    });
+
+    it("adds a few steps of each update under a reader who holds the chat, and a line for the rest", () => {
+      const steps = (name: string, ...seconds: number[]) =>
+        seconds.map((second) => workEntry(`${name}-${second}`, at(second)));
+      const long = [
+        userEntry("user", at(0)),
+        assistantEntry("one", at(1)),
+        // Started before every step the reader saw, and ended after them.
+        workEntry("one-slow", at(1), { completedAt: at(6) }),
+        ...steps("one", 2, 3),
+        // One they saw, whose command ended much later in the background.
+        workEntry("one-background", at(4), { completedAt: at(30), backgroundedAt: at(4) }),
+        ...steps("one", 5, 7, 8, 9, 10),
+        assistantEntry("two", at(11)),
+        ...steps("two", 12, 13, 14, 15, 16),
+      ];
+      expect(shown(derive(long, { ...working, ...heldAt(5) }))).toEqual([
+        "user",
+        "feed",
+        "one",
+        "newest one-3+one-background+one-5+one-slow+one-7+one-8, behind one-9+one-10",
+        "two",
+        "newest two-12+two-13+two-14, behind two-15+two-16",
+      ]);
+      // Following again, it is back to the newest ones.
+      expect(shown(derive(long, { ...working, ...feed })).at(-1)).toBe(
+        "newest two-14+two-15+two-16",
+      );
     });
 
     it("keeps what may be the answer, and what an agent last said", () => {

@@ -378,7 +378,7 @@ import {
   useAllowedGitLabHosts,
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
-import { feedTailEntries, isFeedList, isRecordedCall } from "./feed";
+import { feedTailSteps, isFeedList, isRecordedCall } from "./feed";
 import {
   FeedBars,
   type FeedBarGroup,
@@ -1602,7 +1602,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // Updates shorten as a step or your message lands, while the reader follows
   // the end and has nothing in the chat under their hands.
   const newestEvent = useMemo(() => newestFeedEvent(timelineEntries), [timelineEntries]);
-  const readerHoldsChat = useReaderHoldsChat(timelineContainerRef, newestEvent?.id ?? null);
+  const readerHoldsChat = useReaderHoldsChat(
+    timelineContainerRef,
+    newestEvent?.id ?? null,
+    autoStickToBottom,
+  );
   if (!detailPending) {
     const nextHeld = nextHeldFeed(heldFeed, {
       following: autoStickToBottom && !listHeld && !readerHoldsChat,
@@ -6751,26 +6755,55 @@ function FeedUpdateTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "fee
   );
 }
 
-/** The newest steps of the update an agent is on, under what they showed. */
+/** Steps of the update an agent is on, under what they showed. */
 function FeedTail({ row }: { row: Extract<TimelineRow, { kind: "work" }> }) {
-  const images = useMemo(() => feedImages(row.groupedEntries), [row.groupedEntries]);
-  const entries = useMemo(
-    () => (row.feedTail ? feedTailEntries(row.groupedEntries, row.feedTail) : []),
+  const { onToggleFeed } = use(TimelineRowCtx);
+  const { listed, behind, pictured } = useMemo(
+    () => (row.feedTail ? feedTailSteps(row.groupedEntries, row.feedTail) : NO_FEED_TAIL_STEPS),
     [row.feedTail, row.groupedEntries],
   );
-  if (entries.length === 0) return null;
+  const images = useMemo(() => feedImages(pictured), [pictured]);
+  if (listed.length === 0) return null;
+  const open = row.feedTail?.open === true;
   return (
     <div className="min-w-0 px-1 pt-0.5" data-work-group="true" data-feed-tail="true">
       <FeedPictures images={images} />
-      <FeedSteps entries={entries} />
+      <FeedSteps
+        entries={listed}
+        behind={behind}
+        pictured={pictured}
+        behindOpen={open}
+        onToggleBehind={() => onToggleFeed(row.id, !open)}
+      />
     </div>
   );
 }
 
+const NO_FEED_TAIL_STEPS: ReturnType<typeof feedTailSteps> = {
+  listed: [],
+  behind: [],
+  pictured: [],
+};
+const NO_ENTRIES: ReadonlyArray<TimelineWorkEntry> = [];
+
 /** Every step on a line of its own, which opens into the exact call. An edit
  *  whose agent counted no lines takes them from the turn's diff, unless the
- *  same file is edited again here: each line would then claim them all. */
-function FeedSteps({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
+ *  same file is edited again here: each line would then claim them all. The
+ *  ones `behind` come after them, on one line that opens. With `pictured`, a
+ *  step that is not among those shows its pictures under its line. */
+function FeedSteps({
+  entries,
+  behind = NO_ENTRIES,
+  pictured,
+  behindOpen = false,
+  onToggleBehind,
+}: {
+  entries: ReadonlyArray<TimelineWorkEntry>;
+  behind?: ReadonlyArray<TimelineWorkEntry>;
+  pictured?: ReadonlyArray<TimelineWorkEntry>;
+  behindOpen?: boolean;
+  onToggleBehind?: () => void;
+}) {
   const {
     activeThreadEnvironmentId,
     activeThreadId,
@@ -6778,21 +6811,26 @@ function FeedSteps({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
     roomAgentNames,
     turnDiffSummaryByTurnId,
   } = use(TimelineRowCtx);
-  const steps = useMemo(() => {
-    const listed = entries
-      .filter(
-        (entry) => !isCheckpointFileList(entry) && !isRecordedCall(entry) && !isRestartStop(entry),
-      )
-      .map((entry) => withInferredFileChangePaths(entry, turnDiffSummaryByTurnId));
+  const { steps, stepsBehind, imagesByStep } = useMemo(() => {
+    const imagesByStep = new Map<string, ReadonlyArray<TimelineImagePreviewItem>>();
+    const drawn = (from: ReadonlyArray<TimelineWorkEntry>) =>
+      from
+        .filter(
+          (entry) =>
+            !isCheckpointFileList(entry) && !isRecordedCall(entry) && !isRestartStop(entry),
+        )
+        .map((entry) => withInferredFileChangePaths(entry, turnDiffSummaryByTurnId));
+    const listed = drawn(entries);
+    const held = drawn(behind);
     const editsByPath = new Map<string, number>();
-    for (const entry of listed) {
+    for (const entry of [...listed, ...held]) {
       if (!isFileChangeWorkEntry(entry)) continue;
       for (const path of dedupeChangedFilePaths(entry.changedFiles)) {
         const key = normalizeDiffMatchPath(path);
         editsByPath.set(key, (editsByPath.get(key) ?? 0) + 1);
       }
     }
-    return listed.flatMap((entry) => {
+    const toSteps = (entry: TimelineWorkEntry) => {
       const editedOnce = (entry.changedFiles ?? []).every(
         (path) => editsByPath.get(normalizeDiffMatchPath(path)) === 1,
       );
@@ -6806,17 +6844,42 @@ function FeedSteps({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
           ? { diff: summarizeWorkEntryDiffStat(entry, turnDiffSummaryByTurnId) }
           : {}),
       });
-      return step ? [step] : [];
-    });
+      if (step === null) return [];
+      if (pictured && entry.images?.length && !pictured.some(({ id }) => id === entry.id)) {
+        imagesByStep.set(step.id, feedImages([entry]));
+      }
+      return [step];
+    };
+    return { steps: listed.flatMap(toSteps), stepsBehind: held.flatMap(toSteps), imagesByStep };
   }, [
     activeThreadEnvironmentId,
     activeThreadId,
+    behind,
     entries,
+    pictured,
     roomAgentNames,
     turnDiffSummaryByTurnId,
     workspaceRoot,
   ]);
-  return <ActivityGroup steps={steps} listed />;
+  const renderExtras = useCallback(
+    (step: ActivityStep) => {
+      const images = imagesByStep.get(step.id);
+      return images ? <FeedPictures images={images} /> : null;
+    },
+    [imagesByStep],
+  );
+  return (
+    <ActivityGroup
+      steps={steps}
+      listed
+      renderExtras={renderExtras}
+      behind={
+        onToggleBehind === undefined
+          ? undefined
+          : { steps: stepsBehind, open: behindOpen, onToggle: onToggleBehind }
+      }
+    />
+  );
 }
 
 function FeedPictures({ images }: { images: ReadonlyArray<TimelineImagePreviewItem> }) {

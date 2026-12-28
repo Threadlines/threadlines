@@ -68,7 +68,7 @@ import {
 import { checkKindsOfKey } from "./shellCommands";
 import { NO_LIVE_AGENT_TRACKER_KEYS, type LiveAgentTrackerKeys } from "./agentsPanel.logic";
 import {
-  feedTailEntries,
+  feedTailSteps,
   placeFeeds,
   type FeedGroup,
   type FeedRowData,
@@ -1352,7 +1352,7 @@ function drawsNothing(row: MessagesTimelineRow, isWorking: boolean): boolean {
   return (
     !showsTracker &&
     (row.feedTail
-      ? feedTailEntries(row.groupedEntries, row.feedTail).length === 0
+      ? feedTailSteps(row.groupedEntries, row.feedTail).listed.length === 0
       : row.groupedEntries.every(
           (entry) => entry.executionState === "running" || isSilentWorkLogEntry(entry),
         ))
@@ -3021,7 +3021,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.folded === bw.folded &&
         a.kept === bw.kept &&
         (a.feedTail === undefined) === (bw.feedTail === undefined) &&
-        a.feedTail?.from === bw.feedTail?.from &&
+        a.feedTail?.heldAt === bw.feedTail?.heldAt &&
+        a.feedTail?.open === bw.feedTail?.open &&
         sameIds(a.trackerTurnIds, bw.trackerTurnIds) &&
         sameIds(a.trackerAgentSpawnIds, bw.trackerAgentSpawnIds) &&
         sameWorkLogEntries(a.groupedEntries, bw.groupedEntries) &&
@@ -3419,9 +3420,17 @@ function estimateRowContentHeight(
     }
     case "work": {
       if (row.feedTail) {
-        const lines = feedTailEntries(row.groupedEntries, row.feedTail).length;
-        const pictures = row.groupedEntries.some((entry) => (entry.images?.length ?? 0) > 0);
-        return lines === 0 ? 0 : 10 + STEP_LINE_PX * lines + (pictures ? 59 : 0);
+        const { listed, behind, pictured } = feedTailSteps(row.groupedEntries, row.feedTail);
+        if (listed.length === 0) return 0;
+        const drawn = row.feedTail.open ? [...listed, ...behind] : listed;
+        const hasPictures = (entry: WorkLogEntry) => (entry.images?.length ?? 0) > 0;
+        const strips = drawn.filter((entry) => hasPictures(entry) && !pictured.includes(entry));
+        return (
+          10 +
+          STEP_LINE_PX * (drawn.length + (behind.length > 0 ? 1 : 0)) +
+          (pictured.some(hasPictures) ? 59 : 0) +
+          63 * strips.length
+        );
       }
       // A running step shows on the working row, not here. A folded stretch
       // is one line. The one the agent is on shows its newest steps, each on a

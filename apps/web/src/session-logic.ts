@@ -160,6 +160,9 @@ export interface WorkLogEntry {
   /** Provider-stamped lifecycle completion time. Combined with `createdAt`
    *  after started/completed rows collapse to produce an accurate duration. */
   completedAt?: string;
+  /** When its call came back, for a command that went on in the background:
+   *  `completedAt` is then when the command really ended. */
+  backgroundedAt?: string;
   label: string;
   detail?: string;
   command?: string;
@@ -3739,6 +3742,7 @@ function settledByTask(
   const { unfinished: _unfinished, ...ended } = command;
   return {
     ...ended,
+    backgroundedAt: command.completedAt ?? command.createdAt,
     completedAt: task.createdAt > command.createdAt ? task.createdAt : command.createdAt,
     ...(task.taskStatus === "failed" ? { executionState: "failed" as const } : {}),
     ...(task.taskStatus === "stopped" ? { unfinished: "stopped" as const } : {}),
