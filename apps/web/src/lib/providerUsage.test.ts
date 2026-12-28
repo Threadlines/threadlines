@@ -1343,6 +1343,19 @@ describe("a model's own usage limit", () => {
       expect(row(model, plan)?.text).toBe(text);
     });
 
+    it.each([undefined, { limit: "$50", used: "$50", remainingPercent: 0 }])(
+      "says nothing while replies are paid by extra usage with the balance %j",
+      (extraUsage) => {
+        const plan = {
+          secondary: window(40, 30),
+          scoped: fable(100, 30),
+          extraUsageAllowedAt: new Date(NOW).toISOString(),
+          ...(extraUsage ? { extraUsage } : {}),
+        };
+        expect(row(FABLE, plan)).toBeNull();
+      },
+    );
+
     it("says that fx's budget is spent beside its spending of the month", () => {
       const plan = {
         rateLimitReachedType: "budget",
@@ -1367,6 +1380,14 @@ describe("a model's own usage limit", () => {
       const auth = { email: "a@example.invalid", usageEmail: "b@example.invalid" };
       const plan = { secondary: window(100, 30), scoped: fable(100, 88) };
       expect(row(model, plan, { auth })).toBeNull();
+    });
+
+    it("still calls a refused account out once another feature's limit has reset", () => {
+      const others = [{ limitId: "feature", primary: session(10, -1) }];
+      const said = { source: "codex-rate-limits" as const, ordinaryUsageAllowed: false };
+      expect(row(OPUS, { secondary: window(40, 30) }, { others, said })?.text).toBe(
+        "Limit reached",
+      );
     });
 
     it("leaves the models alone when only a separate pool is spent", () => {

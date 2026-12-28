@@ -453,11 +453,14 @@ function isNewerReading(candidate: string | undefined, than: string | undefined)
   return Number.isFinite(candidateMs) && Number.isFinite(thanMs) && candidateMs > thanMs;
 }
 
-/** One model can have distinct session and weekly limits with the same label. */
+/**
+ * One model can have distinct session and weekly limits with the same label. The label itself can
+ * change between checks, from "Fable" to "Claude Fable".
+ */
 function sameClaudeScope(a: ServerProviderScopedUsageWindow, b: ServerProviderScopedUsageWindow) {
   return (
     a.windowDurationMins === b.windowDurationMins &&
-    a.scopeLabel.toLowerCase() === b.scopeLabel.toLowerCase()
+    claudeModelLabel(a.scopeLabel) === claudeModelLabel(b.scopeLabel)
   );
 }
 
@@ -573,15 +576,29 @@ export function preferNewerClaudeUsageReadings(
     const extraMerged = mergeClaudeExtraUsage(limit.extraUsage, earlier.extraUsage);
     if (extraMerged.changed) changed = true;
     const extraUsage = extraMerged.value;
-    const scoped = limit.scoped?.map(
+    const listed = limit.scoped?.map(
       (window) =>
         pick(
           window,
           earlier.scoped?.find((candidate) => sameClaudeScope(candidate, window)),
         ) ?? window,
     );
+    // A model refused since this check was asked can still be missing from it.
+    const refusedSince = (earlier.scoped ?? []).filter(
+      (window) =>
+        window.usedPercent >= 100 &&
+        isNewerReading(window.checkedAt, fresh.checkedAt) &&
+        !listed?.some((candidate) => sameClaudeScope(candidate, window)),
+    );
+    if (refusedSince.length > 0) changed = true;
+    const scoped = refusedSince.length > 0 ? [...(listed ?? []), ...refusedSince] : listed;
+    const allowedAt = isNewerReading(earlier.extraUsageAllowedAt, fresh.checkedAt)
+      ? earlier.extraUsageAllowedAt
+      : undefined;
+    if (allowedAt !== undefined) changed = true;
     return {
       ...limit,
+      ...(allowedAt !== undefined ? { extraUsageAllowedAt: allowedAt } : {}),
       ...(primary ? { primary } : {}),
       ...(secondary ? { secondary } : {}),
       ...(extraUsage ? { extraUsage } : {}),
@@ -668,6 +685,11 @@ export function isClaudeOverageCovering(info: ClaudeRateLimitEventInfo): boolean
  */
 function refusesClaudeRequest(info: ClaudeRateLimitEventInfo): boolean {
   return info.status === "rejected" && !isClaudeOverageCovering(info);
+}
+
+/** Whether it refused one in the period under way. Claude Code can repeat an earlier refusal. */
+function refusesClaudeRequestNow(info: ClaudeRateLimitEventInfo, checkedAt: string): boolean {
+  return refusesClaudeRequest(info) && !hasUsageWindowReset(info, Date.parse(checkedAt));
 }
 
 type ClaudeUsageLimit = ServerProviderAccountUsage["limits"][number];
@@ -794,7 +816,37 @@ export function applyClaudeRateLimitInfoToAccountUsage(
     next = applyClaudeRateLimitWindow(next, rateLimitType, window, checkedAt, info) ?? next;
   }
   next = applyClaudeRateLimitOverage(next, info, checkedAt) ?? next;
+  next = applyClaudeExtraUsageAllowed(next, info, checkedAt) ?? next;
   return next === current ? undefined : next;
+}
+
+/**
+ * Keep whether extra usage pays for requests, as the last reply or refusal said. The balance
+ * comes from the endpoint, so it can be missing or still show the spent one of last month.
+ */
+function applyClaudeExtraUsageAllowed(
+  current: ServerProviderAccountUsage | undefined,
+  info: ClaudeRateLimitEventInfo,
+  checkedAt: string,
+): ServerProviderAccountUsage | undefined {
+  if (!current || info.limitScope === "group_pool") return undefined;
+  const limitIndex = claudeUsageLimitIndex(current);
+  const existing = current.limits[limitIndex];
+  if (!existing) return undefined;
+
+  const { extraUsageAllowedAt: allowedAt, ...limit } = existing;
+  const withLimit = (next: ClaudeUsageLimit) => ({
+    ...current,
+    checkedAt,
+    limits: current.limits.map((entry, index) => (index === limitIndex ? next : entry)),
+  });
+  if (info.overageStatus === "rejected" || refusesClaudeRequestNow(info, checkedAt)) {
+    return allowedAt === undefined ? undefined : withLimit(limit);
+  }
+  if (!isClaudeOverageCovering(info) || !isReadingDueForConfirmation(allowedAt, checkedAt)) {
+    return undefined;
+  }
+  return withLimit({ ...limit, extraUsageAllowedAt: checkedAt });
 }
 
 /**
@@ -813,8 +865,9 @@ function applyClaudeRateLimitOverage(
 
   const resetsAt = normalizeClaudeUsageResetsAt(info.overageResetsAt);
   const status = info.overageStatus;
-  const isRejected = status === "rejected";
-  const isAllowed = status === "allowed" || status === "allowed_warning";
+  // A refused request is one extra usage didn't pay for, whatever balance it still shows.
+  const isRejected = status === "rejected" || refusesClaudeRequestNow(info, checkedAt);
+  const isAllowed = isClaudeOverageCovering(info);
   if (!isRejected && !isAllowed && resetsAt === undefined) return undefined;
 
   const limitIndex = claudeUsageLimitIndex(current);
@@ -832,7 +885,7 @@ function applyClaudeRateLimitOverage(
   if (
     existing.resetsAt === nextExtraUsage.resetsAt &&
     Boolean(existing.reached) === Boolean(nextExtraUsage.reached) &&
-    !(isRejected && refusesClaudeRequest(info)) &&
+    !(status === "rejected" && refusesClaudeRequest(info)) &&
     !isReadingDueForConfirmation(existing.checkedAt, checkedAt)
   ) {
     return undefined;
@@ -877,10 +930,16 @@ function staysSpentAfterReply(
   next: ClaudeWindowReading,
 ): boolean {
   if (!spent) return false;
-  const sinceMs = Date.parse(next.checkedAt ?? "") - Date.parse(spent.checkedAt ?? "");
+  const nextMs = Date.parse(next.checkedAt ?? "");
+  // A reply that names no reset is of the period under way.
+  const reply =
+    next.resetsAt === undefined && !hasUsageWindowReset(spent, nextMs)
+      ? { ...next, resetsAt: spent.resetsAt }
+      : next;
+  const sinceMs = nextMs - Date.parse(spent.checkedAt ?? "");
   return (
-    staysSpentAtNearlyFull(spent, next) ||
-    (sinceMs < CLAUDE_LATE_REPLY_MS && isRoomInSpentClaudePeriod(spent, next))
+    staysSpentAtNearlyFull(spent, reply) ||
+    (sinceMs < CLAUDE_LATE_REPLY_MS && isRoomInSpentClaudePeriod(spent, reply))
   );
 }
 
@@ -892,9 +951,8 @@ const claudeModelLabel = (label: string) =>
 
 /**
  * The one weekly row a model limit's event belongs to. Some event types name a
- * family, and a refusal can name the model. The rest name neither, so only a
- * reading with a single model week can take them, and not a family that has an
- * event type of its own.
+ * family, and a refusal can name the model. The rest name neither, so they go
+ * to the only model week that isn't a family with an event type of its own.
  */
 function findClaudeModelWeek(
   scoped: ReadonlyArray<ServerProviderScopedUsageWindow>,
@@ -904,19 +962,37 @@ function findClaudeModelWeek(
   // A session can share the same family label and must keep its own reading.
   const weeks = scoped.filter((row) => row.windowDurationMins === SEVEN_DAY_WINDOW_MINS);
   const isModelWeek = rateLimitType === CLAUDE_MODEL_WEEK_EVENT_TYPE;
-  const model =
-    CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType] ??
-    (isModelWeek ? limitModel : undefined);
-  const [week, ...others] =
-    model === undefined
-      ? weeks
-      : weeks.filter((row) => claudeModelLabel(row.scopeLabel) === claudeModelLabel(model));
-  if (!week || others.length > 0) return undefined;
-  if (model !== undefined) return week;
-  const hasOwnEvent = Object.values(CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS).includes(
-    claudeModelLabel(week.scopeLabel),
+  const family = CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType];
+  if (family === undefined && !isModelWeek) return undefined;
+  const model = family ?? limitModel;
+  const ownEvents = Object.values(CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS);
+  const [week, ...others] = weeks.filter((row) => {
+    const label = claudeModelLabel(row.scopeLabel);
+    return model === undefined ? !ownEvents.includes(label) : label === claudeModelLabel(model);
+  });
+  return others.length > 0 ? undefined : week;
+}
+
+/** The week of a model that refused a request before the reading listed it, when the event names it. */
+function unlistedClaudeModelWeek(
+  scoped: ReadonlyArray<ServerProviderScopedUsageWindow>,
+  rateLimitType: string,
+  limitModel: string | undefined,
+): Pick<ServerProviderScopedUsageWindow, "scopeLabel" | "windowDurationMins"> | undefined {
+  const family = CLAUDE_RATE_LIMIT_EVENT_SCOPED_KEYWORDS[rateLimitType];
+  const scopeLabel = family
+    ? family.charAt(0).toUpperCase() + family.slice(1)
+    : rateLimitType === CLAUDE_MODEL_WEEK_EVENT_TYPE
+      ? limitModel?.trim()
+      : undefined;
+  if (!scopeLabel) return undefined;
+  const week = { scopeLabel, windowDurationMins: SEVEN_DAY_WINDOW_MINS };
+  const isListed = scoped.some(
+    (row) =>
+      row.windowDurationMins === week.windowDurationMins &&
+      claudeModelLabel(row.scopeLabel) === claudeModelLabel(scopeLabel),
   );
-  return isModelWeek && !hasOwnEvent ? week : undefined;
+  return isListed ? undefined : week;
 }
 
 /** Whether the reading shows the window that refused a request as spent. */
@@ -1014,17 +1090,41 @@ function applyClaudeRateLimitWindow(
     };
   }
 
-  if (!current) return undefined;
-
-  const limitIndex = claudeUsageLimitIndex(current);
-  const existingLimit = current.limits[limitIndex];
-  const scoped = existingLimit?.scoped;
-  if (!existingLimit || !scoped) return undefined;
+  const limitIndex = current ? claudeUsageLimitIndex(current) : -1;
+  const existingLimit = current?.limits[limitIndex];
+  const scoped = existingLimit?.scoped ?? [];
 
   // The named model's limit is the one that refused, not each window listed beside it.
   const limitModel = rateLimitType === info.rateLimitType ? info.limitModel : undefined;
   const existingScoped = findClaudeModelWeek(scoped, rateLimitType, limitModel);
-  if (!existingScoped) return undefined;
+  if (!current || !existingLimit || !existingScoped) {
+    // Recorded also when extra usage paid, or automatic switching would take the account for one
+    // with room. Without a reset nothing would end it, so that one waits for the next check.
+    const week =
+      rateLimitType === info.rateLimitType &&
+      window.status === "rejected" &&
+      resetsAt !== undefined &&
+      !hasUsageWindowReset({ resetsAt }, Date.parse(checkedAt))
+        ? unlistedClaudeModelWeek(scoped, rateLimitType, limitModel)
+        : undefined;
+    if (!week) return undefined;
+    const refused = { ...week, usedPercent, remainingPercent, resetsAt, checkedAt };
+    if (!current || !existingLimit) {
+      return {
+        ...(current ?? { source: "claude-oauth-usage", primaryLimitId: "claude" }),
+        checkedAt,
+        pendingPlanRead: true,
+        limits: [...(current?.limits ?? []), { limitId: "claude", scoped: [refused] }],
+      };
+    }
+    return {
+      ...current,
+      checkedAt,
+      limits: current.limits.map((limit, index) =>
+        index === limitIndex ? { ...limit, scoped: [...scoped, refused] } : limit,
+      ),
+    };
+  }
 
   const nextScoped: ServerProviderScopedUsageWindow = {
     ...existingScoped,

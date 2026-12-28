@@ -292,6 +292,11 @@ export const ServerProviderUsageLimit = Schema.Struct({
    */
   extraUsage: Schema.optional(ServerProviderSpendControlLimit),
   /**
+   * When a reply last said extra usage pays past the plan's limits (Claude). It counts even when
+   * `extraUsage` is missing or shows an older, spent balance. Cleared once a request is refused.
+   */
+  extraUsageAllowedAt: Schema.optional(IsoDateTime),
+  /**
    * Backend-reported spend-control exhaustion on the limit itself (Codex
    * `spendControlReached`), carried even when no `individualLimit` snapshot is
    * present.

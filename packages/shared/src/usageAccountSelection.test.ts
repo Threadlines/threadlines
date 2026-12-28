@@ -19,6 +19,7 @@ import {
   sameProviderAccount,
   selectUsageAccount,
   usageExhausted,
+  usageStillSpent,
   wasOutWhenLastRead,
   weeklyPlanSummary,
 } from "./usageAccountSelection.ts";
@@ -129,6 +130,33 @@ const SELECTION: ModelSelection = { instanceId: id("a"), model: DEFAULT_MODEL.sl
 const FABLE_52 = { ...DEFAULT_MODEL, slug: "claude-fable-5-2", name: "Claude Fable 5.2" };
 const FABLE_WEEK = { ...window(0, undefined), scopeLabel: "Fable" };
 
+describe("usageStillSpent", () => {
+  const plan = (resetHours: number) => ({ secondary: window(40, resetHours) });
+  const feature = { limitId: "feature", primary: window(10, -1, 300) };
+  // Codex can leave out the plan's own name while it names the features.
+  it.each([
+    ["an unnamed plan beside a feature that reset", undefined, plan(48), feature, true],
+    ["an unnamed plan that reset", undefined, plan(-1), feature, false],
+    [
+      "a plan beside a feature that refused too and reset",
+      "codex",
+      { limitId: "codex", ...plan(48) },
+      { ...feature, rateLimitReachedType: "session" },
+      true,
+    ],
+  ])("follows the account's refusal on %s", (_, primaryLimitId, planLimit, other, spent) => {
+    const accountUsage: ServerProviderAccountUsage = {
+      source: "codex-rate-limits",
+      checkedAt: NOW,
+      ordinaryUsageAllowed: false,
+      ...(primaryLimitId ? { primaryLimitId } : {}),
+      limits: [planLimit, other],
+    };
+    const provider = makeProvider("a", { driver: "codex", accountUsage });
+    expect(usageStillSpent(provider, DEFAULT_MODEL, NOW_MS)).toBe(spent);
+  });
+});
+
 describe("wasOutWhenLastRead", () => {
   const OPUS = { ...DEFAULT_MODEL, slug: "claude-opus-5-5", name: "Claude Opus 5.5" };
   const models = [FABLE_52, OPUS];
@@ -138,6 +166,18 @@ describe("wasOutWhenLastRead", () => {
     checkedAt: NOW,
     limits: [{ limitId: "claude", secondary: window(40, 48), rateLimitReachedType: "weekly" }],
   };
+  const withExtraUsage = (remainingPercent: number): ServerProviderAccountUsage => ({
+    source: "claude-oauth-usage",
+    checkedAt: NOW,
+    limits: [
+      {
+        limitId: "claude",
+        secondary: window(40, 48),
+        scoped: fableSpent.scoped,
+        extraUsage: { limit: "$50", used: "$1", remainingPercent },
+      },
+    ],
+  });
 
   it.each([
     ["the model's own week is spent", FABLE_52, fableSpent, true],
@@ -147,6 +187,8 @@ describe("wasOutWhenLastRead", () => {
     ["the session is spent", OPUS, { session: window(100, 1, 300), models }, true],
     ["it was refused with room on every window", OPUS, { accountUsage: refused, models }, false],
     ["there is no reading", FABLE_52, { accountUsage: undefined, models }, false],
+    ["extra usage has room", FABLE_52, { accountUsage: withExtraUsage(98), models }, false],
+    ["extra usage is spent too", FABLE_52, { accountUsage: withExtraUsage(0), models }, true],
   ])("%s", (_, model, options, out) => {
     expect(wasOutWhenLastRead(makeProvider("a", options), model.slug)).toBe(out);
   });

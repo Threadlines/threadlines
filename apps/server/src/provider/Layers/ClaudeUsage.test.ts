@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import { isExtraUsageOpen } from "@threadlines/shared/usageAccountSelection";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -1026,6 +1027,12 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
         expected: ["Fable 100%", "Opus 40%"],
       },
       {
+        name: "reads an unnamed limit beside a family with an event of its own",
+        rows: [weekRow("Fable", 80), weekRow("Opus", 100)],
+        info: { usageScopes: { claimed: scope(1, true), others: {} } },
+        expected: ["Fable 100%", "Opus 100%"],
+      },
+      {
         name: "doesn't round a limit with room up to spent",
         rows: [weekRow("Fable", 83)],
         info: { usageScopes: { claimed: scope(0.996, false), others: {} } },
@@ -1157,23 +1164,120 @@ describe("applyClaudeRateLimitInfoToAccountUsage", () => {
         refusals: ["20:47:07", "20:50:07"],
         at: "20:50:09",
       },
-    ])("ignores $name", ({ refusals, at }) => {
+      {
+        name: "a reply from just before a refusal that names no reset",
+        refusals: ["20:47:07"],
+        at: "20:47:09",
+        reply: { rateLimitType: "seven_day_overage_included", utilization: 0.98 },
+      },
+    ])("ignores $name", ({ refusals, at, reply = lateReply }) => {
       expect(
         applyClaudeRateLimitInfoToAccountUsage(
           refusedOn(...refusals),
-          lateReply,
+          reply,
           `2026-12-27T${at}.000Z`,
         ),
       ).toBeUndefined();
     });
 
-    it("keeps a repeated refusal over a check asked just before it", () => {
-      const check = normalizeClaudeAccountUsage(
-        { limits: [weekRow("Fable", 98)] },
-        "2026-12-27T20:50:05.000Z",
+    it.each(["Fable", "Claude Fable"])(
+      "keeps a repeated refusal over a check asked just before it that says %s",
+      (label) => {
+        const check = normalizeClaudeAccountUsage(
+          { limits: [weekRow(label, 98)] },
+          "2026-12-27T20:50:05.000Z",
+        );
+        const published = preferNewerClaudeUsageReadings(refusedOn("20:47:07", "20:50:07"), check);
+        expect(usedPercents(published)).toEqual(["Fable 100%"]);
+      },
+    );
+
+    it.each([
+      { model: "Fable", info: refusedFable },
+      { model: "Opus", info: { status: "rejected", rateLimitType: "seven_day_opus", resetsAt } },
+      // Automatic switching must not move a chat here to spend extra usage.
+      { model: "Fable", by: "extra usage", info: { ...refusedFable, overageInUse: true } },
+      // An account whose first check hasn't answered, with and without its local token counts.
+      { model: "Fable", by: "no reading", usage: undefined, info: refusedFable },
+      {
+        model: "Fable",
+        by: "token counts",
+        usage: { source: "claude-oauth-usage" as const, checkedAt: readAt, limits: [] },
+        info: refusedFable,
+      },
+    ])("records $model as spent when the reading doesn't list it: $by", (refusal) => {
+      const { model, info } = refusal;
+      const usage = "usage" in refusal ? refusal.usage : usageWith();
+      const refused = applyClaudeRateLimitInfoToAccountUsage(usage, info, refusedAt);
+      expect(usedPercents(refused)).toEqual([`${model} 100%`]);
+
+      const afterCheck = (at: string) =>
+        usedPercents(
+          preferNewerClaudeUsageReadings(
+            refused,
+            normalizeClaudeAccountUsage({ seven_day: { utilization: 56 }, limits: [] }, at),
+          ),
+        );
+      expect(afterCheck("2026-12-27T20:47:05.000Z")).toEqual([`${model} 100%`]);
+      expect(afterCheck("2026-12-27T20:55:00.000Z")).toBeUndefined();
+    });
+
+    it("doesn't list a refused model whose reset is unknown", () => {
+      const info = { status: "rejected", rateLimitType: "seven_day_opus" };
+      expect(applyClaudeRateLimitInfoToAccountUsage(usageWith(), info, refusedAt)).toBeUndefined();
+    });
+
+    it("knows extra usage pays for a refused model until a request is refused", () => {
+      const allowedAt = (usage: ReturnType<typeof usageWith> | undefined) =>
+        usage?.limits[0]?.extraUsageAllowedAt;
+      const paid = applyClaudeRateLimitInfoToAccountUsage(
+        usageWith(weekRow("Fable", 83)),
+        { ...refusedFable, overageStatus: "allowed", overageInUse: true },
+        refusedAt,
       );
-      const published = preferNewerClaudeUsageReadings(refusedOn("20:47:07", "20:50:07"), check);
-      expect(usedPercents(published)).toEqual(["Fable 100%"]);
+      expect(allowedAt(paid)).toBe(refusedAt);
+
+      // The endpoint has the last word on a balance it read later.
+      const check = (at: string) =>
+        normalizeClaudeAccountUsage({ limits: [weekRow("Fable", 100)] }, at);
+      expect(
+        allowedAt(preferNewerClaudeUsageReadings(paid, check("2026-12-27T20:47:05.000Z"))),
+      ).toBe(refusedAt);
+      expect(
+        allowedAt(preferNewerClaudeUsageReadings(paid, check("2026-12-27T20:55:00.000Z"))),
+      ).toBeUndefined();
+
+      const refused = applyClaudeRateLimitInfoToAccountUsage(
+        paid,
+        { ...refusedFable, overageStatus: "rejected" },
+        "2026-12-27T20:48:00.000Z",
+      );
+      expect(refused).toBeDefined();
+      expect(allowedAt(refused)).toBeUndefined();
+    });
+
+    it("closes extra usage with a balance once a request is refused, until it pays again", () => {
+      const paid = { ...refusedFable, overageInUse: true };
+      const usage = normalizeClaudeAccountUsage(
+        {
+          limits: [weekRow("Fable", 100)],
+          extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 500 },
+        },
+        readAt,
+      );
+      const at = (minute: number) => `2026-12-27T20:${minute}:00.000Z`;
+      const refused = applyClaudeRateLimitInfoToAccountUsage(
+        applyClaudeRateLimitInfoToAccountUsage(usage, paid, at(47)),
+        refusedFable,
+        at(48),
+      );
+      expect(isExtraUsageOpen(refused)).toBe(false);
+      const paying = applyClaudeRateLimitInfoToAccountUsage(refused, paid, at(49));
+      expect(isExtraUsageOpen(paying)).toBe(true);
+      expect(paying?.limits[0]?.extraUsage?.reached).toBeUndefined();
+      // Claude can repeat the refusal of the week before beside the new week's figure.
+      const repeated = applyClaudeRateLimitInfoToAccountUsage(usage, heldRefusal, at(50));
+      expect(isExtraUsageOpen(repeated)).toBe(true);
     });
 
     it("doesn't date the new week again when a refusal of the week before is repeated", () => {
@@ -1556,7 +1660,7 @@ describe("claudeUsageCheckFromGetUsage", () => {
     const updated = applyClaudeRateLimitInfoToAccountUsage(
       merged,
       { rateLimitType: "seven_day_opus", utilization: 0.8 },
-      "2026-11-06T04:15:02.000Z",
+      "2026-11-06T04:20:02.000Z",
     );
     expect(preferNewerClaudeUsageReadings(updated, merged)?.limits[0]?.scoped).toEqual([
       expect.objectContaining({ scopeLabel: "Opus", usedPercent: 80 }),

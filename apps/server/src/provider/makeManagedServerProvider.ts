@@ -46,6 +46,7 @@ function stripCheckedAt(snapshot: ServerProvider): ServerProvider {
             ? { individualLimit: { ...limit.individualLimit, checkedAt: "" } }
             : {}),
           ...(limit.extraUsage ? { extraUsage: { ...limit.extraUsage, checkedAt: "" } } : {}),
+          ...(limit.extraUsageAllowedAt ? { extraUsageAllowedAt: "" } : {}),
           spendControlCheckedAt: undefined,
         })),
         ...(snapshot.accountUsage.tokenUsage
@@ -84,6 +85,7 @@ function hasNewerUsageReading(
       newer(limit.spendControlCheckedAt, prior?.spendControlCheckedAt) ||
       newer(limit.individualLimit?.checkedAt, prior?.individualLimit?.checkedAt) ||
       newer(limit.extraUsage?.checkedAt, prior?.extraUsage?.checkedAt) ||
+      newer(limit.extraUsageAllowedAt, prior?.extraUsageAllowedAt) ||
       limit.scoped?.some((window, j) => newer(window.checkedAt, prior?.scoped?.[j]?.checkedAt))
     );
   });
