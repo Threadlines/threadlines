@@ -279,6 +279,7 @@ const makeTools = (options: {
           if (threadId === caller.id && options.callerAfterRead) caller = options.callerAfterRead;
           return result;
         }),
+      readThreadState: (threadId) => Effect.sync(() => read(threadId)),
       readThreadShell: (threadId) =>
         Effect.sync(() => {
           const thread = read(threadId);
@@ -1406,6 +1407,94 @@ describe("thread tools across linked computers", () => {
         "not_allowed",
       );
       expect(older.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect("steers a busy child there, and says what that computer made of it", () =>
+    Effect.gen(function* () {
+      const correction = { threadId: CHILD, message: "Stop, wrong approach." };
+      /** The agent asking, and what the linked computer says of the request it made. */
+      const asking = Effect.gen(function* () {
+        const dispatched: OrchestrationCommand[] = [];
+        const tools = yield* makeTools({
+          caller: {
+            ...withRemoteChildren(remoteChild(CHILD, "working")),
+            runtimeMode: "full-access",
+          },
+          links: fakeLinks(),
+          engine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                if (command.type === "thread.child.send") {
+                  requestIs("queued", "sending", command);
+                }
+                return { sequence: dispatched.length };
+              }),
+          },
+        });
+        const requestIs = (
+          status: OrchestrationChildRequest["status"],
+          remoteStatus: "sending" | "accepted",
+          send = ofType(dispatched, "thread.child.send")[0]!,
+        ) => {
+          const caller = tools.caller();
+          tools.setCaller({
+            ...caller,
+            childRequests: {
+              ...caller.childRequests,
+              open: [
+                {
+                  requestId: send.requestId,
+                  childThreadId: CHILD,
+                  status,
+                  ...(send.steer === true ? { steer: true } : {}),
+                  remote: { environmentId: MAC_MINI, status: remoteStatus },
+                } as OrchestrationChildRequest,
+              ],
+            },
+          });
+        };
+        /** Sends it to go in, and answers what the agent hears once `meanwhile` happened. */
+        const steer = (meanwhile: () => void) =>
+          Effect.gen(function* () {
+            const sending = yield* tools.handlers
+              .thread_send(mainCaller(), { ...correction, steer: true })
+              .pipe(Effect.forkChild);
+            yield* TestClock.adjust("300 millis");
+            meanwhile();
+            yield* TestClock.adjust("10 seconds");
+            return yield* Fiber.join(sending);
+          });
+        return { tools, dispatched, requestIs, steer };
+      });
+
+      const taken = yield* asking;
+      expect((yield* taken.steer(() => taken.requestIs("running", "accepted"))).outcome).toBe(
+        "steered",
+      );
+      expect(taken.dispatched).toMatchObject([
+        { type: "thread.child.send", text: correction.message, steer: true },
+      ]);
+
+      const busy = yield* asking;
+      const missed = yield* busy.steer(() => busy.requestIs("queued", "accepted"));
+      expect(missed.outcome).toBe("queued");
+      expect(missed.detail).toContain("couldn't take your message into its running turn");
+
+      const unreached = yield* (yield* asking).steer(() => {});
+      expect(unreached.outcome).toBe("queued");
+      expect(unreached.detail).toContain("Mac mini hasn't answered yet");
+
+      // Sent without `steer` first: the same words keep their place there.
+      const waiting = yield* asking;
+      const plain = yield* waiting.tools.handlers.thread_send(mainCaller(), correction);
+      expect(plain.outcome).toBe("queued");
+      expect(waiting.dispatched[0]).not.toHaveProperty("steer");
+      const again = yield* waiting.steer(() => {});
+      expect(again.outcome).toBe("queued");
+      expect(again.detail).toContain("already has this message");
+      expect(waiting.dispatched).toHaveLength(1);
     }),
   );
 

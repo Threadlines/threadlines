@@ -329,10 +329,10 @@ const makeComputer = (options: { readonly dbPath?: string } = {}) =>
 type Computer = Effect.Success<ReturnType<typeof makeComputer>>;
 
 /** A start from an allowed link, set up: its thread exists and its first turn was asked for. */
-const startedChild = (computer: Computer, requestId: string) =>
+const startedChild = (computer: Computer, requestId: string, patch: Partial<PeerStartInput> = {}) =>
   Effect.gen(function* () {
     const service = yield* computer.boot();
-    const started = yield* service.start(link(), startInput(requestId));
+    const started = yield* service.start(link(), { ...startInput(requestId), ...patch });
     assert.equal(started.status, "started");
     yield* eventually(computer.firstTurnCommitted(requestId), "its first turn is committed");
     return { service, threadId: linkThreadId(DEVICE, requestId) };
@@ -444,6 +444,43 @@ const userTurnRunning = (computer: Computer, threadId: ThreadId, turnId = "user-
         lastError: null,
         updatedAt: AT,
       },
+      createdAt: AT,
+    });
+  });
+
+/**
+ * The link sends a message into the turn running there, and that turn takes
+ * it: recorded the way the provider reactor does once the agent has it.
+ */
+const sentIntoTurn = (
+  computer: Computer,
+  service: Effect.Success<ReturnType<Computer["boot"]>>,
+  threadId: ThreadId,
+  requestId: string,
+  options: { readonly turnId?: string; readonly askedBy?: ThreadParticipantId | null } = {},
+) =>
+  Effect.gen(function* () {
+    const turnId = TurnId.make(options.turnId ?? "user-turn");
+    const messageId = linkMessageId(DEVICE, requestId);
+    const sent = yield* service.send(link(), {
+      requestId: ChildRequestId.make(requestId),
+      threadId,
+      text: `Do ${requestId}.`,
+      steer: true,
+      ...(options.askedBy !== undefined ? { askedBy: options.askedBy } : {}),
+    });
+    assert.equal(sent.status, "queued");
+    const queued = (yield* computer.thread(threadId))?.queuedFollowUps?.find(
+      (entry) => entry.messageId === messageId,
+    );
+    assert.isTrue(queued?.steer);
+    assert.equal(queued?.steerTurnId, turnId);
+    yield* computer.engine.dispatch({
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make(`steered-${requestId}`),
+      threadId,
+      messageId,
+      steeredTurnId: turnId,
       createdAt: AT,
     });
   });
@@ -2134,5 +2171,142 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       assert.equal(send.reportText, "Added the two security fixes.");
       assert.notEqual((yield* computer.request("request-1")).status, "answered");
     }),
+  );
+
+  it.effect(
+    "a turn answers every message it took while it ran, once per agent, even if it ends before the ledger hears",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer();
+        yield* computer.addLink(DEVICE, "allowed");
+        // No reactor runs: the ledger hears of the steers only from the turn's end.
+        const { service, threadId } = yield* startedChild(computer, "request-1", {
+          askedBy: null,
+        });
+        yield* userTurnRunning(computer, threadId, "turn-1");
+        const take = (requestId: string, askedBy?: ThreadParticipantId | null) =>
+          sentIntoTurn(computer, service, threadId, requestId, {
+            turnId: "turn-1",
+            ...(askedBy !== undefined ? { askedBy } : {}),
+          });
+        yield* take("same-agent", null);
+        yield* take(
+          "another-agent",
+          ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d"),
+        );
+        yield* take("older-computer");
+        assert.equal((yield* computer.request("same-agent")).status, "queued");
+
+        const child = (yield* computer.thread(threadId))!;
+        yield* service.onTurnEnd({
+          child: {
+            ...child,
+            messages: [
+              ...child.messages,
+              {
+                id: MessageId.make("answer"),
+                role: "assistant",
+                text: "Used the merged PRs only.",
+                turnId: TurnId.make("turn-1"),
+                streaming: false,
+                createdAt: AT,
+                updatedAt: AT,
+              },
+            ],
+          },
+          end: { turnId: TurnId.make("turn-1"), outcome: "completed" },
+          pendingMessageId: (yield* computer.request("request-1")).messageId,
+          createdAt: AT,
+        });
+        const heard = (requestId: string) =>
+          Effect.map(computer.request(requestId), (row) => [row.status, row.reportText]);
+        assert.deepEqual(yield* heard("request-1"), ["answered", "Used the merged PRs only."]);
+        // The agent that asked first already has that reply: nothing is said twice.
+        assert.deepEqual(yield* heard("same-agent"), ["answered", ""]);
+        assert.deepEqual(yield* heard("another-agent"), ["answered", "Used the merged PRs only."]);
+        assert.deepEqual(yield* heard("older-computer"), ["answered", "Used the merged PRs only."]);
+      }),
+  );
+
+  it.effect(
+    "a request in the user's own turn is at work, and giving the thread back leaves it running",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer();
+        yield* computer.addLink(DEVICE, "allowed", "active", WINDOWS);
+        const { service, threadId } = yield* startedChild(computer, "request-1");
+        yield* service.startReactor();
+        yield* computer.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("user-turn"),
+          threadId,
+          message: {
+            messageId: MessageId.make("m-user"),
+            role: "user",
+            text: "Also check the docs.",
+            attachments: [],
+          },
+          runtimeMode: "auto",
+          interactionMode: "default",
+          createdAt: AT,
+        });
+        yield* userTurnRunning(computer, threadId);
+        yield* sentIntoTurn(computer, service, threadId, "send-1");
+        yield* eventually(
+          Effect.map(computer.request("send-1"), (row) => row.status === "running"),
+          "the ledger hears the running turn has it",
+        );
+        const before = stopsFor(yield* computer.events, threadId);
+        yield* service.releaseThread(DEVICE, threadId);
+        assert.equal(stopsFor(yield* computer.events, threadId), before);
+        assert.equal((yield* computer.request("send-1")).status, "cancelled");
+      }),
+  );
+
+  it.effect(
+    "after a restart, a message a running turn took gets that turn's answer or its end",
+    () =>
+      Effect.gen(function* () {
+        const restartedWith = (finished: boolean) =>
+          Effect.gen(function* () {
+            const computer = yield* makeComputer();
+            yield* computer.addLink(DEVICE, "allowed");
+            const { service, threadId } = yield* startedChild(computer, "request-1");
+            yield* userTurnRunning(computer, threadId);
+            // The process dies before its ledger hears the turn took the message.
+            yield* sentIntoTurn(computer, service, threadId, "send-1");
+            if (finished) {
+              yield* computer.engine.dispatch({
+                type: "thread.message.assistant.delta",
+                commandId: CommandId.make("answer-text"),
+                threadId,
+                messageId: MessageId.make("answer"),
+                delta: "Used the merged PRs only.",
+                turnId: TurnId.make("user-turn"),
+                createdAt: AT,
+              });
+              yield* computer.engine.dispatch({
+                type: "thread.turn.complete",
+                commandId: CommandId.make("user-turn-ends"),
+                threadId,
+                turnId: TurnId.make("user-turn"),
+                state: "completed",
+                completedAt: AT,
+                createdAt: AT,
+              });
+            }
+            assert.equal((yield* computer.request("send-1")).status, "queued");
+            yield* (yield* computer.boot()).startReactor();
+            return yield* computer.request("send-1");
+          });
+
+        const answered = yield* restartedWith(true);
+        assert.equal(answered.status, "answered");
+        assert.equal(answered.reportText, "Used the merged PRs only.");
+
+        const cutOff = yield* restartedWith(false);
+        assert.equal(cutOff.status, "failed");
+        assert.include(cutOff.reportText ?? "", "interrupted by a restart on Mac mini");
+      }),
   );
 });

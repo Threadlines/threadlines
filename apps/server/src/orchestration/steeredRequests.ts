@@ -8,11 +8,15 @@
  * - Otherwise (the user started the turn, or the child did by itself) the
  *   request takes the turn as its own, in place of a report the turn owed.
  *
+ * A parent on a linked computer has no requests here to tie: this computer's
+ * ledger (LinkRequests) answers every request whose message a turn took.
+ *
  * Pure. The reactor asks `planSteeredRequest` right before it steers, and the
  * decider asks again when it records the steer, in the step that takes the
  * message out of the queue.
  */
 import type {
+  LeadPassCeiling,
   OrchestrationChildRequest,
   OrchestrationQueuedFollowUp,
   OrchestrationReadModel,
@@ -25,6 +29,7 @@ import {
   effectiveRequestCeiling,
   isAttachedChild,
   isOwedReport,
+  narrowerModeCeiling,
   owedReportKeyOf,
   withinModeCeiling,
 } from "@threadlines/shared/childThreads";
@@ -43,18 +48,26 @@ type SteeredRequestPlan =
       readonly kind: "joins" | "answers";
       readonly request: OrchestrationChildRequest;
     }
+  /** From a thread on a linked computer. */
+  | { readonly kind: "linked" }
   | { readonly refusal: string };
 
 const refuse = (refusal: string) => ({ refusal });
 
-/** What a parent's queued message becomes in `turnId`, or why it has to wait for its own turn. */
-export function planSteeredRequest(input: {
+interface SteeredRequestInput {
+  /** The thread that sent it; undefined when it isn't on this computer. */
   readonly parent:
     | Pick<OrchestrationThread, "id" | "runtimeMode" | "interactionMode" | "childRequests">
     | undefined;
   readonly child: Pick<
     OrchestrationThread,
-    "id" | "parentThreadId" | "attachedToParent" | "runtimeMode" | "interactionMode" | "session"
+    | "id"
+    | "parentThreadId"
+    | "attachedToParent"
+    | "remoteOrigin"
+    | "runtimeMode"
+    | "interactionMode"
+    | "session"
   >;
   readonly queued: OrchestrationQueuedFollowUp;
   readonly turnId: TurnId;
@@ -67,11 +80,57 @@ export function planSteeredRequest(input: {
     readonly runtimeMode: RuntimeMode | undefined;
     readonly interactionMode: ProviderInteractionMode;
   };
-}): SteeredRequestPlan {
+}
+
+/** Why the turn can't take the message, whichever thread sent it; null when it can. */
+function turnRefusal(input: SteeredRequestInput, ceiling: LeadPassCeiling): string | null {
+  const { child, queued, turnId } = input;
+  if (child.session?.status !== "running" || child.session.activeTurnId !== turnId) {
+    return "That turn is over.";
+  }
+  // A pass's block on starting threads goes on as a turn starts, so a blocked
+  // request waits for one.
+  if (queued.passBlocked === true) {
+    return "That message waits for a turn of its own.";
+  }
+  // The running turn works with the access its session has, which can be more
+  // than the thread is set to now.
+  const interactionMode = input.live?.interactionMode ?? child.interactionMode;
+  return !withinModeCeiling(child, ceiling) ||
+    !withinModeCeiling({ runtimeMode: child.session.runtimeMode, interactionMode }, ceiling) ||
+    (input.live?.runtimeMode !== undefined &&
+      !withinModeCeiling({ runtimeMode: input.live.runtimeMode, interactionMode }, ceiling))
+    ? "The running turn has more access than the thread that sent it."
+    : null;
+}
+
+/** What a parent's queued message becomes in `turnId`, or why it has to wait for its own turn. */
+export function planSteeredRequest(input: SteeredRequestInput): SteeredRequestPlan {
   const { parent, child, queued, turnId } = input;
   const origin = queued.fromThread;
   if (origin?.kind !== "request" || !isSteerableThreadMessage(queued)) {
     return refuse("That message waits for a turn of its own.");
+  }
+  if (origin.environmentId !== undefined) {
+    // Only while the thread is still that computer's: once its asker took it
+    // back as a child here, the queue drops the message (decider.ts).
+    const askedFrom = child.remoteOrigin ?? null;
+    if (
+      askedFrom === null ||
+      askedFrom.environmentId !== origin.environmentId ||
+      askedFrom.threadId !== origin.threadId
+    ) {
+      return refuse("The thread that sent it no longer waits for an answer.");
+    }
+    const refusal = turnRefusal(
+      input,
+      queued.requestCeiling ??
+        narrowerModeCeiling(askedFrom.launchedAccess, {
+          runtimeMode: child.runtimeMode,
+          interactionMode: child.interactionMode,
+        }),
+    );
+    return refusal === null ? { kind: "linked" } : refuse(refusal);
   }
   const request = parent?.childRequests.open.find(
     (entry) => entry.requestId === origin.requestId && entry.childThreadId === child.id,
@@ -85,26 +144,8 @@ export function planSteeredRequest(input: {
   ) {
     return refuse("The thread that sent it no longer waits for an answer.");
   }
-  if (child.session?.status !== "running" || child.session.activeTurnId !== turnId) {
-    return refuse("That turn is over.");
-  }
-  // A pass's block on starting threads goes on as a turn starts, so a blocked
-  // request waits for one.
-  if (queued.passBlocked === true) {
-    return refuse("That message waits for a turn of its own.");
-  }
-  // The running turn works with the access its session has, which can be more
-  // than the thread is set to now.
-  const interactionMode = input.live?.interactionMode ?? child.interactionMode;
-  const ceiling = queued.requestCeiling ?? effectiveRequestCeiling(parent);
-  if (
-    !withinModeCeiling(child, ceiling) ||
-    !withinModeCeiling({ runtimeMode: child.session.runtimeMode, interactionMode }, ceiling) ||
-    (input.live?.runtimeMode !== undefined &&
-      !withinModeCeiling({ runtimeMode: input.live.runtimeMode, interactionMode }, ceiling))
-  ) {
-    return refuse("The running turn has more access than the thread that sent it.");
-  }
+  const refusal = turnRefusal(input, queued.requestCeiling ?? effectiveRequestCeiling(parent));
+  if (refusal !== null) return refuse(refusal);
   const running = parent.childRequests.open.filter(
     (entry) =>
       entry.requestId !== request.requestId &&
@@ -138,6 +179,7 @@ export function decideSteeredRequest(
   );
   const plan = planSteeredRequest({ parent, child, queued, turnId });
   if ("refusal" in plan) return plan;
+  if (plan.kind === "linked") return [];
   if (parent === undefined) return refuse("The thread that sent it is gone.");
   if (plan.kind === "joins") {
     return [settledEvent(baseFor, parent, plan.request, "answered", createdAt)];

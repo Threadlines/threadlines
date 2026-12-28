@@ -2290,6 +2290,7 @@ describe("decider child threads on a linked computer", () => {
       childThreadId: REMOTE_CHILD,
       childMessageId: MessageId.make("send-message-1"),
       text: "Add the security fixes too.",
+      steer: true,
       createdAt: at(13),
     });
     expect(new Set(sent.events.map((event) => event.aggregateId))).toEqual(new Set([PARENT]));
@@ -2298,6 +2299,7 @@ describe("decider child threads on a linked computer", () => {
       kind: "send",
       status: "queued",
       text: "Add the security fixes too.",
+      steer: true,
       remote: { environmentId: MAC_MINI, threadId: REMOTE_CHILD, status: "sending" },
     });
   });
@@ -2335,6 +2337,100 @@ describe("decider child threads on a linked computer", () => {
       environmentId: origin.environmentId,
       kind: "request",
     });
+  });
+
+  it("a linked computer's message goes into the running turn only where that turn may take it", async () => {
+    const origin = {
+      linkDeviceId: "device-windows",
+      environmentId: EnvironmentId.make("env-windows"),
+      environmentLabel: "Windows PC",
+      threadId: ThreadId.make("windows-parent"),
+      threadTitle: "Ship the 0.6 release",
+    };
+    const MESSAGE = MessageId.make("remote-message-1");
+    const queue = (steer: boolean): OrchestrationCommand => ({
+      type: "thread.remote-request.queue",
+      commandId: CommandId.make("queue"),
+      threadId: CHILD,
+      messageId: MESSAGE,
+      text: "Stop, wrong approach.",
+      fromThread: {
+        threadId: origin.threadId,
+        requestId: ChildRequestId.make("send-1"),
+        kind: "request",
+        environmentId: origin.environmentId,
+      },
+      requestCeiling: { runtimeMode: "auto", interactionMode: "default" },
+      ...(steer ? { steer: true as const } : {}),
+      createdAt: at(1),
+    });
+    const running = readModel([
+      thread(CHILD, {
+        remoteOrigin: origin,
+        runtimeMode: "auto",
+        session: session(CHILD, { runtimeMode: "auto", activeTurnId: TurnId.make("turn-1") }),
+      }),
+    ]);
+    const sent = (await run(running, queue(true))).model;
+    expect(threadIn(sent, CHILD).queuedFollowUps).toMatchObject([
+      { messageId: MESSAGE, steer: true, steerTurnId: "turn-1" },
+    ]);
+    const recordSteer: OrchestrationCommand = {
+      type: "thread.follow-up.send-queued",
+      commandId: CommandId.make("record-steer"),
+      threadId: CHILD,
+      messageId: MESSAGE,
+      steeredTurnId: TurnId.make("turn-1"),
+      createdAt: at(2),
+    };
+    const taken = await run(sent, recordSteer);
+    // Its request is the ledger's to settle: nothing else is written here.
+    expect(taken.events.map((event) => event.type)).toEqual([
+      "thread.follow-up-unqueued",
+      "thread.message-sent",
+    ]);
+    expect(threadIn(taken.model, CHILD).messages.at(-1)).toMatchObject({
+      id: MESSAGE,
+      turnId: "turn-1",
+      fromThread: { environmentId: origin.environmentId },
+    });
+
+    const steers = async (patch: (child: OrchestrationThread) => Partial<OrchestrationThread>) =>
+      !(await refused(
+        {
+          ...sent,
+          threads: sent.threads.map((entry) =>
+            entry.id === CHILD ? { ...entry, ...patch(entry) } : entry,
+          ),
+        },
+        recordSteer,
+      ));
+    expect(await steers(() => ({}))).toBe(true);
+    // Another turn runs now.
+    expect(
+      await steers((child) => ({
+        session: { ...child.session!, activeTurnId: TurnId.make("turn-2") },
+      })),
+    ).toBe(false);
+    // The user here gave the thread, or only its running turn, more access than the sender has.
+    expect(await steers(() => ({ runtimeMode: "full-access" }))).toBe(false);
+    expect(
+      await steers((child) => ({ session: { ...child.session!, runtimeMode: "full-access" } })),
+    ).toBe(false);
+
+    // One that waits goes in when the user here says so.
+    const waiting = (await run(running, queue(false))).model;
+    expect(threadIn(waiting, CHILD).queuedFollowUps?.[0]?.steer).toBeUndefined();
+    const marked = await run(waiting, {
+      type: "thread.follow-up.send-now",
+      commandId: CommandId.make("steer-now"),
+      threadId: CHILD,
+      messageId: MESSAGE,
+      createdAt: at(2),
+    });
+    expect(threadIn(marked.model, CHILD).queuedFollowUps).toMatchObject([
+      { messageId: MESSAGE, steer: true, steerTurnId: "turn-1" },
+    ]);
   });
 
   it("keeps the user's Wrap up of a child there on the parent's record, and only for its own child", async () => {

@@ -529,6 +529,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const threadHandlers = makeThreadToolHandlers({
       engine,
       readThread,
+      readThreadState: (threadId) =>
+        readThreadState(snapshots, threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
       readThreadShell,
       // The sidebar's snapshot, narrowed to one project: open threads only.
       listProjectThreads: (projectId) =>

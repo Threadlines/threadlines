@@ -331,9 +331,18 @@ export const PeerRequestParent = Schema.Struct({
 });
 export type PeerRequestParent = typeof PeerRequestParent.Type;
 
+/**
+ * The agent in the asking thread the answer is for: null is the thread's own,
+ * an id one of its room's. One reply that answers several of an agent's
+ * messages goes back to it once. Absent: an older caller, so each of its
+ * messages gets the reply.
+ */
+const PeerRequestAskedBy = Schema.optional(Schema.NullOr(ThreadParticipantId));
+
 export const PeerStartInput = Schema.Struct({
   requestId: ChildRequestId,
   parent: PeerRequestParent,
+  askedBy: PeerRequestAskedBy,
   projectKey: TrimmedNonEmptyString,
   /** The project's folder in the repository; absent: an older caller, the key alone decides. */
   projectSubdirectory: Schema.optional(Schema.String),
@@ -378,6 +387,12 @@ export const PeerSendInput = Schema.Struct({
    * thread gives the request a ceiling of its own.
    */
   ceiling: Schema.optional(LeadPassCeiling),
+  askedBy: PeerRequestAskedBy,
+  /**
+   * Into the thread's running turn, if it has one that may take it. An older
+   * server ignores this, and the message waits for a turn of its own.
+   */
+  steer: Schema.optional(Schema.Literal(true)),
 });
 export type PeerSendInput = typeof PeerSendInput.Type;
 

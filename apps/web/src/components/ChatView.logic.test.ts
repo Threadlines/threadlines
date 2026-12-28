@@ -2993,10 +2993,11 @@ describe("resolveQueuedFollowUpSendNowMode", () => {
     expect(modeFor({ fromThread })).toBe("steer");
     expect(modeFor({ fromThread: { ...fromThread, kind: "report" } })).toBe("steer");
     expect(modeFor({ fromThread }, false)).toBeNull();
-    // A linked computer's request and an independent thread's message wait for their own turn.
+    // A thread on a linked computer sent it.
     expect(
       modeFor({ fromThread: { ...fromThread, environmentId: EnvironmentId.make("mini") } }),
-    ).toBeNull();
+    ).toBe("steer");
+    // An independent thread's message waits for its own turn.
     expect(modeFor({ fromThread: { ...fromThread, peer: true } })).toBeNull();
   });
 

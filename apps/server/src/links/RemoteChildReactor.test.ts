@@ -864,6 +864,7 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
           computer: Effect.Success<typeof makeComputer>,
           requestId: ChildRequestId,
           runtimeMode: "auto-accept-edits" | "full-access",
+          steer = false,
         ) =>
           Effect.gen(function* () {
             yield* computer.askForThread;
@@ -920,6 +921,7 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
               childThreadId: REMOTE_CHILD,
               childMessageId: MessageId.make(`msg-${requestId}`),
               text: "Check the build.",
+              ...(steer ? { steer: true as const } : {}),
               createdAt: AT,
             });
           });
@@ -951,17 +953,26 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
 
         // Narrow sender -> updated peer: carries ceiling.
         const updated = yield* makeComputer;
-        yield* submitSend(updated, ChildRequestId.make("req-updated-narrow"), "auto-accept-edits");
+        yield* submitSend(
+          updated,
+          ChildRequestId.make("req-updated-narrow"),
+          "auto-accept-edits",
+          true,
+        );
         yield* updated.boot({ enforcesRequestCeiling: true });
         yield* eventually(
           Effect.sync(() => updated.callsTo("peer.request.send").length === 1),
           "narrow send to updated peer goes through with ceiling",
         );
-        assert.deepEqual(
-          (updated.callsTo("peer.request.send")[0]?.payload as { readonly ceiling?: unknown })
-            ?.ceiling,
-          { runtimeMode: "auto-accept-edits", interactionMode: "default" },
-        );
+        assert.deepEqual(updated.callsTo("peer.request.send")[0]?.payload, {
+          requestId: ChildRequestId.make("req-updated-narrow"),
+          threadId: REMOTE_CHILD,
+          text: "Check the build.",
+          ceiling: { runtimeMode: "auto-accept-edits", interactionMode: "default" },
+          askedBy: null,
+          steer: true,
+        });
+        assert.notProperty(widest.callsTo("peer.request.send")[0]?.payload, "steer");
       }),
   );
 

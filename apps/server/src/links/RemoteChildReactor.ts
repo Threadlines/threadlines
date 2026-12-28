@@ -842,6 +842,7 @@ const make = Effect.gen(function* () {
             threadTitle: parent.title,
             handle: agentName(parent, request),
           },
+          askedBy: request.from.participantId ?? null,
           projectKey: launch.workspace.kind === "remote" ? launch.workspace.projectKey : "",
           ...(launch.workspace.kind === "remote" &&
           launch.workspace.projectSubdirectory !== undefined
@@ -935,6 +936,8 @@ const make = Effect.gen(function* () {
           threadId: remote.threadId!,
           text,
           ceiling,
+          askedBy: request.from.participantId ?? null,
+          ...(request.steer === true ? { steer: true as const } : {}),
         }),
       );
       if (answer.status === "queued") {

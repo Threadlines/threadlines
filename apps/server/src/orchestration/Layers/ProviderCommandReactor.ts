@@ -9444,6 +9444,12 @@ const make = Effect.gen(function* () {
         });
         return;
       }
+      // One a linked computer took back, or whose record can't be read now,
+      // isn't steered: sending the queue asks again.
+      const verdict = yield* remoteRequestVerdict(threadId, messageId, queued.fromThread);
+      if (verdict !== "run" && verdict !== "none") {
+        return;
+      }
     }
     steeringAgentMessages.add(queued.messageId);
     yield* Effect.gen(function* () {

@@ -363,6 +363,29 @@ const deliveryRequest = (row: LinkRequestRow): ChildDeliveryRequest => ({
 const startPayload = (row: LinkRequestRow) =>
   row.payload?.kind === "start" ? row.payload.input : null;
 
+/**
+ * The running turn that took a request's message, when it went into one
+ * instead of starting its own (steeredRequests.ts): the message itself
+ * says so, written in the same step that took it out of the queue.
+ */
+const steeredInto = (
+  thread: Pick<OrchestrationThread, "messages">,
+  row: Pick<LinkRequestRow, "messageId">,
+): TurnId | null =>
+  row.messageId === null
+    ? null
+    : (thread.messages.find((message) => message.id === row.messageId)?.turnId ?? null);
+
+/** Whether the same agent asked both. Requests from an older computer don't say. */
+const sameAsker = (left: LinkRequestRow, right: LinkRequestRow) => {
+  const askedBy = left.payload?.input.askedBy;
+  return (
+    askedBy !== undefined &&
+    askedBy === right.payload?.input.askedBy &&
+    left.linkDeviceId === right.linkDeviceId
+  );
+};
+
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
@@ -416,8 +439,8 @@ const make = Effect.gen(function* () {
    */
   const domainEvents = yield* engine.subscribeDomainEvents;
   /**
-   * Message ids of linked computers' turns this process saw asked for: live
-   * work, whatever the boundary.
+   * Message ids of linked computers' turns this process saw asked for, or saw
+   * go into a running one: live work, whatever the boundary.
    */
   const turnsStartedHere = new Set<string>();
   /** Whether those turn starts are being recorded yet. */
@@ -1178,6 +1201,7 @@ const make = Effect.gen(function* () {
             environmentId: origin.environmentId,
           },
           ...(input.ceiling !== undefined ? { requestCeiling: input.ceiling } : {}),
+          ...(input.steer === true ? { steer: true as const } : {}),
           createdAt: row.createdAt,
         },
         "queue a linked computer's message",
@@ -1997,38 +2021,69 @@ const make = Effect.gen(function* () {
           rows.push(row);
         }
       }
-      const delivery = childDeliveryForTurnEnd({
+      const deliveryOf = (owned: ReadonlyArray<ChildDeliveryRequest>) =>
+        childDeliveryForTurnEnd({
+          owned,
+          child: input.child,
+          end: input.end,
+          pendingMessageId: input.pendingMessageId,
+          awaitedBackgroundTaskCount: input.child.session?.awaitedBackgroundTaskCount ?? 0,
+          holdForVerification: input.holdForVerification,
+          continuesWaitingAnswer: true,
+        });
+      /** The rows whose agents hear of this turn: one that ended meanwhile, or wasn't written, doesn't count. */
+      const answered: LinkRequestRow[] = [];
+      const deliver = (row: LinkRequestRow, delivery: ChildDelivery) =>
+        Effect.gen(function* () {
+          if (yield* settleDelivery(row, delivery)) answered.push(row);
+          // If verification already finished between hold computation and writing
+          // `awaiting_background`, reconcile immediately so the request cannot strand.
+          if (
+            delivery.type === "thread.child-request.update" &&
+            delivery.status === "awaiting_background"
+          ) {
+            yield* settleIfStillQuiet(input.child.id, row);
+          }
+        });
+      // Messages this turn took while it ran, whether or not the ledger has
+      // heard. One whose answer waits on background work already had its turn.
+      const steered = rows.filter(
+        (row) =>
+          row.status !== "awaiting_background" &&
+          steeredInto(input.child, row) === input.end.turnId,
+      );
+      const own = deliveryOf(
         // The turn its own message started answers it, even if the ledger
         // hasn't heard yet that it started.
-        owned: rows.map((row) => {
-          const request = deliveryRequest(row);
-          return row.messageId !== null &&
-            row.messageId === input.pendingMessageId &&
-            request.status === "queued"
-            ? { ...request, status: "running" as const }
-            : request;
-        }),
-        child: input.child,
-        end: input.end,
-        pendingMessageId: input.pendingMessageId,
-        awaitedBackgroundTaskCount: input.child.session?.awaitedBackgroundTaskCount ?? 0,
-        holdForVerification: input.holdForVerification,
-        continuesWaitingAnswer: true,
-      });
-      if (delivery === null) return;
-      const row = rows.find((entry) => entry.requestId === delivery.requestId);
-      if (row === undefined) return;
-      if (row.turnId === null && input.pendingMessageId === row.messageId) {
-        yield* progress(row, { status: row.status, turnId: input.end.turnId });
+        rows
+          .filter((row) => !steered.includes(row))
+          .map((row) => {
+            const request = deliveryRequest(row);
+            return row.messageId !== null &&
+              row.messageId === input.pendingMessageId &&
+              request.status === "queued"
+              ? { ...request, status: "running" as const }
+              : request;
+          }),
+      );
+      const ownRow = own === null ? undefined : rows.find((row) => row.requestId === own.requestId);
+      if (own !== null && ownRow !== undefined) {
+        if (ownRow.turnId === null && input.pendingMessageId === ownRow.messageId) {
+          yield* progress(ownRow, { status: ownRow.status, turnId: input.end.turnId });
+        }
+        yield* deliver(ownRow, own);
       }
-      yield* settleDelivery(row, delivery);
-      // If verification already finished between hold computation and writing
-      // `awaiting_background`, reconcile immediately so the request cannot strand.
-      if (
-        delivery.type === "thread.child-request.update" &&
-        delivery.status === "awaiting_background"
-      ) {
-        yield* settleIfStillQuiet(input.child.id, row);
+      for (const row of steered) {
+        // One reply goes back to an agent once: its other messages in the
+        // turn close with nothing to say.
+        if (answered.some((other) => sameAsker(other, row))) {
+          yield* settle(row, "answered", "", { turnId: input.end.turnId });
+          continue;
+        }
+        const delivery = deliveryOf([
+          { ...deliveryRequest(row), status: "running", answeringTurnId: input.end.turnId },
+        ]);
+        if (delivery !== null) yield* deliver(row, delivery);
       }
     }).pipe(
       Effect.catchCause((cause) =>
@@ -2246,6 +2301,26 @@ const make = Effect.gen(function* () {
           yield* publishThreadStatus(event.payload.threadId);
           return;
         }
+        // A request's message a running turn took (steeredInto): that turn
+        // answers it, so it is at work on it now.
+        case "thread.message-sent": {
+          const { fromThread: origin, messageId, threadId, turnId } = event.payload;
+          if (
+            turnId === null ||
+            origin?.kind !== "request" ||
+            origin.environmentId === undefined ||
+            event.payload.imported === true
+          ) {
+            return;
+          }
+          turnsStartedHere.add(messageId);
+          const rows = yield* openRowsForThread({ id: threadId });
+          const row = rows.find((entry) => entry.messageId === messageId);
+          if (row !== undefined) {
+            yield* progress(row, { status: "running", from: ["received", "queued"] });
+          }
+          return;
+        }
         case "thread.session-set":
           yield* onSession(event.payload.threadId);
           return;
@@ -2393,15 +2468,36 @@ const make = Effect.gen(function* () {
       Effect.mapError(() => peerError(`${ownLabel()} couldn't read the thread's turns.`)),
     );
 
+  /** The running turn that took a message, straight from the events, and when (steeredInto). */
+  const readSteer = (threadId: ThreadId, messageId: MessageId) =>
+    sql<{ readonly turnId: string; readonly sequence: number }>`
+      SELECT json_extract(payload_json, '$.turnId') AS "turnId", sequence AS "sequence"
+      FROM orchestration_events
+      WHERE aggregate_kind = 'thread'
+        AND stream_id = ${threadId}
+        AND event_type = 'thread.message-sent'
+        AND json_extract(payload_json, '$.messageId') = ${messageId}
+        AND json_extract(payload_json, '$.turnId') IS NOT NULL
+      ORDER BY sequence DESC
+      LIMIT 1
+    `.pipe(
+      Effect.map((rows) =>
+        rows
+          .map((row) => ({ turnId: TurnId.make(row.turnId), sequence: Number(row.sequence) }))
+          .at(0),
+      ),
+      Effect.mapError(() => peerError(`${ownLabel()} couldn't read the thread's messages.`)),
+    );
+
   /**
    * One request the previous process left open, read afresh (a retry may
    * come much later), classified by its own message (a start's first
-   * message, or a send): asked for as a turn since this process started is
-   * live work, which the live path answers; asked for before and never
-   * finished was cut off by the restart; never asked for and no longer
-   * waiting was taken back. A request this process recorded is live too.
-   * Fails when a read or a write fails, so the caller tries again; a request
-   * that had already ended is simply done.
+   * message, or a send): asked for as a turn, or taken by a running one,
+   * since this process started is live work, which the live path answers;
+   * asked for or taken before and never finished was cut off by the
+   * restart; neither, and no longer waiting, was taken back. A request this
+   * process recorded is live too. Fails when a read or a write fails, so the
+   * caller tries again; a request that had already ended is simply done.
    */
   const reconcileAfterRestart = (
     found: LinkRequestRow,
@@ -2460,7 +2556,7 @@ const make = Effect.gen(function* () {
       ) {
         return;
       }
-      const request = deliveryRequest(row);
+      let request = deliveryRequest(row);
       if (row.status !== "awaiting_background") {
         // Not among the starts read so far: read them again, after the thread
         // was read (a message leaves the queue in the same write that asks
@@ -2469,6 +2565,15 @@ const make = Effect.gen(function* () {
           messageId === null ? undefined : (yield* pass.turnStarts(thread.id)).get(messageId);
         if (messageId !== null && startedAt === undefined) {
           startedAt = (yield* pass.turnStarts(thread.id, true)).get(messageId);
+        }
+        // It went into a running turn instead, which answers it.
+        const steer =
+          messageId === null || startedAt !== undefined
+            ? undefined
+            : yield* readSteer(thread.id, messageId);
+        if (steer !== undefined) {
+          startedAt = steer.sequence;
+          request = { ...request, answeringTurnId: steer.turnId };
         }
         // Its own turn was asked for by this process: live work.
         if (
