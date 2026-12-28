@@ -484,6 +484,11 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
           "--no-first-run",
           "--no-default-browser-check",
           "--disable-gpu",
+          // Chrome no longer draws WebGL in software unless asked, and with no
+          // GPU here that leaves theme art with no WebGL at all. Unsafe is
+          // Chrome's word for untrusted pages on the open web; these stay in
+          // the sandbox, behind the proxy.
+          "--enable-unsafe-swiftshader",
           "--hide-scrollbars",
           "--mute-audio",
           "--block-new-web-contents",

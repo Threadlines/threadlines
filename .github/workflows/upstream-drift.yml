@@ -1,9 +1,9 @@
 name: Upstream Drift
 
-# Versions we pin by hand in code (Antigravity, managed Node.js, the ACP and
-# Codex protocol schemas) that Dependabot can't see. Opens one issue per pin
-# that is behind its vendor, keeps it current, and closes it once we catch up.
-# See scripts/check-upstream-drift.ts.
+# Versions we pin by hand in code (Antigravity, managed Node.js, the page
+# preview browser, the ACP and Codex protocol schemas) that Dependabot can't
+# see. Opens one issue per pin that is behind its vendor, keeps it current, and
+# closes it once we catch up. See scripts/check-upstream-drift.ts.
 
 on:
   schedule:
@@ -33,7 +33,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
 
-      # The script imports the server modules that hold two of the pins.
+      # The script imports the server modules that hold three of the pins.
       - name: Setup Vite+ and install dependencies
         uses: ./.github/actions/setup-vp
         with:

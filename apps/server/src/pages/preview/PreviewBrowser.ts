@@ -13,8 +13,9 @@
  * Ported from T3 Code's `preview/PreviewBrowser.ts` (MIT), which shares this
  * repo's ancestry, onto Threadlines' own download, unpack and store modules.
  *
- * To bump the pin, pick a version from
- * https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json,
+ * To bump the pin, which the weekly upstream drift check asks for when Chrome
+ * reaches a new major version, take the Stable version from
+ * https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json,
  * download each platform's chrome-headless-shell zip, and replace the version
  * and every byte count and SHA-256 below. `unpackedBytes` is the sum of the
  * archive's uncompressed entry sizes.
@@ -53,38 +54,38 @@ import {
   downloadVerified,
 } from "../../provider/managedRuntime/VerifiedDownload.ts";
 
-export const PREVIEW_BROWSER_VERSION = "154.0.8037.92";
+export const PREVIEW_BROWSER_VERSION = "159.0.8154.112";
 
 const ARCHIVES = {
   linux64: {
-    bytes: 120_477_194,
-    sha256: "636aa5c79f2693632e9921b8bbb050038ba11672e02346c06c20f991aed096f9",
-    unpackedBytes: 273_953_147,
+    bytes: 131_970_436,
+    sha256: "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
+    unpackedBytes: 294_196_399,
   },
   "linux-arm64": {
-    bytes: 121_182_296,
-    sha256: "0ed0e47d9e9f639197f508d62ada09e5c6b4c4c60edab3160a9312a733091df6",
-    unpackedBytes: 279_456_406,
+    bytes: 130_065_932,
+    sha256: "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
+    unpackedBytes: 294_827_402,
   },
   "mac-arm64": {
-    bytes: 99_221_129,
-    sha256: "77da14e75d7f2568e6f7898d3df7cdc6faac74b15e903b2c9d486ebb6ca9b929",
-    unpackedBytes: 205_161_619,
+    bytes: 105_866_992,
+    sha256: "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
+    unpackedBytes: 216_445_565,
   },
   "mac-x64": {
-    bytes: 104_748_425,
-    sha256: "a54292aaacbb77f76f6ef47558e7c51ab884044e0adacca315567f83c060bcc4",
-    unpackedBytes: 209_388_579,
+    bytes: 112_225_692,
+    sha256: "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8",
+    unpackedBytes: 220_097_269,
   },
   win32: {
-    bytes: 114_295_943,
-    sha256: "56b30d2d6c35775ebf8dc3618680f6529e1c38c87f7feb28a16e9904273d51f7",
-    unpackedBytes: 255_498_223,
+    bytes: 119_836_995,
+    sha256: "05114b94562f38218fcf7fc85ff58f88228f123c73680366206074f2b13dad92",
+    unpackedBytes: 265_072_448,
   },
   win64: {
-    bytes: 120_822_223,
-    sha256: "3ac2561f02d9d87aadc0399d00b9002d718a4c365624fa67db9e7bfaf6b1a568",
-    unpackedBytes: 284_904_014,
+    bytes: 130_120_919,
+    sha256: "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
+    unpackedBytes: 301_466_195,
   },
 } as const;
 
