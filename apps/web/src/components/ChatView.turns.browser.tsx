@@ -1540,6 +1540,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       ...next.serverConfig,
       settings: {
         ...next.serverConfig.settings,
+        enableRooms: true,
         usageSwitchAccounts: [
           { instanceId: codex.instanceId },
           { instanceId: pickedClaude.instanceId },
@@ -1561,9 +1562,19 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     };
   }
 
+  /** Existing manual routes need no one-time permission. */
+  function withoutSwitching(next: TestFixture) {
+    withHandoffAccounts(next);
+    next.serverConfig = {
+      ...next.serverConfig,
+      settings: { ...next.serverConfig.settings, usageSwitchAccounts: [] },
+    };
+  }
+
   function mountHandoffChat(
     latestTurn: TestFixture["snapshot"]["threads"][number]["latestTurn"],
     session: Partial<NonNullable<TestFixture["snapshot"]["threads"][number]["session"]>> = {},
+    options: Pick<Parameters<typeof mountChatView>[0], "configureFixture" | "resolveRpc"> = {},
   ) {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("before-pick"),
@@ -1584,6 +1595,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         ],
       },
       configureFixture: withHandoffAccounts,
+      ...options,
     });
   }
 
@@ -1852,10 +1864,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   ) => emitThreadEvent(step, "thread.session-set", { threadId: session.threadId, session });
 
   it.each(["queue", "steer"] as const)(
-    "keeps %s delivery when a provider was picked during a turn",
+    "keeps %s delivery for a pick during a turn with automatic switching off",
     async (delivery) => {
       const running = turnOf(THREAD_ID, "running");
-      const mounted = await mountHandoffChat(running.latestTurn, running.session);
+      const mounted = await mountHandoffChat(running.latestTurn, running.session, {
+        configureFixture: withoutSwitching,
+      });
       const previous = getClientSettings().followUpDelivery;
       try {
         updateSettings({ followUpDelivery: delivery });
@@ -1884,6 +1898,176 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   const handoffStarts = () => wsRequests.filter((request) => request.type === "thread.turn.start");
 
+  it.each(["queue", "steer"] as const)(
+    "holds a direct switch during a turn instead of using %s and sends it once idle",
+    async (delivery) => {
+      const running = turnOf(THREAD_ID, "running");
+      const mounted = await mountHandoffChat(running.latestTurn, running.session);
+      const previous = getClientSettings().followUpDelivery;
+      try {
+        updateSettings({ followUpDelivery: delivery });
+        await pickModel("Opus", /Claude/);
+        await confirmClaudeHandoff();
+        const editor = page.getByTestId("composer-editor");
+        await editor.fill("Review this when ready.");
+
+        await userEvent.keyboard("{Enter}");
+
+        await expect.element(page.getByText("Wait for this turn to finish")).toBeVisible();
+        await expect.element(editor).toHaveTextContent("Review this when ready.");
+        expect(wsRequests.some((r) => r.type === "thread.follow-up.submit")).toBe(false);
+        expect(handoffStarts()).toHaveLength(0);
+
+        emitSession(1, turnOf(THREAD_ID, "interrupted").session);
+        await page.getByRole("button", { name: "Send message", exact: true }).click();
+        await vi.waitFor(() =>
+          expect(handoffStarts()[0]).toMatchObject({
+            modelSelection: pickedClaude,
+            handoffFrom: { instanceId: "codex", turnId: running.latestTurn.turnId },
+            message: { text: "Review this when ready." },
+          }),
+        );
+      } finally {
+        updateSettings({ followUpDelivery: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("retains the draft and original pick after the server refuses a direct send", async () => {
+    let refused = false;
+    const mounted = await mountHandoffChat(
+      null,
+      {},
+      {
+        resolveRpc(body) {
+          if (
+            body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand ||
+            body.type !== "thread.turn.start" ||
+            refused
+          )
+            return undefined;
+          refused = true;
+          return Effect.fail(
+            new OrchestrationDispatchCommandError({ message: "Account unavailable." }),
+          );
+        },
+      },
+    );
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      const editor = page.getByTestId("composer-editor");
+      await editor.fill("Check the results.");
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("Couldn't send the message"),
+      );
+      await expect.element(editor).toHaveTextContent("Check the results.");
+
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[1]).toMatchObject({
+          message: { text: "Check the results." },
+          modelSelection: pickedClaude,
+          handoffFrom: { instanceId: "codex", turnId: null },
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("accepts a fresh pick of the same provider shown in a restored draft", async () => {
+    const mounted = await mountHandoffChat(null);
+    try {
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, pickedClaude);
+      await waitForLayout();
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      await page.getByTestId("composer-editor").fill("Try again.");
+
+      await userEvent.keyboard("{Enter}");
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[0]).toMatchObject({
+          modelSelection: pickedClaude,
+          handoffFrom: { instanceId: "codex", turnId: null },
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lets a room recipient choice replace a provider picked before the room formed", async () => {
+    const mounted = await mountHandoffChat(null);
+    const chosen = useRoomRecipientStore.getState().chosen;
+    const id = ThreadParticipantId.make("joined");
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      emitThreadEvent(1, "thread.participant-added", {
+        threadId: THREAD_ID,
+        participant: {
+          id,
+          handle: "Sol",
+          modelSelection: pickedClaude,
+          joinedAt: NOW_ISO,
+          leftAt: null,
+        },
+        updatedAt: NOW_ISO,
+      });
+      (await waitForElement(findComposerProviderModelPicker, "Missing model picker.")).click();
+      const agent = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-room-agent-row="joined"]'),
+        "Missing room recipient.",
+      );
+      agent.click();
+      await userEvent.keyboard("{Escape}");
+      await page.getByTestId("composer-editor").fill("Review this.");
+
+      await userEvent.keyboard("{Enter}");
+
+      await vi.waitFor(() => expect(handoffStarts()).toHaveLength(1));
+      expect(handoffStarts()[0]).toMatchObject({ participantId: id, modelSelection: pickedClaude });
+      expect(handoffStarts()[0]).not.toHaveProperty("handoffFrom");
+    } finally {
+      useRoomRecipientStore.setState({ chosen });
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["queue", "steer"] as const)(
+    "keeps the draft instead of using %s if a turn starts after the provider pick",
+    async (delivery) => {
+      const mounted = await mountHandoffChat(null);
+      const previous = getClientSettings().followUpDelivery;
+      try {
+        updateSettings({ followUpDelivery: delivery });
+        await pickModel("Opus", /Claude/);
+        await confirmClaudeHandoff();
+        emitSession(1, turnOf(THREAD_ID, "running").session);
+        await waitForButtonByAriaLabel("Stop generation");
+        const editor = page.getByTestId("composer-editor");
+        await editor.fill("Explain the changes.");
+
+        await userEvent.keyboard("{Enter}");
+
+        await expect.element(page.getByText("Pick the provider again")).toBeVisible();
+        await expect.element(editor).toHaveTextContent("Explain the changes.");
+        expect(wsRequests.some((request) => request.type === "thread.follow-up.submit")).toBe(
+          false,
+        );
+        expect(handoffStarts()).toHaveLength(0);
+      } finally {
+        updateSettings({ followUpDelivery: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
   /** The mock accepts the first send. A new session timestamp acknowledges it in the UI. */
   function reportClaudeReady() {
     emitSession(1, {
@@ -1897,12 +2081,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     });
   }
 
-  async function expectNextMessageWithoutHandoff() {
+  async function expectNextMessageWithoutHandoff(previousStarts = 1) {
     await page.getByTestId("composer-editor").fill("Explain the changes.");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
 
-    await vi.waitFor(() => expect(handoffStarts()).toHaveLength(2));
-    const next = handoffStarts()[1];
+    await vi.waitFor(() => expect(handoffStarts()).toHaveLength(previousStarts + 1));
+    const next = handoffStarts()[previousStarts];
     expect(next).toMatchObject({
       message: { text: "Explain the changes." },
       modelSelection: pickedClaude,
@@ -1916,7 +2100,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     const mounted = await mountChatView({
       viewport: WIDE_FOOTER_VIEWPORT,
       snapshot,
-      configureFixture: withHandoffAccounts,
+      configureFixture: withoutSwitching,
     });
     try {
       await pickModel("Opus", /Claude/);
@@ -1929,6 +2113,8 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           sourceProposedPlan: { planId: snapshot.threads[0]!.proposedPlans[0]!.id },
         });
       });
+      expect(handoffStarts()[0]).not.toHaveProperty("composer");
+      expect(handoffStarts()[0]).not.toHaveProperty("handoffFrom");
       reportClaudeReady();
 
       await expectNextMessageWithoutHandoff();
@@ -1959,6 +2145,46 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect.element(retry).not.toBeInTheDocument();
 
       await expectNextMessageWithoutHandoff();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("clears a repeat pick when Retry reaches the provider that failed to start", async () => {
+    const mounted = await mountHandoffChat(
+      null,
+      {
+        status: "error",
+        lastError: "Can't reach the API server (ENOTFOUND)",
+        lastErrorAt: NOW_ISO,
+      },
+      {
+        configureFixture(next) {
+          withHandoffAccounts(next);
+          // The last message was sent to Claude, but the session is still on Codex.
+          const thread = next.snapshot.threads[0]!;
+          next.snapshot = {
+            ...next.snapshot,
+            threads: [{ ...thread, messages: attempts(pickedClaude, null).messages }],
+          };
+        },
+      },
+    );
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      const retry = page.getByRole("button", { name: "Retry last message" });
+      await retry.click();
+      await vi.waitFor(() =>
+        expect(wsRequests.find((r) => r.type === "thread.turn.retry")).toMatchObject({
+          retryModel: pickedClaude,
+        }),
+      );
+      await expect.element(retry).toBeEnabled();
+      reportClaudeReady();
+      await expect.element(retry).not.toBeInTheDocument();
+
+      await expectNextMessageWithoutHandoff(0);
     } finally {
       await mounted.cleanup();
     }

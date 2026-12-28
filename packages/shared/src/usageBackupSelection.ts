@@ -51,6 +51,23 @@ function included(
   return accounts.some((account) => account.instanceId === instanceId);
 }
 
+/** Whether a pick with separate history needs the one-time permission on a direct send. */
+export function needsDirectHandoff(
+  input: UsageBackupLists & {
+    readonly current: ProviderInstanceId;
+    readonly selection: ModelSelection;
+    readonly runtimeMode: RuntimeMode;
+  },
+): boolean {
+  const { accounts, backups, current, selection } = input;
+  if (backups.length > 0 || !included(accounts, selection.instanceId)) return false;
+  if (included(accounts, current)) return true;
+
+  // Outside the pool, ordinary routing already accepts the pick if it wins the comparison.
+  const ranked = selectUsageAccount(input);
+  return ranked.kind !== "selected" || ranked.instanceId !== selection.instanceId;
+}
+
 /** Only a chat on a login the user listed, in either list, may leave its provider. */
 function mayLeave({ accounts, backups, current }: UsageBackupInput): boolean {
   return included(accounts, current) || backups.some((entry) => entry.instanceId === current);

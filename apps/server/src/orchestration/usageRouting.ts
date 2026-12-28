@@ -37,6 +37,7 @@ import {
   listedBackup,
   mayBill,
   mayShareCap,
+  needsDirectHandoff,
   selectUsageBackup,
   turnSinceSwitch,
   usageBackupReady,
@@ -1261,10 +1262,9 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     thread &&
     directPick &&
     changedBinding &&
-    boundEnrolled &&
     !unused &&
-    snapshot.backups.length === 0 &&
-    ownsSlot(thread, session)
+    ownsSlot(thread, session) &&
+    needsDirectHandoff({ ...snapshot, current: bound, selection, runtimeMode: subject.runtimeMode })
   ) {
     if (start?.handoffFrom && start.handoffFrom.turnId !== (thread.latestTurn?.turnId ?? null)) {
       return yield* refuse("This chat changed. Pick the provider again before sending.", false);

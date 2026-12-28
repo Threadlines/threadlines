@@ -65,7 +65,7 @@ import {
   sharesUsageHistory,
   wasOutWhenLastRead,
 } from "@threadlines/shared/usageAccountSelection";
-import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
+import { needsDirectHandoff, turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -6372,6 +6372,17 @@ export default function ChatView(props: ChatViewProps) {
     }`;
   };
 
+  // Match the server's slot checks for both Send and Retry. A room stays a room after agents leave.
+  const ownsUsageSlot =
+    activeThread?.archivedAt === null &&
+    !threadHasRoomHistory &&
+    activeSessionParticipantId === null &&
+    !activeThread.pendingMove &&
+    !activeThread.move &&
+    !activeThread.remoteOrigin &&
+    activeThread.goal?.status !== "active" &&
+    activeThread.goal?.status !== "usageLimited";
+
   const onSend = async (e?: { preventDefault: () => void }, options?: ComposerSendOptions) => {
     e?.preventDefault();
     const oppositeDelivery = options?.oppositeDelivery === true;
@@ -6830,12 +6841,24 @@ export default function ChatView(props: ChatViewProps) {
     // The thread's own agent uses the composer's pick, which can differ
     // from its last saved model even while another agent works.
     const sendModelSelection = roomSend.modelSelection ?? ctxSelectedModelSelection;
-    const handoff =
+    const pendingPick =
       pickedHandoff.current?.threadKey === sendThreadKey ? pickedHandoff.current : null;
-    // A disabled account can leave a fallback in the composer. Never send a handoff there.
+    // Choosing an added agent supplies its own model. The original agent still uses the
+    // composer's stale model. Keep the pick until a send succeeds, including after a refusal.
+    const handoff =
+      roomsActive && roomRecipientId !== null && chosenRoomRecipientId === roomRecipientId
+        ? null
+        : pendingPick;
+    // Follow-ups go to the running turn without a handoff check on the server.
+    // Only use that path if the user picked during this same turn on this account.
     if (
       handoff &&
       (roomsActive ||
+        (canSubmitSteeringFollowUp &&
+          (handoff.from.turnId !== activeSteerTurnId ||
+            handoff.from.instanceId !==
+              (ownSessionInstanceId ?? activeThread.modelSelection.instanceId))) ||
+        // A disabled account can leave a fallback in the composer.
         handoff.to.instanceId !== sendModelSelection.instanceId ||
         handoff.to.model !== sendModelSelection.model ||
         !providerStatusesRef.current.some(
@@ -6847,6 +6870,32 @@ export default function ChatView(props: ChatViewProps) {
           type: "warning",
           title: "Pick the provider again",
           description: "The chat or selected account changed. Your message is still here.",
+        }),
+      );
+      return;
+    }
+    // Steering would reach the old agent. A queued message cannot carry this permission.
+    if (
+      handoff &&
+      canSubmitSteeringFollowUp &&
+      ownsUsageSlot &&
+      serverConfig &&
+      needsDirectHandoff({
+        current: handoff.from.instanceId,
+        selection: sendModelSelection,
+        accounts: serverConfig.settings.usageSwitchAccounts,
+        backups: serverConfig.settings.usageSwitchBackups,
+        providers: providerStatusesRef.current,
+        runtimeMode: activeThread.runtimeMode,
+        nowMs: Date.now(),
+      })
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: "Wait for this turn to finish",
+          description:
+            "Your message and provider choice are still here. Press Send again when the turn ends.",
         }),
       );
       return;
@@ -7275,7 +7324,7 @@ export default function ChatView(props: ChatViewProps) {
       onAccepted: () => Promise<void> | void,
     ) => {
       const accepted = () => {
-        if (pickedHandoff.current === handoff) pickedHandoff.current = null;
+        if (pickedHandoff.current === pendingPick) pickedHandoff.current = null;
         if (startsInstall) void startGettingStarted(threadRefForSend);
         toastManager.closeFailure("Couldn't send the message", threadRefForSend);
         return onAccepted();
@@ -8681,18 +8730,7 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
-  // Match the server's slot checks at both clicks. A room's own agent also has
-  // no participant ID, and its thread stays a room after the other agents leave.
-  const canPickRetryAccount =
-    activeThread?.archivedAt === null &&
-    !threadHasRoomHistory &&
-    activeSessionParticipantId === null &&
-    !activeThread.pendingMove &&
-    !activeThread.move &&
-    !activeThread.remoteOrigin &&
-    activeThread.goal?.status !== "active" &&
-    activeThread.goal?.status !== "usageLimited" &&
-    !activeThread.latestTurn?.providerInitiated;
+  const canPickRetryAccount = ownsUsageSlot && !activeThread.latestTurn?.providerInitiated;
   const retryThreadId = activeThread?.id ?? null;
   const retryMessages = activeThread?.messages;
   const retryQueuedFollowUps = activeThread?.queuedFollowUps;
@@ -8763,6 +8801,8 @@ export default function ChatView(props: ChatViewProps) {
     // Retry follows the message box, as a send does. Undefined until it is up.
     const shown = composerRef.current?.getSendContext().selectedModelSelection;
     const sent = lastAttemptModel(activeThread, failedTurnMessageId);
+    const handoff = pickedHandoff.current;
+    const retryingReport = activeThread.queuedFollowUps?.some((queued) => queued.putBack);
     setTurnRetryDispatchingThreadId(threadId);
     try {
       // The failed message can't go again as it was to another agent, or to another
@@ -8772,7 +8812,7 @@ export default function ChatView(props: ChatViewProps) {
         retryAccount === null &&
         canPickRetryAccount &&
         // Retry sends a report that is waiting again, so it isn't left behind.
-        !activeThread.queuedFollowUps?.some((queued) => queued.putBack) &&
+        !retryingReport &&
         shown.instanceId !== sent.instanceId &&
         shown.instanceId === composerActiveModelSelection?.instanceId
       ) {
@@ -8830,6 +8870,16 @@ export default function ChatView(props: ChatViewProps) {
         ...(retryAccount ? { retryAccount } : shown ? { retryModel: shown } : {}),
         createdAt: new Date().toISOString(),
       });
+      // A failed start can leave the old session in place. Retry used the repeated pick.
+      if (
+        !retryingReport &&
+        activeSessionParticipantId === null &&
+        shown?.instanceId === sent.instanceId &&
+        handoff?.to.instanceId === sent.instanceId &&
+        pickedHandoff.current === handoff
+      ) {
+        pickedHandoff.current = null;
+      }
       if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
         retryPicks.delete(activeThreadKey);
       }

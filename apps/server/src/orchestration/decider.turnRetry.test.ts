@@ -4178,9 +4178,11 @@ describe("decider continue at reset", () => {
     });
   });
 
-  describe("a pick on another provider in the same pool", () => {
+  describe("a pick on another provider", () => {
     const pick = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
     const onClaude = makeReadModel(makeThread({ session: failedSession }));
+    const startOf = (events: Awaited<ReturnType<typeof run>>["events"]) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
 
     it("goes to exactly that account, as the user's own handoff", async () => {
       const { events } = await run(onClaude, { ...send, modelSelection: pick }, pooled(90));
@@ -4253,10 +4255,22 @@ describe("decider continue at reset", () => {
       };
     };
 
-    it("honors a direct provider pick with automatic backups off", async () => {
-      const { events } = await run(onClaude, picked, withoutBackups(90));
+    // Keep the target enrolled while the current login sits outside automatic switching.
+    const fromOutsidePool = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      backups: [],
+      accounts: snapshot.accounts.filter(({ instanceId }) => instanceId !== primary),
+    });
+    const earlierReset = withoutBackups(90);
+    const busy = makeReadModel(
+      makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
+    );
+    const stale = { ...picked, handoffFrom: { ...handoffFrom, turnId: null } };
 
-      const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+    it("honors a direct provider pick with automatic backups off", async () => {
+      const { events, readModel } = await run(onClaude, picked, earlierReset);
+
+      const start = startOf(events);
       expect(start).toMatchObject({
         modelSelection: pick,
         usageBinding: { sourceInstanceId: pick.instanceId, manualHandoffFrom: primary },
@@ -4267,81 +4281,93 @@ describe("decider continue at reset", () => {
       expect(message).toMatchObject({ text: send.message.text, composer: "typed" });
       expect(message).not.toHaveProperty("trigger");
       expect(message).not.toHaveProperty("agentModels.primary.automaticSwitchFrom");
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(pick);
     });
 
-    it.each([null, pooled(90)])(
-      "preserves an existing manual path with background work (%#)",
-      async (routing) => {
-        const busy = makeReadModel(
-          makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
-        );
-        const { events } = await run(busy, picked, routing);
-        expect(
-          events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-        ).toMatchObject({ modelSelection: pick });
+    it.each([
+      { when: "switching is off", routing: null },
+      { when: "the pick is a backup", routing: pooled(90) },
+      {
+        when: "another backup is listed",
+        routing: { ...pooled(90), backups: [{ instanceId: alternate, model: "claude-opus-4-8" }] },
+      },
+      {
+        when: "the current login is outside the pool and the pick wins",
+        routing: fromOutsidePool(pooled(90)),
+      },
+    ])("preserves a manual pick with background work when $when", async ({ routing }) => {
+      const { events } = await run(busy, picked, routing);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    // Without a backup, a chat outside the pool could already move to the top pick.
+    it.each([
+      { reason: "pending work", before: busy, command: picked, error: "pending work" },
+      { reason: "a new turn", before: onClaude, command: stale, error: "Pick the provider again" },
+    ])(
+      "blocks the move from outside the pool for $reason when another login resets first",
+      async ({ before, command, error }) => {
+        const sent = run(before, command, fromOutsidePool(earlierReset));
+
+        await expect(sent).rejects.toThrow(error);
       },
     );
 
+    const openPlan = {
+      interactionMode: "plan" as const,
+      proposedPlans: [{ ...readyPlan, turnId: handoffFrom.turnId }],
+    };
     it("allows typed feedback on an open plan to use the chosen account", async () => {
-      const review = makeReadModel(
-        makeThread({
-          session: failedSession,
-          interactionMode: "plan",
-          proposedPlans: [{ ...readyPlan, turnId: handoffFrom.turnId }],
-        }),
-      );
-      const { events, readModel } = await run(
-        review,
-        { ...picked, interactionMode: "plan" },
-        withoutBackups(90),
-      );
-      expect(
-        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-      ).toMatchObject({ modelSelection: pick });
-      const failed = makeReadModel({ ...readModel.threads[0]!, session: failedSession });
-      const retry = await run(failed, retryCommand, withoutBackups(90), undelivered);
-      expect(
-        retry.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-      ).toMatchObject({ modelSelection: pick });
+      const review = makeReadModel(makeThread(openPlan));
+
+      const { events } = await run(review, { ...picked, interactionMode: "plan" }, earlierReset);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
     });
 
     it("keeps an existing manual route if the turn finished after the pick", async () => {
-      const { events } = await run(onClaude, {
-        ...picked,
-        handoffFrom: { instanceId: primary, turnId: null },
-      });
-      expect(
-        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-      ).toMatchObject({ modelSelection: pick });
+      const { events } = await run(onClaude, stale);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
     });
 
-    it("preserves a manual provider change with an active goal", async () => {
-      const active = makeReadModel(
-        makeThread({
-          session: { ...failedSession, awaitedBackgroundTaskCount: 1 },
-          goal: {
-            threadId,
-            objective: "Finish the tests",
-            status: "active",
-            tokenBudget: null,
-            tokensUsed: 10,
-            timeUsedSeconds: 2,
-            createdAt: now,
-            updatedAt: now,
-          },
-        }),
-      );
-      const { events } = await run(active, picked);
-      expect(
-        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-      ).toMatchObject({ modelSelection: pick });
+    const active = makeReadModel(
+      makeThread({
+        session: { ...failedSession, awaitedBackgroundTaskCount: 1 },
+        goal: {
+          threadId,
+          objective: "Finish the tests",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 10,
+          timeUsedSeconds: 2,
+          createdAt: now,
+          updatedAt: now,
+        },
+      }),
+    );
+    it.each([
+      { switching: "off", routing: null },
+      { switching: "on", routing: earlierReset },
+    ])("keeps a manual pick with an active goal and switching $switching", async ({ routing }) => {
+      const { events } = await run(active, picked, routing);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    it("checks the chosen account's cap even with an active goal", async () => {
       await expect(run(active, picked, withoutBackups(40))).rejects.toThrow("usage cap");
-      const eligible = await run(active, picked, withoutBackups(90));
-      expect(
-        eligible.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-      ).toMatchObject({ modelSelection: pick });
     });
 
+    // The pick was recorded but Claude still owns the session until Codex starts.
+    const failedPick = makeThread({ sentModels: { primary: pick } });
+    const failed = makeReadModel(failedPick);
+    const messageId = failedPick.messages.at(-1)!.id;
+    const repeats = [
+      { ...retryCommand, messageId },
+      { ...retryCommand, type: "thread.turn.resend", messageId },
+    ] as const;
     const undelivered: LastAttempt = {
       instanceId: pick.instanceId,
       sourceInstanceId: pick.instanceId,
@@ -4351,36 +4377,40 @@ describe("decider continue at reset", () => {
       retrySwitch: false,
       ran: false,
     };
-    it.each(["thread.turn.retry", "thread.turn.resend"] as const)(
-      "checks the original handoff account again on %s when it failed to start",
-      async (type) => {
-        const sent = await run(onClaude, picked, withoutBackups(90));
-        const failed = makeReadModel({ ...sent.readModel.threads[0]!, session: failedSession });
-        const again = { ...retryCommand, type, messageId: picked.message.messageId };
+    it("retries undelivered plan feedback on the chosen account", async () => {
+      const review = makeReadModel({ ...failedPick, ...openPlan });
 
-        const { events } = await run(failed, again, withoutBackups(90), undelivered);
-        const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
-        expect(start).toMatchObject({
-          messageId: picked.message.messageId,
-          modelSelection: pick,
-          usageBinding: { sourceInstanceId: pick.instanceId, manualHandoffFrom: primary },
-        });
-        expect(start).not.toHaveProperty("requireSharedHistory");
-        expect(start).not.toHaveProperty("usageBinding.handoff");
-        await expect(run(failed, again, withoutBackups(40), undelivered)).rejects.toThrow(
-          "usage cap",
-        );
-        const disabled = await run(failed, again, null, undelivered);
-        expect(
-          disabled.events.find((event) => event.type === "thread.turn-start-requested")?.payload,
-        ).toMatchObject({ modelSelection: pick });
-      },
-    );
+      const { events } = await run(review, retryCommand, earlierReset, undelivered);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    it.each(repeats)("keeps the handoff account on $type after a failed start", async (again) => {
+      const { events } = await run(failed, again, earlierReset, undelivered);
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        messageId,
+        modelSelection: pick,
+        usageBinding: { sourceInstanceId: pick.instanceId, manualHandoffFrom: primary },
+      });
+      expect(start).not.toHaveProperty("requireSharedHistory");
+      expect(start).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    it.each(repeats)("refuses $type if the handoff account reached its cap", async (again) => {
+      const retried = run(failed, again, withoutBackups(40), undelivered);
+
+      await expect(retried).rejects.toThrow("usage cap");
+    });
+
+    it.each(repeats)("keeps the handoff account on $type with switching off", async (again) => {
+      const { events } = await run(failed, again, null, undelivered);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
 
     it("does not reuse a direct handoff after a turn started", async () => {
-      const failed = makeReadModel(
-        makeThread({ session: failedSession, sentModels: { primary: pick } }),
-      );
       await expect(
         run(failed, retryCommand, withoutBackups(90), { ...undelivered, ran: true }),
       ).rejects.toThrow("same history");
@@ -4402,6 +4432,25 @@ describe("decider continue at reset", () => {
       await expect(run(onClaude, picked, disabled)).rejects.toThrow("No compatible account");
     });
 
+    it.each([
+      { action: "Fix", command: untyped },
+      {
+        action: "Implement",
+        command: { ...untyped, sourceProposedPlan: { threadId, planId: readyPlan.id } },
+      },
+    ])("keeps generated $action prompts outside the direct handoff", async ({ command }) => {
+      const thread = makeReadModel(
+        makeThread({
+          session: failedSession,
+          proposedPlans: [{ ...readyPlan, turnId: handoffFrom.turnId }],
+        }),
+      );
+
+      await expect(
+        run(thread, { ...command, modelSelection: pick }, withoutBackups(90)),
+      ).rejects.toThrow("same history");
+    });
+
     it("requires a composer message for a direct pick", async () => {
       await expect(
         run(onClaude, { ...untyped, modelSelection: pick, handoffFrom }, withoutBackups(90)),
@@ -4409,11 +4458,7 @@ describe("decider continue at reset", () => {
     });
 
     it("refuses a provider pick while background work is running", async () => {
-      const working = makeReadModel(
-        makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
-      );
-
-      await expect(run(working, picked, withoutBackups(90))).rejects.toThrow("pending work");
+      await expect(run(busy, picked, earlierReset)).rejects.toThrow("pending work");
     });
 
     it("never steers a provider pick into an automatic continuation that started meanwhile", async () => {
