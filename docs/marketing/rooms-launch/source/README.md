@@ -9,7 +9,7 @@ Records the app footage for `../video`, one story per video, in the Marketing Ca
 
 - **Themes** (`story-themes.ts`, 0.10.0): the new-thread screen with each starter theme's art behind it in turn; then, in a thread, you type /theme and keep Lantern Lake, ask Opus 5.5 for a theme from a page you link (it offers Honu Lagoon; you click Try it, Keep), ask for bolder text and click Update, drag the Glass slider toward Clear, and share your own theme to the Showcase. The picker, the trial, the library and the Share dialog are the app's own; the offered theme's files and the publish step of the share are stood in (no pull request is opened).
 
-- **What's new clips** (`story-clips.ts`): the short clips the app plays in "What's new", one feature each (`drawing`, `checks`, `apps`). Each starts on a finished exchange with Opus 5.6 and shows the one thing the feature adds. The apps clip lists made-up Chrome tabs, never the Mac's real ones.
+- **What's new clips** (`story-clips.ts`): the short clips the app plays in "What's new", one feature each (`drawing`, `checks`, `apps`, `storage`, `ci`, `sidebar`). Each shows the one thing the feature adds. The first three start on a finished exchange with Opus 5.6. The apps clip lists made-up Chrome tabs, never the Mac's real ones. The storage and CI clips show made-up sizes and runs. Record `sidebar` without `--hide-sidebar`.
 
 No agent runs. The promo thread is created on the studio server; after that, every command for it (the user's clicks included) is caught in the renderer and decided by `engine.ts`, which runs the server's own decider and projector and applies the events to the renderer's store. So the screen shows exactly what the app shows for those events, and no quota is spent.
 
