@@ -9414,6 +9414,13 @@ const make = Effect.gen(function* () {
       return;
     }
     const isRequest = queued.fromThread?.kind === "request";
+    const parent =
+      isRequest && queued.fromThread !== undefined
+        ? yield* resolveThread(queued.fromThread.threadId)
+        : undefined;
+    const runtime = isRequest
+      ? yield* resolveActiveSession(participantSessionKey(thread.id, agentId))
+      : undefined;
     // One a linked computer took back, or whose record can't be read now,
     // isn't steered: sending the queue asks again.
     const verdict = isRequest
@@ -9422,13 +9429,6 @@ const make = Effect.gen(function* () {
     if (verdict !== "run" && verdict !== "none") {
       return;
     }
-    const parent =
-      isRequest && queued.fromThread !== undefined
-        ? yield* resolveThread(queued.fromThread.threadId)
-        : undefined;
-    const runtime = isRequest
-      ? yield* resolveActiveSession(participantSessionKey(thread.id, agentId))
-      : undefined;
     // All of that took a while: check last that it is still queued, its turn
     // still running, and with no more access than its sender has.
     const latest = yield* resolveThread(threadId);

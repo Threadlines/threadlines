@@ -2245,6 +2245,63 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
     }),
   );
 
+  it.effect(
+    "a turn that ends before its start is heard keeps waiting on its background work, and is answered even when the ledger can't be searched",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer();
+        yield* computer.addLink(DEVICE, "allowed");
+        /** Once set, only the first search of the ledger still works. */
+        let searchFails = false;
+        let failing = false;
+        const service = yield* computer.boot({
+          ledger: {
+            listByThread: (id) =>
+              computer.ledger.listByThread(id).pipe(
+                Effect.tap(() =>
+                  failing
+                    ? new LinkRequestRepositoryError({ operation: "listByThread", cause: "busy" })
+                    : Effect.sync(() => {
+                        failing = searchFails;
+                      }),
+                ),
+              ),
+          },
+        });
+        const started = yield* service.start(link(), startInput("request-1"));
+        assert.equal(started.status, "started");
+        yield* eventually(computer.firstTurnCommitted("request-1"), "its first turn is committed");
+        const threadId = linkThreadId(DEVICE, "request-1");
+        yield* userTurnRunning(computer, threadId, "turn-1");
+        yield* sentIntoTurn(computer, service, threadId, "send-1", { turnId: "turn-1" });
+        const child = (yield* computer.thread(threadId))!;
+        const ends = (turnId: string, awaitedBackgroundTaskCount: number) =>
+          service.onTurnEnd({
+            child: { ...child, session: { ...child.session!, awaitedBackgroundTaskCount } },
+            end: { turnId: TurnId.make(turnId), outcome: "completed" },
+            pendingMessageId: turnId === "turn-1" ? linkMessageId(DEVICE, "request-1") : null,
+            createdAt: AT,
+          });
+        const statuses = Effect.all([
+          computer.request("request-1"),
+          computer.request("send-1"),
+        ]).pipe(Effect.map((rows) => rows.map((row) => row.status)));
+        yield* ends("turn-1", 1);
+        // The reactor hears of the start, then of the steer and a last send, only now.
+        yield* sentIntoTurn(computer, service, threadId, "send-2", { turnId: "turn-1" });
+        yield* service.startReactor();
+        yield* eventually(
+          Effect.map(computer.request("send-2"), (row) => row.status === "running"),
+          "the ledger has heard everything",
+        );
+        assert.deepEqual(yield* statuses, ["awaiting_background", "awaiting_background"]);
+
+        searchFails = true;
+        yield* ends("turn-2", 0);
+        assert.deepEqual(yield* statuses, ["answered", "answered"]);
+      }),
+  );
+
   it.effect("answers a send with the turn its own message started, not another", () =>
     Effect.gen(function* () {
       const computer = yield* makeComputer();
@@ -2494,10 +2551,11 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
           ],
         );
 
-        const [cutOff] = yield* restartedWith(false);
+        const [cutOff, sameAgent] = yield* restartedWith(false);
         assert.equal(cutOff.status, "failed");
         assert.include(cutOff.reportText ?? "", "interrupted by a restart on Mac mini");
         assert.include(cutOff.reportText ?? "", "Used the merged PRs only.");
+        assert.deepEqual([sameAgent.status, sameAgent.reportText], ["failed", ""]);
       }),
   );
 });

@@ -769,7 +769,8 @@ const make = Effect.gen(function* () {
   /**
    * settleOrFail with a turn's reply. A turn can answer several messages from
    * one agent (it took them while it ran); the agent is told once, and the
-   * others end the same way with nothing to say.
+   * others end the same way with nothing to say. When that can't be read, it
+   * is told again: twice rather than never.
    */
   const settleReplyOrFail = (
     row: LinkRequestRow,
@@ -783,9 +784,7 @@ const make = Effect.gen(function* () {
     }
     return reportLock(threadId)(
       Effect.gen(function* () {
-        const rows = yield* ledger
-          .listByThread(threadId)
-          .pipe(Effect.mapError(() => peerError(`${ownLabel()} couldn't read the requests.`)));
+        const rows = yield* ledger.listByThread(threadId).pipe(Effect.orElseSucceed(() => []));
         const told = rows.some(
           (other) =>
             other.requestId !== row.requestId &&
@@ -2297,7 +2296,9 @@ const make = Effect.gen(function* () {
             .get(deviceId, origin.requestId)
             .pipe(Effect.orElseSucceed(Option.none));
           if (Option.isSome(row) && !isTerminalLinkRequest(row.value)) {
-            yield* progress(row.value, { status: "running" });
+            // Its turn can end before this is heard: one waiting on background
+            // work since keeps waiting.
+            yield* progress(row.value, { status: "running", from: ["received", "queued"] });
           }
           yield* publishThreadStatus(event.payload.threadId);
           return;
@@ -2576,6 +2577,7 @@ const make = Effect.gen(function* () {
         return;
       }
       let request = deliveryRequest(row);
+      let steeredTurnId: TurnId | null = null;
       if (row.status !== "awaiting_background") {
         // Not among the starts read so far: read them again, after the thread
         // was read (a message leaves the queue in the same write that asks
@@ -2591,6 +2593,7 @@ const make = Effect.gen(function* () {
             ? undefined
             : yield* readSteer(thread.id, messageId);
         if (steer !== undefined) {
+          steeredTurnId = steer.turnId;
           startedAt = steer.sequence;
           // Cut off, it tells what that turn had said by then.
           request = {
@@ -2642,7 +2645,7 @@ const make = Effect.gen(function* () {
           : "",
         delivery.type === "thread.child-request.settle"
           ? {
-              turnId: delivery.reply.turnId,
+              turnId: delivery.reply.turnId ?? steeredTurnId,
               ...(delivery.error !== undefined ? { error: delivery.error } : {}),
             }
           : { turnId: null },
