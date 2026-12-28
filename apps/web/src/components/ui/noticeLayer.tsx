@@ -27,6 +27,11 @@ function changeOpenBackdropCount(delta: number) {
   for (const listener of listeners) listener();
 }
 
+/** Whether a dialog, sheet or drawer covers the page right now. */
+export function isBackdropOpen(): boolean {
+  return openBackdropCount > 0;
+}
+
 /**
  * Where the notices belong while a dialog, sheet or drawer backdrop is `open`.
  * `leftBehind` is set once one of the `shown` notices came after it: the

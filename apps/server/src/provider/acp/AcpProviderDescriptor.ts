@@ -89,6 +89,12 @@ export interface AcpProviderProbeOutcome extends ProviderProbeResult {
    * advertise `/goal`).
    */
   readonly goalCapabilities?: ServerProviderGoalCapabilities | null;
+  /**
+   * What this computer lacks before the agent can be installed at all, found
+   * by the check itself (fx on Windows without WSL). Shown instead of an
+   * Install that could only fail.
+   */
+  readonly installBlocker?: string;
 }
 
 /**

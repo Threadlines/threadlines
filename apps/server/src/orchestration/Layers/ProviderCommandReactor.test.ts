@@ -78,6 +78,7 @@ import {
 } from "../../secrets/SecretScrubber.ts";
 import { TextGenerationError } from "@threadlines/contracts";
 import {
+  ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterValidationError,
   ProviderUnsupportedError,
@@ -1701,6 +1702,59 @@ describe("ProviderCommandReactor", () => {
     expect(harness.sendTurn.mock.calls.length).toBe(1);
   });
 
+  it("sends a stopped turn's unanswered message again with the Retry", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-retry-first"),
+      threadId,
+      message: {
+        messageId: asMessageId("retry-first"),
+        role: "user",
+        text: "Write the report",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await waitFor(async () => (await projectedSession(harness))?.status === "running");
+    const session = (await projectedSession(harness))!;
+    await dispatch({
+      type: "thread.follow-up.accept",
+      commandId: CommandId.make("cmd-retry-added"),
+      threadId,
+      turnId: session.activeTurnId!,
+      message: {
+        messageId: asMessageId("retry-added"),
+        role: "user",
+        text: "And mention the costs",
+        attachments: [],
+      },
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-retry-failed"),
+      threadId,
+      session: { ...session, status: "ready", activeTurnId: null, lastError: "Stopped" },
+      createdAt: "2026-01-01T00:00:02.000Z",
+    });
+
+    await dispatch({
+      type: "thread.turn.retry",
+      commandId: CommandId.make("cmd-retry"),
+      threadId,
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    const retried = harness.sendTurn.mock.calls[1]?.[0] as { readonly input?: string };
+    expect(retried.input).toContain("Write the report\n\nAnd mention the costs");
+  });
+
   it("tells the lead chat's agent its role at each turn start, not in a steered message", async () => {
     const harness = await createHarness();
     await Effect.runPromise(
@@ -2688,6 +2742,43 @@ describe("ProviderCommandReactor", () => {
         { from: `Report from thread ${child}`, text: "CI is green." },
       ],
     });
+  });
+
+  it("says in plain words that an agent couldn't start", async () => {
+    const harness = await createHarness();
+    const failures = [
+      [
+        "Failed to spawn Codex App Server process for command: C:\\codex.exe app-server",
+        "Threadlines couldn't start Codex. Check it in Settings › Providers, then try again.",
+      ],
+      [
+        "Codex App Server process exited with code 1: thread 'main' panicked",
+        "Codex stopped while it was starting. Try again. If it keeps happening, check it in Settings › Providers.",
+      ],
+      [
+        "Codex is switching workspace. Try again when that's done.",
+        "Codex is switching workspace. Try again when that's done.",
+      ],
+    ] as const;
+    for (const [detail, said] of failures) {
+      harness.startSession.mockImplementationOnce(() =>
+        Effect.fail(
+          // The harness's mock is typed for the other two.
+          new ProviderAdapterProcessError({
+            provider: "codex",
+            threadId: "thread-1",
+            detail,
+          }) as unknown as ProviderAdapterRequestError,
+        ),
+      );
+      await startTurn(harness, `fails: ${detail}`);
+      await waitFor(
+        async () =>
+          (await harness.readModel()).threads.find(
+            (entry) => entry.id === ThreadId.make("thread-1"),
+          )?.session?.lastError === said,
+      );
+    }
   });
 
   it("hides a saved key in a provider's failure text before storing it", async () => {

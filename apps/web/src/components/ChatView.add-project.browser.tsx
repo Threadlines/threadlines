@@ -11,6 +11,7 @@ import {
 import { isMacPlatform } from "../lib/utils";
 
 import {
+  LOCAL_ENVIRONMENT_ID,
   REMOTE_ENVIRONMENT_ID,
   UUID_ROUTE_RE,
   NOW_ISO,
@@ -86,7 +87,8 @@ function dispatchModShortcut(key: string): void {
 describe("ChatView (full app): add project", () => {
   registerChatViewSuiteHooks();
 
-  it("shows clone destination controls after resolving an add project repository", async () => {
+  it("shows clone destination controls and can cancel a clone that is under way", async () => {
+    let cloneAnswers = 0;
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
@@ -139,6 +141,8 @@ describe("ChatView (full app): add project", () => {
         }
 
         if (body._tag === WS_METHODS.sourceControlCloneRepository) {
+          cloneAnswers += 1;
+          if (cloneAnswers === 1) return new Promise(() => {});
           return {
             cwd: body.destinationPath,
             remoteUrl: body.remoteUrl,
@@ -184,10 +188,25 @@ describe("ChatView (full app): add project", () => {
         { timeout: 8_000, interval: 16 },
       );
 
+      expect(
+        document.body.textContent?.split("https://github.com/t3-oss/t3-env").length,
+        "the address is shown once",
+      ).toBe(2);
+
       const clonePathInput = await waitForCommandPaletteInput(
         "Enter path (e.g. ~/projects/my-app)",
       );
       await dispatchInputKey(clonePathInput, { key: "Enter" });
+      const waiting = dialog.getByText(/^Cloning\. A large repository can take several minutes\./u);
+      await expect.element(waiting).toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect.element(waiting).not.toBeInTheDocument();
+      expect(cloneAnswers).toBe(1);
+      await dispatchInputKey(
+        await waitForCommandPaletteInput("Enter path (e.g. ~/projects/my-app)"),
+        { key: "Enter" },
+      );
+      await vi.waitFor(() => expect(cloneAnswers).toBe(2), { timeout: 8_000, interval: 16 });
 
       await vi.waitFor(
         () => {
@@ -1032,6 +1051,93 @@ describe("ChatView (full app): add project", () => {
     }
   });
 
+  it("makes a project without Git where it isn't installed, and says by Location why a folder can't be made", async () => {
+    let gitStatus: "missing" | "available" = "missing";
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-new-project-no-git" as MessageId,
+        targetText: "new project without git",
+      }),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.serverDiscoverSourceControl) {
+          return {
+            versionControlSystems: [
+              {
+                kind: "git",
+                label: "Git",
+                executable: "git",
+                implemented: true,
+                status: gitStatus,
+                version: Option.none(),
+                installHint: "Install Git.",
+                detail: Option.none(),
+              },
+            ],
+            sourceControlProviders: [],
+          };
+        }
+        return undefined;
+      },
+    });
+    try {
+      await waitForServerConfigToApply();
+      const reason = "You don't have permission to create a folder in /etc. Pick another folder.";
+      const dispatchCommand = vi
+        .fn<(command: object) => Promise<{ sequence: number }>>()
+        .mockRejectedValue(new Error(reason));
+      __setEnvironmentApiOverrideForTests(
+        LOCAL_ENVIRONMENT_ID,
+        createMockEnvironmentApi({
+          browse: async () => ({ parentPath: "/etc", entries: [] }),
+          dispatchCommand: dispatchCommand as never,
+        }),
+      );
+      await page.getByTestId("sidebar-add-project-trigger").click();
+      const sources = page.getByTestId("add-project-dialog");
+      await expect.element(sources.getByText("GitHub repository", { exact: true })).toBeVisible();
+      const listed = sources.element().textContent ?? "";
+      expect(listed.indexOf("GitHub repository")).toBeLessThan(listed.indexOf("GitLab repository"));
+      const setUpGit = sources.getByRole("button", { name: "Set up" }).first();
+      await setUpGit.hover();
+      await expect
+        .element(page.getByText(/^Cloning needs Git, which isn't installed on this computer\./u))
+        .toBeVisible();
+
+      await clickCommandPaletteAction("New project");
+      const form = page.getByTestId("add-project-new-form");
+      await expect.element(form.getByRole("switch")).toHaveAttribute("aria-checked", "false");
+      await expect.element(form.getByRole("switch")).toBeDisabled();
+      await expect.element(form.getByText(/^Git isn't installed on this computer\./)).toBeVisible();
+
+      await form.getByLabelText("Location").fill("/etc");
+      await form.getByLabelText("Project name").fill("demo-app");
+      await form.getByRole("button", { name: "Create project" }).click();
+      await expect.element(form.getByTestId("new-project-submit-error")).toHaveTextContent(reason);
+      await expect.element(form.getByLabelText("Location")).toHaveAttribute("aria-invalid", "true");
+      await expect
+        .element(form.getByLabelText("Project name"))
+        .not.toHaveAttribute("aria-invalid", "true");
+      expect(dispatchCommand.mock.calls[0]![0]).toMatchObject({
+        type: "project.create",
+        workspaceRoot: "/etc/demo-app",
+      });
+      expect(dispatchCommand.mock.calls[0]![0]).not.toHaveProperty("initializeGit", true);
+
+      // Git installed from a terminal shows the next time the list opens.
+      gitStatus = "available";
+      await vi.waitFor(async () => {
+        await userEvent.keyboard("{Escape}");
+        await expect.element(sources, { timeout: 200 }).not.toBeInTheDocument();
+      });
+      await page.getByTestId("sidebar-add-project-trigger").click();
+      await expect.element(sources.getByText("Git URL", { exact: true })).toBeVisible();
+      await expect.element(sources.getByRole("button", { name: "Set up" })).toHaveLength(5);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("offers Git and Jujutsu in New project when vcsJujutsu is supported and jj is installed", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -1375,9 +1481,14 @@ describe("ChatView (full app): add project", () => {
         await expect.element(title).toBeVisible();
         const row = title.element().closest<HTMLElement>("[data-disabled]");
         expect(row).not.toBeNull();
-        await page.elementLocator(row!).getByRole("button", { name: "Setup Required" }).hover();
+        await page.elementLocator(row!).getByRole("button", { name: "Set up" }).hover();
         await expect.element(page.getByText(detail)).toBeVisible();
         expect(listCalls).toEqual([]);
+        await page.elementLocator(row!).getByRole("button", { name: "Set up" }).click();
+        await vi.waitFor(() => {
+          expect(mounted.router.state.location.pathname).toBe("/settings/source-control");
+          expect(mounted.router.state.location.hash).toContain("sourceControl.providers");
+        });
       } finally {
         await mounted.cleanup();
       }

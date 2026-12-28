@@ -21,6 +21,7 @@ import {
   type ActivityStep,
 } from "./activitySteps";
 import { describeAgentLabel } from "./activityWording";
+import { feedStep } from "./feedSteps";
 import { analyzeShellCommand } from "./shellCommands";
 
 function entry(overrides: Partial<WorkLogEntry>): WorkLogEntry {
@@ -341,7 +342,7 @@ describe("shell commands", () => {
       label: "Auto mode blocked a step",
       note: "Enqueue the PR (Merge Without Review)",
     });
-    // A guard's or the user's stays quiet in the opened list, uncounted.
+    // A guard's stays quiet in the opened list, uncounted.
     expect(
       command("sleep 240; tail -5 dev.log", {
         executionState: "failed",
@@ -354,9 +355,14 @@ describe("shell commands", () => {
       tallies: [],
       label: "Blocked: check the server log",
     });
+    // The user's gets a line, like a step they approved.
     expect(
       command("rm scratch.md", { executionState: "failed", blocked: { by: "user" } }),
-    ).toMatchObject({ routine: true, tone: "neutral", label: "You declined to delete scratch.md" });
+    ).toMatchObject({
+      routine: false,
+      tone: "neutral",
+      label: "You declined to delete scratch.md",
+    });
   });
 
   it("shows an approved command once, on its own row", () => {
@@ -395,6 +401,43 @@ describe("shell commands", () => {
       .map((workEntry) => activityStepFromWorkLogEntry(workEntry))
       .filter((step) => step !== null);
     expect(steps.map((step) => step.label)).toEqual(["Tests passed"]);
+  });
+
+  it("shows a command the user declined on its own row, saying so", () => {
+    const steps = deriveWorkLogEntries(
+      [
+        {
+          kind: "approval.requested",
+          summary: "Command approval requested",
+          tone: "approval" as const,
+          payload: { requestId: "r1", requestKind: "command", toolCallId: "call-1" },
+        },
+        {
+          kind: "approval.resolved",
+          summary: "Approval resolved",
+          tone: "approval" as const,
+          payload: { requestId: "r1", requestKind: "command", decision: "decline" },
+        },
+        {
+          kind: "tool.completed",
+          summary: "Command",
+          tone: "tool" as const,
+          payload: {
+            itemType: "command_execution",
+            toolCallId: "call-1",
+            status: "declined",
+            data: { item: { command: "mkdir one" } },
+          },
+        },
+      ].map((activity, index) => ({
+        ...activity,
+        id: EventId.make(`activity-${index}`),
+        createdAt: `2026-09-24T02:50:0${index}.000Z`,
+        turnId: TurnId.make("turn-1"),
+      })),
+      undefined,
+    ).map((workEntry) => feedStep(workEntry));
+    expect(steps).toMatchObject([{ label: "You declined to create folder one", tone: "neutral" }]);
   });
 
   it("leaves the wait for your answers out of a step's time", () => {

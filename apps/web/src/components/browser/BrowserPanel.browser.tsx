@@ -1,6 +1,9 @@
+import "../../index.css";
+
 import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import { EnvironmentId, type ProjectId, ThreadId } from "@threadlines/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 
 import {
@@ -364,6 +367,35 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       expect(reload).toHaveBeenCalledTimes(1);
     } finally {
       registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
+
+  it("gives a narrow panel's row to the address while someone types in it", async () => {
+    const tab = { ...makeBrowserTab(), url: "http://localhost:5173/" };
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+    const screen = await render(
+      <div style={{ display: "flex", width: 235, height: 400 }}>
+        <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />
+      </div>,
+    );
+    try {
+      const address = document.querySelector<HTMLInputElement>(
+        '[data-testid="browser-panel-address"]',
+      )!;
+      const options = document.querySelector<HTMLElement>('[data-testid="browser-overflow"]')!;
+      address.focus();
+      expect(address.getBoundingClientRect().width).toBeGreaterThan(130);
+      // Out of the way, and one Tab brings them back.
+      expect(options.parentElement!.getBoundingClientRect().width).toBe(0);
+      await userEvent.keyboard("{Tab}");
+      expect(options.parentElement!.contains(document.activeElement)).toBe(true);
+      expect(options.parentElement!.getBoundingClientRect().width).toBeGreaterThan(50);
+    } finally {
       screen.unmount();
     }
   });

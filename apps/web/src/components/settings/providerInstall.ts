@@ -18,7 +18,7 @@
  *
  * @module providerInstall
  */
-import type { ServerProvider } from "@threadlines/contracts";
+import { PROVIDER_MAINTENANCE_SLOW_MESSAGE, type ServerProvider } from "@threadlines/contracts";
 
 /** `incomplete`: the command finished cleanly but the CLI still is not visible. */
 export type ProviderInstallStatus = "idle" | "running" | "failed" | "incomplete";
@@ -31,16 +31,6 @@ export interface ProviderInstallView {
   readonly status: ProviderInstallStatus;
   /** The server's plain-language message about the last attempt. */
   readonly message: string | null;
-  /** Last visible line of the command's output, when it failed. */
-  readonly lastOutputLine: string | null;
-}
-
-function lastNonEmptyLine(value: string | null | undefined): string | null {
-  const lines = (value ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  return lines.length > 0 ? lines[lines.length - 1]! : null;
 }
 
 /** Which action the server offers for this provider and the command behind it. */
@@ -96,18 +86,17 @@ export function deriveProviderInstallView(
             ? "incomplete"
             : "idle",
     message: provider.updateState?.message?.trim() || null,
-    lastOutputLine: lastNonEmptyLine(provider.updateState?.output),
   };
 }
 
 /** One line describing the run in progress. Sits beside the row's name, cut to fit. */
 export function providerInstallProgressText(view: ProviderInstallView): string {
-  // Some installers stay silent while they download (Cursor's takes about a
-  // minute); without output, say so rather than look stuck.
-  const doing = view.kind === "reinstall" ? "Reinstalling…" : "Installing…";
-  return view.lastOutputLine
-    ? `${doing} ${view.lastOutputLine}`
-    : `${doing} this can take a minute`;
+  // Installers stay silent while they download (Cursor's takes about a
+  // minute), so say how long it can be rather than look stuck.
+  const doing = view.kind === "reinstall" ? "Reinstalling" : "Installing";
+  return view.message === PROVIDER_MAINTENANCE_SLOW_MESSAGE
+    ? `Still ${doing.toLowerCase()}… a slow connection can take a while`
+    : `${doing}… this can take a minute`;
 }
 
 /**
@@ -119,8 +108,10 @@ export function providerInstallFailureText(view: ProviderInstallView): string | 
     // The failed command may have been the update that broke the CLI, so a
     // reinstall says what is still true instead of naming a command.
     const failed = view.kind === "reinstall" ? "Still can't start." : "Install failed.";
-    const reason = view.lastOutputLine ?? view.message;
-    return reason ? `${failed} ${reason}` : failed;
+    // "Codex is installed but cannot start." needs no "Install failed." before it.
+    if (view.message && /\bcannot start\b/u.test(view.message)) return view.message;
+    // The server's words, never the command's output: that is raw text.
+    return view.message ? `${failed} ${view.message}` : failed;
   }
   if (view.status === "incomplete") {
     // The installer's own last line ("Happy Coding") is not the story here:

@@ -70,8 +70,9 @@ describe("deriveAgentStatus", () => {
     );
   });
 
-  it("says why an install failed, with the end of the reason", () => {
-    const reason = "Couldn't reach registry.npmjs.org. Check your connection, then try again.";
+  it("says why an install failed in the server's words, never the command's output", () => {
+    const reason =
+      "Couldn't reach the download site. Check your internet connection, then try again.";
     const failed = snapshot({
       installed: false,
       status: "error",
@@ -81,8 +82,8 @@ describe("deriveAgentStatus", () => {
         status: "failed",
         startedAt: null,
         finishedAt: null,
-        message: "Install command failed.",
-        output: `Downloading\n${reason}`,
+        message: reason,
+        output: "irm : nope\n+ FullyQualifiedErrorId : WebCmdletWebResponseException",
       },
     });
     const status = deriveAgentStatus({ enabled: true, driverKind: CODEX, snapshot: failed });
@@ -118,7 +119,6 @@ describe("deriveAgentStatus", () => {
         command: "npm install -g @openai/codex@latest",
         status: "idle",
         message: null,
-        lastOutputLine: null,
       },
     });
     // The reinstall is its own command where the update runs the CLI itself;

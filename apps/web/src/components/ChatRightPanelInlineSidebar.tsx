@@ -2,6 +2,7 @@ import { type CSSProperties, type ReactNode, useCallback } from "react";
 
 import { isElectron } from "../env";
 import { cn } from "../lib/utils";
+import { useRoomBesideRightPanel } from "../mainAreaLayout";
 import {
   COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX,
   RIGHT_PANEL_INLINE_DEFAULT_WIDTH,
@@ -32,6 +33,10 @@ export function ChatRightPanelInlineSidebar(props: {
   // Body-portaled layers (toasts, dialogs) are fixed to the window, so they
   // need to be told how wide this slot is to keep off the panel.
   const insetRef = useRightPanelInsetRef();
+  // With the browser beside the chat there can be too little room for all
+  // three. The panel gives way first: shown narrower than the width it was
+  // given, which comes back with the room.
+  const roomBeside = useRoomBesideRightPanel();
   const onOpenChange = useCallback(
     (nextOpen: boolean) => {
       if (nextOpen) {
@@ -43,7 +48,22 @@ export function ChatRightPanelInlineSidebar(props: {
     [onClose, onRequestOpen],
   );
   const shouldAcceptInlineSidebarWidth = useCallback(
-    ({ nextWidth, wrapper }: { nextWidth: number; wrapper: HTMLElement }) => {
+    ({
+      currentWidth,
+      nextWidth,
+      wrapper,
+    }: {
+      currentWidth: number;
+      nextWidth: number;
+      wrapper: HTMLElement;
+    }) => {
+      if (
+        roomBeside !== null &&
+        nextWidth > currentWidth &&
+        nextWidth > window.innerWidth - roomBeside
+      ) {
+        return false;
+      }
       const composerForm = document.querySelector<HTMLElement>("[data-chat-composer-form='true']");
       if (!composerForm) return true;
       const composerViewport = composerForm.parentElement;
@@ -89,7 +109,7 @@ export function ChatRightPanelInlineSidebar(props: {
 
       return !hasComposerOverflow && !overflowsViewport && !violatesMinimumComposerWidth;
     },
-    [],
+    [roomBeside],
   );
 
   return (
@@ -97,9 +117,18 @@ export function ChatRightPanelInlineSidebar(props: {
       defaultOpen={false}
       open={open}
       onOpenChange={onOpenChange}
-      className="w-auto min-h-0 flex-none bg-transparent"
+      className={cn(
+        "w-auto min-h-0 flex-none bg-transparent",
+        roomBeside !== null && "[&_[data-slot=sidebar-container]]:w-(--fitted-width)",
+        roomBeside !== null && open && "[&_[data-slot=sidebar-gap]]:w-(--fitted-width)",
+      )}
       ref={insetRef}
-      style={{ "--sidebar-width": RIGHT_PANEL_INLINE_DEFAULT_WIDTH } as CSSProperties}
+      style={
+        {
+          "--sidebar-width": RIGHT_PANEL_INLINE_DEFAULT_WIDTH,
+          "--fitted-width": `max(${RIGHT_PANEL_INLINE_SIDEBAR_MIN_WIDTH}px, min(var(--sidebar-width), calc(100vw - ${roomBeside ?? 0}px)))`,
+        } as CSSProperties
+      }
     >
       <Sidebar
         side="right"

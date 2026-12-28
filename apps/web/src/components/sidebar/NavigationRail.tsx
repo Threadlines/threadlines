@@ -615,10 +615,11 @@ function DestinationButton({
       testId={`rail-${destination.id}`}
       className={cn(
         named
-          ? "h-auto min-h-11 w-full min-w-0 flex-1 flex-col justify-start pt-2 pb-1.5"
+          ? "h-auto [@media(max-height:560px)]:h-auto min-h-11 w-full min-w-0 flex-1 flex-col justify-start pt-2 pb-1.5"
           : // The icon keeps the place it has in an empty 34px button, the count
             // sits under it, and the bottom gap matches the top one to the eye.
-            workingCount !== null && "h-auto flex-col justify-start pt-[9px] pb-[7px]",
+            workingCount !== null &&
+              "h-auto [@media(max-height:560px)]:h-auto flex-col justify-start pt-[9px] pb-[7px]",
       )}
       onClick={(event) => onSelect(destination.id, event.detail)}
     >
@@ -759,7 +760,9 @@ export function NavigationRail() {
       aria-label="Main"
       data-slot="navigation-rail"
       data-testid="navigation-rail"
-      className="relative z-20 flex w-(--app-rail-width) shrink-0 flex-col items-center gap-1 bg-frame pt-3 pb-2"
+      // Large text on a small screen (150% at 1366x768) leaves about 480px, so
+      // the buttons close up there: Settings has to stay on screen.
+      className="relative z-20 flex w-(--app-rail-width) shrink-0 flex-col items-center gap-1 bg-frame pt-3 pb-2 [@media(max-height:560px)]:gap-0 [@media(max-height:560px)]:pt-1"
     >
       <RailSelectionHighlight rail={railElement} selectedKey={selectedKey} />
       <ChromeIconButton

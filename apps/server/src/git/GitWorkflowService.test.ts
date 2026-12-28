@@ -12,7 +12,10 @@ import * as GitWorkflowService from "./GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 
-function makeLayer(input: { readonly detect: VcsDriverRegistry.VcsDriverRegistryShape["detect"] }) {
+function makeLayer(input: {
+  readonly detect: VcsDriverRegistry.VcsDriverRegistryShape["detect"];
+  readonly readUntrustedRepository?: GitVcsDriver.GitVcsDriverShape["readUntrustedRepository"];
+}) {
   return GitWorkflowService.layer.pipe(
     Layer.provideMerge(NodeServices.layer),
     Layer.provide(
@@ -23,6 +26,7 @@ function makeLayer(input: { readonly detect: VcsDriverRegistry.VcsDriverRegistry
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         storedWorktreeOwner: () => Effect.succeed("stored-owner"),
+        readUntrustedRepository: input.readUntrustedRepository ?? (() => Effect.succeed(null)),
       }),
     ),
     Layer.provide(Layer.mock(GitManager.GitManager)({})),
@@ -63,10 +67,33 @@ describe("GitWorkflowService", () => {
 
       assert.isFalse(status.isRepo);
       assert.isUndefined(status.pathMissing);
+      assert.isUndefined(status.untrustedRepository);
     }).pipe(
       Effect.provide(
         makeLayer({
           detect: () => Effect.succeed(null),
+        }),
+      ),
+    ),
+  );
+
+  it.effect("names a repository that another account owns", () =>
+    Effect.gen(function* () {
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const status = yield* workflow.status({ cwd: NodeOS.tmpdir() });
+
+      assert.isFalse(status.isRepo);
+      assert.deepEqual(status.untrustedRepository, {
+        trustCommand: "git config --global --add safe.directory /srv/app",
+      });
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          detect: () => Effect.succeed(null),
+          readUntrustedRepository: () =>
+            Effect.succeed({
+              trustCommand: "git config --global --add safe.directory /srv/app",
+            }),
         }),
       ),
     ),

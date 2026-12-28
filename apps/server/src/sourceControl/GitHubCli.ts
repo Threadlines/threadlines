@@ -222,7 +222,8 @@ function normalizeGitHubCliError(
     lower.includes("authentication failed") ||
     lower.includes("not logged in") ||
     lower.includes("gh auth login") ||
-    lower.includes("no oauth token")
+    lower.includes("no oauth token") ||
+    lower.includes("bad credentials")
   ) {
     return new GitHubCliError({
       operation,

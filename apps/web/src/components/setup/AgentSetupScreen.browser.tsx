@@ -44,7 +44,11 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
-import { composerDraftActiveModelSelection, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  composerDraftActiveModelSelection,
+  DraftId,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import { watchGitStatus } from "../../lib/gitStatusState";
 import { LAST_VISITED_THREAD_ROUTE_STORAGE_KEY } from "../../lastVisitedThreadRoute";
 import { lastUsedSelection } from "../../newThreadDefaults";
@@ -214,6 +218,7 @@ describe("AgentSetupScreen", () => {
       stickyModelSelectionByProvider: {},
       stickyActiveProvider: null,
     });
+    useComposerDraftStore.getState().clearComposerContent(DraftId.make("setup-first-message"));
     resetServerStateForTests();
     __resetEnvironmentApiOverridesForTests();
     resetAppAtomRegistryForTests();
@@ -514,6 +519,69 @@ describe("AgentSetupScreen", () => {
     } finally {
       Reflect.deleteProperty(window, "desktopBridge");
     }
+  });
+
+  it("still has the first message typed before the app was closed, until it is sent", async () => {
+    stubServer();
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      orchestration: { dispatchCommand: async () => ({ sequence: 1 }) },
+    } as unknown as EnvironmentApi);
+    showProjects({ id: "project-site", name: "site", cwd: "/code/site" });
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    mounted = await renderSetup().mounted;
+    const box = page.getByRole("textbox", { name: "Your first message" });
+    await box.fill("Fix the login page");
+    // What the store keeps of every message box over a restart.
+    const { partialize } = useComposerDraftStore.persist.getOptions();
+    expect(JSON.stringify(partialize!(useComposerDraftStore.getState()))).toContain(
+      "Fix the login page",
+    );
+
+    await mounted.unmount();
+    mounted = await renderSetup().mounted;
+    await expect.element(box).toHaveValue("Fix the login page");
+    await page.getByTestId("start-send").click();
+    await vi.waitFor(() =>
+      expect(
+        useComposerDraftStore.getState().getDraftSessionByProjectRef({
+          environmentId: ENVIRONMENT_ID,
+          projectId: ProjectId.make("project-site"),
+        }),
+      ).not.toBeNull(),
+    );
+    await vi.waitFor(() =>
+      expect(
+        useComposerDraftStore.getState().getComposerDraft(DraftId.make("setup-first-message"))
+          ?.prompt ?? "",
+      ).toBe(""),
+    );
+  });
+
+  it("suggests what fits an empty project", async () => {
+    stubServer();
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      projects: {
+        searchEntries: async ({ cwd }: { cwd: string }) => ({
+          entries: cwd === "/code/site" ? [{ path: "index.html", kind: "file" }] : [],
+          truncated: false,
+        }),
+      },
+    } as unknown as EnvironmentApi);
+    showProjects(
+      { id: "project-site", name: "site", cwd: "/code/site" },
+      { id: "project-new", name: "new-app", cwd: "/code/new-app" },
+    );
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    mounted = await renderSetup().mounted;
+    const explain = page.getByRole("button", { name: "Explain this project" });
+
+    await page.getByRole("radio", { name: /new-app/ }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Help me plan a new project" }))
+      .toBeVisible();
+    await expect.element(explain).not.toBeInTheDocument();
+    await page.getByRole("radio", { name: /site/ }).click();
+    await expect.element(explain).toBeVisible();
   });
 
   it("offers to review changes only where there can be some", async () => {

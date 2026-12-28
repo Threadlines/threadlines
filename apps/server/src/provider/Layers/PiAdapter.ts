@@ -192,6 +192,7 @@ import {
   type PiToolIdentity,
 } from "../pi/PiToolItems.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
+import { modelRetryMessage } from "../modelConnection.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
 import { PROMPT_SUGGESTION_MAX_MESSAGES, sanitizePromptSuggestion } from "../promptSuggestions.ts";
@@ -1666,7 +1667,12 @@ export function makePiAdapter(options: PiAdapterOptions) {
               type: "runtime.warning",
               ...(yield* eventBase(ctx, ctx.activeTurn.turnId)),
               payload: {
-                message: `Pi is retrying the model request${attempt ? ` (attempt ${attempt}${maxAttempts ? ` of ${maxAttempts}` : ""})` : ""}${errorMessage ? `: ${errorMessage}` : "."}`,
+                message: modelRetryMessage({
+                  agent: "Pi",
+                  attempt,
+                  maxAttempts,
+                  reason: errorMessage,
+                }),
                 warningKind: "api-retry",
               },
             } as ProviderRuntimeEvent);

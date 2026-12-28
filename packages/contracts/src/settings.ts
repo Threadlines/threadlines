@@ -444,6 +444,9 @@ export const ClientSettingsSchema = Schema.Struct({
   // Set when this device sends an install's first message. Absent on every
   // install that already had messages.
   gettingStarted: Schema.optionalKey(GettingStarted),
+  // Agent updates whose "is available" notice was put away, as
+  // `providerUpdateCandidateKey` writes them. A newer version is news again.
+  dismissedAgentUpdates: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -1963,5 +1966,6 @@ export const ClientSettingsPatch = Schema.Struct({
   githubStarPromptLastDay: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   githubStarProgress: Schema.optionalKey(GitHubStarProgress),
   gettingStarted: Schema.optionalKey(GettingStarted),
+  dismissedAgentUpdates: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

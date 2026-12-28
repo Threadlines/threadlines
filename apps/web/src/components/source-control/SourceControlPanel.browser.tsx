@@ -650,6 +650,29 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("says how to open a repository another account owns instead of initializing", async () => {
+    const trustCommand = "git config --global --add safe.directory /srv/app";
+    const mounted = await renderPanel({
+      status: makeStatus({
+        isRepo: false,
+        untrustedRepository: { trustCommand },
+        refName: null,
+        hasPrimaryRemote: false,
+      }),
+    });
+
+    try {
+      await expect.element(page.getByText(trustCommand)).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Copy command" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Check again" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Initialize Git" }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("warns about an ancestor repository and unlocks mutations only after confirmation", async () => {
     const stageChanges: EnvironmentApi["vcs"]["stageChanges"] = vi.fn(async (input) => ({
       stagedPaths: input.filePaths,
@@ -1346,6 +1369,47 @@ describe("SourceControlPanel changes", () => {
 
       await page.getByPlaceholder("Commit message").fill("Describe the manual change");
       await expect.element(page.getByRole("button", { name: "Commit all & push" })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("runs a slow click on the button below an empty commit message box", async () => {
+    gitActionMock.runStackedAction.mockRejectedValue(new Error("stop here"));
+    const mounted = await renderPanel({
+      status: makeStatus({
+        refName: "feature/first-click",
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [
+            {
+              path: "src/app.ts",
+              indexStatus: null,
+              worktreeStatus: "modified",
+              insertions: 2,
+              deletions: 1,
+            },
+          ],
+          insertions: 2,
+          deletions: 1,
+        },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await page.getByText("Write message").click();
+      await expect.element(page.getByPlaceholder("Commit message")).toHaveFocus();
+
+      // Held for longer than the box takes to fold.
+      await page.getByRole("button", { name: "Generate, commit all & push" }).click({ delay: 400 });
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(1);
+      });
+      await vi.waitFor(() => {
+        expect(document.querySelector('textarea[placeholder="Commit message"]')).toBeNull();
+      });
     } finally {
       await mounted.cleanup();
     }
@@ -3619,6 +3683,42 @@ describe("SourceControlPanel commit graph", () => {
     }
   });
 
+  it("pushes the first commit of a repository to its default branch without asking", async () => {
+    gitActionMock.runStackedAction.mockRejectedValue(new Error("stop here"));
+    const mounted = await renderPanel({
+      status: makeStatus({
+        refName: "main",
+        isDefaultRef: true,
+        hasUpstream: false,
+        awaitsFirstPush: true,
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [
+            {
+              path: "src/app.ts",
+              indexStatus: null,
+              worktreeStatus: "modified",
+              insertions: 2,
+              deletions: 1,
+            },
+          ],
+          insertions: 2,
+          deletions: 1,
+        },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Generate, commit all & push" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(1);
+      });
+      expect(gitActionMock.runStackedAction.mock.calls[0]?.[0]).not.toHaveProperty("featureBranch");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("syncs the newly checked-out feature branch even when the subsequent push fails", async () => {
     const onActiveBranchChange = vi.fn();
     gitActionMock.runStackedAction.mockRejectedValue(new Error("remote rejected push"));
@@ -3850,6 +3950,7 @@ describe("SourceControlPanel commit graph", () => {
       capabilities: { repositoryIdentity: true, pullRequestDraftPreview: true },
     });
 
+    let currentRef = "main";
     const preparePullRequestDraft = vi.fn(async () => ({
       provider: {
         kind: "github" as const,
@@ -3860,7 +3961,7 @@ describe("SourceControlPanel commit graph", () => {
       baseBranch: "main",
       headBranch: "feature/from-main",
       headSelector: "feature/from-main",
-      expectedBranch: "main",
+      expectedBranch: currentRef,
       expectedHeadSha: "2222222222222222222222222222222222222222",
       needsPush: true,
       existingPr: null,
@@ -3900,6 +4001,31 @@ describe("SourceControlPanel commit graph", () => {
         featureBranch: true,
       });
       await expect.element(page.getByText("(new branch)")).toBeVisible();
+
+      // The branch is made, then the push fails. Trying again goes on from that branch.
+      gitActionMock.runStackedAction.mockImplementation(async () => {
+        currentRef = "feature/from-main";
+        throw new Error("The push stopped.");
+      });
+      const submit = page.getByTestId("create-pr-submit");
+      await expect.element(submit).toBeEnabled();
+      await submit.click();
+      await expect
+        .element(page.getByTestId("create-pr-submit-error"))
+        .toHaveTextContent("The push stopped.");
+      expect(page.getByText("(new branch)").query()).toBeNull();
+      await submit.click();
+      await vi.waitFor(() => expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(2));
+      expect(gitActionMock.runStackedAction.mock.calls[0]?.[0]).toMatchObject({
+        featureBranch: true,
+        expectedBranch: "main",
+      });
+      expect(gitActionMock.runStackedAction.mock.calls[1]?.[0]).toMatchObject({
+        expectedBranch: "feature/from-main",
+      });
+      expect(gitActionMock.runStackedAction.mock.calls[1]?.[0]).not.toMatchObject({
+        featureBranch: true,
+      });
     } finally {
       writePrimaryEnvironmentDescriptor(null);
       await mounted.cleanup();
@@ -4102,7 +4228,7 @@ describe("SourceControlPanel commit graph", () => {
       Object.assign(new Error("Text generation failed in generateCommitMessage: used up"), {
         _tag: "TextGenerationError",
         operation: "generateCommitMessage",
-        detail: "You've hit OpenCode's free limit.",
+        detail: "ServiceUnavailableError: You've hit OpenCode's free limit.",
       }),
     );
     const mounted = await renderPanel({
@@ -4202,6 +4328,30 @@ describe("SourceControlPanel commit graph", () => {
       await button.click();
       await vi.waitFor(() => expect(pulls()).toHaveLength(2));
       expect(gitActionMock.toastClose.mock.calls).toEqual([[pulls()[0]!.loading.id]]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lists GitHub first and shows whole names when publishing", async () => {
+    const mounted = await renderPanel({
+      status: makeStatus({ refName: "main", hasPrimaryRemote: false, hasUpstream: false }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Publish repository" }).click();
+      const names = ["GitHub", "GitLab", "Bitbucket", "Azure DevOps", "Gitea / Forgejo"];
+      const dialog = page.getByRole("dialog");
+      const options = names.map((name) => dialog.getByText(name, { exact: true }).first());
+      for (const option of options) {
+        await expect.element(option).toBeVisible();
+        const element = option.element();
+        expect(element.scrollWidth).toBeLessThanOrEqual(element.clientWidth);
+      }
+      const [first, ...others] = options.map((option) => option.element());
+      for (const other of others) {
+        expect(first!.compareDocumentPosition(other)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      }
     } finally {
       await mounted.cleanup();
     }

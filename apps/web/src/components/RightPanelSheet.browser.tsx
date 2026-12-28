@@ -19,7 +19,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 
 import { RightPanelSheet } from "./RightPanelSheet";
 import { Dialog, DialogPopup, DialogTitle } from "./ui/dialog";
-import { ToastProvider, toastManager } from "./ui/toast";
+import { failureNotice, ToastProvider, toastManager } from "./ui/toast";
 
 const zIndexOf = (element: Element) => Number.parseInt(getComputedStyle(element).zIndex, 10);
 
@@ -84,6 +84,65 @@ describe("RightPanelSheet", () => {
     } finally {
       publishMainAreaStart(0);
       publishMainAreaEndInset(0);
+      await mounted.unmount();
+    }
+  });
+
+  it("shows newer news in front of a notice that stays, and puts failures away", async () => {
+    await page.viewport(1200, 700);
+    const app = (open: boolean) => (
+      <ToastProvider>
+        <Dialog open={open}>
+          <DialogPopup>
+            <DialogTitle>Add a project</DialogTitle>
+          </DialogPopup>
+        </Dialog>
+      </ToastProvider>
+    );
+    const mounted = await render(app(false));
+    /** Notices that aren't leaving, the readable one first. */
+    const titles = () =>
+      Array.from(document.querySelectorAll("[data-slot='toast-title']"))
+        .filter((title) => title.closest("[data-ending-style]") === null)
+        .map((title) => title.textContent);
+
+    try {
+      const committing = toastManager.add({ type: "loading", title: "Pushing" });
+      toastManager.add({ type: "warning", title: "Grok Build is available", timeout: 0 });
+      toastManager.add({ type: "success", title: "Committed" });
+      await vi.waitFor(() =>
+        expect(titles()).toEqual(["Committed", "Grok Build is available", "Pushing"]),
+      );
+      toastManager.update(committing, { type: "error", title: "Couldn't push", timeout: 0 });
+      await vi.waitFor(() =>
+        expect(titles()).toEqual(["Couldn't push", "Committed", "Grok Build is available"]),
+      );
+
+      // The same action failing again, then working.
+      const pushFailed = (reason: string) => failureNotice({ title: "Couldn't push", reason });
+      toastManager.add(pushFailed("No connection."));
+      toastManager.add(pushFailed("The branch is protected."));
+      await vi.waitFor(() =>
+        expect(titles().filter((title) => title === "Couldn't push")).toHaveLength(1),
+      );
+      expect(document.body.textContent).toContain("The branch is protected.");
+      toastManager.closeFailure("Couldn't push");
+      await vi.waitFor(() => expect(titles()).toEqual(["Committed", "Grok Build is available"]));
+
+      // A dialog's own failure goes with it.
+      await mounted.rerender(app(true));
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't clone the project",
+          reason: "The folder is not empty. ".repeat(6),
+          data: { closesWithDialog: true },
+        }),
+      );
+      await vi.waitFor(() => expect(titles()).toContain("Couldn't clone the project"));
+      await mounted.rerender(app(false));
+      await vi.waitFor(() => expect(titles()).not.toContain("Couldn't clone the project"));
+      expect(titles()).toContain("Grok Build is available");
+    } finally {
       await mounted.unmount();
     }
   });

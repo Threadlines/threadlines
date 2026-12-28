@@ -43,7 +43,8 @@ const PACKAGE = "@opencode/cli";
 /** 2.6.7 is a 131 MB download that unpacks to 273 MB. */
 const MAX_DOWNLOAD_BYTES = 600 * 1024 ** 2;
 const MAX_UNPACKED = { maxBytes: 1536 * 1024 ** 2, maxEntries: 1_000 };
-const INSTALL_TIMEOUT = Duration.minutes(20);
+/** Only a backstop: a slow download may take hours, and a stalled one ends by itself. */
+const INSTALL_TIMEOUT = Duration.hours(6);
 /** The first start of a program this size waits for Windows' virus scan. */
 const FIRST_START_TIMEOUT_MS = 120_000;
 const STAGING_PREFIX = ".threadlines-install-";
@@ -314,8 +315,12 @@ const replaceProgram = (
       NodePath.dirname(target),
       `${PREVIOUS_PREFIX}${randomBytes(4).toString("hex")}`,
     );
+    // A virus scanner can hold the new program for a while. Waiting here, with
+    // the old one still in place, keeps the swap below short.
+    const ready = `${candidate}.ready`;
+    yield* managedRename(LABEL, candidate, ready);
     yield* managedRename(LABEL, target, previous);
-    yield* managedRename(LABEL, candidate, target).pipe(
+    yield* managedRename(LABEL, ready, target).pipe(
       Effect.tapError(() => managedRename(LABEL, previous, target).pipe(Effect.ignore)),
     );
     // Still running: the next install deletes it.

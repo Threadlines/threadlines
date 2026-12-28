@@ -1677,6 +1677,8 @@ function DesktopBrowserPanel({
         <NavButton
           label="Forward"
           disabled={!navState.canGoForward}
+          // A narrow panel keeps the room for the address.
+          className={navState.canGoForward ? undefined : "@max-[20rem]/browser:hidden"}
           onClick={() => callWhenReady(() => activeWebview()?.goForward())}
         >
           <ArrowRightIcon className="size-3.5" />
@@ -1685,11 +1687,11 @@ function DesktopBrowserPanel({
           <RotateCwIcon className={cn("size-3.5", navState.loading && "animate-spin")} />
         </NavButton>
 
-        <form className="relative min-w-0 flex-1" onSubmit={submitAddress}>
+        <form className="peer/address relative min-w-0 flex-1" onSubmit={submitAddress}>
           <input
             aria-label="Address"
             data-testid="browser-panel-address"
-            className="w-full truncate rounded-md border border-border bg-background py-1 ps-2 pe-7 font-mono text-[11px] text-muted-foreground outline-none focus:border-ring focus:text-foreground"
+            className="w-full truncate rounded-md border border-border bg-background py-1 ps-2 pe-7 font-mono text-[11px] text-muted-foreground outline-none focus:border-ring focus:text-foreground @max-[20rem]/browser:pe-2"
             placeholder="Search or enter URL"
             ref={addressRef}
             value={addressDraft}
@@ -1710,7 +1712,7 @@ function DesktopBrowserPanel({
                   aria-label="Open in default browser"
                   data-testid="browser-open-external"
                   disabled={activeUrl === null}
-                  className="absolute inset-y-0 end-1 my-auto inline-flex size-5 items-center justify-center rounded text-muted-foreground/60 hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                  className="absolute inset-y-0 end-1 my-auto inline-flex size-5 items-center justify-center rounded text-muted-foreground/60 hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40 @max-[20rem]/browser:hidden"
                   onClick={() => {
                     if (activeUrl !== null) {
                       void window.desktopBridge?.openExternal?.(activeUrl);
@@ -1726,335 +1728,358 @@ function DesktopBrowserPanel({
         </form>
 
         {/* Beside the address they act on, which is also where both reference
-            browsers put them. */}
-        <PageToolControl
-          armed={armedTool}
-          selected={selectedTool}
-          onArm={(tool) => void armTool(tool)}
-          onSelect={(tool) => {
-            setSelectedTool(tool);
-            void armTool(tool, { toggle: false });
-          }}
-        />
-        <BrowserPageErrorsButton
-          url={activeUrl}
-          items={pageErrors}
-          onOpenDiagnostics={() => {
-            setDiagnosticsTab("console");
-            setDiagnosticsOpen(true);
-          }}
-          onAttach={
-            onAttachPageErrors === undefined
-              ? undefined
-              : (attachment) => onAttachPageErrors(attachment, threadKey)
-          }
-        />
-        {isElectron ? (
-          <Tooltip>
-            <TooltipTrigger
+            browsers put them. A narrow panel gives their room to the address
+            while someone types in it, and Tab still reaches them. */}
+        <div className="flex shrink-0 items-center gap-1.5 @max-[20rem]/browser:peer-focus-within/address:w-0 @max-[20rem]/browser:peer-focus-within/address:overflow-hidden">
+          <PageToolControl
+            armed={armedTool}
+            selected={selectedTool}
+            onArm={(tool) => void armTool(tool)}
+            onSelect={(tool) => {
+              setSelectedTool(tool);
+              void armTool(tool, { toggle: false });
+            }}
+          />
+          <BrowserPageErrorsButton
+            url={activeUrl}
+            items={pageErrors}
+            onOpenDiagnostics={() => {
+              setDiagnosticsTab("console");
+              setDiagnosticsOpen(true);
+            }}
+            onAttach={
+              onAttachPageErrors === undefined
+                ? undefined
+                : (attachment) => onAttachPageErrors(attachment, threadKey)
+            }
+          />
+          {isElectron ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
+                    aria-pressed={diagnosticsOpen}
+                    data-testid="browser-toggle-diagnostics"
+                    className={cn(
+                      "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors @max-[20rem]/browser:hidden",
+                      diagnosticsOpen
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground/70 hover:bg-accent hover:text-foreground",
+                    )}
+                    onClick={() => setDiagnosticsOpen((open) => !open)}
+                  />
+                }
+              >
+                <TerminalSquareIcon className="size-3.5" />
+              </TooltipTrigger>
+              <TooltipPopup side="bottom">
+                {diagnosticsOpen ? "Hide diagnostics" : "Console & network"}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
+          <NavButton
+            label={captureConfirmed ? "Screenshot attached" : "Capture screenshot"}
+            onClick={captureScreenshot}
+            testId="browser-screenshot"
+            className="@max-[20rem]/browser:hidden"
+          >
+            {captureConfirmed ? (
+              <CheckIcon
+                className="size-3.5 text-primary-readable"
+                data-testid="browser-screenshot-confirmed"
+              />
+            ) : (
+              <CameraIcon className="size-3.5" />
+            )}
+          </NavButton>
+          <Menu>
+            <MenuTrigger
               render={
                 <button
                   type="button"
-                  aria-label={diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
-                  aria-pressed={diagnosticsOpen}
-                  data-testid="browser-toggle-diagnostics"
-                  className={cn(
-                    "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors",
-                    diagnosticsOpen
-                      ? "bg-accent text-foreground"
-                      : "text-muted-foreground/70 hover:bg-accent hover:text-foreground",
-                  )}
-                  onClick={() => setDiagnosticsOpen((open) => !open)}
+                  aria-label="Browser options"
+                  data-testid="browser-overflow"
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 hover:bg-accent hover:text-foreground"
                 />
               }
             >
-              <TerminalSquareIcon className="size-3.5" />
-            </TooltipTrigger>
-            <TooltipPopup side="bottom">
-              {diagnosticsOpen ? "Hide diagnostics" : "Console & network"}
-            </TooltipPopup>
-          </Tooltip>
-        ) : null}
-        <NavButton
-          label={captureConfirmed ? "Screenshot attached" : "Capture screenshot"}
-          onClick={captureScreenshot}
-          testId="browser-screenshot"
-        >
-          {captureConfirmed ? (
-            <CheckIcon
-              className="size-3.5 text-primary-readable"
-              data-testid="browser-screenshot-confirmed"
-            />
-          ) : (
-            <CameraIcon className="size-3.5" />
-          )}
-        </NavButton>
-        <Menu>
-          <MenuTrigger
-            render={
-              <button
-                type="button"
-                aria-label="Browser options"
-                data-testid="browser-overflow"
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 hover:bg-accent hover:text-foreground"
-              />
-            }
-          >
-            <MoreVerticalIcon className="size-3.5" />
-          </MenuTrigger>
-          <MenuPopup align="end">
-            <MenuItem
-              data-testid="browser-new-private-tab"
-              onClick={() => openTab(threadRef, true, { ephemeral: true })}
-            >
-              New private tab
-            </MenuItem>
-            <MenuItem data-testid="browser-find-in-page" onClick={openFindBar}>
-              Find in page
-            </MenuItem>
-            <MenuItem onClick={() => reloadActiveTab(true)}>Hard reload</MenuItem>
-            <MenuItem data-testid="browser-toggle-device-bar" onClick={toggleDeviceToolbar}>
-              {deviceToolbarOpen ? "Hide device toolbar" : "Show device toolbar"}
-            </MenuItem>
-            <MenuItem
-              data-testid="browser-menu-diagnostics"
-              onClick={() => setDiagnosticsOpen((open) => !open)}
-            >
-              {diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
-            </MenuItem>
-            <MenuItem
-              data-testid="browser-pin-before"
-              disabled={!isElectron || activeTabId === ""}
-              onClick={pinBeforeCapture}
-            >
-              {pinnedBefore === null ? "Pin before capture" : "Update before capture"}
-            </MenuItem>
-            <MenuItem
-              data-testid="browser-record-flow"
-              disabled={
-                !isElectron ||
-                activeTabId === "" ||
-                window.desktopBridge?.previewStartFlowRecording === undefined
-              }
-              onClick={() => {
-                if (recordingSession !== null) {
-                  stopFlowRecording();
-                } else {
-                  startFlowRecording();
-                }
-              }}
-            >
-              {recordingSession !== null ? "Stop & attach recording" : "Record flow"}
-            </MenuItem>
-            <MenuSeparator />
-            <MenuRadioGroup
-              value={appearance}
-              onValueChange={(value) => setAppearance(value as BrowserAppearance)}
-            >
-              {/* The label belongs to the group: Base UI reads its context, and
-                  outside one it throws and takes the whole menu with it. */}
-              <MenuGroupLabel>Appearance</MenuGroupLabel>
-              {(["system", "light", "dark"] as const).map((value) => (
-                <MenuRadioItem key={value} value={value} closeOnClick>
-                  {value === "system" ? "Follow app" : value === "light" ? "Light" : "Dark"}
-                </MenuRadioItem>
-              ))}
-            </MenuRadioGroup>
-            {approvalsProjectId === null ? null : (
-              <>
-                <MenuSeparator />
-                <MenuRadioGroup
-                  value={projectPolicy ?? "default"}
-                  onValueChange={(value) =>
-                    setProjectPolicy(value === "default" ? null : (value as AgentBrowserSitePolicy))
+              <MoreVerticalIcon className="size-3.5" />
+            </MenuTrigger>
+            <MenuPopup align="end">
+              <MenuItem
+                data-testid="browser-new-private-tab"
+                onClick={() => openTab(threadRef, true, { ephemeral: true })}
+              >
+                New private tab
+              </MenuItem>
+              <MenuItem data-testid="browser-find-in-page" onClick={openFindBar}>
+                Find in page
+              </MenuItem>
+              <MenuItem onClick={() => reloadActiveTab(true)}>Hard reload</MenuItem>
+              <MenuItem data-testid="browser-toggle-device-bar" onClick={toggleDeviceToolbar}>
+                {deviceToolbarOpen ? "Hide device toolbar" : "Show device toolbar"}
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-menu-diagnostics"
+                onClick={() => setDiagnosticsOpen((open) => !open)}
+              >
+                {diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
+              </MenuItem>
+              <MenuItem data-testid="browser-menu-screenshot" onClick={captureScreenshot}>
+                Capture screenshot
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-menu-open-external"
+                disabled={activeUrl === null}
+                onClick={() => {
+                  if (activeUrl !== null) {
+                    void window.desktopBridge?.openExternal?.(activeUrl);
                   }
-                >
-                  <MenuGroupLabel>Sites agents can visit here</MenuGroupLabel>
-                  <MenuRadioItem value="default" closeOnClick data-testid="browser-sites-default">
-                    {`Use default (${defaultPolicy === "any" ? "Any site" : "Ask first"})`}
-                  </MenuRadioItem>
-                  <MenuRadioItem value="ask" closeOnClick data-testid="browser-sites-ask">
-                    Ask first
-                  </MenuRadioItem>
-                  <MenuRadioItem value="any" closeOnClick data-testid="browser-sites-any">
-                    Any site
-                  </MenuRadioItem>
-                </MenuRadioGroup>
-                {access.allowAll || access.approvedHosts.length === 0 ? null : (
-                  <MenuSub>
-                    <MenuSubTrigger data-testid="browser-allowed-sites">
-                      Allowed sites
-                    </MenuSubTrigger>
-                    <MenuSubPopup className="max-w-64">
-                      <MenuGroup>
-                        <MenuGroupLabel>Click a site to remove it</MenuGroupLabel>
-                        {access.approvedHosts.map((host) => (
-                          <MenuItem key={host} onClick={() => removeHost(host)}>
-                            <span className="truncate">{host}</span>
-                          </MenuItem>
-                        ))}
-                      </MenuGroup>
-                    </MenuSubPopup>
-                  </MenuSub>
-                )}
-                {(access.trustedCertificates ?? []).length === 0 ? null : (
-                  <MenuSub>
-                    <MenuSubTrigger data-testid="browser-trusted-certificates">
-                      Trusted certificates
-                    </MenuSubTrigger>
-                    <MenuSubPopup className="max-w-72">
-                      <MenuGroup>
-                        <MenuGroupLabel>Click one to stop trusting it</MenuGroupLabel>
-                        {(access.trustedCertificates ?? []).map((certificate) => (
-                          <MenuItem
-                            key={`${certificate.host} ${certificate.fingerprint}`}
-                            onClick={() => removeTrustedCertificate(certificate)}
-                          >
-                            <span className="truncate">{certificate.host}</span>
-                            <span className="ms-auto shrink-0 font-mono text-[11px] text-muted-foreground">
-                              {certificate.fingerprint.replace(/^sha256\//, "").slice(0, 8)}
-                            </span>
-                          </MenuItem>
-                        ))}
-                      </MenuGroup>
-                    </MenuSubPopup>
-                  </MenuSub>
-                )}
-              </>
-            )}
-            <MenuSeparator />
-            <MenuItem
-              disabled={activeUrl === null}
-              onClick={() => {
-                if (activeUrl !== null) {
-                  void window.desktopBridge?.openExternal?.(activeUrl);
+                }}
+              >
+                Open in default browser
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-pin-before"
+                disabled={!isElectron || activeTabId === ""}
+                onClick={pinBeforeCapture}
+              >
+                {pinnedBefore === null ? "Pin before capture" : "Update before capture"}
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-record-flow"
+                disabled={
+                  !isElectron ||
+                  activeTabId === "" ||
+                  window.desktopBridge?.previewStartFlowRecording === undefined
                 }
-              }}
-            >
-              Open in default browser
-            </MenuItem>
-            <MenuItem
-              disabled={activeUrl === null}
-              onClick={() => {
-                if (activeUrl !== null) void copyWithNotice(activeUrl, "address");
-              }}
-            >
-              Copy address
-            </MenuItem>
-            <MenuItem data-testid="browser-open-devtools" onClick={openActiveDevTools}>
-              Open developer tools
-            </MenuItem>
-            <MenuSeparator />
-            <MenuRadioGroup
-              value={browserSignIns}
-              onValueChange={(value) => updateSettings({ browserSignIns: value as BrowserSignIns })}
-            >
-              <MenuGroupLabel>Sign-ins</MenuGroupLabel>
-              <MenuRadioItem value="shared" closeOnClick data-testid="browser-signins-shared">
-                Shared across projects
-              </MenuRadioItem>
-              <MenuRadioItem value="separate" closeOnClick data-testid="browser-signins-separate">
-                Separate per project
-              </MenuRadioItem>
-            </MenuRadioGroup>
-            <MenuSeparator />
-            {/* Acts on this tab's profile: private tab, this project's own, or shared. */}
-            <MenuItem
-              data-testid="browser-import-cookies"
-              disabled={
-                activePartition === null || window.desktopBridge?.previewImportCookies === undefined
-              }
-              onClick={() => {
-                if (activePartition === null) return;
-                void window.desktopBridge
-                  ?.previewImportCookies?.({ partition: activePartition })
-                  .then((result) => {
-                    if (result.cancelled) return;
-                    if (result.imported === 0) {
-                      toastManager.add({
-                        type: "info",
-                        title: "No cookies imported",
-                        description:
-                          result.skipped > 0
-                            ? `${result.skipped} expired or invalid entries were skipped.`
-                            : "The selected file contained no usable cookies.",
-                      });
-                      return;
+                onClick={() => {
+                  if (recordingSession !== null) {
+                    stopFlowRecording();
+                  } else {
+                    startFlowRecording();
+                  }
+                }}
+              >
+                {recordingSession !== null ? "Stop & attach recording" : "Record flow"}
+              </MenuItem>
+              <MenuSeparator />
+              <MenuRadioGroup
+                value={appearance}
+                onValueChange={(value) => setAppearance(value as BrowserAppearance)}
+              >
+                {/* The label belongs to the group: Base UI reads its context, and
+                  outside one it throws and takes the whole menu with it. */}
+                <MenuGroupLabel>Appearance</MenuGroupLabel>
+                {(["system", "light", "dark"] as const).map((value) => (
+                  <MenuRadioItem key={value} value={value} closeOnClick>
+                    {value === "system" ? "Follow app" : value === "light" ? "Light" : "Dark"}
+                  </MenuRadioItem>
+                ))}
+              </MenuRadioGroup>
+              {approvalsProjectId === null ? null : (
+                <>
+                  <MenuSeparator />
+                  <MenuRadioGroup
+                    value={projectPolicy ?? "default"}
+                    onValueChange={(value) =>
+                      setProjectPolicy(
+                        value === "default" ? null : (value as AgentBrowserSitePolicy),
+                      )
                     }
-                    toastManager.add({
-                      type: "success",
-                      title: `Imported ${result.imported} cookie${result.imported === 1 ? "" : "s"}`,
-                      description: `Loaded for ${result.hosts.length} site${result.hosts.length === 1 ? "" : "s"}${result.failed > 0 ? ` (${result.failed} failed)` : ""}.`,
-                    });
-                  })
-                  .catch((error: unknown) => {
-                    toastManager.add(
-                      failureNotice({
-                        title: "Couldn't import cookies",
-                        reason: error instanceof Error ? error.message : String(error),
-                      }),
-                    );
-                  });
-              }}
-            >
-              Import cookies…
-            </MenuItem>
-            <MenuItem
-              data-testid="browser-clear-cache"
-              disabled={activePartition === null}
-              onClick={() => {
-                if (activePartition === null) {
-                  return;
+                  >
+                    <MenuGroupLabel>Sites agents can visit here</MenuGroupLabel>
+                    <MenuRadioItem value="default" closeOnClick data-testid="browser-sites-default">
+                      {`Use default (${defaultPolicy === "any" ? "Any site" : "Ask first"})`}
+                    </MenuRadioItem>
+                    <MenuRadioItem value="ask" closeOnClick data-testid="browser-sites-ask">
+                      Ask first
+                    </MenuRadioItem>
+                    <MenuRadioItem value="any" closeOnClick data-testid="browser-sites-any">
+                      Any site
+                    </MenuRadioItem>
+                  </MenuRadioGroup>
+                  {access.allowAll || access.approvedHosts.length === 0 ? null : (
+                    <MenuSub>
+                      <MenuSubTrigger data-testid="browser-allowed-sites">
+                        Allowed sites
+                      </MenuSubTrigger>
+                      <MenuSubPopup className="max-w-64">
+                        <MenuGroup>
+                          <MenuGroupLabel>Click a site to remove it</MenuGroupLabel>
+                          {access.approvedHosts.map((host) => (
+                            <MenuItem key={host} onClick={() => removeHost(host)}>
+                              <span className="truncate">{host}</span>
+                            </MenuItem>
+                          ))}
+                        </MenuGroup>
+                      </MenuSubPopup>
+                    </MenuSub>
+                  )}
+                  {(access.trustedCertificates ?? []).length === 0 ? null : (
+                    <MenuSub>
+                      <MenuSubTrigger data-testid="browser-trusted-certificates">
+                        Trusted certificates
+                      </MenuSubTrigger>
+                      <MenuSubPopup className="max-w-72">
+                        <MenuGroup>
+                          <MenuGroupLabel>Click one to stop trusting it</MenuGroupLabel>
+                          {(access.trustedCertificates ?? []).map((certificate) => (
+                            <MenuItem
+                              key={`${certificate.host} ${certificate.fingerprint}`}
+                              onClick={() => removeTrustedCertificate(certificate)}
+                            >
+                              <span className="truncate">{certificate.host}</span>
+                              <span className="ms-auto shrink-0 font-mono text-[11px] text-muted-foreground">
+                                {certificate.fingerprint.replace(/^sha256\//, "").slice(0, 8)}
+                              </span>
+                            </MenuItem>
+                          ))}
+                        </MenuGroup>
+                      </MenuSubPopup>
+                    </MenuSub>
+                  )}
+                </>
+              )}
+              <MenuSeparator />
+              <MenuItem
+                disabled={activeUrl === null}
+                onClick={() => {
+                  if (activeUrl !== null) {
+                    void window.desktopBridge?.openExternal?.(activeUrl);
+                  }
+                }}
+              >
+                Open in default browser
+              </MenuItem>
+              <MenuItem
+                disabled={activeUrl === null}
+                onClick={() => {
+                  if (activeUrl !== null) void copyWithNotice(activeUrl, "address");
+                }}
+              >
+                Copy address
+              </MenuItem>
+              <MenuItem data-testid="browser-open-devtools" onClick={openActiveDevTools}>
+                Open developer tools
+              </MenuItem>
+              <MenuSeparator />
+              <MenuRadioGroup
+                value={browserSignIns}
+                onValueChange={(value) =>
+                  updateSettings({ browserSignIns: value as BrowserSignIns })
                 }
-                void window.desktopBridge
-                  ?.previewClearCache?.({ partition: activePartition })
-                  .then(() => {
-                    callWhenReady(() => webviewFor(activeTabId)?.reloadIgnoringCache());
-                  })
-                  .catch(() => {
-                    toastManager.add(failureNotice({ title: "Couldn't clear the cache" }));
-                  });
-              }}
-            >
-              Clear cache
-            </MenuItem>
-            <MenuItem
-              data-testid="browser-clear-data"
-              disabled={activePartition === null}
-              onClick={() => {
-                if (activePartition === null) {
-                  return;
+              >
+                <MenuGroupLabel>Sign-ins</MenuGroupLabel>
+                <MenuRadioItem value="shared" closeOnClick data-testid="browser-signins-shared">
+                  Shared across projects
+                </MenuRadioItem>
+                <MenuRadioItem value="separate" closeOnClick data-testid="browser-signins-separate">
+                  Separate per project
+                </MenuRadioItem>
+              </MenuRadioGroup>
+              <MenuSeparator />
+              {/* Acts on this tab's profile: private tab, this project's own, or shared. */}
+              <MenuItem
+                data-testid="browser-import-cookies"
+                disabled={
+                  activePartition === null ||
+                  window.desktopBridge?.previewImportCookies === undefined
                 }
-                // Signing out of the preview is the point, so the desktop
-                // reloads every open tab of the profile after clearing: a page
-                // would otherwise keep looking signed in from memory.
-                const clear = () =>
-                  window.desktopBridge
-                    ?.previewClearBrowsingData?.({ partition: activePartition })
-                    .catch(() => {
+                onClick={() => {
+                  if (activePartition === null) return;
+                  void window.desktopBridge
+                    ?.previewImportCookies?.({ partition: activePartition })
+                    .then((result) => {
+                      if (result.cancelled) return;
+                      if (result.imported === 0) {
+                        toastManager.add({
+                          type: "info",
+                          title: "No cookies imported",
+                          description:
+                            result.skipped > 0
+                              ? `${result.skipped} expired or invalid entries were skipped.`
+                              : "The selected file contained no usable cookies.",
+                        });
+                        return;
+                      }
+                      toastManager.add({
+                        type: "success",
+                        title: `Imported ${result.imported} cookie${result.imported === 1 ? "" : "s"}`,
+                        description: `Loaded for ${result.hosts.length} site${result.hosts.length === 1 ? "" : "s"}${result.failed > 0 ? ` (${result.failed} failed)` : ""}.`,
+                      });
+                    })
+                    .catch((error: unknown) => {
                       toastManager.add(
-                        failureNotice({ title: "Couldn't clear cookies and storage" }),
+                        failureNotice({
+                          title: "Couldn't import cookies",
+                          reason: error instanceof Error ? error.message : String(error),
+                        }),
                       );
                     });
-                if (!isSharedActivePartition) {
-                  void clear();
-                  return;
-                }
-                // Shared, it reaches past this project, so it asks first.
-                void ensureLocalApi()
-                  .dialogs.confirm(
-                    [
-                      "Clear cookies and storage for every project?",
-                      "Sign-ins are shared, so you'll be signed out of every site in the built-in browser, in every project on this computer.",
-                    ].join("\n"),
-                  )
-                  .then((confirmed) => (confirmed ? clear() : undefined));
-              }}
-            >
-              Clear cookies and storage
-            </MenuItem>
-          </MenuPopup>
-        </Menu>
+                }}
+              >
+                Import cookies…
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-clear-cache"
+                disabled={activePartition === null}
+                onClick={() => {
+                  if (activePartition === null) {
+                    return;
+                  }
+                  void window.desktopBridge
+                    ?.previewClearCache?.({ partition: activePartition })
+                    .then(() => {
+                      callWhenReady(() => webviewFor(activeTabId)?.reloadIgnoringCache());
+                    })
+                    .catch(() => {
+                      toastManager.add(failureNotice({ title: "Couldn't clear the cache" }));
+                    });
+                }}
+              >
+                Clear cache
+              </MenuItem>
+              <MenuItem
+                data-testid="browser-clear-data"
+                disabled={activePartition === null}
+                onClick={() => {
+                  if (activePartition === null) {
+                    return;
+                  }
+                  // Signing out of the preview is the point, so the desktop
+                  // reloads every open tab of the profile after clearing: a page
+                  // would otherwise keep looking signed in from memory.
+                  const clear = () =>
+                    window.desktopBridge
+                      ?.previewClearBrowsingData?.({ partition: activePartition })
+                      .catch(() => {
+                        toastManager.add(
+                          failureNotice({ title: "Couldn't clear cookies and storage" }),
+                        );
+                      });
+                  if (!isSharedActivePartition) {
+                    void clear();
+                    return;
+                  }
+                  // Shared, it reaches past this project, so it asks first.
+                  void ensureLocalApi()
+                    .dialogs.confirm(
+                      [
+                        "Clear cookies and storage for every project?",
+                        "Sign-ins are shared, so you'll be signed out of every site in the built-in browser, in every project on this computer.",
+                      ].join("\n"),
+                    )
+                    .then((confirmed) => (confirmed ? clear() : undefined));
+                }}
+              >
+                Clear cookies and storage
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
+        </div>
       </div>
 
       {/* One agent line, whichever it has to say: a pending question replaces
@@ -2780,6 +2805,7 @@ function NavButton({
   active,
   onClick,
   testId,
+  className,
   children,
 }: {
   label: string;
@@ -2787,6 +2813,7 @@ function NavButton({
   active?: boolean;
   onClick: () => void;
   testId?: string;
+  className?: string | undefined;
   children: React.ReactNode;
 }) {
   return (
@@ -2802,6 +2829,7 @@ function NavButton({
             className={cn(
               "inline-flex size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40",
               active === true ? "bg-accent text-foreground" : "text-muted-foreground/70",
+              className,
             )}
           />
         }

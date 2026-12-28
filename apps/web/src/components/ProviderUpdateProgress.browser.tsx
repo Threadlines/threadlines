@@ -25,6 +25,7 @@ import {
   endProviderUpdateRun,
   resetProviderUpdateRunStoreForTests,
   stopProviderUpdateBlockersAndUpdate,
+  useProviderUpdateRunStore,
 } from "../providerUpdateRunStore";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../rpc/atomRegistry";
 import { setServerConfigSnapshot } from "../rpc/serverState";
@@ -218,6 +219,59 @@ describe("ProviderUpdateProgress", () => {
       expect(noticeTitles()).toEqual([]);
       useSecondAgentDialogStore.setState({ isOnScreen: false });
       await vi.waitFor(() => expect(noticeTitles()).toEqual(["Updating Codex"]));
+    } finally {
+      useSecondAgentDialogStore.setState({ isOnScreen: false });
+      await mounted.unmount();
+    }
+  });
+
+  it("leaves failed installs to the setup rows, and puts away a notice once a retry worked", async () => {
+    const missing = (name: "codex" | "claudeAgent", state: ServerProvider["updateState"]) => ({
+      ...claudeProvider(state),
+      instanceId: ProviderInstanceId.make(name),
+      driver: ProviderDriverKind.make(name),
+      installed: false,
+      version: null,
+    });
+    const failed = {
+      ...running,
+      status: "failed" as const,
+      finishedAt: "2026-10-23T10:02:00.000Z",
+      message: "Couldn't reach the download site.",
+    };
+    useSecondAgentDialogStore.setState({ isOnScreen: true });
+    setServerConfigSnapshot(
+      serverConfigWithProviders([missing("codex", running), missing("claudeAgent", running)]),
+    );
+    const mounted = await mountProgress();
+
+    try {
+      setServerConfigSnapshot(
+        serverConfigWithProviders([missing("codex", failed), missing("claudeAgent", failed)]),
+      );
+      await vi.waitFor(() => expect(useProviderUpdateRunStore.getState().run).toBeNull());
+      expect(noticeTitles()).toEqual([]);
+
+      // With no rows on screen, the same failure is a notice of its own.
+      useSecondAgentDialogStore.setState({ isOnScreen: false });
+      setServerConfigSnapshot(
+        serverConfigWithProviders([missing("codex", running), missing("claudeAgent", running)]),
+      );
+      await vi.waitFor(() => expect(noticeTitles()).toEqual(["Installing Codex and Claude"]));
+      setServerConfigSnapshot(
+        serverConfigWithProviders([missing("codex", failed), missing("claudeAgent", failed)]),
+      );
+      await vi.waitFor(() => expect(noticeTitles()).toEqual(["Couldn't install 2 agents"]));
+
+      const codexInstalled = serverConfig({ ...failed, status: "succeeded" }).providers[0]!;
+      setServerConfigSnapshot(
+        serverConfigWithProviders([codexInstalled, missing("claudeAgent", failed)]),
+      );
+      await vi.waitFor(() => expect(noticeTitles()).toEqual(["Couldn't install Claude"]));
+      setServerConfigSnapshot(
+        serverConfigWithProviders([codexInstalled, claudeProvider(undefined, "2.1.185")]),
+      );
+      await vi.waitFor(() => expect(noticeTitles()).toEqual([]));
     } finally {
       useSecondAgentDialogStore.setState({ isOnScreen: false });
       await mounted.unmount();

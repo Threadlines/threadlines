@@ -254,6 +254,31 @@ export function sourceControlHostLabel(
     : resolveChangeRequestPresentationForKind(kind).providerName;
 }
 
+const SOURCE_CONTROL_TOOL_NAMES: Partial<Record<SourceControlProviderKind, string>> = {
+  github: "GitHub CLI",
+  gitlab: "GitLab CLI",
+  "azure-devops": "Azure CLI",
+};
+
+/**
+ * Why a host's command line tool can't be used, in plain words: it isn't
+ * installed, or nobody is signed in. Null when `detail` says something else.
+ */
+export function describeSourceControlToolFailure(
+  kind: SourceControlProviderKind,
+  detail: string,
+): string | null {
+  const tool = SOURCE_CONTROL_TOOL_NAMES[kind];
+  if (tool !== undefined && /not available on PATH/iu.test(detail)) {
+    return `${tool} isn't installed. Set it up in Settings, under Source Control, then try again.`;
+  }
+  if (/\bis not authenticated\b/iu.test(detail)) {
+    const { providerName } = resolveChangeRequestPresentationForKind(kind);
+    return `You aren't signed in to ${providerName}. Sign in from Settings, under Source Control, then try again.`;
+  }
+  return null;
+}
+
 function parseRemoteHost(remoteUrl: string): string | null {
   const trimmed = remoteUrl.trim();
   if (trimmed.length === 0) {

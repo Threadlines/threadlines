@@ -12,6 +12,7 @@ import type {
   ServerProvider,
   SetupTelemetryEvent,
 } from "@threadlines/contracts";
+import { useQuery } from "@tanstack/react-query";
 import * as Schema from "effect/Schema";
 import { useEffect } from "react";
 
@@ -21,6 +22,7 @@ import {
   usePrimaryEnvironmentDescriptor,
 } from "../../environments/primary";
 import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
+import { projectSearchEntriesQueryOptions } from "../../lib/projectReactQuery";
 import { readLocalApi } from "../../localApi";
 import { selectHasUserMessage, selectIsFirstChat, useStore } from "../../store";
 import { isProviderReady } from "../settings/agentStatus";
@@ -40,23 +42,48 @@ const PROJECT_PROMPTS: ReadonlyArray<StarterPrompt> = [
   { id: "review_recent_changes", text: "Review recent changes" },
   { id: "find_small_bug", text: "Find a small bug and show me the fix" },
 ];
+/** For a folder with nothing in it yet: there is no code to explain or fix. */
+const EMPTY_PROJECT_PROMPTS: ReadonlyArray<StarterPrompt> = [
+  { id: "plan_new_project", text: "Help me plan a new project" },
+  { id: "make_web_page", text: "Make a simple web page" },
+  { id: "suggest_coding_project", text: "Suggest a coding project" },
+];
 
 export function starterPrompts(
   isGeneralChat: boolean,
   /** False once the project's folder is known to hold no repository, so no changes to review. */
   hasRepository = true,
+  /** True once the project's folder is known to hold no files. */
+  isEmpty = false,
 ): ReadonlyArray<StarterPrompt> {
   if (isGeneralChat) return GENERAL_CHAT_PROMPTS;
+  if (isEmpty) return EMPTY_PROJECT_PROMPTS;
   return hasRepository
     ? PROJECT_PROMPTS
     : PROJECT_PROMPTS.filter((prompt) => prompt.id !== "review_recent_changes");
+}
+
+/** Whether a project's folder is known to hold no files. No folder to read: false. */
+export function useIsEmptyProject(environmentId: EnvironmentId | null, cwd: string | null) {
+  const { data, isPlaceholderData } = useQuery(
+    projectSearchEntriesQueryOptions({
+      environmentId,
+      cwd,
+      query: "",
+      allowEmptyQuery: true,
+      limit: 1,
+    }),
+  );
+  return !isPlaceholderData && data?.entries.length === 0;
 }
 
 /** Which suggestion a message was, if it was one. */
 export function suggestionOf(text: string): FirstChatSuggestion | null {
   const sent = text.trim();
   return (
-    [...PROJECT_PROMPTS, ...GENERAL_CHAT_PROMPTS].find((prompt) => prompt.text === sent)?.id ?? null
+    [...PROJECT_PROMPTS, ...EMPTY_PROJECT_PROMPTS, ...GENERAL_CHAT_PROMPTS].find(
+      (prompt) => prompt.text === sent,
+    )?.id ?? null
   );
 }
 
@@ -164,15 +191,12 @@ export function useFirstChatSteps(input: {
       useComposerDraftStore.getState().getComposerDraft(composerTarget)?.prompt.trim() ?? "";
     // Not typed: words the draft opened with (an issue's text), and a clicked
     // suggestion, which passes through the box and is its own step.
-    const untyped = new Set([
-      "",
-      readPrompt(),
-      ...starterPrompts(isGeneralChat).map(({ text }) => text),
-    ]);
+    const untyped = new Set(["", readPrompt()]);
     return useComposerDraftStore.subscribe(() => {
-      if (!untyped.has(readPrompt())) {
+      const prompt = readPrompt();
+      if (!untyped.has(prompt) && suggestionOf(prompt) === null) {
         recordFirstChatStep(environmentId, { kind: "first_chat_typing_started" });
       }
     });
-  }, [composerTarget, environmentId, isFirstChat, isGeneralChat]);
+  }, [composerTarget, environmentId, isFirstChat]);
 }

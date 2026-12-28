@@ -20,6 +20,7 @@ import {
   normalizeSourceControlAuthHost,
   resolveRemoteCloneProtocol,
 } from "@threadlines/shared/sourceControl";
+import type { PlaceId } from "@threadlines/shared/appPlaces";
 import { shortenHomePath } from "@threadlines/shared/path";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -93,6 +94,7 @@ import { getLatestThreadForProject } from "../../lib/threadSort";
 import { cn, isMacPlatform, newCommandId, newProjectId } from "../../lib/utils";
 import { waitForProjectInStore } from "../../lib/waitForProject";
 import { readLocalApi } from "../../localApi";
+import { nextPlaceArrivalHash } from "../../placeArrival";
 import { useServerKeybindings } from "../../rpc/serverState";
 import {
   selectProjectsAcrossEnvironments,
@@ -126,6 +128,7 @@ import {
   CommandTitle,
 } from "../ui/command";
 import { Kbd, KbdGroup } from "../ui/kbd";
+import { Spinner } from "../ui/spinner";
 import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
@@ -266,6 +269,7 @@ function remoteProjectInputPlaceholder(flow: AddProjectCloneFlow | null): string
   return `Enter ${remoteProjectSourceLabel(flow.source)} repository (${remoteProjectSourcePathHint(flow.source)})`;
 }
 
+/** The ones ready to use first, each group in the list's own order: GitHub leads. */
 function sortAddProjectProviderSources(
   readinessBySource: AddProjectRemoteSourceReadiness,
 ): ReadonlyArray<AddProjectRemoteProviderKind> {
@@ -275,7 +279,7 @@ function sortAddProjectProviderSources(
     if (leftReady !== rightReady) {
       return leftReady ? -1 : 1;
     }
-    return remoteProjectSourceLabel(left).localeCompare(remoteProjectSourceLabel(right));
+    return 0;
   });
 }
 
@@ -345,7 +349,7 @@ function buildAddProjectRemoteSourceReadiness(
 ): AddProjectRemoteSourceReadiness {
   const unavailable = {
     ready: false,
-    hint: "Provider status unavailable. Open Settings -> Source Control and rescan.",
+    hint: "Threadlines hasn't checked this yet. Check it in Settings, under Source Control.",
   } as const;
   const defaultReadiness: AddProjectRemoteSourceReadiness = {
     url: { ready: true, hint: null },
@@ -363,6 +367,21 @@ function buildAddProjectRemoteSourceReadiness(
   const providerByKind = new Map(
     discovery.sourceControlProviders.map((provider) => [provider.kind, provider]),
   );
+  if (discovery.versionControlSystems.some((it) => it.kind === "git" && it.status === "missing")) {
+    const needsGit = {
+      ready: false,
+      hint: "Cloning needs Git, which isn't installed on this computer. Set it up in Settings, under Source Control.",
+    } as const;
+    return {
+      url: needsGit,
+      github: needsGit,
+      gitlab: needsGit,
+      bitbucket: needsGit,
+      "azure-devops": needsGit,
+      gitea: needsGit,
+    };
+  }
+
   const readiness = { ...defaultReadiness };
 
   for (const source of REMOTE_PROJECT_SOURCES) {
@@ -385,7 +404,7 @@ function buildAddProjectRemoteSourceReadiness(
         ready: false,
         hint:
           Option.getOrNull(provider.auth.detail) ??
-          `${provider.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
+          `You aren't signed in to ${provider.label}. Sign in from Settings, under Source Control.`,
       };
       continue;
     }
@@ -501,6 +520,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   const [newProjectSubmitError, setNewProjectSubmitError] = useState<string | null>(null);
   const [isRemoteProjectLookingUp, setIsRemoteProjectLookingUp] = useState(false);
   const [isRemoteProjectCloning, setIsRemoteProjectCloning] = useState(false);
+  const cloneAbortRef = useRef<AbortController | null>(null);
+  const cloneFailureNoticeRef = useRef<string | null>(null);
   // The clone step on screen now, for a lookup that answers after the user
   // went Back or picked another computer.
   const cloneFlowRef = useRef<AddProjectCloneFlow | null>(null);
@@ -720,40 +741,40 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     createFlowEnvironmentId,
     "vcsJujutsu",
   );
-  const [createFlowJjAvailable, setCreateFlowJjAvailable] = useState(false);
+  const [createFlowTools, setCreateFlowTools] = useState({ jjInstalled: false, gitMissing: false });
+  const createFlowJjAvailable = createFlowSupportsJujutsu && createFlowTools.jjInstalled;
+  const createFlowGitMissing = createFlowTools.gitMissing;
 
   useEffect(() => {
-    if (!createFlowEnvironmentId || !createFlowSupportsJujutsu) {
-      setCreateFlowJjAvailable(false);
-      return;
-    }
-    const isJjInstalled = (
-      discovery: ReturnType<typeof getSourceControlDiscoverySnapshot>["data"],
-    ) =>
-      discovery?.versionControlSystems.some(
-        (item) => item.kind === "jj" && item.implemented && item.status === "available",
-      ) === true;
+    if (!createFlowEnvironmentId) return;
+    const show = (discovery: SourceControlDiscoveryResult | null) => {
+      const systems = discovery?.versionControlSystems ?? [];
+      const gitMissing = systems.some((item) => item.kind === "git" && item.status === "missing");
+      setCreateFlowTools({
+        jjInstalled: systems.some(
+          (item) => item.kind === "jj" && item.implemented && item.status === "available",
+        ),
+        gitMissing,
+      });
+      return gitMissing;
+    };
 
     const cached = getSourceControlDiscoverySnapshot({
       environmentId: createFlowEnvironmentId,
     }).data;
-    if (cached !== null) {
-      setCreateFlowJjAvailable(isJjInstalled(cached));
-      return;
-    }
-    setCreateFlowJjAvailable(false);
+    const gitWasMissing = show(cached);
+    // Git may have been installed since it was last looked for.
+    if (cached !== null && !gitWasMissing) return;
     let cancelled = false;
     void refreshSourceControlDiscovery({ environmentId: createFlowEnvironmentId }).then(
       (discovery) => {
-        if (!cancelled) {
-          setCreateFlowJjAvailable(isJjInstalled(discovery));
-        }
+        if (!cancelled && discovery !== null) show(discovery);
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [createFlowEnvironmentId, createFlowSupportsJujutsu]);
+  }, [createFlowEnvironmentId]);
 
   const supportsMultiHostBrowse = useConnectedComputerCapability(
     repositorySelectionEnvironmentId,
@@ -994,10 +1015,17 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     [],
   );
 
-  const openSourceControlSettings = useCallback(() => {
-    closeDialog();
-    void navigate({ to: "/settings/source-control" });
-  }, [closeDialog, navigate]);
+  const openSourceControlSettings = useCallback(
+    (environmentId: EnvironmentId, place: PlaceId) => {
+      closeDialog();
+      void navigate({
+        to: "/settings/source-control",
+        search: { environment: environmentId },
+        hash: nextPlaceArrivalHash(place),
+      });
+    },
+    [closeDialog, navigate],
+  );
 
   const buildAddProjectSourceGroups = useCallback(
     (
@@ -1044,6 +1072,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
             ? "Clone from a remote URL"
             : `Clone ${label} ${remoteProjectSourcePathHint(source)}`;
         const readiness = readinessBySource[source];
+        // Without Git no address can be cloned, whichever host it is on.
+        const needsGit = !readinessBySource.url.ready;
         const disabledHint = readiness.hint;
 
         const titleTrailingContent = readiness.ready ? undefined : (
@@ -1056,15 +1086,18 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
                     size="xs"
                     className="h-5 rounded-[var(--app-radius-badge)] px-1.5 text-[10px] text-warning-foreground"
                     onClick={() => {
-                      openSourceControlSettings();
+                      openSourceControlSettings(
+                        environmentId,
+                        needsGit ? "sourceControl.versionControl" : "sourceControl.providers",
+                      );
                     }}
                   >
-                    Setup Required
+                    Set up
                   </Button>
                 }
               />
               <TooltipPopup align="end" side="left">
-                {disabledHint ?? "Open Settings -> Source Control to configure this provider."}
+                {disabledHint ?? "Set it up in Settings, under Source Control."}
               </TooltipPopup>
             </Tooltip>
           </span>
@@ -1084,7 +1117,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
               "git",
               label,
               ...extraSearchTerms,
-              "setup required",
+              "set up",
             ],
             title,
             description,
@@ -1121,21 +1154,21 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       setAddProjectCloneFlow(null);
       const target = { environmentId };
       const initialDiscovery = getSourceControlDiscoverySnapshot(target).data;
+      const initialReadiness = buildAddProjectRemoteSourceReadiness(initialDiscovery);
       setViewStack((previousViews) => [
         ...previousViews,
         {
           addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
-          groups: buildAddProjectSourceGroups(
-            environmentId,
-            buildAddProjectRemoteSourceReadiness(initialDiscovery),
-          ),
+          groups: buildAddProjectSourceGroups(environmentId, initialReadiness),
           environmentId,
         },
       ]);
       setHighlightedItemValue(null);
       setQuery("");
 
-      if (initialDiscovery) {
+      // A tool may have been installed or signed in from a terminal since it was
+      // last looked for.
+      if (Object.values(initialReadiness).every((source) => source.ready)) {
         return;
       }
 
@@ -1329,6 +1362,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           failureNotice({
             title: "Couldn't add the project",
             ...(error !== undefined ? { error } : { reason }),
+            data: { closesWithDialog: true },
           }),
         );
       };
@@ -1404,8 +1438,9 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
             toastManager.add(
               stackedThreadToast({
                 type: "warning",
-                title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
-                description: "Git isn't installed. Set it up in Settings › Source Control.",
+                title: `Created ${title} without ${vcsLabel}`,
+                description:
+                  "Git isn't installed on this computer. The project works without it, and you can add Git later.",
               }),
             );
           } else if (status?.isRepo === false) {
@@ -1553,6 +1588,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
             failureNotice({
               title: "Couldn't look up the repository",
               reason: "Enter a Gitea / Forgejo repository as owner/repo.",
+              data: { closesWithDialog: true },
             }),
           );
           return;
@@ -1585,6 +1621,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           failureNotice({
             title: "Couldn't find the repository",
             reason: errorMessage(error),
+            data: { closesWithDialog: true },
           }),
         );
       } finally {
@@ -1603,6 +1640,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         failureNotice({
           title: "Couldn't clone the project",
           reason: "Windows-style paths are only supported on Windows.",
+          data: { closesWithDialog: true },
         }),
       );
       return;
@@ -1613,6 +1651,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         failureNotice({
           title: "Couldn't clone the project",
           reason: "Relative paths require an active project.",
+          data: { closesWithDialog: true },
         }),
       );
       return;
@@ -1628,6 +1667,13 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       return;
     }
 
+    // A new try replaces what the last one said.
+    if (cloneFailureNoticeRef.current !== null) {
+      toastManager.close(cloneFailureNoticeRef.current);
+      cloneFailureNoticeRef.current = null;
+    }
+    const abort = new AbortController();
+    cloneAbortRef.current = abort;
     setIsRemoteProjectCloning(true);
     try {
       const provider = remoteProjectSourceProvider(addProjectCloneFlow.source);
@@ -1640,19 +1686,23 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           destinationPath,
           ...(provider ? { provider } : {}),
           ...(addProjectCloneFlow.host ? { host: addProjectCloneFlow.host } : {}),
+          signal: abort.signal,
         },
       );
       // This session's handler: the clone's result belongs to the session
       // that started it, even if the dialog closed or reopened meanwhile.
       await handleAddProject(result.cwd);
     } catch (error) {
-      toastManager.add(
+      if (abort.signal.aborted) return;
+      cloneFailureNoticeRef.current = toastManager.add(
         failureNotice({
           title: "Couldn't clone the project",
           reason: errorMessage(error),
+          data: { closesWithDialog: true },
         }),
       );
     } finally {
+      cloneAbortRef.current = null;
       setIsRemoteProjectCloning(false);
     }
   }
@@ -1798,9 +1848,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       return null;
     }
 
+    const title =
+      addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.repositoryInput;
     return {
-      title: addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.repositoryInput,
-      description: addProjectCloneFlow.remoteUrl,
+      title,
+      // A repository entered by its address has no other name to show.
+      address: addProjectCloneFlow.remoteUrl === title ? null : addProjectCloneFlow.remoteUrl,
       icon: remoteProjectSourceIcon(addProjectCloneFlow.source, ITEM_ICON_CLASS),
     };
   }, [addProjectCloneFlow]);
@@ -2221,6 +2274,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         title: trimmedName,
         initializeGit:
           addProjectCreateFlow.initializeGit &&
+          !createFlowGitMissing &&
           newProjectExistingFolderEntry === null &&
           newProjectAlreadyAddedProject === null,
         ...(createFlowJjAvailable ? { vcsKind: addProjectCreateFlow.vcsKind } : {}),
@@ -2233,6 +2287,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     }
   }, [
     addProjectCreateFlow,
+    createFlowGitMissing,
     createFlowJjAvailable,
     handleAddProject,
     isCreatingNewProject,
@@ -2376,6 +2431,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           initializeGit={addProjectCreateFlow.initializeGit}
           vcsKind={addProjectCreateFlow.vcsKind}
           canUseJujutsu={createFlowJjAvailable}
+          gitMissing={createFlowGitMissing}
           previewPath={newProjectPreviewPath}
           validationError={newProjectValidationError}
           submitError={newProjectSubmitError}
@@ -2560,13 +2616,34 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
                     <span className="flex size-4 items-center justify-center [&>svg]:size-4">
                       {remoteProjectContext.icon}
                     </span>
-                    <span className="truncate font-medium text-foreground">
-                      {remoteProjectContext.title}
-                    </span>
-                    <span className="ml-3 max-w-64 truncate text-[12.5px] text-muted-foreground">
-                      {remoteProjectContext.description}
+                    <span className="flex min-w-0 flex-col">
+                      <span className="wrap-anywhere font-medium text-foreground">
+                        {remoteProjectContext.title}
+                      </span>
+                      {remoteProjectContext.address ? (
+                        <span className="wrap-anywhere text-[12.5px] text-muted-foreground">
+                          {remoteProjectContext.address}
+                        </span>
+                      ) : null}
                     </span>
                   </div>
+                  {isRemoteProjectCloning ? (
+                    <div className="flex items-center gap-3 border-t border-group-divider px-3 py-2 text-[12.5px]">
+                      <Spinner className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                      <p role="status" className="min-w-0 flex-1 text-muted-foreground">
+                        Cloning. A large repository can take several minutes. If Git opens a sign-in
+                        window, finish signing in there.
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => cloneAbortRef.current?.abort()}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}

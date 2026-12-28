@@ -77,7 +77,9 @@ export function ChromeIconButton({
             data-glide={glide ? "" : undefined}
             className={cn(
               "relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors select-none focus-ring [-webkit-app-region:no-drag]",
-              size === "rail" ? "size-[34px] [&_svg]:size-4" : "size-[30px] [&_svg]:size-4",
+              size === "rail"
+                ? "size-[34px] [@media(max-height:560px)]:h-[30px] [&_svg]:size-4"
+                : "size-[30px] [&_svg]:size-4",
               disabled
                 ? "cursor-default text-muted-foreground opacity-64"
                 : selected

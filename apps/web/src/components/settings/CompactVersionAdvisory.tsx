@@ -20,6 +20,7 @@ import {
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
 import {
+  sourceControlToolFailureTitle,
   sourceControlToolUpdateErrorCopy,
   sourceControlToolUpdateResultCopy,
 } from "../../lib/sourceControlToolUpdateCopy";
@@ -92,6 +93,7 @@ export function CompactVersionAdvisory({
       ...(updateAction.operation ? { operation: updateAction.operation } : {}),
     })
       .then((result) => {
+        toastManager.closeFailure(sourceControlToolFailureTitle(label, updateAction.operation));
         toastManager.add(
           sourceControlToolUpdateResultCopy({
             label,

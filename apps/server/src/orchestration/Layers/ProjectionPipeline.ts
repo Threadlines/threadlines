@@ -212,23 +212,31 @@ function assistantMessageEventCompletesTurn(input: {
   return input.activeTurnId === null || input.activeTurnId !== input.eventTurnId;
 }
 
+type RevertedPayload = Extract<OrchestrationEvent, { type: "thread.reverted" }>["payload"];
+
+/**
+ * Whether a turn survives the revert: its checkpoint is kept, or it left none
+ * and came before the revert (it ran before the folder had Git).
+ */
+const revertKeepsTurn = (
+  turn: ProjectionTurn,
+  reverted: Pick<RevertedPayload, "turnCount" | "earlierTurnIds">,
+): turn is ProjectionTurn & { readonly turnId: TurnId } =>
+  turn.turnId !== null &&
+  (turn.checkpointTurnCount !== null
+    ? turn.checkpointTurnCount <= reverted.turnCount
+    : (reverted.earlierTurnIds ?? []).includes(turn.turnId));
+
 function revertProjectionMessages(
   messages: ReadonlyArray<ProjectionThreadMessage>,
   turns: ReadonlyArray<ProjectionTurn>,
-  turnCount: number,
+  payload: RevertedPayload,
 ) {
   const retainedMessageIds = new Set<string>();
   const retainedTurnIds = new Set<string>();
-  const keptTurns = turns.filter(
-    (turn) =>
-      turn.turnId !== null &&
-      turn.checkpointTurnCount !== null &&
-      turn.checkpointTurnCount <= turnCount,
-  );
+  const keptTurns = turns.filter((turn) => revertKeepsTurn(turn, payload));
   for (const turn of keptTurns) {
-    if (turn.turnId !== null) {
-      retainedTurnIds.add(turn.turnId);
-    }
+    retainedTurnIds.add(turn.turnId);
     if (turn.pendingMessageId !== null) {
       retainedMessageIds.add(turn.pendingMessageId);
     }
@@ -241,24 +249,18 @@ function revertProjectionMessages(
     idOf: (message) => message.messageId,
     retainedTurnIds,
     retainedMessageIds,
-    turnCount,
+    turnCount: payload.turnCount,
+    cut: payload,
   });
 }
 
 function retainProjectionActivitiesAfterRevert(
   activities: ReadonlyArray<ProjectionThreadActivity>,
   turns: ReadonlyArray<ProjectionTurn>,
-  turnCount: number,
+  payload: RevertedPayload,
 ): ReadonlyArray<ProjectionThreadActivity> {
   const retainedTurnIds = new Set<string>(
-    turns
-      .filter(
-        (turn) =>
-          turn.turnId !== null &&
-          turn.checkpointTurnCount !== null &&
-          turn.checkpointTurnCount <= turnCount,
-      )
-      .flatMap((turn) => (turn.turnId === null ? [] : [turn.turnId])),
+    turns.filter((turn) => revertKeepsTurn(turn, payload)).map((turn) => turn.turnId),
   );
   return activities.filter(
     (activity) => activity.turnId === null || retainedTurnIds.has(activity.turnId),
@@ -268,17 +270,10 @@ function retainProjectionActivitiesAfterRevert(
 function retainProjectionProposedPlansAfterRevert(
   proposedPlans: ReadonlyArray<ProjectionThreadProposedPlan>,
   turns: ReadonlyArray<ProjectionTurn>,
-  turnCount: number,
+  payload: RevertedPayload,
 ): ReadonlyArray<ProjectionThreadProposedPlan> {
   const retainedTurnIds = new Set<string>(
-    turns
-      .filter(
-        (turn) =>
-          turn.turnId !== null &&
-          turn.checkpointTurnCount !== null &&
-          turn.checkpointTurnCount <= turnCount,
-      )
-      .flatMap((turn) => (turn.turnId === null ? [] : [turn.turnId])),
+    turns.filter((turn) => revertKeepsTurn(turn, payload)).map((turn) => turn.turnId),
   );
   return proposedPlans.filter(
     (proposedPlan) => proposedPlan.turnId === null || retainedTurnIds.has(proposedPlan.turnId),
@@ -1750,13 +1745,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           });
           const retainedTurnIds = new Set(
             retainedTurns
-              .filter(
-                (turn) =>
-                  turn.turnId !== null &&
-                  turn.checkpointTurnCount !== null &&
-                  turn.checkpointTurnCount <= event.payload.turnCount,
-              )
-              .map((turn) => turn.turnId!),
+              .filter((turn) => revertKeepsTurn(turn, event.payload))
+              .map((turn) => turn.turnId),
           );
           const verification = pruneVerificationRunsForRevert(
             existingRow.value.verification,
@@ -2185,11 +2175,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const existingTurns = yield* projectionTurnRepository.listByThreadId({
             threadId: event.payload.threadId,
           });
-          const reverted = revertProjectionMessages(
-            existingRows,
-            existingTurns,
-            event.payload.turnCount,
-          );
+          const reverted = revertProjectionMessages(existingRows, existingTurns, event.payload);
           const keptRows = reverted.messages;
           if (keptRows.length === existingRows.length) {
             return;
@@ -2301,7 +2287,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const keptRows = retainProjectionProposedPlansAfterRevert(
             existingRows,
             existingTurns,
-            event.payload.turnCount,
+            event.payload,
           );
           if (keptRows.length === existingRows.length) {
             return;
@@ -2420,7 +2406,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const keptRows = retainProjectionActivitiesAfterRevert(
             existingRows,
             existingTurns,
-            event.payload.turnCount,
+            event.payload,
           );
           if (keptRows.length === existingRows.length) {
             return;
@@ -3079,24 +3065,13 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const existingTurns = yield* projectionTurnRepository.listByThreadId({
             threadId: event.payload.threadId,
           });
-          const keptTurns = existingTurns.filter(
-            (turn) =>
-              turn.turnId !== null &&
-              turn.checkpointTurnCount !== null &&
-              turn.checkpointTurnCount <= event.payload.turnCount,
-          );
+          const keptTurns = existingTurns.filter((turn) => revertKeepsTurn(turn, event.payload));
           yield* projectionTurnRepository.deleteByThreadId({
             threadId: event.payload.threadId,
           });
           yield* Effect.forEach(
             keptTurns,
-            (turn) =>
-              turn.turnId === null
-                ? Effect.void
-                : projectionTurnRepository.upsertByTurnId({
-                    ...turn,
-                    turnId: turn.turnId,
-                  }),
+            (turn) => projectionTurnRepository.upsertByTurnId({ ...turn, turnId: turn.turnId }),
             { concurrency: 1 },
           ).pipe(Effect.asVoid);
           return;

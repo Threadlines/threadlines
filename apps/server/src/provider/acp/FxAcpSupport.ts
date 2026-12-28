@@ -98,6 +98,10 @@ const FX_WSL_INSTALL: ProviderMaintenanceCommandDefinition = {
   displayCommand: `wsl -- bash -lc '${FX_INSTALL_LINE}'`,
 };
 
+/** fx has no Windows build, so without WSL there is nowhere to install it. */
+const FX_NEEDS_WSL =
+  "Needs Windows Subsystem for Linux (WSL). Run wsl --install in an administrator terminal, restart Windows, then check again.";
+
 const FX_PROVIDER_CONFIG_ID = "provider";
 const FX_EFFORT_CONFIG_ID = "effort";
 const FX_AUTO_EFFORT = "auto";
@@ -756,17 +760,17 @@ export const probeFx = Effect.fn("probeFx")(function* (
     auth: { status: "unknown" },
     message,
   });
+  const needsWsl = (message: string): AcpProviderProbeOutcome => ({
+    ...notInstalled(message),
+    installBlocker: FX_NEEDS_WSL,
+  });
 
   const runsWsl = runsFxThroughWsl();
   const versionProbe = yield* runFxCommand(settings, ["--version"], environment);
   if (Result.isFailure(versionProbe)) {
     const error = versionProbe.failure;
     if (isCommandMissingCause(error)) {
-      return notInstalled(
-        runsWsl
-          ? "WSL (`wsl.exe`) is not available, and fx has no Windows build. Install WSL to use fx on Windows."
-          : fxNotInstalledMessage(),
-      );
+      return runsWsl ? needsWsl(FX_NEEDS_WSL) : notInstalled(fxNotInstalledMessage());
     }
     return {
       installed: !runsWsl,
@@ -790,7 +794,7 @@ export const probeFx = Effect.fn("probeFx")(function* (
     ? describeWslLaunchFailure(`${versionResult.stdout}\n${versionResult.stderr}`)
     : undefined;
   if (wslFailure) {
-    return notInstalled(
+    return needsWsl(
       `fx runs inside WSL on Windows, and WSL isn't ready: ${wslFailure} ${WSL_SETUP_HINT}`,
     );
   }

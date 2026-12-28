@@ -37,7 +37,7 @@ import {
 import { APP_BASE_NAME } from "../../branding";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useNavigateBackWithinApp } from "../../hooks/useNavigateBackWithinApp";
 import { scopeGeneralChatsProjectRef } from "../../lib/generalChats";
 import { ensureProjectAtPath } from "../../lib/projectAtPath";
@@ -76,6 +76,9 @@ import { forgetPickedFolders, readPickedFolders, savePickedFolders } from "./pic
 import { AgentQuestionRow, hasSetupAction, SetupAgentRow } from "./SetupAgentRow";
 import { type FirstMessage, StartWork, WITHOUT_PROJECT } from "./StartWork";
 import { useSetupAgents } from "./useSetupAgents";
+
+/** The first message's own place among the drafts: no thread has it until it is sent. */
+const FIRST_MESSAGE_DRAFT_ID = DraftId.make("setup-first-message");
 
 /** How long the page waits for the agents' checks and the folders before it goes on without the rest. */
 const CHECKS_WAIT_MS = 5_000;
@@ -267,9 +270,13 @@ export function AgentSetupScreen() {
   ]);
 
   // ── The first message ─────────────────────────────────────────────
-  // Kept up here: the box goes away if the last ready agent signs out, and the
-  // words in it must not.
-  const [prompt, setPrompt] = useState("");
+  // Kept with the other drafts: the box goes away if the last ready agent signs
+  // out, or the app is closed, and the words in it must not.
+  const prompt = useComposerDraftStore(
+    (state) => state.getComposerDraft(FIRST_MESSAGE_DRAFT_ID)?.prompt ?? "",
+  );
+  const setPrompt = useComposerDraftStore((state) => state.setPrompt);
+  const clearComposerContent = useComposerDraftStore((state) => state.clearComposerContent);
   const [pickedSelection, setPickedSelection] = useState<ModelSelection | null>(null);
   const [pickedRuntimeMode, setPickedRuntimeMode] = useState<RuntimeMode | null>(null);
   const [starting, setStarting] = useState<FirstMessage | null>(null);
@@ -354,6 +361,8 @@ export function AgentSetupScreen() {
           : { initialPrompt: message.text, sendInitialPrompt: true }),
         ...(project ? {} : { branch: null, worktreePath: null, envMode: "local" }),
       });
+      // The thread has the words now.
+      clearComposerContent(FIRST_MESSAGE_DRAFT_ID);
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -609,7 +618,7 @@ export function AgentSetupScreen() {
                   : null
               }
               prompt={prompt}
-              onPromptChange={setPrompt}
+              onPromptChange={(text) => setPrompt(FIRST_MESSAGE_DRAFT_ID, text)}
               starting={starting}
               onStart={(message) => void start(message)}
             />

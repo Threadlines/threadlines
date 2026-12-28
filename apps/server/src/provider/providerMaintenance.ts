@@ -338,8 +338,9 @@ export function makeUnixNativeInstaller(input: {
         ? {
             args: [
               "-c",
-              // Quiet wget says nothing when it fails either.
-              `set -o pipefail; { wget -qO- ${url} || { echo "Couldn't download ${url}. Check your internet connection and try again." >&2; exit 1; }; } | ${shell}`,
+              // Quiet wget says nothing when it fails either. 8 is an error
+              // the server answered with.
+              `set -o pipefail; { wget -qO- ${url} || { if [ $? = 8 ]; then echo "The download site refused ${url}." >&2; else echo "Couldn't download ${url}. Check your internet connection and try again." >&2; fi; exit 1; }; } | ${shell}`,
             ],
             displayCommand: `wget -qO- ${url} | ${shell}`,
           }
@@ -1115,6 +1116,8 @@ const fetchLatestVersion = Effect.fn("fetchLatestVersion")(function* (
 
 export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVersion")(function* (
   maintenanceCapabilities: ProviderMaintenanceCapabilities,
+  /** For an install the user asked for: a lookup that failed earlier is made again. */
+  options?: { readonly retryFailed?: boolean },
 ) {
   const packageName = maintenanceCapabilities.packageName;
   const source: ProviderLatestVersionSource | null =
@@ -1127,7 +1130,11 @@ export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVers
   const cacheKey = latestVersionSourceUrl(source);
   const cached = latestVersionCache.get(cacheKey);
   const now = DateTime.toEpochMillis(yield* DateTime.now);
-  if (cached && cached.expiresAt > now) {
+  if (
+    cached &&
+    cached.expiresAt > now &&
+    (cached.version !== null || options?.retryFailed !== true)
+  ) {
     return cached.version;
   }
 

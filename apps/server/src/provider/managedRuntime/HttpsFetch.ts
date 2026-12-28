@@ -5,7 +5,7 @@
  *
  * It differs from the global `fetch` where a download needs it to:
  * - it goes through the proxy the environment names (`HTTPS_PROXY`,
- *   `NO_PROXY`), using Node's own proxy support; the global `fetch` only
+ *   `NO_PROXY`) or Windows' own settings do (`downloadProxy.ts`), using Node's own proxy support; the global `fetch` only
  *   does when the whole server was started for it. Extra certificate
  *   authorities (`NODE_EXTRA_CA_CERTS`) apply to both;
  * - it follows redirects itself, so every hop is https and there are at
@@ -22,6 +22,7 @@ import * as https from "node:https";
 import * as net from "node:net";
 import { Readable } from "node:stream";
 
+import { downloadProxyEnv } from "./downloadProxy.ts";
 import type { DownloadFetch } from "./VerifiedDownload.ts";
 
 const MAX_REDIRECTS = 5;
@@ -160,7 +161,7 @@ function toResponse(message: http.IncomingMessage): Response {
  * https, and for a URL that carries credentials.
  */
 export function makeHttpsFetch(options: HttpsFetchOptions = {}): DownloadFetch {
-  const proxyEnv = options.proxyEnv ?? process.env;
+  const proxyEnv = options.proxyEnv ?? { ...process.env, ...downloadProxyEnv() };
   const httpsAgent = new https.Agent({ proxyEnv });
   const httpAgent = new http.Agent({ proxyEnv });
   const allowedHosts = options.allowedHosts

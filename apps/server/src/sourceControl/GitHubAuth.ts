@@ -275,7 +275,9 @@ export const make = Effect.fn("makeGitHubAuth")(function* (options: GitHubAuthOp
 
     return Effect.gen(function* () {
       let output = "";
-      const { exitCode } = yield* runCommand(["auth", "login", "--hostname", host, "--web"], {
+      // GitHub refuses a push that touches .github/workflows without `workflow`.
+      const loginArgs = ["auth", "login", "--hostname", host, "--web", "--scopes", "workflow"];
+      const { exitCode } = yield* runCommand(loginArgs, {
         onOutput: (chunk) =>
           Effect.gen(function* () {
             output = `${output}${chunk}`.slice(-AUTH_OUTPUT_LIMIT);

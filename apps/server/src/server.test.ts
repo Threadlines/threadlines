@@ -4526,10 +4526,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assertTrue(result._tag === "Failure");
       assertTrue(result.failure._tag === "ProjectSearchEntriesError");
-      assertInclude(
-        result.failure.message,
-        `Workspace root does not exist: ${missingWorkspaceRoot}`,
-      );
+      assertInclude(result.failure.message, `The folder ${missingWorkspaceRoot} doesn't exist.`);
     }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 

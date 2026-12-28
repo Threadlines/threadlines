@@ -3,7 +3,7 @@ import { LoaderIcon } from "lucide-react";
 import { useEffect, useRef } from "react";
 
 import { Button } from "../ui/button";
-import { failureNotice, toastManager } from "../ui/toast";
+import { failureNotice, toastManager, type FailureTitle } from "../ui/toast";
 import { useProviderConnectFlow } from "./useProviderConnectFlow";
 
 /**
@@ -23,18 +23,17 @@ export function ProviderSignInAction(props: {
   /** The button's words; "Sign in" unless the sign-in is something else (a key check). */
   readonly label?: string;
 }) {
+  const failure: FailureTitle = `Couldn't start ${props.displayName} sign-in`;
   const { start, isStarting, isActive } = useProviderConnectFlow({
     instanceId: props.instanceId,
     flow: "login",
     onStartError: (error) => {
-      toastManager.add(
-        failureNotice({
-          title: `Couldn't start ${props.displayName} sign-in`,
-          error,
-        }),
-      );
+      toastManager.add(failureNotice({ title: failure, error }));
     },
   });
+  useEffect(() => {
+    if (isActive) toastManager.closeFailure(failure);
+  }, [failure, isActive]);
   const busy = isActive || isStarting;
   const autoStartedRef = useRef(false);
   const { autoStart, onStarted } = props;

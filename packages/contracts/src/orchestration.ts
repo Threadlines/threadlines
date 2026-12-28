@@ -6312,6 +6312,11 @@ const ThreadRevertCompleteCommand = Schema.Struct({
    * no card is cancelled.
    */
   keptTurnIds: Schema.optional(Schema.Array(TurnId)),
+  /** What `thread.reverted` says beside its count. */
+  fromMessageId: Schema.optional(MessageId),
+  earlierTurnIds: Schema.optional(Schema.Array(TurnId)),
+  keptMessageIds: Schema.optional(Schema.Array(MessageId)),
+  removedMessageIds: Schema.optional(Schema.Array(MessageId)),
   createdAt: IsoDateTime,
 });
 
@@ -8273,6 +8278,11 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
     }),
   ),
   providerMessageId: Schema.optional(MessageId),
+  /**
+   * A Retry of a turn that ended with messages of the user's the agent never
+   * answered, sent while it ran: they go again with `messageId`'s.
+   */
+  followUpMessageIds: Schema.optional(Schema.Array(MessageId)),
   modelSelection: Schema.optional(ModelSelection),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
@@ -8460,9 +8470,23 @@ export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** What a revert says beside its turn count. Absent on ones from before it was kept. */
+const RevertCutFields = {
+  /** The first message the revert removes: everything before it stays. */
+  fromMessageId: Schema.optional(MessageId),
+  /** Turns kept although they left no checkpoint, so `turnCount` says nothing of them. */
+  earlierTurnIds: Schema.optional(Schema.Array(TurnId)),
+  /** Messages behind `fromMessageId` that stay: the kept turn they started ran first. */
+  keptMessageIds: Schema.optional(Schema.Array(MessageId)),
+  /** Messages before `fromMessageId` that go: they waited, and started a removed turn. */
+  removedMessageIds: Schema.optional(Schema.Array(MessageId)),
+};
+
 export const ThreadRevertedPayload = Schema.Struct({
   threadId: ThreadId,
+  /** The checkpoints kept. Turns that left none (no Git yet) are not in it. */
   turnCount: NonNegativeInt,
+  ...RevertCutFields,
 });
 
 export const ThreadSessionStopRequestedPayload = Schema.Struct({

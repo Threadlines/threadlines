@@ -276,8 +276,9 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               run: Effect.gen(function* () {
                 const targetVersion =
                   verb === "Update"
-                    ? ((yield* resolveLatestProviderVersion(NO_MAINTENANCE)) ??
-                      CURSOR_SDK_PINNED_VERSION)
+                    ? ((yield* resolveLatestProviderVersion(NO_MAINTENANCE, {
+                        retryFailed: true,
+                      })) ?? CURSOR_SDK_PINNED_VERSION)
                     : CURSOR_SDK_PINNED_VERSION;
                 const installedVersion = yield* runtime
                   .install(targetVersion)

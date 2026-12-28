@@ -236,7 +236,9 @@ export type SourceControlAction = "commit" | "commit_push" | "pull" | "push" | "
 
 /** Why nothing in the Source tab can run on a project without a repository. */
 export function noRepositoryReason(status: VcsStatusResult | null | undefined): string {
-  return status?.gitMissing ? "Git isn't installed." : "No Git repository.";
+  if (status?.gitMissing) return "Git isn't installed.";
+  if (status?.untrustedRepository) return "Another account owns this folder.";
+  return "No Git repository.";
 }
 
 /** Why a Source tab action can't run right now, or null when it can. */

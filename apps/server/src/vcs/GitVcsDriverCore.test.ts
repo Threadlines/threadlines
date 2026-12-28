@@ -452,6 +452,31 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         const refs = yield* driver.listRefs({ cwd });
         assert.equal(refs.isRepo, false);
         assert.deepStrictEqual(refs.refs, []);
+        assert.isNull(yield* driver.readUntrustedRepository!(cwd));
+      }),
+    );
+
+    it.effect("gives Git's own command for a repository another account owns", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        assert.isNull(yield* driver.readUntrustedRepository!(cwd));
+
+        // Git's own switch for testing this without a second account.
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+          }),
+          () =>
+            Effect.sync(() => {
+              delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+            }),
+        );
+        assert.match(
+          (yield* driver.readUntrustedRepository!(cwd))?.trustCommand ?? "",
+          /^git config --global --add safe\.directory \S/u,
+        );
       }),
     );
 
@@ -1733,6 +1758,31 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           refs.refs.find((refName) => refName.name === "feature/renamed")?.current,
           true,
         );
+      }),
+    );
+
+    it.effect("starts a new branch before the first commit", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.initRepo({ cwd });
+        yield* git(cwd, ["config", "user.email", "test@test.com"]);
+        yield* git(cwd, ["config", "user.name", "Test"]);
+        yield* git(cwd, ["config", "commit.gpgsign", "false"]);
+        yield* writeTextFile(cwd, "README.md", "# one\n");
+        yield* git(cwd, ["add", "."]);
+
+        const created = yield* driver.createRef({
+          cwd,
+          refName: "feature/first",
+          switchRef: true,
+        });
+        assert.equal(created.refName, "feature/first");
+        assert.equal(yield* git(cwd, ["branch", "--show-current"]), "feature/first");
+
+        yield* git(cwd, ["commit", "-m", "First commit"]);
+        assert.deepEqual(yield* driver.listLocalBranchNames(cwd), ["feature/first"]);
+        assert.equal(yield* git(cwd, ["log", "-1", "--pretty=%s"]), "First commit");
       }),
     );
 
@@ -3191,6 +3241,55 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("counts and pushes the first commits of a clone of an empty repository", () =>
+      Effect.gen(function* () {
+        const remote = yield* makeTmpDir();
+        const parent = yield* makeTmpDir();
+        const pathService = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare", "--initial-branch=main"]);
+        yield* git(parent, ["clone", remote, "copy"]);
+        const cwd = pathService.join(parent, "copy");
+        yield* git(cwd, ["config", "user.email", "test@test.com"]);
+        yield* git(cwd, ["config", "user.name", "Test"]);
+        yield* git(cwd, ["config", "commit.gpgsign", "false"]);
+        assert.isTrue((yield* driver.statusDetailsRemote(cwd)).awaitsFirstPush);
+
+        yield* writeTextFile(cwd, "README.md", "# one\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "First commit"]);
+
+        const waiting = yield* driver.statusDetailsRemote(cwd);
+        assert.equal(waiting.aheadCount, 1);
+        assert.isFalse(waiting.hasUpstream);
+        assert.isTrue(waiting.awaitsFirstPush);
+
+        const pushed = yield* driver.pushCurrentBranch(cwd, null);
+        assert.deepInclude(pushed, { status: "pushed", upstreamBranch: "origin/main" });
+        assert.equal(yield* git(remote, ["log", "-1", "--pretty=%s", "main"]), "First commit");
+
+        const done = yield* driver.statusDetailsRemote(cwd);
+        assert.equal(done.aheadCount, 0);
+        assert.isTrue(done.hasUpstream);
+        assert.isUndefined(done.awaitsFirstPush);
+      }),
+    );
+
+    it.effect("still counts the commits to push after a first push failed", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["branch", "-M", initialBranch, "main"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["remote", "add", "origin", "/threadlines/no/such/remote.git"]);
+        yield* driver.pushCurrentBranch(cwd, null).pipe(Effect.flip);
+
+        const status = yield* driver.statusDetailsRemote(cwd);
+        assert.equal(status.aheadCount, 1);
+        assert.equal((yield* driver.statusDetails(cwd)).aheadCount, 1);
+      }),
+    );
+
     it.effect("fails fast on HTTPS auth challenges and classifies the failure", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -3832,6 +3931,54 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       assert.equal(yield* fileSystem.exists(pathService.join(replacedPath, "unrelated.txt")), true);
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   45_000,
+);
+
+it.effect("lets a push that takes minutes finish", () =>
+  Effect.gen(function* () {
+    const pushStarted = yield* Deferred.make<void>();
+    const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const slowPushSpawner = ChildProcessSpawner.make((command) =>
+      command._tag === "StandardCommand" && command.args[0] === "push"
+        ? Deferred.succeed(pushStarted, undefined).pipe(
+            Effect.as(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.sleep("20 minutes").pipe(
+                  Effect.as(ChildProcessSpawner.ExitCode(0)),
+                ),
+                isRunning: Effect.succeed(true),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            ),
+          )
+        : realSpawner.spawn(command),
+    );
+    yield* Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["remote", "add", "origin", "/threadlines/slow/remote.git"]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const push = yield* driver.pushCurrentBranch(cwd, null).pipe(Effect.forkChild);
+      yield* Deferred.await(pushStarted);
+      yield* TestClock.adjust("21 minutes");
+      assert.equal((yield* Fiber.join(push)).status, "pushed");
+    }).pipe(
+      Effect.provide(
+        Layer.fresh(GitVcsDriver.layer).pipe(
+          Layer.provide(ServerConfigLayer),
+          Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, slowPushSpawner)),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("pushes triangular branches to pushRemote without clobbering pull upstream", () =>

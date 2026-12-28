@@ -553,6 +553,36 @@ describe("WsTransport", () => {
     await expect(upsert()).rejects.toThrow();
   }, 5_000);
 
+  it("tells the server to stop a request its caller cancelled", async () => {
+    const transport = createTransport("ws://localhost:3020");
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+    const socket = getSocket();
+    socket.open();
+
+    const abort = new AbortController();
+    const request = transport.request(
+      (client) =>
+        client[WS_METHODS.serverUpsertKeybinding]({ command: "terminal.toggle", key: "ctrl+k" }),
+      { signal: abort.signal },
+    );
+    const rejected = expect(request).rejects.toBeDefined();
+    await waitFor(() => {
+      expect(socket.sent).toHaveLength(1);
+    });
+    const { id } = JSON.parse(socket.sent[0] ?? "{}") as { id: string };
+
+    abort.abort();
+    await rejected;
+    await waitFor(() => {
+      expect(socket.sent.map((frame) => JSON.parse(frame))).toContainEqual(
+        expect.objectContaining({ _tag: "Interrupt", requestId: id }),
+      );
+    });
+    await transport.dispose();
+  });
+
   it("re-subscribes stream listeners after the stream exits", async () => {
     const transport = createTransport("ws://localhost:3020");
     const listener = vi.fn();

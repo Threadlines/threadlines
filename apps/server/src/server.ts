@@ -549,7 +549,7 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ChildThreadReactorLive),
   Layer.provideMerge(
     Layer.mergeAll(
-      CheckpointReactorLive,
+      CheckpointReactorLive.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
       ThreadStorageEstimatorLive,
       VerificationReactorLive.pipe(
         Layer.provide(VerificationRunnerLive),

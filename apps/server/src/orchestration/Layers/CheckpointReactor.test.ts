@@ -55,7 +55,9 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQu
 import { RuntimeReceiptBusLive } from "./RuntimeReceiptBus.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -357,7 +359,8 @@ describe("CheckpointReactor", () => {
     | CheckpointReactor
     | CheckpointStore
     | CheckpointRevert
-    | ProjectionSnapshotQuery,
+    | ProjectionSnapshotQuery
+    | ProjectionTurnRepository,
     unknown
   > | null = null;
   let scope: Scope.Closeable | null = null;
@@ -464,6 +467,7 @@ describe("CheckpointReactor", () => {
       Layer.provideMerge(CheckpointRevertLive),
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
+      Layer.provideMerge(ProjectionTurnRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory))),
       Layer.provideMerge(RuntimeReceiptBusLive),
       Layer.provideMerge(Layer.succeed(ProviderService, provider.service)),
       Layer.provideMerge(vcsStatusBroadcasterLayer),
@@ -557,6 +561,14 @@ describe("CheckpointReactor", () => {
       engine,
       snapshotQuery,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
+      turns: (threadId: ThreadId) =>
+        runtime === null
+          ? Promise.reject(new Error("Harness runtime is unavailable."))
+          : runtime.runPromise(
+              Effect.flatMap(Effect.service(ProjectionTurnRepository), (turns) =>
+                turns.listByThreadId({ threadId }),
+              ),
+            ),
       provider,
       cwd,
       drain,
@@ -2474,7 +2486,9 @@ describe("CheckpointReactor", () => {
   it("executes provider revert and emits thread.reverted for checkpoint revert requests", async () => {
     // A dedicated worktree (distinct from the project workspace root) keeps
     // the whole-checkout restore path.
+    const gitStatusRefreshCalls: string[] = [];
     const harness = await createHarness({
+      gitStatusRefreshCalls,
       projectWorkspaceRoot: path.join(os.tmpdir(), "t3-isolated-project-root-revert"),
     });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -2575,6 +2589,8 @@ describe("CheckpointReactor", () => {
     expect(
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.make("thread-1"), 2)),
     ).toBe(false);
+    // So the Source panel drops the undone files right away.
+    await vi.waitFor(() => expect(gitStatusRefreshCalls).toEqual([harness.cwd]));
   });
 
   it("says so when the agent can't forget the reverted turns", async () => {
@@ -2640,6 +2656,138 @@ describe("CheckpointReactor", () => {
         ),
     );
     expect(thread.checkpoints[0]?.checkpointTurnCount).toBe(1);
+  });
+
+  it("keeps the turns from before the folder had Git when a later turn is reverted", async () => {
+    const harness = await createHarness({
+      projectWorkspaceRoot: path.join(os.tmpdir(), "t3-isolated-project-root-before-git"),
+    });
+    const threadId = ThreadId.make("thread-1");
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}.000Z`;
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const session = (status: "running" | "ready", activeTurnId: string | null, second: number) =>
+      dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-session-${second}`),
+        threadId,
+        session: {
+          threadId,
+          status,
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: activeTurnId === null ? null : asTurnId(activeTurnId),
+          lastError: null,
+          updatedAt: at(second),
+        },
+        createdAt: at(second),
+      });
+    const turn = async (name: string, second: number) => {
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-start-${name}`),
+        threadId,
+        message: {
+          messageId: MessageId.make(`user-${name}`),
+          role: "user",
+          text: name,
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: at(second),
+      });
+      await session("running", `turn-${name}`, second + 1);
+      await dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(`cmd-step-${name}`),
+        threadId,
+        activity: {
+          id: EventId.make(`step-${name}`),
+          tone: "tool",
+          kind: "tool.completed",
+          summary: name,
+          payload: {},
+          turnId: asTurnId(`turn-${name}`),
+          createdAt: at(second + 2),
+        },
+        createdAt: at(second + 2),
+      });
+      await dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make(`cmd-delta-${name}`),
+        threadId,
+        messageId: MessageId.make(`assistant-${name}`),
+        delta: name,
+        turnId: asTurnId(`turn-${name}`),
+        createdAt: at(second + 3),
+      });
+      await dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make(`cmd-complete-${name}`),
+        threadId,
+        messageId: MessageId.make(`assistant-${name}`),
+        turnId: asTurnId(`turn-${name}`),
+        completesTurn: true,
+        createdAt: at(second + 4),
+      });
+    };
+    await turn("before-git", 1);
+    await session("ready", null, 7);
+    await turn("with-git", 10);
+    await dispatch({
+      type: "thread.turn.diff.complete",
+      commandId: CommandId.make("cmd-diff-with-git"),
+      threadId,
+      turnId: asTurnId("turn-with-git"),
+      completedAt: at(16),
+      checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+      status: "ready",
+      files: [],
+      checkpointTurnCount: 1,
+      completesTurn: true,
+      createdAt: at(16),
+    });
+    await session("ready", null, 17);
+
+    await dispatch({
+      type: "thread.checkpoint.revert",
+      commandId: CommandId.make("cmd-revert-with-git"),
+      threadId,
+      turnCount: 0,
+      createdAt: at(20),
+    });
+    await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+    await harness.drain();
+
+    // Another window asked for the same: nothing is left to undo.
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "written since\n", "utf8");
+    await dispatch({
+      type: "thread.checkpoint.revert",
+      commandId: CommandId.make("cmd-revert-with-git-again"),
+      threadId,
+      turnCount: 0,
+      createdAt: at(21),
+    });
+    await harness.drain();
+    expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("written since\n");
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+    expect(thread.messages.map((message) => message.id)).toEqual([
+      "user-before-git",
+      "assistant-before-git",
+    ]);
+    expect(
+      thread.activities.filter((entry) => entry.id.startsWith("step-")).map((entry) => entry.id),
+    ).toEqual(["step-before-git"]);
+    expect((await harness.turns(threadId)).map((entry) => entry.turnId)).toEqual([
+      "turn-before-git",
+    ]);
+    expect(harness.provider.rollbackConversation).toHaveBeenCalledWith({
+      threadId,
+      numTurns: 1,
+      targetUserMessageId: "user-with-git",
+    });
   });
 
   it("rewinds Claude to the removed turn's first message, past a steer and after a clock rollback", async () => {

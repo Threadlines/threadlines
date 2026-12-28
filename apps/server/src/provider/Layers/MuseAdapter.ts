@@ -197,6 +197,7 @@ import {
   museToolDetail,
   museToolTitle,
 } from "../muse/MuseToolItems.ts";
+import { modelRetryMessage } from "../modelConnection.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
 import type { MuseAdapterShape } from "../Services/MuseAdapter.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
@@ -2195,13 +2196,16 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           case "turn/modelRetryScheduled": {
             const retry = decodeTurnRetry(params);
             if (Option.isNone(retry) || !ctx.activeTurn) return;
-            const attempt = retry.value.nextAttempt;
-            const reason = retry.value.reason?.trim();
             yield* emit({
               type: "runtime.warning",
               ...(yield* eventBase(ctx, ctx.activeTurn.turnId)),
               payload: {
-                message: `Muse Code is retrying the model request${attempt ? ` (attempt ${attempt}${retry.value.maxAttempts ? ` of ${retry.value.maxAttempts}` : ""})` : ""}${reason ? `: ${reason}` : "."}`,
+                message: modelRetryMessage({
+                  agent: "Muse Code",
+                  attempt: retry.value.nextAttempt,
+                  maxAttempts: retry.value.maxAttempts,
+                  reason: retry.value.reason,
+                }),
                 warningKind: "api-retry",
               },
             } as ProviderRuntimeEvent);

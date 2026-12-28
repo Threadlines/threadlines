@@ -53,14 +53,23 @@ export function sourceControlToolUpdateResultCopy(input: {
   }
 }
 
+export function sourceControlToolFailureTitle(
+  label: string,
+  operation: SourceControlToolUpdateOperation | undefined,
+): `Couldn't ${string}` {
+  return `Couldn't ${operation === "install" ? "install" : "update"} ${label}`;
+}
+
 export function sourceControlToolUpdateErrorCopy(input: {
   readonly label: string;
   readonly operation: SourceControlToolUpdateOperation | undefined;
   readonly error: unknown;
 }): { readonly title: `Couldn't ${string}`; readonly reason: string } {
   return {
-    title: `Couldn't ${input.operation === "install" ? "install" : "update"} ${input.label}`,
+    title: sourceControlToolFailureTitle(input.label, input.operation),
     reason:
-      input.error instanceof Error ? input.error.message : "The verified update command failed.",
+      input.error instanceof Error
+        ? input.error.message
+        : `The ${input.operation === "install" ? "installer" : "update"} didn't finish. Try again.`,
   };
 }

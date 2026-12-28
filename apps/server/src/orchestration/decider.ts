@@ -25,6 +25,8 @@ import {
   type ThreadId,
   type ThreadParticipantId,
   type VerificationRunId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  PROVIDER_SEND_TURN_MAX_SKILLS,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
@@ -76,6 +78,7 @@ import {
   commandRunIdOfOutputMessage,
 } from "@threadlines/shared/commandRuns";
 import { secretRequestIdOfAnswerMessage } from "@threadlines/shared/secretRequests";
+import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import {
   clearPendingSwitch,
@@ -2214,6 +2217,39 @@ export function findRetryTargetMessage(
   return command.type === "thread.turn.resend"
     ? turnMessages.find((message) => message.role === "user" && message.id === command.messageId)
     : turnMessages.findLast((message) => message.role === "user");
+}
+
+/**
+ * What the user added while the turn being retried ran and its agent never got
+ * to: no words of that turn begin after it. The retry sends it along, or it
+ * would sit in the chat unanswered with no way to send it again. A retry that
+ * fails too sends the same again: Retry repeats everything its turn was given.
+ */
+function unansweredFollowUps(
+  thread: OrchestrationThread,
+  retried: OrchestrationMessage,
+  participantId: ThreadParticipantId | null,
+): ReadonlyArray<OrchestrationMessage> {
+  const messages = thread.messages.toSorted(compareTranscriptOrder);
+  const since = messages.slice(messages.findIndex((message) => message.id === retried.id) + 1);
+  // What no longer fits in one message stays where it is, in the chat.
+  let room = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - retried.text.length;
+  return since.filter(
+    (message, index) =>
+      message.role === "user" &&
+      message.turnId !== null &&
+      message.sideTurnId === undefined &&
+      message.requestKind === undefined &&
+      isUserQueuedFollowUp({ ...message, messageId: message.id }) &&
+      message.imported !== true &&
+      message.notSent !== true &&
+      (message.participantId ?? null) === participantId &&
+      !isEmptiedMessage(message) &&
+      !since
+        .slice(index + 1)
+        .some((later) => later.role === "assistant" && later.turnId === message.turnId) &&
+      (room -= message.text.length + 2) >= 0,
+  );
 }
 
 export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand")(function* ({
@@ -6039,6 +6075,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               answersRequest: false,
             })
           : undefined;
+      const followUps =
+        command.type === "thread.turn.retry" && !isAgentOrigin(lastUserMessage)
+          ? unansweredFollowUps(targetThread, lastUserMessage, retryParticipantId)
+          : [];
+      const retrySkills = [
+        ...new Map(
+          [lastUserMessage, ...followUps]
+            .flatMap((message) => message.skills ?? [])
+            .map((skill) => [skill.path, skill]),
+        ).values(),
+      ].slice(0, PROVIDER_SEND_TURN_MAX_SKILLS);
       const retryTurnStartRequestedEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -6065,6 +6112,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           // persisted transcript message id stable while giving every retry
           // attempt a fresh provider command identity.
           providerMessageId: MessageId.make(crypto.randomUUID()),
+          ...(followUps.length > 0
+            ? { followUpMessageIds: followUps.map((message) => message.id) }
+            : {}),
           // A retry of approved peer text still identifies the sending agent at the provider.
           ...(lastUserMessage.fromThread?.peer ? { fromThread: lastUserMessage.fromThread } : {}),
           ...(retryParticipantId !== null ? { participantId: retryParticipantId } : {}),
@@ -6073,7 +6123,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(retrySourceProposedPlan !== undefined
             ? { sourceProposedPlan: retrySourceProposedPlan }
             : {}),
-          ...(lastUserMessage.skills !== undefined ? { skills: lastUserMessage.skills } : {}),
+          ...(retrySkills.length > 0 || lastUserMessage.skills !== undefined
+            ? { skills: retrySkills }
+            : {}),
           ...(retryRequestCeiling !== undefined ? { requestCeiling: retryRequestCeiling } : {}),
           ...(lastUserMessage.passBlocked === true ? { passBlocked: true as const } : {}),
           chainEpoch: targetThread.agentRequests.chainEpoch,
@@ -9612,6 +9664,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           turnCount: command.turnCount,
+          ...(command.fromMessageId !== undefined ? { fromMessageId: command.fromMessageId } : {}),
+          ...(command.earlierTurnIds !== undefined
+            ? { earlierTurnIds: command.earlierTurnIds }
+            : {}),
+          ...(command.keptMessageIds !== undefined
+            ? { keptMessageIds: command.keptMessageIds }
+            : {}),
+          ...(command.removedMessageIds !== undefined
+            ? { removedMessageIds: command.removedMessageIds }
+            : {}),
         },
       };
       // Settings cards waiting from the turns the revert took away go with

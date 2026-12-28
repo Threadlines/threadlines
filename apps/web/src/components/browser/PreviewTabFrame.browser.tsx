@@ -671,6 +671,69 @@ describe("PreviewTabFrame attach and initial load", () => {
     }
   });
 
+  it("says when the page didn't load, until one does", async () => {
+    window.desktopBridge = {
+      previewAttach: vi.fn(async () => ({
+        url: "about:blank",
+        title: "",
+        loading: false,
+        controlEpoch: 0,
+      })),
+      previewDetach: vi.fn(async () => {}),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+    const tab = { ...makeBrowserTab(), url: "http://localhost:5173/" };
+    const screen = await render(
+      <PreviewTabFrame
+        tab={tab}
+        threadRef={THREAD}
+        partition={PARTITION}
+        scope={PARTITION}
+        isActive={true}
+        mode="visible"
+        viewport={tab.viewport}
+        zoomFactor={1}
+        colorScheme="dark"
+      />,
+    );
+    try {
+      const webview = document.querySelector<HTMLElement>(
+        `[data-testid="browser-frame-${tab.id}"] webview`,
+      )!;
+      const controls = wireFakeWebview(webview, { initialId: 92 });
+      const fail = (errorCode: number, validatedURL: string, isMainFrame = true) =>
+        webview.dispatchEvent(
+          Object.assign(new Event("did-fail-load"), { errorCode, validatedURL, isMainFrame }),
+        );
+      const state = screen.getByTestId("browser-page-not-loaded");
+
+      // A frame inside the page, and a load that was stopped, leave the page there.
+      fail(-102, "http://localhost:9999/", false);
+      fail(-3, "http://localhost:5173/");
+      await expect.element(state).not.toBeInTheDocument();
+
+      fail(-102, "http://localhost:5173/");
+      await expect.element(state.getByText("http://localhost:5173/")).toBeInTheDocument();
+      await expect
+        .element(state.getByText(/Start your local server, then try again\.$/))
+        .toBeInTheDocument();
+      const retry = state.getByRole("button", { name: "Try again" });
+      await retry.click();
+      expect(controls.reload).toHaveBeenCalledTimes(1);
+      webview.dispatchEvent(new Event("did-start-loading"));
+      await expect.element(retry).toBeDisabled();
+      webview.dispatchEvent(new Event("did-stop-loading"));
+
+      fail(-105, "https://nothing.example/");
+      await expect.element(state.getByText("https://nothing.example/")).toBeInTheDocument();
+      await expect.element(state.getByText(/^Couldn't find this site\./)).toBeInTheDocument();
+
+      webview.dispatchEvent(new Event("did-navigate"));
+      await expect.element(state).not.toBeInTheDocument();
+    } finally {
+      screen.unmount();
+    }
+  });
+
   it("does not overwrite a restored tab title with about:blank", async () => {
     window.desktopBridge = {
       previewAttach: vi.fn(async () => ({

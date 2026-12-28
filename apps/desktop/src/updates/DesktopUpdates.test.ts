@@ -172,6 +172,8 @@ function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const windowLayer = Layer.succeed(ElectronWindow.ElectronWindow, {
     workAreaSize: Effect.succeed({ width: 1920, height: 1080 }),
+    workAreaOf: () => Effect.die("unexpected workAreaOf"),
+    onDisplaysChanged: () => Effect.die("unexpected onDisplaysChanged"),
     create: () => Effect.die("unexpected BrowserWindow creation"),
     main: Effect.succeed(Option.none()),
     currentMainOrFirst: Effect.succeed(Option.none()),
@@ -908,8 +910,13 @@ describe("DesktopUpdates", () => {
   });
 
   it.effect("offers another download after a remote restart loses its installer", () => {
-    const cause = Object.assign(new Error("Missing installer"), { code: "ENOENT" });
+    // A moved AppImage: the updater deletes the old file first, and it is gone.
+    const cause = Object.assign(new Error("ENOENT: no such file or directory, unlink '/a'"), {
+      code: "ENOENT",
+      syscall: "unlink",
+    });
     const harness = makeHarness({
+      env: { APPIMAGE: "/a" },
       quitAndInstall: Effect.fail(
         new ElectronUpdater.ElectronUpdaterQuitAndInstallError({ cause }),
       ),
@@ -938,7 +945,9 @@ describe("DesktopUpdates", () => {
         assert.equal(recovered.stage, "available");
         assert.equal(recovered.error, "install");
         assert.isNull(recovered.downloadedAt);
-        assert.isNull((yield* updates.getState).downloadedVersion);
+        const state = yield* updates.getState;
+        assert.isNull(state.downloadedVersion);
+        assert.match(state.message ?? "", /^Threadlines can't find its own file/);
         yield* Effect.flip(harness.remote(restart));
         assert.equal(harness.installCount(), 1);
         yield* harness.remote({

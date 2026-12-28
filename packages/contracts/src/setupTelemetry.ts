@@ -14,6 +14,8 @@ const FirstChatSuggestion = Schema.Literals([
   "explain_project",
   "review_recent_changes",
   "find_small_bug",
+  "plan_new_project",
+  "make_web_page",
 ]);
 export type FirstChatSuggestion = typeof FirstChatSuggestion.Type;
 

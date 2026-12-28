@@ -42,6 +42,42 @@ it.layer(TestLayer)("WorkspacePathsLive", (it) => {
       }),
     );
 
+    it.effect("says why a project folder couldn't be used, in plain words", () =>
+      Effect.gen(function* () {
+        const workspacePaths = yield* WorkspacePaths;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir();
+        const file = path.join(cwd, "notes");
+        yield* fileSystem.writeFileString(file, "");
+        const messageFor = (target: string, createIfMissing = true) =>
+          workspacePaths.ensureWorkspaceRoot(target, { createIfMissing }).pipe(
+            Effect.flip,
+            Effect.map((error) => error.message),
+          );
+
+        expect(yield* messageFor(file)).toBe(
+          `${file} is a file, not a folder. Pick another name or folder.`,
+        );
+        expect(yield* messageFor(path.join(file, "app"))).toBe(
+          `Part of ${file} is a file, not a folder. Pick another folder.`,
+        );
+        const gone = path.join(cwd, "gone");
+        expect(yield* messageFor(gone, false)).toBe(
+          `The folder ${gone} doesn't exist. It may have been moved, renamed or deleted.`,
+        );
+        // Windows ignores the mode, and root may write anywhere.
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          const locked = path.join(cwd, "locked");
+          yield* fileSystem.makeDirectory(locked);
+          yield* fileSystem.chmod(locked, 0o555);
+          expect(yield* messageFor(path.join(locked, "app"))).toBe(
+            `You don't have permission to create a folder in ${locked}. Pick another folder.`,
+          );
+        }
+      }),
+    );
+
     it.effect("expands Windows OneDrive known home folders for workspace paths", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;

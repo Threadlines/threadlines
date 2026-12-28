@@ -40,6 +40,7 @@ import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { ArchiveError, extractArchive } from "../managedRuntime/ArchiveExtractor.ts";
+import { downloadProxyEnv } from "../managedRuntime/downloadProxy.ts";
 import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
 import {
   type ManagedNode,
@@ -229,8 +230,8 @@ export interface AcpRegistryInstallerOptions {
 const PAYLOAD_DIR = "payload";
 const ARCHIVE_FILE = "a";
 const MAX_DOWNLOAD_BYTES = 1024 ** 3;
-const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
-const NPM_INSTALL_TIMEOUT_MS = 20 * 60 * 1000;
+const DOWNLOAD_TIMEOUT_MS = 60 * 60 * 1000;
+const NPM_INSTALL_TIMEOUT_MS = 60 * 60 * 1000;
 const NPM_VIEW_TIMEOUT_MS = 2 * 60 * 1000;
 const LOCK_WAIT_MS = 10_000;
 const LOCK_POLL_MS = 100;
@@ -871,7 +872,11 @@ export function makeAcpRegistryInstaller(
           // npm's entry script, never `npm` or `npm.cmd`: nothing goes through a shell.
           args: [node.npmCli, ...args],
           cwd,
-          env: managedNodeEnvironment(options.env ?? process.env, node.binDir, platform),
+          env: managedNodeEnvironment(
+            { ...(options.env ?? process.env), ...downloadProxyEnv(options.env) },
+            node.binDir,
+            platform,
+          ),
           signal,
           timeoutMs,
           ...(onLine ? { onLine } : {}),

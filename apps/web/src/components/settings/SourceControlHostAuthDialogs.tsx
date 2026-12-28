@@ -188,8 +188,9 @@ function GitHubHostAuthForm({
               }}
             />
             <p className="text-xs text-muted-foreground">
-              Include <code className="font-mono">repo</code> and{" "}
-              <code className="font-mono">read:org</code> scopes. Sent to{" "}
+              Include <code className="font-mono">repo</code>,{" "}
+              <code className="font-mono">read:org</code> and{" "}
+              <code className="font-mono">workflow</code> scopes. Sent to{" "}
               <code className="font-mono">gh</code> over stdin and never logged.
             </p>
           </div>

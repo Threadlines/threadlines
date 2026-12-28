@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { downloadProxyEnv } from "./downloadProxy.ts";
 import { isPublicAddress, makeHttpsFetch, publicAddressLookup } from "./HttpsFetch.ts";
 
 const [nodeMajor = 0, nodeMinor = 0] = process.versions.node.split(".").map(Number);
@@ -199,6 +200,17 @@ describe("makeHttpsFetch", () => {
     } finally {
       await new Promise((done) => server.close(done));
     }
+  });
+
+  it("uses Windows' own proxy only when the environment names none", () => {
+    const THREADLINES_SYSTEM_PROXY = "http://proxy.corp:8080";
+    expect(downloadProxyEnv({ THREADLINES_SYSTEM_PROXY, NO_PROXY: "npm.corp" })).toEqual({
+      HTTPS_PROXY: THREADLINES_SYSTEM_PROXY,
+    });
+    expect(downloadProxyEnv({ THREADLINES_SYSTEM_PROXY, https_proxy: "http://mine:1" })).toEqual(
+      {},
+    );
+    expect(downloadProxyEnv({})).toEqual({});
   });
 
   it.skipIf(!nodeReadsProxyEnv)("goes through the proxy the environment names", async () => {

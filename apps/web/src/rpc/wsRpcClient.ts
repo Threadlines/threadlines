@@ -182,7 +182,10 @@ export interface WsRpcClient {
   readonly sourceControl: {
     readonly lookupRepository: RpcUnaryMethod<typeof WS_METHODS.sourceControlLookupRepository>;
     readonly listRepositories: RpcUnaryMethod<typeof WS_METHODS.sourceControlListRepositories>;
-    readonly cloneRepository: RpcUnaryMethod<typeof WS_METHODS.sourceControlCloneRepository>;
+    readonly cloneRepository: (
+      input: RpcInput<typeof WS_METHODS.sourceControlCloneRepository>,
+      options?: { readonly signal?: AbortSignal },
+    ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.sourceControlCloneRepository>>;
     readonly publishRepository: RpcUnaryMethod<typeof WS_METHODS.sourceControlPublishRepository>;
   };
   readonly shell: {
@@ -1052,8 +1055,11 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.sourceControlLookupRepository](input)),
       listRepositories: (input) =>
         transport.request((client) => client[WS_METHODS.sourceControlListRepositories](input)),
-      cloneRepository: (input) =>
-        transport.request((client) => client[WS_METHODS.sourceControlCloneRepository](input)),
+      cloneRepository: (input, options) =>
+        transport.request(
+          (client) => client[WS_METHODS.sourceControlCloneRepository](input),
+          options,
+        ),
       publishRepository: (input) =>
         transport.request((client) => client[WS_METHODS.sourceControlPublishRepository](input)),
     },

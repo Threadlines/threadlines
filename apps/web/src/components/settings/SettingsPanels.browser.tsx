@@ -5986,7 +5986,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     );
   });
 
-  it("runs a verified Homebrew install only after Install now is clicked", async () => {
+  it("runs a verified Homebrew install only after Install now is clicked, and drops the failure notice once it works", async () => {
     const discoveryResult: SourceControlDiscoveryResult = {
       versionControlSystems: [],
       sourceControlProviders: [
@@ -5996,7 +5996,8 @@ describe("SourceControlSettingsPanel discovery states", () => {
           executable: "gh",
           status: "missing",
           version: Option.none(),
-          installHint: "Install GitHub CLI.",
+          installHint:
+            "Install GitHub CLI from https://cli.github.com or with your package manager.",
           detail: Option.some("gh was not found on the server PATH."),
           auth: {
             status: "unknown",
@@ -6037,6 +6038,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     };
     const updateSourceControlTool = vi
       .fn<LocalApi["server"]["updateSourceControlTool"]>()
+      .mockRejectedValueOnce(new Error("GitHub couldn't be installed."))
       .mockResolvedValue({
         target: "github-cli",
         operation: "install",
@@ -6049,7 +6051,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     setSourceControlDiscoveryStub(async () => discoveryResult, updateSourceControlTool, {
       getSourceControlSetup: async () => ({
         tools:
-          updateSourceControlTool.mock.calls.length > 0
+          updateSourceControlTool.mock.calls.length > 1
             ? [{ target: "github-cli", operation: "install", status: "running", message }]
             : [],
         githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
@@ -6058,12 +6060,14 @@ describe("SourceControlSettingsPanel discovery states", () => {
 
     mounted = await renderWithTestRouter(
       <TestAppProviders>
-        <SourceControlSettingsPanel />
+        <ToastProvider>
+          <SourceControlSettingsPanel />
+        </ToastProvider>
       </TestAppProviders>,
     );
 
-    const installHint = page.getByText("Install GitHub CLI.", { exact: true });
-    await expect.element(installHint).toBeVisible();
+    const installHint = page.getByRole("link", { name: "cli.github.com", exact: true });
+    await expect.element(installHint).toHaveAttribute("href", "https://cli.github.com");
     expect(updateSourceControlTool).not.toHaveBeenCalled();
 
     await page.getByRole("button", { name: "Install GitHub" }).click();
@@ -6071,6 +6075,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
       target: "github-cli",
       operation: "install",
     });
+    const failure = page.getByText("Couldn't install GitHub", { exact: true });
+    await expect.element(failure).toBeVisible();
+    await page.getByRole("button", { name: "Install GitHub" }).click();
+    await expect.element(page.getByText("GitHub installed", { exact: true })).toBeVisible();
+    await expect.element(failure).not.toBeInTheDocument();
     // How it goes takes the place of how to install it, on the row's own line.
     await expect.element(page.getByRole("status").getByText(message)).toBeVisible();
     await expect.element(installHint).not.toBeInTheDocument();

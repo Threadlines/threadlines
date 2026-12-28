@@ -120,7 +120,7 @@ for (const prompt of [
         });
         assert.strictEqual(invalidated, 1);
         assert.deepStrictEqual(calls, [
-          ["auth", "login", "--hostname", "github.com", "--web"],
+          ["auth", "login", "--hostname", "github.com", "--web", "--scopes", "workflow"],
           ["api", "--hostname", "github.com", "user", "--silent"],
           ["auth", "setup-git", "--hostname", "github.com"],
         ]);
@@ -214,7 +214,7 @@ it.effect(
       assert.strictEqual(killed, 1);
       assert.strictEqual((yield* auth.getState).status, "cancelled");
       assert.deepStrictEqual(calls, [
-        ["auth", "login", "--hostname", "github.acme.internal", "--web"],
+        ["auth", "login", "--hostname", "github.acme.internal", "--web", "--scopes", "workflow"],
       ]);
     }).pipe(Effect.scoped),
 );

@@ -43,6 +43,8 @@ import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
 import { selectShellSnapshotCounts, useStore } from "../store";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
+import { isBackdropOpen } from "./ui/noticeLayer";
+import { readLastFailureNoticeAtMs } from "./ui/toast";
 
 const COOLDOWN_STORAGE_KEY = "threadlines:github-star-prompt:cooldown-at";
 const TOUCH_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
@@ -195,12 +197,16 @@ export function GitHubStarPromptRuntime({
     if (!isEligible || !isPageAttended() || !canAskForGitHubStarNow()) return null;
     // Busy in the browser panel, whose clicks and keys never reach this page.
     if (document.activeElement?.matches("iframe, webview")) return null;
+    if (isBackdropOpen()) return null;
     const nowMs = Date.now();
     const waitMs = starPromptWaitMs({
       nowMs,
       lastTouchAtMs,
       replyShownAtMs: replyShownAtRef.current,
-      cooldownRemainingMs: remainingStarPromptCooldownMs(lastNegativeAtRef.current, nowMs),
+      cooldownRemainingMs: Math.max(
+        remainingStarPromptCooldownMs(lastNegativeAtRef.current, nowMs),
+        remainingStarPromptCooldownMs(readLastFailureNoticeAtMs(), nowMs),
+      ),
       pauseMs,
     });
     // The chat may still be loading, or behind the expanded browser.

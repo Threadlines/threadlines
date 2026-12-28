@@ -4,6 +4,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 
 import * as NetService from "@threadlines/shared/Net";
@@ -14,6 +15,7 @@ import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
+import * as ElectronProxy from "../electron/ElectronProxy.ts";
 
 /** An explicitly configured port: the backend must never move it. */
 const serverExposureLayer = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
@@ -109,6 +111,8 @@ const withHarness = <A, E, R>(
     readonly shellEnvironmentPrepared?: boolean;
     readonly resourcesPath?: string;
     readonly platform?: NodeJS.Platform;
+    /** What the system's proxy settings answer; absent, there is nothing to ask. */
+    readonly proxyRule?: string;
   },
 ) =>
   Effect.gen(function* () {
@@ -125,6 +129,13 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(makeNetLayer(options?.occupiedPorts)),
           Layer.provideMerge(shellEnvironmentLayer(options?.shellEnvironmentPrepared ?? true)),
           Layer.provideMerge(makeEnvironmentLayer(baseDir, options)),
+          Layer.provideMerge(
+            options?.proxyRule === undefined
+              ? Layer.empty
+              : Layer.succeed(ElectronProxy.ElectronProxy, {
+                  resolve: () => Effect.succeed(Option.some(options.proxyRule!)),
+                }),
+          ),
         ),
       ),
     );
@@ -198,6 +209,23 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(first.bootstrap.shellEnvironmentPrepared, true);
       }),
     ),
+  );
+
+  it.effect("tells the server which proxy Windows is set to use", () =>
+    Effect.gen(function* () {
+      const proxyGiven = (proxyRule: string, platform: NodeJS.Platform = "win32") =>
+        withHarness(
+          Effect.gen(function* () {
+            const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+            return (yield* configuration.resolve).env.THREADLINES_SYSTEM_PROXY;
+          }),
+          { proxyRule, platform },
+        );
+      assert.equal(yield* proxyGiven("PROXY proxy.corp:8080; DIRECT"), "http://proxy.corp:8080");
+      assert.equal(yield* proxyGiven("DIRECT"), undefined);
+      assert.equal(yield* proxyGiven("SOCKS5 proxy.corp:1080"), undefined);
+      assert.equal(yield* proxyGiven("PROXY proxy.corp:8080", "darwin"), undefined);
+    }),
   );
 
   it.effect("keeps the selected backend port while it is still bindable", () =>

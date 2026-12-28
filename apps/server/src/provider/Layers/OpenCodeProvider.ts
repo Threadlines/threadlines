@@ -388,10 +388,19 @@ export function openCodeUsageLimitFromAccountUsage(
     : undefined;
 }
 
-/** Reasoning variants, with OpenCode's usual middle ground preselected. */
-export function openCodeVariantCapabilities(variants: ReadonlyArray<string>): ModelCapabilities {
+/**
+ * Reasoning variants, with OpenCode's usual middle ground preselected, and
+ * whether the model sees images when OpenCode says what it takes.
+ */
+export function openCodeModelCapabilities(
+  variants: ReadonlyArray<string>,
+  input: ReadonlyArray<string> = [],
+): ModelCapabilities {
+  const inputModalities = (["text", "image"] as const).filter((kind) => input.includes(kind));
   const usable = variants.filter((variant) => variant !== "default");
-  if (usable.length === 0) return CUSTOM_MODEL_CAPABILITIES;
+  if (usable.length === 0) {
+    return createModelCapabilities({ optionDescriptors: [], inputModalities });
+  }
   const preferred = ["medium", "high"].find((variant) => usable.includes(variant)) ?? usable[0]!;
   return createModelCapabilities({
     optionDescriptors: [
@@ -407,6 +416,7 @@ export function openCodeVariantCapabilities(variants: ReadonlyArray<string>): Mo
         currentValue: preferred,
       },
     ],
+    inputModalities,
   });
 }
 
@@ -529,8 +539,9 @@ export const loadOpenCodeCatalog = (
               isCustom: false,
               ...(defaultSlug === slug ? { isDefault: true } : {}),
               ...meta,
-              capabilities: openCodeVariantCapabilities(
+              capabilities: openCodeModelCapabilities(
                 (model.variants ?? []).map((variant) => variant.id),
+                model.capabilities?.input,
               ),
             },
           ];

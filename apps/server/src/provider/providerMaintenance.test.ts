@@ -18,6 +18,7 @@ import {
   makeWindowsNativeInstaller,
   normalizeCommandPath,
   pinProviderUpdate,
+  resolveLatestProviderVersion,
   resolveProviderMaintenanceCapabilitiesEffect,
   npmGlobalReinstallAction,
 } from "./providerMaintenance.ts";
@@ -710,6 +711,35 @@ describe("providerMaintenance", () => {
           status: "behind_latest",
           latestVersion: "2.1.316",
         });
+      }),
+    );
+
+    it.effect("looks a version up again for an install, after a lookup that failed", () =>
+      Effect.gen(function* () {
+        let online = false;
+        const client = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              online ? Response.json({ version: "2.1.315" }) : new Response("", { status: 503 }),
+            ),
+          ),
+        );
+        const capabilities = makeProviderMaintenanceCapabilities({
+          provider: driver("packageTool"),
+          packageName: "package-tool",
+          updateExecutable: null,
+          updateArgs: [],
+          updateLockKey: null,
+        });
+        const lookUp = (options?: { readonly retryFailed?: boolean }) =>
+          resolveLatestProviderVersion(capabilities, options).pipe(
+            Effect.provideService(HttpClient.HttpClient, client),
+          );
+        expect(yield* lookUp()).toBeNull();
+        online = true;
+        expect(yield* lookUp()).toBeNull();
+        expect(yield* lookUp({ retryFailed: true })).toBe("2.1.315");
       }),
     );
 

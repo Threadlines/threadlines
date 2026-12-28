@@ -75,8 +75,15 @@ it.effect("treats Git for Windows exit code 2 as an installer launch", () => {
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("explains a cancelled Windows installer and lets the user retry", () => {
-  const cancelledExitCodes = [0x8a15010c, 0x8a15010c - 2 ** 32];
+it.effect("explains a cancelled or failed Windows installer and lets the user retry", () => {
+  const cancelled =
+    "Git installation was cancelled. Try again and approve the Windows permission prompt.";
+  const reasons = [
+    cancelled,
+    cancelled,
+    "The installer didn't finish. Check your internet connection and try again, or get it from https://git-scm.com/downloads.",
+  ];
+  const failedExitCodes = [0x8a15010c, 0x8a15010c - 2 ** 32, 0x8a15000f];
   const layer = Layer.effect(
     SourceControlToolMaintenance.SourceControlToolMaintenance,
     SourceControlToolMaintenance.make({
@@ -88,7 +95,7 @@ it.effect("explains a cancelled Windows installer and lets the user retry", () =
     Layer.provide(
       Layer.mock(VcsProcess.VcsProcess)({
         run: (input) => {
-          const exitCode = cancelledExitCodes.shift();
+          const exitCode = failedExitCodes.shift();
           return exitCode === undefined
             ? Effect.succeed(processOutput)
             : Effect.fail(
@@ -108,16 +115,13 @@ it.effect("explains a cancelled Windows installer and lets the user retry", () =
 
   return Effect.gen(function* () {
     const maintenance = yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (const reason of reasons) {
       const result = yield* Effect.result(
         maintenance.update({ target: "git", operation: "install" }),
       );
       assert.strictEqual(result._tag, "Failure");
       if (result._tag === "Failure") {
-        assert.strictEqual(
-          result.failure.reason,
-          "Git installation was cancelled. Try again and approve the Windows permission prompt.",
-        );
+        assert.strictEqual(result.failure.reason, reason);
         assert.strictEqual((yield* maintenance.getState)[0]?.message, result.failure.reason);
       }
     }

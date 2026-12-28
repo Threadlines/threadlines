@@ -459,6 +459,7 @@ export function BranchToolbarBranchSelector({
         ? (branchStatusQuery.data.jj?.shortChangeId ?? null)
         : null;
 
+    const failure = isJj ? "Couldn't switch bookmark" : "Couldn't switch branch";
     runBranchAction(async () => {
       const previousBranch = resolvedActiveBranch;
       setOptimisticBranch(selectedBranchName);
@@ -467,6 +468,7 @@ export function BranchToolbarBranchSelector({
           cwd: checkoutCwd,
           refName: refName.name,
         });
+        toastManager.closeFailure(failure);
         const nextBranchName = refName.isRemote
           ? (checkoutResult.refName ?? selectedBranchName)
           : selectedBranchName;
@@ -486,7 +488,7 @@ export function BranchToolbarBranchSelector({
         setOptimisticBranch(previousBranch);
         toastManager.add(
           failureNotice({
-            title: isJj ? "Couldn't switch bookmark" : "Couldn't switch branch",
+            title: failure,
             reason: toBranchActionErrorMessage(error),
           }),
         );
@@ -497,18 +499,20 @@ export function BranchToolbarBranchSelector({
   const runCreateRef = (name: string) => {
     if (!readEnvironmentApi(environmentId) || !branchCwd) return;
 
+    const failure = isJj ? "Couldn't create the bookmark" : "Couldn't create the branch";
     runBranchAction(async () => {
       const previousBranch = resolvedActiveBranch;
       setOptimisticBranch(name);
       try {
         const createBranchResult = await createRefMutation.mutateAsync(name);
+        toastManager.closeFailure(failure);
         setOptimisticBranch(createBranchResult.refName);
         setThreadBranch(createBranchResult.refName, activeWorktreePath);
       } catch (error) {
         setOptimisticBranch(previousBranch);
         toastManager.add(
           failureNotice({
-            title: isJj ? "Couldn't create the bookmark" : "Couldn't create the branch",
+            title: failure,
             reason: toBranchActionErrorMessage(error),
           }),
         );

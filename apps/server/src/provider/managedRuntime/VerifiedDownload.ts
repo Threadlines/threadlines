@@ -13,6 +13,9 @@ import { pipeline } from "node:stream/promises";
 
 import { ManagedRuntimeError, managedRuntimeError } from "./ManagedRuntimeStore.ts";
 
+/** How long a download may receive nothing before it counts as dead. */
+const STALL_LIMIT_MS = 2 * 60_000;
+
 /** The part of `fetch` a download uses; tests pass a stub. */
 export type DownloadFetch = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -36,6 +39,7 @@ export type VerifiedDownloadInput = VerifiedDownloadDigest &
     readonly destination: string;
     readonly signal: AbortSignal;
     readonly onReceived: (receivedBytes: number) => void;
+    readonly stallLimitMs?: number;
   };
 
 /**
@@ -45,6 +49,41 @@ export type VerifiedDownloadInput = VerifiedDownloadDigest &
  * fails, `checksum` when what arrived isn't the release.
  */
 export async function downloadVerified(input: VerifiedDownloadInput): Promise<number> {
+  const stalled = new AbortController();
+  const stallLimitMs = input.stallLimitMs ?? STALL_LIMIT_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const expectMore = () => {
+    clearTimeout(timer);
+    timer = setTimeout(
+      () =>
+        stalled.abort(
+          managedRuntimeError(
+            "download",
+            `The ${input.label} download stopped. Check your internet connection and try again.`,
+            { detail: `nothing received for ${stallLimitMs} ms` },
+          ),
+        ),
+      stallLimitMs,
+    );
+  };
+  expectMore();
+  try {
+    return await download({
+      ...input,
+      signal: AbortSignal.any([input.signal, stalled.signal]),
+      onReceived: (bytes) => {
+        expectMore();
+        input.onReceived(bytes);
+      },
+    });
+  } catch (cause) {
+    throw stalled.signal.aborted && !input.signal.aborted ? stalled.signal.reason : cause;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function download(input: VerifiedDownloadInput): Promise<number> {
   const { label } = input;
   const algorithm = input.sha512 !== undefined ? "sha512" : "sha256";
   const expectedDigest = (input.sha512 ?? input.sha256).toLowerCase();

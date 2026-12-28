@@ -253,18 +253,35 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           { binaryPath: config.binaryPath, env: processEnv },
         ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
         let maintenanceCapabilities = yield* resolveStandardMaintenance;
+        // What the last check found missing on this computer, past what the
+        // installer's own needs say (fx on Windows without WSL).
+        let installBlocker: string | undefined;
         // Again with every check: what an install needs (curl, npm) can have
         // been added since.
         const refreshMaintenance = (options?: { readonly allowNetworkWait?: boolean }) =>
           (
             descriptor.resolveMaintenance?.(effectiveConfig, options) ?? resolveStandardMaintenance
           ).pipe(
+            Effect.map((capabilities) =>
+              installBlocker ? { ...capabilities, install: null, installBlocker } : capabilities,
+            ),
             Effect.tap((capabilities) =>
               Effect.sync(() => {
                 maintenanceCapabilities = capabilities;
               }),
             ),
           );
+        const checkedDescriptor: AcpProviderDescriptor<Settings> = {
+          ...descriptor,
+          probe: (settings, env) =>
+            descriptor.probe(settings, env).pipe(
+              Effect.tap((outcome) =>
+                Effect.sync(() => {
+                  installBlocker = outcome.installBlocker;
+                }),
+              ),
+            ),
+        };
 
         const serverConfig = yield* ServerConfig;
         const usageLedger = descriptor.usageLedger;
@@ -369,7 +386,7 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
         // disk: the scheduled check reuses the last one while it is fresh.
         const catalog = makeAcpCatalogCache();
         const check = (reuseCatalog: boolean) =>
-          checkAcpProviderStatus(descriptor, effectiveConfig, processEnv, process.platform, {
+          checkAcpProviderStatus(checkedDescriptor, effectiveConfig, processEnv, process.platform, {
             cache: catalog,
             reuse: reuseCatalog,
           }).pipe(

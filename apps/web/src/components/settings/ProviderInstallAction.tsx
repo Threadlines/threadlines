@@ -24,7 +24,7 @@ import { useCallback, useState, type ReactNode } from "react";
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
-import { failureNotice, toastManager } from "../ui/toast";
+import { failureNotice, toastManager, type FailureTitle } from "../ui/toast";
 import {
   isProviderInstallInFlight,
   providerInstallProgressText,
@@ -48,6 +48,7 @@ export function startProviderInstall(input: {
 }): Promise<void> {
   const { instanceId, driverKind, displayName, recipeDigest } = input;
   const reinstall = input.kind === "reinstall";
+  const failure: FailureTitle = `Couldn't ${reinstall ? "reinstall" : "install"} ${displayName ?? PROVIDER_DISPLAY_NAMES[driverKind] ?? driverKind}`;
   return ensureLocalApi()
     .server.updateProvider({
       provider: driverKind,
@@ -56,14 +57,9 @@ export function startProviderInstall(input: {
       ...(recipeDigest ? { recipeDigest } : {}),
     })
     .then(
-      () => undefined,
+      () => toastManager.closeFailure(failure),
       (error: unknown) => {
-        toastManager.add(
-          failureNotice({
-            title: `Couldn't ${reinstall ? "reinstall" : "install"} ${displayName ?? PROVIDER_DISPLAY_NAMES[driverKind] ?? driverKind}`,
-            error,
-          }),
-        );
+        toastManager.add(failureNotice({ title: failure, error }));
       },
     );
 }

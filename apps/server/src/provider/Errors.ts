@@ -1,3 +1,4 @@
+import { PROVIDER_DISPLAY_NAMES, ProviderDriverKind } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 
 import type { CheckpointServiceError } from "../checkpointing/Errors.ts";
@@ -250,6 +251,52 @@ export class ProviderSetupError extends Schema.TaggedError<ProviderSetupError>()
   override get message(): string {
     return this.detail;
   }
+}
+
+const PROGRAM_NOT_STARTED =
+  /\bfailed to spawn\b|\bspawn\b.*\bE[A-Z]{3,}\b|\bENOENT\b|\bEACCES\b|\bnot found on PATH\b|\bbinary not found\b/i;
+const PROGRAM_STOPPED =
+  /\b(?:exited (?:with (?:code|signal)|unexpectedly|before)|process exited)\b|protocol message|transport error/i;
+
+/**
+ * What a provider failure says to the user: what happened and what to do next,
+ * without the error's own name, the thread id or the agent's raw output. Those
+ * stay in the logs with the cause. Undefined for an error that isn't one of
+ * these.
+ */
+export function describeProviderFailure(error: unknown): string | undefined {
+  const tag = (error as { readonly _tag?: unknown } | null | undefined)?._tag;
+  const agent = (provider: string) =>
+    PROVIDER_DISPLAY_NAMES[ProviderDriverKind.make(provider)] ?? "The agent";
+  switch (tag) {
+    case "ProviderAdapterRequestError":
+      return (error as ProviderAdapterRequestError).detail;
+    case "ProviderAdapterValidationError":
+    case "ProviderValidationError":
+      return (error as ProviderAdapterValidationError | ProviderValidationError).issue;
+    case "ProviderAdapterProcessError": {
+      const { provider, detail } = error as ProviderAdapterProcessError;
+      if (PROGRAM_NOT_STARTED.test(detail)) {
+        return `Threadlines couldn't start ${agent(provider)}. Check it in Settings › Providers, then try again.`;
+      }
+      if (PROGRAM_STOPPED.test(detail)) {
+        return `${agent(provider)} stopped while it was starting. Try again. If it keeps happening, check it in Settings › Providers.`;
+      }
+      return detail;
+    }
+    case "ProviderAdapterSessionNotFoundError":
+    case "ProviderAdapterSessionClosedError":
+      return `${agent((error as ProviderAdapterSessionClosedError).provider)}'s session has ended. Try again to start a new one.`;
+    case "ProviderSessionNotFoundError":
+      return "The agent's session has ended. Try again to start a new one.";
+    case "ProviderInstanceNotFoundError":
+      return "This agent is no longer set up. Pick another one, or add it again in Settings › Providers.";
+    case "ProviderUnsupportedError":
+      return "This version of Threadlines can't run this agent. Pick another one.";
+    case "ProviderSessionDirectoryPersistenceError":
+      return "Threadlines couldn't save the agent's session. Try again.";
+  }
+  return undefined;
 }
 
 export type ProviderAdapterError =

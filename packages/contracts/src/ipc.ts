@@ -2842,6 +2842,8 @@ export interface EnvironmentApi {
     ) => Promise<SourceControlListRepositoriesResult>;
     cloneRepository: (
       input: SourceControlCloneRepositoryInput,
+      /** Aborting ends the clone and removes what it had downloaded. */
+      options?: { readonly signal?: AbortSignal },
     ) => Promise<SourceControlCloneRepositoryResult>;
     publishRepository: (
       input: SourceControlPublishRepositoryInput,

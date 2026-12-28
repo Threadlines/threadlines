@@ -21,6 +21,7 @@ import { type EnvironmentState, useStore } from "../store";
 import { type ChatMessage, type Thread } from "../types";
 
 import {
+  buildRevertConfirmView,
   createUpwardScrollDetector,
   MAX_HIDDEN_MOUNTED_TERMINAL_THREADS,
   classifyModelSwitch,
@@ -3268,5 +3269,21 @@ describe("createUpwardScrollDetector", () => {
     const detector = createUpwardScrollDetector();
     detector.observe(at(4_200));
     expect(detector.observe(at(4_190))).toBe(false);
+  });
+});
+
+describe("buildRevertConfirmView", () => {
+  it("says the thread goes back to its start only when nothing comes before the message", () => {
+    const title = (turnCount: number, keepsEarlierMessages: boolean) =>
+      buildRevertConfirmView({
+        turnCount,
+        keepsEarlierMessages,
+        isWorktreeThread: false,
+        plan: null,
+      }).title;
+    expect(title(0, false)).toBe("Revert this thread back to its start?");
+    // Turns from before the folder had Git left no checkpoint to count.
+    expect(title(0, true)).toBe("Revert this thread to before this message?");
+    expect(title(2, true)).toBe("Revert this thread to checkpoint 2?");
   });
 });

@@ -46,6 +46,7 @@ import { sourceControlPublishRepositoryMutationOptions } from "~/lib/gitReactQue
 import { refreshGitStatus, useGitStatus } from "~/lib/gitStatusState";
 import { useSourceControlDiscovery } from "~/lib/sourceControlDiscoveryState";
 import { readLocalApi } from "~/localApi";
+import { nextPlaceArrivalHash } from "~/placeArrival";
 
 type PublishProviderKind = Extract<
   SourceControlProviderKind,
@@ -143,7 +144,7 @@ function getPublishProviderReadiness(input: {
   if (!discovered) {
     return {
       ready: false,
-      hint: "Provider status unavailable. Open Settings -> Source Control and rescan.",
+      hint: "Threadlines hasn't checked this yet. Check it in Settings, under Source Control.",
     };
   }
   if (discovered.status !== "available") {
@@ -154,7 +155,7 @@ function getPublishProviderReadiness(input: {
       ready: false,
       hint:
         Option.getOrNull(discovered.auth.detail) ??
-        `${discovered.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
+        `You aren't signed in to ${discovered.label}. Sign in from Settings, under Source Control.`,
     };
   }
   if (input.provider === "gitea") {
@@ -316,7 +317,8 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
         if (leftReady !== rightReady) {
           return leftReady ? -1 : 1;
         }
-        return left.label.localeCompare(right.label);
+        // Each group keeps the list's own order: GitHub leads.
+        return 0;
       }),
     [publishProviderReadiness],
   );
@@ -537,8 +539,12 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
 
   const openSourceControlSettings = useCallback(() => {
     handleOpenChange(false);
-    void navigate({ to: "/settings/source-control" });
-  }, [handleOpenChange, navigate]);
+    void navigate({
+      to: "/settings/source-control",
+      search: props.environmentId ? { environment: props.environmentId } : {},
+      hash: nextPlaceArrivalHash("sourceControl.providers"),
+    });
+  }, [handleOpenChange, navigate, props.environmentId]);
 
   return (
     <Dialog open={props.open} onOpenChange={handleOpenChange}>
@@ -613,7 +619,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                   value={publishProvider}
                   onValueChange={(value) => setPublishProvider(value as PublishProviderKind)}
                   aria-labelledby="publish-provider-cards-label"
-                  className="grid grid-cols-2 gap-2.5"
+                  className="grid gap-2.5 sm:grid-cols-2"
                 >
                   {sortedPublishProviderOptions.map((option) => {
                     const readiness = publishProviderReadiness[option.value];
@@ -628,7 +634,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                             className="size-5 shrink-0 text-muted-foreground"
                             aria-hidden
                           />
-                          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                          <span className="min-w-0 flex-1 text-sm font-medium text-foreground">
                             {option.label}
                           </span>
                           <Tooltip>
@@ -644,13 +650,12 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                                     openSourceControlSettings();
                                   }}
                                 >
-                                  Setup Required
+                                  Set up
                                 </Button>
                               }
                             />
                             <TooltipPopup side="top" align="end" className="max-w-72">
-                              {readiness.hint ??
-                                "Open Settings -> Source Control to configure this provider."}
+                              {readiness.hint ?? "Set it up in Settings, under Source Control."}
                             </TooltipPopup>
                           </Tooltip>
                         </div>
@@ -670,7 +675,7 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                         )}
                       >
                         <option.Icon className="size-5 shrink-0" aria-hidden />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                        <span className="min-w-0 flex-1 text-sm font-medium text-foreground">
                           {option.label}
                         </span>
                       </RadioPrimitive.Root>

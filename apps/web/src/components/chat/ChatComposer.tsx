@@ -279,6 +279,7 @@ import { proposedPlanTitle } from "../../proposedPlan";
 import {
   getProviderDisplayName,
   getProviderInteractionModeToggle,
+  providerModelAcceptsImages,
   providerModelSupportsInputModality,
 } from "../../providerModels";
 import { deriveAccessLevel } from "../../runtimeModeOptions";
@@ -1251,15 +1252,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [composerSkills, composerPlugins, projectSkillsQuery.data, targetProvider],
   );
   const selectedModelSupportsImages = useMemo(
-    () =>
-      providerModelSupportsInputModality(
-        targetProviderModels,
-        targetModel,
-        targetProvider,
-        "image",
-      ),
+    () => providerModelAcceptsImages(targetProviderModels, targetModel, targetProvider),
     [targetProvider, targetProviderModels, targetModel],
   );
+  const holdsUnseenPicture =
+    (composerDrawingContexts.length > 0 ||
+      composerAttachments.some((attachment) => attachment.type === "image")) &&
+    !providerModelSupportsInputModality(targetProviderModels, targetModel, targetProvider, "image");
   // A device recording asks before it attaches screenshots to this thread.
   useEffect(() => {
     publishComposerImageSupport(scopedThreadKey(routeThreadRef), selectedModelSupportsImages);
@@ -4744,6 +4743,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       })}
                     </div>
                   )}
+
+                {!isComposerCollapsedMobile && !hasBlockingQuestion && holdsUnseenPicture && (
+                  <p
+                    className="mb-2 text-[12px] leading-5 text-muted-foreground"
+                    data-composer-unseen-picture="true"
+                  >
+                    {meterModelLabel} can't see images. To use them, pick another model.
+                  </p>
+                )}
 
                 {!isComposerCollapsedMobile &&
                   !hasBlockingQuestion &&

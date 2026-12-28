@@ -3898,7 +3898,8 @@ const makeCoreRpcLayer = (
             WS_METHODS.sourceControlPublishRepository,
             sourceControlRepositories
               .publishRepository(input)
-              .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+              // After a failed push too: the repository and its remote may exist by then.
+              .pipe(Effect.ensuring(refreshGitStatus(input.cwd))),
             {
               "rpc.aggregate": "source-control",
             },

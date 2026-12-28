@@ -190,6 +190,8 @@ export interface GitRemoteStatusDetails {
   aheadCount: number;
   behindCount: number;
   aheadOfDefaultCount: number;
+  /** The remote has no branches yet, so the next push makes its first one. */
+  awaitsFirstPush?: boolean;
   configSnapshot?: GitConfigSnapshot;
 }
 
@@ -583,6 +585,13 @@ export interface GitVcsDriverShape {
     inUse: (target: string) => Effect.Effect<boolean>,
   ) => Effect.Effect<void>;
   readonly storedWorktreeOwner?: (target: string) => Effect.Effect<string | null>;
+  /**
+   * A checkout Git leaves alone because another account owns its folder, with
+   * the command that trusts it. Null for every other folder.
+   */
+  readonly readUntrustedRepository?: (
+    cwd: string,
+  ) => Effect.Effect<{ readonly trustCommand: string } | null>;
   readonly restoreStoredWorktree?: (
     input: RestoreStoredWorktreeInput,
   ) => Effect.Effect<RestoredWorktree | null, GitCommandError>;
@@ -651,6 +660,12 @@ export interface GitVcsDriverShape {
 export class GitVcsDriver extends Context.Service<GitVcsDriver, GitVcsDriverShape>()(
   "threadlines/vcs/GitVcsDriver",
 ) {}
+
+/**
+ * How long a push may run. Uploading a large repository, a pre-push hook that
+ * runs tests, and a sign-in window waiting for its owner all take minutes.
+ */
+export const PUSH_TIMEOUT_MS = 60 * 60_000;
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;

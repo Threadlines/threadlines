@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -5,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import {
@@ -21,21 +24,43 @@ import {
   type SourceControlRepositoryInfo,
   type SourceControlRepositoryLookupInput,
 } from "@threadlines/contracts";
-import { deriveRepositoryDirectoryName, parseGitRemoteEndpoint } from "@threadlines/shared/git";
+import {
+  deriveRepositoryDirectoryName,
+  describeGitRemoteFailure,
+  isGitRepositoryNotFound,
+  normalizeGitRemoteUrl,
+  parseGitRemoteEndpoint,
+} from "@threadlines/shared/git";
 import {
   canonicalSourceControlHost,
   defaultSourceControlHost,
+  describeSourceControlToolFailure,
   normalizeSourceControlAuthHost,
   resolveRemoteCloneProtocol,
+  sourceControlHostLabel,
 } from "@threadlines/shared/sourceControl";
 
+import { removeWithWindowsRetry, renameWithWindowsRetry } from "../atomicWrite.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { GIT_NOT_SET_UP_ON_MAC } from "../vcs/gitLaunch.ts";
 import * as JjVcsWorkflow from "../vcs/JjVcsWorkflow.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
+
+/**
+ * A clone runs until it is done or cancelled: a large repository on a slow
+ * line takes hours, and Git may be waiting for a sign-in in its own window.
+ * This only ends one that nobody is waiting for any more.
+ */
+const CLONE_TIMEOUT_MS = 6 * 60 * 60_000;
+
+const DESTINATION_HAS_FILES =
+  "The destination folder already has files in it. Choose another folder, then try again.";
+const DESTINATION_UNUSABLE =
+  "Threadlines can't use the destination folder. Choose another one, then try again.";
 
 export interface SourceControlRepositoryServiceShape {
   readonly lookupRepository: (
@@ -83,6 +108,41 @@ function repositoryError(input: {
     ...(input.cause === undefined ? {} : { cause: input.cause }),
   });
 }
+
+/** Why a clone failed, in plain words. Git's own text stays in the error's cause. */
+function describeCloneFailure(cause: unknown): string {
+  const detail = detailFromUnknown(cause);
+  if (detail === GIT_NOT_SET_UP_ON_MAC) return detail;
+  if (/failed to spawn/iu.test(detail) && VcsDriverRegistry.isMissingExecutableCause(cause)) {
+    return "Git isn't installed on this computer. Set it up in Settings, under Source Control, then try again.";
+  }
+  if (/no space left on device|not enough space|disk full/iu.test(detail)) {
+    return "The disk is full. Free up some space, then try again.";
+  }
+  const reason = describeGitRemoteFailure(detail);
+  if (reason !== null) return reason;
+  if (/early EOF|unexpected disconnect|RPC failed|hung up unexpectedly/iu.test(detail)) {
+    return "The connection dropped before the clone finished. Check your internet connection, then try again.";
+  }
+  return "Git couldn't clone this repository. Check the address, then try again.";
+}
+
+/** Why the first push to a repository that was just created failed. */
+function describePushFailure(cause: unknown): string {
+  const detail = detailFromUnknown(cause);
+  // It is there, so only this sign-in can't open it.
+  if (isGitRepositoryNotFound(detail)) {
+    return "The sign-in Git uses can't open it. Check your sign-in, then publish again.";
+  }
+  return describeGitRemoteFailure(detail) ?? "Publish again to finish.";
+}
+
+/** Whether the host refused a new repository because the name is in use. */
+const isRepositoryNameTaken = (detail: string) =>
+  /already exists|already been taken|\bHTTP 409\b/iu.test(detail);
+
+/** Text of a command that ran, rather than a sentence written for people. */
+const isCommandOutput = (detail: string) => /^Vcs[A-Z]|\n|\bHTTP \d{3}\b/u.test(detail.trim());
 
 function mapRepositoryError(operation: string, provider: SourceControlProviderKind) {
   return Effect.mapError((cause: unknown) =>
@@ -414,6 +474,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     },
   );
 
+  const destinationNotWritable = (provider: SourceControlProviderKind) => (cause: unknown) =>
+    repositoryError({
+      operation: "cloneRepository",
+      provider,
+      detail:
+        "Threadlines can't write to the destination folder. Choose another one, then try again.",
+      cause,
+    });
+
   const prepareConcreteDestination = Effect.fn(
     "SourceControlRepositoryService.prepareConcreteDestination",
   )(function* (normalizedDestination: string, provider: SourceControlProviderKind) {
@@ -425,7 +494,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
             repositoryError({
               operation: "cloneRepository",
               provider,
-              detail: "Destination path already exists and is not a directory.",
+              detail: DESTINATION_UNUSABLE,
               cause,
             }),
           ),
@@ -434,17 +503,24 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         return yield* repositoryError({
           operation: "cloneRepository",
           provider,
-          detail: "Destination path already exists and is not empty.",
+          detail: DESTINATION_HAS_FILES,
         });
       }
     } else {
-      yield* fileSystem.makeDirectory(path.dirname(normalizedDestination), { recursive: true });
+      yield* fileSystem
+        .makeDirectory(path.dirname(normalizedDestination), { recursive: true })
+        .pipe(Effect.mapError(destinationNotWritable(provider)));
     }
 
+    // A link to a folder on another disk: the clone has to be made on that disk
+    // to be moved into place.
+    const real = yield* fileSystem
+      .realPath(normalizedDestination)
+      .pipe(Effect.orElseSucceed(() => normalizedDestination));
     return {
       destinationPath: normalizedDestination,
-      parentPath: path.dirname(normalizedDestination),
-      directoryName: path.basename(normalizedDestination),
+      parentPath: path.dirname(real),
+      directoryName: path.basename(real),
     };
   });
 
@@ -466,7 +542,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
               repositoryError({
                 operation: "cloneRepository",
                 provider: input.provider,
-                detail: "Destination path already exists and is not a directory.",
+                detail: DESTINATION_UNUSABLE,
                 cause,
               }),
             ),
@@ -486,6 +562,104 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       return yield* prepareConcreteDestination(normalizedDestination, input.provider);
     },
   );
+
+  /**
+   * Clones beside the destination, in a folder only this clone made, and moves
+   * the finished copy into place. A failure, a cancel or a shutdown deletes
+   * that folder and nothing else, so nothing at the destination is ever at risk.
+   */
+  const cloneIntoPlace = (input: {
+    readonly remoteUrl: string;
+    readonly provider: SourceControlProviderKind;
+    readonly destination: {
+      readonly destinationPath: string;
+      readonly parentPath: string;
+      readonly directoryName: string;
+    };
+  }) =>
+    Effect.acquireUseRelease(
+      fileSystem
+        .makeTempDirectory({
+          directory: input.destination.parentPath,
+          prefix: `.${input.destination.directoryName}.clone-`,
+        })
+        .pipe(Effect.mapError(destinationNotWritable(input.provider))),
+      (staging) =>
+        Effect.gen(function* () {
+          yield* git
+            .execute({
+              operation: "SourceControlRepositoryService.cloneRepository",
+              // A relative address is read from beside the destination.
+              cwd: input.destination.parentPath,
+              args: [
+                // A file watcher that Git starts for the copy would hold on to
+                // the folder, and Windows then refuses to move it into place.
+                "-c",
+                "core.fsmonitor=false",
+                "clone",
+                // Saved in the new repository, so later commands can also read
+                // files with long paths.
+                ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+                "--",
+                input.remoteUrl,
+                path.join(path.basename(staging), input.destination.directoryName),
+              ],
+              timeoutMs: CLONE_TIMEOUT_MS,
+              maxOutputBytes: 256 * 1024,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                repositoryError({
+                  operation: "cloneRepository",
+                  provider: input.provider,
+                  detail: describeCloneFailure(cause),
+                  cause,
+                }),
+              ),
+            );
+          yield* moveIntoPlace(
+            path.join(staging, input.destination.directoryName),
+            input.destination.destinationPath,
+            input.provider,
+          );
+        }),
+      (staging) =>
+        removeWithWindowsRetry(fileSystem, staging, { recursive: true }).pipe(
+          // On Windows a Git that was just stopped, or a virus scan, can hold
+          // on to a file for a few seconds.
+          Effect.retry({ times: 20, schedule: Schedule.spaced("500 millis") }),
+          Effect.ignore,
+        ),
+    );
+
+  const moveIntoPlace = (from: string, to: string, provider: SourceControlProviderKind) =>
+    Effect.gen(function* () {
+      // An empty folder there gives way. `rmdir` refuses one with anything in it.
+      const existing = yield* fileSystem.realPath(to).pipe(Effect.orElseSucceed(() => null));
+      if (existing !== null) {
+        yield* Effect.tryPromise({
+          try: () => NodeFs.rmdir(existing),
+          catch: (cause) => {
+            const code = (cause as NodeJS.ErrnoException | null)?.code;
+            return code === "ENOTEMPTY" || code === "EEXIST"
+              ? repositoryError({
+                  operation: "cloneRepository",
+                  provider,
+                  detail: DESTINATION_HAS_FILES,
+                  cause,
+                })
+              : destinationNotWritable(provider)(cause);
+          },
+        });
+      }
+      yield* renameWithWindowsRetry(fileSystem, from, existing ?? to).pipe(
+        // The empty folder that was there goes back.
+        Effect.tapError(() =>
+          existing === null ? Effect.void : fileSystem.makeDirectory(existing).pipe(Effect.ignore),
+        ),
+        Effect.mapError(destinationNotWritable(provider)),
+      );
+    }).pipe(Effect.uninterruptible);
 
   const cloneRepository = Effect.fn("SourceControlRepositoryService.cloneRepository")(function* (
     input: SourceControlCloneRepositoryInput,
@@ -563,13 +737,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       }
     }
 
-    yield* git.execute({
-      operation: "SourceControlRepositoryService.cloneRepository",
-      cwd: preparedDestination.parentPath,
-      args: ["clone", remoteUrl, preparedDestination.directoryName],
-      timeoutMs: 120_000,
-      maxOutputBytes: 256 * 1024,
-    });
+    yield* cloneIntoPlace({ remoteUrl, provider, destination: preparedDestination });
 
     return {
       cwd: preparedDestination.destinationPath,
@@ -577,6 +745,130 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       repository,
     };
   });
+
+  /**
+   * Repositories a publish created whose commits never arrived, by checkout and
+   * name. Publishing again goes on with that one instead of failing on its name.
+   */
+  const unfinishedPublishes = new Map<
+    string,
+    {
+      readonly visibility: SourceControlPublishRepositoryInput["visibility"];
+      readonly urls: SourceControlRepositoryCloneUrls;
+    }
+  >();
+  const publishKey = (
+    input: SourceControlPublishRepositoryInput,
+    host: string | undefined,
+    repository: string,
+  ) => JSON.stringify([input.cwd, input.provider, host ?? null, repository.toLowerCase()]);
+
+  const createRepositoryToPublish = Effect.fn(
+    "SourceControlRepositoryService.createRepositoryToPublish",
+  )(function* (
+    input: SourceControlPublishRepositoryInput,
+    providerKind: Exclude<SourceControlProviderKind, "unknown">,
+    host: string | undefined,
+    repository: string,
+  ) {
+    const provider = yield* providers.get(providerKind);
+    const key = publishKey(input, host, repository);
+    const fail = (detail: string, cause?: unknown) =>
+      repositoryError({ operation: "publishRepository", provider: providerKind, detail, cause });
+    const created = yield* provider
+      .createRepository({
+        cwd: input.cwd,
+        ...(host !== undefined ? { host } : {}),
+        repository,
+        visibility: input.visibility,
+        ...(input.description ? { description: input.description.trim() } : {}),
+        ...(input.team ? { team: input.team.trim() } : {}),
+      })
+      .pipe(Effect.result);
+    if (created._tag === "Success") {
+      unfinishedPublishes.set(key, { visibility: input.visibility, urls: created.success });
+      return created.success;
+    }
+
+    const hostLabel = sourceControlHostLabel(providerKind, host);
+    const detail = detailFromUnknown(created.failure);
+    if (!isRepositoryNameTaken(detail)) {
+      return yield* fail(
+        describeSourceControlToolFailure(providerKind, detail) ??
+          (isCommandOutput(detail)
+            ? `${hostLabel} couldn't create ${repository}. Check the name and that your account can create repositories there, then try again.`
+            : detail),
+        created.failure,
+      );
+    }
+    const unfinished = unfinishedPublishes.get(key);
+    const protocol = yield* resolveEffectiveProtocol({
+      provider: providerKind,
+      ...(host !== undefined ? { host } : {}),
+      requestedProtocol: input.protocol,
+    });
+    // A failed read says nothing about the contents. The push then gives the real reason.
+    const hasBranches =
+      unfinished !== undefined &&
+      (yield* git
+        .execute({
+          operation: "SourceControlRepositoryService.publishRepository.remoteBranches",
+          cwd: input.cwd,
+          args: ["ls-remote", "--heads", "--", selectRemoteUrl(unfinished.urls, protocol)],
+        })
+        .pipe(
+          Effect.map((result) => result.stdout.trim().length > 0),
+          Effect.orElseSucceed(() => false),
+        ));
+    if (unfinished === undefined || hasBranches) {
+      return yield* fail(
+        `${repository} already exists on ${hostLabel}. Choose another name, then try again.`,
+        created.failure,
+      );
+    }
+    if (unfinished.visibility !== input.visibility) {
+      return yield* fail(
+        `${repository} already exists as ${unfinished.visibility}. Choose ${unfinished.visibility} to finish publishing, or choose another name.`,
+        created.failure,
+      );
+    }
+    return unfinished.urls;
+  });
+
+  /** The first try may have added the remote with the other protocol's address. */
+  const switchRemoteProtocol = (cwd: string, remoteName: string, url: string) =>
+    git
+      .execute({
+        operation: "SourceControlRepositoryService.publishRepository.remoteUrl",
+        cwd,
+        args: ["remote", "get-url", "--", remoteName],
+      })
+      .pipe(
+        Effect.flatMap(({ stdout }) =>
+          stdout.trim() !== url && normalizeGitRemoteUrl(stdout) === normalizeGitRemoteUrl(url)
+            ? git.execute({
+                operation: "SourceControlRepositoryService.publishRepository.setRemoteUrl",
+                cwd,
+                args: ["remote", "set-url", "--", remoteName, url],
+              })
+            : Effect.void,
+        ),
+        Effect.ignore,
+      );
+
+  const pushNotFinished =
+    (
+      providerKind: Exclude<SourceControlProviderKind, "unknown">,
+      host: string | undefined,
+      repository: string,
+    ) =>
+    (cause: unknown) =>
+      repositoryError({
+        operation: "publishRepository",
+        provider: providerKind,
+        detail: `Created ${repository} on ${sourceControlHostLabel(providerKind, host)}, but couldn't push your commits. ${describePushFailure(cause)}`,
+        cause,
+      });
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
@@ -650,14 +942,12 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
           }
         }
 
-        const urls = yield* provider.createRepository({
-          cwd: input.cwd,
-          ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
-          repository: validatedRepository,
-          visibility: input.visibility,
-          ...(input.description ? { description: input.description.trim() } : {}),
-          ...(input.team ? { team: input.team.trim() } : {}),
-        });
+        const urls = yield* createRepositoryToPublish(
+          input,
+          providerKind,
+          authorizedHost,
+          validatedRepository,
+        );
         const effectiveProtocol = yield* resolveEffectiveProtocol({
           provider: providerKind,
           ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
@@ -734,12 +1024,17 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
           });
         }
 
-        const pushResult = yield* jj.pushBookmark({
-          cwd: input.cwd,
-          bookmark: publishBranch,
-          remoteName,
-          expectedCommitSha,
-        });
+        const pushResult = yield* jj
+          .pushBookmark({
+            cwd: input.cwd,
+            bookmark: publishBranch,
+            remoteName,
+            expectedCommitSha,
+          })
+          .pipe(
+            Effect.mapError(pushNotFinished(providerKind, authorizedHost, validatedRepository)),
+          );
+        unfinishedPublishes.delete(publishKey(input, authorizedHost, validatedRepository));
         return {
           repository: toRepositoryInfo(providerKind, urls),
           remoteName,
@@ -763,23 +1058,26 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
           Effect.map(() => true),
           Effect.catch(() => Effect.succeed(false)),
         );
-      const urls = yield* provider.createRepository({
-        cwd: input.cwd,
-        ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
-        repository: validatedRepository,
-        visibility: input.visibility,
-        ...(input.description ? { description: input.description.trim() } : {}),
-        ...(input.team ? { team: input.team.trim() } : {}),
-      });
+      const unfinished = unfinishedPublishes.has(
+        publishKey(input, authorizedHost, validatedRepository),
+      );
+      const urls = yield* createRepositoryToPublish(
+        input,
+        providerKind,
+        authorizedHost,
+        validatedRepository,
+      );
       const effectiveProtocol = yield* resolveEffectiveProtocol({
         provider: providerKind,
         ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
         requestedProtocol: input.protocol,
       });
       const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);
+      const preferredRemoteName = input.remoteName?.trim() || "origin";
+      if (unfinished) yield* switchRemoteProtocol(input.cwd, preferredRemoteName, remoteUrl);
       const remoteName = yield* git.ensureRemote({
         cwd: input.cwd,
-        preferredName: input.remoteName?.trim() || "origin",
+        preferredName: preferredRemoteName,
         url: remoteUrl,
       });
 
@@ -826,7 +1124,10 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         };
       }
 
-      const pushResult = yield* git.pushCurrentBranch(input.cwd, null, { remoteName });
+      const pushResult = yield* git
+        .pushCurrentBranch(input.cwd, null, { remoteName })
+        .pipe(Effect.mapError(pushNotFinished(providerKind, authorizedHost, validatedRepository)));
+      unfinishedPublishes.delete(publishKey(input, authorizedHost, validatedRepository));
 
       return {
         repository: toRepositoryInfo(providerKind, urls),

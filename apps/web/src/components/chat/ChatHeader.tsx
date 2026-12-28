@@ -81,6 +81,8 @@ interface ChatHeaderProps {
   isGitRepo: boolean;
   /** There is no Git to run on the project's computer. */
   gitMissing?: boolean;
+  /** Git won't open the repository here: another account owns the folder. */
+  gitUntrusted?: boolean;
   /** The folder the project crumb's menu acts on: the thread's worktree or
    *  saved General Chat scratch folder when it has one. Null for unsent draft
    *  General Chats and threads without a project, whose crumb is a label. */
@@ -411,6 +413,7 @@ export const ChatHeader = memo(function ChatHeader({
   isGeneralChat = false,
   isGitRepo,
   gitMissing = false,
+  gitUntrusted = false,
   openInCwd,
   projectCwd,
   checkoutBranch,
@@ -556,7 +559,9 @@ export const ChatHeader = memo(function ChatHeader({
             tooltip={
               gitMissing
                 ? "Git isn't installed. Chat works; source control, diffs, and branches need Git."
-                : "This folder isn't a git repository. Chat works; source control, diffs, and refs need git. Run git init to enable them."
+                : gitUntrusted
+                  ? "Git won't open this repository because another account on this computer owns the folder. Chat works. The Source tab shows how to allow it."
+                  : "This folder isn't a git repository. Chat works; source control, diffs, and refs need git. Run git init to enable them."
             }
           >
             <span className="shrink-0 cursor-default text-[11px] leading-none text-amber-700/90 dark:text-amber-400/90">

@@ -57,6 +57,12 @@ describe("wsl", () => {
         utf16("Windows Subsystem for Linux has no installed distributions."),
       ),
     ).toBe("Windows Subsystem for Linux has no installed distributions.");
+    // Windows in another language: the words change, the command it names doesn't.
+    expect(
+      describeWslLaunchFailure(
+        utf16("Das Windows-Subsystem für Linux ist nicht installiert. wsl.exe --install"),
+      ),
+    ).toBe("Das Windows-Subsystem für Linux ist nicht installiert. wsl.exe --install");
     // Output from the Linux side is the command's own business.
     expect(describeWslLaunchFailure("bash: fx: command not found")).toBeUndefined();
     expect(describeWslLaunchFailure("0.0.10")).toBeUndefined();

@@ -305,6 +305,7 @@ import {
   claudeWorkflowLaunch,
   claudeWorkflowSnapshot,
 } from "../Drivers/ClaudeWorkflowRuns.ts";
+import { noConnectionRetryMessage } from "../modelConnection.ts";
 import { addProviderAuthHint, isProviderAuthErrorMessage } from "../providerAuthHints.ts";
 import { readEnvVar } from "../ProviderInstanceEnvironment.ts";
 import {
@@ -3489,14 +3490,13 @@ function describeApiRetry(message: SDKAPIRetryMessage): string {
     const when = Number.isFinite(reset.getTime()) ? ` It resets at ${reset.toUTCString()}.` : "";
     return `Claude reached its ${name} limit.${when} Claude will retry${delay}${attempts}.`;
   }
+  if (typeof status !== "number") return noConnectionRetryMessage("Claude", `${delay}${attempts}`);
   const reason =
     status === 429
       ? "Claude API rate limited"
       : status === 529
         ? "Claude API overloaded"
-        : typeof status === "number"
-          ? `Claude API error ${status}`
-          : "Claude API connection issue";
+        : `Claude API error ${status}`;
   return `${reason}, retrying${delay}${attempts}`;
 }
 

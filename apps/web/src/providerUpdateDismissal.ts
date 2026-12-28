@@ -1,101 +1,60 @@
-import { useCallback, useMemo } from "react";
+/**
+ * Which agent updates the user has put away, per agent and version. Kept in
+ * this device's settings, so a restart keeps them; versions before that kept
+ * them in the page's own storage, which is still read.
+ */
 import * as Schema from "effect/Schema";
+import { useCallback, useMemo } from "react";
 
 import {
-  getLocalStorageItemWithLegacyKeys,
-  setLocalStorageItem,
-  useLocalStorage,
-} from "./hooks/useLocalStorage";
+  getClientSettings,
+  updateClientSettingsAndPersist,
+  useClientSettingsHydrated,
+  useSettings,
+} from "./hooks/useSettings";
+import { getLocalStorageItemWithLegacyKeys } from "./hooks/useLocalStorage";
 
-export const PROVIDER_UPDATE_DISMISSALS_STORAGE_KEY = "threadlines:provider-update-dismissals:v1";
-const LEGACY_PROVIDER_UPDATE_DISMISSALS_STORAGE_KEYS = [
-  "t3code:provider-update-dismissals:v1",
-] as const;
+const PAGE_STORAGE_KEY = "threadlines:provider-update-dismissals:v1";
+const LEGACY_PAGE_STORAGE_KEYS = ["t3code:provider-update-dismissals:v1"] as const;
+const PageStorageSchema = Schema.Struct({ keys: Schema.Array(Schema.String) });
 
-const ProviderUpdateDismissalsSchema = Schema.Struct({
-  keys: Schema.Array(Schema.String),
-});
-
-type ProviderUpdateDismissals = typeof ProviderUpdateDismissalsSchema.Type;
-
-function readProviderUpdateDismissals(): ProviderUpdateDismissals {
+/** One stored entry could name several agents: "codex:1.2.0|cursor:3.0.0". */
+function readPageStorage(): ReadonlyArray<string> {
   try {
-    return (
-      getLocalStorageItemWithLegacyKeys(
-        PROVIDER_UPDATE_DISMISSALS_STORAGE_KEY,
-        LEGACY_PROVIDER_UPDATE_DISMISSALS_STORAGE_KEYS,
-        ProviderUpdateDismissalsSchema,
-      ) ?? {
-        keys: [],
-      }
+    const stored = getLocalStorageItemWithLegacyKeys(
+      PAGE_STORAGE_KEY,
+      LEGACY_PAGE_STORAGE_KEYS,
+      PageStorageSchema,
     );
+    return stored?.keys.flatMap((key) => key.split("|")) ?? [];
   } catch {
-    return { keys: [] };
+    return [];
   }
 }
 
-function writeProviderUpdateDismissals(document: ProviderUpdateDismissals): void {
-  try {
-    setLocalStorageItem(
-      PROVIDER_UPDATE_DISMISSALS_STORAGE_KEY,
-      document,
-      ProviderUpdateDismissalsSchema,
+/** The agent a key is about: all of it but the version at its end. */
+const agentOf = (key: string) => key.slice(0, key.lastIndexOf(":"));
+
+export function useDismissedProviderUpdates(): {
+  /** Null until this device's settings are read. */
+  readonly dismissed: ReadonlySet<string> | null;
+  readonly dismiss: (candidateKeys: ReadonlyArray<string>) => void;
+} {
+  const hydrated = useClientSettingsHydrated();
+  const stored = useSettings((settings) => settings.dismissedAgentUpdates);
+  const dismissed = useMemo(
+    () => (hydrated ? new Set([...readPageStorage(), ...(stored ?? [])]) : null),
+    [hydrated, stored],
+  );
+  const dismiss = useCallback((candidateKeys: ReadonlyArray<string>) => {
+    const agents = new Set(candidateKeys.map(agentOf));
+    const others = (getClientSettings().dismissedAgentUpdates ?? []).filter(
+      (key) => !agents.has(agentOf(key)),
     );
-  } catch {
-    // Dismissal state is best-effort UI state; a storage failure should not block the toast.
-  }
-}
-
-export function isProviderUpdateNotificationDismissed(
-  dismissalKey: string | null | undefined,
-): boolean {
-  if (!dismissalKey) {
-    return false;
-  }
-  return readProviderUpdateDismissals().keys.includes(dismissalKey);
-}
-
-export function dismissProviderUpdateNotification(dismissalKey: string | null | undefined): void {
-  const trimmedKey = dismissalKey?.trim();
-  if (!trimmedKey) {
-    return;
-  }
-  const document = readProviderUpdateDismissals();
-  if (document.keys.includes(trimmedKey)) {
-    return;
-  }
-  writeProviderUpdateDismissals({
-    keys: [...document.keys, trimmedKey],
-  });
-}
-
-export function useDismissedProviderUpdateNotificationKeys() {
-  const [dismissals, setDismissals] = useLocalStorage(
-    PROVIDER_UPDATE_DISMISSALS_STORAGE_KEY,
-    { keys: [] },
-    ProviderUpdateDismissalsSchema,
-    { legacyKeys: LEGACY_PROVIDER_UPDATE_DISMISSALS_STORAGE_KEYS },
-  );
-  const dismissedKeys = dismissals.keys;
-
-  const dismissedKeySet = useMemo(() => new Set(dismissedKeys), [dismissedKeys]);
-
-  const dismissNotificationKey = useCallback(
-    (key: string) => {
-      const trimmedKey = key.trim();
-      if (trimmedKey.length === 0 || dismissedKeySet.has(trimmedKey)) {
-        return;
-      }
-
-      setDismissals({
-        keys: [...dismissedKeys, trimmedKey],
-      });
-    },
-    [dismissedKeySet, dismissedKeys, setDismissals],
-  );
-
-  return {
-    dismissedNotificationKeys: dismissedKeySet,
-    dismissNotificationKey,
-  };
+    // Not saved: it still holds until the app closes.
+    void updateClientSettingsAndPersist({
+      dismissedAgentUpdates: [...others, ...candidateKeys],
+    }).catch(() => {});
+  }, []);
+  return { dismissed, dismiss };
 }

@@ -138,6 +138,7 @@ import {
   openCodeErrorTag,
   openCodeModelSlug,
   parseOpenCodeModelSlug,
+  OPENCODE_FIRST_REQUEST_TIMEOUT_MS,
   runOpenCode,
 } from "../opencode/OpenCodeClient.ts";
 import type {
@@ -192,6 +193,7 @@ import {
   openCodeToolDetail,
   openCodeToolOutputText,
 } from "../opencode/OpenCodeToolItems.ts";
+import { modelRetryMessage } from "../modelConnection.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import type { OpenCodeAdapterShape } from "../Services/OpenCodeAdapter.ts";
@@ -1292,8 +1294,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             if (JSON.stringify(rules) !== JSON.stringify(ctx.rules.get(sessionId))) {
               // Unknown until OpenCode answers: a failed update may have arrived.
               ctx.rules.delete(sessionId);
-              yield* runOpenCode("session.update", (signal) =>
-                ctx.client.session.update({ sessionID: sessionId, permissions: rules }, { signal }),
+              yield* runOpenCode(
+                "session.update",
+                (signal) =>
+                  ctx.client.session.update(
+                    { sessionID: sessionId, permissions: rules },
+                    { signal },
+                  ),
+                { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
               );
               ctx.rules.set(sessionId, rules);
             }
@@ -3103,13 +3111,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.retry.scheduled": {
             if (!ctx.activeTurn) return;
-            const attempt = event.data.attempt;
-            const reason = event.data.error?.message?.trim();
             yield* emit({
               type: "runtime.warning",
               ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn.turnId)),
               payload: {
-                message: `OpenCode is retrying the model request${attempt ? ` (attempt ${attempt})` : ""}${reason ? `: ${reason}` : "."}`,
+                message: modelRetryMessage({
+                  agent: "OpenCode",
+                  attempt: event.data.attempt,
+                  reason: event.data.error?.message,
+                }),
                 warningKind: "api-retry",
               },
             } as ProviderRuntimeEvent);
@@ -4251,21 +4261,24 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                     : Effect.void,
                 ),
               );
-              yield* runOpenCode("mcp.add", (signal) =>
-                ctx.client.experimental.mcp.add(
-                  {
-                    server: server.name,
-                    location: { directory: ctx.directory },
-                    config: {
-                      type: "remote",
-                      url: server.url,
-                      headers,
-                      oauth: false,
-                      codemode: false,
+              yield* runOpenCode(
+                "mcp.add",
+                (signal) =>
+                  ctx.client.experimental.mcp.add(
+                    {
+                      server: server.name,
+                      location: { directory: ctx.directory },
+                      config: {
+                        type: "remote",
+                        url: server.url,
+                        headers,
+                        oauth: false,
+                        codemode: false,
+                      },
                     },
-                  },
-                  { signal },
-                ),
+                    { signal },
+                  ),
+                { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
               );
             }),
           { concurrency: "unbounded", discard: true },
@@ -4542,8 +4555,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           if (hasResumeCursor && !resumeId) {
             resumeFailed = true;
           } else if (resumeId) {
-            const found = yield* runOpenCode("session.get", (signal) =>
-              client.session.get({ sessionID: resumeId }, { signal }),
+            const found = yield* runOpenCode(
+              "session.get",
+              (signal) => client.session.get({ sessionID: resumeId }, { signal }),
+              { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
             ).pipe(Effect.result);
             if (found._tag === "Success") {
               // Speculative/required resume (typing warm-up or external import)
@@ -4589,8 +4604,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             // A fork keeps its source's directory, and OpenCode would keep
             // editing there; a fork into another checkout starts fresh from
             // the transcript instead (the caller falls back to the seed).
-            const source = yield* runOpenCode("session.get", (signal) =>
-              client.session.get({ sessionID: input.forkFrom!.providerThreadId }, { signal }),
+            const source = yield* runOpenCode(
+              "session.get",
+              (signal) =>
+                client.session.get({ sessionID: input.forkFrom!.providerThreadId }, { signal }),
+              { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
             ).pipe(Effect.mapError(toRequestError("session.get")));
             if (source.location?.directory !== directory) {
               return yield* new ProviderAdapterValidationError({
@@ -4622,15 +4640,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           const initialAgent = input.interactionMode === "plan" ? PLAN_AGENT : BUILD_AGENT;
           if (!rootSessionId) {
-            const created = yield* runOpenCode("session.create", (signal) =>
-              client.session.create(
-                {
-                  location: { directory },
-                  agent: initialAgent,
-                  ...(model ? { model } : {}),
-                },
-                { signal },
-              ),
+            const created = yield* runOpenCode(
+              "session.create",
+              (signal) =>
+                client.session.create(
+                  {
+                    location: { directory },
+                    agent: initialAgent,
+                    ...(model ? { model } : {}),
+                  },
+                  { signal },
+                ),
+              { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
             ).pipe(Effect.mapError(toRequestError("session.create")));
             rootSessionId = created.id;
             initialSessionInfo = created;
@@ -4865,15 +4886,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   )
                 : Effect.void,
               sessionSetup,
-              runOpenCode("instructions.put", (signal) =>
-                client.experimental.session.instructions.entry.put(
-                  {
-                    sessionID: rootSessionId!,
-                    key: "threadlines",
-                    value: instructionsFor(ctx, managedWorktree),
-                  },
-                  { signal },
-                ),
+              runOpenCode(
+                "instructions.put",
+                (signal) =>
+                  client.experimental.session.instructions.entry.put(
+                    {
+                      sessionID: rootSessionId!,
+                      key: "threadlines",
+                      value: instructionsFor(ctx, managedWorktree),
+                    },
+                    { signal },
+                  ),
+                { timeoutMs: OPENCODE_FIRST_REQUEST_TIMEOUT_MS },
               ).pipe(Effect.mapError(toRequestError("instructions.put"))),
               // Subagents from before a restart, and theirs: known again, so
               // their transcripts open and their reports route to this thread.

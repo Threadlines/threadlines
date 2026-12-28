@@ -1,7 +1,7 @@
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import type { ScopedThreadRef } from "@threadlines/contracts";
 import { PREVIEW_PROFILE_SCOPE_PREFERENCE } from "@threadlines/shared/preview";
-import { RotateCwIcon, TriangleAlertIcon } from "lucide-react";
+import { GlobeXIcon, RotateCwIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 import {
@@ -27,6 +27,7 @@ import {
   type AgentPointerPosition,
 } from "./AgentPointer";
 import { resolveBrowserViewportLayout } from "./browserViewportLayout";
+import { describePageLoadFailure } from "./pageLoadFailure";
 import { hostOf } from "./previewUrl";
 
 /**
@@ -58,6 +59,9 @@ declare global {
  * the element goes into the page.
  */
 const ALLOW_POPUPS = { allowpopups: "" } as unknown as { allowpopups: boolean };
+
+/** Chromium's net::ERR_ABORTED: the navigation was stopped and the page stayed. */
+const LOAD_ABORTED = -3;
 
 export interface PreviewWebview extends HTMLElement {
   getWebContentsId: () => number;
@@ -148,6 +152,10 @@ export function PreviewTabFrame({
     }
   }, [tab.url]);
   const [crashed, setCrashed] = useState(false);
+  // The address that did not load. The page itself is blank then, so it is
+  // said here, until some page does load.
+  const [failedLoad, setFailedLoad] = useState<{ url: string; code: number } | null>(null);
+  const [loading, setLoading] = useState(false);
   const setTabUrl = useBrowserPanelStore((store) => store.setTabUrl);
   const setTabTitle = useBrowserPanelStore((store) => store.setTabTitle);
   const setTabFavicon = useBrowserPanelStore((store) => store.setTabFavicon);
@@ -417,6 +425,7 @@ export function PreviewTabFrame({
     };
     const onFullNavigate = () => {
       setCrashed(false);
+      setFailedLoad(null);
       clearPageUserEdit(threadRef, tab.id);
       onNavigated();
     };
@@ -433,12 +442,34 @@ export function PreviewTabFrame({
     };
     const onStart = () => {
       setCrashed(false);
+      setLoading(true);
       publishNav(true);
     };
-    const onStop = () => publishNav(false);
+    const onStop = () => {
+      setLoading(false);
+      publishNav(false);
+    };
+    const onFailLoad = (event: Event) => {
+      const { errorCode, validatedURL, isMainFrame } = event as Event & {
+        errorCode?: number;
+        validatedURL?: string;
+        isMainFrame?: boolean;
+      };
+      if (
+        isMainFrame !== true ||
+        errorCode === undefined ||
+        errorCode === LOAD_ABORTED ||
+        !validatedURL
+      ) {
+        return;
+      }
+      setFailedLoad({ url: validatedURL, code: errorCode });
+    };
     const onCrash = () => {
       notePageRendererGone(threadRef, tab.id);
       setCrashed(true);
+      setFailedLoad(null);
+      setLoading(false);
       publishNav(false);
     };
     // The page closed itself (`window.close()`). Electron has already destroyed
@@ -460,6 +491,7 @@ export function PreviewTabFrame({
     webview.addEventListener("page-favicon-updated", onFavicon);
     webview.addEventListener("did-start-loading", onStart);
     webview.addEventListener("did-stop-loading", onStop);
+    webview.addEventListener("did-fail-load", onFailLoad);
     webview.addEventListener("render-process-gone", onCrash);
     webview.addEventListener("close", onPageClosed);
     attachIfReady();
@@ -475,6 +507,7 @@ export function PreviewTabFrame({
       webview.removeEventListener("page-favicon-updated", onFavicon);
       webview.removeEventListener("did-start-loading", onStart);
       webview.removeEventListener("did-stop-loading", onStop);
+      webview.removeEventListener("did-fail-load", onFailLoad);
       webview.removeEventListener("render-process-gone", onCrash);
       webview.removeEventListener("close", onPageClosed);
       if (attachedId !== null) {
@@ -563,6 +596,34 @@ export function PreviewTabFrame({
           {...ALLOW_POPUPS}
           src="about:blank"
         />
+        {failedLoad !== null && !crashed && mode === "visible" ? (
+          <div
+            data-testid="browser-page-not-loaded"
+            role="status"
+            className="pointer-events-auto absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background/95 px-6 text-center"
+          >
+            <GlobeXIcon className="size-5 text-muted-foreground" />
+            <div className="w-full min-w-0 space-y-1">
+              <p className="text-sm font-medium text-foreground">This page didn't load</p>
+              <p className="mx-auto line-clamp-2 max-w-xs font-mono text-xs break-all text-foreground/80">
+                {failedLoad.url}
+              </p>
+              <p className="mx-auto max-w-xs text-xs text-muted-foreground">
+                {describePageLoadFailure(failedLoad)}
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={loading}
+              onClick={() => callWhenReady(() => elementRef.current?.reload())}
+            >
+              <RotateCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+              Try again
+            </Button>
+          </div>
+        ) : null}
         {crashed && mode === "visible" ? (
           <div
             data-testid="browser-page-crashed"

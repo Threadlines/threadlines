@@ -135,8 +135,10 @@ function makeFakeBrowserWindow(input?: {
     }),
     restore: vi.fn(),
     setBackgroundColor: vi.fn(),
+    setBounds: vi.fn(),
     setContentSize: vi.fn(),
     setFullScreen: vi.fn(),
+    setMinimumSize: vi.fn(),
     setResizable: vi.fn(),
     setTitle: vi.fn(),
     setTitleBarOverlay: vi.fn(),
@@ -152,6 +154,8 @@ function makeFakeBrowserWindow(input?: {
     loadURL: window.loadURL,
     maximize: window.maximize,
     center: window.center,
+    setBounds: window.setBounds,
+    setMinimumSize: window.setMinimumSize,
     setContentSize: window.setContentSize,
     setResizable: window.setResizable,
     setWindowButtonVisibility: window.setWindowButtonVisibility,
@@ -264,6 +268,8 @@ function makeTestLayer(input: {
   readonly desktopState?: DesktopState.DesktopStateShape;
   readonly startupStatusWindow?: Partial<DesktopStartupStatusWindow.DesktopStartupStatusWindowShape>;
   readonly electronTheme?: ElectronTheme.ElectronThemeShape;
+  /** The screen the window is on, and what tells the app it changed. */
+  readonly screen?: { workArea: Electron.Rectangle; changed: () => void };
   /** Counts the times the window is brought back (shown and focused). */
   readonly reveals?: Ref.Ref<number>;
 }) {
@@ -290,7 +296,14 @@ function makeTestLayer(input: {
             }),
           );
   const electronWindowLayer = Layer.succeed(ElectronWindow.ElectronWindow, {
-    workAreaSize: Effect.succeed({ width: 1920, height: 1080 }),
+    workAreaSize: Effect.sync(() => input.screen?.workArea ?? { width: 1920, height: 1080 }),
+    workAreaOf: () =>
+      Effect.sync(() => input.screen?.workArea ?? { x: 0, y: 0, width: 1920, height: 1080 }),
+    onDisplaysChanged: (listener) =>
+      Effect.sync(() => {
+        if (input.screen) input.screen.changed = listener;
+        return () => {};
+      }),
     create: (options) =>
       Effect.gen(function* () {
         yield* Ref.update(input.createCount, (count) => count + 1);
@@ -463,13 +476,35 @@ describe("defaultMainWindowSize", () => {
     assert.strictEqual(onSixK.height, 1400);
   });
 
-  it("never opens smaller than the window's own minimum", () => {
+  it("never opens smaller than the window's own minimum, or larger than the screen", () => {
     // A cramped external display would otherwise produce a size Electron
     // silently enlarges, which is a default that never applies.
-    const onSmall = DesktopWindow.defaultMainWindowSize({ width: 500, height: 600 });
+    assert.deepStrictEqual(DesktopWindow.defaultMainWindowSize({ width: 500, height: 680 }), {
+      width: 480,
+      height: 620,
+    });
+    // 1366x768 at 125% leaves less than the usual minimum height.
+    assert.deepStrictEqual(DesktopWindow.defaultMainWindowSize({ width: 1093, height: 575 }), {
+      width: 984,
+      height: 575,
+    });
+  });
+});
 
-    assert.isAtLeast(onSmall.width, 480);
-    assert.isAtLeast(onSmall.height, 620);
+describe("workAreaFor", () => {
+  const display = (x: number, height: number) => ({
+    bounds: { x, y: 0, width: 1000, height },
+    workArea: { x, y: 0, width: 1000, height: height - 40 },
+  });
+  const displays = [display(0, 1000), display(1000, 600)];
+
+  it("is the screen a window is on, or all of those it spans", () => {
+    const at = (x: number) =>
+      ElectronWindow.workAreaFor({ x, y: 0, width: 800, height: 700 }, displays, displays[0]!);
+    assert.deepStrictEqual(at(1100), { x: 1000, y: 0, width: 1000, height: 560 });
+    assert.deepStrictEqual(at(600), { x: 0, y: 0, width: 2000, height: 960 });
+    // Left where a screen used to be: the nearest one.
+    assert.deepStrictEqual(at(5000), { x: 0, y: 0, width: 1000, height: 960 });
   });
 });
 
@@ -1155,6 +1190,62 @@ describe("DesktopWindow", () => {
         assert.equal(options?.width, 960);
         assert.equal(options?.height, 720);
         assert.equal(fakeWindow.maximize.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps the window inside a small screen, also when the screen changes", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "threadlines-window-state-small-",
+      });
+      const stateDir = path.join(baseDir, "dev");
+      const fakeWindow = makeFakeBrowserWindow({
+        bounds: { x: 100, y: 60, width: 900, height: 900 },
+      });
+      const createCount = yield* Ref.make(0);
+      const createOptions = yield* Ref.make<
+        ReadonlyArray<Electron.BrowserWindowConstructorOptions>
+      >([]);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const small = { x: 0, y: 0, width: 1093, height: 575 };
+      const screen = { workArea: small, changed: () => {} };
+      const layer = makeTestLayer({
+        window: fakeWindow.window,
+        createCount,
+        createOptions,
+        mainWindow,
+        screen,
+        env: { THREADLINES_HOME: baseDir },
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+        // Saved on a larger screen.
+        yield* fileSystem.writeFileString(
+          path.join(stateDir, "window-state.json"),
+          `{"width":960,"height":1000,"isMaximized":false}`,
+        );
+        yield* desktopWindow.handleBackendReady;
+        const [options] = yield* Ref.get(createOptions);
+        assert.deepInclude(options, { width: 960, height: 575, minWidth: 480, minHeight: 575 });
+
+        // Dragged to a larger screen: the usual minimum is back, the size stays.
+        screen.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+        fakeWindow.emitWindow("move");
+        assert.deepEqual(fakeWindow.setMinimumSize.mock.calls, [[480, 620]]);
+        assert.equal(fakeWindow.setBounds.mock.calls.length, 0);
+
+        // That screen is scaled up under it.
+        screen.workArea = small;
+        screen.changed();
+        assert.deepEqual(fakeWindow.setMinimumSize.mock.lastCall, [480, 575]);
+        assert.deepEqual(fakeWindow.setBounds.mock.calls, [
+          [{ x: 100, y: 0, width: 900, height: 575 }],
+        ]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
   );

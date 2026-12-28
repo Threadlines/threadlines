@@ -1961,7 +1961,8 @@ export function activityStepFromWorkLogEntry(
 /**
  * A step something turned down before it ran, worded from what it would have
  * done. A reviewer's block gets a line of its own, like Codex's "Auto-review
- * blocked a step"; a guard's or the user's stays in the opened list, uncounted.
+ * blocked a step", and so does what the user declined, like what they approved.
+ * A guard's stays in the opened list, uncounted.
  */
 function blockedDraft(
   entry: WorkLogEntry,
@@ -1987,7 +1988,7 @@ function blockedDraft(
     };
   }
   return {
-    routine: true,
+    routine: blocked.by !== "user",
     icon: natural.icon,
     label: blockedPhrase(wording, entry.description ?? null, blocked.by === "user"),
     liveLabel: wording.live,

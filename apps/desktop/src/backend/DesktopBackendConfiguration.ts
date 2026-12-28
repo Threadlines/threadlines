@@ -17,6 +17,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
+import * as ElectronProxy from "../electron/ElectronProxy.ts";
 import {
   canBindDesktopBackendPort,
   desktopBackendPortProbeHosts,
@@ -45,6 +46,11 @@ const emptyBackendObservabilitySettings: BackendObservabilitySettings = {
 /** Built by scripts/build-macos-storage-measure.mjs. */
 const STORAGE_MEASURE_HELPER = "threadlines-storage-measure";
 
+/** Read by the server's downloadProxy.ts. */
+const SYSTEM_PROXY_ENV_NAME = "THREADLINES_SYSTEM_PROXY";
+/** Where most installs come from; the proxy is looked up for this address. */
+const DOWNLOAD_PROBE_URL = "https://registry.npmjs.org/";
+
 const DESKTOP_BACKEND_ENV_NAMES = [
   "APP_VERSION",
   "VITE_APP_VERSION",
@@ -59,6 +65,7 @@ const DESKTOP_BACKEND_ENV_NAMES = [
   "THREADLINES_DESKTOP_HTTPS_ENDPOINTS",
   "THREADLINES_TAILSCALE_SERVE",
   "THREADLINES_TAILSCALE_SERVE_PORT",
+  SYSTEM_PROXY_ENV_NAME,
   "BADCODE_PORT",
   "BADCODE_MODE",
   "BADCODE_NO_BROWSER",
@@ -195,6 +202,7 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     /** The desktop already read the user's shell environment, which the backend inherits. */
     readonly shellEnvironmentPrepared: boolean;
     readonly desktopControl?: DesktopControlServer.DesktopControlEndpointInfo | undefined;
+    readonly systemProxy: string | undefined;
   }): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
     never,
@@ -219,6 +227,7 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ELECTRON_RUN_AS_NODE: "1",
         APP_VERSION: environment.appVersion,
         THREADLINES_APP_VERSION: environment.appVersion,
+        ...(input.systemProxy !== undefined ? { [SYSTEM_PROXY_ENV_NAME]: input.systemProxy } : {}),
       },
       bootstrap: {
         mode: "desktop",
@@ -272,7 +281,15 @@ export const layer = Layer.effect(
     const net = yield* NetService.NetService;
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
     const desktopControl = yield* Effect.serviceOption(DesktopControlServer.DesktopControlServer);
+    const electronProxy = yield* Effect.serviceOption(ElectronProxy.ElectronProxy);
     const tokenRef = yield* Ref.make(Option.none<string>());
+
+    /** Windows only: programs there don't get the system's proxy from their environment. */
+    const readSystemProxy = Effect.gen(function* () {
+      if (environment.platform !== "win32" || Option.isNone(electronProxy)) return undefined;
+      const rule = yield* electronProxy.value.resolve(DOWNLOAD_PROBE_URL);
+      return Option.isSome(rule) ? ElectronProxy.proxyUrlFromRule(rule.value) : undefined;
+    });
 
     return DesktopBackendConfiguration.of({
       resolve: Effect.gen(function* () {
@@ -299,6 +316,7 @@ export const layer = Layer.effect(
           observabilitySettings,
           shellEnvironmentPrepared: yield* shellEnvironment.prepared,
           desktopControl: controlEndpoint,
+          systemProxy: yield* readSystemProxy,
         }).pipe(
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
           Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),

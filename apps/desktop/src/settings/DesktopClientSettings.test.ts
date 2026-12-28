@@ -93,6 +93,8 @@ function makeLayer(baseDir: string, sent: Array<{ channel: string; settings: unk
 
   const windowLayer = Layer.succeed(ElectronWindow.ElectronWindow, {
     workAreaSize: Effect.succeed({ width: 1920, height: 1080 }),
+    workAreaOf: () => Effect.die("unexpected workAreaOf"),
+    onDisplaysChanged: () => Effect.die("unexpected onDisplaysChanged"),
     create: () => Effect.die("unexpected BrowserWindow creation"),
     main: Effect.succeed(Option.none()),
     currentMainOrFirst: Effect.succeed(Option.none()),

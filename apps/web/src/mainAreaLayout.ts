@@ -1,4 +1,4 @@
-import { type CSSProperties, type RefObject, useEffect } from "react";
+import { type CSSProperties, type RefObject, useEffect, useLayoutEffect } from "react";
 import { create } from "zustand";
 
 import { useMediaQuery } from "./hooks/useMediaQuery";
@@ -23,12 +23,15 @@ interface MainAreaBounds {
   readonly endInset: number;
   /** How much of it a right panel floating over the page takes, in px (narrow windows). */
   readonly floatingInset: number;
+  /** The browser panel shares the page with the chat. */
+  readonly browserBesideChat: boolean;
 }
 
 const useMainAreaStore = create<MainAreaBounds>()(() => ({
   start: 0,
   endInset: 0,
   floatingInset: 0,
+  browserBesideChat: false,
 }));
 
 export function readMainAreaBounds(): MainAreaBounds {
@@ -43,6 +46,33 @@ export function publishMainAreaStart(start: number): void {
 /** Publishes the right panel's width (0 while it is closed or gone). */
 export function publishMainAreaEndInset(endInset: number): void {
   if (useMainAreaStore.getState().endInset !== endInset) useMainAreaStore.setState({ endInset });
+}
+
+/** The chat column's narrowest beside the browser panel: its message box still fits its controls. */
+export const MIN_CHAT_WIDTH_BESIDE_BROWSER_PX = 340;
+/** What the browser panel keeps before the docked right panel is as narrow as it gets. */
+const BROWSER_ROOM_PX = 320;
+
+/** Publishes whether the browser panel shares the page with the chat. */
+export function usePublishBrowserBesideChat(isBeside: boolean): void {
+  useLayoutEffect(() => {
+    if (!isBeside) return undefined;
+    useMainAreaStore.setState({ browserBesideChat: true });
+    return () => useMainAreaStore.setState({ browserBesideChat: false });
+  }, [isBeside]);
+}
+
+/**
+ * How much of the window's width the docked right panel leaves alone, in px:
+ * the thread list, and room for the chat and the browser. Null without the
+ * browser, when the panel is as wide as the user made it.
+ */
+export function useRoomBesideRightPanel(): number | null {
+  return useMainAreaStore((bounds) =>
+    bounds.browserBesideChat
+      ? bounds.start + MIN_CHAT_WIDTH_BESIDE_BROWSER_PX + BROWSER_ROOM_PX
+      : null,
+  );
 }
 
 /** By panel: an MCP app can float beside the chat with the right panel open over it. */

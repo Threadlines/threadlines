@@ -106,8 +106,11 @@ export const layer = Layer.sync(ElectronMenu, () => {
         label: item.label,
         enabled: !item.disabled,
         // Shown under the label on macOS 14.4 and later, and as the item's
-        // hover text on any Mac; other systems leave it out.
-        ...(item.sublabel !== undefined ? { sublabel: item.sublabel, toolTip: item.sublabel } : {}),
+        // hover text on any Mac. Windows leaves it out, and Linux cuts it off
+        // at the menu's width, so neither gets it.
+        ...(item.sublabel !== undefined && process.platform === "darwin"
+          ? { sublabel: item.sublabel, toolTip: item.sublabel }
+          : {}),
       };
       if (item.children && item.children.length > 0) {
         itemOption.submenu = buildTemplate(item.children, complete);

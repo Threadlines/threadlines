@@ -60,6 +60,8 @@ export interface ThreadContextSeedBuildInput {
   readonly fromProvider: ProviderDriverKind;
   readonly toProvider: ProviderDriverKind;
   readonly excludeMessageId?: string | undefined;
+  /** Other messages the turn itself carries (a retry's `followUpMessageIds`). */
+  readonly alsoExcludeMessageIds?: ReadonlyArray<string> | undefined;
   readonly cwd?: string | undefined;
   readonly budget?: SeedBudget;
   /**
@@ -799,7 +801,10 @@ export const makeThreadContextSeedBuilder = (deps: {
       let lastAssistantCreatedAt: string | undefined;
 
       for (const message of thread.messages) {
-        if (!isRecapped(message, thread, input.excludeMessageId)) {
+        if (
+          !isRecapped(message, thread, input.excludeMessageId) ||
+          input.alsoExcludeMessageIds?.includes(message.id)
+        ) {
           continue;
         }
         const trimmed = message.text.trim();

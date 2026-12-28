@@ -3520,6 +3520,20 @@ function makeAuthenticationSessionExitedEvent(
   };
 }
 
+/** Ends the turn as failed, so the chat says why it stopped and offers Retry. */
+function makeProcessDiedTurnEvent(event: ProviderEvent, turnId: TurnId): ProviderRuntimeEvent {
+  return {
+    ...runtimeEventBase(event, event.threadId),
+    eventId: EventId.make(`${event.id}:turn-failed`),
+    turnId,
+    type: "turn.completed",
+    payload: {
+      state: "failed",
+      errorMessage: "Codex stopped before it finished. Try again to restart it.",
+    },
+  };
+}
+
 /** The chat's note in place of the sign-in error when the message goes again. */
 function makeSignInResendWarning(event: ProviderEvent): ProviderRuntimeEvent {
   return {
@@ -4200,9 +4214,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }
               }
             }
-            const mappedEvents = (yield* withUsageLimitReset(
-              mapToRuntimeEvents(event, event.threadId),
-            )).map((runtimeEvent) => {
+            // Codex died in the middle of its turn. No turn/completed is coming.
+            const diedMidTurn =
+              event.method === "session/exited" && runningTurn !== undefined
+                ? [makeProcessDiedTurnEvent(event, runningTurn.id)]
+                : [];
+            if (diedMidTurn.length > 0) {
+              yield* Effect.logWarning("Codex stopped in the middle of a turn", {
+                threadId: event.threadId,
+                reason: event.message,
+              });
+            }
+            const mappedEvents = (yield* withUsageLimitReset([
+              ...diedMidTurn,
+              ...mapToRuntimeEvents(event, event.threadId),
+            ])).map((runtimeEvent) => {
               if (runtimeEvent.type !== "thread.token-usage.updated") {
                 return runtimeEvent;
               }

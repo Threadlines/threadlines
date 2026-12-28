@@ -51,6 +51,8 @@ interface SubscribeOptions {
 
 interface RequestOptions {
   readonly timeout?: Option.Option<Duration.Input>;
+  /** Aborting it interrupts the request here and on the server. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface RequestRetryOptions {
@@ -218,6 +220,7 @@ export class WsTransport {
     return this.runOnSession(
       session,
       timeoutMs === null ? effect : withAttemptTimeout(effect, timeoutMs, "request"),
+      options?.signal,
     );
   }
 
@@ -229,15 +232,20 @@ export class WsTransport {
   private async runOnSession<TSuccess>(
     session: TransportSession,
     effect: Effect.Effect<TSuccess, Error, never>,
+    signal?: AbortSignal,
   ): Promise<TSuccess> {
+    signal?.throwIfAborted();
     const controller = new AbortController();
     const abort = () => controller.abort();
     session.pendingRequests.add(abort);
+    signal?.addEventListener("abort", abort, { once: true });
     try {
       return await session.runtime.runPromise(effect, { signal: controller.signal });
     } catch (error) {
+      signal?.throwIfAborted();
       throw controller.signal.aborted ? new TransportRequestLostError() : error;
     } finally {
+      signal?.removeEventListener("abort", abort);
       session.pendingRequests.delete(abort);
     }
   }

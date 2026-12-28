@@ -23,6 +23,7 @@ import {
   MessageId,
   type ModelSelection,
   type OrchestrationEvent,
+  type OrchestrationMessage,
   ProviderDriverKind,
   type ProviderInteractionMode,
   type ProjectId,
@@ -266,7 +267,7 @@ import {
 } from "../../observability/Metrics.ts";
 import {
   ProviderAdapterRequestError,
-  ProviderAdapterValidationError,
+  describeProviderFailure,
   steerRejectionOf,
 } from "../../provider/Errors.ts";
 import type { ProviderServiceError, SteerRejection } from "../../provider/Errors.ts";
@@ -341,7 +342,6 @@ import { makeSnapshotWaitBudget, SnapshotWaitLimits } from "../snapshotWait.ts";
 import { readThreadState } from "../threadState.ts";
 import { SideAnswerStartError } from "../Errors.ts";
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
-const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const isCheckoutMissingError = Schema.is(CheckoutMissingError);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isThreadForkContextPayload = Schema.is(ThreadForkContextPayload);
@@ -465,6 +465,8 @@ interface EnsureSessionOptions {
   /** A manual room backup must still share history when both instances are resolved. */
   readonly roomAccountSwitch?: boolean;
   readonly excludeContextSeedMessageId?: MessageId;
+  /** See ThreadContextSeedBuildInput.alsoExcludeMessageIds. */
+  readonly alsoExcludeContextSeedMessageIds?: ReadonlyArray<MessageId>;
   /** Keep the projected startup state until a requested turn reaches the
    *  provider. Idle session recycling must settle back to ready. */
   readonly preservePendingTurnStartup?: boolean;
@@ -1528,19 +1530,13 @@ const make = Effect.gen(function* () {
     secretScrubber.scrubText(failureText(cause)).text;
 
   const failureText = (cause: Cause.Cause<unknown>): string => {
-    const failReason = cause.reasons.find(Cause.isFailReason);
-    const providerError = isProviderAdapterRequestError(failReason?.error)
-      ? failReason.error
-      : undefined;
-    if (providerError) {
-      return providerError.detail;
-    }
-    // A refusal states its reason for the user (Muse Code's background work
-    // or API key billing, a missing working directory).
-    if (isProviderAdapterValidationError(failReason?.error)) {
-      return failReason.error.issue;
-    }
-    return Cause.pretty(cause);
+    const error = cause.reasons.find(Cause.isFailReason)?.error;
+    return (
+      describeProviderFailure(error) ??
+      (error instanceof Error && error.message.trim().length > 0
+        ? error.message
+        : Cause.pretty(cause))
+    );
   };
 
   const setThreadSession = (input: {
@@ -2985,6 +2981,9 @@ const make = Effect.gen(function* () {
           ...(options?.excludeContextSeedMessageId !== undefined
             ? { excludeMessageId: options.excludeContextSeedMessageId }
             : {}),
+          ...(options?.alsoExcludeContextSeedMessageIds !== undefined
+            ? { alsoExcludeMessageIds: options.alsoExcludeContextSeedMessageIds }
+            : {}),
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(participantId !== null ? { forParticipantId: participantId } : {}),
         })
@@ -3776,6 +3775,8 @@ const make = Effect.gen(function* () {
     readonly providerMessageId?: MessageId;
     readonly messageText: string;
     readonly attachments?: ReadonlyArray<ChatAttachment>;
+    /** A retried turn's unanswered messages, sent again behind its first (`followUpMessageIds`). */
+    readonly followUps?: ReadonlyArray<OrchestrationMessage>;
     readonly skills?: ReadonlyArray<ChatSkillReference>;
     readonly providerContext?: string;
     readonly providerAttachments?: ReadonlyArray<ChatAttachment>;
@@ -3812,6 +3813,7 @@ const make = Effect.gen(function* () {
           input.usageHandoff ||
           input.fromOutside !== undefined,
       }));
+    const followUps = input.followUps ?? [];
     // Its history may hold only what this prompt needs (`wholeHistory`).
     const thread = turnThread?.thread;
     if (!thread || !turnThread) {
@@ -3948,6 +3950,9 @@ const make = Effect.gen(function* () {
       interactionMode: input.interactionMode,
       ...(turnWillSuggest ? {} : { initialSuggestNextMessage: false }),
       excludeContextSeedMessageId: input.messageId,
+      ...(followUps.length > 0
+        ? { alsoExcludeContextSeedMessageIds: followUps.map((message) => message.id) }
+        : {}),
       preservePendingTurnStartup: true,
       ...(forkFrom !== undefined ? { forkFrom } : {}),
       ...(input.fromOutside !== undefined ? { outsideCeiling: input.fromOutside } : {}),
@@ -4182,10 +4187,15 @@ const make = Effect.gen(function* () {
     const forkContextText = !nativeForkApplied
       ? (input.providerContext ?? owedForkContextText)
       : undefined;
-    const normalizedAttachments = [
+    const turnAttachments = [
       ...(nativeForkApplied ? [] : (input.providerAttachments ?? [])),
       ...(input.attachments ?? []),
+      ...followUps.flatMap((message) => message.attachments ?? []),
     ];
+    const normalizedAttachments =
+      followUps.length > 0
+        ? turnAttachments.slice(0, PROVIDER_SEND_TURN_MAX_ATTACHMENTS)
+        : turnAttachments;
     const remainingAttachmentSlots = Math.max(
       0,
       PROVIDER_SEND_TURN_MAX_ATTACHMENTS - normalizedAttachments.length,
@@ -4199,6 +4209,9 @@ const make = Effect.gen(function* () {
               fromProvider: owedCandidate.driverKind,
               toProvider: owedCandidate.driverKind,
               excludeMessageId: input.messageId,
+              ...(followUps.length > 0
+                ? { alsoExcludeMessageIds: followUps.map((message) => message.id) }
+                : {}),
               ...(owedCandidate.cwd ? { cwd: owedCandidate.cwd } : {}),
               maxAttachments: remainingAttachmentSlots,
               forParticipantId: input.participantId,
@@ -4356,6 +4369,9 @@ const make = Effect.gen(function* () {
     const settingsContext = settingsChangeContext(thread, input.participantId);
     const secretContext = secretRequestContext(thread, input.participantId);
     const sentMessage = thread.messages.find((message) => message.id === input.messageId);
+    const sentText = [input.messageText, ...followUps.map((message) => message.text)]
+      .filter((text) => followUps.length === 0 || text.trim().length > 0)
+      .join("\n\n");
     // Which device the user sent it from, when that matters (see
     // messageSentFromNote). A native fork carries on the source thread's
     // conversation up to its fork point (the answer forked from, or just
@@ -4403,9 +4419,11 @@ const make = Effect.gen(function* () {
         ? []
         : uniqueContextAttachments.slice(-remainingAttachmentSlots);
     const trimmedCarriedAttachmentCount =
-      resumeSeed === undefined && owedSeed?.carriedAttachments !== undefined
+      turnAttachments.length -
+      normalizedAttachments.length +
+      (resumeSeed === undefined && owedSeed?.carriedAttachments !== undefined
         ? Math.max(0, uniqueContextAttachments.length - contextAttachments.length)
-        : 0;
+        : 0);
     const trimmedCarriedAttachmentsNote =
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
@@ -4448,11 +4466,11 @@ const make = Effect.gen(function* () {
       .filter((part): part is string => part !== undefined && part.length > 0)
       .join("\n\n");
     const effectiveMessageText =
-      input.messageText.trim().length > 0
-        ? input.messageText
+      sentText.trim().length > 0
+        ? sentText
         : normalizedAttachments.length > 0
           ? ATTACHMENT_ONLY_PROVIDER_PROMPT
-          : input.messageText;
+          : sentText;
     const messageText =
       providerContext.length > 0
         ? withContextSeedPreamble(providerContext, effectiveMessageText)
@@ -4463,8 +4481,13 @@ const make = Effect.gen(function* () {
     // message the user wrote in their composer and did not send as plain
     // text; never for an agent's, another thread's or automation's.
     const typedText =
-      sentMessage?.composer === "typed" ? toNonEmptyProviderInput(input.messageText) : undefined;
-    const pastes = pastedTextsIn(sentMessage?.text ?? "", sentMessage?.pastedRanges);
+      sentMessage?.composer === "typed" &&
+      followUps.every((message) => message.composer === "typed")
+        ? toNonEmptyProviderInput(sentText)
+        : undefined;
+    const pastes = [sentMessage, ...followUps].flatMap((message) =>
+      pastedTextsIn(message?.text ?? "", message?.pastedRanges),
+    );
     const forkedFrom = forkContext ?? owedForkContext;
     const agentTexts = [
       ...(resumeSeed !== undefined ? seedAgentTexts(resumeSeed.entries) : []),
@@ -4475,7 +4498,7 @@ const make = Effect.gen(function* () {
       ...childContext.agentTexts,
       ...quietContext.agentTexts,
       // Words the user typed are known as theirs already (`typed`).
-      ...(typedText === undefined ? [authoredText(thread, sentMessage, input.messageText)] : []),
+      ...(typedText === undefined ? [authoredText(thread, sentMessage, sentText)] : []),
     ];
     const participant =
       input.participantId === null
@@ -5418,7 +5441,8 @@ const make = Effect.gen(function* () {
       wholeHistory:
         event.payload.requireSharedHistory === true ||
         event.payload.usageBinding?.handoff === true ||
-        event.payload.fromOutside !== undefined,
+        event.payload.fromOutside !== undefined ||
+        event.payload.followUpMessageIds !== undefined,
     });
     const turnThread = yield* readTurnThread;
     if (!turnThread) {
@@ -5431,13 +5455,18 @@ const make = Effect.gen(function* () {
       yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
         kind: "provider.turn.start.failed",
-        summary: "Provider turn start failed",
+        summary: "The agent couldn't start",
         detail: `User message '${event.payload.messageId}' was not found for turn start request.`,
         turnId: null,
         createdAt: event.payload.createdAt,
       });
       return;
     }
+
+    const followUps = (event.payload.followUpMessageIds ?? []).flatMap((id) => {
+      const followUp = thread.messages.find((entry) => entry.id === id);
+      return followUp === undefined ? [] : [followUp];
+    });
 
     const trigger = triggerHere(message);
     // Only a message that waited since before this start can have overtaken an older continue.
@@ -5572,11 +5601,17 @@ const make = Effect.gen(function* () {
         detail,
         createdAt: event.payload.createdAt,
       }).pipe(
+        Effect.tap(() =>
+          Effect.logWarning("provider turn start failed", {
+            threadId: event.payload.threadId,
+            cause: secretScrubber.scrubText(Cause.pretty(cause)).text,
+          }),
+        ),
         Effect.flatMap(() =>
           appendProviderFailureActivity({
             threadId: event.payload.threadId,
             kind: "provider.turn.start.failed",
-            summary: "Provider turn start failed",
+            summary: "The agent couldn't start",
             detail,
             turnId: null,
             createdAt: event.payload.createdAt,
@@ -6068,6 +6103,7 @@ const make = Effect.gen(function* () {
                   ? { providerMessageId: event.payload.providerMessageId }
                   : {}),
                 messageText: message.text,
+                ...(followUps.length > 0 ? { followUps } : {}),
                 requireSharedHistory: event.payload.requireSharedHistory === true,
                 usageHandoff: event.payload.usageBinding?.handoff === true,
                 roomAccountSwitch: roomBackup !== undefined,

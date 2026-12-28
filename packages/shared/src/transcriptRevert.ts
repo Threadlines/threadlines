@@ -10,6 +10,11 @@
  * answer. Those stay when they came
  * before the first message the revert removes, and go with it otherwise.
  *
+ * Counting alone is wrong for a thread with turns that left no checkpoint (it
+ * began before its folder had Git): the count knows nothing of them. So a
+ * revert names the message it starts from (`fromMessageId`), and everything
+ * before that message stays. Reverts recorded without one are counted.
+ *
  * A thread moved here from another computer keeps what it brought
  * (`imported`) through every revert, and those messages count toward no
  * turn: this computer's turns, and its checkpoints, start after them.
@@ -57,6 +62,17 @@ export interface MessageRevertInput<Message extends RevertableMessage> {
   /** Messages known to belong to kept turns (the SQL turn rows name them). */
   readonly retainedMessageIds?: Iterable<string>;
   readonly turnCount: number;
+  /**
+   * What the revert recorded beside its count (ThreadRevertedPayload). Without
+   * `fromMessageId`, or when that message isn't here, turns are counted.
+   */
+  readonly cut?: RecordedRevertCut | undefined;
+}
+
+export interface RecordedRevertCut {
+  readonly fromMessageId?: string | undefined;
+  readonly keptMessageIds?: ReadonlyArray<string> | undefined;
+  readonly removedMessageIds?: ReadonlyArray<string> | undefined;
 }
 
 export function retainMessagesAfterRevert<Message extends RevertableMessage>(
@@ -83,7 +99,14 @@ export function revertMessages<Message extends RevertableMessage>(
   const messages = input.messages.filter((message) => message.imported !== true);
   const order = (left: Message, right: Message) =>
     compareTranscriptOrder({ ...left, id: idOf(left) }, { ...right, id: idOf(right) });
-  const retained = new Set(input.retainedMessageIds ?? []);
+  const from =
+    input.cut?.fromMessageId === undefined
+      ? undefined
+      : messages.find((message) => idOf(message) === input.cut?.fromMessageId);
+  // With a cut, only what the revert recorded counts, so every reader agrees.
+  const retained = new Set(
+    (from === undefined ? input.retainedMessageIds : input.cut?.keptMessageIds) ?? [],
+  );
   const main = messages.filter((message) => !isTurnAside(message));
   for (const message of main) {
     if (
@@ -94,7 +117,14 @@ export function revertMessages<Message extends RevertableMessage>(
     }
   }
 
-  for (const role of ["user", "assistant"]) {
+  if (from !== undefined) {
+    const removed = new Set(input.cut?.removedMessageIds ?? []);
+    for (const message of messages) {
+      if (order(message, from) < 0 && !removed.has(idOf(message))) retained.add(idOf(message));
+    }
+  }
+
+  for (const role of from === undefined ? ["user", "assistant"] : []) {
     const missing =
       turnCount -
       main.filter((message) => message.role === role && retained.has(idOf(message))).length;
